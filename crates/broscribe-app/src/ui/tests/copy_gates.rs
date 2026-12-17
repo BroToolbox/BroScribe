@@ -1073,6 +1073,23 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "waiting_phase_badge_and_status",
         ],
     ),
+    LocalizedScope::WholeFile("views/actions/render.rs"),
+    LocalizedScope::WholeFile("views/actions/mod.rs"),
+    LocalizedScope::WholeFile("views/actions/editor.rs"),
+    LocalizedScope::WholeFile("views/actions/filter_picker.rs"),
+    LocalizedScope::Items(
+        "views/actions/data.rs",
+        &["Catalog::read", "meeting_title", "error_key"],
+    ),
+    LocalizedScope::Items("views/meeting/header.rs", &["MeetingView::new_action"]),
+    LocalizedScope::Items(
+        "views/today/render/library.rs",
+        &[
+            "TodayView::actions",
+            "TodayView::action_row",
+            "TodayView::due_today",
+        ],
+    ),
     LocalizedScope::WholeFile("views/activity/render.rs"),
     LocalizedScope::Items(
         "views/activity/actions.rs",
@@ -2096,6 +2113,19 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&local.attrs) {
             return;
         }
+        if self.path == "views/actions/render.rs"
+            && let Some(init) = &local.init
+        {
+            // Generated row identifiers share a tuple with the spoken label.
+            // Only the identifier is exempt. Check the label as usual.
+            if matches!(&local.pat, syn::Pat::Tuple(tuple) if tuple.elems.first().and_then(pat_ident_name).as_deref() == Some("id"))
+                || pat_ident_name(&local.pat)
+                    .is_some_and(|name| matches!(name.as_str(), "id" | "shortcuts"))
+            {
+                self.visit_allowlisted_string_expr(&init.expr);
+                return;
+            }
+        }
         if self.in_shortcuts_fn
             && let Some(ident) = pat_ident_name(&local.pat)
             && matches!(
@@ -2118,8 +2148,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     &field.member,
                     syn::Member::Named(id) if id == "keys" || id == "context"
                 ))
-                || (struct_name.as_deref() == Some("NotificationRequest")
-                    && matches!(&field.member, syn::Member::Named(id) if id == "id"));
+                || (matches!(
+                    struct_name.as_deref(),
+                    Some("NotificationRequest" | "FilterPicker")
+                ) && matches!(&field.member, syn::Member::Named(id) if id == "id"));
             if is_allowed {
                 self.visit_allowlisted_string_expr(&field.expr);
             } else {
@@ -2132,7 +2164,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
-        if expr_is_keystroke_key(&expr.expr) {
+        if expr_is_keystroke_key(&expr.expr)
+            || matches!(expr.expr.as_ref(), Expr::MethodCall(call) if call.method == "code" && call.args.is_empty())
+        {
             self.visit_expr(&expr.expr);
             for arm in &expr.arms {
                 if let Some((_, guard)) = &arm.guard {
@@ -2181,24 +2215,26 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
-        let allow_arg0 = matches!(
-            method.as_str(),
-            "id" | "aria_id"
-                | "focus_trap"
-                | "key_context"
-                | "scroll_body"
-                | "scroll_text_body"
-                | "settings_link"
-                | "apply_setting"
-                | "try_apply_setting"
-                | "setting_notice"
-                | "use_keyed_state"
-                | "arg"
-                | "args"
-                | "env"
-                | "expect"
-        ) || (matches!(method.as_str(), "contains" | "insert" | "remove")
-            && receiver_looks_like_saving(&call.receiver))
+        let allow_arg0 = (self.path == "views/actions/render.rs" && method == "person")
+            || matches!(
+                method.as_str(),
+                "id" | "aria_id"
+                    | "focus_trap"
+                    | "key_context"
+                    | "scroll_body"
+                    | "scroll_text_body"
+                    | "settings_link"
+                    | "apply_setting"
+                    | "try_apply_setting"
+                    | "setting_notice"
+                    | "use_keyed_state"
+                    | "arg"
+                    | "args"
+                    | "env"
+                    | "expect"
+            )
+            || (matches!(method.as_str(), "contains" | "insert" | "remove")
+                && receiver_looks_like_saving(&call.receiver))
             || (method == "contains"
                 && path_last(&call.receiver)
                     .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
@@ -2311,7 +2347,31 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             return;
         }
 
+        let path = self.path;
         let allow_idx = |idx: usize| -> bool {
+            if idx == 0
+                && match path {
+                    "views/actions/render.rs" => matches!(
+                        last.as_deref(),
+                        Some(
+                            "empty_state"
+                                | "tabs"
+                                | "metadata"
+                                | "caption_link"
+                                | "notice_line"
+                                | "virtual_list"
+                        )
+                    ),
+                    "views/actions/mod.rs" => tail.as_deref() == Some("DateField::range"),
+                    "views/today/render/library.rs" => matches!(
+                        last.as_deref(),
+                        Some("notice_line" | "desk_card" | "row" | "body" | "caption")
+                    ),
+                    _ => false,
+                }
+            {
+                return true;
+            }
             if tail.as_deref() == Some("KeyBinding::new") {
                 return idx == 0 || idx == 2;
             }

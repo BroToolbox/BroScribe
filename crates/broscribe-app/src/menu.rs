@@ -2366,11 +2366,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
         MenuItem::action(i18n::t_in(locale, Key::NavToday), ShowToday).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavMeetings), ShowLibrary).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavReview), ShowReviewQueue).disabled(variant),
-        MenuItem::action(
-            i18n::t_menu_in(locale, MenuKey::MenuGoActionItems, mac),
-            ShowActionItems,
-        )
-        .disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavActions), ShowActionItems).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavPeople), ShowPeople).disabled(variant),
     ];
 
@@ -3924,7 +3920,7 @@ mod tests {
         for label in ["Name Voices", "Transcribe Again…", "Keep This Recording"] {
             assert!(mac.iter().any(|name| name == label), "{label}");
         }
-        assert!(labels(&state, HostPlatform::MacOs, "Go").contains(&"Action Items".into()));
+        assert!(labels(&state, HostPlatform::MacOs, "Go").contains(&"Actions".into()));
     }
 
     #[test]
@@ -4364,13 +4360,7 @@ mod tests {
         assert_eq!(
             rows(&state, "Go"),
             [
-                "Back",
-                "Forward",
-                "Today",
-                "Meetings",
-                "Review",
-                "Action Items",
-                "People"
+                "Back", "Forward", "Today", "Meetings", "Review", "Actions", "People"
             ]
             .map(|label| (label.to_owned(), ["Back", "Forward"].contains(&label)))
         );

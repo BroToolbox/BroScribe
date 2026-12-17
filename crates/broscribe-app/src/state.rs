@@ -324,6 +324,11 @@ pub enum AppEvent {
     SetupFinished,
     OpenSettings(Option<SettingsPage>),
     OpenSummarySettings(SummarySettingsSection),
+    NewMeetingAction(MeetingId),
+    OpenTodayActions {
+        due_today: bool,
+    },
+    MeetingsWithoutSummary,
     OpenWordList,
     FocusImports(gpui::WindowId),
     OpenRecordingControls,

@@ -1,6 +1,6 @@
 //! Index reads, date grouping and canonical action writes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use broscribe_core::index::{
@@ -12,23 +12,26 @@ use broscribe_core::schema::{Action, ActionStatus, StatusSource};
 use broscribe_core::{Error, MeetingId, PersonId, Result, ops};
 use chrono::{DateTime, Datelike as _, Days, FixedOffset, Local, NaiveDate, TimeZone as _};
 
+use crate::i18n::{self, Key as CopyKey, Locale};
 use crate::ui::select::OptionItem;
+use broscribe_core::manual_actions::{self, Create};
+use broscribe_core::schema::ProcessingStatus;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Status {
-    #[default]
     Open,
     Done,
     Dropped,
+    #[default]
     All,
 }
 
 impl Status {
-    pub(super) const OPTIONS: [(Self, &'static str); 4] = [
-        (Self::Open, "Open"),
-        (Self::Done, "Done"),
-        (Self::Dropped, "Dropped"),
-        (Self::All, "All"),
+    pub(super) const OPTIONS: [(Self, CopyKey); 4] = [
+        (Self::Open, CopyKey::ActionsOpen),
+        (Self::Done, CopyKey::ActionsDone),
+        (Self::Dropped, CopyKey::ActionsDropped),
+        (Self::All, CopyKey::ActionsAll),
     ];
 
     fn query(self) -> Option<ActionStatus> {
@@ -45,32 +48,34 @@ impl Status {
 pub(super) enum Due {
     #[default]
     Any,
+    Today,
     Overdue,
     Week,
     None,
 }
 
 impl Due {
-    pub(super) const OPTIONS: [(Self, &'static str); 4] = [
-        (Self::Any, "Any due date"),
-        (Self::Overdue, "Overdue"),
-        (Self::Week, "Due this week"),
-        (Self::None, "No due date"),
+    pub(super) const OPTIONS: [(Self, CopyKey); 5] = [
+        (Self::Any, CopyKey::ActionsAnyDue),
+        (Self::Today, CopyKey::FormatToday),
+        (Self::Overdue, CopyKey::ActionsOverdue),
+        (Self::Week, CopyKey::ActionsDueWeek),
+        (Self::None, CopyKey::ActionsNoDue),
     ];
-
-    pub(super) fn label(self) -> &'static str {
-        Self::OPTIONS
-            .iter()
-            .find(|(due, _)| *due == self)
-            .unwrap()
-            .1
-    }
 
     fn matches(self, item: &ActionItem, today: NaiveDate) -> bool {
         match self {
             Self::Any => true,
-            Self::Overdue => group(item, today) == Group::Overdue,
-            Self::Week => group(item, today) == Group::ThisWeek,
+            Self::Today => item.status == ActionStatus::Open && item.due == Some(today),
+            Self::Overdue => {
+                item.status == ActionStatus::Open && item.due.is_some_and(|date| date < today)
+            }
+            Self::Week => {
+                item.status == ActionStatus::Open
+                    && item
+                        .due
+                        .is_some_and(|date| (today..=week_end(today)).contains(&date))
+            }
             Self::None => item.due.is_none(),
         }
     }
@@ -84,7 +89,15 @@ pub(super) struct Filters {
     pub meeting: Option<MeetingId>,
     pub dates: Option<(NaiveDate, NaiveDate)>,
     pub due: Due,
+    pub sort: Sort,
     pub topic: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Sort {
+    #[default]
+    Due,
+    Owner,
 }
 
 fn day_start(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
@@ -98,45 +111,14 @@ fn day_start(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
         .map(|date| date.fixed_offset())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Group {
-    Overdue,
-    ThisWeek,
-    Later,
-    NoDueDate,
-    Done,
-    Dropped,
+pub(super) fn week_end(today: NaiveDate) -> NaiveDate {
+    today + Days::new(6 - u64::from(today.weekday().num_days_from_monday()))
 }
 
-impl Group {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Overdue => "Overdue",
-            Self::ThisWeek => "Due this week",
-            Self::Later => "Later",
-            Self::NoDueDate => "No due date",
-            Self::Done => "Done",
-            Self::Dropped => "Dropped",
-        }
-    }
-}
-
-pub(super) fn group(item: &ActionItem, today: NaiveDate) -> Group {
-    let week_end = today + Days::new(6 - u64::from(today.weekday().num_days_from_monday()));
-    match (item.status, item.due) {
-        (ActionStatus::Done, _) => Group::Done,
-        (ActionStatus::Dropped, _) => Group::Dropped,
-        (ActionStatus::Open, Some(due)) if due < today => Group::Overdue,
-        (ActionStatus::Open, Some(due)) if due <= week_end => Group::ThisWeek,
-        (ActionStatus::Open, Some(_)) => Group::Later,
-        (ActionStatus::Open, None) => Group::NoDueDate,
-    }
-}
-
-pub(super) fn meeting_title(title: Option<&str>) -> &str {
+pub(super) fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
     title
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or("Untitled meeting")
+        .unwrap_or_else(|| i18n::t_in(locale, CopyKey::CommonUntitledMeeting))
 }
 
 /// Unfiltered data supplies stable filter options, even after a choice
@@ -151,6 +133,7 @@ pub(super) struct Catalog {
     pub by_person: HashMap<PersonId, usize>,
     pub owners: Arc<[OptionItem]>,
     pub meetings: Arc<[OptionItem]>,
+    pub without_summary: usize,
     pub topics: Arc<[OptionItem]>,
 }
 
@@ -159,7 +142,7 @@ impl Catalog {
         self.actions.is_empty() && self.decisions.is_empty()
     }
 
-    fn read(index: &Index) -> Result<Self> {
+    fn read(index: &Index, locale: Locale) -> Result<Self> {
         let actions = index.list_actions(&ActionQuery::default())?;
         let decisions = index.list_decisions(&DecisionQuery::default())?;
         let mut people = index.list_people()?;
@@ -175,47 +158,68 @@ impl Catalog {
             .enumerate()
             .map(|(i, person)| (person.id.clone(), i))
             .collect();
+        let mut names = HashMap::new();
+        for person in &people {
+            *names.entry(&person.name).or_insert(0) += 1;
+        }
         let owners = people
             .iter()
             .map(|person| {
-                let name = if person.is_self { "Me" } else { &person.name };
-                OptionItem::new(person.id.as_str(), name.to_owned())
-                    .search_terms(person.aliases.iter().cloned())
+                let name = if person.is_self {
+                    i18n::t_in(locale, CopyKey::ActionsMe).to_owned()
+                } else if names[&person.name] > 1 {
+                    match person.emails.first() {
+                        Some(email) => format!("{} · {email} · {}", person.name, person.id),
+                        None => format!("{} · {}", person.name, person.id),
+                    }
+                } else {
+                    person.name.clone()
+                };
+                OptionItem::new(person.id.as_str(), name).search_terms(
+                    person
+                        .aliases
+                        .iter()
+                        .chain(&person.emails)
+                        .chain([&person.name])
+                        .cloned(),
+                )
             })
             .collect();
-        let mut meetings = BTreeMap::new();
-        for (id, title) in actions
+        let summary_meetings = actions
             .iter()
             .filter(|item| item.source == ActionSource::Summary)
-            .filter_map(|item| Some((item.meeting_id.as_ref()?, &item.meeting_title)))
-            .chain(
-                decisions
-                    .iter()
-                    .map(|item| (&item.meeting_id, &item.meeting_title)),
-            )
-        {
-            meetings.entry(id).or_insert(title);
-        }
-        // A linked manual action adds a meeting to the filter, not a summary.
-        let summary_meetings = meetings.len();
-        let mut manual_actions = 0;
-        for item in actions
+            .filter_map(|item| item.meeting_id.as_ref())
+            .chain(decisions.iter().map(|item| &item.meeting_id))
+            .collect::<HashSet<_>>()
+            .len();
+        let manual_actions = actions
             .iter()
             .filter(|item| item.source == ActionSource::Manual)
-        {
-            manual_actions += 1;
-            if let Some(id) = &item.meeting_id {
-                meetings.entry(id).or_insert(&item.meeting_title);
-            }
+            .count();
+        // New actions may belong to a meeting with no summary or actions yet.
+        let hits = index.search_meetings(&Default::default())?;
+        let mut titles = HashMap::new();
+        for hit in &hits {
+            *titles
+                .entry(meeting_title(hit.title.as_deref(), locale))
+                .or_insert(0) += 1;
         }
-        let mut meetings: Vec<_> = meetings
-            .into_iter()
-            .map(|(id, title)| (id.clone(), meeting_title(title.as_deref()).to_owned()))
-            .collect();
-        meetings.sort_by_key(|(id, title)| (title.to_lowercase(), id.clone()));
-        let meetings = meetings
-            .into_iter()
-            .map(|(id, title)| OptionItem::new(id.as_str(), title))
+        let meetings = hits
+            .iter()
+            .filter(|hit| hit.processing_status != ProcessingStatus::Provisional)
+            .map(|hit| {
+                let title = meeting_title(hit.title.as_deref(), locale);
+                let label = if titles[title] > 1 {
+                    format!(
+                        "{title} · {} · {}",
+                        crate::ui::format::local_date_time_in(locale, &hit.started_at),
+                        hit.meeting_id
+                    )
+                } else {
+                    title.into()
+                };
+                OptionItem::new(hit.meeting_id.as_str(), label)
+            })
             .collect();
         let topics = decisions
             .iter()
@@ -233,6 +237,7 @@ impl Catalog {
             by_person,
             owners,
             meetings,
+            without_summary: index.count_meetings_without_summary()?,
             topics,
         })
     }
@@ -243,12 +248,23 @@ pub(super) struct Results {
     pub actions: Vec<ActionItem>,
     pub decisions: Vec<DecisionItem>,
     pub today: NaiveDate,
+    pub open_count: usize,
 }
 
+#[cfg(test)]
 pub(super) fn read(
     lib: &Library,
     filter: &Filters,
     catalog: Option<Arc<Catalog>>,
+) -> Result<Results> {
+    read_in(lib, filter, catalog, Locale::EnUs)
+}
+
+pub(super) fn read_in(
+    lib: &Library,
+    filter: &Filters,
+    catalog: Option<Arc<Catalog>>,
+    locale: Locale,
 ) -> Result<Results> {
     let today = Local::now().date_naive();
     let index = match Index::open_for_actions(lib) {
@@ -261,6 +277,7 @@ pub(super) fn read(
                     actions: Vec::new(),
                     decisions: Vec::new(),
                     today,
+                    open_count: 0,
                 });
             }
             return Err(Error::Service {
@@ -270,65 +287,87 @@ pub(super) fn read(
         }
         Err(error) => return Err(error),
     };
-    let catalog = match catalog {
-        Some(catalog) => catalog,
-        None => Arc::new(Catalog::read(&index)?),
-    };
-    let (since, until) = filter.dates.map_or((None, None), |(start, end)| {
-        (day_start(start), end.succ_opt().and_then(day_start))
-    });
-    let text = (!filter.words.trim().is_empty()).then(|| filter.words.trim().to_owned());
-    let meeting = &filter.meeting;
-    let shared = filter.dates.is_some() || meeting.is_some() || text.is_some();
-    let mut actions = if shared || filter.owner.is_some() {
-        index.list_actions(&ActionQuery {
-            owner: filter.owner.clone(),
-            status: filter.status.query(),
-            since,
-            until,
-            meeting: meeting.clone(),
-            text: text.clone(),
-            ..Default::default()
-        })?
-    } else {
-        catalog
-            .actions
-            .iter()
-            .filter(|item| {
-                filter
-                    .status
-                    .query()
-                    .is_none_or(|status| item.status == status)
-            })
-            .cloned()
-            .collect()
-    };
-    actions.retain(|item| filter.due.matches(item, today));
-    actions.sort_by_key(|item| (group(item, today), item.due));
-    let mut decisions = if shared || filter.topic.is_some() {
-        index.list_decisions(&DecisionQuery {
-            topic: filter.topic.clone(),
-            since,
-            until,
-            meeting: meeting.clone(),
-            text,
-            ..Default::default()
-        })?
-    } else {
-        catalog.decisions.clone()
-    };
-    decisions.sort_by(|left, right| {
-        right
-            .started_at
-            .cmp(&left.started_at)
-            .then_with(|| left.meeting_id.cmp(&right.meeting_id))
-            .then_with(|| left.at_s.total_cmp(&right.at_s))
-    });
-    Ok(Results {
-        catalog,
-        actions,
-        decisions,
-        today,
+    index.read_snapshot(|| {
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => Arc::new(Catalog::read(&index, locale)?),
+        };
+        let (since, until) = filter.dates.map_or((None, None), |(start, end)| {
+            (day_start(start), end.succ_opt().and_then(day_start))
+        });
+        let text = (!filter.words.trim().is_empty()).then(|| filter.words.trim().to_owned());
+        let meeting = &filter.meeting;
+        let shared = filter.dates.is_some() || meeting.is_some() || text.is_some();
+        let mut actions = if shared || filter.owner.is_some() {
+            index.list_actions(&ActionQuery {
+                owner: filter.owner.clone(),
+                status: filter.status.query(),
+                since,
+                until,
+                meeting: meeting.clone(),
+                text: text.clone(),
+                ..Default::default()
+            })?
+        } else {
+            catalog
+                .actions
+                .iter()
+                .filter(|item| {
+                    filter
+                        .status
+                        .query()
+                        .is_none_or(|status| item.status == status)
+                })
+                .cloned()
+                .collect()
+        };
+        actions.retain(|item| filter.due.matches(item, today));
+        let rank = |item: &ActionItem| match item.status {
+            ActionStatus::Open => 0,
+            ActionStatus::Done => 1,
+            ActionStatus::Dropped => 2,
+        };
+        match filter.sort {
+            Sort::Due => actions.sort_by_key(|item| (rank(item), item.due.is_none(), item.due)),
+            Sort::Owner => actions.sort_by_cached_key(|item| {
+                (
+                    rank(item),
+                    item.owner.is_none(),
+                    item.owner
+                        .as_deref()
+                        .map(broscribe_core::names::folded_name),
+                )
+            }),
+        }
+        let mut decisions = if shared || filter.topic.is_some() {
+            index.list_decisions(&DecisionQuery {
+                topic: filter.topic.clone(),
+                since,
+                until,
+                meeting: meeting.clone(),
+                text,
+                ..Default::default()
+            })?
+        } else {
+            catalog.decisions.clone()
+        };
+        decisions.sort_by(|left, right| {
+            right
+                .started_at
+                .cmp(&left.started_at)
+                .then_with(|| left.meeting_id.cmp(&right.meeting_id))
+                .then_with(|| left.at_s.total_cmp(&right.at_s))
+        });
+        Ok(Results {
+            open_count: actions
+                .iter()
+                .filter(|item| item.status == ActionStatus::Open)
+                .count(),
+            catalog,
+            actions,
+            decisions,
+            today,
+        })
     })
 }
 
@@ -402,8 +441,8 @@ impl StatusVersion {
 }
 
 #[derive(Clone)]
-pub(super) struct Edit {
-    pub key: Key,
+pub(in crate::views) struct Edit {
+    pub(super) key: Key,
     pub text: String,
     pub shown: StatusVersion,
     revision: Option<String>,
@@ -417,12 +456,16 @@ enum StatusChange {
 }
 
 impl Edit {
-    pub(super) fn toggle(item: &ActionItem) -> Self {
+    pub(in crate::views) fn toggle(item: &ActionItem) -> Self {
         let next = if item.status == ActionStatus::Open {
             ActionStatus::Done
         } else {
             ActionStatus::Open
         };
+        Self::set(item, next)
+    }
+
+    pub(super) fn set(item: &ActionItem, next: ActionStatus) -> Self {
         Self {
             key: Key::from(item),
             text: item.text.clone(),
@@ -440,7 +483,7 @@ impl Edit {
     }
 }
 
-pub(super) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
+pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
     let key = &edit.key;
     if let Some(revision) = &edit.revision {
         let updated = ops::with_index(lib, |tx, index| {
@@ -543,16 +586,101 @@ impl Source {
     }
 }
 
-pub(super) fn error_text(error: &Error) -> &str {
-    match error {
-        Error::Service {
-            code: "action_changed" | "actions_index_missing",
-            message,
-        } => message,
-        Error::LibraryBusy(_) => {
-            "Another process is writing to the library. Try again in a moment."
+pub(in crate::views) fn error_key(error: &Error) -> CopyKey {
+    match error.code() {
+        "action_changed" | "action_owner_changed" | "action_due_changed" => CopyKey::ActionsChanged,
+        "action_saved_index_pending" => CopyKey::ActionsSavedPending,
+        "action_sync_uncertain" => CopyKey::ActionsSyncUncertain,
+        "actions_index_missing" => CopyKey::ActionsMissingIndex,
+        "deletion_pending" => CopyKey::ActionsDeleting,
+        _ => match error {
+            Error::LibraryBusy(_) => CopyKey::ActionsBusy,
+            Error::NotFound(_) => CopyKey::ActionsMissing,
+            Error::InvalidInput(_) => CopyKey::ActionsCheckLinks,
+            _ => CopyKey::ActionsCheckLibrary,
+        },
+    }
+}
+
+/// Keep omitted fields untouched. In particular a resolved owner can be a
+/// redirect and a temporarily missing meeting is deliberately absent in the index.
+pub(super) fn save_fields(
+    lib: &Library,
+    shown: Option<&ActionItem>,
+    fields: Create,
+    clear_unlinked: bool,
+) -> Result<()> {
+    ops::with_index(lib, |tx, index| {
+        let Some(item) = shown else {
+            manual_actions::create(tx, index, fields)?;
+            return Ok(());
+        };
+        let owner_changed = item.owner_person_id != fields.owner
+            || (clear_unlinked && item.owner_person_id.is_none() && item.owner.is_some());
+        let due_changed = item.due != fields.due;
+        let link_changed = item.meeting_id != fields.meeting_id;
+        let id = &item.action_id;
+        if item.source == ActionSource::Manual {
+            let expected = item.revision.clone().ok_or_else(changed)?;
+            manual_actions::edit(
+                tx,
+                index,
+                id,
+                manual_actions::Edit {
+                    expected: Some(expected),
+                    text: (fields.text != item.text).then_some(fields.text),
+                    clear_owner: owner_changed && fields.owner.is_none(),
+                    owner: fields.owner.filter(|_| owner_changed),
+                    clear_due: due_changed && fields.due.is_none(),
+                    due: fields.due.filter(|_| due_changed),
+                    clear_meeting: link_changed && fields.meeting_id.is_none(),
+                    meeting_id: fields.meeting_id.filter(|_| link_changed),
+                },
+            )?;
+        } else {
+            // Summary actions have no manual revision. Compare the displayed
+            // indexed row and the canonical fields while holding the writer.
+            let meeting = item.meeting_id.as_ref().ok_or_else(changed)?;
+            let current = index.list_actions(&ActionQuery {
+                meeting: Some(meeting.clone()),
+                source: Some(ActionSource::Summary),
+                ..Default::default()
+            })?;
+            if !current.contains(item) || !Index::health(lib.root())?.meetings_and_people_current()
+            {
+                return Err(changed());
+            }
+            let saved = tx.load_meeting(meeting)?;
+            let action = saved
+                .enrichment
+                .as_ref()
+                .and_then(|e| e.actions.iter().find(|a| a.id == *id))
+                .ok_or_else(changed)?;
+            if StatusVersion::from(action) != StatusVersion::from(item) {
+                return Err(changed());
+            }
+            ops::edit_action(
+                tx,
+                index,
+                meeting,
+                id,
+                ops::ActionEdit {
+                    expected_due: Some(item.due),
+                    expected_owner: Some(ops::ActionOwnerExpectation::capture(&saved, action)),
+                    clear_owner: owner_changed && fields.owner.is_none(),
+                    owner: fields.owner.filter(|_| owner_changed),
+                    clear_due: due_changed && fields.due.is_none(),
+                    due: fields.due.filter(|_| due_changed),
+                },
+            )?;
         }
-        Error::NotFound(_) => "The meeting or action item is no longer in the library.",
-        _ => "Check the library and try again.",
+        Ok(())
+    })
+}
+
+fn changed() -> Error {
+    Error::Service {
+        code: "action_changed",
+        message: "The action changed.".into(),
     }
 }

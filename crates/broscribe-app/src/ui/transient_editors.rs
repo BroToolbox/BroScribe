@@ -53,6 +53,9 @@ const SURFACES: &[Surface] = &[
     ("ui.rs", "new", Field, 1, Persistent),
     ("ui.rs", "open_main_menu", Menu, 1, Component),
     ("views/actions/mod.rs", "new", Field, 1, Persistent),
+    ("views/actions/editor.rs", "begin", Field, 1, In("Action form")),
+    ("views/actions/editor.rs", "confirm_delete", Confirm, 1, SharedConfirmation),
+    ("views/actions/render.rs", "options", Menu, 1, Component),
     ("views/activity/actions.rs", "confirm_cleanup_dismissal_with_actions", Confirm, 1, SharedConfirmation),
     ("views/activity/actions.rs", "confirm_recording_discard", Confirm, 1, SharedConfirmation),
     // The kit date field's calendar: a kit popover (Escape returns to its

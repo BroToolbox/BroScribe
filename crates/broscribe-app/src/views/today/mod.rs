@@ -348,6 +348,7 @@ enum Calendar {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LibraryVersion {
+    day: chrono::NaiveDate,
     meetings: u64,
     people: u64,
     config: u64,
@@ -396,6 +397,9 @@ pub(crate) struct TodayView {
     review_count: Option<usize>,
     review_error: Option<String>,
     rows: Option<LibraryRows>,
+    action_write: Option<Task<()>>,
+    action_undo: Option<super::actions::data::Edit>,
+    action_feedback: Option<(StatusKind, crate::i18n::Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
     index_problem: Option<IndexProblem>,
@@ -475,6 +479,9 @@ impl TodayView {
             review_count: None,
             review_error: None,
             rows: None,
+            action_write: None,
+            action_undo: None,
+            action_feedback: None,
             library_version: None,
             library_read: None,
             index_problem: None,
@@ -531,6 +538,13 @@ impl TodayView {
                 if view
                     .update(cx, |view, cx| {
                         view.sync_capture(cx);
+                        if view
+                            .library_version
+                            .as_ref()
+                            .is_some_and(|v| v.day != chrono::Local::now().date_naive())
+                        {
+                            view.sync_library(cx);
+                        }
                         view.refresh_calendar(cx);
                     })
                     .is_err()
@@ -672,6 +686,7 @@ impl TodayView {
         let count = state.review_count();
         let error = state.review_count_error().map(str::to_owned);
         let version = LibraryVersion {
+            day: chrono::Local::now().date_naive(),
             meetings: state.meetings_revision(),
             people: state.people_revision(),
             config: state.config().revision(),
@@ -712,6 +727,67 @@ impl TodayView {
                 cx.notify();
             });
         }));
+    }
+
+    fn save_action(
+        &mut self,
+        edit: super::actions::data::Edit,
+        undo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use super::actions::data;
+        use crate::i18n::Key;
+        if self.action_write.is_some() {
+            return;
+        }
+        let lib = self.state.read(cx).library().clone();
+        self.action_feedback = Some((StatusKind::Pending, Key::CommonSaving));
+        let job = cx.background_spawn(async move { data::write(&lib, edit) });
+        self.action_write = Some(cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.action_write = None;
+                view.action_undo = None;
+                view.action_feedback = Some(match result {
+                    Ok(reverse) => {
+                        view.action_undo = (!undo).then_some(reverse);
+                        (
+                            StatusKind::Done,
+                            if undo {
+                                Key::ActionsReopened
+                            } else {
+                                Key::ActionsMarkedDone
+                            },
+                        )
+                    }
+                    Err(error) => {
+                        let saved = matches!(
+                            error.code(),
+                            "action_saved_index_pending" | "action_sync_uncertain"
+                        );
+                        (
+                            if saved {
+                                StatusKind::Attention
+                            } else {
+                                StatusKind::Failed
+                            },
+                            data::error_key(&error),
+                        )
+                    }
+                });
+                view.state.update(cx, |state, cx| {
+                    state.library_changed(
+                        &crate::watch::Changes {
+                            index: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn repair_index(&mut self, cx: &mut Context<Self>) {

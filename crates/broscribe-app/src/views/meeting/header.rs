@@ -514,6 +514,34 @@ impl MeetingView {
             .opener(&self.delete_focus)
     }
 
+    fn new_action(&self, meeting: &Meeting, cx: &Context<Self>) -> kit::Button {
+        use crate::i18n::{self, Key};
+        let id = meeting.id.clone();
+        let unavailable = meeting.processing.status
+            == broscribe_core::schema::ProcessingStatus::Provisional
+            || self.busy.is_some();
+        kit::design_button(
+            "meeting-new-action",
+            i18n::t(Key::ActionsShort, cx),
+            kit::ActionStyle {
+                variant: kit::ActionVariant::Ghost,
+                size: kit::ActionSize::Small,
+                before: Some(crate::ui::icons::ADD),
+                disabled_reason: unavailable.then(|| i18n::t(Key::ActionsMeetingBusy, cx).into()),
+                ..Default::default()
+            },
+            cx,
+            move |this, _, cx| {
+                if this.busy.is_none() {
+                    this.state.update(cx, |_, cx| {
+                        cx.emit(crate::state::AppEvent::NewMeetingAction(id.clone()))
+                    });
+                }
+            },
+        )
+        .accessibility_label(i18n::t(Key::ActionsNewHere, cx))
+    }
+
     pub(super) fn header(
         &self,
         data: &MeetingData,
@@ -630,6 +658,7 @@ impl MeetingView {
                         }
                     })
                     .child(self.speaker_history_buttons(cx))
+                    .child(self.new_action(meeting, cx))
                     .when(!narrow, |row| {
                         row.child(
                             button("export-open", "Export…", true, cx, Self::present_export)

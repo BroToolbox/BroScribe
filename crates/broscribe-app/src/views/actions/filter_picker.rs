@@ -111,6 +111,7 @@ pub(super) struct FilterPicker {
     pub options: Arc<[OptionItem]>,
     pub selected: String,
     pub clearable: bool,
+    pub disabled: bool,
     pub view: WeakEntity<ActionsView>,
     pub choose: Choose,
 }
@@ -166,6 +167,7 @@ impl RenderOnce for FilterPicker {
             .empty(move |_, cx| select::no_matches(self.label.into(), cx))
             .small()
             .menu_width(rems(16.))
+            .disabled(self.disabled)
             .cleanable(self.clearable)
             .placeholder(self.placeholder);
         // Select fills its parent on both axes. Size the flex item from the

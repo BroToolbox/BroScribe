@@ -1,195 +1,473 @@
-//! The filters and virtualized action and decision sections.
-
-use std::sync::{Arc, LazyLock};
+//! Two independently scrollable, virtualized lists share the words, meeting and date filters.
 
 use broscribe_core::PersonId;
+use broscribe_core::index::{ActionItem, ActionSource};
 use broscribe_core::schema::ActionStatus;
+use gpui::assets::IconName;
 use gpui::component::{ActiveTheme as _, Disableable as _, scroll::ScrollableElement as _};
+use gpui::component::{Sizable as _, button::ButtonVariants as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Role, StatefulInteractiveElement as _, Styled as _, Window, div, rems,
 };
 
+use super::data::Sort;
 use super::filter_picker::FilterPicker;
-use super::{ActionsView, Due, Filters, Group, Pane, Row, Status, data};
+use super::{ActionsView, Due, Filters, Pane, Row, Status, data};
 use crate::i18n::{self, Key, PluralKey};
 use crate::ui::brand::brand;
-use crate::ui::format::{format_clock, local_date};
+use crate::ui::format::{self, format_clock, local_date_in};
 use crate::ui::icons::{SEARCH, icon};
 use crate::ui::kit::{
     self, ActionSize, ActionStyle, ActionVariant, AvatarIdentity, AvatarSize, BadgeTone, Checkbox,
-    FlagKind, Input, StatusKind,
+    Input, OpensMenu as _, StatusKind,
 };
-use crate::ui::select::OptionItem;
+use crate::ui::select::{OptionItem, Picker};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, heading, text_line};
 #[cfg(test)]
 use gpui::base::TestSupportExt as _;
 
-static DUE_OPTIONS: LazyLock<Arc<[OptionItem]>> = LazyLock::new(|| {
-    Due::OPTIONS
-        .map(|(_, name)| OptionItem::new(name, name))
-        .into()
-});
-
-// Reserve the docked sidebar's width when deciding whether two columns fit.
-pub(super) fn wide(window: &Window) -> bool {
-    window.viewport_size().width >= rems(69.).to_pixels(window.rem_size())
-}
-
 impl gpui::Render for ActionsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let wide = wide(window);
-        // A new window width or text size swaps the two wide lists for the
-        // combined one (or back): focus in a list no longer shown moves to
-        // the list that shows its rows, so it never leaves the frame.
-        for pane in [Pane::Combined, Pane::Actions, Pane::Decisions] {
-            let shown = pane.in_layout(window);
-            if shown != pane && self.panes[pane.slot()].focus.contains_focused(window, cx) {
-                let target = self.panes[shown.slot()].focus.clone();
-                window.defer(cx, move |window, cx| target.focus(window, cx));
-            }
-        }
-        let no_items = self.results.as_ref().is_some_and(|r| r.catalog.is_empty());
-        // The page scrolls when the window is too short for its filters
-        // and lists: in the app's window at Largest, the toolbar leaves a
-        // short window a strip of the page, and the filters were drawn
-        // below its edge with no way to reach them (round 16; found when
-        // the Tab-through tests moved into the real shell). The lists keep
-        // a usable height and take the room the page leaves.
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key| i18n::t(key, cx);
         let page = div()
             .id("actions-page")
             .role(Role::Group)
-            .aria_label(i18n::t(Key::ActionsRegion, cx))
+            .aria_label(t(Key::ActionsRegion))
             .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(kit::SPACE_4)
-            .p(kit::DESK_PADDING)
-            .child(self.filters_bar(cx))
-            .child(self.feedback(cx))
-            .when(no_items, |page| {
-                page.child(kit::empty_state(
-                    "actions-empty-heading",
-                    i18n::t(Key::ActionsEmptyTitle, cx),
-                    text_line(
-                        "actions-empty-body",
-                        Role::Label,
-                        i18n::t(Key::ActionsEmptyBody, cx),
-                    )
-                    .whitespace_normal(),
-                    true,
-                    Some(kit::design_button(
-                        "actions-summary-settings",
-                        i18n::t(Key::ActionsSummarySettings, cx),
-                        ActionStyle::default(),
-                        cx,
-                        Self::summary_settings,
-                    )),
-                    Some(kit::design_button(
-                        "actions-open-meetings",
-                        i18n::t(Key::ActionsOpenMeetings, cx),
-                        ActionStyle::default(),
-                        cx,
-                        Self::open_meetings,
-                    )),
-                    cx,
-                ))
+            .when_some(self.editor.as_ref(), |page, editor| {
+                page.child(self.editor_form(editor, cx))
             })
-            .when(!no_items && self.results.is_some(), |page| {
-                let columns = div()
-                    .flex_1()
-                    .min_h(rems(16.))
-                    .flex()
-                    .min_w_0()
-                    .gap(kit::SPACE_6);
-                page.child(if wide {
-                    columns
-                        .child(self.pane(Pane::Actions, cx))
-                        .child(self.pane(Pane::Decisions, cx))
+            .child(self.filters_bar(cx))
+            .when(
+                self.read.is_some() || self.read_error.is_some() || self.outcome.is_some(),
+                |page| page.child(self.feedback(cx)),
+            )
+            .when_some(self.results.as_ref(), |page, r| {
+                let actions = self.pane == Pane::Actions;
+                let empty = if actions {
+                    r.actions.is_empty()
                 } else {
-                    columns.child(self.pane(Pane::Combined, cx))
+                    r.decisions.is_empty()
+                };
+                page.when(empty, |page| {
+                    let none = r.catalog.is_empty();
+                    let title = if none {
+                        Key::ActionsEmptyTitle
+                    } else if !actions {
+                        Key::ActionsNoDecisions
+                    } else if self.filters.status == Status::Done {
+                        Key::ActionsNotDone
+                    } else {
+                        Key::ActionsNoMatches
+                    };
+                    page.child(
+                        div().flex_none().p(kit::SPACE_4).child(kit::empty_state(
+                            if none {
+                                "actions-empty-heading"
+                            } else if actions {
+                                "no-action-items"
+                            } else {
+                                "no-decisions"
+                            },
+                            t(title),
+                            text_line(
+                                "actions-empty-body",
+                                Role::Label,
+                                t(if none {
+                                    Key::ActionsEmptyBody
+                                } else {
+                                    Key::ActionsChangeFilters
+                                }),
+                            )
+                            .whitespace_normal(),
+                            none,
+                            none.then(|| {
+                                kit::design_button(
+                                    "actions-summary-settings",
+                                    t(Key::ActionsSummarySettings),
+                                    ActionStyle::default(),
+                                    cx,
+                                    Self::summary_settings,
+                                )
+                            }),
+                            none.then(|| {
+                                kit::design_button(
+                                    "actions-open-meetings",
+                                    t(Key::ActionsOpenMeetings),
+                                    ActionStyle::default(),
+                                    cx,
+                                    Self::open_meetings,
+                                )
+                            }),
+                            cx,
+                        )),
+                    )
                 })
+                .when(!empty, |page| {
+                    page.child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h(rems(12.))
+                            .min_w_0()
+                            .child(self.pane(self.pane, cx)),
+                    )
+                })
+                .when(actions && empty, |page| page.child(self.footer(cx)))
             });
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .justify_center()
-            .child(kit::ScrollArea::from_div(page).w_full().max_w(rems(72.)))
+        kit::ScrollArea::from_div(page).w_full()
     }
 }
 
-fn status_label(status: ActionStatus) -> &'static str {
-    match status {
-        ActionStatus::Open => "Open",
-        ActionStatus::Done => "Done",
-        ActionStatus::Dropped => "Dropped",
-    }
+fn status_label(status: ActionStatus, cx: &App) -> &'static str {
+    i18n::t(
+        match status {
+            ActionStatus::Open => Key::ActionsOpen,
+            ActionStatus::Done => Key::ActionsDone,
+            ActionStatus::Dropped => Key::ActionsDropped,
+        },
+        cx,
+    )
 }
 
 impl ActionsView {
     fn filters_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let meetings = self
-            .results
-            .as_ref()
-            .map(|r| r.catalog.meetings.clone())
-            .unwrap_or_default();
+        let t = |key| i18n::t(key, cx);
+        let catalog = self.results.as_ref().map(|r| &r.catalog);
+        let actions = self.pane == Pane::Actions;
+        let tabs = kit::tabs(
+            "actions-tabs",
+            t(Key::ActionsRegion),
+            [t(Key::NavActions).into(), t(Key::ActionsDecisions).into()],
+            self.pane.slot(),
+            cx.listener(|this, index: &usize, _, cx| {
+                this.pane = if *index == 0 {
+                    Pane::Actions
+                } else {
+                    Pane::Decisions
+                };
+                cx.notify();
+            }),
+            cx,
+        );
+        let filtered = self.filters
+            != Filters {
+                sort: self.filters.sort,
+                ..Default::default()
+            };
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .min_w_0()
+        };
         div()
             .id("actions-filters")
             .role(Role::Group)
-            .aria_label("Filter action items and decisions")
+            .aria_label(t(Key::ActionsFilterGroup))
             .flex_none()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap(kit::SPACE_2)
+            .px(kit::SPACE_4)
+            .py(kit::SPACE_2)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
-                div().w(rems(20.)).max_w_full().child(
-                    Input::new(&self.words)
-                        .prefix(icon(SEARCH).text_color(cx.theme().muted_foreground))
-                        .aria_label("Filter by words")
-                        .cleanable(true),
-                ),
+                row()
+                    .child(kit::focus_target(tabs))
+                    .child(div().flex_1())
+                    .child(
+                        div().w(rems(11.)).max_w_full().child(
+                            Input::new(&self.words)
+                                .prefix(icon(SEARCH).text_color(cx.theme().muted_foreground))
+                                .aria_label(t(Key::ActionsWords))
+                                .cleanable(true),
+                        ),
+                    )
+                    .when(actions, |bar| {
+                        bar.child(
+                            row()
+                                .child(metadata(
+                                    "actions-owner-label",
+                                    t(Key::ActionsOwner),
+                                    false,
+                                    cx,
+                                ))
+                                .child(FilterPicker {
+                                    id: "actions-owner-filter",
+                                    label: t(Key::ActionsOwner),
+                                    placeholder: t(Key::ActionsEveryone),
+                                    options: catalog.map(|c| c.owners.clone()).unwrap_or_default(),
+                                    selected: self
+                                        .filters
+                                        .owner
+                                        .as_ref()
+                                        .map_or("", PersonId::as_str)
+                                        .into(),
+                                    clearable: true,
+                                    disabled: false,
+                                    view: cx.weak_entity(),
+                                    choose: |this, value, cx| {
+                                        this.filters.owner = PersonId::parse(value).ok();
+                                        this.filter_changed(false, cx);
+                                    },
+                                }),
+                        )
+                        .child(
+                            row()
+                                .child(metadata(
+                                    "actions-sort-label",
+                                    t(Key::ActionsSort),
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div().w(rems(9.)).max_w_full().child(
+                                        Picker::new(
+                                            "actions-sort",
+                                            t(Key::ActionsSort),
+                                            vec![
+                                                OptionItem::new(
+                                                    Key::ActionsByDue.id(),
+                                                    t(Key::ActionsByDue),
+                                                ),
+                                                OptionItem::new(
+                                                    Key::ActionsByOwner.id(),
+                                                    t(Key::ActionsByOwner),
+                                                ),
+                                            ],
+                                            if self.filters.sort == Sort::Due {
+                                                Key::ActionsByDue.id()
+                                            } else {
+                                                Key::ActionsByOwner.id()
+                                            },
+                                            cx,
+                                            |this, value, _, cx| {
+                                                this.filters.sort =
+                                                    if value == Key::ActionsByOwner.id() {
+                                                        Sort::Owner
+                                                    } else {
+                                                        Sort::Due
+                                                    };
+                                                this.filter_changed(false, cx);
+                                            },
+                                        )
+                                        .compact()
+                                        .searchable(false),
+                                    ),
+                                ),
+                        )
+                    })
+                    .when(!actions, |bar| {
+                        bar.child(FilterPicker {
+                            id: "actions-topic-filter",
+                            label: t(Key::ActionsTopic),
+                            placeholder: t(Key::ActionsTopic),
+                            options: catalog.map(|c| c.topics.clone()).unwrap_or_default(),
+                            selected: self.filters.topic.clone().unwrap_or_default(),
+                            clearable: true,
+                            disabled: false,
+                            view: cx.weak_entity(),
+                            choose: |this, value, cx| {
+                                this.filters.topic = (!value.is_empty()).then(|| value.to_owned());
+                                this.filter_changed(false, cx);
+                            },
+                        })
+                    })
+                    .child(kit::design_button(
+                        "actions-more-filters",
+                        t(if self.advanced {
+                            Key::ActionsHideFilters
+                        } else {
+                            Key::ActionsFilters
+                        }),
+                        ActionStyle {
+                            size: ActionSize::Small,
+                            ..Default::default()
+                        },
+                        cx,
+                        |this, _, cx| {
+                            this.advanced = !this.advanced;
+                            cx.notify();
+                        },
+                    ))
+                    .when(filtered, |bar| {
+                        bar.child(caption_link(
+                            "actions-clear",
+                            t(Key::ActionsClear),
+                            false,
+                            cx,
+                            Self::clear,
+                        ))
+                    }),
             )
-            .child(FilterPicker {
-                id: "actions-meeting-filter",
-                label: "Meeting",
-                placeholder: "Meeting",
-                options: meetings,
-                selected: self
-                    .filters
-                    .meeting
-                    .as_ref()
-                    .map_or("", |id| id.as_str())
-                    .into(),
-                clearable: true,
-                view: cx.weak_entity(),
-                choose: |this, value, cx| {
-                    this.filters.meeting = broscribe_core::MeetingId::parse(value).ok();
-                    this.filter_changed(false, cx);
-                },
+            .when(self.advanced, |bar| {
+                bar.child(
+                    row()
+                        .child(FilterPicker {
+                            id: "actions-meeting-filter",
+                            label: t(Key::NavMeeting),
+                            placeholder: t(Key::NavMeeting),
+                            options: catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
+                            selected: self
+                                .filters
+                                .meeting
+                                .as_ref()
+                                .map_or("", |id| id.as_str())
+                                .into(),
+                            clearable: true,
+                            disabled: false,
+                            view: cx.weak_entity(),
+                            choose: |this, value, cx| {
+                                this.filters.meeting = broscribe_core::MeetingId::parse(value).ok();
+                                this.filter_changed(false, cx);
+                            },
+                        })
+                        .child(
+                            div()
+                                .id("actions-date-filter")
+                                .flex_none()
+                                .max_w_full()
+                                .child(self.dates.clone()),
+                        )
+                        .when(actions, |bar| {
+                            bar.child(
+                                Status::OPTIONS.into_iter().enumerate().fold(
+                                    kit::ChoiceGroup::new(
+                                        div().flex().flex_wrap().max_w_full(),
+                                        "actions-status-filter",
+                                        t(Key::ActionsStatus),
+                                    )
+                                    .segmented(),
+                                    |group, (index, (status, key))| {
+                                        group.option(kit::radio_option(
+                                            ("actions-status-choice", index),
+                                            t(key),
+                                            self.filters.status == status,
+                                            true,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.filters.status = status;
+                                                this.filter_changed(false, cx);
+                                            },
+                                        ))
+                                    },
+                                ),
+                            )
+                            .child(
+                                div().w(rems(13.)).max_w_full().child(
+                                    Picker::new(
+                                        "actions-due-filter",
+                                        t(Key::ActionsDue),
+                                        Due::OPTIONS
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, (_, key))| {
+                                                OptionItem::new(i.to_string(), t(*key))
+                                            })
+                                            .collect(),
+                                        (self.filters.due as usize).to_string(),
+                                        cx,
+                                        |this, value, _, cx| {
+                                            if let Some((due, _)) = value
+                                                .parse::<usize>()
+                                                .ok()
+                                                .and_then(|i| Due::OPTIONS.get(i))
+                                            {
+                                                this.filters.due = *due;
+                                                this.filter_changed(false, cx);
+                                            }
+                                        },
+                                    )
+                                    .compact()
+                                    .searchable(false),
+                                ),
+                            )
+                        }),
+                )
             })
-            // A named button, "Meeting date range, …", that opens the
-            // calendar (the toolkit's picker could not be named).
+    }
+
+    fn footer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let catalog = &self.results.as_ref().expect("loaded list").catalog;
+        let count = catalog.without_summary;
+        let copy = if count == 0 {
+            i18n::t(Key::ActionsFrom, cx).to_owned()
+        } else {
+            i18n::plural(PluralKey::ActionsFromMissing, count as u64, cx)
+        };
+        let sources = [
+            (catalog.manual_actions, PluralKey::ActionsSourceManual),
+            (catalog.summary_meetings, PluralKey::ActionsSourceSummaries),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, key)| i18n::plural(key, count as u64, cx))
+        .collect::<Vec<_>>()
+        .join(" · ");
+        div()
+            .px(kit::SPACE_4)
+            .py(kit::SPACE_4)
             .child(
                 div()
-                    .id("actions-date-filter")
-                    .flex_none()
-                    .max_w_full()
-                    .child(self.dates.clone()),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(kit::RADIUS_INSET)
+                    .p(kit::SPACE_3)
+                    .child(
+                        metadata("actions-from", copy, false, cx)
+                            .flex_1()
+                            .min_w_0()
+                            .flex_basis(rems(20.)),
+                    )
+                    .when(count > 0, |row| {
+                        row.child(kit::design_button(
+                            "actions-without-summary",
+                            i18n::t(Key::ActionsSeeMeetings, cx),
+                            ActionStyle {
+                                size: ActionSize::Small,
+                                ..Default::default()
+                            },
+                            cx,
+                            |this, _, cx| {
+                                this.state.update(cx, |_, cx| {
+                                    cx.emit(crate::state::AppEvent::MeetingsWithoutSummary)
+                                });
+                            },
+                        ))
+                    }),
             )
-            .when(self.filters != Filters::default(), |bar| {
-                bar.child(caption_link(
-                    "actions-clear",
-                    "Clear filters",
-                    false,
-                    cx,
-                    Self::clear,
-                ))
+            .when(!sources.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .pt(kit::SPACE_1)
+                        .child(metadata("actions-source", sources, false, cx))
+                        .child(caption_link(
+                            "actions-source-settings",
+                            i18n::t(Key::ActionsSummarySettings, cx),
+                            false,
+                            cx,
+                            Self::summary_settings,
+                        )),
+                )
             })
     }
 
@@ -199,84 +477,68 @@ impl ActionsView {
             .flex()
             .flex_col()
             .gap(kit::SPACE_1)
-            .when_some(self.results.as_ref(), |el, results| {
-                let catalog = &results.catalog;
-                el.when(!catalog.is_empty(), |el| {
-                    let sources = [
-                        (catalog.manual_actions, PluralKey::ActionsSourceManual),
-                        (catalog.summary_meetings, PluralKey::ActionsSourceSummaries),
-                    ]
-                    .into_iter()
-                    .filter(|(count, _)| *count > 0)
-                    .map(|(count, key)| i18n::plural(key, count as u64, cx))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(kit::SPACE_2)
-                            .child(metadata("actions-source", sources, false, cx))
-                            .child(caption_link(
-                                "actions-source-settings",
-                                i18n::t(Key::ActionsSummarySettings, cx),
-                                false,
-                                cx,
-                                Self::summary_settings,
-                            )),
-                    )
-                })
-            })
+            .px(kit::SPACE_4)
+            .py(kit::SPACE_1)
             .when(self.read.is_some(), |el| {
                 el.child(kit::notice_line(
                     "actions-loading",
                     StatusKind::Pending,
-                    "Loading action items and decisions…",
+                    i18n::t(Key::ActionsLoading, cx),
                     "",
                     None,
                     cx,
                 ))
             })
-            .when_some(self.read_error.as_deref(), |el, error| {
+            .when_some(self.read_error, |el, error| {
                 el.child(kit::notice_line(
                     "actions-read-error",
                     StatusKind::Failed,
-                    "Couldn't read action items and decisions",
-                    error,
+                    i18n::t(Key::ActionsReadFailed, cx),
+                    i18n::t(error, cx),
                     Some(
-                        kit::text_action("actions-retry", "Try again", cx, |this, _, cx| {
-                            this.read(true, false, cx);
-                        })
+                        kit::text_action(
+                            "actions-retry",
+                            i18n::t(Key::CommonTryAgain, cx),
+                            cx,
+                            |this, _, cx| this.read(true, false, cx),
+                        )
                         .into_any_element(),
                     ),
                     cx,
                 ))
             })
-            .when_some(self.outcome.as_ref(), |el, (kind, text)| {
+            .when_some(self.outcome, |el, (kind, key)| {
                 el.child(kit::notice_line(
                     "actions-write-status",
-                    *kind,
-                    text.clone(),
+                    kind,
+                    i18n::t(key, cx),
                     "",
                     self.undo_offer(cx).map(|offer| {
                         let generation = offer.generation;
-                        kit::text_action("actions-undo", "Undo", cx, move |this, window, cx| {
-                            this.undo_shown(generation, window, cx);
-                        })
-                        .accessibility_label(format!("Undo status change for {}", offer.edit.text))
+                        kit::text_action(
+                            "actions-undo",
+                            i18n::t(Key::ActionsUndo, cx),
+                            cx,
+                            move |this, window, cx| {
+                                this.undo_shown(generation, window, cx);
+                            },
+                        )
+                        .accessibility_label(i18n::fmt(
+                            Key::ActionsUndoNamed,
+                            &[("text", &offer.edit.text)],
+                            cx,
+                        ))
                         .into_any_element()
                     }),
                     cx,
                 ))
             })
     }
-
     fn pane(&self, pane: Pane, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let list_state = self.panes[pane.slot()].list.clone();
         let focus = &self.panes[pane.slot()].focus;
-        // Every row but a due-date heading holds Tab stops; Tab reaches the
+        // Every row but a group heading holds Tab stops; Tab reaches the
         // rows below the fold too.
         let tab_rows: std::rc::Rc<Vec<bool>> = std::rc::Rc::new(
             self.rows[pane.slot()]
@@ -284,15 +546,18 @@ impl ActionsView {
                 .map(|row| !matches!(row, Row::ActionGroup(_)))
                 .collect(),
         );
-        let (id, label, grow) = match pane {
-            Pane::Actions => ("actions-list", "Action item list", 1.35),
-            Pane::Decisions => ("decisions-list", "Decision list", 1.),
-            Pane::Combined => (
-                "actions-and-decisions-list",
-                "Action items and decisions",
-                1.,
-            ),
+        let id = match pane {
+            Pane::Actions => "actions-list",
+            Pane::Decisions => "decisions-list",
         };
+        let label = i18n::t(
+            if pane == Pane::Actions {
+                Key::ActionsList
+            } else {
+                Key::ActionsDecisionList
+            },
+            cx,
+        );
         let shortcuts = if pane == Pane::Decisions {
             "ArrowUp ArrowDown Home End Enter"
         } else {
@@ -314,7 +579,7 @@ impl ActionsView {
                 this.key(pane, event, window, cx);
             }))
             .flex_basis(rems(0.))
-            .flex_grow(grow)
+            .flex_grow(1.)
             .min_w_0()
             .min_h_0()
             .relative()
@@ -349,17 +614,16 @@ impl ActionsView {
             return div().into_any_element();
         };
         match *row {
-            Row::Actions => self.column_header(true, pane, cx).into_any_element(),
-            Row::Decisions => self.column_header(false, pane, cx).into_any_element(),
+            Row::Footer => self.footer(cx).into_any_element(),
             Row::ActionGroup(group) => {
                 let count = rows[index + 1..]
                     .iter()
                     .take_while(|row| matches!(row, Row::Action(_)))
                     .count();
-                let heading = heading(("action-due-heading", index), group.label())
+                let heading = heading(("action-group-heading", index), status_label(group, cx))
                     .text_role(TextRole::Label)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .aria_level(3);
+                    .aria_level(2);
                 #[cfg(test)]
                 let heading = heading.test_support();
                 div()
@@ -367,8 +631,9 @@ impl ActionsView {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::SPACE_2)
-                    .pt(kit::SPACE_1)
-                    .pb(kit::SPACE_2)
+                    .bg(brand(cx).surface_inset)
+                    .px(kit::SPACE_4)
+                    .py(kit::SPACE_2)
                     .child(heading)
                     .child(metadata(
                         ("action-group-count", index),
@@ -386,11 +651,14 @@ impl ActionsView {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::SPACE_2)
-                    .pb(kit::SPACE_2)
+                    .bg(brand(cx).surface_inset)
+                    .px(kit::SPACE_4)
+                    .py(kit::SPACE_2)
                     .child(
                         kit::text_action(
                             ("decision-meeting", item),
-                            data::meeting_title(decision.meeting_title.as_deref()).to_owned(),
+                            data::meeting_title(decision.meeting_title.as_deref(), self.locale)
+                                .to_owned(),
                             cx,
                             move |this, _, cx| {
                                 this.state.update(cx, |state, cx| {
@@ -402,7 +670,7 @@ impl ActionsView {
                     )
                     .child(metadata(
                         ("decision-meeting-date", item),
-                        local_date(&decision.started_at),
+                        local_date_in(self.locale, &decision.started_at),
                         false,
                         cx,
                     ))
@@ -424,9 +692,10 @@ impl ActionsView {
                             action.action_id
                         ),
                         format!(
-                            "Action item · {} · {}",
+                            "{} · {} · {}",
+                            i18n::t(Key::ActionsShort, cx),
                             action.text,
-                            status_label(action.status)
+                            status_label(action.status, cx)
                         ),
                     )
                 } else {
@@ -436,231 +705,113 @@ impl ActionsView {
                             "decision-row-{}-{}",
                             decision.meeting_id, decision.decision_id
                         ),
-                        format!("Decision · {}", decision.text),
+                        format!("{} · {}", i18n::t(Key::ActionsDecision, cx), decision.text),
                     )
                 };
-                let same_group_row = |other: &Row| {
-                    matches!(
-                        (row, other),
-                        (Row::Action(_), Row::Action(_)) | (Row::Decision(_), Row::Decision(_))
-                    )
-                };
-                let first = index == 0 || !same_group_row(&rows[index - 1]);
-                let last = rows.get(index + 1).is_none_or(|next| !same_group_row(next));
                 let border = cx.theme().border;
                 let row_bg = brand(cx).card;
-                // Consecutive virtual rows paint a single list frame. The first
-                // and last row supply the corners, and each row owns its top rule.
                 let base = kit::selected_row(div().id(id).bg(row_bg), selected, focused, cx)
                     .spoken(Role::ListItem, spoken)
                     .flex()
                     .flex_col()
                     .gap(kit::SPACE_HALF)
-                    .border_x_1()
-                    .border_t_1()
+                    .border_b_1()
                     .border_color(border)
-                    .when(first, |row| row.rounded_t(kit::RADIUS_INSET))
-                    .when(last, |row| row.rounded_b(kit::RADIUS_INSET).border_b_1())
                     .px(kit::SPACE_4)
-                    .py(kit::SPACE_3)
+                    .py(kit::SPACE_2)
                     .min_w_0()
                     .when(selected && focused, |row| row.aria_active_descendant());
                 #[cfg(test)]
                 let base = base.test_support();
                 let inset = if matches!(row, Row::Action(_)) {
-                    base.children(self.action_contents(item, pane, selected, cx))
+                    base.child(self.action_contents(item, pane, selected, cx))
                 } else {
                     base.children(self.decision_contents(item, pane, selected, cx))
                 };
-                div()
-                    .when(last, |group| group.pb(kit::SPACE_3))
-                    .child(inset)
-                    .into_any_element()
+                inset.into_any_element()
             }
         }
     }
 
-    fn column_header(&self, actions: bool, pane: Pane, cx: &Context<Self>) -> impl IntoElement {
-        let results = self.results.as_ref().expect("populated rows");
-        let (id, name, count, caption, empty) = if actions {
-            let count = results.actions.len();
-            let caption = match (
-                self.read.is_some() || self.read_error.is_some(),
-                self.filters.status,
-            ) {
-                (true, _) => count_words(count, "item"),
-                (false, Status::Open) => count_words(count, "open item"),
-                (false, Status::Done) => count_words(count, "done item"),
-                (false, Status::Dropped) => count_words(count, "dropped item"),
-                (false, Status::All) => format!(
-                    "{} · {} open",
-                    count_words(count, "item"),
-                    results
-                        .actions
-                        .iter()
-                        .filter(|item| item.status == ActionStatus::Open)
-                        .count(),
-                ),
-            };
-            (
-                "action-items-heading",
-                "Action items",
-                count,
-                caption,
-                if self.filters.status == Status::Done {
-                    "Nothing done yet"
-                } else {
-                    "No action items match"
-                },
-            )
-        } else {
-            let count = results.decisions.len();
-            (
-                "decisions-heading",
-                "Decisions",
-                count,
-                count_words(count, "decision"),
-                "No decisions match",
-            )
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_3)
-            .pb(kit::SPACE_3)
-            .child(
-                div()
-                    .id(id)
-                    .spoken(Role::Heading, format!("{name} ({count})"))
-                    .aria_level(2)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(div().text_role(TextRole::Subheading).child(name))
-                    .child(
-                        div()
-                            .text_role(TextRole::Caption)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(caption),
-                    ),
-            )
-            .child(if actions {
-                self.action_filters(cx).into_any_element()
-            } else {
-                FilterPicker {
-                    id: "actions-topic-filter",
-                    label: "Topic",
-                    placeholder: "Topic",
-                    options: results.catalog.topics.clone(),
-                    selected: self.filters.topic.clone().unwrap_or_default(),
-                    clearable: true,
-                    view: cx.weak_entity(),
-                    choose: |this, value, cx| {
-                        this.filters.topic = (!value.is_empty()).then(|| value.to_owned());
-                        this.filter_changed(false, cx);
+    fn options(&self, item: &ActionItem, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        let item = item.clone();
+        let name = i18n::fmt(Key::ActionsOptions, &[("text", &item.text)], cx);
+        let busy = self.write.is_some() || self.editor.is_some();
+        let id = format!(
+            "actions-options-{}-{}",
+            item.meeting_id.as_ref().map_or("", |m| m.as_str()),
+            item.action_id
+        );
+        kit::Button::new(id)
+            .icon(IconName::Ellipsis)
+            .ghost()
+            .small()
+            .tooltip(i18n::t(Key::ActionsOptionsLabel, cx))
+            .accessibility_label(name.clone())
+            .opens_menu(name, move |menu, _, cx| {
+                let edit = item.clone();
+                let editor = view.clone();
+                let drop = item.status != ActionStatus::Dropped;
+                let status = data::Edit::set(
+                    &item,
+                    if drop {
+                        ActionStatus::Dropped
+                    } else {
+                        ActionStatus::Open
                     },
-                }
-                .into_any_element()
-            })
-            .when(count == 0, |el| {
-                let id = if actions {
-                    "no-action-items"
-                } else {
-                    "no-decisions"
-                };
-                el.child(
-                    kit::desk_card(("actions-empty-section", usize::from(actions)), cx)
-                        .rounded(kit::RADIUS_INSET)
-                        .child(kit::empty_state(
-                            id,
-                            empty,
-                            text_line(
-                                ("actions-empty-section-body", usize::from(actions)),
-                                Role::Label,
-                                "Change or clear the filters to see more.",
-                            )
-                            .whitespace_normal(),
-                            false,
-                            None,
-                            None,
-                            cx,
-                        )),
-                )
-            })
-            .when(!actions && pane == Pane::Combined, |el| el.pt(kit::SPACE_1))
-    }
-
-    fn action_filters(&self, cx: &Context<Self>) -> impl IntoElement {
-        let owners = self
-            .results
-            .as_ref()
-            .expect("populated rows")
-            .catalog
-            .owners
-            .clone();
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(kit::SPACE_2)
-            .child(
-                Status::OPTIONS.into_iter().enumerate().fold(
-                    kit::ChoiceGroup::new(
-                        div().flex().flex_wrap().max_w_full(),
-                        "actions-status-filter",
-                        "Action item status",
-                    )
-                    .segmented(),
-                    |group, (index, (status, name))| {
-                        group.option(kit::radio_option(
-                            ("actions-status-choice", index),
-                            name,
-                            self.filters.status == status,
-                            true,
-                            cx,
-                            move |this, _, cx| {
-                                this.filters.status = status;
-                                this.filter_changed(false, cx);
+                );
+                let toggle = view.clone();
+                let menu = menu
+                    .item(
+                        kit::MenuItem::new(i18n::t(
+                            if item.source == ActionSource::Manual {
+                                Key::ActionsEdit
+                            } else {
+                                Key::ActionsEditDetails
                             },
+                            cx,
                         ))
-                    },
-                ),
-            )
-            .child(FilterPicker {
-                id: "actions-owner-filter",
-                label: "Owner",
-                placeholder: "Owner",
-                options: owners,
-                selected: self
-                    .filters
-                    .owner
-                    .as_ref()
-                    .map_or("", PersonId::as_str)
-                    .into(),
-                clearable: true,
-                view: cx.weak_entity(),
-                choose: |this, value, cx| {
-                    this.filters.owner = PersonId::parse(value).ok();
-                    this.filter_changed(false, cx);
-                },
+                        .disabled(busy)
+                        .on_click(move |window, cx| {
+                            let _ = editor.update(cx, |this, cx| {
+                                this.begin(Some(edit.clone()), None, window, cx)
+                            });
+                        }),
+                    )
+                    .item(
+                        kit::MenuItem::new(i18n::t(
+                            if drop {
+                                Key::ActionsDrop
+                            } else {
+                                Key::ActionsRestore
+                            },
+                            cx,
+                        ))
+                        .disabled(busy)
+                        .on_click(move |window, cx| {
+                            let _ = toggle.update(cx, |this, cx| {
+                                this.toggle_shown(status.clone(), Pane::Actions, window, cx)
+                            });
+                        }),
+                    );
+                if item.source == ActionSource::Manual {
+                    let delete = view.clone();
+                    let shown = item.clone();
+                    menu.separator().item(
+                        kit::MenuItem::new(i18n::t(Key::ActionsDelete, cx))
+                            .disabled(busy)
+                            .on_click(move |window, cx| {
+                                let _ = delete
+                                    .update(cx, |this, cx| this.confirm_delete(&shown, window, cx));
+                            }),
+                    )
+                } else {
+                    menu
+                }
             })
-            .child(FilterPicker {
-                id: "actions-due-filter",
-                label: "Due date",
-                placeholder: "Due",
-                options: DUE_OPTIONS.clone(),
-                selected: self.filters.due.label().into(),
-                clearable: false,
-                view: cx.weak_entity(),
-                choose: |this, value, cx| {
-                    this.filters.due = Due::OPTIONS
-                        .iter()
-                        .find(|(_, name)| *name == value)
-                        .map_or(Due::Any, |(due, _)| *due);
-                    this.filter_changed(false, cx);
-                },
-            })
+            .align_end()
+            .row_context_keys()
     }
 
     fn action_contents(
@@ -669,133 +820,130 @@ impl ActionsView {
         pane: Pane,
         selected: bool,
         cx: &Context<Self>,
-    ) -> [AnyElement; 2] {
+    ) -> impl IntoElement {
         let results = self.results.as_ref().expect("populated rows");
         let item = &results.actions[index];
-        let status = status_label(item.status);
-        let done = item.status == ActionStatus::Done;
         let edit = data::Edit::toggle(item);
-        let checkbox_edit = edit.clone();
+        let dropped = item.status == ActionStatus::Dropped;
+        let done = item.status == ActionStatus::Done;
         let checkbox = Checkbox::new(("action-item-done", index))
             .checked(done)
-            .disabled(self.write.is_some() || item.status == ActionStatus::Dropped)
-            .flex_none()
-            .accessibility_label(format!("Done: {}", item.text))
+            .disabled(self.write.is_some() || self.editor.is_some() || dropped)
+            .accessibility_label(i18n::fmt(
+                Key::ActionsDoneNamed,
+                &[("text", &item.text)],
+                cx,
+            ))
             .on_change(cx.listener(move |this, _, window, cx| {
-                this.toggle_shown(checkbox_edit.clone(), pane, window, cx)
+                this.toggle_shown(edit.clone(), pane, window, cx)
             }));
-        let title = div()
-            .flex()
-            .items_start()
-            .gap(kit::SPACE_2)
-            .min_w_0()
-            .child(checkbox)
-            .child(
-                text_line(("action-item-text", index), Role::Label, item.text.clone())
-                    .text_role(TextRole::Body)
-                    .flex_1()
-                    .whitespace_normal()
-                    .min_w_0()
-                    .when(done, |title| {
-                        title
-                            .line_through()
-                            .text_color(kit::row_metadata_colour(selected, cx))
-                    }),
-            );
-        let overdue = data::group(item, results.today) == Group::Overdue;
-        let due = item.due.map_or_else(
-            || "No due date".into(),
-            |date| {
-                let date = date.format("%-d %b %Y");
-                if overdue {
-                    format!("Overdue · was due {date}")
-                } else {
-                    format!("Due {date}")
-                }
-            },
-        );
-        let due_id = ("action-item-due", index);
-        let due = if overdue {
-            kit::selected_flag(due_id, FlagKind::Attention, due, selected, cx).into_any_element()
-        } else {
-            kit::state_badge(due_id, BadgeTone::Quiet, due, cx)
-                .when(selected, |badge| {
-                    badge.text_color(kit::row_metadata_colour(true, cx))
-                })
-                .into_any_element()
-        };
+        let overdue =
+            item.status == ActionStatus::Open && item.due.is_some_and(|date| date < results.today);
+        let due = item
+            .due
+            .map(|date| format::due_in(self.locale, date, results.today, overdue));
         let facts = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(kit::SPACE_2)
-            .gap_y(kit::SPACE_HALF)
-            .pl(kit::SPACE_4 + kit::SPACE_2)
             .min_w_0()
+            .max_w_full()
+            .gap(kit::SPACE_2)
+            .when(overdue, |row| {
+                row.child(kit::state_badge(
+                    ("action-item-overdue", index),
+                    BadgeTone::Failed,
+                    i18n::t(Key::ActionsOverdue, cx),
+                    cx,
+                ))
+            })
+            .when(dropped, |row| {
+                row.child(kit::state_badge(
+                    ("action-item-dropped", index),
+                    BadgeTone::Quiet,
+                    i18n::t(Key::ActionsDropped, cx),
+                    cx,
+                ))
+            })
+            .when(item.stale, |row| {
+                row.child(kit::state_badge(
+                    ("action-item-stale", index),
+                    BadgeTone::Suggested,
+                    i18n::t(Key::ActionsStale, cx),
+                    cx,
+                ))
+            })
+            .when(item.enrichment_stale, |row| {
+                row.child(metadata(
+                    ("action-item-summary-stale", index),
+                    i18n::t(Key::ActionsSummaryStale, cx),
+                    selected,
+                    cx,
+                ))
+            })
             .child(self.person(
                 ("action-item-owner", index),
                 item.owner_person_id.as_ref(),
                 item.owner.as_deref(),
-                "No owner",
+                i18n::t(Key::ActionsNoOwner, cx),
                 selected,
                 cx,
             ))
-            .child(due)
-            .child(kit::state_badge(
-                ("action-item-status", index),
-                if done {
-                    BadgeTone::Strong
-                } else {
-                    BadgeTone::Neutral
-                },
-                status,
-                cx,
-            ))
-            .when(item.stale, |facts| {
-                facts.child(metadata(
-                    ("action-item-stale", index),
-                    "Kept from an earlier summary",
+            .child(match due {
+                Some((shown, spoken)) => div()
+                    .id(("action-item-due", index))
+                    .spoken(Role::Label, spoken)
+                    .text_role(TextRole::Caption)
+                    .text_color(kit::row_metadata_colour(selected, cx))
+                    .child(shown),
+                None => metadata(
+                    ("action-item-due", index),
+                    i18n::t(Key::ActionsNoDue, cx),
                     selected,
                     cx,
-                ))
+                ),
             })
-            .when(item.enrichment_stale, |facts| {
-                facts.child(metadata(
-                    ("action-item-summary-stale", index),
-                    "Summary predates transcript changes",
-                    selected,
-                    cx,
-                ))
-            })
-            .when(
-                item.status == ActionStatus::Dropped && self.write.is_none(),
-                |facts| {
-                    facts.child(
-                        kit::text_action(
-                            ("action-item-restore", index),
-                            "Reopen",
-                            cx,
-                            move |this, window, cx| {
-                                this.toggle_shown(edit.clone(), pane, window, cx);
-                            },
-                        )
-                        .accessibility_label(format!("Reopen action: {}", item.text)),
-                    )
-                },
-            )
-            .when(item.meeting_id.is_some(), |facts| {
-                facts.child(self.source_link(
+            .when(item.meeting_id.is_some(), |row| {
+                row.child(div().max_w(rems(16.)).min_w_0().child(self.source_link(
                     Row::Action(index),
                     pane,
-                    data::meeting_title(item.meeting_title.as_deref()).to_owned(),
+                    data::meeting_title(item.meeting_title.as_deref(), self.locale).to_owned(),
                     None,
                     selected,
                     cx,
-                ))
+                )))
             });
-        [title.into_any_element(), facts.into_any_element()]
+        div()
+            .flex()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .min_w_0()
+            .child(kit::focus_target(checkbox))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        text_line(("action-item-text", index), Role::Label, item.text.clone())
+                            .text_role(TextRole::Body)
+                            .flex_1()
+                            .flex_basis(rems(14.))
+                            .min_w_0()
+                            .whitespace_normal()
+                            .when(done || dropped, |title| {
+                                title
+                                    .line_through()
+                                    .text_color(kit::row_metadata_colour(selected, cx))
+                            }),
+                    )
+                    .child(facts),
+            )
+            .child(kit::focus_target(self.options(item, cx)))
     }
-
     fn decision_contents(
         &self,
         index: usize,
@@ -809,14 +957,18 @@ impl ActionsView {
             .min_w_0()
             .whitespace_normal();
         let (source, spoken) = if decision.enrichment_stale {
-            ("Open meeting".into(), None)
+            (i18n::t(Key::ActionsOpenMeeting, cx).into(), None)
         } else {
             let time = format_clock(decision.at_s);
             (
-                format!("Decided at {time}"),
-                Some(format!(
-                    "Open the transcript at {}",
-                    crate::ui::format::spoken_position(decision.at_s)
+                i18n::fmt(Key::ActionsDecidedAt, &[("time", &time)], cx),
+                Some(i18n::fmt(
+                    Key::ActionsOpenTranscript,
+                    &[(
+                        "time",
+                        &format::spoken_position_in(self.locale, decision.at_s),
+                    )],
+                    cx,
                 )),
             )
         };
@@ -831,14 +983,14 @@ impl ActionsView {
                 ("decision-person", index),
                 decision.by_person_id.as_ref(),
                 decision.by.as_deref(),
-                "Speaker unknown",
+                i18n::t(Key::ActionsUnknown, cx),
                 selected,
                 cx,
             ))
             .child(metadata(
                 ("decision-topics", index),
                 if decision.topics.is_empty() {
-                    "No topic".into()
+                    i18n::t(Key::ActionsNoTopic, cx).into()
                 } else {
                     decision.topics.join(" · ")
                 },
@@ -848,7 +1000,7 @@ impl ActionsView {
             .when(decision.enrichment_stale, |facts| {
                 facts.child(metadata(
                     ("decision-stale", index),
-                    "Summary predates transcript changes",
+                    i18n::t(Key::ActionsSummaryStale, cx),
                     selected,
                     cx,
                 ))
@@ -879,7 +1031,11 @@ impl ActionsView {
                     hue: person.hue,
                 }
             };
-            let name = identity.accessible_name();
+            let name = if person.is_self {
+                i18n::t(Key::ActionsMe, cx).into()
+            } else {
+                identity.accessible_name()
+            };
             div()
                 .id(id)
                 .spoken(Role::Label, name.clone())
@@ -891,7 +1047,7 @@ impl ActionsView {
                 .text_role(TextRole::Caption)
                 .font_weight(FontWeight::MEDIUM)
                 .child(kit::profile_avatar(identity, AvatarSize::Sm, None, cx))
-                .child(div().min_w_0().whitespace_normal().child(name))
+                .tooltip(kit::title_tooltip(name))
                 .into_any_element()
         } else {
             metadata(id, label.unwrap_or(missing), selected, cx).into_any_element()
@@ -908,29 +1064,37 @@ impl ActionsView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let source = self.row_source(&row).expect("source link is on an item");
-        let (label, index) = match row {
-            Row::Action(i) => ("action-item-meeting", i),
-            Row::Decision(i) => ("decision-source", i),
+        let index = match row {
+            Row::Action(i) | Row::Decision(i) => i,
             _ => unreachable!(),
         };
         let open_name = (matches!(row, Row::Decision(_)) && spoken.is_none()).then(|| {
             let decision = &self.results.as_ref().expect("populated rows").decisions[index];
-            format!(
-                "Open meeting {}",
-                data::meeting_title(decision.meeting_title.as_deref())
+            i18n::fmt(
+                Key::ActionsOpenNamed,
+                &[(
+                    "meeting",
+                    data::meeting_title(decision.meeting_title.as_deref(), self.locale),
+                )],
+                cx,
             )
         });
-        caption_link((label, index), title, selected, cx, move |this, _, cx| {
-            this.open_source(source.clone(), pane, cx);
-        })
+        caption_link(
+            if matches!(row, Row::Action(_)) {
+                ("action-item-meeting", index)
+            } else {
+                ("decision-source", index)
+            },
+            title,
+            selected,
+            cx,
+            move |this, _, cx| {
+                this.open_source(source.clone(), pane, cx);
+            },
+        )
         .when_some(open_name, |link, name| link.accessibility_label(name))
         .when_some(spoken, |link, description| link.tooltip(description))
     }
-}
-
-fn count_words(count: usize, noun: &str) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{plural}")
 }
 
 fn caption_link(
