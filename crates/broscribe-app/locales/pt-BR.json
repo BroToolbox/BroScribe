@@ -1554,6 +1554,7 @@
   "people.edit.email_example": "nome@example.com",
   "people.edit.merged": "Este contato foi mesclado em outro lugar. Copie as alterações que quiser manter antes de fechar o formulário.",
   "people.list.as_speaker": "Como falante",
+  "people.state.forget_unavailable": "Este perfil mudou ou está indisponível. Cancele e confira o contato antes de tentar de novo.",
   "people.list.named_in": "Voz identificada em {meetings}",
   "people.state.reading_deleted": "A leitura de voz foi excluída.",
   "people.state.meeting_deleted": "A reunião foi excluída.",

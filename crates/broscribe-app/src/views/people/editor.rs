@@ -506,14 +506,12 @@ impl PeopleView {
     pub(super) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.as_ref().is_some_and(|editor| !editor.saving) {
             let adding = self.adding_person();
-            let merged = self.editor.as_ref().is_some_and(|editor| editor.merged);
-            self.editor = None;
             self.pending_selection = None;
-            if merged {
-                self.return_to_list(false, window, cx);
-                self.clear_selection(cx);
+            if self.editor.as_ref().is_some_and(|editor| editor.merged) {
+                self.show_list(false, window, cx);
                 return;
             }
+            self.editor = None;
             let focus = if adding {
                 self.single_detail = false;
                 self.add_focus.clone()

@@ -1106,6 +1106,14 @@ fn forgetting_keeps_voice_focus_and_selects_the_next_or_previous_person(cx: &mut
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     visual.simulate_resize(gpui::size(gpui::px(1150.), gpui::px(1040.)));
+    state.update(&mut visual, |state, cx| {
+        state.navigate(
+            Route::People {
+                person: Some(me.id.clone()),
+            },
+            cx,
+        );
+    });
     select(&people, &me, &mut visual);
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
@@ -1162,11 +1170,10 @@ fn forgetting_keeps_voice_focus_and_selects_the_next_or_previous_person(cx: &mut
         assert_eq!(view.selected.as_ref(), Some(&a.id));
         assert!(view.focus_handle.is_focused(window));
         assert!(view.record_after_forget);
+        assert_eq!(state.read(cx).route(), &Route::people());
     });
     assert!(lib.load_person(&me.id).is_err());
-    select(&people, &b, &mut visual);
-    visual
-        .update(|window, cx| people.update(cx, |view, cx| view.return_to_list(false, window, cx)));
+    people.update(&mut visual, |view, cx| view.highlight(b.id.clone(), cx));
     draw(&mut visual);
     visual.update(|window, cx| people.read(cx).focus_handle.clone().focus(window, cx));
     draw(&mut visual);
@@ -1184,6 +1191,12 @@ fn forgetting_keeps_voice_focus_and_selects_the_next_or_previous_person(cx: &mut
         lib.load_person(&b.id).is_ok(),
         "The shortcut only opens the alert"
     );
+    // A background refresh must keep a list-only confirmation usable.
+    visual.run_until_parked();
+    draw(&mut visual);
+    people.update(&mut visual, |view, cx| view.reload(cx));
+    visual.run_until_parked();
+    draw(&mut visual);
     click(&mut visual, "forget-confirm-yes", Role::Button);
     visual.update(|window, cx| {
         let view = people.read(cx);

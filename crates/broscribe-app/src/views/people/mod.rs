@@ -2246,8 +2246,12 @@ impl PeopleView {
         // An open editor keeps its own baseline, so the detail reloads too:
         // that is how changes made elsewhere meanwhile are noticed.
         if self.selected.is_some()
-            && (self.single_detail || self.single_forward || self.list_action_on_load.is_some())
+            && (self.single_detail
+                || self.single_forward
+                || self.list_action_on_load.is_some()
+                || self.confirm.is_some())
             && !self.adding_person()
+            && !self.forgetting_selected()
         {
             self.load_detail(cx);
         } else {
@@ -2345,6 +2349,14 @@ impl PeopleView {
                 cx.notify();
                 return;
             }
+        }
+        self.show_list(search, window, cx);
+    }
+
+    fn show_list(&mut self, search: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A merged profile only survives while its editor is open for copying.
+        if self.editor.as_ref().is_some_and(|editor| editor.merged) {
+            self.clear_selection(cx);
         }
         self.playback.stop(&self.state, cx);
         if self.single_detail {
@@ -2565,11 +2577,7 @@ impl PeopleView {
                 Self::finish_exit(action, cx);
             }
             AfterDiscard::List { search } if discard => {
-                if self.editor.as_ref().is_some_and(|editor| editor.merged) {
-                    self.clear_selection(cx);
-                }
-                self.editor = None;
-                self.return_to_list(search, window, cx);
+                self.show_list(search, window, cx);
             }
             AfterDiscard::Select(person, open_detail) if discard => {
                 self.editor = None;
@@ -2911,11 +2919,7 @@ impl PeopleView {
                     self.message_kind = StatusKind::Attention;
                     self.message = Some(i18n::t(Key::PeopleStateDeletedElsewhere, cx).into());
                 }
-                self.state.update(cx, |state, cx| {
-                    if matches!(state.route(), Route::People { person: Some(current) } if current == id) {
-                        state.navigate(Route::people(), cx);
-                    }
-                });
+                self.leave_deleted_profile(id, cx);
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading a person");
@@ -2923,6 +2927,14 @@ impl PeopleView {
             }
         }
         cx.notify();
+    }
+
+    fn leave_deleted_profile(&self, id: &PersonId, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            if matches!(state.route(), Route::People { person: Some(current) } if current == id) {
+                state.navigate(Route::people(), cx);
+            }
+        });
     }
 
     // ---- voice samples and kept identifications ----
@@ -3367,15 +3379,35 @@ impl PeopleView {
                 let view = model.upgrade()?;
                 let view = view.read(cx);
                 let pending = view.forgetting.contains(&target_on_draw);
-                let mut spec = spec.clone();
-                spec.action_enabled = !pending && view.selected.as_ref() == Some(&target_on_draw);
+                let detail = view.forget_target(&target_on_draw, kind);
+                let mut spec = detail
+                    .map_or_else(|| spec.clone(), |detail| view.forget_spec(kind, detail, cx));
+                spec.action_enabled = !pending && detail.is_some();
                 spec.cancel_enabled = !pending;
-                spec.status = pending.then(|| {
-                    (
+                spec.status = if pending {
+                    Some((
                         kit::confirm_line("forget-pending", i18n::t(Key::PeopleStateRemoving, cx)),
                         kit::StatusKind::Pending,
-                    )
-                });
+                    ))
+                } else if view.detail_loading && view.selected.as_ref() == Some(&target_on_draw) {
+                    Some((
+                        kit::confirm_line(
+                            "forget-loading",
+                            i18n::t(Key::PeopleListPersonLoading, cx),
+                        ),
+                        kit::StatusKind::Pending,
+                    ))
+                } else if detail.is_none() {
+                    Some((
+                        kit::confirm_line(
+                            "forget-unavailable",
+                            i18n::t(Key::PeopleStateForgetUnavailable, cx),
+                        ),
+                        kit::StatusKind::Attention,
+                    ))
+                } else {
+                    None
+                };
                 Some(spec)
             },
             move |_, cx| {
@@ -3394,28 +3426,43 @@ impl PeopleView {
             },
             move |window, cx| {
                 let _ = view.update(cx, |view, cx| {
-                    if view.selected.as_ref() == Some(&target) && view.confirm == Some(kind) {
-                        view.confirm_forget(opener.clone(), window, cx);
-                    }
+                    view.confirm_forget(&target, kind, opener.clone(), window, cx);
                 });
                 false
             },
         );
     }
 
-    fn confirm_forget(&mut self, opener: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(kind), Some(detail)) = (self.confirm, &self.detail) else {
+    fn forget_target(&self, id: &PersonId, kind: ForgetKind) -> Option<&PersonDetail> {
+        self.detail.as_ref().filter(|detail| {
+            self.confirm == Some(kind)
+                && self.selected.as_ref() == Some(id)
+                && detail.person.id == *id
+                && !self.detail_loading
+                && self.detail_error.is_none()
+                && !self.merge_blocks_selected()
+        })
+    }
+
+    fn confirm_forget(
+        &mut self,
+        target: &PersonId,
+        kind: ForgetKind,
+        opener: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.forget_target(target, kind) else {
             return;
         };
-        if self.forgetting.contains(&detail.person.id) {
+        let id = detail.person.id.clone();
+        let name = display_name(&detail.person);
+        let is_self = detail.person.is_self;
+        if !self.forgetting.insert(id.clone()) {
             return;
         }
         // The sample may be this person's enrollment file.
         self.playback.stop(&self.state, cx);
-        let id = detail.person.id.clone();
-        self.forgetting.insert(id.clone());
-        let name = display_name(&detail.person);
-        let is_self = detail.person.is_self;
         let lib = self.state.read(cx).library().clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let locale = i18n::locale(cx);
@@ -3519,6 +3566,7 @@ impl PeopleView {
                 if still_shown {
                     self.clear_selection(cx);
                     self.single_detail = false;
+                    self.leave_deleted_profile(person, cx);
                     if let Some(&index) = previous_position.and_then(|position| {
                         self.visible_rows
                             .get(position)
@@ -3547,6 +3595,10 @@ impl PeopleView {
                 }
                 state.refresh_review_count(cx);
             });
+        } else if still_shown && self.detail.is_none() {
+            // A library change can invalidate the profile during the write.
+            // A failed request must leave a usable profile behind.
+            self.reload(cx);
         }
         if message_kind == StatusKind::Attention {
             self.state

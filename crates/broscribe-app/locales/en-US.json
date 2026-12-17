@@ -1710,6 +1710,7 @@
   "people.edit.email_example": "name@example.com",
   "people.edit.merged": "This contact was merged elsewhere. Copy any changes you want to keep before closing the editor.",
   "people.list.as_speaker": "As speaker",
+  "people.state.forget_unavailable": "This profile changed or is unavailable. Cancel and check the contact before trying again.",
   "people.list.named_in": "Named in {meetings}",
   "people.state.reading_deleted": "The voice reading was deleted.",
   "people.state.meeting_deleted": "The meeting was deleted.",
