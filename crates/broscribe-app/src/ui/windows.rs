@@ -106,29 +106,20 @@ pub fn px_size((width, height): (f32, f32)) -> Size<Pixels> {
 #[cfg(test)]
 pub(crate) const STARTUP_TITLE: &str = "BroScribe can't start";
 
-pub(crate) fn title_for_in(locale: Locale, host: HostPlatform, location: &str) -> String {
+/// Add the app name to ordinary window titles outside macOS. A user-saved
+/// meeting title can be identical to any of the built-in messages.
+pub(crate) fn title_for(host: HostPlatform, location: &str) -> String {
     match host {
         HostPlatform::MacOs => location.into(),
-        _ if location == i18n::t_in(locale, Key::WindowStartupTitle) => location.into(),
         _ => format!("{location} - BroScribe"),
     }
 }
 
-#[cfg(test)]
-pub(crate) fn title_for(host: HostPlatform, location: &str) -> String {
-    title_for_in(Locale::EnUs, host, location)
-}
-
-pub(crate) fn title_in(locale: Locale, location: &str) -> String {
-    title_for_in(
-        locale,
+pub(crate) fn title(location: &str) -> String {
+    title_for(
         broscribe_platform_native::NativePlatform::host_platform(),
         location,
     )
-}
-
-pub(crate) fn title(location: &str) -> String {
-    title_in(Locale::EnUs, location)
 }
 
 pub(crate) fn maintenance_title_in(locale: Locale, host: HostPlatform) -> &'static str {
@@ -338,14 +329,12 @@ fn confirm_quit_with(
                     match select(stop, Box::pin(timeout)).await {
                         Either::Left((Ok(_), _)) => Ok(true),
                         Either::Left((Err(error), _))
-                            if error.code == "stale_session"
+                            if error.code == broscribe_core::lifecycle::STALE_SESSION
                                 && cx.update(|cx| daemon.read(cx).panel.recording.is_none()) =>
                         {
                             Ok(true)
                         }
-                        Either::Left((Err(error), _)) => Err(Some(cx.update(|cx| {
-                            crate::daemon::agent_error_text_in(i18n::locale(cx), &error)
-                        }))),
+                        Either::Left((Err(error), _)) => Err(Some(error)),
                         Either::Right(_) => {
                             tracing::warn!(
                                 method = "record.stop",
@@ -377,7 +366,6 @@ fn confirm_quit_with(
                         let _ = main.update(cx, |root, _, cx| {
                             super::MainWindow::show_quit_stop_failed_notice(
                                 root.view().clone(),
-                                cause.is_none(),
                                 cause,
                                 cx,
                             );
@@ -635,7 +623,12 @@ mod tests {
             "expected an in-window alert dialog named {heading:?} with the full explanation"
         );
         assert!(tree.nodes.iter().any(|node| node.name == detail));
-        for label in ["Cancel", "Stop and save, then quit", keep] {
+        let locale = visual.update(|_, cx| i18n::locale(cx));
+        for label in [
+            i18n::t_in(locale, Key::CommonCancel),
+            i18n::t_in(locale, Key::QuitStopAndSave),
+            keep,
+        ] {
             assert!(
                 tree.nodes
                     .iter()
@@ -710,10 +703,7 @@ mod tests {
                 if self.accept.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(serde_json::json!({"stopped": true}));
                 }
-                Err(IpcError::new(
-                    "stale_session",
-                    "A different recording is active",
-                ))
+                Err(broscribe_core::lifecycle::stale_session("s-synthetic-two").into())
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -791,12 +781,21 @@ mod tests {
             "“Synthetic orbit review” is still recording. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again.",
             "Quit and keep recording",
         );
+        visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
+        visual.run_until_parked();
+        assert_recording_quit_dialog(
+            &mut visual,
+            "Manter gravando após sair do BroScribe?",
+            "“Synthetic orbit review” ainda está gravando. Se você sair, a gravação continuará, mas o BroScribe não a mostrará até você abrir o BroScribe novamente.",
+            "Sair e manter gravando",
+        );
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
         assert!(!pending.get());
         assert_eq!(exits.get(), 1);
         assert!(agent.calls.lock().unwrap().is_empty());
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
 
         let mut paused = recording.clone();
         paused.status = RecordingStatus::Paused;
@@ -847,8 +846,16 @@ mod tests {
         let tree = visual.update(super::super::a11y_tree::draw_and_read);
         assert_eq!(
             tree.nodes[tree.find("command-notice")].name,
-            "Couldn't stop and save the recording. A different recording is active. Check Recording controls before trying again."
+            "Couldn't stop and save the recording. That recording has ended or was replaced, so nothing was changed. Check Recording controls before trying again."
         );
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        visual.run_until_parked();
+        let tree = visual.update(super::super::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.nodes[tree.find("command-notice")].name,
+            "Impossible d’arrêter et d’enregistrer la capture. Cet enregistrement est terminé ou a été remplacé. Rien n’a été modifié. Vérifiez les contrôles d’enregistrement avant de réessayer."
+        );
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
         assert!(!pending.get());
 
@@ -971,23 +978,12 @@ mod tests {
     #[test]
     fn localized_window_titles_match_locale_and_host() {
         for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
-            let startup = i18n::t_in(locale, Key::WindowStartupTitle);
-            assert_eq!(title_for_in(locale, HostPlatform::Linux, startup), startup);
-            assert_eq!(
-                title_for_in(locale, HostPlatform::Windows, startup),
-                startup
-            );
-            assert_eq!(title_for_in(locale, HostPlatform::MacOs, startup), startup);
-
-            let maintenance = maintenance_title_in(locale, HostPlatform::Linux);
-            assert_eq!(
-                title_for_in(locale, HostPlatform::Linux, maintenance),
-                format!("{maintenance} - BroScribe")
-            );
-            assert_eq!(
-                title_for_in(locale, HostPlatform::MacOs, maintenance),
-                maintenance
-            );
+            // This exact text could also be the title of a saved meeting.
+            let name = i18n::t_in(locale, Key::WindowStartupTitle);
+            for host in [HostPlatform::Linux, HostPlatform::Windows] {
+                assert_eq!(title_for(host, name), format!("{name} - BroScribe"));
+            }
+            assert_eq!(title_for(HostPlatform::MacOs, name), name);
         }
         assert_eq!(
             maintenance_title_in(Locale::EnUs, HostPlatform::MacOs),

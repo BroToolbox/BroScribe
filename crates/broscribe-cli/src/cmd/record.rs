@@ -570,6 +570,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: RecordCmd) -> Result<()> {
                     Error::Internal("BroScribe Agent returned invalid pending notifications".into())
                 })?;
             prompts.retain(NotificationRequest::is_recording_prompt);
+            for prompt in &mut prompts {
+                prompt.notice = None;
+            }
             return super::daemon::emit(ctx, json!({"prompts": prompts}));
         }
         RecordCmd::Answer { id, action } => Call::NotificationAction {

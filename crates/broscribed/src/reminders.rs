@@ -18,8 +18,8 @@ use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_core::config::{Config, LONG_RECORDING_S, NotificationsSettings};
 use broscribe_integrations::CalendarEvent;
 use broscribe_ipc::{
-    Event, IpcError, NotificationButton, NotificationRequest, RecordStartParams, RecordingStatus,
-    SessionStatus,
+    Event, IpcError, NoticeKind, NotificationButton, NotificationRequest, RecordStartParams,
+    RecordingStatus, SessionStatus,
 };
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -349,24 +349,28 @@ fn calendar_notice(
     settings: &NotificationsSettings,
     now: DateTime<Utc>,
 ) -> NotificationRequest {
-    let what = match reminder
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| settings.show_meeting_title && !title.is_empty())
-    {
+    let title = broscribe_ipc::recording_words::visible_meeting_title(
+        reminder.title.as_deref(),
+        settings.show_meeting_title,
+    );
+    let what = match title {
         Some(title) => format!("“{title}”"),
         None => "A calendar meeting".to_owned(),
     };
-    let when = match (reminder.start - now).num_minutes() {
-        minutes if minutes >= 1 && lead > 0 => format!(
-            "starts in {minutes} min",
-            minutes = minutes.min(i64::from(lead))
-        ),
-        _ => "is starting".to_owned(),
+    let minutes = (reminder.start - now)
+        .num_minutes()
+        .clamp(0, i64::from(lead)) as u8;
+    let when = match minutes {
+        0 => "is starting".to_owned(),
+        _ => format!("starts in {minutes} min"),
     };
     let place = app_name.map_or_else(String::new, |app| format!(" in {app}"));
     NotificationRequest {
+        notice: Some(NoticeKind::CalendarReminder {
+            title: title.map(str::to_owned),
+            app: app_name.map(str::to_owned),
+            minutes,
+        }),
         id: format!(
             "{CALENDAR_REMINDER_PREFIX}{}|{}",
             reminder.event_id,
@@ -480,6 +484,7 @@ fn long_recording_due(status: &SessionStatus) -> bool {
 fn long_recording_notice(session: &str) -> NotificationRequest {
     NotificationRequest {
         id: format!("recording-long-{session}"),
+        notice: Some(NoticeKind::LongRecording),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Still Recording",
             "Still recording",
@@ -559,6 +564,10 @@ pub(crate) fn disk_low_notice(
 ) -> NotificationRequest {
     NotificationRequest {
         id: format!("disk-low-{session}-{crossing}"),
+        notice: Some(NoticeKind::DiskLow {
+            free_bytes,
+            headroom_s: broscribe_core::display_units::estimated_seconds(headroom_s),
+        }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Disk Space Is Low",
             "Disk space is low",
@@ -657,6 +666,7 @@ fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_cor
 fn voices_notice(today: NaiveDate, count: usize) -> NotificationRequest {
     NotificationRequest {
         id: format!("voices-waiting-{today}"),
+        notice: Some(NoticeKind::VoicesWaiting { count }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Voices Waiting",
             "Voices waiting",
@@ -673,6 +683,7 @@ fn voices_notice(today: NaiveDate, count: usize) -> NotificationRequest {
 fn actions_notice(today: NaiveDate, count: usize) -> NotificationRequest {
     NotificationRequest {
         id: format!("actions-due-{today}"),
+        notice: Some(NoticeKind::ActionsDue { count }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Actions Due Today",
             "Actions due today",
@@ -756,10 +767,26 @@ mod tests {
             "“Synthetic secret sync” starts in 5 min in Zoom."
         );
         assert!(!shown.is_recording_prompt());
+        assert_eq!(
+            shown.notice,
+            Some(NoticeKind::CalendarReminder {
+                title: reminder.title.clone(),
+                app: Some("Zoom".into()),
+                minutes: 5,
+            })
+        );
         assert!(shown.actions.iter().any(|button| button.id == "record"));
         settings.show_meeting_title = false;
         let hidden = calendar_notice(&reminder, 0, None, &settings, at(10, 0, 0));
         assert_eq!(hidden.body, "A calendar meeting is starting.");
+        assert_eq!(
+            hidden.notice,
+            Some(NoticeKind::CalendarReminder {
+                title: None,
+                app: None,
+                minutes: 0
+            })
+        );
         assert!(!format!("{hidden:?}").contains("secret"));
         let mut rescheduled = reminder;
         rescheduled.start += TimeDelta::minutes(5);

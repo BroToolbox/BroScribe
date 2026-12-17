@@ -718,6 +718,7 @@ impl broscribed::integrations::IntegrationMaintenance for Accounts {
     fn keep_alive(&self) -> std::result::Result<Vec<NotificationRequest>, IpcError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(vec![NotificationRequest {
+            notice: None,
             id: "integration-reauth-google".into(),
             title: "Sign-in required".into(),
             body: "Synthetic account needs sign-in".into(),

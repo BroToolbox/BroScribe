@@ -875,8 +875,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "ui/windows.rs",
         &[
-            "title_for_in",
-            "title_in",
+            "title_for",
+            "title",
             "maintenance_title_in",
             "QuitPromptKind::build_spec",
             "quit_dialog",
@@ -893,8 +893,26 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::Items(
+        "views/panel/view/render.rs",
+        &["RecordingPanel::notification_card"],
+    ),
+    LocalizedScope::Items(
+        "notify/words.rs",
+        &[
+            "configure",
+            "heading",
+            "agent_words",
+            "hide_title",
+            "localize_notice",
+            "quoted",
+            "prompt_subject",
+            "stop_reason_key",
+        ],
+    ),
+    LocalizedScope::Items(
         "notify.rs",
         &[
+            "AppNotice::request_in",
             "FinalMeetingUnavailableReason::key",
             "NotificationHost::post_menu_refusal",
             "NotificationHost::main_window_closed",
@@ -996,6 +1014,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "DockRecording::items",
             "install_dock_menu",
             "StatusPresentation::new",
+            "sync_taskbar",
             "unavailable_command",
             "SelectionTarget::retired_reason",
             "apply_context_selection",
@@ -1021,6 +1040,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "ui.rs",
         &[
+            "fixed_window_options",
+            "sync_window_title",
             "TrayNoticeKind::key",
             "CommandNotice::render_texts",
             "MainWindow::new",
@@ -1218,6 +1239,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/today/render/library.rs",
         &[
+            "TodayView::prompt_rows",
             "TodayView::actions",
             "TodayView::action_row",
             "TodayView::due_today",
@@ -1297,6 +1319,59 @@ fn no_hardcoded_ui_strings_in_localized_views() {
         "Hardcoded UI strings or unresolved items in localized sources:\n{}",
         findings.join("\n")
     );
+}
+
+/// Agent notices keep an English fallback for older clients. Every current
+/// producer must also supply the operands needed by localized clients.
+#[test]
+fn agent_notices_include_display_data() {
+    #[derive(Default)]
+    struct Notices(usize);
+    impl<'ast> Visit<'ast> for Notices {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if !test_only(&item.attrs) {
+                visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if !test_only(&item.attrs) {
+                visit::visit_item_fn(self, item);
+            }
+        }
+        fn visit_expr_struct(&mut self, request: &'ast syn::ExprStruct) {
+            if request
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "NotificationRequest")
+            {
+                self.0 += 1;
+                let data = request
+                    .fields
+                    .iter()
+                    .find(|f| matches!(&f.member, syn::Member::Named(name) if name == "notice"));
+                assert!(
+                    data.is_some_and(|f| matches!(&f.expr,Expr::Call(call)
+                    if matches!(call.func.as_ref(),Expr::Path(p) if p.path.is_ident("Some")))),
+                    "agent notice at line {} needs a typed display payload",
+                    request.brace_token.span.open().start().line
+                );
+            }
+            visit::visit_expr_struct(self, request);
+        }
+    }
+    let mut notices = Notices::default();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../broscribed/src");
+    for (name, source) in super::rust_sources(&src) {
+        if !source.contains("NotificationRequest") {
+            continue;
+        }
+        let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if !test_only(&file.attrs) {
+            notices.visit_file(&file);
+        }
+    }
+    assert!(notices.0 > 0);
 }
 
 #[test]
@@ -1528,6 +1603,7 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                     &[("language", Locale::PtBr.autonym())],
                     cx,
                 );
+                let _menu = i18n::fmt_menu(MenuKey::NotifyUpdateAvailableTitle, true, &[("version", version)], cx);
                 let _sep = format!("{} · {}", 1, 2);
                 let _sep_named = format!("{a} · {b}");
                 let mut buf = String::new();
@@ -1632,6 +1708,7 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 let _bad_win = "Window";
                 let _bad_body = dialog.scroll_text_body("ok-body", "Hardcoded region", None, buf);
                 let _bad_i18n_val = i18n::fmt(Key::SettingsAppLanguageSystem, &[("language", "Hardcoded arg")], cx);
+                let _bad_menu_arg = i18n::fmt_menu(MenuKey::NotifyUpdateAvailableTitle, true, &[("version", "Hardcoded version")], cx);
                 let _bad_sw = switch_setting("ok-1", "ok-2", "Hardcoded switch", ("ok-note", "Hardcoded note"));
                 let _bad_macro = some_unknown_macro!("Hardcoded in unknown macro");
                 let _bad_set_value = input.set_value("Hardcoded input text");
@@ -1762,8 +1839,9 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
         "missing scroll_text_body name finding: {bad:?}"
     );
     assert!(
-        bad.iter().any(|f| f.contains("Hardcoded arg")),
-        "missing fmt arg value finding: {bad:?}"
+        bad.iter().any(|f| f.contains("Hardcoded arg"))
+            && bad.iter().any(|f| f.contains("Hardcoded version")),
+        "missing translated argument value finding: {bad:?}"
     );
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded switch")),
@@ -2634,7 +2712,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
         // Only the patterns are protocol values. Check guards and bodies.
-        if self.app_wide || expr_is_keystroke_key(&expr.expr) || expr_is_error_code(&expr.expr) {
+        if self.app_wide
+            || expr_is_keystroke_key(&expr.expr)
+            || expr_is_error_code(&expr.expr)
+            || (self.path == "notify/words.rs"
+                && matches!(expr.expr.as_ref(), Expr::Path(p) if p.path.is_ident("code")))
+        {
             self.visit_expr(&expr.expr);
             for arm in &expr.arms {
                 if self.app_wide && test_only(&arm.attrs) {
@@ -2837,7 +2920,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         if let Some(slice_idx) = match last.as_deref() {
             Some("fmt") => Some(1usize),
-            Some("fmt_in" | "fmt_plural") => Some(2usize),
+            Some("fmt_in" | "fmt_menu" | "fmt_plural") => Some(2usize),
             Some("fmt_plural_in") => Some(3usize),
             _ => None,
         } {
@@ -2876,7 +2959,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     }
                     "views/today/render/library.rs" => matches!(
                         last.as_deref(),
-                        Some("notice_line" | "desk_card" | "row" | "body" | "caption")
+                        Some("need" | "notice_line" | "desk_card" | "row" | "body" | "caption")
                     ),
                     _ => false,
                 }

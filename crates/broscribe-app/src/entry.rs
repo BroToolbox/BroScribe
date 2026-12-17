@@ -1064,6 +1064,18 @@ fn launched(
     })
     .detach();
 
+    // A paused recording may not produce a new state event when the
+    // language changes. Refresh both windows' taskbar descriptions now.
+    cx.observe_global::<crate::i18n::ActiveLocale>({
+        let shell = shell.clone();
+        move |cx| {
+            if let Some(shell) = shell.borrow().as_ref() {
+                shell.sync_taskbar(cx);
+            }
+        }
+    })
+    .detach();
+
     // State events drive opening once per session. Closing the panel leaves
     // capture and its daemon subscription alive; later meter ticks don't reopen it.
     let mut session: Option<String> = None;

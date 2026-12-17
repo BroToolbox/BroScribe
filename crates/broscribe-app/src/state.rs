@@ -32,8 +32,8 @@ use gpui::{
 };
 
 use crate::generation::{
-    GenerationSubmission, GenerationWatcher, JobRead, NotificationSink, Outcome, WatchedJob,
-    finished_outcome_in, generation_recovery_in, notification_in, read_job,
+    GenerationFailure, GenerationNotice, GenerationSubmission, GenerationWatcher, JobRead,
+    NotificationSink, Outcome, WatchedJob, finished_result, read_job,
 };
 use crate::i18n;
 use crate::jobs::activity::{ActivityFeed, ActivityProvider};
@@ -1027,7 +1027,12 @@ impl AppState {
                 != config.thresholds(&config.profile.speaker_embedding);
         let retention_changed = self.config.retention != config.retention;
         let language_changed = self.config.app.language != config.app.language;
+        let hide_titles = self.config.notifications.show_meeting_title
+            && !config.notifications.show_meeting_title;
         self.config = config;
+        if hide_titles && let Some(host) = self.notifications() {
+            host.update(cx, |host, cx| host.hide_meeting_titles(cx));
+        }
         let new_profile = self.config.profile.clone();
         if old_profile != new_profile {
             self.model_catalog.update(cx, |catalog, cx| {
@@ -2320,7 +2325,6 @@ impl AppState {
     /// unless the user is looking at that meeting (checked now, at delivery).
     fn apply_generation_reads(&mut self, reads: Vec<GenerationRead>, cx: &mut Context<Self>) {
         self.generation.checking = false;
-        let locale = crate::i18n::locale(cx);
         for (job, run, read, title) in reads {
             let Some(watched) = self.generation.get(&job, run) else {
                 continue;
@@ -2334,11 +2338,12 @@ impl AppState {
                     continue;
                 }
                 // The stored error in words, never as stored (WRT-04).
-                Ok(JobRead::Failed(error)) => Outcome::Failed(generation_recovery_in(
-                    locale,
-                    error.as_deref().unwrap_or_default(),
-                    watched.target.kind(),
-                )),
+                Ok(JobRead::Failed(error)) => {
+                    Outcome::Failed(Some(GenerationFailure::from_stored(
+                        error.as_deref().unwrap_or_default(),
+                        watched.target.kind(),
+                    )))
+                }
                 Ok(JobRead::Finished(created)) => {
                     let failures: Vec<_> = self
                         .jobs
@@ -2350,13 +2355,12 @@ impl AppState {
                         .last()
                         .filter(|_| failures.len() > watched.failures_before)
                         .map(|f| {
-                            generation_recovery_in(
-                                locale,
+                            GenerationFailure::from_stored(
                                 f.message.as_deref().unwrap_or_default(),
                                 watched.target.kind(),
                             )
                         });
-                    finished_outcome_in(locale, &watched.target, watched.baseline, created, failure)
+                    finished_result(watched.baseline, created, || failure)
                 }
                 Err(e) => {
                     tracing::warn!(code = e.code(), "reading a generation job");
@@ -2375,9 +2379,13 @@ impl AppState {
                 continue;
             }
             if let Some(sink) = self.generation.sink() {
-                let show_title = settings.show_meeting_title;
                 sink(
-                    notification_in(locale, &watched, title.as_deref(), &outcome, show_title),
+                    GenerationNotice {
+                        watched,
+                        title: title
+                            .filter(|t| settings.show_meeting_title && !t.trim().is_empty()),
+                        outcome,
+                    },
                     &settings,
                     cx,
                 );

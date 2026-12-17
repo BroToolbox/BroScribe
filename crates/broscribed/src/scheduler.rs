@@ -9,7 +9,9 @@ use broscribe_core::{
     },
     schema,
 };
-use broscribe_ipc::{Event, JobProgress, NotificationRequest, StoppedRecordingState, WorkerLine};
+use broscribe_ipc::{
+    Event, JobProgress, NoticeKind, NotificationRequest, StoppedRecordingState, WorkerLine,
+};
 use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -926,16 +928,21 @@ fn ready_notification(
     library: &Path,
     show_title: bool,
 ) -> NotificationRequest {
-    let title = broscribe_ipc::recording_words::meeting_title(
-        meeting.title.as_deref().filter(|_| show_title),
-    );
-    let body = match speakers_needing_name(meeting) {
-        0 => format!("Every speaker in “{title}” has a name."),
-        1 => format!("1 speaker in “{title}” needs a name."),
-        n => format!("{n} speakers in “{title}” need a name."),
+    use broscribe_ipc::recording_words::{UNTITLED_MEETING, visible_meeting_title};
+    let title = visible_meeting_title(meeting.title.as_deref(), show_title);
+    let name = title.unwrap_or(UNTITLED_MEETING);
+    let speakers = speakers_needing_name(meeting);
+    let body = match speakers {
+        0 => format!("Every speaker in “{name}” has a name."),
+        1 => format!("1 speaker in “{name}” needs a name."),
+        n => format!("{n} speakers in “{name}” need a name."),
     };
     NotificationRequest {
         id: NotificationRequest::final_transcript_id(data, library, &meeting.id),
+        notice: Some(NoticeKind::FinalTranscript {
+            title: title.map(str::to_owned),
+            speakers,
+        }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Final Transcript Ready",
             "Final transcript ready",
@@ -1475,7 +1482,24 @@ mod tests {
         let meeting = meeting_with(Some("Synthetic secret sync"), &[unnamed]);
         let notice = ready_notification(&meeting, Path::new("data"), Path::new("library"), false);
         assert_eq!(notice.body, "1 speaker in “Untitled meeting” needs a name.");
+        assert_eq!(
+            notice.notice,
+            Some(NoticeKind::FinalTranscript {
+                title: None,
+                speakers: 1
+            })
+        );
         assert!(!format!("{notice:?}").contains("secret"));
+        let literal = meeting_with(Some("Untitled meeting"), &[unnamed]);
+        let named = ready_notification(&literal, Path::new("data"), Path::new("library"), true);
+        assert_eq!(named.body, notice.body);
+        assert_eq!(
+            named.notice,
+            Some(NoticeKind::FinalTranscript {
+                title: literal.title,
+                speakers: 1
+            })
+        );
     }
 
     /// A merged group is one speaker in the meeting: it counts once, by its

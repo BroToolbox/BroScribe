@@ -37,17 +37,17 @@ use broscribe_core::schema;
 use broscribe_core::{Error, Library, MeetingId};
 use broscribe_ipc::protocol::{DiscardReceipt, RecordingMark, RecordingMarkKind};
 use broscribe_ipc::recording_words::{
-    RECORDING_SAVE_FAILED, interrupted_stop, meeting_title, recording_save_conflict,
-    stop_reason_text, transcription_cause,
+    DETECTION_SUFFIX, RECORDING_SAVE_FAILED, UNTITLED_MEETING, interrupted_stop,
+    recording_save_conflict, stop_notice, transcription_cause, visible_meeting_title,
 };
 use broscribe_ipc::{
     AgentBuild, AgentPing, AutoStopApp, Call, CaptureAccess, CaptureEngine, CaptureEvents,
     CaptureNotice, CaptureOutputs, CaptureWarning, DaemonState, Event, IndexState, IpcError,
-    JobsState, JournalIssue, JournalResolution, NotificationButton, NotificationRequest,
-    OrphanRecovery, PROTOCOL_VERSION, ParticipantAction, PreviewState, RecordAutoStopParams,
-    RecordJobInput, RecordStartParams, RecordingState, RecordingStatus, Request, RequestState,
-    Response, SAVED_RECORDINGS_MAX, SavedRecording, SessionConfig, SessionHandle, StoppedRecording,
-    StoppedRecordingState, StoppedSession, SystemCalendarAction,
+    JobsState, JournalIssue, JournalResolution, NoticeKind, NotificationButton,
+    NotificationRequest, OrphanRecovery, PROTOCOL_VERSION, ParticipantAction, PreviewState,
+    RecordAutoStopParams, RecordJobInput, RecordStartParams, RecordingState, RecordingStatus,
+    Request, RequestState, Response, SAVED_RECORDINGS_MAX, SavedRecording, SessionConfig,
+    SessionHandle, StoppedRecording, StoppedRecordingState, StoppedSession, SystemCalendarAction,
 };
 use broscribe_platform::CalendarProvider;
 use chrono::{DateTime, FixedOffset};
@@ -4121,25 +4121,33 @@ pub(crate) fn set_stopped_states(
         let mut notices = Vec::with_capacity(failures.len());
         for (session, capture_title, error) in failures {
             let error = error.as_deref();
-            let shown = published_titles
+            let title = published_titles
                 .get(&session)
-                .map_or(capture_title.as_deref(), |t| t.as_deref())
-                .filter(|_| show_title);
+                .map_or(capture_title.as_deref(), |t| t.as_deref());
+            let shown = visible_meeting_title(title, show_title);
             let notice = |title: Option<&str>| {
-                let title = meeting_title(title);
-                let (heading, body) = if let Some((prefix, instruction)) =
+                let name = title.unwrap_or(UNTITLED_MEETING);
+                let title = title.map(str::to_owned);
+                let (heading, body, notice) = if let Some((prefix, instruction)) =
                     final_save_recovery(error)
                 {
                     (
                         FINAL_SAVE_FAILED,
-                        format!("“{title}” · {prefix} {instruction}"),
+                        format!("“{name}” · {prefix} {instruction}"),
+                        NoticeKind::FinalSaveFailed {
+                            title,
+                            prefix: prefix.into(),
+                            recovery: instruction.into(),
+                        },
                     )
                 } else if let Some(cause) = recording_save_conflict(error) {
                     (
                         RECORDING_SAVE_FAILED,
-                        format!(
-                            "BroScribe couldn't save “{title}”. {cause} The recording is kept."
-                        ),
+                        format!("BroScribe couldn't save “{name}”. {cause} The recording is kept."),
+                        NoticeKind::SaveConflict {
+                            title,
+                            cause: cause.into(),
+                        },
                     )
                 } else {
                     let heading = if broscribe_platform_native::NativePlatform::host_platform()
@@ -4149,17 +4157,22 @@ pub(crate) fn set_stopped_states(
                     } else {
                         "Couldn't transcribe"
                     };
-                    let cause = transcription_cause(error)
-                        .map_or(String::new(), |cause| format!(" {cause}"));
+                    let cause = transcription_cause(error);
+                    let detail = cause.map_or(String::new(), |cause| format!(" {cause}"));
                     (
                         heading,
                         format!(
-                            "BroScribe couldn't transcribe “{title}”.{cause} The recording is kept."
+                            "BroScribe couldn't transcribe “{name}”.{detail} The recording is kept."
                         ),
+                        NoticeKind::TranscriptionFailed {
+                            title,
+                            cause: cause.map(str::to_owned),
+                        },
                     )
                 };
                 NotificationRequest {
                     id: format!("failed-{session}"),
+                    notice: Some(notice),
                     title: heading.into(),
                     body,
                     actions: Vec::new(),
@@ -4522,13 +4535,15 @@ impl CaptureEvents for DaemonEvents {
                     // The code stays in the log above; the notice says it in
                     // words. No action and no meeting: a state snapshot never
                     // withdraws it (design §4, Automation).
+                    let (code, body) = stop_notice(&reason);
                     s.notify(NotificationRequest {
                         id: notice_id,
+                        notice: Some(NoticeKind::RecordingStopped { code: code.into() }),
                         title: broscribe_platform_native::NativePlatform::notification_title(
                             "Recording Stopped",
                             "Recording stopped",
                         ),
-                        body: stop_reason_text(&reason).into(),
+                        body: body.into(),
                         actions: Vec::new(),
                         meeting_id: None,
                     });
@@ -5035,6 +5050,7 @@ pub(crate) fn meeting_app_name(s: &Shared, params: &RecordStartParams) -> Option
 fn automatic_stop_failed_notice(session: &str) -> NotificationRequest {
     NotificationRequest {
         id: format!("auto-stop-failed-{session}"),
+        notice: Some(NoticeKind::AutoStopFailed),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Recording Needs Attention",
             "Recording needs attention",
@@ -5049,6 +5065,9 @@ fn automatic_stop_failed_notice(session: &str) -> NotificationRequest {
 fn answered_start_ended(app: Option<&str>) -> NotificationRequest {
     NotificationRequest {
         id: format!("autorecord-ended-{:08x}", rand::random::<u32>()),
+        notice: Some(NoticeKind::CallEnded {
+            app: app.map(str::to_owned),
+        }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Recording Didn't Start",
             "Recording didn't start",
@@ -5063,9 +5082,9 @@ fn answered_start_ended(app: Option<&str>) -> NotificationRequest {
 }
 
 fn auto_record_failed(app: Option<&str>, error: &IpcError) -> NotificationRequest {
-    let cause = broscribe_ipc::recording_words::start_refusal(error, false).map_or_else(
-        || "Try starting the recording again.".into(),
-        |(cause, _)| cause,
+    let (code, cause) = broscribe_ipc::recording_words::start_refusal(error, false).map_or_else(
+        || (String::new(), "Try starting the recording again.".into()),
+        |(cause, _)| (error.code.clone(), cause),
     );
     let call = match app {
         Some(app) => format!("A {app} call"),
@@ -5073,6 +5092,10 @@ fn auto_record_failed(app: Option<&str>, error: &IpcError) -> NotificationReques
     };
     NotificationRequest {
         id: format!("autorecord-failed-{:08x}", rand::random::<u32>()),
+        notice: Some(NoticeKind::AutoRecordFailed {
+            app: app.map(str::to_owned),
+            code,
+        }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Couldn't Start Recording",
             "Couldn't start recording",
@@ -6717,25 +6740,23 @@ fn ask_notification(
     app_name: Option<&str>,
     show_title: bool,
 ) -> NotificationRequest {
-    let what = match (
-        params
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|title| show_title && !title.is_empty()),
-        app_name,
-    ) {
+    let title = visible_meeting_title(params.title.as_deref(), show_title);
+    let what = match (title, app_name) {
         (Some(title), Some(app)) => format!("“{title}” in {app}"),
         (Some(title), None) => format!("“{title}”"),
         (None, app) => app.unwrap_or("A meeting").to_owned(),
     };
     NotificationRequest {
         id: id.to_owned(),
+        notice: Some(NoticeKind::MeetingDetected {
+            title: title.map(str::to_owned),
+            app: app_name.map(str::to_owned),
+        }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Meeting Detected",
             "Meeting detected",
         ),
-        body: format!("{what} is using the microphone."),
+        body: format!("{what}{DETECTION_SUFFIX}"),
         actions: vec![
             NotificationButton {
                 id: "record".into(),
@@ -6754,6 +6775,7 @@ fn ask_notification(
 pub(crate) mod tests {
     use super::*;
     use broscribe_core::queue::JobState;
+    use broscribe_ipc::recording_words::stop_reason_text;
     use broscribe_ipc::{ChunkCutoff, RecordingStatus, SessionStatus, StoppedSession};
     use broscribe_platform::{DeviceDetails, DeviceInfo};
 
@@ -6806,6 +6828,7 @@ pub(crate) mod tests {
             );
             d.shared.notify(NotificationRequest {
                 id: format!("synthetic-saved-{i}"),
+                notice: None,
                 title: "Recording saved".into(),
                 body: "Synthetic meeting".into(),
                 actions: Vec::new(),
@@ -6905,6 +6928,13 @@ pub(crate) mod tests {
         let ask = ask_notification("ask-synthetic", &detected(), Some("Zoom"), true);
         let hidden = ask_notification("ask-synthetic", &detected(), Some("Zoom"), false);
         assert_eq!(hidden.body, "Zoom is using the microphone.");
+        assert_eq!(
+            hidden.notice,
+            Some(NoticeKind::MeetingDetected {
+                title: None,
+                app: Some("Zoom".into())
+            })
+        );
         let native = broscribe_platform_native::NativePlatform::notification_title;
         assert_eq!(ask.title, native("Meeting Detected", "Meeting detected"));
         assert_eq!(
@@ -6920,6 +6950,13 @@ pub(crate) mod tests {
         assert_eq!(untitled.body, "Zoom is using the microphone.");
 
         let disk = crate::reminders::disk_low_notice("synthetic", 1, 1_200_000_000, 2400.);
+        assert_eq!(
+            disk.notice,
+            Some(NoticeKind::DiskLow {
+                free_bytes: 1_200_000_000,
+                headroom_s: 2400
+            })
+        );
         assert_eq!(disk.title, native("Disk Space Is Low", "Disk space is low"));
         assert_eq!(
             disk.body,
@@ -7874,6 +7911,7 @@ pub(crate) mod tests {
             expires_at: now + valid,
         };
         let notice = |id: &str| NotificationRequest {
+            notice: None,
             id: id.into(),
             title: "Meeting starting".into(),
             body: "A calendar meeting is starting.".into(),
@@ -12246,6 +12284,7 @@ pub(crate) mod tests {
         ];
         for reason in unknowns {
             assert_eq!(stop_reason_text(reason), unknown, "{reason:?}");
+            assert_eq!(stop_notice(reason).0, "");
         }
         let reasons = STOP_SENTENCES.iter().map(|(reason, _)| *reason);
         for reason in reasons.chain(unknowns) {
@@ -12364,6 +12403,12 @@ pub(crate) mod tests {
                 )
             );
             assert_eq!(notice.body, sentence);
+            assert_eq!(
+                notice.notice,
+                Some(NoticeKind::RecordingStopped {
+                    code: stop_code(reason).into()
+                })
+            );
             assert!(!notice.body.contains(stop_code(reason)), "{notice:?}");
             assert!(notice.id.starts_with("stopped-"), "{notice:?}");
             assert!(notice.actions.is_empty() && notice.meeting_id.is_none());
@@ -12728,6 +12773,13 @@ pub(crate) mod tests {
                 .unwrap();
             let expected_title = published_title.unwrap_or("Capture title");
             assert_eq!(notice.title, "Couldn't save recording");
+            assert_eq!(
+                notice.notice,
+                Some(NoticeKind::SaveConflict {
+                    title: Some(expected_title.into()),
+                    cause: cause.into(),
+                })
+            );
             assert_eq!(
                 notice.body,
                 format!(
@@ -14021,6 +14073,7 @@ pub(crate) mod tests {
             for i in 0..40 {
                 shared_a.notify(NotificationRequest {
                     id: format!("failed-synthetic-{i}"),
+                    notice: None,
                     title: "Synthetic failure".into(),
                     body: "Test".into(),
                     actions: Vec::new(),

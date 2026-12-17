@@ -9,7 +9,7 @@ use broscribe_integrations::{
     AccountState, AccountStatus, CalendarCache, IntegrationId, IntegrationStatus, Integrations,
     IntegrationsConfig, PublicError, SyncRow, upcoming::CalendarCacheSource,
 };
-use broscribe_ipc::{IpcError, NotificationRequest, SystemCalendarAction};
+use broscribe_ipc::{IpcError, NoticeKind, NotificationRequest, SystemCalendarAction};
 use broscribe_platform::{BrowserLauncher, CalendarProvider, SecretStore, SystemCalendar};
 use std::{
     collections::BTreeMap,
@@ -278,6 +278,10 @@ fn is_permanent_denial_target_outcome(
 
 fn sign_in_notice(request: broscribe_integrations::ReauthNotification) -> NotificationRequest {
     NotificationRequest {
+        notice: Some(NoticeKind::SignIn {
+            provider: request.integration.provider_name().into(),
+            account: request.account.is_some(),
+        }),
         body: request.message,
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Sign-In Required",
@@ -4235,6 +4239,7 @@ mod tests {
             remote_ref('b').account_id
         );
         daemon.shared.notify(NotificationRequest {
+            notice: None,
             id: notification_id.clone(),
             title: "Sign-in required".into(),
             body: "Synthetic account".into(),
@@ -4320,6 +4325,26 @@ mod tests {
         };
         assert_eq!(notice.title, title);
         assert_eq!(notice.body, "Sign in to Google to keep calendar sync.");
+        assert_eq!(
+            notice.notice,
+            Some(NoticeKind::SignIn {
+                provider: "Google".into(),
+                account: false
+            })
+        );
+
+        let account = sign_in_notice(broscribe_integrations::ReauthNotification {
+            integration: IntegrationId::MicrosoftGraph,
+            message: "Sign in to restore this Microsoft account's access.".into(),
+            account: Some(remote_ref('a')),
+        });
+        assert_eq!(
+            account.notice,
+            Some(NoticeKind::SignIn {
+                provider: "Microsoft".into(),
+                account: true
+            })
+        );
     }
 
     /// An explicit Google sync through the agent says that Google needs sign-in, with the

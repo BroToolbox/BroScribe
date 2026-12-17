@@ -208,8 +208,9 @@ fn lifecycle_status(ctx: &mut Ctx<'_>) -> Result<()> {
     };
     let agent = ping(&mut client)?;
     let state = if agent.mode == broscribe_core::maintenance::Mode::Normal {
-        let value = client.call(Call::Status).map_err(call_error)?;
+        let mut value = client.call(Call::Status).map_err(call_error)?;
         check_mcp_library(ctx.request_library.as_deref(), &value)?;
+        omit_notification_display_data(&mut value);
         Some(value)
     } else {
         None
@@ -787,6 +788,19 @@ pub(crate) fn subscribe(
     client.subscribe().map_err(call_error)
 }
 
+/// Keep desktop translation operands out of the public CLI and MCP schemas.
+/// Leave all other fields intact, including ones from a newer agent.
+fn omit_notification_display_data(state: &mut Value) {
+    if let Some(notices) = state
+        .get_mut("pending_notifications")
+        .and_then(Value::as_array_mut)
+    {
+        for notice in notices.iter_mut().filter_map(Value::as_object_mut) {
+            notice.remove("notice");
+        }
+    }
+}
+
 pub(crate) fn watch_event(event: &broscribe_ipc::Event) -> Result<Option<Value>> {
     use broscribe_ipc::Event;
     if matches!(
@@ -799,7 +813,17 @@ pub(crate) fn watch_event(event: &broscribe_ipc::Event) -> Result<Option<Value>>
             | Event::NotificationDismissed { .. }
             | Event::Lagged { .. }
     ) {
-        return crate::to_value(event).map(Some);
+        let mut value = crate::to_value(event)?;
+        match event {
+            Event::State(_) => omit_notification_display_data(&mut value),
+            Event::Notification(_) => {
+                if let Some(notice) = value.as_object_mut() {
+                    notice.remove("notice");
+                }
+            }
+            _ => {}
+        }
+        return Ok(Some(value));
     }
     Ok(None)
 }

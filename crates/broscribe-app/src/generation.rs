@@ -186,35 +186,57 @@ pub fn generation_cause_in(locale: Locale, stored: &str) -> String {
 /// Classify the original queue/worker message before translation. The same
 /// stale-transcript marker needs different advice for each kind of job.
 pub(crate) fn generation_recovery_in(locale: Locale, stored: &str, kind: ActivityKind) -> String {
-    let stored = stored.trim();
-    let key = match stored.strip_suffix(" (stale_transcript)").unwrap_or(stored) {
-        "" => return String::new(),
-        broscribe_core::publication::TRANSCRIPT_CHANGED => match kind {
-            ActivityKind::Template => Key::FeedbackGenerationTemplateChanged,
-            ActivityKind::Translation => Key::FeedbackCauseTranslationChanged,
-            _ => Key::FeedbackCauseTranscriptChanged,
-        },
-        broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED => {
-            Key::FeedbackCauseTranslationChanged
-        }
-        "interrupted" => Key::FeedbackGenerationInterrupted,
-        "worker crashed" | "worker exited without completing the job" => {
-            Key::FeedbackGenerationWorkerCrashed
-        }
-        "worker exhausted its attempts" => Key::FeedbackGenerationExhausted,
-        broscribe_core::queue::REVOKED => Key::FeedbackGenerationDeleted,
-        _ if stored.ends_with(" was interrupted; nothing was saved") => {
-            Key::FeedbackGenerationNothingSaved
-        }
-        _ => match crate::jobs::stored_error(stored) {
-            Some(Error::Inference(_) | Error::Schema(_) | Error::Decode(_)) => {
-                Key::FeedbackGenerationAiUnusable
+    GenerationFailure::from_stored(stored, kind).words_in(locale)
+}
+
+/// Keep the classified failure, not a localized sentence, until a banner
+/// or a retained fallback is drawn.
+pub(crate) enum GenerationFailure {
+    Empty,
+    Label(Key),
+    Core(Box<Error>),
+}
+
+impl GenerationFailure {
+    pub(crate) fn from_stored(stored: &str, kind: ActivityKind) -> Self {
+        let stored = stored.trim();
+        let key = match stored.strip_suffix(" (stale_transcript)").unwrap_or(stored) {
+            "" => return Self::Empty,
+            broscribe_core::publication::TRANSCRIPT_CHANGED => match kind {
+                ActivityKind::Template => Key::FeedbackGenerationTemplateChanged,
+                ActivityKind::Translation => Key::FeedbackCauseTranslationChanged,
+                _ => Key::FeedbackCauseTranscriptChanged,
+            },
+            broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED => {
+                Key::FeedbackCauseTranslationChanged
             }
-            Some(error) => return crate::jobs::core_user_text_in(locale, &error),
-            None => Key::FeedbackGenerationUnknown,
-        },
-    };
-    i18n::t_in(locale, key).to_owned()
+            "interrupted" => Key::FeedbackGenerationInterrupted,
+            "worker crashed" | "worker exited without completing the job" => {
+                Key::FeedbackGenerationWorkerCrashed
+            }
+            "worker exhausted its attempts" => Key::FeedbackGenerationExhausted,
+            broscribe_core::queue::REVOKED => Key::FeedbackGenerationDeleted,
+            _ if stored.ends_with(" was interrupted; nothing was saved") => {
+                Key::FeedbackGenerationNothingSaved
+            }
+            _ => match crate::jobs::stored_error(stored) {
+                Some(Error::Inference(_) | Error::Schema(_) | Error::Decode(_)) => {
+                    Key::FeedbackGenerationAiUnusable
+                }
+                Some(error) => return Self::Core(Box::new(error)),
+                None => Key::FeedbackGenerationUnknown,
+            },
+        };
+        Self::Label(key)
+    }
+
+    fn words_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Label(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Core(error) => crate::jobs::core_user_text_in(locale, error),
+        }
+    }
 }
 
 pub(crate) fn generation_recovery(cause: &str, kind: ActivityKind) -> &str {
@@ -231,10 +253,10 @@ pub(crate) fn generation_recovery(cause: &str, kind: ActivityKind) -> &str {
 
 /// How a finished generation ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
+pub enum Outcome<T = String> {
     Ready,
     /// Why it failed, the cause of the view's failure line.
-    Failed(String),
+    Failed(T),
 }
 
 /// A finished (done or removed) job: ready when the result's `created_at`
@@ -246,19 +268,19 @@ pub fn finished_outcome(
     created: Option<DateTime<FixedOffset>>,
     failure: Option<String>,
 ) -> Outcome {
-    finished_outcome_in(Locale::EnUs, target, baseline, created, failure)
+    finished_result(baseline, created, || {
+        failure.unwrap_or_else(|| missing_result_in(Locale::EnUs, target))
+    })
 }
 
-pub(crate) fn finished_outcome_in(
-    locale: Locale,
-    target: &GenerationTarget,
+pub(crate) fn finished_result<T>(
     baseline: Option<DateTime<FixedOffset>>,
     created: Option<DateTime<FixedOffset>>,
-    failure: Option<String>,
-) -> Outcome {
+    failure: impl FnOnce() -> T,
+) -> Outcome<T> {
     match created {
         Some(created) if Some(created) != baseline => Outcome::Ready,
-        _ => Outcome::Failed(failure.unwrap_or_else(|| missing_result_in(locale, target))),
+        _ => Outcome::Failed(failure()),
     }
 }
 
@@ -386,6 +408,7 @@ pub(crate) fn notification_in(
         }
     };
     NotificationRequest {
+        notice: None,
         id,
         title: broscribe_platform_native::NativePlatform::notification_title(
             i18n::t_in(locale, mac_title),
@@ -401,7 +424,28 @@ pub(crate) fn notification_in(
 /// ([`crate::notify::NotificationHost::generation_sink`] in the app; a
 /// recorder in tests). It runs inside an `AppState` update, so it gets the
 /// saved `[notifications]` switches instead of reading `AppState` again.
-pub type NotificationSink = Rc<dyn Fn(NotificationRequest, &NotificationsSettings, &mut App)>;
+pub type NotificationSink = Rc<dyn Fn(GenerationNotice, &NotificationsSettings, &mut App)>;
+
+/// A missing result and a failed run have different recovery advice. A
+/// hidden meeting title is discarded before crossing into the notice host.
+pub struct GenerationNotice {
+    pub(crate) watched: WatchedJob,
+    pub(crate) title: Option<String>,
+    pub(crate) outcome: Outcome<Option<GenerationFailure>>,
+}
+
+impl GenerationNotice {
+    pub fn request_in(&self, locale: Locale) -> NotificationRequest {
+        let outcome = match &self.outcome {
+            Outcome::Ready => Outcome::Ready,
+            Outcome::Failed(Some(cause)) => Outcome::Failed(cause.words_in(locale)),
+            Outcome::Failed(None) => {
+                Outcome::Failed(missing_result_in(locale, &self.watched.target))
+            }
+        };
+        notification_in(locale, &self.watched, self.title.as_deref(), &outcome, true)
+    }
+}
 
 /// The jobs the user started and not finished yet.
 #[derive(Default)]
@@ -669,8 +713,10 @@ mod tests {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _, _| {
-                posted.borrow_mut().push(request)
+            st.set_generation_sink(Rc::new(move |notice, _, cx| {
+                posted
+                    .borrow_mut()
+                    .push(notice.request_in(crate::i18n::locale(cx)))
             }))
         });
         let got = run_summary(1, true, &app, &lib, &s, &posted, cx);
@@ -708,8 +754,7 @@ mod tests {
         let (app, lib, s) =
             fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
-        *notifier.delivery.lock().unwrap() =
-            Some(broscribe_platform::system::NotificationDelivery::Delivered);
+        use broscribe_platform::system::NotificationDelivery;
         let host = cx.update(|cx| {
             let daemon = crate::daemon::DaemonClient::detached(std::sync::Arc::new(NoCalls), cx);
             crate::notify::NotificationHost::attach(
@@ -720,20 +765,69 @@ mod tests {
             )
         });
         host.update(cx, |host, _| host.follow_meeting_focus(&app));
-        app.update(cx, |st, cx| {
-            let mut config = st.config().clone();
-            config.notifications.sound = false;
-            config.notifications.show_meeting_title = false;
-            st.set_config(config, cx);
+        app.update(cx, |st, _| {
             st.attach_notifications(&host);
             st.set_generation_sink(crate::notify::NotificationHost::generation_sink(&host));
         });
         let unused: Posted = Rc::default();
-        assert!(run_summary(1, false, &app, &lib, &s, &unused, cx).is_empty());
-        let posted = notifier.actions.lock().unwrap().clone();
-        assert_eq!(posted.len(), 1, "{posted:?}");
-        assert!(posted[0].id.starts_with("generation-"));
-        assert!(!posted[0].sound, "the switches came with the request");
+        let title = lib.load_meeting(&s.meeting).unwrap().title.unwrap();
+        for (run, delivery) in [
+            (1, NotificationDelivery::Denied),
+            (2, NotificationDelivery::Pending),
+        ] {
+            *notifier.delivery.lock().unwrap() = Some(delivery);
+            app.update(cx, |st, cx| {
+                let mut config = st.config().clone();
+                config.notifications.sound = false;
+                config.notifications.show_meeting_title = true;
+                st.set_config(config, cx);
+            });
+            assert!(run_summary(run, false, &app, &lib, &s, &unused, cx).is_empty());
+            let posted = notifier.actions.lock().unwrap().last().unwrap().clone();
+            assert!(posted.id.starts_with("generation-"));
+            assert!(!posted.sound, "the switches came with the request");
+            assert!(posted.body.contains(&title));
+            let pending = delivery == NotificationDelivery::Pending;
+            host.read_with(cx, |host, _| {
+                assert_eq!(host.fallbacks.contains_key(&posted.id), !pending);
+            });
+            app.update(cx, |st, cx| {
+                if pending {
+                    // A callback already queued when the preference changes
+                    // must not remove the redacted fallback.
+                    assert!(notifier.act(&posted.id, "__delivered"));
+                }
+                let mut config = st.config().clone();
+                config.notifications.show_meeting_title = false;
+                st.set_config(config, cx);
+            });
+            cx.run_until_parked();
+            if pending {
+                assert!(
+                    !notifier.act(&posted.id, "__delivered"),
+                    "the pending post was not withdrawn"
+                );
+            }
+            for locale in Locale::ALL {
+                cx.update(|cx| i18n::apply_locale(locale, cx));
+                host.read_with(cx, |host, cx| {
+                    let stored = &host.fallbacks[&posted.id];
+                    assert!(!stored.body.contains(&title));
+                    let notice = host.display_notice(stored, i18n::locale(cx));
+                    assert_eq!(notice.id, posted.id);
+                    assert_eq!(notice.meeting_id.as_deref(), Some(s.meeting.as_str()));
+                    assert!(
+                        notice
+                            .body
+                            .contains(i18n::t_in(locale, Key::CommonUntitledMeeting)),
+                        "{}",
+                        notice.body
+                    );
+                });
+            }
+            host.update(cx, |host, cx| host.dismiss_local(&posted.id, cx));
+        }
+        assert_eq!(notifier.actions.lock().unwrap().len(), 2);
     }
 
     fn activate(window: WindowHandle<MeetingView>, cx: &mut TestAppContext) {
@@ -752,8 +846,10 @@ mod tests {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _, _| {
-                posted.borrow_mut().push(request)
+            st.set_generation_sink(Rc::new(move |notice, _, cx| {
+                posted
+                    .borrow_mut()
+                    .push(notice.request_in(crate::i18n::locale(cx)))
             }))
         });
         let id = s.meeting.clone();

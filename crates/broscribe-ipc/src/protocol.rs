@@ -1484,6 +1484,94 @@ pub struct NotificationRequest {
     pub actions: Vec<NotificationButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_id: Option<String>,
+    /// Optional display data for clients which translate notifications. The
+    /// existing title, body and buttons remain usable by older clients.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "display_notice"
+    )]
+    pub notice: Option<NoticeKind>,
+}
+
+/// A newer display payload must not invalidate the surrounding event or
+/// state snapshot. The request's identity and actions remain strictly typed.
+fn display_notice<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NoticeKind>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| serde_json::from_value(value).unwrap_or(NoticeKind::Unknown)))
+}
+
+/// Only public operands already reflected in a notice belong here. In
+/// particular, a hidden title is absent and failure guidance comes from the
+/// fixed recording vocabulary, never raw errors, paths or account details.
+/// Routing, authorization and replies use the original IDs exclusively.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NoticeKind {
+    MeetingDetected {
+        title: Option<String>,
+        app: Option<String>,
+    },
+    CalendarReminder {
+        title: Option<String>,
+        app: Option<String>,
+        /// Zero when the meeting is starting now.
+        minutes: u8,
+    },
+    LongRecording,
+    DiskLow {
+        free_bytes: u64,
+        /// The same whole-minute estimate as the fallback body.
+        headroom_s: u64,
+    },
+    VoicesWaiting {
+        count: usize,
+    },
+    ActionsDue {
+        count: usize,
+    },
+    FinalTranscript {
+        title: Option<String>,
+        speakers: usize,
+    },
+    SignIn {
+        provider: String,
+        account: bool,
+    },
+    AutoStopped {
+        app: Option<String>,
+        call_ended: bool,
+        mic_held: bool,
+    },
+    AutoStopFailed,
+    CallEnded {
+        app: Option<String>,
+    },
+    AutoRecordFailed {
+        app: Option<String>,
+        code: String,
+    },
+    RecordingStopped {
+        code: String,
+    },
+    FinalSaveFailed {
+        title: Option<String>,
+        prefix: String,
+        recovery: String,
+    },
+    SaveConflict {
+        title: Option<String>,
+        cause: String,
+    },
+    TranscriptionFailed {
+        title: Option<String>,
+        cause: Option<String>,
+    },
+    /// A newer agent's notice still has usable fallback text and actions.
+    #[serde(other)]
+    Unknown,
 }
 
 impl NotificationRequest {
@@ -1674,6 +1762,39 @@ mod tests {
     use super::*;
     use crate::live::LiveSpeaker;
     use serde_json::json;
+
+    #[test]
+    fn notification_display_data_is_optional_and_unknown_kinds_keep_the_actions() {
+        let legacy = json!({
+            "id": "ask-synthetic", "title": "Synthetic", "body": "Ready",
+            "actions": [{"id":"record", "label":"Record"}, {"id":"ignore", "label":"Ignore"}]
+        });
+        let mut request: NotificationRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(request.notice, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+
+        request.notice = Some(NoticeKind::MeetingDetected {
+            title: Some("A “quoted” title".into()),
+            app: None,
+        });
+        let event = Event::Notification(request.clone());
+        let line = event.to_line().unwrap();
+        assert_eq!(
+            ServerMessage::parse(&line).unwrap(),
+            ServerMessage::Event(event)
+        );
+
+        let mut newer: Value = serde_json::from_str(&line).unwrap();
+        request.notice = Some(NoticeKind::Unknown);
+        let fallback = ServerMessage::Event(Event::Notification(request));
+        for notice in [
+            json!({"kind":"future_notice", "extra":17}),
+            json!({"kind":"calendar_reminder", "minutes":"soon"}),
+        ] {
+            newer["notice"] = notice;
+            assert_eq!(ServerMessage::parse(&newer.to_string()).unwrap(), fallback);
+        }
+    }
 
     fn round_trip(call: Call) {
         let req = Request::new(call);

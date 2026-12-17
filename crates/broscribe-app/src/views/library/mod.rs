@@ -317,14 +317,7 @@ pub(super) fn waiting_stop_warning(row: &PendingRecordingRow) -> Option<Key> {
         return None;
     }
     let reason = broscribe_ipc::recording_words::interrupted_stop(row.stop_reason.as_deref())?;
-    Some(match reason {
-        "start_failed" => return None,
-        "disk_low" => Key::LibraryWaitingDiskLow,
-        "disk_check_failed" => Key::LibraryWaitingDiskCheck,
-        "capture_device_unavailable" => Key::LibraryWaitingDevice,
-        "journal_error" => Key::LibraryWaitingWrite,
-        _ => Key::LibraryWaitingUnexpected,
-    })
+    (reason != "start_failed").then(|| crate::notify::stop_reason_key(reason))
 }
 
 /// The filters next to the search box.

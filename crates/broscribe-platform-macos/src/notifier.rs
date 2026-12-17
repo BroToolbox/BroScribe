@@ -4,12 +4,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::ptr::NonNull;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use block2::{DynBlock, RcBlock};
 use broscribe_platform::system::{
     Notification, NotificationAction, NotificationActionSpec, NotificationAuthorization,
-    NotificationDelivery, NotificationPreview,
+    NotificationDelivery, NotificationLabels, NotificationPreview,
 };
 use broscribe_platform::{Error, Notifier, Result};
 use objc2::rc::Retained;
@@ -155,15 +155,26 @@ impl NotificationDelegate {
 thread_local! {
     // UNUserNotificationCenter.delegate is weak. Keep it alive on the app loop.
     static DELEGATE: RefCell<Option<Retained<NotificationDelegate>>> = const { RefCell::new(None) };
+    static CATEGORIES: RefCell<Categories> = RefCell::new(Categories::default());
 }
-/// The title of an `open` button whose request gives it no label.
+
+/// The original open button has a fixed identifier, even in a process
+/// whose current fallback title is in another language.
 const OPEN: &str = "Open";
 
-/// The labels the app's `open` buttons are known to use: "Summary ready",
-/// "Final transcript ready" and "Sign-in required". Their categories are
-/// registered from the first registration on, so a notification left in
-/// Notification Center by an earlier run keeps its button after a relaunch.
-const KNOWN_OPEN_LABELS: [&str; 3] = [OPEN, "Open meeting", "Sign in"];
+/// Used by callers that post before supplying their catalogue.
+const ENGLISH: NotificationLabels = NotificationLabels {
+    open_titles: std::collections::BTreeMap::new(),
+    record: "Record",
+    ignore: "Ignore",
+    dismiss: "Dismiss",
+    open: OPEN,
+    detection: "Meeting detected",
+    calendar: "Meeting starting",
+    recording: "Recording update",
+    meeting: "Meeting update",
+    app: "BroScribe update",
+};
 
 /// `label` spelt in hex: every label gives a valid identifier, the same
 /// label always the same one and two labels never the same one.
@@ -225,7 +236,7 @@ fn reported_action(identifier: &str, category: &str, default: &str, dismiss: &st
             "ignore".into()
         }
     } else if let Some(action) = Category::CalendarReminder
-        .buttons()
+        .buttons(&ENGLISH)
         .into_iter()
         .find(|button| button.id == identifier)
     {
@@ -264,7 +275,7 @@ struct Button {
 }
 
 impl Category {
-    fn of(actions: &[NotificationActionSpec], preview: NotificationPreview) -> Self {
+    fn of(actions: &[NotificationActionSpec], preview: NotificationPreview, open: &str) -> Self {
         let has = |id: &str| actions.iter().any(|action| action.id == id);
         if has("record") {
             // Only Record with Ignore is a detection ask.
@@ -278,18 +289,18 @@ impl Category {
             Some(action) if !action.label.trim().is_empty() => {
                 Self::Open(action.label.trim().to_owned())
             }
-            Some(_) => Self::Open(OPEN.into()),
+            Some(_) => Self::Open(open.into()),
             None => Self::Notice(preview),
         }
     }
 
-    fn preview(&self) -> &'static str {
+    fn preview(&self, labels: &NotificationLabels) -> &'static str {
         match self {
-            Self::Record | Self::Notice(NotificationPreview::Detection) => "Meeting detected",
-            Self::CalendarReminder => "Meeting starting",
-            Self::Notice(NotificationPreview::Recording) => "Recording update",
-            Self::Notice(NotificationPreview::Meeting) => "Meeting update",
-            Self::Open(_) | Self::Notice(NotificationPreview::App) => "BroScribe update",
+            Self::Record | Self::Notice(NotificationPreview::Detection) => labels.detection,
+            Self::CalendarReminder => labels.calendar,
+            Self::Notice(NotificationPreview::Recording) => labels.recording,
+            Self::Notice(NotificationPreview::Meeting) => labels.meeting,
+            Self::Open(_) | Self::Notice(NotificationPreview::App) => labels.app,
         }
     }
 
@@ -312,19 +323,19 @@ impl Category {
         }
     }
 
-    fn buttons(&self) -> Vec<Button> {
+    fn buttons(&self, labels: &NotificationLabels) -> Vec<Button> {
         match self {
             Self::Record => vec![
                 Button {
                     id: "record".into(),
                     action: "record",
-                    title: "Record".into(),
+                    title: labels.record.into(),
                     foreground: false,
                 },
                 Button {
                     id: "ignore".into(),
                     action: "ignore",
-                    title: "Ignore".into(),
+                    title: labels.ignore.into(),
                     foreground: false,
                 },
             ],
@@ -334,20 +345,25 @@ impl Category {
                 Button {
                     id: "calendar-record".into(),
                     action: "record",
-                    title: "Record".into(),
+                    title: labels.record.into(),
                     foreground: false,
                 },
                 Button {
                     id: "calendar-dismiss".into(),
                     action: "dismiss",
-                    title: "Dismiss".into(),
+                    title: labels.dismiss.into(),
                     foreground: false,
                 },
             ],
             Self::Open(label) => vec![Button {
                 id: open_action_id(label),
                 action: "open",
-                title: label.clone(),
+                title: labels
+                    .open_titles
+                    .get(label.as_str())
+                    .copied()
+                    .unwrap_or(label)
+                    .to_owned(),
                 foreground: true,
             }],
             Self::Notice(_) => Vec::new(),
@@ -361,41 +377,88 @@ impl Category {
     }
 }
 
-/// Every category this process registered: Record and those of the known
-/// labels from the start, then one for each new label.
-static CATEGORIES: LazyLock<Mutex<BTreeSet<Category>>> = LazyLock::new(|| {
-    let known = KNOWN_OPEN_LABELS
-        .into_iter()
-        .map(|label| Category::Open(label.into()));
-    let notices = [
-        NotificationPreview::App,
-        NotificationPreview::Detection,
-        NotificationPreview::Recording,
-        NotificationPreview::Meeting,
-    ]
-    .into_iter()
-    .map(Category::Notice);
-    Mutex::new(
-        [Category::Record, Category::CalendarReminder]
-            .into_iter()
-            .chain(known)
-            .chain(notices)
-            .collect(),
-    )
-});
+/// Keep one copy of each stable category. A language switch replaces
+/// their shared wording while retaining open buttons in every language.
+#[derive(Clone)]
+struct Categories {
+    labels: NotificationLabels,
+    kinds: BTreeSet<Category>,
+}
 
-/// Adds `category` to those this process registered and returns them all,
-/// as the next registration lists them.
-fn register(category: &Category) -> Vec<Category> {
-    let mut registered = CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
-    registered.insert(category.clone());
-    registered.iter().cloned().collect()
+impl Default for Categories {
+    fn default() -> Self {
+        let notices = [
+            NotificationPreview::App,
+            NotificationPreview::Detection,
+            NotificationPreview::Recording,
+            NotificationPreview::Meeting,
+        ]
+        .into_iter()
+        .map(Category::Notice);
+        // Keep actions from older installations even if their wording
+        // changes in a future catalogue.
+        let legacy = [OPEN, "Open meeting", "Sign in"].map(|label| Category::Open(label.into()));
+        Self {
+            labels: ENGLISH,
+            kinds: [Category::Record, Category::CalendarReminder]
+                .into_iter()
+                .chain(legacy)
+                .chain(notices)
+                .collect(),
+        }
+    }
+}
+
+impl Categories {
+    fn set_labels(&mut self, labels: NotificationLabels) {
+        self.labels = labels;
+        self.kinds.extend(
+            self.labels
+                .open_titles
+                .keys()
+                .copied()
+                .chain([self.labels.open])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Category::Open(s.to_owned())),
+        );
+    }
+
+    fn register(
+        &mut self,
+        actions: &[NotificationActionSpec],
+        preview: NotificationPreview,
+    ) -> Category {
+        let category = Category::of(actions, preview, self.labels.open);
+        self.kinds.insert(category.clone());
+        category
+    }
+}
+
+/// Each registration replaces the full set in Notification Center. Drop
+/// the UI-loop borrow before entering native code.
+fn update_categories<T>(
+    center: &UNUserNotificationCenter,
+    update: impl FnOnce(&mut Categories) -> T,
+) -> T {
+    let (result, categories) =
+        CATEGORIES.with_borrow_mut(|current| (update(current), current.clone()));
+    let registered: Vec<_> = categories
+        .kinds
+        .iter()
+        .map(|kind| un_category(kind, &categories.labels))
+        .collect();
+    center.setNotificationCategories(&NSSet::from_retained_slice(&registered));
+    result
 }
 
 /// `category` as Notification Center registers it.
-fn un_category(category: &Category) -> Retained<UNNotificationCategory> {
+fn un_category(
+    category: &Category,
+    labels: &NotificationLabels,
+) -> Retained<UNNotificationCategory> {
     let buttons: Vec<_> = category
-        .buttons()
+        .buttons(labels)
         .into_iter()
         .map(|button| {
             UNNotificationAction::actionWithIdentifier_title_options(
@@ -413,7 +476,7 @@ fn un_category(category: &Category) -> Retained<UNNotificationCategory> {
         &NSString::from_str(&category.identifier()),
         &NSArray::from_retained_slice(&buttons),
         &NSArray::<NSString>::new(),
-        &NSString::from_str(category.preview()),
+        &NSString::from_str(category.preview(labels)),
         if category.reports_dismiss() {
             UNNotificationCategoryOptions::CustomDismissAction
         } else {
@@ -447,13 +510,9 @@ fn is_current(id: &str, callback: &Callback) -> bool {
 
 fn post_authorized(notification: Notification, callback: Callback) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
-    // One stable category per set of buttons. Registering replaces every
-    // category, so all those this process registered, and those of the
-    // known labels, are kept and an earlier notification keeps its
-    // buttons.
-    let category = Category::of(&notification.actions, notification.preview);
-    let registered: Vec<_> = register(&category).iter().map(un_category).collect();
-    center.setNotificationCategories(&NSSet::from_retained_slice(&registered));
+    let category = update_categories(&center, |categories| {
+        categories.register(&notification.actions, notification.preview)
+    });
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(&notification.title));
     content.setBody(&NSString::from_str(&notification.body));
@@ -487,6 +546,17 @@ fn post_authorized(notification: Notification, callback: Callback) {
 
 pub struct MacNotifier;
 impl Notifier for MacNotifier {
+    fn set_notification_labels(&self, labels: NotificationLabels) {
+        if MainThreadMarker::new().is_some() && bundled() {
+            update_categories(
+                &UNUserNotificationCenter::currentNotificationCenter(),
+                |categories| {
+                    categories.set_labels(labels);
+                },
+            );
+        }
+    }
+
     fn authorization(&self) -> NotificationAuthorization {
         match authorization_status() {
             Some("not_determined") => NotificationAuthorization::NotDetermined,
@@ -672,13 +742,13 @@ mod tests {
     }
 
     fn open(label: &str) -> Category {
-        Category::of(&[action("open", label)], NotificationPreview::App)
+        Category::of(&[action("open", label)], NotificationPreview::App, OPEN)
     }
 
     /// The one button an `open` category registers, which reports `open`:
     /// its native id and title.
     fn open_button(category: &Category) -> (String, String) {
-        let buttons = category.buttons();
+        let buttons = category.buttons(&ENGLISH);
         assert_eq!(buttons.len(), 1, "{category:?}");
         assert!(buttons[0].foreground, "{category:?}");
         assert_eq!(buttons[0].action, "open", "{category:?}");
@@ -726,7 +796,7 @@ mod tests {
         assert_eq!(open(" Open meeting\n"), ready);
         // An explicitly requested button with an empty label keeps "Open".
         for actions in [vec![action("open", "")], vec![action("open", "  ")]] {
-            let category = Category::of(&actions, NotificationPreview::App);
+            let category = Category::of(&actions, NotificationPreview::App, OPEN);
             assert_eq!(category.identifier(), "broscribe-open", "{actions:?}");
             assert_eq!(open_button(&category), ("open".into(), "Open".into()));
         }
@@ -747,14 +817,14 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                un_category(&category)
+                un_category(&category, &ENGLISH)
                     .hiddenPreviewsBodyPlaceholder()
                     .to_string(),
                 expected
             );
         }
-        let category = Category::of(&[], NotificationPreview::Meeting);
-        assert!(un_category(&category).actions().is_empty());
+        let category = Category::of(&[], NotificationPreview::Meeting, OPEN);
+        assert!(un_category(&category, &ENGLISH).actions().is_empty());
     }
 
     /// A meeting prompt keeps its own Record and Ignore buttons and
@@ -765,12 +835,12 @@ mod tests {
             vec![action("record", "Record"), action("ignore", "Ignore")],
             vec![action("open", "Open meeting"), action("record", "Record")],
         ] {
-            let prompt = Category::of(&actions, NotificationPreview::App);
+            let prompt = Category::of(&actions, NotificationPreview::App, OPEN);
             assert_eq!(prompt, Category::Record, "{actions:?}");
             assert_eq!(prompt.identifier(), "broscribe-record");
             assert!(prompt.reports_dismiss());
             assert_eq!(
-                prompt.buttons(),
+                prompt.buttons(&ENGLISH),
                 vec![
                     Button {
                         id: "record".into(),
@@ -797,11 +867,12 @@ mod tests {
         let reminder = Category::of(
             &[action("record", "Record"), action("dismiss", "Dismiss")],
             NotificationPreview::App,
+            OPEN,
         );
         assert_eq!(reminder, Category::CalendarReminder);
         assert_ne!(reminder.identifier(), Category::Record.identifier());
         assert!(reminder.reports_dismiss());
-        let buttons = reminder.buttons();
+        let buttons = reminder.buttons(&ENGLISH);
         assert_eq!(
             buttons
                 .iter()
@@ -828,11 +899,12 @@ mod tests {
             "dismiss"
         );
         // Both are registered from the start, with unique native ids.
-        let registered = register(&reminder);
+        let registered = Categories::default().kinds;
         assert!(registered.contains(&Category::Record));
+        assert!(registered.contains(&reminder));
         let mut ids = BTreeSet::new();
         for category in &registered {
-            for button in category.buttons() {
+            for button in category.buttons(&ENGLISH) {
                 assert!(ids.insert(button.id.clone()), "{button:?} shares its id");
             }
         }
@@ -875,7 +947,20 @@ mod tests {
     /// reports the action it stands for (every `open` button `open`).
     #[test]
     fn every_registered_button_has_its_own_native_id() {
-        let mut registered = Vec::new();
+        let mut categories = Categories::default();
+        let open_labels = [
+            ("Open", "Open", "Ouvrir"),
+            ("Abrir", "Open", "Ouvrir"),
+            ("Ouvrir", "Open", "Ouvrir"),
+            ("Open meeting", "Open meeting", "Ouvrir la réunion"),
+            ("Ouvrir la réunion", "Open meeting", "Ouvrir la réunion"),
+            ("Sign in", "Sign in", "Se connecter"),
+            ("Entrar", "Sign in", "Se connecter"),
+        ];
+        categories.set_labels(NotificationLabels {
+            open_titles: open_labels.iter().map(|&(id, en, _)| (id, en)).collect(),
+            ..ENGLISH
+        });
         for title in [
             "Synthetic button",
             "open",
@@ -885,11 +970,69 @@ mod tests {
             "Record",
             "Ignore",
         ] {
-            registered = register(&open(title));
+            categories.register(&[action("open", title)], NotificationPreview::App);
         }
+        let kinds = categories.kinds.clone();
+        let french = NotificationLabels {
+            open_titles: open_labels.iter().map(|&(id, _, fr)| (id, fr)).collect(),
+            record: "Enregistrer",
+            ignore: "Ignorer",
+            dismiss: "Fermer",
+            open: "Ouvrir",
+            detection: "Réunion détectée",
+            calendar: "Début de réunion",
+            recording: "État de l’enregistrement",
+            meeting: "État de la réunion",
+            app: "État de BroScribe",
+        };
+        categories.set_labels(french.clone());
+        assert_eq!(categories.kinds, kinds);
+        for (label, _, _) in open_labels {
+            assert!(categories.kinds.contains(&open(label)));
+        }
+        assert_eq!(
+            categories.register(&[action("open", "")], NotificationPreview::App),
+            open("Ouvrir")
+        );
+        let mut category_ids = BTreeSet::new();
         let mut ids = BTreeSet::new();
-        for category in &registered {
-            for button in category.buttons() {
+        for category in &categories.kinds {
+            assert!(category_ids.insert(category.identifier()));
+            let placeholder = match category {
+                Category::Record | Category::Notice(NotificationPreview::Detection) => {
+                    french.detection
+                }
+                Category::CalendarReminder => french.calendar,
+                Category::Notice(NotificationPreview::Recording) => french.recording,
+                Category::Notice(NotificationPreview::Meeting) => french.meeting,
+                Category::Open(_) | Category::Notice(NotificationPreview::App) => french.app,
+            };
+            assert_eq!(
+                un_category(category, &categories.labels)
+                    .hiddenPreviewsBodyPlaceholder()
+                    .to_string(),
+                placeholder
+            );
+            for button in category.buttons(&categories.labels) {
+                match button.action {
+                    "record" => assert_eq!(button.title, french.record),
+                    "ignore" => assert_eq!(button.title, french.ignore),
+                    "dismiss" => assert_eq!(button.title, french.dismiss),
+                    "open" => {
+                        let Category::Open(original) = category else {
+                            unreachable!()
+                        };
+                        assert_eq!(button.id, open_action_id(original));
+                        let expected = match original.as_str() {
+                            "Open" | "Abrir" => "Ouvrir",
+                            "Open meeting" => "Ouvrir la réunion",
+                            "Sign in" | "Entrar" => "Se connecter",
+                            other => other,
+                        };
+                        assert_eq!(button.title, expected);
+                    }
+                    _ => panic!("unexpected button {button:?}"),
+                }
                 assert_eq!(reported(&button.id), button.action, "{button:?}");
                 assert!(button.id.is_ascii(), "{button:?}");
                 assert!(ids.insert(button.id.clone()), "{button:?} shares its id");
@@ -941,28 +1084,39 @@ mod tests {
     /// so an earlier notification keeps its button.
     #[test]
     fn registering_a_title_keeps_the_earlier_ones() {
-        let first = register(&open("Synthetic first"));
+        let mut registry = Categories::default();
+        registry.register(
+            &[action("open", "Synthetic first")],
+            NotificationPreview::App,
+        );
         for category in [
             Category::Record,
             open("Open"),
             open("Open meeting"),
             open("Sign in"),
         ] {
-            assert!(first.contains(&category), "{category:?}");
+            assert!(registry.kinds.contains(&category), "{category:?}");
         }
-        let second = register(&open("Synthetic second"));
+        registry.register(
+            &[action("open", "Synthetic second")],
+            NotificationPreview::App,
+        );
         for category in [
             Category::Record,
             open("Open"),
             open("Synthetic first"),
             open("Synthetic second"),
         ] {
-            assert!(second.contains(&category), "{category:?}");
+            assert!(registry.kinds.contains(&category), "{category:?}");
         }
         // A title registered again is still registered once.
-        let again = register(&open("Synthetic first"));
+        registry.register(
+            &[action("open", "Synthetic first")],
+            NotificationPreview::App,
+        );
         assert_eq!(
-            again
+            registry
+                .kinds
                 .iter()
                 .filter(|category| **category == open("Synthetic first"))
                 .count(),

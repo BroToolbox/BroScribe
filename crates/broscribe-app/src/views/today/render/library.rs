@@ -26,7 +26,7 @@ use crate::views::today::data::{
 };
 
 impl TodayView {
-    pub(super) fn needs(&self, cx: &Context<Self>) -> Option<Div> {
+    fn prompt_rows(&self, cx: &Context<Self>) -> Vec<Div> {
         let prompts = self
             .notifications
             .as_ref()
@@ -37,16 +37,26 @@ impl TodayView {
             .filter(|prompt| prompt.is_recording_prompt())
             .take(NEEDS_LIMIT);
         let mut rows = Vec::new();
+        let locale = i18n::locale(cx);
         for prompt in prompts {
-            let buttons = ["record", "ignore"].map(|action| {
+            let prompt = crate::notify::localize_notice(prompt, locale);
+            let buttons = [
+                (
+                    crate::notify::RECORD,
+                    Key::TrayPromptRecord,
+                    Key::NotifyDetectedRecord,
+                ),
+                (
+                    crate::notify::IGNORE,
+                    Key::TrayPromptIgnore,
+                    Key::NotifyDetectedIgnore,
+                ),
+            ]
+            .map(|(action, key, spoken)| {
                 let id = prompt.id.clone();
                 let button = kit::design_button(
                     format!("today-prompt-{id}-{action}"),
-                    if action == "record" {
-                        "Record"
-                    } else {
-                        "Ignore"
-                    },
+                    i18n::t_in(locale, key),
                     small(),
                     cx,
                     move |view, _, cx| {
@@ -55,27 +65,28 @@ impl TodayView {
                         }
                     },
                 )
-                .accessibility_label(format!(
-                    "{} detected meeting. {}",
-                    if action == "record" {
-                        "Record"
-                    } else {
-                        "Ignore"
-                    },
-                    prompt.body
+                .accessibility_label(i18n::fmt_in(
+                    locale,
+                    spoken,
+                    &[("body", &prompt.body)],
                 ));
                 kit::focus_target(button).into_any_element()
             });
             rows.push(need(
                 format!("today-ask-{}", prompt.id),
                 FlagKind::Attention,
-                prompt.title.clone(),
-                Some(prompt.body.clone()),
+                prompt.title,
+                Some(prompt.body),
                 buttons,
                 cx,
             ));
         }
 
+        rows
+    }
+
+    pub(super) fn needs(&self, cx: &Context<Self>) -> Option<Div> {
+        let mut rows = self.prompt_rows(cx);
         let mut seen = BTreeSet::new();
         let failed = self
             .today_activity

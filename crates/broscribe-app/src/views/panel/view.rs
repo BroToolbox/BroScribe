@@ -375,8 +375,8 @@ impl RecordingPanel {
             exclusion_applied: None,
             exclusion_pending: false,
             exclusion_error: None,
-            overlay_warning: None,
-            overlay_note: None,
+            overlay_warning: false,
+            overlay_note: false,
             menu_refusal: None,
             ticker: None,
             #[cfg(test)]

@@ -37,8 +37,8 @@ pub use live::{
 pub use protocol::{
     AgentBuild, AutoStopApp, AutoStopPending, AutoStopReason, AutoStopStatus, Call, CaptureAccess,
     CapturePermission, DaemonState, Event, IndexState, InstallHold, IpcError, JobProgress,
-    JobsState, JournalIssue, JournalResolution, NotificationButton, NotificationRequest,
-    ParseError, ParticipantAction, PreviewState, ReaderDegraded, ReaderStatus,
+    JobsState, JournalIssue, JournalResolution, NoticeKind, NotificationButton,
+    NotificationRequest, ParseError, ParticipantAction, PreviewState, ReaderDegraded, ReaderStatus,
     RecordAutoStopParams, RecordStartParams, RecordingState, RecordingStatus, Request, RequestId,
     RequestState, Response, SAVED_RECORDINGS_MAX, SavedRecording, ServerMessage, SetupLevel,
     StoppedRecording, StoppedRecordingState, SystemCalendarAction, WorkerProblem,

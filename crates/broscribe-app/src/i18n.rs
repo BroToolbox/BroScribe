@@ -114,6 +114,16 @@ pub fn t_menu(key: MenuKey, mac_title_case: bool, cx: &gpui::App) -> &'static st
     t_menu_in(locale(cx), key, mac_title_case)
 }
 
+/// Formats a host-cased label with the same placeholder rules as a plain key.
+pub(crate) fn fmt_menu(
+    key: MenuKey,
+    mac_title_case: bool,
+    args: &[(&str, &str)],
+    cx: &gpui::App,
+) -> String {
+    fmt_template(t_menu(key, mac_title_case, cx), args, None, false)
+}
+
 /// Formats a plural string with automatic `{n}` substitution in `locale`.
 pub fn plural_in(locale: Locale, key: PluralKey, n: u64) -> String {
     fmt_plural_in(locale, key, n, &[])

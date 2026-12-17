@@ -852,11 +852,13 @@ pub trait StatusItem {
     /// Counts pending Record/Ignore prompts only. Linux uses this count to
     /// request attention from the desktop host.
     fn set_badge_count(&mut self, n: usize) -> Result<()>;
-    /// Applies a described state glyph to the button for this app window.
+    /// Applies a glyph and its localized description to this window's
+    /// taskbar button. Clearing the glyph also clears the description.
     fn set_taskbar_state(
         &mut self,
         _window: &dyn crate::overlay::HasWindowHandle,
         _state: TaskbarState,
+        _description: &'static str,
     ) -> Result<()> {
         Ok(())
     }

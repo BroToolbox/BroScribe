@@ -357,6 +357,24 @@ pub enum NotificationPreview {
     Meeting,
 }
 
+/// Fixed action titles and privacy-safe, generic hidden-preview text from
+/// the desktop catalogue. These values never include meeting data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationLabels {
+    /// Each known open action's original label identifies its native
+    /// category, even after its display title changes with the language.
+    pub open_titles: std::collections::BTreeMap<&'static str, &'static str>,
+    pub record: &'static str,
+    pub ignore: &'static str,
+    pub dismiss: &'static str,
+    pub open: &'static str,
+    pub detection: &'static str,
+    pub calendar: &'static str,
+    pub recording: &'static str,
+    pub meeting: &'static str,
+    pub app: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationActionSpec {
     pub id: String,
@@ -390,6 +408,11 @@ pub enum NotificationAuthorization {
 }
 
 pub trait Notifier: Send + Sync {
+    /// Register the active language on the UI loop at startup and when it
+    /// changes. Include open-button titles from every supported language so
+    /// notifications left by an earlier process keep their actions.
+    fn set_notification_labels(&self, _labels: NotificationLabels) {}
+
     /// Reads notification access without showing an OS prompt.
     fn authorization(&self) -> NotificationAuthorization {
         NotificationAuthorization::Unsupported
