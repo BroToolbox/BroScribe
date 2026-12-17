@@ -109,9 +109,9 @@ use crate::jobs::failure_text;
 use crate::launch::AgentStarter;
 use crate::notify::NotificationHost;
 use crate::state::{AppState, Route};
-use crate::ui::format::{format_clock, spoken_position};
+use crate::ui::format::{format_clock, spoken_position_in};
 use crate::ui::kit;
-use crate::ui::{spoken_seconds, text_line, timer_line};
+use crate::ui::{text_line, timer_line};
 use crate::views::delete_meeting::{DeleteEvent, DeleteMeetingPrompt};
 use crate::views::meeting::typed_tags;
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent};
@@ -126,7 +126,7 @@ pub(crate) use view::{DiscardItemIds, populate_discard_items};
 pub enum PreviewLine {
     Transcript {
         at_s: f64,
-        speaker: String,
+        speaker: LiveSpeaker,
         text: String,
     },
     Gap {
@@ -143,35 +143,63 @@ impl PreviewLine {
         }
     }
 
-    fn presentation(&self) -> (String, &str, Option<&'static str>, &str, String) {
+    fn presentation_in(
+        &self,
+        locale: Locale,
+    ) -> (String, &str, Option<&'static str>, &str, String) {
         match self {
             Self::Transcript {
                 at_s,
                 speaker,
                 text,
-            } => (
-                format_clock(*at_s),
-                speaker,
-                Some("Preview"),
-                text,
-                format!("{speaker} at {}, Preview: {text}", spoken_position(*at_s)),
-            ),
+            } => {
+                let speaker = match speaker {
+                    LiveSpeaker::Me => track_label_in(locale, Track::Mic),
+                    LiveSpeaker::Others => track_label_in(locale, Track::System),
+                    LiveSpeaker::Person { name, .. } => name.as_str(),
+                };
+                let spoken = i18n::fmt_in(
+                    locale,
+                    Key::PanelPreviewLine,
+                    &[
+                        ("speaker", speaker),
+                        ("time", &spoken_position_in(locale, *at_s)),
+                        ("text", text),
+                    ],
+                );
+                (
+                    format_clock(*at_s),
+                    speaker,
+                    Some(i18n::t_in(locale, Key::PanelPreview)),
+                    text,
+                    spoken,
+                )
+            }
             Self::Gap {
                 from_s,
                 to_s,
                 track,
-            } => (
-                format!("{}–{}", format_clock(*from_s), format_clock(*to_s)),
-                track_label(*track),
-                None,
-                "Not shown live. The recording has this part.",
-                format!(
-                    "{} from {} to {}. Not shown live. The recording has this part.",
-                    track_label(*track),
-                    spoken_position(*from_s),
-                    spoken_position(*to_s)
-                ),
-            ),
+            } => {
+                let gap = i18n::t_in(locale, Key::PanelGap);
+                let track = track_label_in(locale, *track);
+                let spoken = i18n::fmt_in(
+                    locale,
+                    Key::PanelGapRange,
+                    &[
+                        ("track", track),
+                        ("start", &spoken_position_in(locale, *from_s)),
+                        ("end", &spoken_position_in(locale, *to_s)),
+                        ("gap", gap),
+                    ],
+                );
+                (
+                    format!("{}–{}", format_clock(*from_s), format_clock(*to_s)),
+                    track,
+                    None,
+                    gap,
+                    spoken,
+                )
+            }
         }
     }
 }
@@ -521,17 +549,12 @@ impl PanelModel {
                 if self.active_session() != Some(session_id.as_str()) {
                     return false;
                 }
-                let speaker = match &segment.speaker {
-                    LiveSpeaker::Me => "Me".to_owned(),
-                    LiveSpeaker::Others => "Others".to_owned(),
-                    LiveSpeaker::Person { person_id, name } => {
-                        self.people.insert(person_id.clone(), name.clone());
-                        name.clone()
-                    }
-                };
+                if let LiveSpeaker::Person { person_id, name } = &segment.speaker {
+                    self.people.insert(person_id.clone(), name.clone());
+                }
                 self.push(PreviewLine::Transcript {
                     at_s: segment.start_s,
-                    speaker,
+                    speaker: segment.speaker.clone(),
                     text: segment.text.clone(),
                 });
                 true
@@ -1071,23 +1094,77 @@ pub struct MeetingLink {
     pub offer_delete: bool,
 }
 
+/// Keep responses independent of the display language. User-supplied names
+/// and diagnostic details are never translated.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlText {
+    Label(Key),
+    Speaker(Key, Option<String>),
+    Attendance(Key, String),
+    AutoStop(String),
+    Mark(Key, String),
+    Language(String, f64),
+    Agent(IpcError),
+    Start(IpcError, bool),
+    Deleted(Box<crate::views::delete_meeting::DeletedText>),
+}
+
+impl From<Key> for ControlText {
+    fn from(key: Key) -> Self {
+        Self::Label(key)
+    }
+}
+
+impl ControlText {
+    pub fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Label(key) => i18n::t_in(locale, *key).into(),
+            Self::Speaker(key, name) => i18n::fmt_in(
+                locale,
+                *key,
+                &[(
+                    "name",
+                    name.as_deref()
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::PanelPerson)),
+                )],
+            ),
+            Self::Attendance(key, label) => i18n::fmt_in(locale, *key, &[("label", label)]),
+            Self::AutoStop(app) => i18n::fmt_in(locale, Key::PanelStopOn, &[("app", app)]),
+            Self::Mark(key, time) => i18n::fmt_in(locale, *key, &[("time", time)]),
+            Self::Language(code, at) => i18n::fmt_in(
+                locale,
+                Key::RecordLanguageSet,
+                &[
+                    ("name", &crate::ui::format::language_name_in(locale, code)),
+                    ("position", &spoken_position_in(locale, *at)),
+                ],
+            ),
+            Self::Agent(error) => control_error_in(locale, error),
+            Self::Start(error, setup) => {
+                crate::daemon::start_refusal(error, *setup).words_in(locale)
+            }
+            Self::Deleted(text) => text.text_in(locale),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlStatus {
     Pending,
     Done {
-        text: String,
+        text: ControlText,
         meeting: Option<MeetingLink>,
     },
     MeetingDeleted {
-        text: String,
+        text: ControlText,
         details: String,
         folder: Option<std::path::PathBuf>,
     },
-    Failed(String),
+    Failed(ControlText),
 }
 
 impl ControlStatus {
-    fn done(text: impl Into<String>) -> Self {
+    fn done(text: impl Into<ControlText>) -> Self {
         Self::Done {
             text: text.into(),
             meeting: None,
@@ -1122,56 +1199,72 @@ pub fn control_error_in(locale: Locale, error: &IpcError) -> String {
     i18n::t_in(locale, key).to_owned()
 }
 
+#[cfg(test)]
 pub fn control_error(error: &IpcError) -> String {
     control_error_in(Locale::EnUs, error)
 }
 
 /// The speaker label of a live turn's track.
-pub fn track_label(track: Track) -> &'static str {
-    match track {
-        Track::Mic => "Me",
-        Track::System => "Others",
-    }
+pub fn track_label_in(locale: Locale, track: Track) -> &'static str {
+    i18n::t_in(
+        locale,
+        match track {
+            Track::Mic => Key::ActionsMe,
+            Track::System => Key::MeterOthers,
+        },
+    )
 }
 
 /// The short status on the row. Evidence belongs on a separate caption.
-pub fn turn_badge(turn: &LiveTurn) -> String {
-    let voice = turn.voice.map(broscribe_core::render::voice_label);
-    match turn.status {
-        LiveTurnStatus::Named => match &turn.named {
-            Some(person) => format!("Named by you · {}", person.name),
-            None => "Named by you".to_owned(),
-        },
-        LiveTurnStatus::Suggested => turn.suggestion.as_ref().map_or_else(
-            || "Suggested".to_owned(),
-            |s| format!("Suggested · {}", s.person.name),
+pub fn turn_badge_in(locale: Locale, turn: &LiveTurn) -> String {
+    let (key, name) = match turn.status {
+        LiveTurnStatus::Named => (Key::PanelNamedByYou, turn.named.as_ref()),
+        LiveTurnStatus::Suggested => (
+            Key::ReviewSuggested,
+            turn.suggestion.as_ref().map(|s| &s.person),
         ),
-        LiveTurnStatus::Voice => voice.unwrap_or_else(|| "Voice".to_owned()),
-        LiveTurnStatus::Unresolved => "Unresolved".to_owned(),
-        LiveTurnStatus::Preview => "Preview".to_owned(),
-    }
+        LiveTurnStatus::Voice => {
+            return turn.voice.map_or_else(
+                || i18n::t_in(locale, Key::PeopleSectionVoice).to_owned(),
+                |number| crate::ui::format::voice_number_in(locale, number),
+            );
+        }
+        LiveTurnStatus::Unresolved => (Key::AboutUnresolved, None),
+        LiveTurnStatus::Preview => (Key::PanelPreview, None),
+    };
+    let label = i18n::t_in(locale, key);
+    name.map_or_else(
+        || label.to_owned(),
+        |person| format!("{label} · {}", person.name),
+    )
 }
 
-fn turn_qualifier(turn: &LiveTurn) -> Option<String> {
+fn turn_qualifier_in(locale: Locale, turn: &LiveTurn) -> Option<String> {
     let mut parts = Vec::new();
     match turn.status {
         LiveTurnStatus::Suggested => {
-            parts.extend(turn.voice.map(broscribe_core::render::voice_label));
+            parts.extend(
+                turn.voice
+                    .map(|number| crate::ui::format::voice_number_in(locale, number)),
+            );
             if let Some(s) = &turn.suggestion {
                 if s.source == SuggestionSource::Session {
-                    parts.push("from this recording".into());
+                    parts.push(i18n::t_in(locale, Key::PanelFromSession).into());
                 }
                 if s.uncalibrated {
-                    parts.push("closest voice · not reliable yet".into());
+                    parts.push(i18n::t_in(locale, Key::PanelUncalibrated).into());
                 }
             }
         }
         LiveTurnStatus::Unresolved => parts.push(
-            match turn.unresolved {
-                Some(UnresolvedReason::Mixed) => "more than one voice",
-                Some(UnresolvedReason::Overlap) => "voices overlap",
-                Some(UnresolvedReason::Unsupported) | None => "too little clear speech",
-            }
+            i18n::t_in(
+                locale,
+                match turn.unresolved {
+                    Some(UnresolvedReason::Mixed) => Key::PanelMixed,
+                    Some(UnresolvedReason::Overlap) => Key::PanelOverlap,
+                    Some(UnresolvedReason::Unsupported) | None => Key::PanelUnclear,
+                },
+            )
             .into(),
         ),
         _ => {}
@@ -1179,15 +1272,22 @@ fn turn_qualifier(turn: &LiveTurn) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// The accessible name for one live row.
-fn spoken_turn_line(turn: &LiveTurn) -> String {
-    format!(
-        "{} · {} · {}{}: {}",
-        spoken_position(turn.start_s),
-        track_label(turn.track),
-        turn_badge(turn),
-        turn_qualifier(turn).map_or_else(String::new, |text| format!(" · {text}")),
-        turn.text
+/// Accessible name for one live row.
+fn spoken_turn_line_in(locale: Locale, turn: &LiveTurn) -> String {
+    let mut speaker = turn_badge_in(locale, turn);
+    if let Some(qualifier) = turn_qualifier_in(locale, turn) {
+        speaker.push_str(" · ");
+        speaker.push_str(&qualifier);
+    }
+    i18n::fmt_in(
+        locale,
+        Key::PanelSpokenLine,
+        &[
+            ("time", &spoken_position_in(locale, turn.start_s)),
+            ("track", track_label_in(locale, turn.track)),
+            ("speaker", &speaker),
+            ("text", &turn.text),
+        ],
     )
 }
 
@@ -1268,85 +1368,70 @@ impl ShownTurn {
 
 /// The status of an answered live decision.
 pub fn live_outcome(outcome: &LiveAttributeOutcome, action: LiveAction) -> ControlStatus {
-    let name = outcome
-        .turn
-        .named
-        .as_ref()
-        .map_or("that person", |p| p.name.as_str());
-    ControlStatus::done(match action {
-        LiveAction::Name if outcome.created_person_id.is_some() => format!(
-            "Named this line {name} and added them to People. Agreeing names can teach BroScribe their voice after the meeting."
-        ),
-        LiveAction::Name => format!(
-            "Named this line {name}. Agreeing names can teach BroScribe their voice after the meeting."
-        ),
-        LiveAction::Confirm => format!(
-            "Confirmed {name} for this line. Agreeing names can teach BroScribe their voice after the meeting."
-        ),
-        LiveAction::Clear => {
-            "Your name was removed; this line shows the model's suggestion again.".to_owned()
-        }
-    })
+    let key = match action {
+        LiveAction::Name if outcome.created_person_id.is_some() => Key::PanelNamedNew,
+        LiveAction::Name => Key::PanelNamed,
+        LiveAction::Confirm => Key::PanelConfirmed,
+        LiveAction::Clear => return ControlStatus::done(Key::PanelCleared),
+    };
+    ControlStatus::done(ControlText::Speaker(
+        key,
+        outcome.turn.named.as_ref().map(|p| p.name.clone()),
+    ))
 }
 
 /// Why a live worker (preview or speaker analysis) is not running.
-pub fn worker_problem(problem: WorkerProblem) -> &'static str {
-    match problem {
-        WorkerProblem::StartFailed => "It couldn't start.",
-        WorkerProblem::Exited => "It quit.",
-        WorkerProblem::Silent => "It stopped responding.",
-        WorkerProblem::Stalled => "It stalled.",
-        WorkerProblem::LoadTimeout => "Its models took too long to load.",
-        WorkerProblem::InvalidSettings => "Its settings aren't valid.",
-        WorkerProblem::ModelMissing => "Its model isn't downloaded.",
-    }
+pub fn worker_problem_in(locale: Locale, problem: WorkerProblem) -> &'static str {
+    i18n::t_in(
+        locale,
+        match problem {
+            WorkerProblem::StartFailed => Key::PanelWorkerStart,
+            WorkerProblem::Exited => Key::PanelWorkerExited,
+            WorkerProblem::Silent => Key::PanelWorkerSilent,
+            WorkerProblem::Stalled => Key::PanelWorkerStalled,
+            WorkerProblem::LoadTimeout => Key::PanelWorkerTimeout,
+            WorkerProblem::InvalidSettings => Key::PanelWorkerSettings,
+            WorkerProblem::ModelMissing => Key::PanelWorkerMissing,
+        },
+    )
 }
 
-/// What live speaker analysis is doing, when there is anything to say. It
-/// is told apart from the transcript preview and the meeting reader.
-pub fn identity_notice(identity: &LiveIdentityState) -> Option<String> {
+fn worker_notice_in(locale: Locale, key: Key, reason: WorkerProblem) -> String {
+    i18n::fmt_in(
+        locale,
+        key,
+        &[("reason", worker_problem_in(locale, reason))],
+    )
+}
+
+/// What live speaker analysis is doing, independently of transcription.
+pub fn identity_notice_in(locale: Locale, identity: &LiveIdentityState) -> Option<String> {
     Some(match &identity.status {
         LiveIdentityStatus::Idle | LiveIdentityStatus::Ready => return None,
-        LiveIdentityStatus::Disabled => "Live speaker identification is off in Settings: lines \
-             show Me / Others only. Recording and the live transcript go on."
-            .to_owned(),
-        LiveIdentityStatus::Loading { .. } => {
-            "Loading the speaker models. Lines show Me and Others until they’re ready.".to_owned()
+        LiveIdentityStatus::Disabled => i18n::t_in(locale, Key::PanelSpeakerOff).into(),
+        LiveIdentityStatus::Loading { .. } => i18n::t_in(locale, Key::PanelSpeakerLoading).into(),
+        LiveIdentityStatus::Behind => i18n::t_in(locale, Key::PanelSpeakerBehind).into(),
+        LiveIdentityStatus::Restarting { reason } => {
+            worker_notice_in(locale, Key::PanelSpeakerRestart, *reason)
         }
-        LiveIdentityStatus::Behind => "Speaker analysis is catching up: some older audio was \
-             skipped. Recording is unaffected."
-            .to_owned(),
-        LiveIdentityStatus::Restarting { reason } => format!(
-            "Speaker analysis stopped and is restarting. {} Lines show Me / Others meanwhile. \
-             Recording is unaffected.",
-            worker_problem(*reason)
-        ),
-        LiveIdentityStatus::Unavailable { reason } => format!(
-            "Speaker analysis is unavailable. {} Lines show Me / Others only. Recording is \
-             unaffected.",
-            worker_problem(*reason)
-        ),
+        LiveIdentityStatus::Unavailable { reason } => {
+            worker_notice_in(locale, Key::PanelSpeakerUnavailable, *reason)
+        }
     })
 }
 
-/// What the live transcript preview is doing while recording, when there is
-/// anything to say: its model still loading, a restart, or no preview at all.
-pub fn preview_notice(preview: &PreviewState) -> Option<String> {
+/// The preview worker can fail independently of recording.
+pub fn preview_notice_in(locale: Locale, preview: &PreviewState) -> Option<String> {
     Some(match preview {
         PreviewState::Ready { .. } => return None,
-        PreviewState::Off => "Live transcript off for this recording; the recording and its \
-             final transcript are unaffected."
-            .to_owned(),
-        PreviewState::Loading { .. } => "Loading the live transcription model. Lines appear when it’s ready. Recording is unaffected.".into(),
-        PreviewState::Restarting { reason, .. } => format!(
-            "Live transcript interrupted. {} Restarting. Recording is unaffected.",
-            worker_problem(*reason)
-        ),
-        PreviewState::Unavailable { reason } => format!(
-            "Live transcript unavailable for this recording. {} Recording is unaffected; the \
-             full transcript is made after the meeting.",
-            worker_problem(*reason)
-        ),
+        PreviewState::Off => i18n::t_in(locale, Key::PanelTranscriptOff).into(),
+        PreviewState::Loading { .. } => i18n::t_in(locale, Key::PanelTranscriptLoading).into(),
+        PreviewState::Restarting { reason, .. } => {
+            worker_notice_in(locale, Key::PanelTranscriptRestart, *reason)
+        }
+        PreviewState::Unavailable { reason } => {
+            worker_notice_in(locale, Key::PanelTranscriptUnavailable, *reason)
+        }
     })
 }
 
@@ -1354,7 +1439,8 @@ pub fn preview_notice(preview: &PreviewState) -> Option<String> {
 /// stop relies on the microphone alone while it can't read the call. A
 /// degraded reader says why, from the diagnostics of its latest batch
 /// (`health`, never call evidence).
-pub fn reader_notice(
+pub fn reader_notice_in(
+    locale: Locale,
     reader: Option<&ReaderStatus>,
     health: Option<&ReaderHealth>,
     app_name: Option<&str>,
@@ -1363,15 +1449,15 @@ pub fn reader_notice(
 
     let cause = match reader? {
         ReaderStatus::Reading | ReaderStatus::Paused => return None,
-        ReaderStatus::Starting => return Some("Connecting to the meeting window…".into()),
+        ReaderStatus::Starting => {
+            return Some(i18n::t_in(locale, Key::PanelReaderConnecting).into());
+        }
         ReaderStatus::Refused { refusal } => Some(match refusal {
-            ReaderStartRefusal::Untrusted => "Accessibility access is off.",
-            ReaderStartRefusal::NoRule => {
-                "BroScribe doesn't know how to read this app's window yet."
-            }
+            ReaderStartRefusal::Untrusted => Key::PanelReaderUntrusted,
+            ReaderStartRefusal::NoRule => Key::PanelReaderUnsupported,
             ReaderStartRefusal::Prepare
             | ReaderStartRefusal::Attach
-            | ReaderStartRefusal::Observe => "Reading the window failed.",
+            | ReaderStartRefusal::Observe => Key::PanelReaderFailed,
         }),
         ReaderStatus::Unavailable => None,
         ReaderStatus::Degraded { .. } => {
@@ -1380,37 +1466,32 @@ pub fn reader_notice(
                 .map(|reason| match reason {
                     IncompleteReason::IdentityCap
                     | IncompleteReason::NodeCap
-                    | IncompleteReason::DepthCap => "The window has too much to read.",
+                    | IncompleteReason::DepthCap => Key::PanelReaderCapacity,
                     IncompleteReason::TimeBudget | IncompleteReason::Transient => {
-                        "The app is slow to answer. BroScribe keeps trying."
+                        Key::PanelReaderSlow
                     }
                     IncompleteReason::Clipped | IncompleteReason::ReadFailed => {
-                        "Part of the window couldn't be read."
+                        Key::PanelReaderPartial
                     }
-                    IncompleteReason::Failed => "Reading the window failed.",
-                    IncompleteReason::NoCallRule => {
-                        "BroScribe doesn't know how to read this app's window yet."
-                    }
+                    IncompleteReason::Failed => Key::PanelReaderFailed,
+                    IncompleteReason::NoCallRule => Key::PanelReaderUnsupported,
                 })
         }
     };
-    let window = app_name.map_or_else(|| "meeting window".into(), |app| format!("{app} window"));
-    let mut notice = format!(
-        "BroScribe can't read the {window}, so automatic stop uses the microphone only. Recording isn't affected."
+    let window = app_name.map_or_else(
+        || i18n::t_in(locale, Key::PanelReaderWindow).to_owned(),
+        |app| i18n::fmt_in(locale, Key::PanelReaderApp, &[("app", app)]),
     );
+    let mut notice = i18n::fmt_in(locale, Key::PanelReaderNotice, &[("window", &window)]);
     if let Some(cause) = cause {
         notice.push(' ');
-        notice.push_str(cause);
+        notice.push_str(i18n::t_in(locale, cause));
     }
     if health.is_some_and(|health| health.manual_accessibility == ManualAccessibility::Failed) {
-        notice.push_str(" BroScribe couldn't turn on the app's accessibility mode.");
+        notice.push(' ');
+        notice.push_str(i18n::t_in(locale, Key::PanelReaderManual));
     }
     Some(notice)
-}
-
-/// A duration of audio or a countdown: "45 s", "12 min", "2 h 05 min".
-pub fn duration_text(seconds: f64) -> String {
-    crate::ui::format::length(seconds)
 }
 
 fn pause_track(pause: &broscribe_core::schema::TrackPause) -> Option<Track> {
@@ -1422,34 +1503,39 @@ fn pause_track(pause: &broscribe_core::schema::TrackPause) -> Option<Track> {
     }
 }
 
-fn track_name(track: Track) -> &'static str {
-    match track {
-        Track::Mic => "Me (microphone)",
-        Track::System => "Others (system audio)",
-    }
-}
-
-/// Live status text for one track's state change, without the retry countdown
-/// or dropped-frame counter (which live in separate non-live nodes, ACC-18).
-/// Returns `(text, attention)`.
-pub fn track_status_text(health: &TrackHealth) -> (String, bool) {
-    track_capture_text(health.track, health.state.into())
-}
-
-fn track_capture_text(track: Track, state: TrackCaptureState) -> (String, bool) {
-    let name = track_name(track);
-    match state {
-        TrackCaptureState::Capturing => (format!("{name}: recording"), false),
-        TrackCaptureState::Restarting => {
-            (format!("{name} lost its device. Restarting it now."), true)
+fn track_capture_text_in(locale: Locale, track: Track, state: TrackCaptureState) -> (String, bool) {
+    let name = i18n::t_in(
+        locale,
+        match track {
+            Track::Mic => Key::PanelTrackMic,
+            Track::System => Key::PanelTrackSystem,
+        },
+    );
+    let key = match state {
+        TrackCaptureState::Capturing | TrackCaptureState::NoAccess => {
+            let recording = state == TrackCaptureState::Capturing;
+            let state = i18n::t_in(
+                locale,
+                if recording {
+                    Key::MeterRecording
+                } else {
+                    Key::MeterNoAccess
+                },
+            );
+            return (
+                i18n::fmt_in(
+                    locale,
+                    Key::MeterStatus,
+                    &[("track", name), ("state", state)],
+                ),
+                !recording,
+            );
         }
-        TrackCaptureState::Waiting => (format!("{name} lost its device. Trying again."), true),
-        TrackCaptureState::Unknown => (
-            format!("BroScribe Agent hasn’t reported capture status for {name}."),
-            true,
-        ),
-        TrackCaptureState::NoAccess => (format!("{name}: no access"), true),
-    }
+        TrackCaptureState::Restarting => Key::PanelTrackRestarting,
+        TrackCaptureState::Waiting => Key::PanelTrackWaiting,
+        TrackCaptureState::Unknown => Key::PanelTrackUnknown,
+    };
+    (i18n::fmt_in(locale, key, &[("track", name)]), true)
 }
 
 /// Live alert text in `locale` when the journal disk changes to `Warning` or
@@ -1467,54 +1553,68 @@ pub(crate) fn disk_alert_text_in(
 }
 
 /// Live alert text when the journal disk changes to `Warning` or `Low`; `None`
-/// while `Ok`. Free bytes and headroom stay in [`disk_space_text`] (`Role::Label`)
+/// while `Ok`. Free bytes and headroom stay in [`disk_space_text_in`] (`Role::Label`)
 /// so the alert announces only when the level changes (ACC-18).
 pub fn disk_alert_text(level: DiskLevel) -> Option<&'static str> {
     disk_alert_text_in(crate::i18n::Locale::EnUs, level)
 }
 
 /// Non-live disk free-space and headroom label (`Role::Label`, ACC-18).
-pub fn disk_space_text(disk: &DiskHealth) -> String {
-    disk_space_words(disk, crate::ui::format::estimate)
+pub fn disk_space_text_in(locale: Locale, disk: &DiskHealth) -> String {
+    disk_space_words(locale, disk, crate::ui::format::estimate_in)
 }
 
-fn spoken_disk_space(disk: &DiskHealth) -> String {
-    disk_space_words(disk, crate::ui::format::spoken_estimate)
+fn spoken_disk_space_in(locale: Locale, disk: &DiskHealth) -> String {
+    disk_space_words(locale, disk, crate::ui::format::spoken_estimate_in)
 }
 
-fn disk_space_words(disk: &DiskHealth, estimate: impl Fn(f64) -> String) -> String {
-    let left = estimate(disk.headroom_s);
-    let free = crate::ui::format::bytes(disk.free_bytes);
-    match disk.level {
-        DiskLevel::Ok => format!("Disk · {free} free · {left} of recording"),
-        DiskLevel::Warning => format!("Disk · {free} free · {left} of recording left"),
-        DiskLevel::Low => format!("Disk · {free} free"),
-    }
+fn disk_space_words(
+    locale: Locale,
+    disk: &DiskHealth,
+    estimate: impl Fn(Locale, f64) -> String,
+) -> String {
+    let free = crate::ui::format::bytes_in(locale, disk.free_bytes);
+    let key = match disk.level {
+        DiskLevel::Ok => Key::PanelDiskOk,
+        DiskLevel::Warning => Key::PanelDiskWarning,
+        DiskLevel::Low => return i18n::fmt_in(locale, Key::PanelDiskLow, &[("free", &free)]),
+    };
+    i18n::fmt_in(
+        locale,
+        key,
+        &[
+            ("free", &free),
+            ("left", &estimate(locale, disk.headroom_s)),
+        ],
+    )
 }
 
-/// Live notice while the panel catches up on live updates it missed: its
-/// words stay put however many more are missed (ACC-18).
-pub fn missed_updates_notice() -> &'static str {
-    "The panel missed some live updates; the lines are being reloaded. Recording is \
-     unaffected."
+/// Stable live region. Only the separate non-live count changes (ACC-18).
+pub fn missed_updates_notice_in(locale: Locale) -> &'static str {
+    i18n::t_in(locale, Key::PanelMissed)
 }
 
-/// Non-live count of the live updates missed (`Role::Label`, ACC-18).
-pub fn missed_updates_count(dropped: u64) -> String {
-    crate::ui::format::count(dropped, "update missed", "updates missed")
+pub fn missed_updates_count_in(locale: Locale, dropped: u64) -> String {
+    i18n::plural_in(locale, i18n::PluralKey::PanelMissedCount, dropped)
 }
 
-/// Non-live stop thresholds carried by the agent's one-off low-disk warning
-/// (`Role::Label`); the level itself is [`disk_alert_text`]'s one alert.
-fn disk_stop_text(
+/// The disk alert announces the level. Its thresholds are non-live.
+fn disk_stop_text_in(
+    locale: Locale,
     stop_below_bytes: u64,
     stop_below_s: f64,
-    format_duration: impl Fn(f64) -> String,
+    format_duration: impl Fn(Locale, f64) -> String,
 ) -> String {
-    format!(
-        "The recording stops and saves itself below {} free or {} of recording left.",
-        crate::ui::format::bytes(stop_below_bytes),
-        format_duration(stop_below_s)
+    i18n::fmt_in(
+        locale,
+        Key::PanelDiskStop,
+        &[
+            (
+                "free",
+                &crate::ui::format::bytes_in(locale, stop_below_bytes),
+            ),
+            ("left", &format_duration(locale, stop_below_s)),
+        ],
     )
 }
 
@@ -1524,68 +1624,72 @@ pub fn retry_countdown_remaining(retry_in_s: u64, since_state: Duration) -> u64 
 }
 
 /// One track's capture health; `true` with it when it needs attention.
-pub fn track_health(health: &TrackHealth) -> (String, bool) {
-    let (mut text, attention) = track_status_text(health);
+pub fn track_health_in(locale: Locale, health: &TrackHealth) -> (String, bool) {
+    let (mut text, attention) = track_capture_text_in(locale, health.track, health.state.into());
     if health.dropped_frames > 0 {
-        text.push_str(&format!(
-            " · {} audio frames lost before saving",
-            health.dropped_frames
+        text.push_str(" · ");
+        text.push_str(&i18n::plural_in(
+            locale,
+            i18n::PluralKey::PanelLiveDroppedFrames,
+            health.dropped_frames,
         ));
     }
     (text, attention || health.dropped_frames > 0)
 }
 
-/// The journal disk's headroom; `true` with it while it is low (warned
-/// before the protective stop).
-pub fn disk_health(disk: &DiskHealth) -> (String, bool) {
-    let left = crate::ui::format::estimate(disk.headroom_s);
-    let free = crate::ui::format::bytes(disk.free_bytes);
-    match disk.level {
-        DiskLevel::Ok => (format!("Disk · {free} free · {left} of recording"), false),
-        DiskLevel::Warning => (
-            format!(
-                "Disk space is low: {free} free, {left} of recording left. The recording \
-                 stops and saves itself before the disk fills; free some space to keep going."
-            ),
-            true,
+/// The journal disk's headroom; also signals a warning or protective stop.
+pub fn disk_health_in(locale: Locale, disk: &DiskHealth) -> (String, bool) {
+    let free = crate::ui::format::bytes_in(locale, disk.free_bytes);
+    let words = match disk.level {
+        DiskLevel::Ok => return (disk_space_text_in(locale, disk), false),
+        DiskLevel::Warning => i18n::fmt_in(
+            locale,
+            Key::PanelDiskWarningDetail,
+            &[
+                ("free", &free),
+                (
+                    "left",
+                    &crate::ui::format::estimate_in(locale, disk.headroom_s),
+                ),
+            ],
         ),
-        DiskLevel::Low => (
-            format!(
-                "Disk space is too low ({free} free): the recording is stopping and saving what \
-                 it has."
-            ),
-            true,
-        ),
-    }
+        DiskLevel::Low => i18n::fmt_in(locale, Key::PanelDiskLowDetail, &[("free", &free)]),
+    };
+    (words, true)
 }
 
 /// A problem the capture survived, as it was reported.
-pub fn capture_warning_text(warning: &CaptureWarning) -> String {
+pub fn capture_warning_text_in(locale: Locale, warning: &CaptureWarning) -> String {
+    use crate::ui::format::{bytes_in, length_in};
     match warning {
         CaptureWarning::TrackDown { track, .. } => {
-            track_capture_text(*track, TrackCaptureState::Waiting).0
+            track_capture_text_in(locale, *track, TrackCaptureState::Waiting).0
         }
-        CaptureWarning::TrackResumed { track, gap_s, .. } => format!(
-            "{} is back. The {} gap is kept as silence.",
-            if *track == Track::Mic { "The microphone" } else { "System audio" },
-            duration_text(*gap_s)
+        CaptureWarning::TrackResumed { track, gap_s, .. } => i18n::fmt_in(
+            locale,
+            match track {
+                Track::Mic => Key::PanelCaptureMic,
+                Track::System => Key::PanelCaptureSystem,
+            },
+            &[("gap", &length_in(locale, *gap_s))],
         ),
         CaptureWarning::DiskLow {
             free_bytes,
             headroom_s,
             stop_below_bytes,
             stop_below_s,
-        } => format!(
-            "Disk space is low: {} free, about {} of recording. The recording stops and saves \
-             itself below {} or {} of recording left.",
-            crate::ui::format::bytes(*free_bytes),
-            duration_text(*headroom_s),
-            crate::ui::format::bytes(*stop_below_bytes),
-            duration_text(*stop_below_s)
+        } => i18n::fmt_in(
+            locale,
+            Key::PanelDiskThresholds,
+            &[
+                ("free", &bytes_in(locale, *free_bytes)),
+                ("left", &length_in(locale, *headroom_s)),
+                ("size", &bytes_in(locale, *stop_below_bytes)),
+                ("time", &length_in(locale, *stop_below_s)),
+            ],
         ),
         CaptureWarning::PreviewUnavailable => {
-            "The live transcript can't run for this recording. Recording isn't affected; the transcript is made after the meeting."
-                .to_owned()
+            i18n::t_in(locale, Key::PanelCaptureUnavailable).into()
         }
     }
 }
@@ -1835,7 +1939,7 @@ pub fn stopped_summary_in(
             }
         }
         StoppedRecordingState::Running { fraction } => fraction
-            .and_then(crate::ui::format::progress_percent)
+            .and_then(|value| crate::ui::format::progress_percent_in(locale, value))
             .map_or_else(
                 || i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned(),
                 |percent| {
@@ -1884,12 +1988,6 @@ pub fn stopped_summary(
     )
 }
 
-/// How live names relate to the saved meeting, in the Transcript info popover.
-pub const LIVE_LIBRARY_UNAVAILABLE: &str =
-    "Open the library used by BroScribe Agent to name speakers or edit attendance.";
-
-const LIVE_EXPLANATION: &str = "Names this line now. After the meeting, BroScribe can name the speaker and learn their voice when at least two lines agree. Check names that need a decision in Review.";
-
 // ---- automatic stop (plan H) ----
 
 /// `record.auto_stop` for `session` as shown: fenced by the shown binding
@@ -1912,33 +2010,32 @@ pub fn auto_stop_call(
 
 /// What a pending automatic stop says about why: a reader-confirmed end
 /// is told apart from the microphone-release fallback.
-pub fn auto_stop_reason(reason: AutoStopReason, app: Option<&AutoStopApp>) -> String {
-    let app = app.map_or("The meeting app", |a| a.app_name.as_str());
-    match reason {
-        AutoStopReason::CallEnded => format!("{app} shows the call has ended"),
-        AutoStopReason::MicReleasedRuleChanged => {
-            format!("{app} released the microphone and no longer matches a call")
-        }
-        AutoStopReason::MicReleasedTimeout => {
-            format!("{app} released the microphone (the call window could not confirm the end)")
-        }
-    }
+pub fn auto_stop_reason_in(
+    locale: Locale,
+    reason: AutoStopReason,
+    app: Option<&AutoStopApp>,
+) -> String {
+    let app = app.map_or_else(
+        || i18n::t_in(locale, Key::PanelStopApp),
+        |a| a.app_name.as_str(),
+    );
+    let key = match reason {
+        AutoStopReason::CallEnded => Key::PanelStopEnded,
+        AutoStopReason::MicReleasedRuleChanged => Key::PanelStopChanged,
+        AutoStopReason::MicReleasedTimeout => Key::PanelStopTimeout,
+    };
+    i18n::fmt_in(locale, key, &[("app", app)])
 }
 
 /// The auto-stop status line, honest about what it relies on.
-pub fn auto_stop_summary(status: Option<&AutoStopStatus>) -> String {
-    let Some(status) = status else {
-        return "Automatic stop needs a newer BroScribe Agent.".to_owned();
+pub fn auto_stop_summary_in(locale: Locale, status: Option<&AutoStopStatus>) -> String {
+    let key = match status {
+        None => Key::PanelStopOutdated,
+        Some(status) if status.app.is_none() => Key::PanelStopUnlinked,
+        Some(status) if status.reader_available => Key::PanelStopBoth,
+        Some(_) => Key::PanelStopMic,
     };
-    if status.app.is_none() {
-        return "Not linked to a call. This recording stops only when you stop it.".to_owned();
-    };
-    if status.reader_available {
-        "Watches the call window and the microphone."
-    } else {
-        "Watches the microphone only (the call window can’t be read)."
-    }
-    .to_owned()
+    i18n::t_in(locale, key).into()
 }
 
 /// The countdown shown for a pending stop: the agent's remaining grace less
@@ -1949,14 +2046,10 @@ pub fn auto_stop_remaining(remaining_s: u64, since_state: Duration) -> u64 {
 
 /// The status of an answered `record.auto_stop`.
 pub fn auto_stop_outcome(status: &AutoStopStatus) -> ControlStatus {
-    ControlStatus::done(match (&status.app, status.enabled) {
-        (Some(app), true) => format!(
-            "Automatic stop is on: saving when the {} call ends.",
-            app.app_name
-        ),
-        _ => "Automatic stop is off for this recording; it keeps recording until you stop it."
-            .to_owned(),
-    })
+    match (&status.app, status.enabled) {
+        (Some(app), true) => ControlStatus::done(ControlText::AutoStop(app.app_name.clone())),
+        _ => ControlStatus::done(Key::PanelStopOff),
+    }
 }
 
 /// `record.tag` adding the comma-separated tags of `input` literally;
@@ -1979,22 +2072,13 @@ pub fn remove_tag_call(session_id: &str, tag: &str) -> Call {
 
 /// The status of an answered participant confirmation for `label`.
 pub fn participant_outcome(value: &Value, label: &str) -> ControlStatus {
-    participant_outcome_in(Locale::EnUs, value, label)
-}
-
-fn participant_outcome_in(locale: Locale, value: &Value, label: &str) -> ControlStatus {
+    let text = |key| ControlText::Attendance(key, label.to_owned());
     match value["status"].as_str() {
         // The agent's message ends in the refusal's code: never shown.
-        Some("partial") => ControlStatus::Failed(i18n::fmt_in(
-            locale,
-            Key::FeedbackAgentPartialAttendance,
-            &[("label", label)],
-        )),
-        Some("removed") => ControlStatus::done(format!("Removed {label} from attendance.")),
-        _ if value["created"] == true => ControlStatus::done(format!(
-            "Added {label} as a new person (name only, no voice) and confirmed attendance."
-        )),
-        _ => ControlStatus::done(format!("Confirmed attendance: {label}.")),
+        Some("partial") => ControlStatus::Failed(text(Key::FeedbackAgentPartialAttendance)),
+        Some("removed") => ControlStatus::done(text(Key::PanelAttendanceRemoved)),
+        _ if value["created"] == true => ControlStatus::done(text(Key::PanelAttendanceCreated)),
+        _ => ControlStatus::done(text(Key::PanelAttendanceConfirmed)),
     }
 }
 
@@ -2002,13 +2086,13 @@ fn participant_outcome_in(locale: Locale, value: &Value, label: &str) -> Control
 pub fn title_outcome(value: &Value) -> ControlStatus {
     match (value["status"].as_str(), value["meeting_id"].as_str()) {
         (Some("already_published"), Some(meeting_id)) => ControlStatus::Done {
-            text: "This recording is already saved as a meeting: rename it there.".into(),
+            text: Key::PanelRenameMeeting.into(),
             meeting: Some(MeetingLink {
                 meeting_id: meeting_id.to_owned(),
                 offer_delete: false,
             }),
         },
-        _ => ControlStatus::done("Title saved. It replaces calendar and window titles."),
+        _ => ControlStatus::done(Key::PanelTitleSaved),
     }
 }
 
@@ -2023,13 +2107,14 @@ pub(super) fn legacy_discard_status(value: &Value) -> ControlStatus {
         || text.clone(),
         |path| {
             format!(
-                "{} — created by an older version of BroScribe",
-                path.display()
+                "{} — {}",
+                path.display(),
+                broscribe_core::cleanup::Left::LegacyAudio.words()
             )
         },
     );
     ControlStatus::MeetingDeleted {
-        text,
+        text: Key::ActivityFeedbackLegacyLeftInPlace.into(),
         details,
         folder,
     }
@@ -2038,20 +2123,15 @@ pub(super) fn legacy_discard_status(value: &Value) -> ControlStatus {
 pub fn discard_outcome(value: &Value) -> ControlStatus {
     match (value["status"].as_str(), value["meeting_id"].as_str()) {
         (Some("already_saved"), Some(meeting_id)) => ControlStatus::Done {
-            text: "This recording was already saved as a meeting, so nothing was discarded. \
-                   You can delete the meeting instead."
-                .into(),
+            text: Key::PanelAlreadySaved.into(),
             meeting: Some(MeetingLink {
                 meeting_id: meeting_id.to_owned(),
                 offer_delete: true,
             }),
         },
         (Some("left_in_place"), _) => legacy_discard_status(value),
-        _ if value["cleanup"] == "pending" => ControlStatus::done(
-            "Recording discarded; nothing was saved. Its files are being removed in the \
-             background.",
-        ),
-        _ => ControlStatus::done("Recording discarded; nothing was saved."),
+        _ if value["cleanup"] == "pending" => ControlStatus::done(Key::PanelDiscardPending),
+        _ => ControlStatus::done(Key::PanelDiscarded),
     }
 }
 
@@ -2211,7 +2291,7 @@ pub struct RecordingPanel {
     exclusion_setting: bool,
     exclusion_applied: Option<bool>,
     exclusion_pending: bool,
-    exclusion_error: Option<String>,
+    exclusion_error: Option<view::ExclusionError>,
     /// Why this window is not the always-on-top overlay, when it failed.
     overlay_warning: bool,
     /// That this platform has no persistent overlay (informational).
@@ -2270,14 +2350,8 @@ enum LiveReviews {
 
 /// What a saved recording says about its live names left for review, when
 /// any are.
-pub fn live_review_notice(count: usize) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("Open the meeting to check 1 name you gave while recording.".to_owned()),
-        n => Some(format!(
-            "Open the meeting to check {n} names you gave while recording."
-        )),
-    }
+pub fn live_review_notice_in(locale: Locale, count: usize) -> Option<String> {
+    (count != 0).then(|| i18n::plural_in(locale, i18n::PluralKey::PanelReviewCount, count as u64))
 }
 
 /// "Name…" on a live row.
@@ -2660,11 +2734,16 @@ pub fn prepare_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
                     window.activate_window();
                     if !window.has_active_dialog(cx) {
                         let panel = panel.downgrade();
-                        view.confirm_draft_close("Discard edits", window, cx, move |window, cx| {
-                            let _ =
-                                panel.update(cx, |view, cx| view.discard_unsaved_edits(window, cx));
-                            cx.defer(on_resolved);
-                        });
+                        view.confirm_draft_close(
+                            Key::PanelDiscardEdits,
+                            window,
+                            cx,
+                            move |window, cx| {
+                                let _ = panel
+                                    .update(cx, |view, cx| view.discard_unsaved_edits(window, cx));
+                                cx.defer(on_resolved);
+                            },
+                        );
                     }
                     false
                 })
@@ -2695,7 +2774,9 @@ fn post_overlay_notice(notifications: &Entity<NotificationHost>, cx: &mut App) {
 /// The recording controls window's title: in the native title bar and,
 /// where the window system leaves decorations to the app, in the bar
 /// BroScribe draws ([`crate::ui::chrome::framed_panel`]).
-const WINDOW_TITLE: &str = "Recording controls";
+fn window_title_in(locale: Locale) -> &'static str {
+    i18n::t_in(locale, Key::LibraryWaitingControls)
+}
 
 /// Minimum height of the compact floating pill window (`64 px` at Standard;
 /// expanded controls keep the 360×440 minimum in `PANEL_MIN`).
@@ -2743,7 +2824,7 @@ fn panel_window_options(
         focus,
         is_minimizable: false,
         titlebar: Some(TitlebarOptions {
-            title: Some(crate::ui::windows::title(WINDOW_TITLE).into()),
+            title: Some(crate::ui::windows::title(window_title_in(i18n::locale(cx))).into()),
             ..Default::default()
         }),
         ..crate::ui::assets::window_options(cx)
@@ -2806,7 +2887,7 @@ fn open_panel(
                     if !approved.replace(false) && panel.has_unsaved_edits(cx) {
                         let approved = approved.clone();
                         panel.confirm_draft_close(
-                            "Discard and close",
+                            Key::PanelDiscardClose,
                             window,
                             cx,
                             move |window, cx| {
@@ -3086,8 +3167,36 @@ mod tests {
             },
             Instant::now()
         ));
-        let (time, track, ..) = panel.lines[0].presentation();
+        let (time, track, ..) = panel.lines[0].presentation_in(Locale::EnUs);
         assert_eq!((time.as_str(), track), ("0:03–0:08", "Others"));
+    }
+
+    #[test]
+    fn preview_translates_track_labels_but_keeps_saved_names_and_words_verbatim() {
+        for (speaker, track) in [
+            (LiveSpeaker::Me, Some(Track::Mic)),
+            (LiveSpeaker::Others, Some(Track::System)),
+            (
+                LiveSpeaker::Person {
+                    person_id: "synthetic".into(),
+                    name: "Me".into(),
+                },
+                None,
+            ),
+        ] {
+            let line = PreviewLine::Transcript {
+                at_s: 1.,
+                speaker,
+                text: "Synthetic words".into(),
+            };
+            for locale in Locale::ALL {
+                let (_, name, _, words, spoken) = line.presentation_in(locale);
+                let expected = track.map_or("Me", |t| track_label_in(locale, t));
+                assert_eq!(name, expected);
+                assert_eq!(words, "Synthetic words");
+                assert!(spoken.contains(expected) && spoken.contains(words));
+            }
+        }
     }
 
     #[test]
@@ -3334,15 +3443,19 @@ mod tests {
             )),
             "Plain failure (with words)."
         );
+        let ControlStatus::Done {
+            text,
+            meeting: None,
+        } = participant_outcome(
+            &json!({"status": "confirmed", "person_id": "p-1", "created": true}),
+            "Synthetic Newcomer",
+        )
+        else {
+            panic!("expected attendance confirmation")
+        };
         assert_eq!(
-            participant_outcome(
-                &json!({"status": "confirmed", "person_id": "p-1", "created": true}),
-                "Synthetic Newcomer"
-            ),
-            ControlStatus::done(
-                "Added Synthetic Newcomer as a new person (name only, no voice) and confirmed \
-                 attendance."
-            )
+            text.text_in(Locale::EnUs),
+            "Added Synthetic Newcomer as a new person (name only, no voice) and confirmed attendance."
         );
         let ControlStatus::Failed(partial) = participant_outcome(
             &json!({"status": "partial", "person_id": "p-1", "created": true,
@@ -3352,7 +3465,7 @@ mod tests {
             panic!("partial is a failure");
         };
         assert_eq!(
-            partial,
+            partial.text_in(Locale::EnUs),
             "Synthetic Newcomer was added as a new person, but attendance wasn't confirmed. \
              Choose them again to retry."
         );
@@ -3369,7 +3482,7 @@ mod tests {
         assert_eq!(
             title_outcome(&json!({"status": "already_published", "meeting_id": "m-1"})),
             ControlStatus::Done {
-                text: "This recording is already saved as a meeting: rename it there.".into(),
+                text: Key::PanelRenameMeeting.into(),
                 meeting: Some(MeetingLink {
                     meeting_id: "m-1".into(),
                     offer_delete: false
@@ -3394,7 +3507,10 @@ mod tests {
         else {
             panic!("legacy left_in_place must show folder and details");
         };
-        assert_eq!(text, broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE);
+        assert_eq!(
+            text.text_in(Locale::EnUs),
+            broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+        );
         assert_eq!(
             folder,
             Some(std::path::PathBuf::from("/synthetic/journals/s-old"))
@@ -3709,9 +3825,8 @@ mod tests {
             h.daemon.read_with(cx, |d, _| d.error_in(Locale::EnUs)),
             Some("Capture device busy.".into())
         );
-        assert_eq!(
-            h.status(cx, Control::Session),
-            Some(ControlStatus::Failed("Capture device busy.".into()))
+        assert!(
+            matches!(h.status(cx, Control::Session),Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs) == "Capture device busy.")
         );
         // Only a reconnection, or a later successful command, clears it.
         h.daemon.update(cx, |d, cx| d.lost(None, cx));
@@ -3753,7 +3868,7 @@ mod tests {
         ));
         assert!(matches!(
             h.status(cx, Control::Participant),
-            Some(ControlStatus::Failed(text)) if text == "Several people are called that."
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs) == "Several people are called that."
         ));
         assert_ne!(
             picker.read_with(cx, |p, _| p.typed()),
@@ -3766,7 +3881,7 @@ mod tests {
         h.act(cx, |_, _, cx| picker.update(cx, |p, cx| p.use_typed(cx)));
         assert!(matches!(
             h.status(cx, Control::Participant),
-            Some(ControlStatus::Done { text, .. }) if text.contains("name only, no voice")
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).contains("name only, no voice")
         ));
         assert_eq!(
             picker.read_with(cx, |p, _| p.typed()),
@@ -3790,8 +3905,8 @@ mod tests {
         h.act(cx, |_, _, cx| picker.update(cx, |p, cx| p.use_typed(cx)));
         assert!(matches!(
             h.status(cx, Control::Participant),
-            Some(ControlStatus::Failed(text)) if text.contains("attendance wasn't confirmed")
-                && !text.contains("journal write failed")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("attendance wasn't confirmed")
+                && !text.text_in(Locale::EnUs).contains("journal write failed")
         ));
         assert!(
             !h.window
@@ -3823,7 +3938,7 @@ mod tests {
         h.act(cx, |view, window, cx| view.submit_note("s2", window, cx));
         assert!(matches!(
             h.status(cx, Control::Note),
-            Some(ControlStatus::Failed(text)) if text.contains("nothing was changed")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("nothing was changed")
         ));
         assert_eq!(h.value(cx, |v| v.drafts.note.clone()), "Synthetic note");
     }
@@ -3992,7 +4107,7 @@ mod tests {
         );
         assert!(matches!(
             h.status(cx, Control::Title),
-            Some(ControlStatus::Done { text, .. }) if text.starts_with("Title saved")
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).starts_with("Title saved")
         ));
         // Stopped, still processing. Nothing unsaved is left in the panel
         // (its title was saved), so it closes with the capture.
@@ -4147,7 +4262,7 @@ mod tests {
         h.act(cx, |view, window, cx| view.confirm_discard(window, cx));
         assert!(matches!(
             h.status(cx, Control::Discard),
-            Some(ControlStatus::Done { text, .. }) if text.contains("removed in the background")
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).contains("removed in the background")
         ));
         // A discarding session cannot be discarded again.
         h.event(
@@ -4260,6 +4375,23 @@ mod tests {
                 "The old audio stays on disk in /synthetic/journal/synthetic-stopped."
             );
         });
+        // Even the longest translated action fits the minimum panel width.
+        vcx.simulate_resize(size(px(360.), px(440.)));
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.read(tree.find("discard-confirm")),
+                ("Button", i18n::t_in(locale, Key::ActivityDiscardConfirm))
+            );
+            let action = vcx.debug_bounds("discard-confirm").unwrap();
+            assert!(
+                action.left() >= px(0.) && action.right() <= px(360.),
+                "{action:?}"
+            );
+        }
+        assert!(h.agent.calls().is_empty());
     }
 
     #[gpui::test]
@@ -4315,6 +4447,19 @@ mod tests {
             );
             assert!(foreign.contains("belongs to another library"), "{foreign}");
         });
+        vcx.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        vcx.run_until_parked();
+        let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        let save = tree
+            .read(tree.find("legacy-journal-save-s-legacy"))
+            .1
+            .to_owned();
+        click(vcx, "legacy-journal-save-s-legacy", Role::Button);
+        let dialog = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(dialog.read(dialog.find("legacy-journal-confirm")).1, save);
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
+        vcx.run_until_parked();
         click(vcx, "legacy-journal-discard-s-legacy", Role::Button);
         assert!(h.agent.calls().is_empty());
         vcx.simulate_keystrokes("escape");
@@ -4500,11 +4645,11 @@ mod tests {
         h.act(cx, |view, window, cx| view.confirm_discard(window, cx));
         assert!(matches!(
             status(&h, cx, "s1"),
-            Some(ControlStatus::Done { text, .. }) if text == "Recording discarded; nothing was saved."
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs) == "Recording discarded. Nothing was saved."
         ));
         assert!(matches!(
             status(&h, cx, "s2"),
-            Some(ControlStatus::Failed(text)) if text.contains("disk busy")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("disk busy")
         ));
         // A later success on s1 never clears s2's failure.
         assert!(matches!(
@@ -5170,7 +5315,25 @@ mod tests {
                             && node.description == detail
                     }));
                 }
+                // Stored menu items use the language at opening. Retire that menu
+                // without acting on the person or losing the trigger's focus.
+                visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+                visual.run_until_parked();
+                let relabeled = visual.update(crate::ui::a11y_tree::draw_and_read);
+                assert!(!relabeled.nodes.iter().any(|node| node.role == "MenuItem"));
+                // Enter on the restored trigger opens the same person's menu.
+                crate::ui::transient_editors::check::press(&mut visual, "enter");
+                visual.run_until_parked();
+                let menu = visual.update(crate::ui::a11y_tree::draw_and_read);
+                assert!(
+                    menu.nodes
+                        .iter()
+                        .any(|node| node.role == "Menu" && node.name.ends_with(person))
+                );
+                assert!(menu.nodes.iter().any(|node| node.role == "MenuItem"
+                    && node.name == i18n::t_in(Locale::FrFr, Key::PanelDockNameActive)));
                 visual.simulate_keystrokes("escape");
+                visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
             } else {
                 assert!(
                     cards
@@ -5319,7 +5482,10 @@ mod tests {
             shown.focused, focused_without,
             "the bar changed what the panel focuses on open"
         );
-        assert_eq!(title_heading(h.window, cx).as_deref(), Some(WINDOW_TITLE));
+        assert_eq!(
+            title_heading(h.window, cx).as_deref(),
+            Some(window_title_in(Locale::EnUs))
+        );
     }
 
     #[gpui::test]
@@ -5444,7 +5610,7 @@ mod tests {
                     let element = view.transcript_row_frame(
                         SharedString::from(format!("live-turn-{}", turn.turn_id)),
                         &TranscriptRow::plain(RowKey::Turn(turn.turn_id.clone())),
-                        spoken_turn_line(turn),
+                        spoken_turn_line_in(Locale::EnUs, turn),
                         window,
                         cx,
                     );
@@ -5452,7 +5618,7 @@ mod tests {
                         crate::ui::a11y_name(&element).expect("an accessible row");
                     assert_eq!(id, format!("live-turn-{}", turn.turn_id));
                     assert_eq!(role, Role::ListItem);
-                    assert_eq!(label, spoken_turn_line(turn));
+                    assert_eq!(label, spoken_turn_line_in(Locale::EnUs, turn));
                     assert_eq!(
                         label.contains("closest voice · not reliable yet"),
                         flagged,
@@ -5523,12 +5689,15 @@ mod tests {
             "time order"
         );
         assert_eq!(
-            spoken_turn_line(&rows[0]),
+            spoken_turn_line_in(Locale::EnUs, &rows[0]),
             "0 seconds · Me · Named by you · Synthetic Me: synthetic words r1"
         );
-        assert_eq!(turn_badge(&rows[1]), "Suggested · Synthetic Ana");
         assert_eq!(
-            turn_qualifier(&rows[1]).as_deref(),
+            turn_badge_in(Locale::EnUs, &rows[1]),
+            "Suggested · Synthetic Ana"
+        );
+        assert_eq!(
+            turn_qualifier_in(Locale::EnUs, &rows[1]).as_deref(),
             Some("Voice 2 · from this recording")
         );
         // A late, older revision is ignored; a newer one replaces the row.
@@ -5538,7 +5707,7 @@ mod tests {
             cx,
             live_event(live_turn("system-16000", 3, "voice", json!({ "voice": 2 }))),
         );
-        assert_eq!(turn_badge(&turns(&h, cx)[1]), "Voice 2");
+        assert_eq!(turn_badge_in(Locale::EnUs, &turns(&h, cx)[1]), "Voice 2");
         // Unresolved rows say why; unavailable analysis says what is shown.
         let mixed: LiveTurn = serde_json::from_value(live_turn(
             "system-48000",
@@ -5547,18 +5716,21 @@ mod tests {
             json!({ "unresolved": "mixed" }),
         ))
         .unwrap();
-        assert_eq!(turn_badge(&mixed), "Unresolved");
+        assert_eq!(turn_badge_in(Locale::EnUs, &mixed), "Unresolved");
         assert_eq!(
-            turn_qualifier(&mixed).as_deref(),
+            turn_qualifier_in(Locale::EnUs, &mixed).as_deref(),
             Some("more than one voice")
         );
         assert!(
-            identity_notice(&LiveIdentityState {
-                status: LiveIdentityStatus::Unavailable {
-                    reason: WorkerProblem::Exited
-                },
-                epoch: 1,
-            })
+            identity_notice_in(
+                Locale::EnUs,
+                &LiveIdentityState {
+                    status: LiveIdentityStatus::Unavailable {
+                        reason: WorkerProblem::Exited
+                    },
+                    epoch: 1,
+                }
+            )
             .unwrap()
             .contains("Me / Others only")
         );
@@ -5649,7 +5821,7 @@ mod tests {
         let tree = vcx.update(a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("dock-library")).1,
-            LIVE_LIBRARY_UNAVAILABLE
+            i18n::t_in(Locale::EnUs, Key::PanelLibraryUnavailable)
         );
         click(vcx, "dock-someone-new", Role::Button);
         assert!(h.agent.calls().is_empty());
@@ -5977,7 +6149,7 @@ mod tests {
                         view.retargeted,
                         view.chips
                             .iter()
-                            .map(|c| (c.person.name.clone(), c.state.words()))
+                            .map(|c| (c.person.name.clone(), c.state.words_in(Locale::EnUs)))
                             .collect::<Vec<_>>(),
                     )
                 })
@@ -6485,7 +6657,7 @@ mod tests {
         );
         assert!(matches!(
             h.status(cx, Control::Live),
-            Some(ControlStatus::Failed(words)) if words.contains("A suggested line changed")
+            Some(ControlStatus::Failed(words)) if words.text_in(Locale::EnUs).contains("A suggested line changed")
         ));
     }
 
@@ -6528,7 +6700,7 @@ mod tests {
         );
         assert!(matches!(
             h.status(cx, Control::Live),
-            Some(ControlStatus::Done { text, .. }) if text == "Confirmed Synthetic Ana for this line. Agreeing names can teach BroScribe their voice after the meeting."
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs) == "Confirmed Synthetic Ana for this line. Agreeing names can teach BroScribe their voice after the meeting."
         ));
         assert_eq!(turns(&h, cx)[1].status, LiveTurnStatus::Named);
         // Clear works only on a named row and sends no person.
@@ -6560,7 +6732,7 @@ mod tests {
         );
         assert!(matches!(
             h.status(cx, Control::Live),
-            Some(ControlStatus::Failed(text)) if text.contains("changed while you were choosing")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("changed while you were choosing")
         ));
         assert_eq!(h.agent.calls().len(), 2);
 
@@ -6587,7 +6759,7 @@ mod tests {
         ));
         assert!(matches!(
             h.status(cx, Control::Live),
-            Some(ControlStatus::Failed(text)) if text.contains("nothing was changed")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("nothing was changed")
         ));
         assert_eq!(h.agent.snapshots().len(), snapshots + 1);
     }
@@ -6645,7 +6817,7 @@ mod tests {
                 assert_eq!(undo.description, "Undo this line's name");
             });
             assert_eq!(
-                turn_badge(&turns(&h, cx)[1]),
+                turn_badge_in(Locale::EnUs, &turns(&h, cx)[1]),
                 "Named by you · Synthetic Ben"
             );
 
@@ -6655,7 +6827,7 @@ mod tests {
             } else {
                 click(&mut visual, "live-naming-undo", Role::Button);
                 assert_eq!(
-                    turn_badge(&turns(&h, cx)[1]),
+                    turn_badge_in(Locale::EnUs, &turns(&h, cx)[1]),
                     "Named by you · Synthetic Ana"
                 );
                 2
@@ -6854,6 +7026,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn automatic_stop_keeps_the_countdown_and_keep_recording_in_view_at_largest(
+        cx: &mut TestAppContext,
+    ) {
+        let h = Harness::new(cx);
+        h.event(cx, recording_auto("synthetic", pending_stop(1)));
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        set_largest_text(vcx);
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            for (width, height) in [(420., 712.), (360., 440.)] {
+                vcx.simulate_resize(size(px(width), px(height)));
+                vcx.run_until_parked();
+                let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+                for id in ["auto-stop-keep", "auto-stop-countdown"] {
+                    assert_eq!(tree.all(id).len(), 1);
+                    assert_inside(
+                        vcx.debug_bounds(id).expect(id),
+                        Bounds::new(
+                            gpui::Point::default(),
+                            vcx.update(|window, _| window.viewport_size()),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn keep_recording_cancels_the_pending_stop_for_this_session(cx: &mut TestAppContext) {
         let h = Harness::new(cx);
         h.event(cx, recording_auto("s1", pending_stop(3)));
@@ -6874,7 +7074,7 @@ mod tests {
         ));
         assert!(matches!(
             h.status(cx, Control::AutoStop),
-            Some(ControlStatus::Done { text, .. }) if text.contains("off for this recording")
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).contains("off for this recording")
         ));
         let shown = auto_stop(&h, cx).unwrap();
         assert_eq!(
@@ -6902,9 +7102,18 @@ mod tests {
         });
         assert!(matches!(
             h.status(cx, Control::AutoStop),
-            Some(ControlStatus::Failed(text)) if text.contains("changed meanwhile")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("changed meanwhile")
         ));
         assert_eq!(auto_stop(&h, cx).unwrap().generation, 3, "nothing changed");
+        // Details has a switch as well as Keep recording. Report the refusal once.
+        h.act(cx, |panel, _, cx| {
+            panel.tab = RecordingPanelTab::Details;
+            cx.notify();
+        });
+        let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        tree.find("auto-stop-switch");
+        assert_eq!(tree.all("status-autostop-s1-").len(), 1);
         // An answer for s1 arriving after s2 replaced it never touches s2.
         h.agent.answer(|_| {
             Ok(json!({
@@ -6957,7 +7166,7 @@ mod tests {
         ));
         assert!(matches!(
             h.status(cx, Control::AutoStop),
-            Some(ControlStatus::Done { text, .. }) if text.contains("Synthetic Teams call ends")
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).contains("Synthetic Teams call ends")
         ));
         // An agent whose state has no automatic stop: nothing to send.
         h.event(cx, recording("s2"));
@@ -8046,7 +8255,7 @@ mod tests {
         assert!(h.open_now(cx));
         assert!(matches!(
             h.status(cx, Control::Title),
-            Some(ControlStatus::Done { text, .. }) if text.starts_with("Title saved")
+            Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).starts_with("Title saved")
         ));
         // The next recording reuses the panel. A "Discard" confirmation
         // open when it ends keeps it; cancelling it, with nothing else left,
@@ -8502,14 +8711,26 @@ mod tests {
         vcx.simulate_keystrokes("enter");
         assert_eq!(
             h.status(vcx, Control::Note),
-            Some(ControlStatus::done("Note added at 12:43."))
+            Some(ControlStatus::done(ControlText::Mark(
+                Key::PanelNoteAdded,
+                "12:43".into()
+            )))
         );
         h.type_into(vcx, |panel| panel.drafts.note.clone(), "Synthetic mark");
         click(vcx, "panel-bookmark", Role::Button);
-        assert_eq!(
-            h.status(vcx, Control::Note),
-            Some(ControlStatus::done("Bookmark added at 12:43."))
-        );
+        let Some(ControlStatus::Done {
+            text,
+            meeting: None,
+        }) = h.status(vcx, Control::Note)
+        else {
+            panic!("expected bookmark confirmation");
+        };
+        for locale in Locale::ALL {
+            assert_eq!(
+                text.text_in(locale),
+                i18n::fmt_in(locale, Key::PanelBookmarkAdded, &[("time", "12:43")])
+            );
+        }
         assert!(
             matches!(&h.agent.calls()[..], [Call::RecordNote { session_id, text }, Call::RecordBookmark { session_id: mark_session, label: Some(mark) }] if session_id == "s1" && mark_session == "s1" && text == "Synthetic note" && mark == "Synthetic mark")
         );
@@ -8649,6 +8870,59 @@ mod tests {
     // ---- the live transcript list (USR03) ----
 
     #[gpui::test]
+    fn language_changes_preserve_the_live_picker_focus_query_and_recording_drafts(
+        cx: &mut TestAppContext,
+    ) {
+        let h = Harness::new(cx);
+        live_agent(&h, |_| Ok(json!({})));
+        h.event(cx, recording("s1"));
+        h.type_into(cx, |v| v.drafts.note.clone(), "Synthetic note");
+        h.type_into(cx, |v| v.drafts.tag.clone(), "Synthetic tag");
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(420.), px(820.)));
+        h.act(vcx, |panel, window, cx| {
+            act_on_live_turn(panel, "system-16000", LiveAction::Name, window, cx);
+        });
+        h.act(vcx, |panel, window, cx| {
+            panel.live_picker().unwrap().update(cx, |picker, cx| {
+                picker.set_query("Synthetic query", window, cx)
+            });
+        });
+        let calls = h.agent.calls().len();
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            let name = i18n::fmt_in(
+                locale,
+                Key::PanelLiveNameSpeaker,
+                &[
+                    ("time", "0:01"),
+                    ("track", track_label_in(locale, Track::System)),
+                ],
+            );
+            assert_eq!(tree.read(tree.find("live-naming-title")).1, name);
+            assert_eq!(tree.read(tree.find("person-picker")).1, name);
+            assert_eq!(
+                tree.read(tree.find("live-line-scope")).1,
+                crate::ui::naming_popover::live_scope_in(locale)
+            );
+            h.act(vcx, |panel, window, cx| {
+                let picker = panel.live_picker().unwrap().read(cx);
+                assert_eq!(picker.query(), "Synthetic query");
+                assert!(picker.search_focused(window, cx));
+            });
+            assert_eq!(
+                vcx.window_title(),
+                Some(crate::ui::windows::title(window_title_in(locale)))
+            );
+            assert_eq!(h.value(vcx, |v| v.drafts.note.clone()), "Synthetic note");
+            assert_eq!(h.value(vcx, |v| v.drafts.tag.clone()), "Synthetic tag");
+            assert_eq!(h.agent.calls().len(), calls);
+        }
+    }
+
+    #[gpui::test]
     fn live_transcript_keyboard_actions_and_picker_have_independent_accessible_names(
         cx: &mut TestAppContext,
     ) {
@@ -8680,7 +8954,7 @@ mod tests {
         }
         assert_eq!(
             tree.read(tree.find("live-explanation")),
-            ("Label", LIVE_EXPLANATION)
+            ("Label", i18n::t_in(Locale::EnUs, Key::PanelLiveExplanation))
         );
         h.act(vcx, |panel, window, cx| {
             panel.transcript_focus.focus(window, cx)
@@ -8725,7 +8999,10 @@ mod tests {
         );
         assert_eq!(
             tree.read(tree.find("live-line-scope")),
-            ("Note", crate::ui::naming_popover::LIVE_SCOPE)
+            (
+                "Note",
+                crate::ui::naming_popover::live_scope_in(Locale::EnUs)
+            )
         );
         assert_eq!(
             tree.read(tree.find("live-naming-accept")),
@@ -9681,7 +9958,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             gone,
-            Some(ControlStatus::Failed(text)) if text.contains("left the live preview")
+            Some(ControlStatus::Failed(text)) if text.text_in(Locale::EnUs).contains("left the live preview")
         ));
         assert_eq!(neighbour, None, "never shown on another row");
         assert!(
@@ -9797,28 +10074,38 @@ mod tests {
             model: Some("synthetic-asr".into()),
             elapsed_ms: 12_400,
         };
-        let loading = preview_notice(&loading).unwrap();
+        let loading = preview_notice_in(Locale::EnUs, &loading).unwrap();
         assert!(loading.contains("Loading the live transcription model"));
         assert!(!loading.contains("synthetic-asr") && !loading.contains("12"));
         assert_eq!(
-            preview_notice(&PreviewState::Ready {
-                model: "synthetic-asr".into()
-            }),
+            preview_notice_in(
+                Locale::EnUs,
+                &PreviewState::Ready {
+                    model: "synthetic-asr".into()
+                }
+            ),
             None
         );
-        let gone = preview_notice(&PreviewState::Unavailable {
-            reason: WorkerProblem::LoadTimeout,
-        })
+        let gone = preview_notice_in(
+            Locale::EnUs,
+            &PreviewState::Unavailable {
+                reason: WorkerProblem::LoadTimeout,
+            },
+        )
         .unwrap();
         assert!(gone.contains("took too long to load") && gone.contains("Recording is unaffected"));
-        let off = identity_notice(&LiveIdentityState {
-            status: LiveIdentityStatus::Disabled,
-            epoch: 0,
-        })
+        let off = identity_notice_in(
+            Locale::EnUs,
+            &LiveIdentityState {
+                status: LiveIdentityStatus::Disabled,
+                epoch: 0,
+            },
+        )
         .unwrap();
         assert!(off.contains("off in Settings") && off.contains("live transcript go on"));
         assert!(
-            reader_notice(
+            reader_notice_in(
+                Locale::EnUs,
                 Some(&ReaderStatus::Degraded {
                     reason: broscribe_ipc::ReaderDegraded::Silent
                 }),
@@ -9828,9 +10115,9 @@ mod tests {
             .unwrap()
             .contains("can't read the Zoom window, so automatic stop uses the microphone only")
         );
-        assert_eq!(reader_notice(None, None, None), None);
+        assert_eq!(reader_notice_in(Locale::EnUs, None, None, None), None);
         assert_eq!(
-            reader_notice(Some(&ReaderStatus::Reading), None, None),
+            reader_notice_in(Locale::EnUs, Some(&ReaderStatus::Reading), None, None),
             None
         );
 
@@ -9839,9 +10126,10 @@ mod tests {
         let unusable = ReaderStatus::Degraded {
             reason: broscribe_ipc::ReaderDegraded::UnusableCallState,
         };
-        let with =
-            |health: ReaderHealth| reader_notice(Some(&unusable), Some(&health), None).unwrap();
-        let plain = reader_notice(Some(&unusable), None, None).unwrap();
+        let with = |health: ReaderHealth| {
+            reader_notice_in(Locale::EnUs, Some(&unusable), Some(&health), None).unwrap()
+        };
+        let plain = reader_notice_in(Locale::EnUs, Some(&unusable), None, None).unwrap();
         assert_eq!(with(ReaderHealth::default()), plain);
         let capped = with(ReaderHealth {
             incomplete: Some(IncompleteReason::NodeCap),
@@ -9869,39 +10157,56 @@ mod tests {
             ..ReaderHealth::default()
         };
         assert_eq!(
-            reader_notice(Some(&ReaderStatus::Reading), Some(&failing), None),
+            reader_notice_in(
+                Locale::EnUs,
+                Some(&ReaderStatus::Reading),
+                Some(&failing),
+                None
+            ),
             None
         );
         assert_ne!(
-            preview_notice(&PreviewState::Unavailable {
-                reason: WorkerProblem::ModelMissing
-            }),
-            preview_notice(&PreviewState::Unavailable {
-                reason: WorkerProblem::LoadTimeout
-            })
+            preview_notice_in(
+                Locale::EnUs,
+                &PreviewState::Unavailable {
+                    reason: WorkerProblem::ModelMissing
+                }
+            ),
+            preview_notice_in(
+                Locale::EnUs,
+                &PreviewState::Unavailable {
+                    reason: WorkerProblem::LoadTimeout
+                }
+            )
         );
 
-        let (track, attention) = track_health(&TrackHealth {
-            track: Track::Mic,
-            state: TrackState::Waiting,
-            revision: None,
-            dropped_frames: 480,
-            failures: 2,
-            last_error: Some("synthetic device unplugged".into()),
-            retry_in_s: Some(4.),
-        });
+        let (track, attention) = track_health_in(
+            Locale::EnUs,
+            &TrackHealth {
+                track: Track::Mic,
+                state: TrackState::Waiting,
+                revision: None,
+                dropped_frames: 480,
+                failures: 2,
+                last_error: Some("synthetic device unplugged".into()),
+                retry_in_s: Some(4.),
+            },
+        );
         assert!(attention);
         assert!(track.contains("Trying again.") && track.contains("480 audio frames"));
         assert!(
             track.contains("lost its device. Trying again") && !track.contains("unplugged"),
             "{track}"
         );
-        assert!(!track_health(&TrackHealth::capturing(Track::System)).1);
-        let (disk, attention) = disk_health(&DiskHealth {
-            free_bytes: 2_500_000_000,
-            headroom_s: 5_400.,
-            level: DiskLevel::Warning,
-        });
+        assert!(!track_health_in(Locale::EnUs, &TrackHealth::capturing(Track::System)).1);
+        let (disk, attention) = disk_health_in(
+            Locale::EnUs,
+            &DiskHealth {
+                free_bytes: 2_500_000_000,
+                headroom_s: 5_400.,
+                level: DiskLevel::Warning,
+            },
+        );
         assert!(attention);
         assert!(disk.contains("about 1 h 30 min") && disk.contains("before the disk fills"));
 
@@ -9968,9 +10273,9 @@ mod tests {
             .contains('%'),
             "no invented progress"
         );
-        assert_eq!(live_review_notice(0), None);
+        assert_eq!(live_review_notice_in(Locale::EnUs, 0), None);
         assert_eq!(
-            live_review_notice(2).as_deref(),
+            live_review_notice_in(Locale::EnUs, 2).as_deref(),
             Some("Open the meeting to check 2 names you gave while recording.")
         );
     }
@@ -11100,7 +11405,7 @@ mod tests {
             assert!(matches!(
                 h.status(cx, control),
                 Some(ControlStatus::Done { meeting: None, text })
-                    if text.contains("unavailable in this library")
+                    if text.text_in(Locale::EnUs).contains("unavailable in this library")
             ));
         }
     }
@@ -12061,7 +12366,10 @@ mod tests {
             let capture = model.track_capture(recording, Track::System);
             assert!(capture.state == TrackCaptureState::Capturing);
             assert_eq!(
-                capture.resumed.map(capture_warning_text).as_deref(),
+                capture
+                    .resumed
+                    .map(|warning| capture_warning_text_in(Locale::EnUs, warning))
+                    .as_deref(),
                 Some("System audio is back. The 7 s gap is kept as silence."),
             );
             assert!(model.track_capture(recording, Track::Mic).resumed.is_none());
@@ -12294,7 +12602,11 @@ mod tests {
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&warned)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &warned)
+                ),
             ]
         );
         assert_eq!(
@@ -12316,12 +12628,21 @@ mod tests {
                 },
             },
         );
-        let stop = disk_stop_text(500_000_000, 600., crate::ui::format::spoken_length);
+        let stop = disk_stop_text_in(
+            Locale::EnUs,
+            500_000_000,
+            600.,
+            crate::ui::format::spoken_length_in,
+        );
         assert_eq!(
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&warned)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &warned)
+                ),
                 node("disk-stop-0", Role::Label, &stop),
             ]
         );
@@ -12334,7 +12655,11 @@ mod tests {
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&lower)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &lower)
+                ),
                 node("disk-stop-0", Role::Label, &stop),
             ]
         );
@@ -12347,7 +12672,11 @@ mod tests {
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &low_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&low)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &low)
+                ),
             ]
         );
         assert_eq!(spoken, [(low_alert, AnnouncementPriority::High)]);
@@ -12406,7 +12735,11 @@ mod tests {
         let (nodes, spoken) = step(&h, cx, with_disk(ok));
         assert_eq!(
             nodes,
-            [node("disk-health-0", Role::Label, &spoken_disk_space(&ok))]
+            [node(
+                "disk-health-0",
+                Role::Label,
+                &spoken_disk_space_in(Locale::EnUs, &ok)
+            )]
         );
         assert!(spoken.iter().all(|(text, _)| !text.contains("Disk")));
 
@@ -12425,13 +12758,22 @@ mod tests {
                 },
             },
         );
-        let stop = disk_stop_text(500_000_000, 600., crate::ui::format::spoken_length);
+        let stop = disk_stop_text_in(
+            Locale::EnUs,
+            500_000_000,
+            600.,
+            crate::ui::format::spoken_length_in,
+        );
         let warned = disk(2_500_000_000, 3_000., DiskLevel::Warning);
         assert_eq!(
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&warned)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &warned)
+                ),
                 node("disk-stop-0", Role::Label, &stop),
             ]
         );
@@ -12445,7 +12787,11 @@ mod tests {
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&health)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &health)
+                ),
                 node("disk-stop-0", Role::Label, &stop),
             ]
         );
@@ -12458,7 +12804,11 @@ mod tests {
             nodes,
             [
                 node("disk-health-alert-0", Role::Alert, &low_alert),
-                node("disk-health-0", Role::Label, &spoken_disk_space(&low)),
+                node(
+                    "disk-health-0",
+                    Role::Label,
+                    &spoken_disk_space_in(Locale::EnUs, &low)
+                ),
             ]
         );
         spoken_all.extend(spoken);
@@ -12471,7 +12821,7 @@ mod tests {
             [node(
                 "disk-health-0",
                 Role::Label,
-                &spoken_disk_space(&recovered)
+                &spoken_disk_space_in(Locale::EnUs, &recovered)
             )]
         );
         assert!(spoken.is_empty(), "{spoken:?}");
@@ -12515,7 +12865,7 @@ mod tests {
             (nodes, announcer.take())
         };
         step(&h, cx, recording("s1"));
-        let notice = missed_updates_notice().to_owned();
+        let notice = missed_updates_notice_in(Locale::EnUs).to_owned();
         let expected = |count: &str| {
             vec![
                 ("live-missed".to_owned(), Role::Status, notice.clone()),
@@ -12590,15 +12940,21 @@ mod tests {
                 .collect();
             (nodes, announcer.take())
         };
-        let preview = preview_notice(&broscribe_ipc::PreviewState::Loading {
-            model: Some("synthetic-asr".into()),
-            elapsed_ms: 0,
-        })
+        let preview = preview_notice_in(
+            Locale::EnUs,
+            &broscribe_ipc::PreviewState::Loading {
+                model: Some("synthetic-asr".into()),
+                elapsed_ms: 0,
+            },
+        )
         .unwrap();
-        let identity = identity_notice(&LiveIdentityState {
-            status: LiveIdentityStatus::Loading { elapsed_ms: 0 },
-            epoch: 1,
-        })
+        let identity = identity_notice_in(
+            Locale::EnUs,
+            &LiveIdentityState {
+                status: LiveIdentityStatus::Loading { elapsed_ms: 0 },
+                epoch: 1,
+            },
+        )
         .unwrap();
         let expected = || {
             vec![

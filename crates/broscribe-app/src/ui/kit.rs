@@ -1598,6 +1598,24 @@ pub fn status_line(
     status_line_role(id, kind, kind.role(), text, cx)
 }
 
+// Native labels ellipsize. Keep the whole action visible when a
+// translation needs a second line at larger reading sizes.
+pub(crate) fn wrapping_action(
+    button: Button,
+    label: impl Into<SharedString>,
+    minimum: Rems,
+) -> Button {
+    let label = label.into();
+    button
+        .accessibility_label(label.clone())
+        .min_w_0()
+        .max_w_full()
+        .h_auto()
+        .min_h(minimum)
+        .py(SPACE_1)
+        .child(div().min_w_0().whitespace_normal().child(label))
+}
+
 pub(crate) fn start_recovery_button(
     id: impl Into<ElementId>,
     refusal: &crate::daemon::StartRefusal,
@@ -1630,21 +1648,22 @@ pub(crate) fn start_recovery_button(
     let state = state.clone();
     let code = refusal.code.clone();
     Some(
-        Button::new(id)
-            .label(i18n::t(key, cx))
-            .outline()
-            .small()
-            .on_click(move |_, _, cx| {
-                if let Some(event) = &event {
-                    state.update(cx, |_, cx| cx.emit(event.clone()));
-                } else {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(i18n::fmt(
-                        Key::RecordRecoveryCopyMessage,
-                        &[("code", &code)],
-                        cx,
-                    )));
-                }
-            }),
+        wrapping_action(
+            Button::new(id).outline().small(),
+            i18n::t(key, cx),
+            CONTROL_SM,
+        )
+        .on_click(move |_, _, cx| {
+            if let Some(event) = &event {
+                state.update(cx, |_, cx| cx.emit(event.clone()));
+            } else {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(i18n::fmt(
+                    Key::RecordRecoveryCopyMessage,
+                    &[("code", &code)],
+                    cx,
+                )));
+            }
+        }),
     )
 }
 
@@ -2523,9 +2542,9 @@ pub fn confirm_dialog(
                 }
             });
         let action_id = spec.action.0.to_string();
-        let action = Button::new(spec.action.0)
+        // At large text a translated action can be wider than a row on its own.
+        let action = wrapping_action(Button::new(spec.action.0), spec.action.1, CONTROL_MD)
             .debug_selector(move || action_id.clone())
-            .label(spec.action.1)
             .track_focus(&action_focus.clone().tab_stop(spec.action_enabled))
             .map(|button| {
                 if spec.primary_action {

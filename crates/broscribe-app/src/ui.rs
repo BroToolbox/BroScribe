@@ -59,7 +59,7 @@ mod scroll_regions;
 mod tab_stop_rules;
 pub mod theme;
 #[cfg(test)]
-mod transient_editors;
+pub(crate) mod transient_editors;
 #[cfg(test)]
 pub(crate) mod u56_tests;
 pub mod windows;
@@ -4226,7 +4226,7 @@ pub fn open_already_running_window(
     Ok(handle)
 }
 
-fn sync_window_title(window: &mut Window, title: &str) {
+pub(crate) fn sync_window_title(window: &mut Window, title: &str) {
     if window.window_title() != title {
         window.set_window_title(title);
     }
@@ -14943,6 +14943,7 @@ mod tests {
                 "ui.rs" | "views/settings/update.rs" => 2,
                 "views/settings/integrations.rs" => 1,
                 // Pause/Resume and Stop share the visor's inverse primary style.
+                // Keep recording uses the standard primary in the expanded panel.
                 "views/panel/view/render.rs" => 8,
                 // One per state: submit, copy, confirm a save, or open a saved result.
                 "views/import_sheet/render.rs" => 4,
@@ -14998,6 +14999,7 @@ mod tests {
                     production.matches("ActionVariant::Primary").count()
                 } else if name == "views/panel/view/render.rs" {
                     production.matches("ActionVariant::VisorPrimary").count()
+                        + production.matches("ActionVariant::Primary").count()
                 } else {
                     0
                 };
@@ -17114,7 +17116,7 @@ impl TranscriptView {\n\
                     ".py(SPACE_1).text_role(TextRole::Reading)",
                     ".font_family(cx.theme().mono_font_family.clone()).text_role(TextRole::Mono)",
                     "text_line(\"visor-context\",Role::Label,context).text_role(TextRole::Caption)",
-                    "timer_line(\"visor-elapsed\",\"Elapsedtime\",spoken_position(elapsed)",
+                    "timer_line(\"visor-elapsed\",i18n::t_in(locale,Key::FeedbackGenerationElapsed),crate::ui::format::spoken_position_in(locale,elapsed)",
                 ][..],
             ),
             (

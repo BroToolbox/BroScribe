@@ -546,7 +546,7 @@ pub struct PersonPicker {
     /// Index into the shown choices, with the typed name after existing people.
     highlighted: Option<usize>,
     /// Shown after `Enter` with nothing highlighted.
-    hint: Option<&'static str>,
+    show_highlight_hint: bool,
     /// The speaker whose closest voices are listed.
     voice_rows: usize,
     voice_target: Option<Arc<VoiceTarget>>,
@@ -594,6 +594,11 @@ impl PersonPicker {
         let picker = Self::new_unfocused(state, label, window, cx);
         picker.focus_search(window, cx);
         picker
+    }
+
+    pub(crate) fn set_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.label = label.into();
+        cx.notify();
     }
 
     pub(crate) fn new_unfocused(
@@ -659,7 +664,7 @@ impl PersonPicker {
             query: String::new(),
             matches: Matches::default(),
             highlighted: None,
-            hint: None,
+            show_highlight_hint: false,
             voice_rows: VOICE_ROWS,
             voice_target: None,
             voice_generation: 0,
@@ -961,7 +966,7 @@ impl PersonPicker {
         if let Some(scroll) = &self.result_scroll {
             scroll.scroll_to_top_of_item(0);
         }
-        self.hint = None;
+        self.show_highlight_hint = false;
         cx.notify();
     }
 
@@ -1069,7 +1074,7 @@ impl PersonPicker {
         if let Some(scroll) = &self.result_scroll {
             scroll.scroll_to_item(highlighted);
         }
-        self.hint = None;
+        self.show_highlight_hint = false;
         cx.notify();
     }
 
@@ -1079,7 +1084,7 @@ impl PersonPicker {
             Some(ix) if ix == self.matches.shown.len() => self.use_typed(cx),
             Some(ix) => self.pick(ix, cx),
             None => {
-                self.hint = Some(i18n::t(Key::ReviewPickerHighlight, cx));
+                self.show_highlight_hint = true;
                 cx.notify();
             }
         }
@@ -1117,8 +1122,8 @@ impl PersonPicker {
         if !self.loaded || self.loading {
             return i18n::t_in(locale, Key::ReviewPickerLoading).to_owned();
         }
-        if let Some(hint) = self.hint {
-            return hint.to_owned();
+        if self.show_highlight_hint {
+            return i18n::t_in(locale, Key::ReviewPickerHighlight).to_owned();
         }
         match self.typed() {
             TypedName::Registered(name) => {
@@ -2109,6 +2114,12 @@ mod tests {
                     picker.status(Locale::EnUs),
                     "Highlight a person with ↓ first."
                 );
+                for locale in [Locale::PtBr, Locale::FrFr] {
+                    assert_eq!(
+                        picker.status(locale),
+                        i18n::t_in(locale, Key::ReviewPickerHighlight)
+                    );
+                }
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), "down enter");

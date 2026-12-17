@@ -12,7 +12,9 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::views::person_picker::{PersonPicker, VoiceTarget};
 use std::sync::Arc;
 
-pub(crate) const LIVE_SCOPE: &str = "Names this line now. After the meeting, BroScribe names this speaker and learns their voice when your names agree.";
+pub(crate) fn live_scope_in(locale: crate::i18n::Locale) -> &'static str {
+    crate::i18n::t_in(locale, crate::i18n::Key::PanelScope)
+}
 
 pub(crate) fn picker(
     state: Entity<AppState>,

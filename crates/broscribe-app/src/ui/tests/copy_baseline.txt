@@ -16,7 +16,7 @@ readers.rs	1	7cfac34b12f51178
 state.rs	10	16a729f6d402fcc6
 ui/assets.rs	12	c3fa27826df4e109
 ui/fonts.rs	2	b75ecdb4f29cd618
-ui/format.rs	231	8a92f4f79cbde2c0
+ui/format.rs	229	33bc6e0cc19ba2aa
 ui/kit.rs	20	4fb8bfc3c266f2be
 ui/kit/date_field.rs	2	482f13af3074d4a7
 ui/kit/focus_scroll.rs	5	b3141f58c2c1f70a
@@ -25,7 +25,6 @@ ui/kit/list_tab.rs	8	42706ab0f288dbb7
 ui/kit/menu.rs	3	874c9b16c76c5a45
 ui/kit/people.rs	2	a198af3bc85ada45
 ui/kit/surfaces.rs	2	5fbdfad5d97788a1
-ui/naming_popover.rs	1	12cef4214ba369bd
 ui/select.rs	6	b7477a2ad18974e8
 ui/theme.rs	4	bc2f98b933c8d760
 ui/type_scale.rs	1	6322a6db1f0abaad
@@ -53,11 +52,6 @@ views/meeting/saved_transcript.rs	11	8e0df95095966dcb
 views/meeting/speakers.rs	3	9f311522a31b0ec4
 views/meeting/templates.rs	11	d4e7ce70addb55bb
 views/mod.rs	1	77c6c1e2a3ba9de7
-views/panel/dock.rs	21	885f7cc4d27428dd
-views/panel/dock_view.rs	33	207dc8a7ee8666b7
-views/panel/mod.rs	104	46b0d8984dfe9c75
-views/panel/view.rs	54	1b129d8dd899e816
-views/panel/view/render.rs	264	0a6017ef55573bdc
 views/people/editor.rs	6	a9525f0b57c31e6e
 views/people/mod.rs	14	7c11123f2723c049
 views/people/own_voice.rs	1	851bf24ff5790722

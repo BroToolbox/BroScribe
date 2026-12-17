@@ -137,6 +137,19 @@ fn try_update_config_cause<T: Send + 'static>(
     edit: impl FnOnce(&mut Config) -> Result<T> + Send + 'static,
     cx: &mut App,
 ) -> Task<std::result::Result<T, String>> {
+    let save = try_update_config_result(state, edit, cx);
+    cx.spawn(async move |cx| {
+        save.await
+            .map_err(|e| cx.update(|cx| core_user_text_in(i18n::locale(cx), &e)))
+    })
+}
+
+/// Keep the failure available for views that relabel it when the language changes.
+pub(crate) fn try_update_config_result<T: Send + 'static>(
+    state: &Entity<AppState>,
+    edit: impl FnOnce(&mut Config) -> Result<T> + Send + 'static,
+    cx: &mut App,
+) -> Task<Result<T>> {
     let data_dir = state.read(cx).paths().data_dir.clone();
     let task = state
         .read(cx)
@@ -146,9 +159,8 @@ fn try_update_config_cause<T: Send + 'static>(
         });
     let state = state.clone();
     cx.spawn(async move |cx| {
-        let (config, value) = task.await.map_err(|e| {
+        let (config, value) = task.await.inspect_err(|e| {
             tracing::warn!(code = e.code(), "saving the settings");
-            cx.update(|cx| core_user_text_in(i18n::locale(cx), &e))
         })?;
         state.update(cx, |s, cx| s.apply_saved_config(config, cx));
         Ok(value)
