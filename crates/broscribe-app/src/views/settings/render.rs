@@ -1495,6 +1495,9 @@ pub(super) fn switch_setting(
                             .gap(kit::SPACE_1)
                             .child(
                                 text_line(label_id, Role::Label, label.clone())
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .whitespace_normal()
                                     .text_role(TextRole::Label),
                             )
                             .child(
