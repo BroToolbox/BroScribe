@@ -939,10 +939,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::Items(
-        "views/panel/view/render.rs",
-        &["RecordingPanel::notification_card"],
-    ),
-    LocalizedScope::Items(
         "notify/words.rs",
         &[
             "configure",
@@ -1175,14 +1171,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         &["UpdateView::available_banner", "UpdateBanner::render"],
     ),
     LocalizedScope::Items(
-        "views/panel/mod.rs",
-        &[
-            "disk_alert_text_in",
-            "stopped_summary_in",
-            "library_blocked_text_in",
-        ],
-    ),
-    LocalizedScope::Items(
         "views/about.rs",
         &[
             "agent_protocol_in",
@@ -1224,7 +1212,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "views/delete_meeting.rs",
         &[
             "DeletePlan::words_in",
-            "deleted_text_in",
+            "DeletedText::text_in",
+            "DeletedText::read",
             "PendingReason::read",
             "PendingReason::words_in",
             "delete_refusal_in",
@@ -1336,6 +1325,12 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::WholeFile("views/review/render.rs"),
+    LocalizedScope::WholeFile("ui/naming_popover.rs"),
+    LocalizedScope::WholeFile("views/panel/mod.rs"),
+    LocalizedScope::WholeFile("views/panel/view.rs"),
+    LocalizedScope::WholeFile("views/panel/view/render.rs"),
+    LocalizedScope::WholeFile("views/panel/dock.rs"),
+    LocalizedScope::WholeFile("views/panel/dock_view.rs"),
     LocalizedScope::WholeFile("views/review/render/list.rs"),
     LocalizedScope::WholeFile("views/review/render/row.rs"),
     LocalizedScope::WholeFile("views/activity/render.rs"),
@@ -1350,10 +1345,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/activity/model.rs",
         &["format_running_progress_words", "format_import_detail"],
-    ),
-    LocalizedScope::Items(
-        "views/panel/view.rs",
-        &["populate_discard_items", "discard_spec"],
     ),
 ];
 
@@ -2015,6 +2006,17 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             args([format!("Hardcoded expression")]);
         }
     "#;
+    let panel = "views/panel/view/render.rs";
+    let recording = r#"
+        fn panel() {
+            control("panel-stop", "Hardcoded stop label");
+            LiveRowAction { id: "confirm", label: "Hardcoded accept", shortcut: "enter", description: "Hardcoded description" };
+            let id = ("live-turn", "Hardcoded id neighbor");
+            if reply["status"] == "saved" && labels["text"] == "Hardcoded label" { done() }
+            match status { "saved" => "Hardcoded result", _ => label }
+            format!("stop-{suffix}-{}-{}", id, "Hardcoded argument");
+        }
+    "#;
     let setup = "views/setup/render/voice.rs";
     let voice = r#"
         fn voice() {
@@ -2025,6 +2027,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     "#;
     let findings = check_localized_scopes(
         &[
+            (panel.into(), recording.into()),
             (setup.into(), voice.into()),
             (path.into(), source.into()),
             (generate.into(), controls.into()),
@@ -2032,10 +2035,11 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         &[
             LocalizedScope::WholeFile(path),
             LocalizedScope::WholeFile(generate),
+            LocalizedScope::WholeFile(panel),
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 8, "{findings:?}");
+    assert_eq!(findings.len(), 15, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2201,7 +2205,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                     })));
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
-        let setup_token = match self.path {
+        let wire_token = match self.path {
             "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
             "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
                 value,
@@ -2215,9 +2219,13 @@ impl<'a> HardcodedUiVisitor<'a> {
                     | "ask"
             ),
             "views/setup/render/models.rs" => value == "asr",
+            "views/panel/view.rs" => matches!(value, "auto" | "stale_" | "not_found" | "at_s"),
+            "views/panel/view/render.rs" => matches!(value, "visor-retry" | "attention" | "row"),
+            "views/panel/dock_view.rs" => value == "Enter", // aria-keyshortcuts
+
             _ => false,
         };
-        if !Self::is_always_allowed_literal(value) && !machine_token && !setup_token {
+        if !Self::is_always_allowed_literal(value) && !machine_token && !wire_token {
             self.flag_literal(line, value, kind);
         }
     }
@@ -2387,6 +2395,19 @@ impl<'a> HardcodedUiVisitor<'a> {
                             && let Expr::Lit(lit) = arg
                             && let Lit::Str(s) = &lit.lit
                         {
+                            // IDs built inside closures, selector comparisons and control keys.
+                            if self.path.starts_with("views/panel/")
+                                && matches!(
+                                    s.value().as_str(),
+                                    "dock-person-{person}"
+                                        | "dock-person-{person}-{}"
+                                        | "status-{:?}-{}-{}"
+                                        | "stop-{suffix}-{}-{}"
+                                        | "retry-{session}"
+                                )
+                            {
+                                continue;
+                            }
                             let outside = strip_placeholders(&s.value());
                             self.check_literal_str(
                                 s.span().start().line,
@@ -2653,6 +2674,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if attrs.is_some_and(|a| test_only(a)) {
             return;
         }
+        if self.path == "views/panel/mod.rs"
+            && matches!(item, Item::Const(c) if c.ident == "OVERLAY_NOTICE_ID")
+        {
+            return;
+        }
         if self.path == "ui/keymap.rs"
             && let Item::Const(c) = item
             && matches!(
@@ -2731,6 +2757,23 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&local.attrs) {
             return;
         }
+        if self.path == "views/panel/view/render.rs"
+            && let Some(init) = &local.init
+            && pat_ident_name(&local.pat).is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "id" | "selector"
+                        | "row_id"
+                        | "undo_group_id"
+                        | "grace"
+                        | "controls"
+                        | "open_scope"
+                )
+            })
+        {
+            self.visit_allowlisted_string_expr(&init.expr);
+            return;
+        }
         if self.path == "views/actions/render.rs"
             && let Some(init) = &local.init
         {
@@ -2761,6 +2804,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
         // Setup callouts and confirmation actions pair an element ID with
         // its icon or text. Keep checking every subsequent tuple member.
+        if self.path == "views/panel/view/render.rs"
+            && matches!(tuple.elems.first(), Some(Expr::Lit(l)) if matches!(&l.lit, Lit::Str(s)
+                if matches!(s.value().as_str(),"track-explanation"|"recording-details-scroll"|"live-page-scroll")))
+        {
+            for elem in tuple.elems.iter().skip(1) {
+                self.visit_expr(elem);
+            }
+            return;
+        }
         if self.path.starts_with("views/setup/render/")
             && matches!(tuple.elems.first(), Some(Expr::Lit(l)) if matches!(&l.lit, Lit::Str(s)
                 if s.value().starts_with("setup-welcome-") || matches!(s.value().as_str(),
@@ -2777,9 +2829,24 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
         let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
         for field in &st.fields {
-            let is_allowed = (self.path.starts_with("views/setup/render/")
-                && struct_name.as_deref() == Some("StepAction")
-                && matches!(&field.member, syn::Member::Named(id) if id == "id"))
+            let panel_id = self.path.starts_with("views/panel/")
+                && match struct_name.as_deref() {
+                    Some("DiscardItemIds") => true,
+                    Some("LiveRowAction") => {
+                        matches!(&field.member, syn::Member::Named(id) if id == "id" || id == "shortcut")
+                    }
+                    Some("CompactIconButton") => {
+                        matches!(&field.member, syn::Member::Named(id) if id == "id")
+                    }
+                    Some("NotificationAction") => {
+                        matches!(&field.member, syn::Member::Named(id) if id == "action")
+                    }
+                    _ => false,
+                };
+            let is_allowed = panel_id
+                || (self.path.starts_with("views/setup/render/")
+                    && struct_name.as_deref() == Some("StepAction")
+                    && matches!(&field.member, syn::Member::Named(id) if id == "id"))
                 || (self.path.starts_with("views/review/")
                     && struct_name.as_deref() == Some("SampleKeyboard")
                     && matches!(&field.member, syn::Member::Named(id) if id == "context"))
@@ -2807,6 +2874,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // Only the patterns are protocol values. Check guards and bodies.
         if self.app_wide
             || self.path == "views/setup/mod.rs"
+            || self.path.starts_with("views/panel/")
             || expr_is_keystroke_key(&expr.expr)
             || expr_is_error_code(&expr.expr)
             || (self.path == "notify/words.rs"
@@ -2848,6 +2916,18 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
         if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            // The panel compares JSON status fields and dispatches keystrokes by name.
+            if self.path.starts_with("views/panel/")
+                && is_str_literal(&expr.right)
+                && (matches!(expr.left.as_ref(), Expr::Index(field)
+                    if matches!(field.index.as_ref(), Expr::Lit(literal)
+                        if matches!(&literal.lit, Lit::Str(key) if matches!(key.value().as_str(), "status" | "cleanup"))))
+                    || (self.path == "views/panel/view.rs"
+                        && path_last(&expr.left).as_deref() == Some("key")))
+            {
+                self.visit_expr(&expr.left);
+                return;
+            }
             if expr_is_keystroke_key(&expr.left) && is_str_literal(&expr.right) {
                 self.visit_expr(&expr.left);
                 return;
@@ -2880,6 +2960,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             || (self.path == "views/actions/render.rs" && method == "person")
             || (self.path == "views/search/render.rs" && method == "failure")
             || (self.path == "views/generate.rs" && method == "live_id")
+            || (self.path.starts_with("views/panel/")
+                && (matches!(
+                    method.as_str(),
+                    "transcript_row_frame" | "retry_button" | "aria_keyshortcuts"
+                ) || (method == "render"
+                    && matches!(call.receiver.as_ref(),Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n=="popover")))
+                    || (method == "render"
+                        && path_last(&call.receiver).as_deref() == Some("popover"))))
             || (self.path.starts_with("views/setup/render/")
                 && matches!(
                     method.as_str(),
@@ -3043,6 +3131,26 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let allow_idx = |idx: usize| -> bool {
             if idx == 0
                 && match path {
+                    path if path.starts_with("views/panel/") => matches!(
+                        last.as_deref(),
+                        Some(
+                            "track_bars"
+                                | "layered"
+                                | "control"
+                                | "visor_status"
+                                | "scope_note"
+                                | "show_folder"
+                                | "copy_details"
+                                | "unconfirmed"
+                                | "row"
+                                | "id"
+                                | "virtual_list"
+                                | "notice_line"
+                                | "announcement"
+                                | "desk_card"
+                                | "person_avatar"
+                        )
+                    ),
                     path if path.starts_with("views/setup/render/") => matches!(
                         last.as_deref(),
                         Some(

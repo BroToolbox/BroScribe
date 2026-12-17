@@ -84,6 +84,7 @@ pub(crate) fn due(day: NaiveDate, today: NaiveDate, overdue: bool) -> (String, S
     (shown, format!("Due {spoken}{suffix}"))
 }
 
+#[cfg(test)]
 pub(crate) fn spoken_estimate(seconds: f64) -> String {
     match broscribe_core::display_units::estimated_seconds(seconds) {
         0 => "under 1 minute".to_owned(),
@@ -91,6 +92,7 @@ pub(crate) fn spoken_estimate(seconds: f64) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn spoken_length(seconds: f64) -> String {
     spoken_duration(broscribe_core::display_units::displayed_length_seconds(
         seconds,

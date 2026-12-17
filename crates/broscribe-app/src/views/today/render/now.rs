@@ -131,7 +131,8 @@ impl TodayView {
                 && let Some(pending) = &stop.pending
             {
                 detail.push_str(" · ");
-                detail.push_str(&crate::views::panel::auto_stop_reason(
+                detail.push_str(&crate::views::panel::auto_stop_reason_in(
+                    crate::i18n::locale(cx),
                     pending.reason,
                     stop.app.as_ref(),
                 ));

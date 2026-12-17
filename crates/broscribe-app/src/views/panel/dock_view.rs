@@ -167,7 +167,7 @@ impl RecordingPanel {
         {
             return;
         }
-        if dock::blocked(Some(turn), paused, connected).is_some() {
+        if dock::blocked_key(Some(turn), paused, connected).is_some() {
             return;
         }
         let DockPick {
@@ -186,9 +186,7 @@ impl RecordingPanel {
                 self.set_live_status(
                     &shown.session_id,
                     &shown.turn_id,
-                    ControlStatus::Failed(
-                        "The live turn or name changed. Check the turn and try again.".into(),
-                    ),
+                    ControlStatus::Failed(Key::PanelDockChanged.into()),
                 );
                 cx.notify();
             }
@@ -250,7 +248,7 @@ impl RecordingPanel {
     fn person_actions(
         &self,
         chip: &Chip,
-        naming: Result<DockPick, &'static str>,
+        naming: Result<DockPick, Key>,
         library_revision: Option<u64>,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
@@ -270,25 +268,30 @@ impl RecordingPanel {
             .collect();
         let person = chip.person.clone();
         let panel = cx.weak_entity();
-        let name = person.name.clone();
+        let locale = i18n::locale(cx);
+        let actions = i18n::fmt_in(
+            locale,
+            Key::PeopleStateActionsFor,
+            &[("name", &person.name)],
+        );
         let sources = person
             .sources
             .iter()
-            .map(|source| source.words())
+            .map(|source| source.words_in(locale))
             .collect::<Vec<_>>()
             .join(" · ");
-        let status = chip.state.words();
+        let status = chip.state.words_in(locale);
         let detail = if sources.is_empty() {
             status
         } else {
             format!("{status} · {sources}")
         };
         let live_block = if self.dock_paused(cx) {
-            Some("Recording is paused")
+            Some(Key::PanelDockPaused)
         } else if self.live_pending() {
-            Some("Waiting for the current voice action")
+            Some(Key::PanelDockBusy)
         } else if self.live_naming.is_some() {
-            Some("A name is being chosen")
+            Some(Key::PanelDockChoosing)
         } else {
             None
         };
@@ -308,8 +311,8 @@ impl RecordingPanel {
                     .text_role(TextRole::Caption)
                     .child(detail.clone()),
             )
-            .accessibility_label(format!("{detail} · {name}"))
-            .tooltip(format!("Actions for {name}"))
+            .accessibility_label(format!("{detail} · {}", person.name))
+            .tooltip(actions.clone())
             .dropdown_caret(true)
             .ghost()
             .w_full()
@@ -320,15 +323,15 @@ impl RecordingPanel {
             .justify_between()
             .text_color(cx.theme().muted_foreground)
             .disabled(!self.daemon.read(cx).connected || person.ambiguous)
-            .opens_menu(format!("Actions for {name}"), move |menu, _, _| {
+            .opens_menu(actions, move |menu, _, cx| {
                 use gpui::assets::IconName;
                 let pick = naming.as_ref().ok().cloned();
                 let pick_panel = panel.clone();
                 let mut menu = menu.item(
-                    kit::MenuItem::new("Name the active line")
+                    kit::MenuItem::new(i18n::t(Key::PanelDockNameActive, cx))
                         .icon(IconName::User)
                         .disabled(name_block.is_some())
-                        .when_some(name_block, kit::MenuItem::detail)
+                        .when_some(name_block, |item, key| item.detail(i18n::t(key, cx)))
                         .on_click(move |window, cx| {
                             if let Some(pick) = pick.clone() {
                                 let _ = pick_panel
@@ -340,20 +343,19 @@ impl RecordingPanel {
                     let panel = panel.clone();
                     let batch = batch.clone();
                     menu = menu.item(
-                        kit::MenuItem::new(format!("Accept {} suggested", batch.len()))
-                            .icon(IconName::Check)
-                            .disabled(live_block.is_some())
-                            .when_some(live_block, kit::MenuItem::detail)
-                            .on_click(move |window, cx| {
-                                let _ = panel.update(cx, |this, cx| {
-                                    this.accept_live_batch(
-                                        batch.clone(),
-                                        library_revision,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }),
+                        kit::MenuItem::new(i18n::plural(
+                            i18n::PluralKey::PanelDockAcceptSuggested,
+                            batch.len() as u64,
+                            cx,
+                        ))
+                        .icon(IconName::Check)
+                        .disabled(live_block.is_some())
+                        .when_some(live_block, |item, key| item.detail(i18n::t(key, cx)))
+                        .on_click(move |window, cx| {
+                            let _ = panel.update(cx, |this, cx| {
+                                this.accept_live_batch(batch.clone(), library_revision, window, cx)
+                            });
+                        }),
                     );
                 }
                 let panel = panel.clone();
@@ -361,24 +363,30 @@ impl RecordingPanel {
                 let person = person.clone();
                 let attended = person.sources.contains(&dock::ChipSource::Attended);
                 menu.separator().item(
-                    kit::MenuItem::new(if attended {
-                        "Remove attendance"
-                    } else {
-                        "Confirm attendance"
-                    })
+                    kit::MenuItem::new(i18n::t(
+                        if attended {
+                            Key::PanelDockRemoveAttendance
+                        } else {
+                            Key::PanelDockConfirmAttendance
+                        },
+                        cx,
+                    ))
                     .icon(if attended {
                         IconName::Minus
                     } else {
                         IconName::Check
                     })
                     .disabled(attendance_busy)
-                    .detail(if attendance_busy {
-                        "Wait for the current participant action."
-                    } else if attended {
-                        "Removes attendance for this recording. Names on transcript lines stay."
-                    } else {
-                        "Confirming attendance doesn’t teach a voice."
-                    })
+                    .detail(i18n::t(
+                        if attendance_busy {
+                            Key::PanelDockAttendanceBusy
+                        } else if attended {
+                            Key::PanelDockRemoveDetail
+                        } else {
+                            Key::PanelDockConfirmDetail
+                        },
+                        cx,
+                    ))
                     .on_click(move |window, cx| {
                         let _ = panel.update(cx, |this, cx| {
                             if !this.attendance_is_current(&target, cx) {
@@ -427,43 +435,34 @@ impl RecordingPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let disabled = target.library_revision.is_none() || self.live_naming.is_some();
+        let title = i18n::t(Key::PanelDockAddTitle, cx);
         let trigger = kit::text_action(
             "dock-someone-new",
-            "Add someone…",
+            i18n::t(Key::PanelDockAdd, cx),
             cx,
             move |this, window, cx| {
                 this.open_dock_attendance(&target, window, cx);
             },
         )
-        .tooltip("Add someone to this call")
+        .tooltip(title)
         .track_focus(&self.dock_add_focus)
         .disabled(disabled);
         let (Some(popover), Some((picker, _))) = (&self.dock_attendance, &self.picker) else {
             return trigger.into_any_element();
         };
         let body = kit::stack()
-            .child(crate::ui::subheading(
-                "dock-add-heading",
-                "Add someone to this call",
-            ))
+            .child(crate::ui::subheading("dock-add-heading", title))
             .child(picker.clone())
             .child(
                 text_line(
                     "dock-add-scope",
                     Role::Label,
-                    "Adds a participant to this recording.",
+                    i18n::t(Key::PanelDockAddScope, cx),
                 )
                 .text_role(TextRole::Caption),
             )
             .children(self.dock_attendance_status(cx));
-        popover.render(
-            "dock-add-popover",
-            trigger,
-            "Add someone to this call",
-            body,
-            window,
-            cx,
-        )
+        popover.render("dock-add-popover", trigger, title, body, window, cx)
     }
 
     /// The current line at the foot of the transcript and its people controls.
@@ -480,10 +479,12 @@ impl RecordingPanel {
         let target = view.target.as_ref();
         let attendance = self.attendance_target(self.model(cx).active_session()?, cx);
         let library_revision = attendance.library_revision;
-        let blocked = dock::blocked(target, paused, connected);
+        let locale = i18n::locale(cx);
+        let blocked = dock::blocked_key(target, paused, connected);
         let library_unavailable = library_revision.is_none();
         let muted = cx.theme().muted_foreground;
-        let title = dock::target_title(target, view.retargeted);
+        let (title, spoken_title) = dock::target_titles_in(locale, target, view.retargeted);
+        let people_title = i18n::t_in(locale, Key::PanelDockPeople);
         let keyboard_available = !busy && self.live_naming.is_none();
         let mut shortcuts = DockKeys {
             confirm: target
@@ -510,11 +511,11 @@ impl RecordingPanel {
                 let person = chip.person.identity();
                 let reason = blocked.or({
                     if library_unavailable {
-                        Some(LIVE_LIBRARY_UNAVAILABLE)
+                        Some(Key::PanelLibraryUnavailable)
                     } else if busy {
-                        Some("Waiting for BroScribe Agent to answer.")
+                        Some(Key::PanelDockWaiting)
                     } else if chip.person.ambiguous {
-                        Some("More than one person has this name. Use Add someone… to choose.")
+                        Some(Key::PanelDockAmbiguous)
                     } else {
                         None
                     }
@@ -532,7 +533,7 @@ impl RecordingPanel {
                                 decision: dock::tap(&chip.person, turn)?,
                             })
                         })
-                        .ok_or("The current turn already has this name.")
+                        .ok_or(Key::PanelDockAlreadyNamed)
                 };
                 let pick = naming.as_ref().ok().cloned();
                 let active_key = chip.key.filter(|_| keyboard_available && pick.is_some());
@@ -566,7 +567,11 @@ impl RecordingPanel {
                     .min_h(gpui::rems(1.75))
                     .px_2()
                     .py(kit::SPACE_HALF)
-                    .accessibility_label(chip.spoken(target.filter(|_| pick.is_some()), active_key))
+                    .accessibility_label(chip.spoken_in(
+                        locale,
+                        target.filter(|_| pick.is_some()),
+                        active_key,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -607,7 +612,7 @@ impl RecordingPanel {
                             ),
                     )
                     .when_some(naming.as_ref().err().copied(), |button, reason| {
-                        kit::disable_with_reason(button, true, reason, cx)
+                        kit::disable_with_reason(button, true, i18n::t_in(locale, reason), cx)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(pick) = pick.clone() {
@@ -622,7 +627,7 @@ impl RecordingPanel {
                             .py(kit::SPACE_HALF)
                             .text_role(TextRole::Caption)
                             .text_color(muted)
-                            .child(chip.state.words())
+                            .child(chip.state.words_in(locale))
                             .into_any_element()
                     });
                 kit::focus_context(
@@ -654,6 +659,13 @@ impl RecordingPanel {
             })
             .collect();
         let dock_keys = shortcuts.clone();
+        let speaker = |turn: &LiveTurn| {
+            if turn.track == Track::Mic {
+                track_label_in(locale, turn.track).to_owned()
+            } else {
+                turn_badge_in(locale, turn)
+            }
+        };
         let now = div()
             .debug_selector(|| "live-speaking-now".into())
             .flex()
@@ -671,41 +683,29 @@ impl RecordingPanel {
                     .gap_x(kit::SPACE_2)
                     .gap_y(kit::SPACE_HALF)
                     .child(
-                        crate::ui::subheading("dock-title", title.clone())
+                        crate::ui::subheading("dock-title", title)
+                            .aria_label(spoken_title.clone())
                             .text_role(TextRole::Caption)
                             .font_weight(gpui::FontWeight::SEMIBOLD),
                     )
                     .when_some(target, |row, turn| {
                         row.child(Self::transcript_time(format_clock(turn.start_s), false, cx))
                             .child(
-                                kit::badge(
-                                    kit::BadgeTone::Outline,
-                                    if turn.track == Track::Mic {
-                                        "Me".to_owned()
-                                    } else {
-                                        turn_badge(turn)
-                                    },
-                                    cx,
-                                )
-                                .max_w_full(),
+                                kit::badge(kit::BadgeTone::Outline, speaker(turn), cx).max_w_full(),
                             )
                     })
-                    .when(target.is_none(), |row| {
+                    .when_some(blocked.filter(|_| target.is_none()), |row, reason| {
                         row.child(
-                            text_line(
-                                "dock-turn",
-                                Role::Label,
-                                blocked.unwrap_or("Nobody is speaking yet."),
-                            )
-                            .min_w_0()
-                            .text_role(TextRole::Caption)
-                            .text_color(muted),
+                            text_line("dock-turn", Role::Label, i18n::t_in(locale, reason))
+                                .min_w_0()
+                                .text_role(TextRole::Caption)
+                                .text_color(muted),
                         )
                     })
                     .when(view.retargeted, |el| {
                         el.child(kit::text_action(
                             "dock-back",
-                            "Back to speaking now",
+                            i18n::t_in(locale, Key::PanelDockBack),
                             cx,
                             |this, window, cx| {
                                 this.dock_back(window, cx);
@@ -714,17 +714,17 @@ impl RecordingPanel {
                     }),
             )
             .when_some(target, |row, turn| {
-                let speaker = if turn.track == Track::Mic {
-                    "Me".to_owned()
-                } else {
-                    turn_badge(turn)
-                };
+                let time = crate::ui::format::spoken_position_in(locale, turn.start_s);
                 row.child(
                     text_line("dock-turn", Role::Label, turn.text.clone())
-                        .aria_label(format!(
-                            "{} · {speaker} · {}",
-                            format_clock(turn.start_s),
-                            turn.text
+                        .aria_label(i18n::fmt_in(
+                            locale,
+                            Key::LibraryRowSnippet,
+                            &[
+                                ("speaker", &speaker(turn)),
+                                ("time", &time),
+                                ("text", &turn.text),
+                            ],
                         ))
                         .text_role(TextRole::Reading)
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -738,23 +738,10 @@ impl RecordingPanel {
             .enumerate()
             .filter_map(|(index, pick)| pick.as_ref().map(|_| index + 1))
             .collect();
-        let hint = match keys.as_slice() {
-            [] if view.chips.is_empty() && !library_unavailable => {
-                Some("Nobody listed yet.".into())
-            }
-            [] => None,
-            [key] => Some(format!("{key} names the line being spoken")),
-            [first, .., last] if last - first + 1 == keys.len() => {
-                Some(format!("{first}–{last} name the line being spoken"))
-            }
-            _ => {
-                let digits = keys
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Some(format!("{digits} name the line being spoken"))
-            }
+        let hint = if view.chips.is_empty() && !library_unavailable {
+            Some(i18n::t_in(locale, Key::PanelDockNobodyListed).to_owned())
+        } else {
+            dock::key_hint_in(locale, &keys)
         };
         let spoken_keys = keys
             .iter()
@@ -770,7 +757,7 @@ impl RecordingPanel {
             )))
             .debug_selector(|| "speaking-dock".into())
             .role(Role::Group)
-            .aria_label(title)
+            .aria_label(spoken_title)
             .when(!spoken_keys.is_empty(), |dock| {
                 dock.aria_keyshortcuts(spoken_keys)
             })
@@ -789,15 +776,19 @@ impl RecordingPanel {
             .mx(kit::SPACE_2)
             .when(library_unavailable, |el| {
                 el.child(
-                    text_line("dock-library", Role::Label, LIVE_LIBRARY_UNAVAILABLE)
-                        .text_role(TextRole::Caption)
-                        .text_color(muted),
+                    text_line(
+                        "dock-library",
+                        Role::Label,
+                        i18n::t_in(locale, Key::PanelLibraryUnavailable),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(muted),
                 )
             })
             .when(!narrow || view.retargeted, |el| {
                 el.when_some(blocked.filter(|_| target.is_some()), |el, why| {
                     el.child(
-                        text_line("dock-blocked", Role::Label, why)
+                        text_line("dock-blocked", Role::Label, i18n::t_in(locale, why))
                             .text_role(TextRole::Caption)
                             .text_color(muted),
                     )
@@ -810,7 +801,7 @@ impl RecordingPanel {
                     .items_baseline()
                     .gap_x(kit::SPACE_2)
                     .child(
-                        crate::ui::subheading("dock-people-title", "People in this call")
+                        crate::ui::subheading("dock-people-title", people_title)
                             .text_role(TextRole::Caption)
                             .font_weight(gpui::FontWeight::SEMIBOLD),
                     )
@@ -832,7 +823,7 @@ impl RecordingPanel {
                     .id("dock-people")
                     .debug_selector(|| "dock-people".into())
                     .role(Role::List)
-                    .aria_label("People in this call")
+                    .aria_label(people_title)
                     .flex()
                     .flex_wrap()
                     .items_start()
@@ -841,10 +832,14 @@ impl RecordingPanel {
                     .children(chips),
             )
             .child(
-                text_line("live-explanation", Role::Label, LIVE_EXPLANATION)
-                    .debug_selector(|| "live-explanation".into())
-                    .text_role(TextRole::Caption)
-                    .text_color(muted),
+                text_line(
+                    "live-explanation",
+                    Role::Label,
+                    i18n::t_in(locale, Key::PanelLiveExplanation),
+                )
+                .debug_selector(|| "live-explanation".into())
+                .text_role(TextRole::Caption)
+                .text_color(muted),
             )
             .when(self.dock_attendance.is_none(), |dock| {
                 dock.children(self.dock_attendance_status(cx))

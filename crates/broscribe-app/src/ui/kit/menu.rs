@@ -1066,7 +1066,7 @@ fn below(
 /// What a kit trigger keeps across frames: its focus and its open menu.
 struct MenuSlot {
     focus: FocusHandle,
-    open: Option<(Entity<Menu>, Point<Pixels>, Subscription)>,
+    open: Option<(Entity<Menu>, Point<Pixels>, [Subscription; 2])>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -1079,12 +1079,23 @@ impl MenuSlot {
         }
     }
 
-    fn show(&mut self, menu: Entity<Menu>, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        menu: Entity<Menu>,
+        at: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let closed = cx.subscribe(&menu, |slot, _, _: &DismissEvent, cx| {
             slot.open = None;
             cx.notify();
         });
-        self.open = Some((menu, at, closed));
+        // The labels and commands are a snapshot. Close through the normal
+        // path to return focus and rebuild from the next press.
+        let language = menu.update(cx, |_, cx| {
+            cx.observe_global_in::<crate::i18n::ActiveLocale>(window, Menu::close)
+        });
+        self.open = Some((menu, at, [closed, language]));
         cx.notify();
     }
 }
@@ -1167,7 +1178,7 @@ impl RenderOnce for MenuButton {
                     let items = build(MenuItems::default(), window, cx);
                     let menu = Menu::open(name.clone(), items, Some(focus.clone()), window, cx);
                     menu.update(cx, |menu, _| menu.exempt = Some(bounds.clone()));
-                    slot.update(cx, |slot, cx| slot.show(menu, Point::default(), cx));
+                    slot.update(cx, |slot, cx| slot.show(menu, Point::default(), window, cx));
                 }
                 window.refresh();
             }
@@ -1288,7 +1299,7 @@ impl RenderOnce for ContextMenuArea {
                 }
                 let menu = Menu::open(name.clone(), items, opener, window, cx);
                 let at = event.position;
-                slot.update(cx, |slot, cx| slot.show(menu, at, cx));
+                slot.update(cx, |slot, cx| slot.show(menu, at, window, cx));
                 cx.stop_propagation();
             })
             .when_some(open, |element, (menu, at)| {

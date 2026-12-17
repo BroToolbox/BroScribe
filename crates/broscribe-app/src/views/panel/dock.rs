@@ -28,7 +28,8 @@ use broscribe_ipc::live::{
 };
 use broscribe_readers::RosterMember;
 
-use crate::ui::format::format_clock;
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::ui::format::{format_clock, spoken_position_in};
 
 /// People reachable with a number key.
 pub const DOCK_KEYS: usize = 4;
@@ -49,14 +50,15 @@ pub enum ChipSource {
 }
 
 impl ChipSource {
-    pub(super) fn words(self) -> &'static str {
-        match self {
-            ChipSource::Call => "seen in the call",
-            ChipSource::Calendar => "invited",
-            ChipSource::Attended => "attended",
-            ChipSource::NamedLive => "named live",
-            ChipSource::KnownVoice => "voice suggested",
-        }
+    pub(super) fn words_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            ChipSource::Call => Key::PanelDockSeen,
+            ChipSource::Calendar => Key::PanelDockInvited,
+            ChipSource::Attended => Key::PanelControlsAttended,
+            ChipSource::NamedLive => Key::PanelDockNamedLive,
+            ChipSource::KnownVoice => Key::PanelDockVoiceSuggested,
+        };
+        i18n::t_in(locale, key)
     }
 }
 
@@ -453,25 +455,37 @@ pub fn target_turn<'a>(target: &DockTarget, turns: &'a [LiveTurn]) -> (Option<&'
     }
 }
 
-/// The dock's title line.
-pub fn target_title(turn: Option<&LiveTurn>, retargeted: bool) -> String {
+/// The title and its accessible name use the same position, in digits and in words.
+pub fn target_titles_in(
+    locale: Locale,
+    turn: Option<&LiveTurn>,
+    retargeted: bool,
+) -> (String, String) {
     match turn {
-        Some(turn) if retargeted => format!("Naming the turn at {}", format_clock(turn.start_s)),
-        _ => "Speaking now".to_owned(),
+        Some(turn) if retargeted => {
+            let title =
+                |time: String| i18n::fmt_in(locale, Key::PanelDockTurnAt, &[("time", &time)]);
+            (
+                title(format_clock(turn.start_s)),
+                title(spoken_position_in(locale, turn.start_s)),
+            )
+        }
+        _ => {
+            let title = i18n::t_in(locale, Key::PanelDockNow);
+            (title.to_owned(), title.to_owned())
+        }
     }
 }
 
 /// Why the chips cannot name the target now, when they can't.
-pub fn blocked(turn: Option<&LiveTurn>, paused: bool, connected: bool) -> Option<&'static str> {
+pub fn blocked_key(turn: Option<&LiveTurn>, paused: bool, connected: bool) -> Option<Key> {
     if !connected {
-        return Some("Can’t reach BroScribe Agent. Names wait until it reconnects.");
+        return Some(Key::PanelDockDisconnected);
     }
     match turn {
-        None if paused => Some("Nothing is being said while paused."),
-        None => Some("No live turn to name yet."),
-        Some(turn) if turn.track == Track::Mic => {
-            Some("This turn is from your microphone, so it’s you. Nothing to name.")
-        }
+        None if paused => Some(Key::PanelDockPausedEmpty),
+        None => Some(Key::PanelDockNoTurn),
+        Some(turn) if turn.track == Track::Mic => Some(Key::PanelDockMicrophone),
         Some(_) => None,
     }
 }
@@ -488,20 +502,15 @@ pub enum ChipState {
 }
 
 impl ChipState {
-    pub fn words(self) -> String {
-        let turns = |n: usize| {
-            if n == 1 {
-                "1 turn".to_owned()
-            } else {
-                format!("{n} turns")
-            }
-        };
+    pub fn words_in(self, locale: Locale) -> String {
         match self {
-            ChipState::TapToConfirm => "tap to accept".to_owned(),
-            ChipState::Named(n) => format!("named · {}", turns(n)),
-            ChipState::Suggested(n) => format!("suggested · {}", turns(n)),
-            ChipState::KnownVoice => "known voice".to_owned(),
-            ChipState::NotHeard => "not heard yet".to_owned(),
+            ChipState::TapToConfirm => i18n::t_in(locale, Key::PanelDockTapToConfirm).to_owned(),
+            ChipState::Named(n) => i18n::plural_in(locale, PluralKey::PanelDockNamed, n as u64),
+            ChipState::Suggested(n) => {
+                i18n::plural_in(locale, PluralKey::PanelDockSuggested, n as u64)
+            }
+            ChipState::KnownVoice => i18n::t_in(locale, Key::PanelDockKnownVoice).to_owned(),
+            ChipState::NotHeard => i18n::t_in(locale, Key::PanelDockNotHeard).to_owned(),
         }
     }
 }
@@ -553,27 +562,69 @@ pub struct Chip {
 impl Chip {
     /// The accessible name: the full name, its sources, its state, what a
     /// tap does and its key when those controls are available.
-    pub fn spoken(&self, target: Option<&LiveTurn>, key: Option<usize>) -> String {
-        let sources: Vec<&str> = self.person.sources.iter().map(|s| s.words()).collect();
+    pub fn spoken_in(
+        &self,
+        locale: Locale,
+        target: Option<&LiveTurn>,
+        key: Option<usize>,
+    ) -> String {
+        let sources: Vec<&str> = self
+            .person
+            .sources
+            .iter()
+            .map(|s| s.words_in(locale))
+            .collect();
         let mut text = format!(
             "{}, {}, {}",
             self.person.name,
             sources.join(", "),
-            self.state.words()
+            self.state.words_in(locale)
         );
         if let Some(turn) = target {
             let action = if self.state == ChipState::TapToConfirm {
-                "Accepts the suggestion on the turn at"
+                Key::PanelDockAcceptAt
             } else {
-                "Names the turn at"
+                Key::PanelDockNameAt
             };
-            text.push_str(&format!(". {action} {}", format_clock(turn.start_s)));
+            let time = spoken_position_in(locale, turn.start_s);
+            text.push_str(". ");
+            text.push_str(&i18n::fmt_in(locale, action, &[("time", &time)]));
         }
         if let Some(key) = key {
-            text.push_str(&format!(". Key {}", key + 1));
+            text.push_str(". ");
+            text.push_str(&i18n::fmt_in(
+                locale,
+                Key::PanelDockKey,
+                &[("key", &(key + 1).to_string())],
+            ));
         }
         text
     }
+}
+
+/// Only consecutive shortcuts can be shown as a range. A missing key stays unused.
+pub(super) fn key_hint_in(locale: Locale, keys: &[usize]) -> Option<String> {
+    let digits = match keys {
+        [] => return None,
+        [key] => {
+            return Some(i18n::fmt_in(
+                locale,
+                Key::PanelDockKeyHint,
+                &[("key", &key.to_string())],
+            ));
+        }
+        [first, .., last] if last - first + 1 == keys.len() => format!("{first}–{last}"),
+        _ => keys
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    Some(i18n::fmt_in(
+        locale,
+        Key::PanelDockKeysHint,
+        &[("keys", &digits)],
+    ))
 }
 
 /// The chips in order, with their keys: a person's slot (see
@@ -905,10 +956,72 @@ mod tests {
         let chips = chips(people, &turns, speaking_now(&turns));
         assert_eq!(chips[3].state, ChipState::TapToConfirm);
         assert_eq!(chips[3].person.first_name(), "Tomás");
-        assert_eq!(chips[3].state.words(), "tap to accept");
+        assert_eq!(chips[3].state.words_in(Locale::EnUs), "tap to accept");
         assert_eq!(
-            chips[3].spoken(speaking_now(&turns), chips[3].key),
-            "Tomás Reyes, voice suggested, tap to accept. Accepts the suggestion on the turn at 0:05. Key 4"
+            chips[3].spoken_in(Locale::EnUs, speaking_now(&turns), chips[3].key),
+            "Tomás Reyes, voice suggested, tap to accept. Accepts the suggestion on the turn at 5 seconds. Key 4"
+        );
+        assert_eq!(
+            chips[3].spoken_in(Locale::PtBr, speaking_now(&turns), chips[3].key),
+            "Tomás Reyes, sugestão de voz, toque para aceitar. Aceita a sugestão para a fala em 5 segundos. Tecla 4"
+        );
+        assert_eq!(
+            chips[3].spoken_in(Locale::FrFr, speaking_now(&turns), chips[3].key),
+            "Tomás Reyes, voix suggérée, toucher pour accepter. Accepte la suggestion pour l’intervention à 5 secondes. Touche 4"
+        );
+    }
+
+    #[test]
+    fn localized_chips_preserve_literal_names_and_describe_the_supplied_action() {
+        let observed = [member("Me", None), member("Speaker {key}", None)];
+        let people = people(DockInputs {
+            observed: &observed,
+            ..Default::default()
+        });
+        let target = turn("t", 61.0, Track::System);
+        let chips = chips(people, &[], Some(&target));
+        assert_eq!(
+            chips[0].spoken_in(Locale::PtBr, None, None),
+            "Me, na lista da chamada, voz ainda não ouvida"
+        );
+        assert_eq!(
+            chips[1].spoken_in(Locale::FrFr, Some(&target), None),
+            "Speaker {key}, dans la liste des participants, voix pas encore entendue. Identifie la personne qui parle à 1 minute 1 seconde"
+        );
+        assert_eq!(chips[0].person.person_ref().as_deref(), Some("Me"));
+        assert_eq!(
+            chips[1].person.person_ref().as_deref(),
+            Some("Speaker {key}")
+        );
+    }
+
+    #[test]
+    fn chip_counts_and_shortcut_hints_follow_the_locale() {
+        assert_eq!(ChipState::Named(1).words_in(Locale::EnUs), "named · 1 turn");
+        assert_eq!(
+            ChipState::Named(2).words_in(Locale::PtBr),
+            "nome atribuído · 2 falas"
+        );
+        assert_eq!(
+            ChipState::Suggested(0).words_in(Locale::FrFr),
+            "nom suggéré · 0 intervention"
+        );
+        assert_eq!(
+            ChipState::Suggested(1234).words_in(Locale::PtBr),
+            "nome sugerido · 1.234 falas"
+        );
+        assert_eq!(key_hint_in(Locale::FrFr, &[]), None);
+        assert_eq!(
+            key_hint_in(Locale::FrFr, &[2]).as_deref(),
+            Some("La touche 2 attribue un nom à l’intervention en cours")
+        );
+        assert_eq!(
+            key_hint_in(Locale::EnUs, &[2, 3, 4]).as_deref(),
+            Some("2–4 name the line being spoken")
+        );
+        assert_eq!(
+            key_hint_in(Locale::PtBr, &[1, 3]).as_deref(),
+            Some("As teclas 1, 3 atribuem um nome à fala atual")
         );
     }
 
@@ -1120,10 +1233,23 @@ mod tests {
         ];
         let (t, older) = target_turn(&DockTarget::Turn("old".into()), &turns);
         assert_eq!((t.unwrap().turn_id.as_str(), older), ("old", true));
-        assert_eq!(target_title(t, older), "Naming the turn at 12:01");
+        assert_eq!(
+            target_titles_in(Locale::EnUs, t, older).0,
+            "Naming the turn at 12:01"
+        );
+        let (shown, spoken) = target_titles_in(Locale::FrFr, t, older);
+        assert_eq!(shown, "Identification de la personne qui parle à 12:01");
+        assert_eq!(
+            spoken,
+            "Identification de la personne qui parle à 12 minutes 1 seconde"
+        );
         let (t, older) = target_turn(&DockTarget::SpeakingNow, &turns);
         assert_eq!((t.unwrap().turn_id.as_str(), older), ("now", false));
-        assert_eq!(target_title(t, older), "Speaking now");
+        assert_eq!(target_titles_in(Locale::EnUs, t, older).0, "Speaking now");
+        assert_eq!(
+            target_titles_in(Locale::PtBr, t, older).1,
+            "Quem está falando"
+        );
         // A turn that left the preview, or is the one being spoken, is
         // just the turn being spoken.
         let (t, older) = target_turn(&DockTarget::Turn("gone".into()), &turns);
@@ -1136,18 +1262,19 @@ mod tests {
     fn blocked_reasons() {
         let mic = turn("m", 1.0, Track::Mic);
         let other = turn("o", 1.0, Track::System);
-        assert!(blocked(Some(&other), false, true).is_none());
-        assert!(
-            blocked(Some(&mic), false, true)
-                .unwrap()
-                .contains("microphone")
+        assert_eq!(blocked_key(Some(&other), false, true), None);
+        assert_eq!(
+            blocked_key(Some(&mic), false, true),
+            Some(Key::PanelDockMicrophone)
         );
-        assert!(blocked(None, true, true).unwrap().contains("paused"));
-        assert!(blocked(None, false, true).unwrap().contains("No live turn"));
-        assert!(
-            blocked(Some(&other), false, false)
-                .unwrap()
-                .contains("Agent")
+        assert_eq!(
+            blocked_key(None, true, true),
+            Some(Key::PanelDockPausedEmpty)
+        );
+        assert_eq!(blocked_key(None, false, true), Some(Key::PanelDockNoTurn));
+        assert_eq!(
+            blocked_key(Some(&other), false, false),
+            Some(Key::PanelDockDisconnected)
         );
     }
 

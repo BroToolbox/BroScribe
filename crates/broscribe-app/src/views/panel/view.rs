@@ -12,13 +12,63 @@ use crate::ui::kit::Switch;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use broscribe_ipc::JournalResolution;
 use broscribe_ipc::recording_words::{
-    JOURNAL_LIBRARY_UNKNOWN, journal_library_issue, meeting_title, stop_reason_text,
+    JOURNAL_LIBRARY_UNKNOWN, journal_library_issue, visible_meeting_title,
 };
 use gpui::Focusable as _;
 use gpui::base::ElementExt as _;
 use gpui::component::Sizable as _;
 use gpui::component::WindowExt as _;
 use gpui::component::scroll::ScrollableElement as _;
+
+fn meeting_title_in(locale: Locale, title: Option<&str>) -> &str {
+    visible_meeting_title(title, true)
+        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
+}
+
+fn stop_reason_text_in(locale: Locale, reason: &str) -> &'static str {
+    let (code, _) = broscribe_ipc::recording_words::stop_notice(reason);
+    i18n::t_in(locale, crate::notify::stop_reason_key(code))
+}
+
+fn mark_label_in(locale: Locale, kind: broscribe_ipc::protocol::RecordingMarkKind) -> &'static str {
+    use broscribe_ipc::protocol::RecordingMarkKind;
+    i18n::t_in(
+        locale,
+        match kind {
+            RecordingMarkKind::Note => Key::MeetingLineNote,
+            RecordingMarkKind::Bookmark => Key::MeetingLineBookmark,
+        },
+    )
+}
+
+fn speaker_input_in(locale: Locale, shown: &ShownTurn) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::PanelLiveNameSpeaker,
+        &[
+            ("time", &format_clock(shown.start_s)),
+            ("track", track_label_in(locale, shown.track)),
+        ],
+    )
+}
+
+pub(super) enum ExclusionError {
+    Apply(Key),
+    Save(broscribe_core::Error),
+}
+
+impl ExclusionError {
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Apply(key) => i18n::t_in(locale, *key).into(),
+            Self::Save(error) => failure_text(
+                i18n::t_in(locale, Key::SettingsSaveFailed),
+                &crate::jobs::core_user_text_in(locale, error),
+                "",
+            ),
+        }
+    }
+}
 
 struct LiveRowAction {
     action: LiveAction,
@@ -132,8 +182,9 @@ pub(super) struct DraftInputs {
 impl DraftInputs {
     fn new(session: Option<&str>, window: &mut Window, cx: &mut Context<RecordingPanel>) -> Self {
         let note =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Add a note and press Enter"));
-        let tag = cx.new(|cx| InputState::new(window, cx).placeholder("Tags, comma-separated"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::PanelNoteInput, cx)));
+        let tag =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::PanelTagInput, cx)));
         let subscriptions = if let Some(session) = session {
             type SubmitDraft =
                 fn(&mut RecordingPanel, &str, &mut Window, &mut Context<RecordingPanel>);
@@ -199,6 +250,9 @@ impl RecordingPanel {
         let activity = state.read(cx).activity().clone();
         let subscriptions = vec![
             crate::views::update::UpdateNotices::observe_hold(cx),
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                this.relabel(window, cx);
+            }),
             cx.observe_in(&daemon, window, |this, _, window, cx| {
                 this.daemon_notified(window, cx)
             }),
@@ -479,11 +533,11 @@ impl RecordingPanel {
             Ok(CaptureExclusion::Unsupported) => self.exclusion_applied = None,
             Err(error) => {
                 tracing::warn!(code = error.code(), "setting screen-sharing exclusion");
-                self.exclusion_error = Some(if excluded {
-                    "Couldn’t hide Recording controls from screen sharing. The window may be visible in the share."
+                self.exclusion_error = Some(ExclusionError::Apply(if excluded {
+                    Key::PanelShareHideFailed
                 } else {
-                    "Couldn’t turn off screen-sharing exclusion. Recording controls are still hidden in supported shares."
-                }.into());
+                    Key::PanelShareShowFailed
+                }));
             }
         }
         cx.notify();
@@ -500,10 +554,11 @@ impl RecordingPanel {
             return;
         }
         self.exclusion_pending = true;
-        let save = crate::views::settings::update_config(
+        let save = crate::views::settings::try_update_config_result(
             &self.state,
             move |config| {
                 config.app.hide_controls_from_screen_sharing = excluded;
+                Ok(())
             },
             cx,
         );
@@ -511,7 +566,7 @@ impl RecordingPanel {
             let saved = save.await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.exclusion_pending = false;
-                panel.exclusion_error = saved.err();
+                panel.exclusion_error = saved.err().map(ExclusionError::Save);
                 cx.notify();
             });
         })
@@ -687,7 +742,7 @@ impl RecordingPanel {
 
     pub(super) fn confirm_draft_close(
         &self,
-        action: &'static str,
+        action: Key,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_discard: impl Fn(&mut Window, &mut App) + Clone + 'static,
@@ -699,17 +754,17 @@ impl RecordingPanel {
             opener,
             window,
             cx,
-            move |_| {
+            move |cx| {
                 let mut spec = kit::ConfirmSpec::new(
-                    kit::confirm_line("panel-close-title", "Discard unsaved recording edits?"),
+                    kit::confirm_line("panel-close-title", i18n::t(Key::PanelDiscardTitle, cx)),
                     "panel-close",
                     "panel-close-actions",
                     "panel-close-cancel",
-                    kit::confirm_line("panel-close-discard", action),
+                    kit::confirm_line("panel-close-discard", i18n::t(action, cx)),
                 );
                 spec.goes.push(kit::confirm_line(
                     "panel-close-drafts",
-                    "Unsent notes, tags, participant searches and title edits.",
+                    i18n::t(Key::PanelDiscardItems, cx),
                 ));
                 Some(spec)
             },
@@ -860,6 +915,41 @@ impl RecordingPanel {
         }
     }
 
+    /// Keep drafts, picker queries and the scroll anchor. Popup menus own a
+    /// snapshot of their labels, so return focus before retiring them.
+    fn relabel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
+        if let Some(menu) = self.more_menu.take() {
+            menu.restore_focus(window, cx);
+        }
+        if let Some((_, menu)) = self.transcript_menu.take() {
+            menu.restore_focus(window, cx);
+        }
+        let mut relabel = |input: &Entity<InputState>, key| {
+            input.update(cx, |field, cx| {
+                field.set_placeholder(i18n::t_in(locale, key), window, cx)
+            });
+        };
+        relabel(&self.drafts.note, Key::PanelNoteInput);
+        relabel(&self.drafts.tag, Key::PanelTagInput);
+        for title in self.titles.values() {
+            relabel(&title.input, Key::PanelTitleInput);
+        }
+        if let Some((picker, _)) = &self.picker {
+            picker.update(cx, |picker, cx| {
+                picker.set_label(i18n::t_in(locale, Key::PanelControlsPickerTitle), cx)
+            });
+        }
+        if let Some(naming) = &self.live_naming {
+            naming.picker.update(cx, |picker, cx| {
+                picker.set_label(speaker_input_in(locale, &naming.shown), cx)
+            });
+        }
+        self.transcript.remeasure();
+        self.refresh_transcript_view(cx);
+        cx.notify();
+    }
+
     fn refresh_transcript_view(&self, cx: &mut Context<Self>) {
         self.transcript_view.update(cx, |_, cx| cx.notify());
     }
@@ -986,7 +1076,7 @@ impl RecordingPanel {
             return;
         }
         let shown = ShownTurn::of(turn);
-        let actions = self.live_row_actions(turn);
+        let actions = self.live_row_actions(i18n::locale(cx), turn);
         let library_revision = self.library_link_revision(cx);
         let items = Self::live_row_menu(
             kit::MenuItems::new(),
@@ -1014,7 +1104,11 @@ impl RecordingPanel {
             .and_then(|_| window.focused(cx))
             .unwrap_or_else(|| self.transcript_focus.clone());
         // Named for its line, as the saved transcript's line menu is.
-        let name = format!("Line at {}", format_clock(shown.start_s));
+        let name = i18n::fmt(
+            Key::PanelLineAt,
+            &[("time", &format_clock(shown.start_s))],
+            cx,
+        );
         let popup = kit::RowPopup::open(
             pointer.unwrap_or_default(),
             &focus,
@@ -1175,15 +1269,11 @@ impl RecordingPanel {
                             });
                         }
                         if key.control == Control::Start {
-                            let refusal = crate::daemon::start_refusal(
-                                &error,
-                                crate::ui::setup_window::capture_active(cx),
-                            );
-                            let words = refusal.words_in(i18n::locale(cx));
-                            this.start_refusal = Some(refusal);
-                            ControlStatus::Failed(words)
+                            let setup = crate::ui::setup_window::capture_active(cx);
+                            this.start_refusal = Some(crate::daemon::start_refusal(&error, setup));
+                            ControlStatus::Failed(ControlText::Start(error, setup))
                         } else {
-                            ControlStatus::Failed(control_error_in(i18n::locale(cx), &error))
+                            ControlStatus::Failed(ControlText::Agent(error))
                         }
                     }
                 };
@@ -1225,7 +1315,7 @@ impl RecordingPanel {
             Call::RecordStart(Default::default()),
             window,
             cx,
-            |_, _, _, _, _| ControlStatus::done("Recording started."),
+            |_, _, _, _, _| ControlStatus::done(Key::PanelStarted),
         );
     }
 
@@ -1254,12 +1344,10 @@ impl RecordingPanel {
             return;
         }
         let text = match command {
-            SessionCommand::Stop => "Stopped. Saving the recording.",
-            SessionCommand::Pause => "Paused. Nothing is recorded until you resume.",
-            SessionCommand::Resume => "Recording again.",
-            SessionCommand::ProcessNow => {
-                "Making a draft transcript of the recording so far. Recording continues."
-            }
+            SessionCommand::Stop => Key::PanelStopped,
+            SessionCommand::Pause => Key::PanelPaused,
+            SessionCommand::Resume => Key::PanelResumed,
+            SessionCommand::ProcessNow => Key::PanelDraft,
         };
         self.submit(
             ControlKey::new(Control::Session, Some(session)),
@@ -1308,17 +1396,10 @@ impl RecordingPanel {
             call,
             window,
             cx,
-            move |_, result, _, _, cx| {
-                let locale = crate::i18n::locale(cx);
-                let name = crate::ui::format::language_name_in(locale, &language);
-                let position = crate::ui::format::spoken_position_in(
-                    locale,
+            move |_, result, _, _, _| {
+                ControlStatus::done(ControlText::Language(
+                    language,
                     result["at_s"].as_f64().unwrap_or(at),
-                );
-                ControlStatus::done(crate::i18n::fmt_in(
-                    locale,
-                    crate::i18n::Key::RecordLanguageSet,
-                    &[("name", &name), ("position", &position)],
                 ))
             },
         );
@@ -1461,7 +1542,7 @@ impl RecordingPanel {
             window,
             cx,
             move |this, value, current, window, cx| {
-                let status = participant_outcome_in(i18n::locale(cx), &value, &label);
+                let status = participant_outcome(&value, &label);
                 if current
                     && this.attendance_is_current(&target, cx)
                     && value["status"] != "partial"
@@ -1532,7 +1613,7 @@ impl RecordingPanel {
                 if current && this.attendance_is_current(&target, cx) {
                     this.confirmed.remove(&id);
                 }
-                participant_outcome_in(i18n::locale(cx), &value, &label)
+                participant_outcome(&value, &label)
             },
         );
     }
@@ -1628,8 +1709,8 @@ impl RecordingPanel {
         let fallback_at = self.model(cx).elapsed_s(Instant::now());
         let call = call(session.to_owned());
         let kind = match &call {
-            Call::RecordNote { .. } => "Note",
-            Call::RecordBookmark { .. } => "Bookmark",
+            Call::RecordNote { .. } => Key::PanelNoteAdded,
+            Call::RecordBookmark { .. } => Key::PanelBookmarkAdded,
             _ => unreachable!("note controls only send notes and bookmarks"),
         };
         self.submit(
@@ -1647,7 +1728,7 @@ impl RecordingPanel {
                         .note
                         .update(cx, |input, cx| input.set_value("", window, cx));
                 }
-                ControlStatus::done(format!("{kind} added at {}.", format_clock(at_s)))
+                ControlStatus::done(ControlText::Mark(kind, format_clock(at_s)))
             },
         );
     }
@@ -1739,7 +1820,11 @@ impl RecordingPanel {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
                 }
-                ControlStatus::done(if added { "Tags saved." } else { "Tag removed." })
+                ControlStatus::done(if added {
+                    Key::PanelTagsSaved
+                } else {
+                    Key::PanelTagRemoved
+                })
             },
         );
     }
@@ -1882,11 +1967,7 @@ impl RecordingPanel {
             call,
             window,
             cx,
-            |_, _, _, _, _| {
-                ControlStatus::done(
-                    "Saving again: its final transcript was queued with fresh attempts.",
-                )
-            },
+            |_, _, _, _, _| ControlStatus::done(Key::PanelRetrying),
         );
     }
 
@@ -1930,9 +2011,7 @@ impl RecordingPanel {
             self.controls.insert(
                 ControlKey::new(Control::ResolveJournal, Some(&session)),
                 ControlState {
-                    status: ControlStatus::Failed(
-                        i18n::t(Key::FeedbackAgentOtherLibrary, cx).into(),
-                    ),
+                    status: ControlStatus::Failed(Key::FeedbackAgentOtherLibrary.into()),
                     generation: self.generation,
                 },
             );
@@ -1948,21 +2027,27 @@ impl RecordingPanel {
         let panel = cx.weak_entity();
         let target = session.clone();
         let discard = resolution == JournalResolution::Discard;
-        let title = if discard {
-            "Discard this recording?"
-        } else {
-            "Save this recording here?"
-        };
-        let action = if discard {
-            "Discard recording"
-        } else {
-            "Save in this library"
-        };
         kit::confirm_dialog(
             opener,
             window,
             cx,
-            move |_| {
+            move |cx| {
+                let title = i18n::t(
+                    if discard {
+                        Key::ActivityDiscardTitlePlain
+                    } else {
+                        Key::PanelJournalSaveTitle
+                    },
+                    cx,
+                );
+                let action = i18n::t(
+                    if discard {
+                        Key::ActivityDiscardConfirm
+                    } else {
+                        Key::PanelJournalSave
+                    },
+                    cx,
+                );
                 let mut spec = kit::ConfirmSpec::new(
                     kit::confirm_line("legacy-journal-confirmation", title),
                     "legacy-journal-body",
@@ -1974,17 +2059,22 @@ impl RecordingPanel {
                     "legacy-journal-effect",
                     if discard {
                         folder.as_ref().map_or_else(
-                            || "The old audio stays on disk in its recording folder.".into(),
-                            |path| format!("The old audio stays on disk in {}.", path.display()),
+                            || i18n::t(Key::PanelJournalOldAudio, cx).into(),
+                            |path| {
+                                i18n::fmt(
+                                    Key::PanelJournalFolder,
+                                    &[("folder", &path.display().to_string())],
+                                    cx,
+                                )
+                            },
                         )
                     } else {
-                        "BroScribe will transcribe and save the recording in the open library."
-                            .into()
+                        i18n::t(Key::PanelJournalEffect, cx).into()
                     },
                 ));
                 spec.caveat = Some(kit::confirm_line(
                     "legacy-journal-session",
-                    format!("Recording {target}"),
+                    i18n::fmt(Key::PanelJournalSession, &[("session", &target)], cx),
                 ));
                 spec.primary_action = !discard;
                 spec.irreversible = discard;
@@ -2015,9 +2105,9 @@ impl RecordingPanel {
                                 legacy_discard_status(&value)
                             } else {
                                 ControlStatus::done(if discard {
-                                    "Recording journal discard requested."
+                                    Key::PanelJournalDiscard
                                 } else {
-                                    "Recording added to this library for processing."
+                                    Key::PanelJournalAdded
                                 })
                             }
                         },
@@ -2113,8 +2203,7 @@ impl RecordingPanel {
         if let ControlStatus::Done { text, meeting } = status
             && meeting.take().is_some()
         {
-            *text = "This recording is already saved. Its meeting is unavailable in this library."
-                .into();
+            *text = Key::PanelMeetingMissing.into();
         }
     }
 
@@ -2283,6 +2372,7 @@ impl RecordingPanel {
                 ..
             } = ev
             {
+                let text = ControlText::Deleted(Box::new(text.clone()));
                 this.generation += 1;
                 this.controls.insert(
                     ControlKey::new(Control::Discard, None),
@@ -2324,11 +2414,7 @@ impl RecordingPanel {
             return;
         }
         let turn_id = shown.turn_id.clone();
-        let label = format!(
-            "Name the speaker at {} ({})",
-            format_clock(shown.start_s),
-            track_label(shown.track),
-        );
+        let label = speaker_input_in(i18n::locale(cx), &shown);
         let picker = crate::ui::naming_popover::picker(self.state.clone(), label, None, window, cx);
         let opener = window
             .focused(cx)
@@ -2482,7 +2568,7 @@ impl RecordingPanel {
                 self.set_live_status(
                     &shown.session_id,
                     &shown.turn_id,
-                    ControlStatus::Failed(i18n::t(Key::FeedbackAgentSuggestionChanged, cx).into()),
+                    ControlStatus::Failed(Key::FeedbackAgentSuggestionChanged.into()),
                 );
                 cx.notify();
             }
@@ -2525,9 +2611,7 @@ impl RecordingPanel {
             cx,
             move |this, value, current, _, cx| {
                 let Ok(outcome) = serde_json::from_value::<LiveAttributeOutcome>(value) else {
-                    return ControlStatus::Failed(
-                        i18n::t(Key::FeedbackAgentInvalidReply, cx).into(),
-                    );
+                    return ControlStatus::Failed(Key::FeedbackAgentInvalidReply.into());
                 };
                 if current && this.library_link_is_current(Some(library_revision), cx) {
                     let turn = outcome.turn.clone();
@@ -2558,8 +2642,8 @@ impl RecordingPanel {
         );
     }
 
-    fn live_row_actions(&self, turn: &LiveTurn) -> Vec<LiveRowAction> {
-        let position = spoken_position(turn.start_s);
+    fn live_row_actions(&self, locale: Locale, turn: &LiveTurn) -> Vec<LiveRowAction> {
+        let position = spoken_position_in(locale, turn.start_s);
         let mut actions = Vec::new();
         let suggested = turn
             .suggestion
@@ -2569,11 +2653,12 @@ impl RecordingPanel {
             actions.push(LiveRowAction {
                 action: LiveAction::Confirm,
                 id: "confirm",
-                label: "Accept",
+                label: i18n::t_in(locale, Key::ReviewAccept),
                 shortcut: "enter",
-                description: format!(
-                    "Accept {} for the line at {position}",
-                    suggestion.person.name
+                description: i18n::fmt_in(
+                    locale,
+                    Key::PanelAcceptLine,
+                    &[("name", &suggestion.person.name), ("time", &position)],
                 ),
             });
         }
@@ -2581,9 +2666,9 @@ impl RecordingPanel {
             actions.push(LiveRowAction {
                 action: LiveAction::Clear,
                 id: "clear",
-                label: "Clear",
+                label: i18n::t_in(locale, Key::CalendarClear),
                 shortcut: "backspace",
-                description: format!("Remove your name from the line at {position}"),
+                description: i18n::fmt_in(locale, Key::PanelClearLine, &[("time", &position)]),
             });
         }
         if self.library_match.is_some() {
@@ -2591,11 +2676,13 @@ impl RecordingPanel {
                 action: LiveAction::Name,
                 id: "name",
                 label: match turn.status {
-                    LiveTurnStatus::Suggested | LiveTurnStatus::Named => "Name…",
-                    _ => "Who’s this?",
+                    LiveTurnStatus::Suggested | LiveTurnStatus::Named => {
+                        i18n::t_in(locale, Key::ReviewName)
+                    }
+                    _ => i18n::t_in(locale, Key::MeetingVoiceWho),
                 },
                 shortcut: if suggested.is_some() { "n" } else { "enter" },
-                description: format!("Name the speaker of the line at {position}"),
+                description: i18n::fmt_in(locale, Key::PanelNameLine, &[("time", &position)]),
             });
         }
         actions
@@ -2646,7 +2733,7 @@ impl RecordingPanel {
             self.set_live_status(
                 &shown.session_id,
                 &shown.turn_id,
-                ControlStatus::Failed(i18n::t(Key::FeedbackAgentLineGone, cx).into()),
+                ControlStatus::Failed(Key::FeedbackAgentLineGone.into()),
             );
             cx.notify();
         }
@@ -2810,7 +2897,7 @@ impl RecordingPanel {
             let text = title.clone().unwrap_or_default();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Name this meeting")
+                    .placeholder(i18n::t(Key::PanelTitleInput, cx))
                     .default_value(text)
             });
             let target = session.clone();
@@ -2855,7 +2942,7 @@ impl RecordingPanel {
                     } else {
                         Key::FeedbackAgentLineChanged
                     };
-                    (naming.shown.clone(), i18n::t(key, cx))
+                    (naming.shown.clone(), key)
                 })
         });
         let latest = self.live_status_turn.clone();
@@ -3142,9 +3229,7 @@ impl RecordingPanel {
             cx,
             move |this, value, current, _, cx| {
                 let Ok(status) = serde_json::from_value::<AutoStopStatus>(value) else {
-                    return ControlStatus::Failed(
-                        i18n::t(Key::FeedbackAgentInvalidReply, cx).into(),
-                    );
+                    return ControlStatus::Failed(Key::FeedbackAgentInvalidReply.into());
                 };
                 if current {
                     let answer = status.clone();
@@ -3166,7 +3251,12 @@ impl RecordingPanel {
         cx: &mut Context<Self>,
     ) -> (Entity<PersonPicker>, Subscription) {
         let picker = cx.new(|cx| {
-            PersonPicker::new_unfocused(self.state.clone(), "Add a participant", window, cx)
+            PersonPicker::new_unfocused(
+                self.state.clone(),
+                i18n::t(Key::PanelControlsPickerTitle, cx),
+                window,
+                cx,
+            )
         });
         let subscription = cx.subscribe_in(
             &picker,

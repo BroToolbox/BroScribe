@@ -240,27 +240,54 @@ impl DeletePlan {
 /// What a finished `--yes` report tells the user.
 #[cfg(test)]
 pub fn deleted_text(report: &Value) -> String {
-    let left = LeftInPlace::read_in(report, Locale::EnUs);
-    deleted_text_in(report, left.as_ref(), Locale::EnUs)
+    DeletedText::read(report, false).text_in(Locale::EnUs)
 }
 
-fn deleted_text_in(report: &Value, left: Option<&LeftInPlace>, locale: Locale) -> String {
-    if let Some(reason) = PendingReason::read(report) {
-        let lead = if report["files_removed"] == 0 && report["pending"]["untouched"] == true {
-            Key::MeetingFailureNothingDeleted
+/// The panel may still be showing a receipt after the language changes.
+/// Keep only the display operands. Support details travel separately.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeletedText {
+    pending: Option<(Key, PendingReason)>,
+    left: Option<(Vec<broscribe_core::cleanup::LeftItem>, bool)>,
+    save_failed: bool,
+}
+
+impl DeletedText {
+    fn read(report: &Value, save_failed: bool) -> Self {
+        let pending = PendingReason::read(report).map(|reason| {
+            let lead = if report["files_removed"] == 0 && report["pending"]["untouched"] == true {
+                Key::MeetingFailureNothingDeleted
+            } else {
+                Key::DeleteInterrupted
+            };
+            (lead, reason)
+        });
+        Self {
+            pending,
+            left: LeftInPlace::items(report),
+            save_failed,
+        }
+    }
+
+    pub fn text_in(&self, locale: Locale) -> String {
+        let mut lines = if let Some((lead, reason)) = &self.pending {
+            vec![
+                i18n::t_in(locale, *lead).to_owned(),
+                reason.words_in(locale),
+            ]
         } else {
-            Key::DeleteInterrupted
+            let mut lines = vec![i18n::t_in(locale, Key::DeleteDone).to_owned()];
+            if let Some((items, legacy)) = &self.left {
+                lines.push(LeftInPlace::words_in(items, *legacy, locale));
+            }
+            lines
         };
-        return format!("{} {}", i18n::t_in(locale, lead), reason.words_in(locale));
+        if self.save_failed {
+            lines.push(i18n::t_in(locale, Key::DeleteManualSaveFailed).into());
+        }
+        lines.retain(|line| !line.is_empty());
+        lines.join(" ")
     }
-    let mut text = i18n::t_in(locale, Key::DeleteDone).to_owned();
-    if let Some(result) = left
-        && !result.words.is_empty()
-    {
-        text.push(' ');
-        text.push_str(&result.words);
-    }
-    text
 }
 
 /// Keep structured reasons only. The CLI's English summary, private paths and
@@ -490,7 +517,7 @@ pub enum DeleteEvent {
     /// The meeting is gone (`text` says whether cleanup is still pending).
     Deleted {
         meeting_id: MeetingId,
-        text: String,
+        text: DeletedText,
         details: Option<String>,
         folder: Option<std::path::PathBuf>,
     },
@@ -705,11 +732,7 @@ impl DeleteMeetingPrompt {
                         let cleanup = listed(&report, "cleanup_failures") as u64;
                         let locale = i18n::locale(cx);
                         let left = LeftInPlace::read_in(&report, locale);
-                        let mut text = deleted_text_in(&report, left.as_ref(), locale);
-                        if save_failed {
-                            text.push(' ');
-                            text.push_str(i18n::t_in(locale, Key::DeleteManualSaveFailed));
-                        }
+                        let text = DeletedText::read(&report, save_failed);
                         let (details, folder) = left
                             .map_or((None, None), |result| (Some(result.details), result.folder));
                         this.state.update(cx, |state, cx| {
@@ -1870,6 +1893,7 @@ mod tests {
         };
         assert!(started);
         assert_eq!(details, "/synthetic/private/path");
+        let receipt = DeletedText::read(&report, true);
         for (locale, start, retry) in [
             (Locale::EnUs, "2 items", "Try again"),
             (Locale::PtBr, "2 itens", "Tentar novamente"),
@@ -1877,7 +1901,13 @@ mod tests {
         ] {
             let text = reason.words_in(locale);
             assert!(text.starts_with(start) && text.contains(retry), "{text}");
-            assert!(!text.contains("synthetic"), "{text}");
+            let words = receipt.text_in(locale);
+            assert!(words.starts_with(i18n::t_in(locale, Key::DeleteInterrupted)));
+            assert!(
+                words.contains(&text) && !words.contains("synthetic"),
+                "{words}"
+            );
+            assert!(words.ends_with(i18n::t_in(locale, Key::DeleteManualSaveFailed)));
         }
     }
 

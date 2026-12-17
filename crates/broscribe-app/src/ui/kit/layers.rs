@@ -390,6 +390,10 @@ impl KitPopover {
             .max_w((width - WINDOW_MARGIN * 2.).max(Pixels::ZERO))
             .max_h(max_height.max(Pixels::ZERO))
             .p(SPACE_3)
+            // Leave room for single-line inputs in a minimum-width panel at Largest.
+            .when(width < rems(12.).to_pixels(rem), |sheet| {
+                sheet.px(super::SPACE_1)
+            })
             .on_action(move |_: &Cancel, window, cx| {
                 let _ = escape.update(cx, |state, cx| state.dismiss(window, cx));
                 window.refresh();
