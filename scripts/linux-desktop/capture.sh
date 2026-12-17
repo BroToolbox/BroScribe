@@ -153,7 +153,10 @@ click() {
 }
 
 wait_meeting() {
-  a11y find "$featured_title" --role heading --timeout 20 > /dev/null
+  a11y find "$featured_title" --role heading --timeout 20 > /dev/null || {
+    a11y dump > "$diag/missing-meeting.atspi.json" || :
+    fail "the meeting heading did not appear"
+  }
   a11y find Summary --role button --timeout 20 > /dev/null
   a11y find "Recording · Kept by your library’s retention policy" --timeout 20 > /dev/null
   a11y find "Ana Lindqvist and the team locked the run of show" --contains --timeout 20 > /dev/null
@@ -399,11 +402,12 @@ place "$main_window" "$width" "$height" 80 50
 read -r main_x main_y < <(origin "$main_window")
 read -r panel_w panel_h < <(xwininfo -id "$panel" | awk '/Width:/ {w=$NF} /Height:/ {h=$NF} END {print w, h}')
 log "recording controls are ${panel_w}x${panel_h}"
-# Settle the main window first, with the controls parked at the screen's
-# right edge, clear of the Today navigation and the first recent card.
+# The paused recording can push Today's recent cards below the viewport.
+# Open the first saved meeting from Meetings after the Now row is in place.
 xdotool windowmove --sync "$panel" $((1440 - panel_w)) 0
-click "$main_window" Today "list item"
-click "$main_window" "Open $featured_title." button
+click "$main_window" Meetings "list item"
+a11y find "Telescope loan agreement, Paused" --role "list item" --timeout 20 > /dev/null
+click "$main_window" "$featured_title" "list item"
 wait_meeting
 # Then place the controls at the main window's right edge, as they sit
 # beside a meeting, and bring them to the front.
