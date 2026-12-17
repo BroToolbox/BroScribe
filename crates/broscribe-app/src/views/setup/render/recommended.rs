@@ -8,7 +8,7 @@ impl SetupAssistant {
         let Some(me) = meters.me else {
             return muted(
                 "audio-check-waiting",
-                "Waiting for the microphone level…",
+                i18n::t(Key::SetupStepsMicWait, cx),
                 cx,
             )
             .into_any_element();
@@ -37,17 +37,17 @@ impl SetupAssistant {
 
     fn audio_check_action(&self, cx: &App) -> StepAction {
         let disabled = if self.helper != Some(Ok(HelperRoute::Running)) {
-            Some("The audio check needs BroScribe Agent. Install it in Recording access.")
+            Some(i18n::t(Key::SetupStepsAudioInstall, cx))
         } else {
             (self.audio_checking || self.model_action_busy(cx))
-                .then_some("The current setup action is still running.")
+                .then_some(i18n::t(Key::SetupStepsBusy, cx))
         };
         StepAction {
             id: "setup-audio-check",
             label: if self.audio_checking {
-                "Playing the test sound…"
+                i18n::t(Key::SetupStepsAudioPlaying, cx)
             } else {
-                "Run the audio check"
+                i18n::t(Key::SetupStepsAudioRun, cx)
             },
             disabled,
             run: Self::start_audio_check,
@@ -68,14 +68,12 @@ impl SetupAssistant {
         let mut el = div().flex().flex_col().gap_2().child(text_line(
             "setup-intro",
             Role::Label,
-            "Use the speakers or headphones you have in meetings. BroScribe plays a short \
-                 synthetic test sound and measures how much of it your microphone picks up, so \
-                 it can remove the other side's voices from your track. Nothing is kept.",
+            i18n::t(Key::SetupStepsAudioIntro, cx),
         ));
         el = el.child(match &self.helper {
             Some(Ok(HelperRoute::Native)) => muted(
                 "audio-check-native",
-                "The audio check needs BroScribe Agent.",
+                i18n::t(Key::SetupStepsAudioNeedsAgent, cx),
                 cx,
             )
             .into_any_element(),
@@ -85,7 +83,7 @@ impl SetupAssistant {
             .when(!checking && !helper_ready, |el| {
                 el.child(kit::focus_target(self.step_link(
                     Step::Permissions,
-                    "Go to Recording access",
+                    Key::SetupStepsAccessGo,
                     cx,
                 )))
             })
@@ -97,22 +95,34 @@ impl SetupAssistant {
                 .child(crate::ui::kit::status_line(
                     "audio-check-running",
                     crate::ui::kit::StatusKind::Pending,
-                    "Playing the test sound…",
+                    i18n::t(Key::SetupStepsAudioPlaying, cx),
                     cx,
                 ))
                 .child(self.render_audio_check_meters(cx));
         }
         match &self.audio_check {
             None => {}
-            Some(Err(e)) => el = el.child(error_line("audio-check-result", e.clone(), cx)),
+            Some(Err(e)) => {
+                el = el.child(error_line(
+                    "audio-check-result",
+                    e.text_in(i18n::locale(cx)),
+                    cx,
+                ))
+            }
             Some(Ok(result)) => {
                 let output = match &result.output.output_data_source {
                     Some(source) => format!("{} ({source})", result.output.name),
                     None => result.output.name.clone(),
                 };
                 let headline = result.setup.as_ref().map_or_else(
-                    || "Check complete".to_owned(),
-                    |setup| format!("Check complete · Detected setup: {}", setup_label(setup)),
+                    || i18n::t(Key::SetupStepsAudioDone, cx).to_owned(),
+                    |setup| {
+                        i18n::fmt(
+                            Key::SetupStepsAudioSetup,
+                            &[("setup", setup_label_in(i18n::locale(cx), setup))],
+                            cx,
+                        )
+                    },
                 );
                 el = el.child(kit::status_line(
                     "audio-check-result",
@@ -124,8 +134,7 @@ impl SetupAssistant {
                     el = el.child(crate::ui::kit::status_line(
                         "audio-check-bluetooth",
                         crate::ui::kit::StatusKind::Attention,
-                        "Bluetooth call mode is active: audio quality is reduced. Use the \
-                         headset's media mode or another microphone if you can.",
+                        i18n::t(Key::SetupStepsBluetooth, cx),
                         cx,
                     ));
                 }
@@ -133,10 +142,7 @@ impl SetupAssistant {
                     el = el.child(crate::ui::kit::status_line(
                         "audio-check-unmeasured",
                         crate::ui::kit::StatusKind::Attention,
-                        "Check completed, but the echo path was not measurable. Headphones or \
-                         built-in echo cancellation can prevent measurement; an inaudible test \
-                         sound or muted microphone can also do this. Continue completes this \
-                         step without saving calibration or changing echo handling.",
+                        i18n::t(Key::SetupStepsUnmeasured, cx),
                         cx,
                     ));
                 } else {
@@ -144,9 +150,10 @@ impl SetupAssistant {
                         .child(self.echo_choices(&result.recommendation, cx))
                         .child(muted(
                             "audio-check-continue-note",
-                            format!(
-                                "Continue saves this choice for {} with {output}.",
-                                result.input.name
+                            i18n::fmt(
+                                Key::SetupStepsAudioSave,
+                                &[("input", &result.input.name), ("output", &output)],
+                                cx,
                             ),
                             cx,
                         ));
@@ -154,7 +161,7 @@ impl SetupAssistant {
                 el = el
                     .child(kit::disclosure(
                         "audio-check-measurements",
-                        "Measurements",
+                        i18n::t(Key::SetupStepsMeasurements, cx),
                         self.measurements_open,
                         cx,
                         |this, _, cx| {
@@ -165,12 +172,16 @@ impl SetupAssistant {
                     .when(self.measurements_open, |el| {
                         el.child(muted(
                             "audio-check-devices",
-                            format!("Microphone: {} · Output: {output}", result.input.name),
+                            i18n::fmt(
+                                Key::SetupStepsDevices,
+                                &[("input", &result.input.name), ("output", &output)],
+                                cx,
+                            ),
                             cx,
                         ))
                         .child(muted(
                             "audio-check-delay",
-                            audio_check_measurements(result),
+                            audio_check_measurements_in(i18n::locale(cx), result),
                             cx,
                         ))
                     });
@@ -190,12 +201,14 @@ impl SetupAssistant {
             kit::stack().child(text_line(
                 "setup-echo-label",
                 Role::Label,
-                "How to handle echo",
+                i18n::t(Key::SetupStepsEcho, cx),
             )),
             "echo-handling",
-            "How to handle echo",
+            i18n::t(Key::SetupStepsEcho, cx),
         );
         for (id, label, description) in ECHO_HANDLINGS {
+            let label = i18n::t(label, cx);
+            let description = i18n::t(description, cx);
             let recommended = id == recommendation;
             let option = choice(
                 SharedString::from(format!("echo-{id}")),
@@ -207,13 +220,21 @@ impl SetupAssistant {
                 }),
             )
             .accessibility_label(if recommended {
-                format!("{label}, recommended, {description}")
+                i18n::fmt(
+                    Key::SetupStepsEchoRecommended,
+                    &[("label", label), ("description", description)],
+                    cx,
+                )
             } else {
                 format!("{label}, {description}")
             })
             .details(muted(format!("echo-description-{id}"), description, cx));
             choices = choices.option(if recommended {
-                option.trailing(kit::badge(kit::BadgeTone::Neutral, "Recommended", cx))
+                option.trailing(kit::badge(
+                    kit::BadgeTone::Neutral,
+                    i18n::t(Key::SetupStepsRecommended, cx),
+                    cx,
+                ))
             } else {
                 option
             });
@@ -221,7 +242,7 @@ impl SetupAssistant {
         choices
     }
 
-    pub(in crate::views::setup) fn render_summaries(&mut self) -> AnyElement {
+    pub(in crate::views::setup) fn render_summaries(&mut self, cx: &App) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -229,9 +250,7 @@ impl SetupAssistant {
             .child(text_line(
                 "setup-intro",
                 Role::Label,
-                "Summaries, decisions and action items are written by an AI provider you turn on. \
-                 BroScribe sends it the meeting transcript only. Audio and voice data stay on this computer. \
-                 Every provider is off until you turn it on and agree to its terms.",
+                i18n::t(Key::SetupStepsSummaries, cx),
             ))
             .child(self.providers.clone())
             .into_any_element()
@@ -244,21 +263,25 @@ impl SetupAssistant {
         let mut el = div().flex().flex_col().gap_2().child(text_line(
             "setup-intro",
             Role::Label,
-            "BroScribe notices when a supported meeting app starts a call. Choose what happens for each app.",
+            i18n::t(Key::SetupStepsAppsIntro, cx),
         ));
         match &self.meeting_apps {
             None => {
                 el = el.child(crate::ui::kit::status_line(
                     "meeting-apps-state",
                     crate::ui::kit::StatusKind::Pending,
-                    "Reading meeting apps…",
+                    i18n::t(Key::SetupStepsAppsWait, cx),
                     cx,
                 ))
             }
             Some(Err(e)) => {
                 el = el.child(crate::ui::kit::retry_line(
                     "meeting-apps-state",
-                    failure_text("Couldn't load the meeting apps.", &sentence(e), ""),
+                    failure_text(
+                        i18n::t(Key::SetupStepsAppsFailed, cx),
+                        &sentence(&e.user_text_in(i18n::locale(cx))),
+                        "",
+                    ),
                     cx,
                     |this, _, cx| {
                         this.meeting_apps = None;
@@ -268,7 +291,9 @@ impl SetupAssistant {
                 ))
             }
             Some(Ok(apps)) => {
-                if let Some(notice) = meeting_apps_notice(apps, self.detection_off) {
+                if let Some(notice) =
+                    meeting_apps_notice_in(i18n::locale(cx), apps, self.detection_off)
+                {
                     el = el
                         .child(kit::status_line(
                             "meeting-apps-notice",
@@ -279,16 +304,20 @@ impl SetupAssistant {
                         .when(self.detection_off, |el| {
                             el.child(self.settings_link(
                                 SettingsPage::Recording,
-                                "Recording settings",
+                                Key::SetupStepsRecordingSettings,
                                 cx,
                             ))
                         });
                 }
                 for app in apps.clone() {
                     el = el.child(self.detect_choices(&app, cx)).children(
-                        self.policy_errors
-                            .get(&app.id)
-                            .map(|e| error_line(format!("detect-error-{}", app.id), e.clone(), cx)),
+                        self.policy_errors.get(&app.id).map(|e| {
+                            error_line(
+                                format!("detect-error-{}", app.id),
+                                e.text_in(i18n::locale(cx)),
+                                cx,
+                            )
+                        }),
                     );
                 }
             }
@@ -322,34 +351,32 @@ impl SetupAssistant {
             .pt_2()
             .child(crate::ui::heading(
                 "setup-linux-ocr-heading",
-                "Tile nameplate OCR (optional)",
+                i18n::t(Key::SetupStepsOcrHeading, cx),
             ))
             .child(muted(
                 "setup-linux-ocr-note",
-                format!(
-                    "On composited Linux X11, BroScribe can read unnamed meeting tiles locally in memory ({bytes}, CC-BY-SA-4.0). Wayland uses Accessibility only."
-                ),
+                i18n::fmt(Key::SetupStepsOcrNote, &[("bytes", &bytes)], cx),
                 cx,
             ));
         if installed {
             section = section.child(kit::status_line(
                 "setup-linux-ocr-state",
                 kit::StatusKind::Done,
-                "Linux tile OCR model installed",
+                i18n::t(Key::SettingsRecordingLinuxOcrInstalled, cx),
                 cx,
             ));
         } else if !x11_available {
             section = section.child(kit::status_line(
                 "setup-linux-ocr-state",
                 kit::StatusKind::Attention,
-                "Unavailable on Wayland or headless sessions (Accessibility only).",
+                i18n::t(Key::SetupStepsOcrUnavailable, cx),
                 cx,
             ));
         } else if low_disk {
             section = section.child(kit::status_line(
                 "setup-linux-ocr-state",
                 kit::StatusKind::Attention,
-                format!("Not enough free disk space to download the OCR model ({bytes})."),
+                i18n::fmt(Key::SetupStepsOcrDisk, &[("bytes", &bytes)], cx),
                 cx,
             ));
         } else {
@@ -357,11 +384,11 @@ impl SetupAssistant {
                 .child(
                     Button::new("setup-download-linux-ocr")
                         .label(if ocr_running {
-                            "Downloading OCR model…".into()
+                            i18n::t(Key::SetupStepsOcrDownloading, cx).into()
                         } else if running {
-                            "Waiting for current download…".into()
+                            i18n::t(Key::SpeechWaitingDownload, cx).into()
                         } else {
-                            format!("Download OCR model ({bytes})")
+                            i18n::fmt(Key::SetupStepsOcrButton, &[("bytes", &bytes)], cx)
                         })
                         .outline()
                         .disabled(self.busy || running || catalog.has_action_in_flight())
@@ -386,18 +413,18 @@ impl SetupAssistant {
                 .items_center()
                 .child(div().w(gpui::rems(10.)).child(app.name.clone())),
             SharedString::from(format!("detect-{}", app.id)),
-            format!("When {} starts a call", app.name),
+            i18n::fmt(Key::SetupStepsCall, &[("app", &app.name)], cx),
         );
-        for (policy, label) in
-            DETECT_POLICIES
-                .into_iter()
-                .zip(["Record automatically", "Ask first", "Don't record"])
-        {
+        for (policy, label) in DETECT_POLICIES.into_iter().zip([
+            Key::SettingsRecordingPolicyAuto,
+            Key::SettingsRecordingPolicyAsk,
+            Key::SetupStepsPolicyOff,
+        ]) {
             let id = app.id.clone();
             line = line.option(
                 choice(
                     SharedString::from(format!("detect-{}-{policy}", app.id)),
-                    label,
+                    i18n::t(label, cx),
                     app.policy.as_deref() == Some(policy),
                     cx.listener(move |this, _: &bool, _, cx| {
                         this.set_detect_policy(id.clone(), policy, cx)

@@ -1,0 +1,3 @@
+Je prépare cette application pour qu’elle reconnaisse ma voix quand je participe à une réunion. Je parle comme si je racontais ma journée à une personne assise près de moi. Je garde mon rythme habituel et je respire naturellement entre les phrases. Si je termine ce texte avant la fin des trente secondes, je reprends la lecture au début.
+---
+Je reste à la même distance du micro et je lis ces quelques phrases à voix haute comme d’habitude, sans me presser. Si je termine avant la fin de l’enregistrement, je recommence au début.

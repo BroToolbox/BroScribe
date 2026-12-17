@@ -1981,7 +1981,7 @@ fn log_failure(args: &[OsString], result: &std::result::Result<serde_json::Value
     }
 }
 
-fn cancelled_error() -> CliError {
+pub(crate) fn cancelled_error() -> CliError {
     CliError::new("cancelled", "the command was cancelled")
 }
 

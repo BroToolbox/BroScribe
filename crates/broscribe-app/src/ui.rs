@@ -3842,6 +3842,7 @@ impl Render for MainWindow {
 #[cfg(test)]
 pub const NO_TRAY_TEXT: &str =
     "Your desktop doesn't show tray icons. Recording controls are in this window.";
+#[cfg(test)]
 pub(crate) const TRAY_TIP: &str = "BroScribe's icon is under Show hidden icons (^) on the taskbar. To keep it in view, drag it onto the taskbar.";
 
 struct LaunchStatusIconPlace(StatusIconPlace);

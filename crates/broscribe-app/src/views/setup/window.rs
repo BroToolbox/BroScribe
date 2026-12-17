@@ -6,12 +6,12 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 
+use crate::i18n::{self, Key};
 use crate::state::AppState;
 use crate::views::setup::{SetupAssistant, SetupDeps, SetupEvent};
 
 use super::{assets, chrome, theme, windows};
 
-const TITLE: &str = "Set up BroScribe";
 const DEFAULT_SIZE: (f32, f32) = (832., 640.);
 const MINIMUM_SIZE: (f32, f32) = (640., 480.);
 
@@ -75,7 +75,7 @@ fn show_with_focus(
     options.focus = focus;
     let window = match cx.open_window(options, |window, cx| {
         theme::follow_appearance(window, cx);
-        window.set_window_title(&windows::title(TITLE));
+        window.set_window_title(i18n::t(Key::SetupFrameWindow, cx));
         let setup = cx.new(|cx| SetupAssistant::new(state, deps, window, cx));
         assistant = Some(setup.clone());
         let content = cx.new(|cx| SetupWindow::new(setup, window, cx));
@@ -133,7 +133,7 @@ fn window_options(cx: &App) -> WindowOptions {
         ))),
         window_min_size: Some(windows::px_size(MINIMUM_SIZE)),
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title(TITLE).into()),
+            title: Some(i18n::t(Key::SetupFrameWindow, cx).into()),
             ..Default::default()
         }),
         ..assets::window_options(cx)
@@ -185,15 +185,18 @@ impl SetupWindow {
 }
 
 impl Render for SetupWindow {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        chrome::framed(TITLE, self.assistant.clone(), window)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = i18n::t(Key::SetupFrameWindow, cx);
+        super::sync_window_title(window, title);
+        chrome::framed(title, self.assistant.clone(), window)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_core::config::Config;
+    use crate::i18n::Locale;
+    use broscribe_core::config::{AppLanguage, Config};
     use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::{TestAppContext, VisualTestContext};
     use std::sync::Arc;
@@ -216,6 +219,7 @@ mod tests {
             mic: Arc::new(FakeMicCapture::new(16_000)),
             system: Arc::new(FakeSystemInfo::default()),
         };
+        chrome::testing::report_client_decorations(cx);
         let main = cx.update(|cx| {
             gpui::init(cx);
             crate::ui_state::install(&data, cx);
@@ -242,7 +246,7 @@ mod tests {
             VisualTestContext::from_window(handle.into(), cx)
                 .window_title()
                 .as_deref(),
-            Some(windows::title(TITLE).as_str()),
+            Some("Set up BroScribe"),
         );
         assert_eq!(
             assistant.read_with(cx, |assistant, _| assistant.step()),
@@ -250,8 +254,30 @@ mod tests {
         );
         assert_eq!(cx.update(|cx| show(&state, &deps, cx).unwrap()), assistant);
         assert_eq!(cx.windows().len(), 2);
+        // Let first-launch reads settle before changing the saved language.
+        cx.run_until_parked();
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            let (config, ()) = Config::update(&data, |config| {
+                config.app.language = AppLanguage::Fixed(locale);
+                Ok(())
+            })
+            .unwrap();
+            state.update(cx, |state, cx| state.set_config(config, cx));
+            cx.run_until_parked();
+            assert_eq!(cx.update(|cx| i18n::locale(cx)), locale);
+            let title = i18n::t_in(locale, Key::SetupFrameWindow);
+            let mut visual = VisualTestContext::from_window(handle.into(), cx);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("window-title")), ("Heading", title));
+                assert_eq!(
+                    tree.read(tree.find("setup-close")),
+                    ("Button", i18n::t_in(locale, Key::SetupFrameLater))
+                );
+            });
+            assert_eq!(visual.window_title().as_deref(), Some(title));
+        }
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
-        visual.update(|window, cx| window.draw(cx).clear(cx));
         visual.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);

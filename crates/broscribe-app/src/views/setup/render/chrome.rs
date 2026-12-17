@@ -3,22 +3,41 @@ use crate::ui::kit::{self, InSet as _, OpensMenu as _, SetSize as _};
 
 impl SetupAssistant {
     fn step_name(&self, step: Step, cx: &App) -> String {
-        let state = if step.completed(self.state.read(cx).config()) {
-            "done"
-        } else {
-            "not done"
-        };
-        let current = if step == self.step {
-            ", current step"
-        } else {
-            ""
-        };
-        let download = self
-            .step_download_percent(step, cx)
-            .map_or_else(String::new, |percent| {
-                format!(", downloading {}", crate::ui::format::percent(percent))
-            });
-        format!("{}, {state}{download}{current}", step.title())
+        let locale = i18n::locale(cx);
+        let done = step.completed(self.state.read(cx).config());
+        let mut parts = vec![
+            step.title_in(locale).to_owned(),
+            step_status(done, cx).to_owned(),
+        ];
+        if let Some(percent) = self.step_download_percent(step, cx) {
+            parts.push(i18n::fmt(
+                Key::SetupFrameDownloadingSpoken,
+                &[("percent", &crate::ui::format::percent_in(locale, percent))],
+                cx,
+            ));
+        }
+        if step == self.step {
+            parts.push(i18n::t(Key::SetupFrameCurrent, cx).to_owned());
+        }
+        parts.join(", ")
+    }
+
+    pub(super) fn essential_progress(&self, key: Key, cx: &App) -> String {
+        let locale = i18n::locale(cx);
+        i18n::fmt(
+            key,
+            &[
+                (
+                    "done",
+                    &crate::ui::format::integer_in(locale, self.essential_steps_done(cx)),
+                ),
+                (
+                    "total",
+                    &crate::ui::format::integer_in(locale, ESSENTIAL_SETUP_COUNT),
+                ),
+            ],
+            cx,
+        )
     }
 
     fn step_download_percent(&self, step: Step, cx: &App) -> Option<u8> {
@@ -41,7 +60,7 @@ impl SetupAssistant {
         let mut list = kit::ScrollArea::from_div(kit::stack().id("setup-steps-list"))
             .track_scroll(&self.steps_scroll)
             .role(Role::List)
-            .aria_label("Steps")
+            .aria_label(i18n::t(Key::SetupFrameSteps, cx))
             .set_size(Step::DISPLAYED.len())
             .items_stretch()
             .gap(kit::SPACE_HALF)
@@ -53,12 +72,9 @@ impl SetupAssistant {
                         ("setup-group", i),
                         Role::Heading,
                         if i == 0 {
-                            format!(
-                                "Essentials · {} of {ESSENTIAL_SETUP_COUNT} done",
-                                self.essential_steps_done(cx)
-                            )
+                            self.essential_progress(Key::SetupFrameEssentialsProgress, cx)
                         } else {
-                            "Recommended".into()
+                            i18n::t(Key::SetupFrameRecommended, cx).into()
                         },
                     )
                     .text_role(TextRole::Caption)
@@ -112,7 +128,7 @@ impl SetupAssistant {
                         .gap_0()
                         .min_w_0()
                         .flex_1()
-                        .child(step.title())
+                        .child(step.title_in(i18n::locale(cx)))
                         .child(
                             div()
                                 .when(step == self.step, |status| {
@@ -128,15 +144,22 @@ impl SetupAssistant {
                                 .child(self.step_download_percent(step, cx).map_or_else(
                                     || {
                                         if done {
-                                            "Done".into()
+                                            i18n::t(Key::SetupFrameDone, cx).into()
                                         } else {
-                                            "Not done".into()
+                                            i18n::t(Key::SetupFrameNotDone, cx).into()
                                         }
                                     },
                                     |percent| {
-                                        format!(
-                                            "Downloading · {}",
-                                            crate::ui::format::percent(percent)
+                                        i18n::fmt(
+                                            Key::SetupFrameDownloading,
+                                            &[(
+                                                "percent",
+                                                &crate::ui::format::percent_in(
+                                                    i18n::locale(cx),
+                                                    percent,
+                                                ),
+                                            )],
+                                            cx,
                                         )
                                     },
                                 )),
@@ -155,7 +178,7 @@ impl SetupAssistant {
         div()
             .id("setup-steps")
             .role(Role::Navigation)
-            .aria_label("Setup steps")
+            .aria_label(i18n::t(Key::SetupFrameSetupSteps, cx))
             .track_focus(&self.nav_focus.clone().tab_stop(true))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let last = Step::DISPLAYED.len() - 1;
@@ -213,7 +236,7 @@ impl SetupAssistant {
                         text_line(
                             "setup-steps-save-note",
                             Role::Note,
-                            "Progress is saved after each step.",
+                            i18n::t(Key::SetupFrameSavedEach, cx),
                         )
                         .text_role(TextRole::Caption)
                         .text_color(theme.muted_foreground)
@@ -243,35 +266,41 @@ impl SetupAssistant {
             .iter()
             .any(|id| id == ASSISTANT_DONE);
         Button::new("setup-all-steps")
-            .label("All steps")
+            .label(i18n::t(Key::SetupFrameAllSteps, cx))
             .outline()
             .icon(crate::ui::icons::DISCLOSURE_OPEN)
             .tab_stop(true)
-            .opens_menu("Setup steps", move |menu, _, _| {
-                let item = |step, label: gpui::SharedString| {
-                    let view = view.clone();
-                    kit::MenuItem::new(label).checked(step == current).on_click(
-                        move |window, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.all_steps_focus.focus(window, cx);
-                                this.request_departure(Departure::Step(step), window, cx);
-                            });
-                        },
-                    )
-                };
-                let menu = menu.width(gpui::rems(19.)).when(finished, |menu| {
-                    menu.item(item(Step::Overview, "Overview".into()))
+            .opens_menu(
+                i18n::t(Key::SetupFrameSetupSteps, cx),
+                move |menu, _, cx| {
+                    let item = |step, label: gpui::SharedString| {
+                        let view = view.clone();
+                        kit::MenuItem::new(label).checked(step == current).on_click(
+                            move |window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.all_steps_focus.focus(window, cx);
+                                    this.request_departure(Departure::Step(step), window, cx);
+                                });
+                            },
+                        )
+                    };
+                    let menu = menu.width(gpui::rems(19.)).when(finished, |menu| {
+                        menu.item(item(
+                            Step::Overview,
+                            i18n::t(Key::SetupFrameOverview, cx).into(),
+                        ))
                         .separator()
-                });
-                rows.iter()
-                    .enumerate()
-                    .fold(menu, |menu, (ix, (step, label))| {
-                        menu.when(ix == ESSENTIAL_SETUP_COUNT, kit::MenuItems::separator)
-                            .item(item(*step, label.clone().into()))
-                    })
-                    .separator()
-                    .item(item(Step::Ready, "Ready".into()))
-            })
+                    });
+                    rows.iter()
+                        .enumerate()
+                        .fold(menu, |menu, (ix, (step, label))| {
+                            menu.when(ix == ESSENTIAL_SETUP_COUNT, kit::MenuItems::separator)
+                                .item(item(*step, label.clone().into()))
+                        })
+                        .separator()
+                        .item(item(Step::Ready, i18n::t(Key::SetupFrameReady, cx).into()))
+                },
+            )
             .align_end()
             .opener(&self.all_steps_focus)
     }
@@ -328,29 +357,36 @@ impl SetupAssistant {
         confirmation: &DiscardConfirmation,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let (title, action, detail) = if confirmation.try_it {
+        let (title, action, detail) = if confirmation.try_it || self.step == Step::Permissions {
             (
-                "Leave without the test result?",
-                "Keep testing",
-                "The test recording will be deleted.".into(),
-            )
-        } else if self.step == Step::Permissions {
-            (
-                "Leave the microphone test?",
-                "Keep testing",
-                "The test recording will be deleted.".into(),
+                if confirmation.try_it {
+                    Key::SetupFrameLeaveTest
+                } else {
+                    Key::SetupFrameLeaveMicTest
+                },
+                Key::SetupFrameKeepTesting,
+                i18n::t(Key::SetupFrameTestDeleted, cx).to_owned(),
             )
         } else {
-            let duration = confirmation
-                .seconds
-                .map_or(String::new(), |seconds| format!(" ({seconds:.0} s)"));
+            let duration = confirmation.seconds.map_or_else(String::new, |seconds| {
+                let elapsed = crate::ui::format::seconds_in(
+                    i18n::locale(cx),
+                    seconds.round_ties_even() as u64,
+                );
+                format!(" ({elapsed})")
+            });
             (
-                "Leave without saving your voice?",
-                "Keep reading",
-                format!("Your first reading{duration} hasn't been saved and will be deleted."),
+                Key::SetupFrameLeaveVoice,
+                Key::SetupFrameKeepReading,
+                i18n::fmt(
+                    Key::SetupFrameReadingDeleted,
+                    &[("duration", &duration)],
+                    cx,
+                ),
             )
         };
-        let detail = format!("{detail} Steps you finished stay done.");
+        let title = i18n::t(title, cx);
+        let action = i18n::t(action, cx);
         kit::confirm_box(kit::ConfirmTone::Warning, cx)
             .id("setup-discard")
             .role(Role::AlertDialog)
@@ -374,7 +410,7 @@ impl SetupAssistant {
                     .tab_stop(true),
                     kit::design_button(
                         "setup-discard-leave",
-                        "Discard and leave",
+                        i18n::t(Key::SetupFrameDiscardLeave, cx),
                         kit::ActionStyle {
                             variant: kit::ActionVariant::Danger,
                             ..Default::default()
@@ -424,42 +460,37 @@ impl SetupAssistant {
         }
     }
 
-    fn advance_label(&self, skipping: bool, cx: &App) -> &'static str {
+    fn advance_key(&self, skipping: bool, cx: &App) -> Key {
         match self.step {
-            _ if self.advancing => "Saving…",
-            Step::Welcome => "Get started",
-            Step::Ready | Step::Overview => "Done",
-            Step::Permissions if self.permission_request_pending => "Waiting for your system…",
+            _ if self.advancing => Key::CommonSaving,
+            Step::Welcome => Key::SetupFrameGetStarted,
+            Step::Ready | Step::Overview => Key::SetupFrameFinish,
+            Step::Permissions if self.permission_request_pending => Key::SetupFrameWaiting,
             Step::Permissions => match self.next_permission(cx) {
-                Some(RecordingPermission::Microphone) => "Allow microphone…",
-                Some(RecordingPermission::SystemAudio) => "Allow system audio…",
-                Some(RecordingPermission::Notifications) => "Allow notifications…",
-                Some(RecordingPermission::MeetingNames) => "Allow meeting app names…",
-                None => "Continue",
+                Some(RecordingPermission::Microphone) => Key::SetupFrameAllowMic,
+                Some(RecordingPermission::SystemAudio) => Key::SetupFrameAllowSystem,
+                Some(RecordingPermission::Notifications) => Key::SetupFrameAllowNotifications,
+                Some(RecordingPermission::MeetingNames) => Key::SetupFrameAllowNames,
+                None => Key::SpeechContinue,
             },
-            Step::Models if self.wants_download(cx) => {
-                crate::i18n::t(crate::i18n::Key::SpeechAdvance, cx)
-            }
-            Step::Models => crate::i18n::t(crate::i18n::Key::SpeechContinue, cx),
-            _ if skipping => "Skip this step",
-            _ => "Continue",
+            Step::Models if self.wants_download(cx) => Key::SpeechAdvance,
+            Step::Models => Key::SpeechContinue,
+            _ if skipping => Key::SetupFrameSkip,
+            _ => Key::SpeechContinue,
         }
     }
 
-    fn advance_disabled_reason(&self) -> &'static str {
-        match self.step {
-            _ if self.discard.is_some() => "Answer the discard question first.",
-            _ if self.advancing => "Your progress is being saved.",
-            Step::Permissions if self.permission_request_pending => {
-                "Answer your system’s question first."
-            }
-            Step::Permissions => {
-                "Recording access needs BroScribe Agent and an answer for each audio permission."
-            }
-            Step::Models => "Check the speech model details before continuing.",
-            Step::AudioCheck => "Wait for the audio check to finish.",
-            _ => "Wait for the current step to finish.",
-        }
+    fn advance_disabled_reason(&self, cx: &App) -> &'static str {
+        let key = match self.step {
+            _ if self.discard.is_some() => Key::SetupFrameAnswerDiscard,
+            _ if self.advancing => Key::SetupFrameSaving,
+            Step::Permissions if self.permission_request_pending => Key::SetupFrameAnswerSystem,
+            Step::Permissions => Key::SetupFrameAccessRequired,
+            Step::Models => Key::SetupFrameCheckModel,
+            Step::AudioCheck => Key::SetupFrameWaitAudio,
+            _ => Key::SetupFrameWaitStep,
+        };
+        i18n::t(key, cx)
     }
 
     pub(super) fn render_footer(
@@ -471,10 +502,10 @@ impl SetupAssistant {
         let skipping = self.skip_primary(cx);
         let standalone = context.is_none();
         let disabled = self.discard.is_some() || !self.primary_enabled(cx);
-        let advance_label = self.advance_label(skipping, cx);
+        let advance_key = self.advance_key(skipping, cx);
         let advance = kit::design_button(
             "setup-continue",
-            advance_label,
+            i18n::t(advance_key, cx),
             ActionStyle {
                 variant: if standalone && !skipping {
                     ActionVariant::Primary
@@ -486,9 +517,9 @@ impl SetupAssistant {
                 } else {
                     ActionSize::Medium
                 },
-                before: (advance_label == "Download and continue")
+                before: (advance_key == Key::SpeechAdvance)
                     .then_some(gpui::assets::IconName::Download),
-                disabled_reason: disabled.then(|| self.advance_disabled_reason().into()),
+                disabled_reason: disabled.then(|| self.advance_disabled_reason(cx).into()),
                 ..Default::default()
             },
             cx,
@@ -498,7 +529,7 @@ impl SetupAssistant {
         .tab_stop(true);
         let primary = context.map(|mut action| {
             if self.discard.is_some() {
-                action.disabled = Some("Answer the discard question first.");
+                action.disabled = Some(i18n::t(Key::SetupFrameAnswerDiscard, cx));
             }
             action.button(true, cx).track_focus(&self.step_action_focus)
         });
@@ -506,7 +537,7 @@ impl SetupAssistant {
         kit::ScrollArea::from_div(kit::stack().id("setup-footer"))
             .track_scroll(&self.footer_scroll)
             .role(Role::Group)
-            .aria_label("Setup actions")
+            .aria_label(i18n::t(Key::SetupFrameActions, cx))
             .items_stretch()
             .flex_none()
             .max_h(gpui::relative(0.65))
@@ -516,7 +547,11 @@ impl SetupAssistant {
             } else {
                 kit::DESK_PADDING
             })
-            .py(if self.narrow { kit::SPACE_2 } else { kit::SPACE_3 })
+            .py(if self.narrow {
+                kit::SPACE_2
+            } else {
+                kit::SPACE_3
+            })
             .debug_selector(|| "setup-footer".into())
             .border_t_1()
             .border_color(theme.border)
@@ -527,19 +562,19 @@ impl SetupAssistant {
             .children(
                 self.progress_error
                     .as_ref()
-                    .map(|text| error_line("setup-message", text.clone(), cx)),
+                    .map(|text| error_line("setup-message", text.text_in(i18n::locale(cx)), cx)),
             )
             .child(
                 row()
                     .flex_wrap()
-                    .child(
-                        kit::focus_target(kit::design_button(
+                    .child(kit::focus_target(
+                        kit::design_button(
                             "setup-close",
-                            "Set up later",
+                            i18n::t(Key::SetupFrameLater, cx),
                             ActionStyle {
                                 variant: ActionVariant::Link,
                                 disabled_reason: (self.advancing || self.discard.is_some())
-                                    .then(|| "Finish the current setup action first.".into()),
+                                    .then(|| i18n::t(Key::SetupFrameFinishAction, cx).into()),
                                 ..Default::default()
                             },
                             cx,
@@ -555,20 +590,20 @@ impl SetupAssistant {
                             let tip = if downloads.running_for_speech_profile(profile)
                                 && !downloads.stopping()
                             {
-                                "Your progress is saved. The speech models will keep downloading."
+                                i18n::t(Key::SetupFrameSavedModels, cx)
                             } else if downloads.is_linux_ocr()
                                 && downloads.running()
                                 && !downloads.stopping()
                             {
-                                "Your progress is saved. The Linux tile OCR model will keep downloading."
+                                i18n::t(Key::SetupFrameSavedOcr, cx)
                             } else {
-                                "Your progress is saved."
+                                i18n::t(Key::SetupFrameSaved, cx)
                             };
                             button.tooltip(tip)
                         })
                         .track_focus(&self.close_focus)
-                        .tab_stop(true)),
-                    )
+                        .tab_stop(true),
+                    ))
                     .child(
                         row()
                             .ml_auto()
@@ -577,13 +612,13 @@ impl SetupAssistant {
                             .flex_wrap()
                             .justify_end()
                             .when(self.previous_step(cx).is_some(), |el| {
-                                el.child(
-                                    kit::focus_target(kit::design_button(
+                                el.child(kit::focus_target(
+                                    kit::design_button(
                                         "setup-back",
-                                        "Back",
+                                        i18n::t(Key::NavBack, cx),
                                         ActionStyle {
                                             disabled_reason: self.back_disabled().then(|| {
-                                                "Finish the current setup action first.".into()
+                                                i18n::t(Key::SetupFrameFinishAction, cx).into()
                                             }),
                                             ..Default::default()
                                         },
@@ -591,8 +626,8 @@ impl SetupAssistant {
                                         Self::activate_back,
                                     )
                                     .track_focus(&self.back_focus)
-                                    .tab_stop(true)),
-                                )
+                                    .tab_stop(true),
+                                ))
                             })
                             .child(kit::focus_target(advance))
                             .children(primary.map(kit::focus_target)),

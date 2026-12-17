@@ -16,7 +16,7 @@ fn saved_word_tooltip(word: String) -> gpui::component::tooltip::Tooltip {
         .whitespace_normal()
 }
 
-fn format_hotword_note_in(locale: Locale, note: &HotwordNote) -> String {
+pub(crate) fn format_hotword_note_in(locale: Locale, note: &HotwordNote) -> String {
     match note.profiles.as_slice() {
         [] => i18n::fmt_in(
             locale,
@@ -240,7 +240,11 @@ impl SettingsView {
         let config = state.config();
         let count = config.hotwords.len();
         let saving = self.saving.contains("word-list");
-        let note = hotword_note(state.model_catalog().read(cx).list(), &config.profile.asr);
+        let note = hotword_note(
+            locale,
+            state.model_catalog().read(cx).list(),
+            &config.profile.asr,
+        );
         let card = settings_group(cx)
             .when_some(note, |group, note| {
                 group.child(kit::status_line(

@@ -19,9 +19,13 @@ impl SetupAssistant {
             return Some(row().child(kit::status_line(
                 "setup-models-wait",
                 kit::StatusKind::Pending,
-                format!(
-                    "Waiting for the speech models · {}",
-                    crate::ui::format::percent(percent)
+                i18n::fmt(
+                    Key::SetupStepsModelsWait,
+                    &[(
+                        "percent",
+                        &crate::ui::format::percent_in(i18n::locale(cx), percent),
+                    )],
+                    cx,
                 ),
                 cx,
             )));
@@ -32,12 +36,12 @@ impl SetupAssistant {
                 .child(kit::status_line(
                     "setup-models-wait",
                     kit::StatusKind::Attention,
-                    "Download the speech models first.",
+                    i18n::t(Key::SetupStepsModelsFirst, cx),
                     cx,
                 ))
                 .child(kit::focus_target(
                     Button::new("setup-go-models")
-                        .label("Go to the language step")
+                        .label(i18n::t(Key::SetupStepsLanguageGo, cx))
                         .outline()
                         .track_focus(&self.models_link_focus)
                         .tab_stop(true)
@@ -91,7 +95,7 @@ impl SetupAssistant {
         } else if let Some((role, id)) = catalog.using()
             && role == "asr"
         {
-            let name = list.model_name(id);
+            let name = list.model_name_in(i18n::locale(cx), id);
             let words = match catalog.pulls().get(id) {
                 Some(PullState::Running(Some(pct))) => i18n::fmt(
                     Key::SpeechDownloadProgress,
@@ -160,9 +164,10 @@ impl SetupAssistant {
                     ))
                 },
             );
-        let rows = match required_profile_models(list) {
+        let rows = match setup_models(list) {
             Ok(rows) => rows,
             Err(error) => {
+                let error = error.text_in(i18n::locale(cx));
                 return body
                     .child(error_line("setup-profile-models-error", error, cx))
                     .into_any_element();
@@ -183,20 +188,30 @@ impl SetupAssistant {
             body = body.child(kit::status_line(
                 "setup-machine-memory",
                 Attention,
-                "Transcription may be slow with this amount of memory.",
+                i18n::t(Key::SetupStepsMemory, cx),
                 cx,
             ));
         }
         body = body.children(self.render_download(DownloadTarget::SpeechProfile, cx));
         if needed > 0 && !download.running_for_speech_profile(&profile) {
             let space = free.map_or_else(
-                || "free disk space unavailable".into(),
-                |n| format!("{} free on this disk", bytes(n)),
+                || i18n::t(Key::SetupStepsSpaceUnknown, cx).into(),
+                |n| {
+                    i18n::fmt(
+                        Key::SettingsStorageDiskFreeOnDisk,
+                        &[("free", &bytes(n))],
+                        cx,
+                    )
+                },
             );
             body = body.child(text_line(
                 "setup-download-size",
                 Role::Label,
-                format!("{} to download · {space}", bytes(needed)),
+                i18n::fmt(
+                    Key::SetupStepsSize,
+                    &[("size", &bytes(needed)), ("space", &space)],
+                    cx,
+                ),
             ));
         }
         if self.low_disk(needed)
@@ -205,10 +220,10 @@ impl SetupAssistant {
             body = body.child(kit::status_line(
                 "setup-download-space",
                 Failed,
-                format!(
-                    "Not enough free space. {} needed, {} free on this disk.",
-                    bytes(needed),
-                    bytes(free)
+                i18n::fmt(
+                    Key::SetupStepsSpaceLow,
+                    &[("needed", &bytes(needed)), ("free", &bytes(free))],
+                    cx,
                 ),
                 cx,
             ));
@@ -223,15 +238,16 @@ impl SetupAssistant {
                     .child(kit::status_line(
                         format!("setup-licence-{}", model.id),
                         Attention,
-                        format!(
-                            "The licence of {} isn't verified yet.",
-                            list.model_name(&model.id)
+                        i18n::fmt(
+                            Key::SetupStepsLicense,
+                            &[("model", &list.model_name_in(i18n::locale(cx), &model.id))],
+                            cx,
                         ),
                         cx,
                     ))
                     .child(self.settings_link(
                         crate::state::SettingsPage::SpeechModels,
-                        i18n::t(Key::SpeechOpenSettings, cx),
+                        Key::SpeechOpenSettings,
                         cx,
                     )),
             );
@@ -240,7 +256,10 @@ impl SetupAssistant {
             "setup-model-disclosure",
             i18n::fmt(
                 Key::SpeechModelsCount,
-                &[("count", &rows.len().to_string())],
+                &[(
+                    "count",
+                    &crate::ui::format::integer_in(i18n::locale(cx), rows.len()),
+                )],
                 cx,
             ),
             self.models_expanded,
@@ -263,7 +282,7 @@ impl SetupAssistant {
                             .map(|role| role_label(role, cx))
                             .collect::<Vec<_>>()
                             .join(", "),
-                        list.model_name(&model.id),
+                        list.model_name_in(i18n::locale(cx), &model.id),
                         bytes(model.bytes),
                         model.state_label(i18n::locale(cx))
                     ),
@@ -344,7 +363,7 @@ impl SetupAssistant {
                 body = body.child(kit::status_line(
                     "sample-result",
                     kit::StatusKind::Attention,
-                    TEST_CANCELLED,
+                    i18n::t(Key::SetupCanceled, cx),
                     cx,
                 ))
             }
@@ -461,7 +480,7 @@ impl SetupAssistant {
                             .child(kit::status_line(
                                 "setup-models-save-error",
                                 Failed,
-                                err.to_owned(),
+                                err.text_in(i18n::locale(cx)),
                                 cx,
                             ))
                             .child(kit::focus_target(
@@ -564,11 +583,17 @@ impl SetupAssistant {
                         let mut status_row = row().flex_wrap().child(kit::status_line(
                             "setup-linux-ocr-download-state",
                             Pending,
-                            format!(
-                                "Downloading Linux tile OCR model · {} of {} · {}",
-                                bytes(current),
-                                bytes(*total),
-                                crate::ui::format::percent(*percent)
+                            i18n::fmt(
+                                Key::SetupStepsOcrProgress,
+                                &[
+                                    ("current", &bytes(current)),
+                                    ("total", &bytes(*total)),
+                                    (
+                                        "percent",
+                                        &crate::ui::format::percent_in(i18n::locale(cx), *percent),
+                                    ),
+                                ],
+                                cx,
                             ),
                             cx,
                         ));
@@ -591,7 +616,7 @@ impl SetupAssistant {
                         body = body.child(status_row).child(
                             kit::progress(
                                 "setup-linux-ocr-download",
-                                "Linux tile OCR model download",
+                                i18n::t(Key::SetupStepsOcrDownload, cx),
                                 f32::from(*percent) / 100.,
                             )
                             .max_w(gpui::rems(30.)),
@@ -605,7 +630,7 @@ impl SetupAssistant {
                             .child(kit::status_line(
                                 "setup-linux-ocr-download-state",
                                 Attention,
-                                "Linux tile OCR model download cancelled.",
+                                i18n::t(Key::SetupStepsOcrCanceled, cx),
                                 cx,
                             ))
                             .child(kit::focus_target(

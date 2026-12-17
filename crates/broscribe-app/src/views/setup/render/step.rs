@@ -1,5 +1,5 @@
 use super::*;
-use crate::i18n::{self, Key};
+use crate::i18n::{self, Key, PluralKey};
 
 impl SetupAssistant {
     pub(in crate::views::setup) fn render_step(
@@ -74,17 +74,19 @@ impl SetupAssistant {
                     },
                     cx,
                 ))
-                .children(
-                    self.language_error
-                        .as_ref()
-                        .map(|e| error_line("setup-language-error", e.clone(), cx)),
-                )
+                .children(self.language_error.as_ref().map(|e| {
+                    error_line(
+                        "setup-language-error",
+                        failure_text(i18n::t(Key::SettingsSaveFailed, cx), e, ""),
+                        cx,
+                    )
+                }))
                 .child(self.render_models(cx))
                 .into_any_element(),
             Step::Permissions => self.render_recording_access(cx).into_any_element(),
             Step::Voice => self.render_voice(cx),
             Step::AudioCheck => self.render_audio_check(cx),
-            Step::Summaries => self.render_summaries(),
+            Step::Summaries => self.render_summaries(cx),
             Step::MeetingApps => self.render_meeting_apps(cx),
             Step::Words => self.render_words(cx),
             Step::Storage => {
@@ -97,10 +99,10 @@ impl SetupAssistant {
                     cx,
                     |this: &mut Self, h: Handling, cx| {
                         let task = update_config(&this.state, move |c| c.import_handling = h, cx);
-                        this.report(task, None, cx);
+                        this.report(task, cx);
                     },
                     |this: &mut Self, r: Retention, trigger: RetentionTrigger, window, cx| {
-                        this.request_retention(r, trigger, None, window, cx);
+                        this.request_retention(r, trigger, window, cx);
                     },
                     None,
                 )
@@ -125,27 +127,25 @@ impl SetupAssistant {
                 .child(text_line(
                     "setup-intro",
                     Role::Label,
-                    "Bring in recordings you already have. Choose files or a folder (you will \
-                     confirm language, title, date and participants), or a manifest describing \
-                     many meetings. You can also drop files anywhere on the window later.",
+                    i18n::t(Key::SetupFrameExistingIntro, cx),
                 ))
                 .child(
                     row()
                         .child(kit::focus_target(
                             Button::new("choose-recordings")
-                                .label("Choose recordings or a folder…")
+                                .label(i18n::t(Key::SetupFrameChooseRecordings, cx))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.choose_recordings(cx)
                                 })),
                         ))
                         .child(kit::focus_target(
                             Button::new("choose-manifest")
-                                .label("Import a manifest…")
+                                .label(i18n::t(Key::SetupFrameImportManifest, cx))
                                 .map(|button| {
                                     crate::ui::kit::disable_with_reason(
                                         button,
                                         self.busy,
-                                        "The current setup action is still running.",
+                                        i18n::t(Key::SetupStepsBusy, cx),
                                         cx,
                                     )
                                 })
@@ -175,7 +175,7 @@ impl SetupAssistant {
         let saved = config.hotwords.len();
         let catalog = state.model_catalog().read(cx);
         let note = (catalog.loaded() && catalog.error().is_none())
-            .then(|| hotword_note(catalog.list(), &config.profile.asr))
+            .then(|| hotword_note(i18n::locale(cx), catalog.list(), &config.profile.asr))
             .flatten();
         let pending = self.words_count;
         div()
@@ -185,27 +185,27 @@ impl SetupAssistant {
             .child(text_line(
                 "setup-intro",
                 Role::Label,
-                "Words BroScribe should recognise (names, products, jargon) help \
-                 transcription models that accept hints.",
+                i18n::t(Key::SetupFrameWordsIntro, cx),
             ))
             .child(muted(
                 "words-saved",
-                format!("{saved} {} saved.", plural(saved as u64, "word", "words")),
+                i18n::plural(PluralKey::SetupFrameWordsSaved, saved as u64, cx),
                 cx,
             ))
             .when_some(note, |el, note| {
+                let text = crate::views::settings::format_hotword_note_in(i18n::locale(cx), &note);
                 el.child(
                     div()
                         .id("words-model-note")
-                        .spoken(Role::Note, note.text())
+                        .spoken(Role::Note, text.clone())
                         .debug_selector(|| "words-model-note".into())
                         .text_role(TextRole::Caption)
-                        .child(note.text()),
+                        .child(text),
                 )
             })
             .child(crate::ui::kit::field(
                 "setup-terms-hint",
-                "One word per line",
+                i18n::t(Key::SetupFrameWordPerLine, cx),
                 None,
                 |label| {
                     Textarea::new(&self.words)
@@ -216,15 +216,12 @@ impl SetupAssistant {
             ))
             .child(muted(
                 "words-pending",
-                format!(
-                    "{pending} {} to add",
-                    plural(pending as u64, "word", "words")
-                ),
+                i18n::plural(PluralKey::SetupFrameWordsPending, pending as u64, cx),
                 cx,
             ))
             .child(kit::focus_target(
                 Button::new("save-words")
-                    .label("Add words")
+                    .label(i18n::t(Key::SetupFrameAddWords, cx))
                     .disabled(self.busy || pending == 0)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.save_words(window, cx)),
@@ -233,7 +230,7 @@ impl SetupAssistant {
             .into_any_element()
     }
 
-    fn render_agents(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_agents(&mut self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -241,8 +238,7 @@ impl SetupAssistant {
             .child(text_line(
                 "setup-intro",
                 Role::Label,
-                "AI tools (Claude Code, Codex, Gemini CLI…) can search your meetings with \
-                 BroScribe: through its command-line skill, or through its MCP server.",
+                i18n::t(Key::SetupFrameAgentsIntro, cx),
             ))
             .child(self.agents.clone())
             .into_any_element()
@@ -251,24 +247,26 @@ impl SetupAssistant {
     pub(in crate::views::setup) fn settings_link(
         &self,
         page: SettingsPage,
-        label: &'static str,
+        key: Key,
         cx: &Context<Self>,
     ) -> Div {
+        // These links historically used their English labels as element IDs.
+        let id = i18n::t_in(Locale::EnUs, key);
         kit::stack()
             .items_start()
             .child(kit::focus_target(
-                Button::new(label)
-                    .label(label)
+                Button::new(id)
+                    .label(i18n::t(key, cx))
                     .outline()
                     .tab_stop(true)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let result = match label {
-                            "Add words…" => crate::ui::settings_window::show_word_list(
+                        let result = match key {
+                            Key::SetupFrameOpenWords => crate::ui::settings_window::show_word_list(
                                 &this.state,
                                 &this.deps,
                                 cx,
                             ),
-                            "Open Voices settings" if this.step == Step::Voice => {
+                            Key::SetupFrameOpenVoices if this.step == Step::Voice => {
                                 crate::ui::settings_window::show_your_voice(
                                     &this.state,
                                     &this.deps,
@@ -284,12 +282,12 @@ impl SetupAssistant {
                         };
                         this.settings_error = result.err().map(|_| {
                             tracing::warn!("opening setup's Settings link failed");
-                            label.into()
+                            id.into()
                         });
                         cx.notify();
                     })),
             ))
-            .children(self.settings_error_line(label, "Couldn't open Settings. Try again.", cx))
+            .children(self.settings_error_line(id, i18n::t(Key::SetupFrameSettingsFailed, cx), cx))
     }
 
     pub(in crate::views::setup) fn settings_error_line(

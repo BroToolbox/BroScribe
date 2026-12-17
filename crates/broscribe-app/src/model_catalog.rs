@@ -181,6 +181,18 @@ impl ModelsList {
     /// The name model `id` is shown by: the description of the profile whose
     /// speech model it is ("Parakeet TDT 0.6B v3") if its registry name is missing.
     pub(crate) fn model_name(&self, id: &str) -> String {
+        self.model_name_in(Locale::EnUs, id)
+    }
+
+    pub(crate) fn model_name_in(&self, locale: Locale, id: &str) -> String {
+        self.registry_name(id)
+            .unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel))
+            .to_owned()
+    }
+
+    /// Keep a missing name distinct from a literal registry name, including
+    /// when a download outlives the language it was started in.
+    pub(crate) fn registry_name(&self, id: &str) -> Option<&str> {
         self.rows
             .iter()
             .find(|row| row.id == id)
@@ -195,8 +207,6 @@ impl ModelsList {
             })
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or("Unnamed model")
-            .to_owned()
     }
 
     /// Like [`Self::model_name`], but falls back to `id` when `id` is not in
@@ -446,21 +456,13 @@ pub(crate) struct HotwordNote {
     pub profiles: Vec<String>,
 }
 
-impl HotwordNote {
-    pub fn text(&self) -> String {
-        let mut text = format!("{} doesn’t use your word list.", self.model);
-        if self.profiles.len() == 1 {
-            text.push_str(&format!(" {} does.", self.profiles[0]));
-        } else if !self.profiles.is_empty() {
-            text.push_str(&format!(" These models do: {}.", self.profiles.join(", ")));
-        }
-        text
-    }
-}
-
 /// [`HotwordNote`] from `models list`: the model active for `asr` (else
 /// `configured_asr`), only when the list says it takes no hints.
-pub(crate) fn hotword_note(list: &ModelsList, configured_asr: &str) -> Option<HotwordNote> {
+pub(crate) fn hotword_note(
+    locale: Locale,
+    list: &ModelsList,
+    configured_asr: &str,
+) -> Option<HotwordNote> {
     let accepts = |id: &str| {
         list.rows
             .iter()
@@ -476,12 +478,12 @@ pub(crate) fn hotword_note(list: &ModelsList, configured_asr: &str) -> Option<Ho
         return None;
     }
     Some(HotwordNote {
-        model: list.model_name(model),
+        model: list.model_name_in(locale, model),
         profiles: list
             .profiles
             .iter()
             .filter(|p| accepts(&p.asr) == Some(true))
-            .map(|p| list.model_name(&p.asr))
+            .map(|p| list.model_name_in(locale, &p.asr))
             .collect(),
     })
 }
@@ -646,29 +648,40 @@ pub(crate) enum PullState {
 /// A download can outlive the window or the language it started in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DownloadFailure {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     error: CliError,
 }
 
 impl DownloadFailure {
+    #[cfg(test)]
     pub(crate) fn new(name: &str, error: CliError) -> Self {
         Self {
-            name: name.into(),
+            name: Some(name.into()),
             error,
         }
     }
 
     pub(crate) fn words_in(&self, locale: Locale) -> String {
-        download_failure_in(locale, &self.name, &self.error)
+        let name = self
+            .name
+            .as_deref()
+            .unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel));
+        download_failure_in(locale, name, &self.error)
     }
 }
 
 impl PullState {
-    pub(crate) fn finished(name: &str, result: &std::result::Result<Value, CliError>) -> Self {
+    pub(crate) fn finished(
+        name: Option<&str>,
+        result: &std::result::Result<Value, CliError>,
+    ) -> Self {
         match result {
             Ok(_) => PullState::Done,
             Err(e) if e.code == "cancelled" => PullState::Cancelled,
-            Err(e) => PullState::Failed(DownloadFailure::new(name, e.clone())),
+            Err(e) => PullState::Failed(DownloadFailure {
+                name: name.map(str::to_owned),
+                error: e.clone(),
+            }),
         }
     }
 
@@ -936,7 +949,7 @@ pub(crate) struct ModelCatalog {
     list_profile_seq: u64,
     refresh_waiters: Vec<(
         u64,
-        oneshot::Sender<std::result::Result<ModelsList, String>>,
+        oneshot::Sender<std::result::Result<ModelsList, CliError>>,
     )>,
 
     pulls: BTreeMap<String, PullState>,
@@ -1218,14 +1231,14 @@ impl ModelCatalog {
     pub(crate) fn refresh_checked(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Task<std::result::Result<ModelsList, String>> {
+    ) -> Task<std::result::Result<ModelsList, CliError>> {
         self.refresh(cx);
         let target_gen = self.generation;
         let (tx, rx) = oneshot::channel();
         self.refresh_waiters.push((target_gen, tx));
         cx.spawn(async move |_, _| {
             rx.await
-                .unwrap_or_else(|_| Err("Model list refresh was cancelled.".into()))
+                .unwrap_or_else(|_| Err(crate::jobs::cancelled_error()))
         })
     }
 
@@ -1280,11 +1293,10 @@ impl ModelCatalog {
                             }
                         }
                         Err(e) => {
-                            let text = e.user_text_in(i18n::locale(cx));
-                            this.error = Some(e);
                             for tx in ready {
-                                let _ = tx.send(Err(text.clone()));
+                                let _ = tx.send(Err(e.clone()));
                             }
+                            this.error = Some(e);
                         }
                     }
                     cx.notify();
@@ -1366,9 +1378,16 @@ impl ModelCatalog {
         self.clear_removal_for(&id);
         let cancel = PullCancel::new();
         self.pulls.insert(id.clone(), PullState::Running(None));
-        let name = self.list.model_name(&id);
+        let name = self.list.registry_name(&id).map(str::to_owned);
         let activity = self.activity.clone();
-        let activity_id = activity.update(cx, |feed, cx| feed.start_download(&id, &name, cx));
+        let activity_id = activity.update(cx, |feed, cx| {
+            feed.start_download(
+                &id,
+                name.as_deref()
+                    .unwrap_or_else(|| i18n::t(Key::SetupUnnamedModel, cx)),
+                cx,
+            )
+        });
         self.pull_cancels
             .insert(id.clone(), (cancel.clone(), activity_id.clone()));
 
@@ -1449,7 +1468,7 @@ impl ModelCatalog {
                 task.await
             };
 
-            let state = PullState::finished(&name, &result);
+            let state = PullState::finished(name.as_deref(), &result);
             let status = match &state {
                 PullState::Done => DownloadActivity::Done,
                 PullState::Cancelled => DownloadActivity::Cancelled,
@@ -1517,7 +1536,7 @@ impl ModelCatalog {
                 .rows
                 .iter()
                 .find(|row| row.active_for.contains(&role))
-                .map(|row| self.list.model_name(&row.id));
+                .map(|row| self.list.model_name_in(i18n::locale(cx), &row.id));
             let feedback = previous.map_or_else(
                 || i18n::t(Key::FeedbackModelUnchanged, cx).into(),
                 |previous| i18n::fmt(Key::FeedbackModelStillUsing, &[("name", &previous)], cx),
@@ -1564,7 +1583,7 @@ impl ModelCatalog {
         self.outcomes.retain(|(saved, _), _| saved != &role);
         self.using = Some((role.clone(), id.clone()));
         self.clear_removal_for(&id);
-        let name = display_name.unwrap_or_else(|| self.list.model_name(&id));
+        let name = display_name.or_else(|| self.list.registry_name(&id).map(str::to_owned));
         let wait_reap = if role == "asr" {
             self.cancel_asr_test(false, cx)
         } else {
@@ -1651,12 +1670,15 @@ impl ModelCatalog {
                         active == id.as_str()
                     }
                 };
+                let name = name
+                    .as_deref()
+                    .unwrap_or_else(|| i18n::t(Key::SetupUnnamedModel, cx));
                 let message = match (&result, &reload_error) {
                     (Ok(_), Some(error)) => Err(failure_text(
                         &if is_search_off {
                             i18n::t(Key::FeedbackModelReloadSearch, cx).to_owned()
                         } else {
-                            i18n::fmt(Key::FeedbackModelReload, &[("name", &name)], cx)
+                            i18n::fmt(Key::FeedbackModelReload, &[("name", name)], cx)
                         },
                         &error.user_text_in(i18n::locale(cx)),
                         "",
@@ -1674,7 +1696,7 @@ impl ModelCatalog {
                             };
                             i18n::fmt(
                                 Key::SpeechModelsRoleSelected,
-                                &[("name", &name), ("role", &role_name)],
+                                &[("name", name), ("role", &role_name)],
                                 cx,
                             )
                         };
@@ -1699,7 +1721,7 @@ impl ModelCatalog {
                         &if is_search_off {
                             i18n::t(Key::FeedbackModelDisableSearch, cx).to_owned()
                         } else {
-                            i18n::fmt(Key::FeedbackModelSwitch, &[("name", &name)], cx)
+                            i18n::fmt(Key::FeedbackModelSwitch, &[("name", name)], cx)
                         },
                         &e.user_text_in(i18n::locale(cx)),
                         "",

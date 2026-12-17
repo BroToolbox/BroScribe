@@ -82,6 +82,7 @@ mod render_maintenance;
 mod speaker_grouping;
 mod speaker_naming;
 mod speech_and_voices;
+pub(crate) use speech_and_voices::format_hotword_note_in;
 mod speech_models;
 mod storage;
 mod summaries;
@@ -1335,7 +1336,7 @@ enum SettingNoticeKind {
     OpenSetupFailed,
     WordsEmpty,
     WordsSaved,
-    WordsSaveFailed(String),
+    WordsSaveFailed(setup::SetupCause),
 }
 
 struct BatchDownload {
@@ -2166,7 +2167,7 @@ impl SettingsView {
                     StatusKind::Failed,
                     failure_text(
                         crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordSaveFailed),
-                        cause,
+                        &cause.text_in(locale),
                         "",
                     ),
                 ),
@@ -2898,7 +2899,7 @@ impl SettingsView {
                 || opener.supports(SettingsPane::SystemAudio)
             {
                 let (call, timeout) = setup::permission_call(None);
-                setup::helper_call_in(locale, &data, call, timeout)
+                setup::helper_call(&data, call, timeout).map_err(|error| error.text_in(locale))
             } else {
                 Ok(Value::Null)
             };
@@ -4728,7 +4729,7 @@ pub(crate) fn speech_model_choices<V: 'static>(
     let recommended_id = crate::model_catalog::recommended_speech_model(&ranked, languages);
     let badge_langs = crate::model_catalog::dedup_normalized_langs(languages);
     for row in ranked {
-        let name = list.model_name(&row.id);
+        let name = list.model_name_in(i18n::locale(cx), &row.id);
         let selected = row.id == active_asr;
         let is_top_recommended = recommended_id == Some(row.id.as_str());
         let unverified_custom = !row.license_verified && !selected;
@@ -7643,25 +7644,44 @@ mod tests {
                 ]
             }))
         };
-        let note = hotword_note(&v(Value::Bool(false)), "ignored").unwrap();
+        let note =
+            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Bool(false)), "ignored").unwrap();
         assert_eq!(note.model, "Acorn Voice");
         assert_eq!(note.profiles, ["Clover Voice"]);
         assert_eq!(
-            note.text(),
+            format_hotword_note_in(crate::i18n::Locale::EnUs, &note),
             "Acorn Voice doesn’t use your word list. Clover Voice does."
         );
         // Takes hints, or the list does not say: no note.
-        assert_eq!(hotword_note(&v(Value::Bool(true)), "ignored"), None);
-        assert_eq!(hotword_note(&v(Value::Null), "ignored"), None);
+        assert_eq!(
+            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Bool(true)), "ignored"),
+            None
+        );
+        assert_eq!(
+            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Null), "ignored"),
+            None
+        );
         // No model marked active: the configured one.
         let mut list = v(Value::Bool(false));
         list.rows[0].active_for.clear();
-        assert_eq!(hotword_note(&list, "synthetic-asr-hints"), None);
-        let note = hotword_note(&list, "synthetic-asr-plain").unwrap();
+        assert_eq!(
+            hotword_note(crate::i18n::Locale::EnUs, &list, "synthetic-asr-hints"),
+            None
+        );
+        let note = hotword_note(crate::i18n::Locale::EnUs, &list, "synthetic-asr-plain").unwrap();
         assert_eq!(note.model, "Acorn Voice");
+        list.rows[0].display_name = None;
+        list.profiles[0].description.clear();
+        for locale in [crate::i18n::Locale::PtBr, crate::i18n::Locale::FrFr] {
+            let note = hotword_note(locale, &list, "synthetic-asr-plain").unwrap();
+            assert_eq!(
+                note.model,
+                crate::i18n::t_in(locale, Key::SetupUnnamedModel)
+            );
+        }
         list.rows.retain(|r| r.id != "synthetic-asr-hints");
         assert!(
-            hotword_note(&list, "synthetic-asr-plain")
+            hotword_note(crate::i18n::Locale::EnUs, &list, "synthetic-asr-plain")
                 .unwrap()
                 .profiles
                 .is_empty()
@@ -8753,7 +8773,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             assert_eq!(futures::executor::block_on(progress.next()), Some(10));
             cancel.cancel();
             let result = run.join().unwrap();
-            let state = PullState::finished("synthetic-model", &result);
+            let state = PullState::finished(Some("synthetic-model"), &result);
             if cancelled {
                 assert_eq!(state, PullState::Cancelled, "{result:?}");
             } else {

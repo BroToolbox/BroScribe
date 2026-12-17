@@ -1405,7 +1405,7 @@ mod tests {
         );
         let label = super::SemanticText::Label {
             key: crate::i18n::Key::FeedbackModelDownloadFailed,
-            name: download.name.clone(),
+            name: download.name.clone().unwrap(),
         };
         let failed_download = AnnouncementKey::Failed {
             is_cleanup: false,

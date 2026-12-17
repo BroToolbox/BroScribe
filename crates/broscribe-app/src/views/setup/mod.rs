@@ -83,7 +83,7 @@ use broscribe_core::config::{
 use broscribe_core::names::validate_name;
 use broscribe_core::schema::{Handling, VoiceprintKind};
 use broscribe_core::{Library, MeetingId};
-use broscribe_ipc::Call;
+use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::system::NotificationAuthorization;
 use broscribe_platform::{
     AudioDevice, CaptureSession, HostPlatform, MicCapture, MicChunk, PcmSink, SettingsPane,
@@ -120,12 +120,11 @@ use crate::i18n::{self, Key, Locale};
 use crate::jobs::activity::{ActivityProvider, DownloadActivity, download_item};
 use crate::jobs::{
     ChildKind, ChildrenStopping, CliError, CliRunner, core_user_text_in, failure_text,
-    io_user_text_in, sentence, unsendable_path,
+    io_cause_key, sentence, unsendable_path,
 };
 use crate::launch::{AgentRecovery, AgentStartStatus};
 use crate::model_catalog::AsrTestState;
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
-use crate::ui::format::plural;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, text_line};
 use crate::ui::{assets, kit};
@@ -367,24 +366,25 @@ impl Step {
         }
     }
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Step::Welcome => "Welcome to BroScribe",
-            Step::Ready => "BroScribe is ready",
-            Step::Overview => "Setup",
-            Step::Languages | Step::Models => "Language and speech model",
-            Step::Permissions => "Recording access",
-            Step::Voice => "Your voice",
-            Step::AudioCheck => "Audio check",
-            Step::Summaries => "Summaries",
-            Step::Words => "Words and people",
-            Step::MeetingApps => "Meeting apps",
-            Step::Storage => "Storage",
-            Step::Calendars => "Calendars",
-            Step::Agents => "AI tools",
-            Step::Existing => "Existing recordings",
-            Step::TryIt => "Try it",
-        }
+    pub fn title_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Step::Welcome => Key::SetupStepWelcome,
+            Step::Ready => Key::SetupStepReady,
+            Step::Overview => Key::SetupStepOverview,
+            Step::Languages | Step::Models => Key::SpeechTitle,
+            Step::Permissions => Key::SetupStepPermissions,
+            Step::Voice => Key::SettingsSpeechYourVoiceHeading,
+            Step::AudioCheck => Key::SettingsRecordingAudioCheckTitle,
+            Step::Summaries => Key::SettingsSummariesSectionHeading,
+            Step::Words => Key::SetupStepWords,
+            Step::MeetingApps => Key::SettingsRecordingMeetingAppsHeading,
+            Step::Storage => Key::SettingsPageStorageTitle,
+            Step::Calendars => Key::SettingsPageCalendarsTitle,
+            Step::Agents => Key::SettingsPageAiToolsTitle,
+            Step::Existing => Key::SetupStepExisting,
+            Step::TryIt => Key::SetupStepTryIt,
+        };
+        i18n::t_in(locale, key)
     }
 
     fn position(self) -> Option<usize> {
@@ -455,7 +455,7 @@ struct DiscardConfirmation {
 
 struct DownloadModel {
     id: String,
-    name: String,
+    name: Option<String>,
     bytes: u64,
     installed: bool,
 }
@@ -490,7 +490,7 @@ enum DownloadStatus {
 pub(crate) struct ModelDownloads {
     status: DownloadStatus,
     purpose: Option<DownloadPurpose>,
-    completion_save_error: Option<(String, String)>,
+    completion_save_error: Option<(String, Outcome)>,
     saving_completion: bool,
     terminal_refresh_done: bool,
     stop: Option<Arc<AtomicBool>>,
@@ -528,7 +528,7 @@ async fn confirm_and_save_models_completion(
     state: Entity<AppState>,
     fingerprint: String,
     cx: &mut gpui::AsyncApp,
-) -> Option<(String, String)> {
+) -> Option<(String, Outcome)> {
     let confirm_task = cx.update(|cx| {
         let catalog = state.read(cx).model_catalog().clone();
         catalog.update(cx, |c, cx| {
@@ -563,13 +563,16 @@ async fn confirm_and_save_models_completion(
                 });
                 match save_task.await {
                     Ok(()) => None,
-                    Err(err) => Some((fingerprint, err)),
+                    Err(err) => Some((fingerprint, Outcome::Err(err))),
                 }
             } else {
                 None
             }
         }
-        Err(err) => Some((fingerprint, err)),
+        Err(err) => Some((
+            fingerprint,
+            Outcome::Failure(Key::FeedbackModelVerify, SetupCause::Command(err)),
+        )),
     }
 }
 
@@ -662,15 +665,15 @@ impl ModelDownloads {
         matches!(self.purpose, Some(DownloadPurpose::LinuxOcr))
     }
 
-    pub(crate) fn completion_save_error_for(
+    fn completion_save_error_for(
         &self,
         profile: &broscribe_core::config::Profile,
-    ) -> Option<&str> {
+    ) -> Option<&Outcome> {
         let fp = profile.speech_profile_fingerprint();
         self.completion_save_error
             .as_ref()
             .filter(|(saved_fp, _)| *saved_fp == fp)
-            .map(|(_, err)| err.as_str())
+            .map(|(_, err)| err)
     }
 
     pub(crate) fn take_terminal_refresh_done(&mut self) -> bool {
@@ -779,13 +782,13 @@ impl ModelDownloads {
                 .find(|row| row.id == LINUX_OCR_MODEL_ID)
                 .map(|row| DownloadModel {
                     id: row.id.clone(),
-                    name: catalog.list().model_name(&row.id),
+                    name: catalog.list().registry_name(&row.id).map(str::to_owned),
                     bytes: row.bytes,
                     installed: row.installed(),
                 })
                 .unwrap_or_else(|| DownloadModel {
                     id: LINUX_OCR_MODEL_ID.into(),
-                    name: "Ocrs Tile OCR (Linux)".into(),
+                    name: Some("Ocrs Tile OCR (Linux)".into()),
                     bytes: LINUX_OCR_MODEL_BYTES,
                     installed: false,
                 })
@@ -858,7 +861,7 @@ impl ModelDownloads {
                     });
                 }
                 let result = task.await;
-                match PullState::finished(&model.name, &result) {
+                match PullState::finished(model.name.as_deref(), &result) {
                     PullState::Done => {
                         installed += model.bytes;
                         let percent = download_percent(installed, 0, 0, total);
@@ -1395,19 +1398,29 @@ const READING_TARGET_SECONDS: u64 = 30;
 /// (detected speech is only measured after the capture stops), other
 /// captures show elapsed / limit.
 fn meter_time_text(
+    locale: Locale,
     purpose: CapturePurpose,
     seconds: u64,
     limit: u64,
-    unit: impl Fn(u64) -> String,
+    unit: impl Fn(Locale, u64) -> String,
 ) -> String {
-    let elapsed = unit(seconds);
-    match purpose {
-        CapturePurpose::Passage => format!("{elapsed} of about {}", unit(READING_TARGET_SECONDS)),
-        CapturePurpose::Confirmation => {
-            format!("{elapsed} of about {}", unit(CONFIRM_TARGET_CAPTURE_S))
+    let elapsed = unit(locale, seconds);
+    let target = match purpose {
+        CapturePurpose::Passage => READING_TARGET_SECONDS,
+        CapturePurpose::Confirmation => CONFIRM_TARGET_CAPTURE_S,
+        _ => {
+            return i18n::fmt_in(
+                locale,
+                Key::SetupVoiceMeterTotal,
+                &[("elapsed", &elapsed), ("total", &unit(locale, limit))],
+            );
         }
-        _ => format!("{elapsed} of {}", unit(limit)),
-    }
+    };
+    i18n::fmt_in(
+        locale,
+        Key::SetupVoiceMeterTarget,
+        &[("elapsed", &elapsed), ("target", &unit(locale, target))],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,11 +1478,13 @@ impl PhraseComparison {
         }
     }
 
-    fn details(&self) -> Option<(String, String)> {
-        let (voice, needed) = (self.score?, self.threshold?);
+    fn details(&self, locale: Locale) -> Option<(String, String)> {
+        let voice = crate::ui::format::voice_score_number_in(locale, self.score?);
+        let needed = crate::ui::format::voice_score_number_in(locale, self.threshold?);
+        let args = [("voice", voice.as_str()), ("needed", needed.as_str())];
         Some((
-            format!("voice {voice:.2} · needed {needed:.2}"),
-            format!("voice similarity {voice:.2}, needed {needed:.2}"),
+            i18n::fmt_in(locale, Key::SetupVoiceComparison, &args),
+            i18n::fmt_in(locale, Key::SetupVoiceComparisonSpoken, &args),
         ))
     }
 }
@@ -1514,29 +1529,26 @@ pub enum VoiceOutcome {
     Cancelled,
     /// Cancelled after the child had already committed.
     CompletedBeforeCancel,
-    Failed(String),
+    /// The CLI reported an inconclusive reading without usable recovery data.
+    Incomplete,
+    Failed(Key, SetupCause),
 }
 
-fn warning_text(w: &str) -> &'static str {
-    match w {
-        "clipping" => "The recording clipped: move a little away from the microphone.",
-        "low_level" => "The level was low: speak closer to the microphone.",
-        "short_speech" => "Less than 10 s of speech was found.",
-        "noisy" => "Possible background noise or missed speech (pause-based estimate).",
-        _ => "The recording quality check reported a problem.",
-    }
+fn warning_text(locale: Locale, w: &str) -> &'static str {
+    let key = match w {
+        "clipping" => Key::SetupVoiceWarningClipping,
+        "low_level" => Key::SetupVoiceWarningQuiet,
+        "short_speech" => Key::SetupVoiceWarningShort,
+        "noisy" => Key::SetupVoiceWarningNoisy,
+        _ => Key::SetupVoiceWarningOther,
+    };
+    i18n::t_in(locale, key)
 }
-
-const MALFORMED_UNCONFIRMED: &str =
-    "The confirmation reading's result was incomplete. Choose Start reading to record again.";
 
 fn voice_outcome(v: &Value) -> VoiceOutcome {
     // The typed report comes first: it is `committed: false` too.
     if v["reason"].as_str() == Some("confirmation_unconfirmed") {
-        return unconfirmed(v).map_or_else(
-            || VoiceOutcome::Failed(MALFORMED_UNCONFIRMED.into()),
-            VoiceOutcome::Unconfirmed,
-        );
+        return unconfirmed(v).map_or(VoiceOutcome::Incomplete, VoiceOutcome::Unconfirmed);
     }
     if v["committed"].as_bool() != Some(true) {
         return VoiceOutcome::Cancelled;
@@ -1615,97 +1627,98 @@ fn warnings_of(checks: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Shown with a successful enrollment that ran without the phrase.
-const PHRASE_SKIPPED: &str =
-    "The optional confirmation reading was skipped. Only the first reading was used.";
-
-fn enrolled_confirmation_line(confirmation: Option<&PhraseComparison>) -> &'static str {
-    if confirmation.is_some() {
-        "Your confirmation reading matched your first reading."
+fn enrolled_confirmation_line(
+    locale: Locale,
+    confirmation: Option<&PhraseComparison>,
+) -> &'static str {
+    let key = if confirmation.is_some() {
+        Key::SetupVoiceMatched
     } else {
-        PHRASE_SKIPPED
-    }
+        Key::SetupVoiceSkipped
+    };
+    i18n::t_in(locale, key)
 }
 
-/// Detected speech in seconds, rounded down to 0.1 s so speech just under
-/// the minimum never reads as reaching it.
-fn speech_seconds(s: f64) -> String {
-    format!("{:.1}", (s * 10.0).floor() / 10.0)
+/// Round down to a tenth so speech just under the minimum never reads as reaching it.
+fn speech_seconds(locale: Locale, s: f64) -> String {
+    let seconds = format!("{:.1}", (s * 10.0).floor() / 10.0);
+    match locale {
+        Locale::EnUs => seconds,
+        Locale::PtBr | Locale::FrFr => seconds.replace('.', ","),
+    }
 }
 
 /// Lines shown for an inconclusive confirmation check: `(is_error, text)`.
 /// The numbers are the reply's own; without a comparison there is no score.
-fn unconfirmed_lines(u: &Unconfirmed) -> Vec<(bool, String)> {
-    let mut lines = vec![(
-        false,
-        match &u.issue {
-            ConfirmationIssue::BelowThreshold(_) =>
-                "The confirmation reading didn't match your first reading closely enough. Nothing was saved. Your first reading is still here.".into(),
-            ConfirmationIssue::TooShort {
-                speech_s,
-                min_speech_s,
-            } => format!(
-                "The confirmation reading was inconclusive. It contained {} s of detected speech out of \
-                 the {min_speech_s} s needed (silence doesn't count), so nothing was compared \
-                 and there is no score. Nothing was saved. Your first reading is still here.",
-                speech_seconds(*speech_s)
-            ),
-            ConfirmationIssue::Unusable {
-                speech_s,
-                min_speech_s,
-            } => format!(
-                "The confirmation reading was inconclusive. It contained {} s of detected speech (at \
-                 least {min_speech_s} s needed), but the voice model could not use it, so \
-                 nothing was compared and there is no score. Nothing was saved. Your first \
-                 reading is still here.",
-                speech_seconds(*speech_s)
-            ),
-        },
-    )];
-    if matches!(
-        u.issue,
-        ConfirmationIssue::TooShort { .. } | ConfirmationIssue::Unusable { .. }
-    ) {
+fn unconfirmed_lines(locale: Locale, u: &Unconfirmed) -> Vec<(bool, String)> {
+    let summary = match &u.issue {
+        ConfirmationIssue::BelowThreshold(_) => {
+            i18n::t_in(locale, Key::SetupVoiceBelowThreshold).to_owned()
+        }
+        ConfirmationIssue::TooShort {
+            speech_s,
+            min_speech_s,
+        }
+        | ConfirmationIssue::Unusable {
+            speech_s,
+            min_speech_s,
+        } => {
+            let key = if matches!(u.issue, ConfirmationIssue::TooShort { .. }) {
+                Key::SetupVoiceTooShort
+            } else {
+                Key::SetupVoiceUnusable
+            };
+            i18n::fmt_in(
+                locale,
+                key,
+                &[
+                    ("speech", &speech_seconds(locale, *speech_s)),
+                    ("minimum", &min_speech_s.to_string()),
+                ],
+            )
+        }
+    };
+    let mut lines = vec![(false, summary)];
+    if !matches!(u.issue, ConfirmationIssue::BelowThreshold(_)) {
         lines.push((
             false,
-            format!(
-                "To retry, keep the same microphone and position and read the text naturally \
-                 for about {CONFIRM_TARGET_CAPTURE_S} s, reading it again if you finish early."
+            i18n::fmt_in(
+                locale,
+                Key::SetupVoiceRetryHint,
+                &[(
+                    "target",
+                    &crate::ui::format::seconds_in(locale, CONFIRM_TARGET_CAPTURE_S),
+                )],
             ),
         ));
     }
-    lines.extend(
-        u.phrase_warnings
-            .iter()
-            .map(|w| (true, format!("Confirmation reading: {}", warning_text(w)))),
-    );
+    lines.extend(u.phrase_warnings.iter().map(|w| {
+        (
+            true,
+            i18n::fmt_in(
+                locale,
+                Key::SetupVoiceConfirmationWarning,
+                &[("warning", warning_text(locale, w))],
+            ),
+        )
+    }));
     lines
 }
 
-const FIRST_RECORDING_LABEL: &str = "Recording 1 of 2: first reading (about 30 s)";
-const FIRST_RECORDING_INSTRUCTION: &str =
-    "Read the text aloud at your normal pace. If you finish before 30 s, start again from the top.";
-const PHRASE_LABEL: &str = "Recording 2 of 2 (optional): confirmation reading";
-
-/// What the confirmation reading asks for. Elapsed time is only guidance:
-/// detected speech is measured after the capture stops.
-fn phrase_instruction() -> String {
-    format!(
-        "Keep the same microphone and position. Read this text naturally for about \
-         {CONFIRM_TARGET_CAPTURE_S} s; if you finish early, read it again. The check needs at \
-         least {CONFIRM_MIN_SPEECH_S} s of detected speech (silence doesn't count), measured \
-         after you choose \"Done reading\"."
+/// The elapsed target is guidance. Speech is measured after capture stops.
+fn phrase_instruction(locale: Locale) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::SetupVoiceConfirmationInstruction,
+        &[
+            (
+                "target",
+                &crate::ui::format::seconds_in(locale, CONFIRM_TARGET_CAPTURE_S),
+            ),
+            ("minimum", &CONFIRM_MIN_SPEECH_S.to_string()),
+        ],
     )
 }
-
-/// The first recording did not have enough clear speech for the enrollment.
-const READING_NOT_READY: &str = "The first recording needs more clear voice. Choose \"Start \
-     reading\" and read the text again for about 30 seconds, repeating it from the start if you \
-     finish early.";
-/// A quiet first recording is fixed by recording it again, not by changing
-/// the microphone for the confirmation reading alone.
-const QUIET_HINT: &str = "If you spoke quietly, record the first reading again closer to the \
-     microphone; don't change the microphone only for the confirmation reading.";
 
 /// A running `setup voice --check-recording` of the first recording. The
 /// clip itself travels with the check task, not here.
@@ -1745,11 +1758,12 @@ enum ReadingFeedback {
     /// Not enough clear speech: recording 1 must be done again.
     NotReady { warnings: Vec<String> },
     /// The check itself failed.
-    Failed(String),
+    Failed(SetupCause),
 }
 
 /// "Couldn't transcribe the test. {Cause}." (WRT-08): Try it's
 /// failure.
+#[cfg(test)]
 pub fn try_failure(cause: &str) -> String {
     try_failure_in(Locale::EnUs, cause)
 }
@@ -1766,23 +1780,31 @@ fn try_failure_in(locale: Locale, cause: &str) -> String {
 fn reading_feedback_lines(locale: Locale, feedback: &ReadingFeedback) -> Vec<(bool, String)> {
     let (mut lines, warnings) = match feedback {
         ReadingFeedback::Ready { warnings } => (Vec::new(), warnings),
-        ReadingFeedback::NotReady { warnings } => {
-            (vec![(true, READING_NOT_READY.to_owned())], warnings)
-        }
+        ReadingFeedback::NotReady { warnings } => (
+            vec![(true, i18n::t_in(locale, Key::SetupVoiceNotReady).to_owned())],
+            warnings,
+        ),
         ReadingFeedback::Failed(e) => {
             return vec![(
                 true,
                 failure_text(
                     i18n::t_in(locale, Key::FeedbackAgentCheckReading),
-                    &sentence(e),
+                    &sentence(&e.text_in(locale)),
                     i18n::t_in(locale, Key::FeedbackAgentRetryReading),
                 ),
             )];
         }
     };
-    lines.extend(warnings.iter().map(|w| (true, warning_text(w).to_owned())));
+    lines.extend(
+        warnings
+            .iter()
+            .map(|w| (true, warning_text(locale, w).to_owned())),
+    );
     if warnings.iter().any(|w| w == "low_level") {
-        lines.push((false, QUIET_HINT.to_owned()));
+        lines.push((
+            false,
+            i18n::t_in(locale, Key::SetupVoiceQuietHint).to_owned(),
+        ));
     }
     lines
 }
@@ -1804,32 +1826,28 @@ fn reading_check_args(copy: &Path, session: &str) -> Vec<OsString> {
 /// Checks a 0600 copy of `clip` in `<cache>/setup-capture/<session>` and
 /// removes that folder once the child is gone. Returns the original clip.
 fn run_reading_check(
-    locale: Locale,
     cli: &CliRunner,
     cache_dir: &Path,
     session: &str,
     clip: Clip,
     cancelled: Arc<AtomicBool>,
-) -> (Clip, std::result::Result<Value, String>) {
+) -> (Clip, Result<Value, SetupCause>) {
     if cancelled.load(Ordering::SeqCst) {
-        return (
-            clip,
-            Err(i18n::t_in(locale, Key::FeedbackCauseCanceled).into()),
-        );
+        return (clip, Err(SetupCause::Label(Key::FeedbackCauseCanceled)));
     }
     let result = private_dir(cache_dir, session)
-        .map_err(|e| io_user_text_in(locale, &e))
+        .map_err(SetupCause::io)
         .and_then(|dir| {
             let copy = dir.join("passage.wav");
             let result = write_private_file(&copy, &wav_bytes(&clip.samples, clip.sample_rate))
-                .map_err(|e| io_user_text_in(locale, &e))
+                .map_err(SetupCause::io)
                 .and_then(|()| {
                     cli.run_blocking_cancellable(
                         &reading_check_args(&copy, session),
                         ChildKind::Setup,
                         cancelled,
                     )
-                    .map_err(|e| e.user_text_in(locale))
+                    .map_err(SetupCause::Command)
                 });
             remove_dir(&dir);
             result
@@ -1910,8 +1928,10 @@ fn me_fields(
     if let Some(bad) = emails.iter().find(|e| {
         !super::import_sheet::is_email(e) || e.chars().any(broscribe_core::names::is_name_control)
     }) {
-        return Err(IdentityError::Email(format!(
-            "Check this email address: {bad}."
+        return Err(IdentityError::Email(i18n::fmt_in(
+            locale,
+            Key::SetupCheckEmail,
+            &[("email", bad)],
         )));
     }
     let name = name.trim();
@@ -2048,13 +2068,18 @@ pub fn detection_off(v: &serde_json::Value) -> bool {
 
 /// The line shown above the Meeting apps rule list, if any: detection being
 /// off takes precedence over an empty list.
-pub fn meeting_apps_notice(apps: &[MeetingApp], detection_off: bool) -> Option<&'static str> {
+fn meeting_apps_notice_in(
+    locale: Locale,
+    apps: &[MeetingApp],
+    detection_off: bool,
+) -> Option<&'static str> {
     if detection_off {
-        Some(
-            "Meeting detection is off, so calls aren't noticed yet. These choices apply once it's on.",
-        )
+        Some(i18n::t_in(
+            locale,
+            Key::SettingsRecordingMeetingAppsDetectionOff,
+        ))
     } else if apps.is_empty() {
-        Some("No supported meeting app is configured.")
+        Some(i18n::t_in(locale, Key::SettingsRecordingMeetingAppsEmpty))
     } else {
         None
     }
@@ -2076,18 +2101,18 @@ enum HelperRoute {
     Stopped,
 }
 
-fn helper_route(locale: Locale, data_dir: &Path) -> std::result::Result<HelperRoute, String> {
+fn helper_route(data_dir: &Path) -> Result<HelperRoute, SetupCause> {
     let socket = Endpoint::new(data_dir);
     let method = Call::Ping.method();
     // Setup may ask right after it started the agent: allow its first answer.
     if let Some(mut client) = Client::connect_daemon(&socket, ANSWER_TIMEOUT)
-        .map_err(|e| crate::daemon::connect_error_text_in(locale, method, &e))?
+        .map_err(|e| SetupCause::Label(crate::daemon::connect_failure(method, &e)))?
     {
         crate::daemon::require_operational_agent(&mut client)
-            .map_err(|e| crate::daemon::agent_failure_text_in(locale, method, &e))?;
+            .map_err(|e| SetupCause::Agent(crate::daemon::agent_failure(method, e)))?;
         return Ok(HelperRoute::Running);
     }
-    let exe = std::env::current_exe().map_err(|e| io_user_text_in(locale, &e))?;
+    let exe = std::env::current_exe().map_err(SetupCause::io)?;
     NativePlatform::autostart(exe)
         .is_enabled()
         .map(|installed| {
@@ -2099,27 +2124,31 @@ fn helper_route(locale: Locale, data_dir: &Path) -> std::result::Result<HelperRo
         })
         .map_err(|e| {
             tracing::warn!(code = e.code(), "checking whether the agent is installed");
-            core_user_text_in(locale, &e)
+            SetupCause::core(e)
         })
 }
 
-pub(crate) fn helper_call_in(
-    locale: Locale,
+pub(crate) fn helper_call(
     data_dir: &Path,
     call: Call,
     timeout: Duration,
-) -> std::result::Result<Value, String> {
+) -> Result<Value, SetupCause> {
     let socket = Endpoint::new(data_dir);
     let method = call.method();
+    let failure = |e| {
+        SetupCause::Agent(crate::daemon::agent_failure(
+            method,
+            crate::daemon::agent_call_error(e),
+        ))
+    };
     if call.is_mutating() {
-        Client::call_mutating(&socket, call, timeout)
-            .map_err(|e| crate::daemon::call_error_text_in(locale, method, e))
+        Client::call_mutating(&socket, call, timeout).map_err(failure)
     } else {
         Client::connect_daemon(&socket, timeout)
-            .map_err(|e| crate::daemon::connect_error_text_in(locale, method, &e))?
-            .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentStartPrompt).to_owned())?
+            .map_err(|e| SetupCause::Label(crate::daemon::connect_failure(method, &e)))?
+            .ok_or(SetupCause::Label(Key::FeedbackAgentStartPrompt))?
             .call(call)
-            .map_err(|e| crate::daemon::call_error_text_in(locale, method, e))
+            .map_err(failure)
     }
 }
 
@@ -2139,12 +2168,11 @@ impl PcmSink for Clip {
 /// opened (`device_id`: the pinned microphone, `None` for the system
 /// default input).
 fn capture_helper_sample(
-    locale: Locale,
     purpose: CapturePurpose,
     session: String,
     cache_dir: &Path,
-    request: impl FnOnce(Call, Duration) -> std::result::Result<Value, String>,
-) -> std::result::Result<(Clip, Option<String>), String> {
+    request: impl FnOnce(Call, Duration) -> Result<Value, SetupCause>,
+) -> Result<(Clip, Option<String>), SetupCause> {
     request(
         Call::CaptureSample {
             session,
@@ -2160,23 +2188,19 @@ fn capture_helper_sample(
     )
     .and_then(|value| {
         let device = value["device_id"].as_str().map(str::to_owned);
-        helper_clip(locale, value, cache_dir).map(|clip| (clip, device))
+        helper_clip(value, cache_dir).map(|clip| (clip, device))
     })
 }
 
-fn helper_clip(
-    locale: Locale,
-    value: Value,
-    cache_dir: &Path,
-) -> std::result::Result<Clip, String> {
+fn helper_clip(value: Value, cache_dir: &Path) -> Result<Clip, SetupCause> {
     let path = PathBuf::from(
         value["path"]
             .as_str()
-            .ok_or(i18n::t_in(locale, Key::FeedbackAgentSampleMissing))?,
+            .ok_or(SetupCause::Label(Key::FeedbackAgentSampleMissing))?,
     );
     let dir = path
         .parent()
-        .ok_or(i18n::t_in(locale, Key::FeedbackAgentSampleInvalid))?;
+        .ok_or(SetupCause::Label(Key::FeedbackAgentSampleInvalid))?;
     if path.file_name().is_none_or(|name| name != "sample.wav")
         || dir.parent() != Some(cache_dir.join("helper-capture").as_path())
         || dir
@@ -2184,7 +2208,7 @@ fn helper_clip(
             .and_then(|name| name.to_str())
             .is_none_or(|name| !name.starts_with(broscribe_platform::paths::HELPER_SAMPLE_PREFIX))
     {
-        return Err(i18n::t_in(locale, Key::FeedbackAgentSampleInvalid).into());
+        return Err(SetupCause::Label(Key::FeedbackAgentSampleInvalid));
     }
     let mut clip = Clip {
         samples: Vec::new(),
@@ -2195,7 +2219,7 @@ fn helper_clip(
         .decode(&path, &mut clip)
         .map_err(|e| {
             tracing::warn!(code = e.code(), "decoding the agent's sample");
-            core_user_text_in(locale, &e)
+            SetupCause::core(e)
         });
     if let Some(dir) = path.parent() {
         remove_dir(dir);
@@ -2245,24 +2269,28 @@ const HELPER_START_POLL: Duration = Duration::from_millis(250);
 enum HelperInstall {
     Idle,
     Running,
-    Failed(String),
+    Failed(CliError),
 }
 
 /// Length of the audio check's test sound (as `broscribe audio-check`).
 const AUDIO_CHECK_SECONDS: f64 = 4.0;
 
 /// Echo handling names (`broscribe_dsp::EchoHandling`, snake case) and labels.
-const ECHO_HANDLINGS: [(&str, &str, &str); 3] = [
-    ("none", "Leave as is", "Leaves your track as recorded."),
+const ECHO_HANDLINGS: [(&str, Key, Key); 3] = [
+    (
+        "none",
+        Key::SetupStepsEchoKeep,
+        Key::SetupStepsEchoKeepDetail,
+    ),
     (
         "residue_gating",
-        "Mute leftover echo",
-        "Quiets your track where it only picks up the other side.",
+        Key::SetupStepsEchoMute,
+        Key::SetupStepsEchoMuteDetail,
     ),
     (
         "full_aec",
-        "Cancel echo fully",
-        "Removes the other side's sound from your track as you speak.",
+        Key::SetupStepsEchoCancel,
+        Key::SetupStepsEchoCancelDetail,
     ),
 ];
 
@@ -2291,19 +2319,18 @@ impl AudioCheckResult {
 /// listens) and ties the report to the default device pair, which must not
 /// change while the check runs.
 fn run_audio_check(
-    locale: Locale,
     devices: &dyn broscribe_platform::DeviceInfo,
-    request: impl FnOnce(Call, Duration) -> std::result::Result<Value, String>,
-) -> std::result::Result<AudioCheckResult, String> {
-    let pair = || -> std::result::Result<_, String> {
+    request: impl FnOnce(Call, Duration) -> Result<Value, SetupCause>,
+) -> Result<AudioCheckResult, SetupCause> {
+    let pair = || -> Result<_, SetupCause> {
         let input = devices
             .default_input()
-            .map_err(|e| core_user_text_in(locale, &e))?
-            .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentInputMissing).to_owned())?;
+            .map_err(SetupCause::core)?
+            .ok_or(SetupCause::Label(Key::FeedbackAgentInputMissing))?;
         let output = devices
             .default_output()
-            .map_err(|e| core_user_text_in(locale, &e))?
-            .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentOutputMissing).to_owned())?;
+            .map_err(SetupCause::core)?
+            .ok_or(SetupCause::Label(Key::FeedbackAgentOutputMissing))?;
         Ok((input, output))
     };
     let (input, output) = pair()?;
@@ -2318,12 +2345,12 @@ fn run_audio_check(
         || after_output.id != output.id
         || after_output.output_data_source != output.output_data_source
     {
-        return Err(i18n::t_in(locale, Key::FeedbackAgentDeviceChanged).into());
+        return Err(SetupCause::Label(Key::FeedbackAgentDeviceChanged));
     }
     let recommendation = value["recommendation"]
         .as_str()
         .filter(|r| ECHO_HANDLINGS.iter().any(|(id, _, _)| id == r))
-        .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentEchoMissing).to_owned())?
+        .ok_or(SetupCause::Label(Key::FeedbackAgentEchoMissing))?
         .to_owned();
     Ok(AudioCheckResult {
         delay_ms: value["delay_ms"].as_f64(),
@@ -2338,32 +2365,35 @@ fn run_audio_check(
 }
 
 /// Labels of the setups the helper detects (`broscribe_dsp::Setup`, snake case).
-const SETUP_LABELS: [(&str, &str); 6] = [
-    ("headphones", "Headphones"),
-    ("speakerphone_aec", "Speakerphone with echo cancellation"),
-    ("speakers_mic", "Speakers and microphone"),
-    ("bluetooth_call", "Bluetooth headset in call mode"),
-    ("hybrid_room", "Hybrid room"),
-    ("in_person", "In person"),
+const SETUP_LABELS: [(&str, Key); 6] = [
+    ("headphones", Key::SetupStepsHeadphones),
+    ("speakerphone_aec", Key::SetupStepsSpeakerphone),
+    ("speakers_mic", Key::SetupStepsSpeakers),
+    ("bluetooth_call", Key::SetupStepsHeadset),
+    ("hybrid_room", Key::SetupStepsHybrid),
+    ("in_person", Key::SetupStepsInPerson),
 ];
 
-fn audio_check_measurements(result: &AudioCheckResult) -> String {
+fn audio_check_measurements_in(locale: Locale, result: &AudioCheckResult) -> String {
     let delay = result.delay_ms.map_or_else(
-        || "Echo delay not measurable".into(),
-        |ms| format!("Echo arrives after {ms:.0} ms"),
+        || i18n::t_in(locale, Key::SetupStepsDelayUnknown).into(),
+        |ms| i18n::fmt_in(locale, Key::SetupStepsDelay, &[("ms", &format!("{ms:.0}"))]),
     );
     let leakage = result.leakage_db.map_or_else(
-        || "echo level not measurable".into(),
-        |db| format!("echo level {db:.0} dB").replace('-', "−"),
+        || i18n::t_in(locale, Key::SetupStepsLevelUnknown).into(),
+        |db| {
+            let db = format!("{db:.0}").replace('-', "−");
+            i18n::fmt_in(locale, Key::SetupStepsLevel, &[("db", &db)])
+        },
     );
     format!("{delay} · {leakage}")
 }
 
-fn setup_label(setup: &str) -> &str {
+fn setup_label_in(locale: Locale, setup: &str) -> &str {
     SETUP_LABELS
         .iter()
         .find(|(id, _)| *id == setup)
-        .map_or(setup, |(_, label)| label)
+        .map_or(setup, |(_, key)| i18n::t_in(locale, *key))
 }
 
 /// The config entry the record pipeline reads for this device pair.
@@ -2398,10 +2428,94 @@ fn progress_failure(locale: Locale, cause: &str) -> String {
     )
 }
 
+/// Keep failures in their original form until the step is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupCause {
+    Label(Key),
+    Command(CliError),
+    Agent(IpcError),
+}
+
+impl SetupCause {
+    fn io(error: std::io::Error) -> Self {
+        Self::Label(io_cause_key(&error))
+    }
+
+    fn core(error: broscribe_core::Error) -> Self {
+        match error {
+            broscribe_core::Error::Io { source, .. } => Self::io(source),
+            error => Self::Command(CliError::from_core(&error)),
+        }
+    }
+
+    pub(crate) fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Label(key) => i18n::t_in(locale, *key).into(),
+            Self::Command(error) => error.user_text_in(locale),
+            Self::Agent(error) => crate::daemon::agent_error_text_in(locale, error),
+        }
+    }
+
+    fn failure_in(&self, locale: Locale, what: Key) -> String {
+        failure_text(
+            i18n::t_in(locale, what),
+            &sentence(&self.text_in(locale)),
+            "",
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
-    Ok(String),
+    Done(Key),
+    WordsAdded(u64),
+    NoAudio(HostPlatform),
+    ProgressFailed(String),
+    ModelsUnknown(String),
+    Invalid(Key),
+    Failure(Key, SetupCause),
+    Microphone(HostPlatform, SetupCause),
     Err(String),
+}
+
+impl Outcome {
+    fn succeeded(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::WordsAdded(_))
+    }
+
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Done(key) | Self::Invalid(key) => i18n::t_in(locale, *key).into(),
+            Self::WordsAdded(n) => i18n::plural_in(locale, i18n::PluralKey::SetupWordsAdded, *n),
+            Self::NoAudio(host) => failure_text(
+                i18n::t_in(locale, Key::FeedbackAgentNoAudio),
+                "",
+                microphone_instructions(locale, *host),
+            ),
+            Self::ProgressFailed(cause) => progress_failure(locale, cause),
+            Self::ModelsUnknown(detail) if locale == Locale::EnUs => detail.clone(),
+            Self::ModelsUnknown(_) => i18n::t_in(locale, Key::SetupStepsModelsUnknown).into(),
+            Self::Failure(key, cause) => cause.failure_in(locale, *key),
+            Self::Microphone(host, cause) => failure_text(
+                i18n::t_in(locale, Key::FeedbackAgentMicrophone),
+                &cause.text_in(locale),
+                microphone_instructions(locale, *host),
+            ),
+            Self::Err(cause) => cause.clone(),
+        }
+    }
+}
+
+// Render the same registry failure on the step, during a download, or after
+// saving a changed profile. Only the English CLI supplies the detailed cause.
+fn setup_models(list: &crate::model_catalog::ModelsList) -> Result<Vec<&ModelRow>, Outcome> {
+    required_profile_models(list).map_err(|detail| {
+        if list.profile_models.is_err() {
+            Outcome::ModelsUnknown(detail)
+        } else {
+            Outcome::Invalid(Key::SetupStepsModelsMissing)
+        }
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2417,7 +2531,7 @@ struct Passage {
     confirmation: String,
 }
 
-const VOICE_LANGUAGES: [&str; 3] = ["en", "pt-BR", "pt-PT"];
+const VOICE_LANGUAGES: [&str; 4] = ["en", "pt-BR", "pt-PT", "fr-FR"];
 
 /// Where the Your voice step is; the step's prompt and actions follow it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2450,7 +2564,8 @@ enum TryState<T> {
     Idle,
     Running,
     Cancelled,
-    Done(Result<T, String>),
+    Unverified,
+    Done(Result<T, SetupCause>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2469,13 +2584,13 @@ struct TryResult {
 }
 
 impl TryResult {
-    fn from_reply(locale: Locale, reply: Value) -> Result<Self, String> {
+    fn from_reply(reply: Value) -> Result<Self, SetupCause> {
         if reply["committed"].as_bool() == Some(false) {
-            return Err(i18n::t_in(locale, Key::FeedbackAgentSessionEnded).into());
+            return Err(SetupCause::Label(Key::FeedbackAgentSessionEnded));
         }
         let text = reply["transcript"]
             .as_str()
-            .ok_or(i18n::t_in(locale, Key::FeedbackAgentIncomplete))?
+            .ok_or(SetupCause::Label(Key::FeedbackAgentIncomplete))?
             .to_owned();
         let me = match reply["me"].as_str() {
             Some("named") => TryMe::Named,
@@ -2498,8 +2613,6 @@ struct RecordingFingerprint {
     sha256: String,
     bytes: u64,
 }
-
-const TEST_CANCELLED: &str = "Cancelled. Nothing was saved.";
 
 pub struct SetupAssistant {
     state: Entity<AppState>,
@@ -2541,31 +2654,31 @@ pub struct SetupAssistant {
     auto_preselected_asr: Option<String>,
     last_auto_preselect_attempt: Option<(Vec<String>, String)>,
     last_effective_passage_lang: Option<String>,
-    progress_error: Option<String>,
+    progress_error: Option<Outcome>,
     language_error: Option<String>,
-    capture_error: Option<String>,
+    capture_error: Option<Outcome>,
     settings_error: Option<ElementId>,
-    agent_start_error: Option<String>,
+    agent_start_error: Option<Outcome>,
     legacy_outcome: Option<Outcome>,
 
     // capture (2, 4, 13)
     capture_generation: u64,
     capture: Option<ActiveCapture>,
-    devices: Option<std::result::Result<Vec<AudioDevice>, String>>,
+    devices: Option<std::result::Result<Vec<AudioDevice>, SetupCause>>,
     device: Option<String>,
     /// The device of the capture just handed to [`Self::captured`].
     captured_device: Option<String>,
     mic_check: Option<Outcome>,
     // 5 Audio check
-    audio_check: Option<std::result::Result<AudioCheckResult, String>>,
+    audio_check: Option<Result<AudioCheckResult, SetupCause>>,
     /// Live meters of the running audio check.
     audio_check_meters: HelperMeters,
     audio_check_clipped: bool,
     audio_checking: bool,
     measurements_open: bool,
     echo_choice: Option<String>,
-    helper: Option<std::result::Result<HelperRoute, String>>,
-    permissions: Option<std::result::Result<Value, String>>,
+    helper: Option<std::result::Result<HelperRoute, SetupCause>>,
+    permissions: Option<Result<Value, SetupCause>>,
     /// Only the newest permission read is shown.
     permissions_generation: u64,
     permission_request_pending: bool,
@@ -2574,7 +2687,7 @@ pub struct SetupAssistant {
     notifications_generation: u64,
     accessibility_answered: bool,
     agent_location_advisory: bool,
-    recording_devices: Option<Result<Vec<super::settings::InputDevice>, String>>,
+    recording_devices: Option<Result<Vec<super::settings::InputDevice>, CliError>>,
     devices_generation: u64,
     accessibility_trusted: bool,
     accessibility: Arc<dyn broscribe_platform::AppUiReader>,
@@ -2592,10 +2705,10 @@ pub struct SetupAssistant {
     emails: Entity<InputState>,
     saved_identity: (String, String),
     identity_error: Option<IdentityError>,
-    identity_save_error: Option<String>,
+    identity_save_error: Option<Outcome>,
     voice_saved: Option<bool>,
     voice_details: bool,
-    passage: Option<std::result::Result<Passage, String>>,
+    passage: Option<std::result::Result<Passage, CliError>>,
     /// An explicit reading-language choice is local to this assistant.
     passage_language: Option<String>,
     passage_generation: u64,
@@ -2625,10 +2738,10 @@ pub struct SetupAssistant {
     words_count: usize,
 
     // 8 Meeting apps
-    meeting_apps: Option<std::result::Result<Vec<MeetingApp>, String>>,
+    meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
     /// `detect status` answered `enabled: false`.
     detection_off: bool,
-    policy_errors: BTreeMap<String, String>,
+    policy_errors: BTreeMap<String, Outcome>,
 
     // 9 Storage
     retention_days: Entity<InputState>,
@@ -2663,18 +2776,18 @@ impl SetupAssistant {
         let initial_passage_lang = effective_default_passage_language(&config);
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Your name")
+                .placeholder(i18n::t(Key::SetupNameHint, cx))
                 .default_value(config.setup.name.clone().unwrap_or_default())
         });
         let emails = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("ana@example.com")
+                .placeholder(i18n::t(Key::SetupEmailHint, cx))
                 .default_value(config.setup.emails.join(", "))
         });
         let words = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(6)
-                .placeholder("Product names, jargon, people's names")
+                .placeholder(i18n::t(Key::SetupWordsHint, cx))
         });
         let days = match config.retention {
             Retention::DeleteAfterDays { days } => days,
@@ -2682,12 +2795,30 @@ impl SetupAssistant {
         };
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Days")
+                .placeholder(i18n::t(Key::SetupDaysHint, cx))
                 .default_value(days.to_string())
         });
         let downloads = state.read(cx).model_downloads().clone();
         let model_catalog = state.read(cx).model_catalog().clone();
         let mut subscriptions = vec![
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this: &mut Self, window, cx| {
+                for (field, key) in [
+                    (&this.name, Key::SetupNameHint),
+                    (&this.emails, Key::SetupEmailHint),
+                    (&this.retention_days, Key::SetupDaysHint),
+                ] {
+                    field.update(cx, |input, cx| {
+                        input.set_placeholder(i18n::t(key, cx), window, cx)
+                    });
+                }
+                this.words.update(cx, |input, cx| {
+                    input.set_placeholder(i18n::t(Key::SetupWordsHint, cx), window, cx)
+                });
+                if this.identity_error.is_some() {
+                    this.identity_error = this.voice_identity(cx).err();
+                }
+                cx.notify();
+            }),
             cx.observe(&downloads, |this, _, cx| {
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
@@ -3169,7 +3300,7 @@ impl SetupAssistant {
                                     if !catalog.list_matches_profile(&profile) {
                                         None
                                     } else {
-                                        Some(required_profile_models(catalog.list()).map(|rows| {
+                                        Some(setup_models(catalog.list()).map(|rows| {
                                             rows.into_iter().any(|row| !row.installed())
                                         }))
                                     }
@@ -3197,7 +3328,7 @@ impl SetupAssistant {
                         this.skip(cx);
                     }
                     Err(e) => {
-                        this.progress_error = Some(progress_failure(i18n::locale(cx), &e));
+                        this.progress_error = Some(Outcome::ProgressFailed(e));
                         cx.notify();
                     }
                 }
@@ -3238,7 +3369,7 @@ impl SetupAssistant {
             let _ = this.update(cx, |this, cx| {
                 this.advancing = false;
                 if let Err(text) = result {
-                    this.progress_error = Some(progress_failure(i18n::locale(cx), &text));
+                    this.progress_error = Some(Outcome::ProgressFailed(text));
                 }
                 cx.notify();
             });
@@ -3268,7 +3399,7 @@ impl SetupAssistant {
                 match result {
                     Ok(()) => this.close(cx),
                     Err(text) => {
-                        this.progress_error = Some(progress_failure(i18n::locale(cx), &text));
+                        this.progress_error = Some(Outcome::ProgressFailed(text));
                         cx.notify();
                     }
                 }
@@ -3330,11 +3461,7 @@ impl SetupAssistant {
                         this.maybe_preselect_best_speech_model(cx);
                     }
                     Err(err) => {
-                        this.language_error = Some(failure_text(
-                            crate::i18n::t(crate::i18n::Key::SettingsSaveFailed, cx),
-                            &err,
-                            "",
-                        ));
+                        this.language_error = Some(err);
                     }
                 }
                 cx.notify();
@@ -3422,7 +3549,7 @@ impl SetupAssistant {
             // navigation or Continue came after it.
             self.advance_after(task, false, cx);
         } else {
-            self.report(task, None, cx);
+            self.report(task, cx);
         }
     }
 
@@ -3490,7 +3617,9 @@ impl SetupAssistant {
             Some(Ok(HelperRoute::Running)) => None,
             Some(Ok(HelperRoute::Stopped)) => Some(AgentStartStatus::Stopped),
             Some(Ok(HelperRoute::Native)) => Some(AgentStartStatus::NotInstalled),
-            Some(Err(error)) => Some(AgentStartStatus::SetupFailed(error.clone())),
+            Some(Err(error)) => Some(AgentStartStatus::SetupFailed(
+                error.text_in(i18n::locale(cx)),
+            )),
             None => Some(AgentStartStatus::Connecting),
         }
     }
@@ -3566,7 +3695,6 @@ impl SetupAssistant {
     /// Reads (or, with `permission`, requests) the helper's audio
     /// permissions; only the newest read is shown, an error included.
     fn refresh_permissions(&mut self, permission: Option<&'static str>, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         if permission.is_some() {
             self.permission_request_pending = true;
             cx.notify();
@@ -3579,16 +3707,16 @@ impl SetupAssistant {
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                match helper_route(locale, &data_dir)? {
+                match helper_route(&data_dir)? {
                     HelperRoute::Running => {
                         let (call, timeout) = permission_call(permission);
-                        helper_call_in(locale, &data_dir, call, timeout)
+                        helper_call(&data_dir, call, timeout)
                     }
                     HelperRoute::Stopped => {
-                        Err(i18n::t_in(locale, Key::FeedbackAgentStartPermissions).into())
+                        Err(SetupCause::Label(Key::FeedbackAgentStartPermissions))
                     }
                     HelperRoute::Native => {
-                        Err(i18n::t_in(locale, Key::FeedbackAgentInstallPermissions).into())
+                        Err(SetupCause::Label(Key::FeedbackAgentInstallPermissions))
                     }
                 }
             });
@@ -3654,14 +3782,11 @@ impl SetupAssistant {
 
     // ---- 5 Audio check ----
     fn start_audio_check(&mut self, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         if self.audio_checking || self.model_action_busy(cx) {
             return;
         }
         if self.helper != Some(Ok(HelperRoute::Running)) {
-            self.audio_check = Some(Err(
-                i18n::t_in(locale, Key::FeedbackAgentStartAudioCheck).into()
-            ));
+            self.audio_check = Some(Err(SetupCause::Label(Key::FeedbackAgentStartAudioCheck)));
             self.load_devices(cx);
             cx.notify();
             return;
@@ -3687,8 +3812,8 @@ impl SetupAssistant {
             .cli()
             .spawn(cx.background_executor(), async move {
                 let devices = NativePlatform::device_info();
-                run_audio_check(locale, devices.as_ref(), |call, timeout| {
-                    helper_call_in(locale, &data_dir, call, timeout)
+                run_audio_check(devices.as_ref(), |call, timeout| {
+                    helper_call(&data_dir, call, timeout)
                 })
             });
         cx.spawn(async move |this, cx| {
@@ -3742,7 +3867,7 @@ impl SetupAssistant {
                     Ok(()) if this.step == Step::AudioCheck => this.skip(cx),
                     Ok(()) => cx.notify(),
                     Err(e) => {
-                        this.progress_error = Some(progress_failure(i18n::locale(cx), &e));
+                        this.progress_error = Some(Outcome::ProgressFailed(e));
                         cx.notify();
                     }
                 }
@@ -3753,33 +3878,24 @@ impl SetupAssistant {
     }
 
     fn start_helper(&mut self, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         let task = self
             .state
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                let exe = std::env::current_exe().map_err(|e| {
-                    failure_text(
-                        i18n::t_in(locale, Key::AgentStatusFailedPrefix),
-                        &io_user_text_in(locale, &e),
-                        "",
-                    )
-                })?;
+                let exe = std::env::current_exe().map_err(SetupCause::io)?;
                 NativePlatform::autostart(exe).start().map_err(|e| {
                     tracing::warn!(code = e.code(), "starting the agent");
-                    failure_text(
-                        i18n::t_in(locale, Key::AgentStatusFailedPrefix),
-                        &core_user_text_in(locale, &e),
-                        "",
-                    )
+                    SetupCause::core(e)
                 })
             });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.helper = None;
-                this.agent_start_error = result.err();
+                this.agent_start_error = result
+                    .err()
+                    .map(|cause| Outcome::Failure(Key::AgentStatusFailedPrefix, cause));
                 this.load_devices(cx);
                 this.refresh_permissions(None, cx);
             })
@@ -3799,7 +3915,6 @@ impl SetupAssistant {
         done: Option<Shared<oneshot::Receiver<()>>>,
         cx: &mut App,
     ) {
-        let locale = i18n::locale(cx);
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let task = self
             .state
@@ -3807,8 +3922,7 @@ impl SetupAssistant {
             .cli()
             .spawn(cx.background_executor(), async move {
                 // The helper logs failures by method and code. Its user text stays out of the log.
-                let _ = helper_call_in(
-                    locale,
+                let _ = helper_call(
                     &data_dir,
                     Call::CaptureSampleStop { session, discard },
                     Duration::from_secs(5),
@@ -3882,7 +3996,6 @@ impl SetupAssistant {
     /// Installs the recording agent as a login item and starts it through
     /// the CLI (`daemon install`, `daemon start`), then refreshes the route.
     fn install_helper(&mut self, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         if self.helper_install == HelperInstall::Running
             || self
                 .state
@@ -3899,19 +4012,18 @@ impl SetupAssistant {
         let executor = cx.background_executor().clone();
         let task = cx.background_executor().spawn(async move {
             for command in helper_install_commands() {
-                cli.run_blocking(&command, ChildKind::Command)
-                    .map_err(|e| e.user_text_in(locale))?;
+                cli.run_blocking(&command, ChildKind::Command)?;
             }
-            let mut route = helper_route(locale, &data_dir);
+            let mut route = helper_route(&data_dir);
             let polls = HELPER_START_WAIT.as_millis() / HELPER_START_POLL.as_millis();
             for _ in 0..polls {
                 if route != Ok(HelperRoute::Stopped) {
                     break;
                 }
                 executor.timer(HELPER_START_POLL).await;
-                route = helper_route(locale, &data_dir);
+                route = helper_route(&data_dir);
             }
-            Ok::<_, String>(route)
+            Ok::<_, CliError>(route)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -3936,7 +4048,6 @@ impl SetupAssistant {
     }
 
     fn load_devices(&mut self, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         let mic = self.deps.mic.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         self.devices_generation += 1;
@@ -3953,11 +4064,9 @@ impl SetupAssistant {
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                let route = known.unwrap_or_else(|| helper_route(locale, &data_dir));
+                let route = known.unwrap_or_else(|| helper_route(&data_dir));
                 let devices = match &route {
-                    Ok(HelperRoute::Native) => {
-                        mic.devices().map_err(|e| core_user_text_in(locale, &e))
-                    }
+                    Ok(HelperRoute::Native) => mic.devices().map_err(SetupCause::core),
                     Ok(_) => Ok(Vec::new()),
                     Err(e) => Err(e.clone()),
                 };
@@ -3972,8 +4081,7 @@ impl SetupAssistant {
             let recording_devices = match device_list {
                 Some(task) => Some(
                     task.await
-                        .map(|reply| super::settings::parse_input_devices(&reply))
-                        .map_err(|error| error.user_text_in(locale)),
+                        .map(|reply| super::settings::parse_input_devices(&reply)),
                 ),
                 None => None,
             };
@@ -4013,7 +4121,6 @@ impl SetupAssistant {
     }
 
     pub fn start_capture(&mut self, purpose: CapturePurpose, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         if matches!(self.step, Step::Voice | Step::TryIt) && !self.models_ready(purpose, cx) {
             self.sync_passage_language_from_config(cx);
             return;
@@ -4026,12 +4133,10 @@ impl SetupAssistant {
                 purpose,
                 match &self.helper {
                     Some(Ok(HelperRoute::Stopped)) => {
-                        i18n::t_in(locale, Key::FeedbackAgentStartRecording).into()
+                        Outcome::Invalid(Key::FeedbackAgentStartRecording)
                     }
-                    Some(Err(e)) => {
-                        failure_text(i18n::t_in(locale, Key::RecordErrorStart), &sentence(e), "")
-                    }
-                    _ => i18n::t_in(locale, Key::FeedbackAgentChecking).into(),
+                    Some(Err(e)) => Outcome::Failure(Key::RecordErrorStart, e.clone()),
+                    _ => Outcome::Invalid(Key::FeedbackAgentChecking),
                 },
                 cx,
             );
@@ -4072,13 +4177,10 @@ impl SetupAssistant {
                 .read(cx)
                 .cli()
                 .spawn(cx.background_executor(), async move {
-                    let result = capture_helper_sample(
-                        locale,
-                        purpose,
-                        session,
-                        &cache_dir,
-                        |call, timeout| helper_call_in(locale, &data_dir, call, timeout),
-                    );
+                    let result =
+                        capture_helper_sample(purpose, session, &cache_dir, |call, timeout| {
+                            helper_call(&data_dir, call, timeout)
+                        });
                     // The request has ended: a pending discard may finish now.
                     drop(done);
                     result
@@ -4108,7 +4210,7 @@ impl SetupAssistant {
                         }
                         Err(e) => this.capture_failed_for(
                             purpose,
-                            failure_text(i18n::t(Key::FeedbackAgentCapture, cx), &sentence(&e), ""),
+                            Outcome::Failure(Key::FeedbackAgentCapture, e),
                             cx,
                         ),
                     }
@@ -4178,7 +4280,6 @@ impl SetupAssistant {
         result: broscribe_core::Result<Box<dyn CaptureSession>>,
         cx: &mut Context<Self>,
     ) {
-        let locale = i18n::locale(cx);
         let current = self
             .capture
             .as_ref()
@@ -4200,11 +4301,8 @@ impl SetupAssistant {
             Err(e) if current => {
                 let purpose = self.capture.take().map(|c| c.purpose);
                 tracing::warn!(code = e.code(), "opening the microphone");
-                let text = failure_text(
-                    i18n::t_in(locale, Key::FeedbackAgentMicrophone),
-                    &core_user_text_in(locale, &e),
-                    microphone_instructions(locale, self.system_settings.host_platform()),
-                );
+                let text =
+                    Outcome::Microphone(self.system_settings.host_platform(), SetupCause::core(e));
                 if let Some(purpose) = purpose {
                     self.capture_failed_for(purpose, text, cx);
                 }
@@ -4247,7 +4345,7 @@ impl SetupAssistant {
         if let Some(session) = capture.session {
             stop_device(session, self.state.read(cx).cli().admission(), cx);
         }
-        let text = i18n::t(Key::FeedbackAgentMicStopped, cx).to_owned();
+        let text = Outcome::Invalid(Key::FeedbackAgentMicStopped);
         self.capture_failed_for(capture.purpose, text, cx);
         cx.notify();
     }
@@ -4255,13 +4353,13 @@ impl SetupAssistant {
     fn capture_failed_for(
         &mut self,
         purpose: CapturePurpose,
-        text: String,
+        outcome: Outcome,
         cx: &mut Context<Self>,
     ) {
         if purpose == CapturePurpose::MicCheck {
-            self.mic_check = Some(Outcome::Err(text));
+            self.mic_check = Some(outcome);
         } else {
-            self.capture_error = Some(text);
+            self.capture_error = Some(outcome);
         }
         self.sync_passage_language_from_config(cx);
     }
@@ -4335,14 +4433,10 @@ impl SetupAssistant {
         match purpose {
             CapturePurpose::MicCheck => {
                 self.mic_check = Some(match broscribe_platform::mic_check(&clip.samples).0 {
-                    "no_audio" => Outcome::Err(failure_text(
-                        i18n::t(Key::FeedbackAgentNoAudio, cx),
-                        "",
-                        microphone_instructions(i18n::locale(cx), self.system_settings.host_platform())
-                    )),
-                    "silence" => Outcome::Err(i18n::t(Key::FeedbackAgentSilence, cx).to_owned()),
-                    "quiet" => Outcome::Ok("The microphone works, but it's quiet. Move closer or raise its input level. Nothing was kept.".into()),
-                    _ => Outcome::Ok("The microphone works · good level. Nothing was kept.".into()),
+                    "no_audio" => Outcome::NoAudio(self.system_settings.host_platform()),
+                    "silence" => Outcome::Invalid(Key::FeedbackAgentSilence),
+                    "quiet" => Outcome::Done(Key::SetupMicQuiet),
+                    _ => Outcome::Done(Key::SetupMicGood),
                 });
             }
             CapturePurpose::Passage => self.check_reading(clip, device, cx),
@@ -4579,7 +4673,7 @@ impl SetupAssistant {
             if !c.list_matches_profile(&profile) {
                 return false;
             }
-            match required_profile_models(c.list()) {
+            match setup_models(c.list()) {
                 Ok(rows) => {
                     let needed: u64 = rows
                         .iter()
@@ -4597,7 +4691,7 @@ impl SetupAssistant {
                         .iter()
                         .map(|row| DownloadModel {
                             id: row.id.clone(),
-                            name: c.list().model_name(&row.id),
+                            name: c.list().registry_name(&row.id).map(str::to_owned),
                             bytes: row.bytes,
                             installed: row.installed(),
                         })
@@ -4609,7 +4703,7 @@ impl SetupAssistant {
         let models = match prepared {
             Ok(models) => models,
             Err(error) => {
-                self.profile_notice = Some(Outcome::Err(error));
+                self.profile_notice = Some(error);
                 cx.notify();
                 return false;
             }
@@ -4637,13 +4731,13 @@ impl SetupAssistant {
                 .find(|row| row.id == LINUX_OCR_MODEL_ID)
                 .map(|row| DownloadModel {
                     id: row.id.clone(),
-                    name: catalog.list().model_name(&row.id),
+                    name: catalog.list().registry_name(&row.id).map(str::to_owned),
                     bytes: row.bytes,
                     installed: row.installed(),
                 })
                 .unwrap_or_else(|| DownloadModel {
                     id: LINUX_OCR_MODEL_ID.into(),
-                    name: "Ocrs Tile OCR (Linux)".into(),
+                    name: Some("Ocrs Tile OCR (Linux)".into()),
                     bytes: LINUX_OCR_MODEL_BYTES,
                     installed: false,
                 })
@@ -4810,15 +4904,11 @@ impl SetupAssistant {
         if self.passage_generation != generation {
             return;
         }
-        self.passage = Some(
-            result
-                .map(|v| Passage {
-                    lang: v["lang"].as_str().unwrap_or("").to_owned(),
-                    text: v["passage"].as_str().unwrap_or("").to_owned(),
-                    confirmation: v["confirmation_phrase"].as_str().unwrap_or("").to_owned(),
-                })
-                .map_err(|e| e.user_text_in(i18n::locale(cx))),
-        );
+        self.passage = Some(result.map(|v| Passage {
+            lang: v["lang"].as_str().unwrap_or("").to_owned(),
+            text: v["passage"].as_str().unwrap_or("").to_owned(),
+            confirmation: v["confirmation_phrase"].as_str().unwrap_or("").to_owned(),
+        }));
         cx.notify();
     }
 
@@ -4848,9 +4938,7 @@ impl SetupAssistant {
                 .is_some_and(|n| !n.trim().is_empty())
             || self.me_exists == Some(true);
         if !named {
-            return Err(IdentityError::Name(
-                "Enter your name to save your voice.".into(),
-            ));
+            return Err(IdentityError::Name(i18n::t(Key::SetupNeedName, cx).into()));
         }
         Ok((name, emails))
     }
@@ -4934,10 +5022,9 @@ impl SetupAssistant {
                         this.skip(cx);
                     }
                     Err(e) => {
-                        this.identity_save_error = Some(failure_text(
-                            i18n::t(Key::FeedbackAgentSaveDetails, cx),
-                            &e.user_text_in(i18n::locale(cx)),
-                            "",
+                        this.identity_save_error = Some(Outcome::Failure(
+                            Key::FeedbackAgentSaveDetails,
+                            SetupCause::Command(e),
                         ))
                     }
                 }
@@ -5030,7 +5117,6 @@ impl SetupAssistant {
     /// thread. The clip moves into the task and comes back with the reply;
     /// it is held only when the reply says `ready`.
     fn check_reading(&mut self, clip: Clip, device: Option<String>, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         self.discard_recordings(cx);
         self.voice_outcome = None;
         if clip.samples.is_empty() || clip.sample_rate == 0 {
@@ -5066,8 +5152,7 @@ impl SetupAssistant {
             }
             let (clip, result) = executor
                 .spawn(async move {
-                    let checked =
-                        run_reading_check(locale, &cli, &cache_dir, &session, clip, cancelled);
+                    let checked = run_reading_check(&cli, &cache_dir, &session, clip, cancelled);
                     // The child (if any) is reaped and the copy removed.
                     drop(over);
                     checked
@@ -5087,7 +5172,7 @@ impl SetupAssistant {
         &mut self,
         generation: u64,
         clip: Clip,
-        result: std::result::Result<Value, String>,
+        result: Result<Value, SetupCause>,
         cx: &mut Context<Self>,
     ) {
         let Some(job) = self.reading_check.take_if(|c| c.generation == generation) else {
@@ -5173,7 +5258,6 @@ impl SetupAssistant {
         me: (String, Vec<String>),
         cx: &mut Context<Self>,
     ) {
-        let locale = i18n::locale(cx);
         // A new submission supersedes a running one; its child is killed
         // before the new one can start.
         let previous = self.cancel_voice_job_task(cx);
@@ -5199,8 +5283,7 @@ impl SetupAssistant {
         // Recording 1's own device, whatever the picker shows now.
         let device = self.passage_device.clone();
         let prep = async move {
-            let dir =
-                private_dir(&cache_dir, &dir_name).map_err(|e| io_user_text_in(locale, &e))?;
+            let dir = private_dir(&cache_dir, &dir_name).map_err(SetupCause::io)?;
             let passage_path = dir.join("passage.wav");
             let confirm_path = dir.join("confirmation.wav");
             let written = write_private_file(
@@ -5213,23 +5296,25 @@ impl SetupAssistant {
             });
             if let Err(e) = written {
                 remove_dir(&dir);
-                return Err(io_user_text_in(locale, &e));
+                return Err(SetupCause::io(e));
             }
             let prepared = library.write(|_| {
                 let before = enrollment_ids(&library)?;
                 if cancelled.load(Ordering::SeqCst) {
-                    return Err(broscribe_core::Error::InvalidInput(
-                        "Cancelled. Nothing was saved.".into(),
-                    ));
+                    return Ok(None);
                 }
                 Config::update(&data_dir, |config| {
                     config.setup.voice_session = Some(token.clone());
                     Ok(())
                 })?;
-                Ok(before)
+                Ok(Some(before))
             });
             match prepared {
-                Ok(before) => Ok(PreparedVoice {
+                Ok(None) => {
+                    remove_dir(&dir);
+                    Err(SetupCause::Label(Key::SetupCanceled))
+                }
+                Ok(Some(before)) => Ok(PreparedVoice {
                     dir,
                     passage: passage_path,
                     confirm: confirmation.is_some().then_some(confirm_path),
@@ -5239,7 +5324,7 @@ impl SetupAssistant {
                 }),
                 Err(e) => {
                     remove_dir(&dir);
-                    Err(core_user_text_in(locale, &e))
+                    Err(SetupCause::core(e))
                 }
             }
         };
@@ -5282,7 +5367,7 @@ impl SetupAssistant {
         generation: u64,
         session: String,
         me: (String, Vec<String>),
-        prepared: std::result::Result<PreparedVoice, String>,
+        prepared: Result<PreparedVoice, SetupCause>,
         cx: &mut Context<Self>,
     ) {
         let current = self
@@ -5301,7 +5386,10 @@ impl SetupAssistant {
             Err(e) => {
                 if current {
                     self.voice_job = None;
-                    self.voice_outcome = Some(VoiceOutcome::Failed(e));
+                    self.voice_outcome = Some(match e {
+                        SetupCause::Label(Key::SetupCanceled) => VoiceOutcome::Cancelled,
+                        cause => VoiceOutcome::Failed(Key::FeedbackAgentSaveVoice, cause),
+                    });
                     self.sync_passage_language_from_config(cx);
                     cx.notify();
                 }
@@ -5368,7 +5456,9 @@ impl SetupAssistant {
         let reading = job.reading.take();
         let outcome = match &result {
             Ok(v) => voice_outcome(v),
-            Err(e) => VoiceOutcome::Failed(e.user_text_in(i18n::locale(cx))),
+            Err(e) => {
+                VoiceOutcome::Failed(Key::FeedbackAgentSaveVoice, SetupCause::Command(e.clone()))
+            }
         };
         let outcome = match (outcome, reading) {
             // Nothing was saved: recording 1 is held again, as ready as its
@@ -5382,9 +5472,7 @@ impl SetupAssistant {
                 self.capture_error = None;
                 VoiceOutcome::Unconfirmed(u)
             }
-            (VoiceOutcome::Unconfirmed(_), None) => {
-                VoiceOutcome::Failed(MALFORMED_UNCONFIRMED.into())
-            }
+            (VoiceOutcome::Unconfirmed(_), None) => VoiceOutcome::Incomplete,
             (outcome, _) => outcome,
         };
         if matches!(outcome, VoiceOutcome::Enrolled { .. }) {
@@ -5392,7 +5480,7 @@ impl SetupAssistant {
             self.saved_identity = self.identity_inputs(cx);
             self.voice_saved = Some(true);
             let task = mark_step(&self.state, Step::Voice.id(), cx);
-            self.report(task, None, cx);
+            self.report(task, cx);
             self.load_me_exists(cx);
         }
         self.voice_outcome = Some(outcome);
@@ -5496,7 +5584,6 @@ impl SetupAssistant {
 
     /// The user's Cancel: reports "completed" when the child had committed.
     fn cancel_voice(&mut self, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         let Some(job) = self.voice_job.take() else {
             return;
         };
@@ -5505,7 +5592,7 @@ impl SetupAssistant {
         let generation = self.capture_generation;
         let task = self
             .spawn_cancel_job(job, cx)
-            .map(move |result| result.map_err(|e| core_user_text_in(locale, &e)))
+            .map(|result| result.map_err(SetupCause::core))
             .shared();
         let completion = task.clone();
         self.pending_cancel = Some(
@@ -5525,15 +5612,11 @@ impl SetupAssistant {
                         this.saved_identity = inputs;
                         this.voice_saved = Some(true);
                         let task = mark_step(&this.state, Step::Voice.id(), cx);
-                        this.report(task, None, cx);
+                        this.report(task, cx);
                         VoiceOutcome::CompletedBeforeCancel
                     }
                     Ok(false) => VoiceOutcome::Cancelled,
-                    Err(e) => VoiceOutcome::Failed(failure_text(
-                        i18n::t(Key::FeedbackAgentCancelFailed, cx),
-                        &e,
-                        "",
-                    )),
+                    Err(e) => VoiceOutcome::Failed(Key::FeedbackAgentCancelFailed, e),
                 });
                 reload_config(&this.state, cx).detach();
                 cx.notify();
@@ -5555,13 +5638,12 @@ impl SetupAssistant {
             Some(days) => {
                 let retention = Retention::DeleteAfterDays { days };
                 if self.state.read(cx).config().retention != retention {
-                    self.request_retention(retention, RetentionTrigger::DaysSave, None, window, cx);
+                    self.request_retention(retention, RetentionTrigger::DaysSave, window, cx);
                 }
             }
             None => {
-                self.legacy_outcome = Some(Outcome::Err(
-                    "Use a whole number of days from 1 to 3,650.".into(),
-                ));
+                self.legacy_outcome =
+                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid));
                 cx.notify();
             }
         }
@@ -5570,7 +5652,7 @@ impl SetupAssistant {
     fn save_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.words.read(cx).value().to_string();
         let Some(task) = save_word_list(&self.state, &text, cx) else {
-            self.legacy_outcome = Some(Outcome::Err("Enter at least one word.".into()));
+            self.legacy_outcome = Some(Outcome::Invalid(Key::SettingsSpeechWordEmpty));
             cx.notify();
             return;
         };
@@ -5589,12 +5671,9 @@ impl SetupAssistant {
                             this.words_count = 0;
                         }
                         let count = v["words_added"].as_u64().unwrap_or(0);
-                        Outcome::Ok(format!(
-                            "Added {count} new {}.",
-                            plural(count, "word", "words")
-                        ))
+                        Outcome::WordsAdded(count)
                     }
-                    Err(e) => Outcome::Err(e),
+                    Err(e) => Outcome::Failure(Key::SettingsSpeechWordSaveFailed, e),
                 });
                 reload_config(&this.state, cx).detach();
                 cx.notify();
@@ -5615,11 +5694,7 @@ impl SetupAssistant {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.detection_off = result.as_ref().is_ok_and(detection_off);
-                this.meeting_apps = Some(
-                    result
-                        .map(|v| parse_meeting_apps(&v))
-                        .map_err(|e| e.user_text_in(i18n::locale(cx))),
-                );
+                this.meeting_apps = Some(result.map(|v| parse_meeting_apps(&v)));
                 cx.notify();
             })
             .ok();
@@ -5653,10 +5728,9 @@ impl SetupAssistant {
                     Err(e) => {
                         this.policy_errors.insert(
                             app,
-                            failure_text(
-                                i18n::t(Key::FeedbackAgentChangePolicy, cx),
-                                &e.user_text_in(i18n::locale(cx)),
-                                "",
+                            Outcome::Failure(
+                                Key::FeedbackAgentChangePolicy,
+                                SetupCause::Command(e),
                             ),
                         );
                     }
@@ -5676,7 +5750,7 @@ impl SetupAssistant {
                 files: true,
                 directories: true,
                 multiple: true,
-                prompt: Some("Import".into()),
+                prompt: Some(i18n::t(Key::SetupImport, cx).into()),
             },
             cx,
         );
@@ -5702,7 +5776,7 @@ impl SetupAssistant {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import manifest".into()),
+            prompt: Some(i18n::t(Key::SetupImportManifest, cx).into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -5714,8 +5788,8 @@ impl SetupAssistant {
             this.update(cx, |this, cx| {
                 let spec = match manifest_import_spec(&path) {
                     Ok(spec) => spec,
-                    Err(message) => {
-                        this.legacy_outcome = Some(Outcome::Err(message));
+                    Err(_) => {
+                        this.legacy_outcome = Some(Outcome::Invalid(Key::ExportInvalidName));
                         cx.notify();
                         return;
                     }
@@ -5737,19 +5811,14 @@ impl SetupAssistant {
                         this.legacy_outcome = Some(match result {
                             Ok(_) => {
                                 let task = mark_step(&this.state, Step::Existing.id(), cx);
-                                this.report(task, None, cx);
+                                this.report(task, cx);
                                 this.state.update(cx, |s, cx| s.kick_jobs(cx));
-                                Outcome::Ok(
-                                    "The manifest's meetings are queued; progress shows at the \
-                                     bottom of the window."
-                                        .into(),
-                                )
+                                Outcome::Done(Key::SetupManifestQueued)
                             }
-                            Err(e) => Outcome::Err(failure_text(
-                                i18n::t(Key::FeedbackAgentImportManifest, cx),
-                                &e.user_text_in(i18n::locale(cx)),
-                                "",
-                            )),
+                            Err(e) => Outcome::Failure(
+                                Key::FeedbackAgentImportManifest,
+                                SetupCause::Command(e),
+                            ),
                         });
                         cx.notify();
                     })
@@ -5819,9 +5888,7 @@ impl SetupAssistant {
                         Ok(None) => TryState::Cancelled,
                         Err(error) => {
                             tracing::warn!(code = error.code(), "cancelling Try it");
-                            TryState::Done(Err(
-                                "Couldn't verify what the test saved. Check the Library.".into(),
-                            ))
+                            TryState::Unverified
                         }
                     };
                     cx.notify();
@@ -5854,11 +5921,9 @@ impl SetupAssistant {
     }
 
     fn run_try(&mut self, clip: Clip, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
         self.discard_try(cx);
         if clip.samples.is_empty() {
-            self.try_state =
-                TryState::Done(Err(i18n::t_in(locale, Key::FeedbackAgentEmpty).into()));
+            self.try_state = TryState::Done(Err(SetupCause::Label(Key::FeedbackAgentEmpty)));
             cx.notify();
             return;
         }
@@ -5900,18 +5965,16 @@ impl SetupAssistant {
             let task = executor.spawn(async move {
                 // Dropped when this run is over (its child reaped).
                 let _over = over;
-                let dir =
-                    private_dir(&cache_dir, &session).map_err(|e| io_user_text_in(locale, &e))?;
+                let dir = private_dir(&cache_dir, &session).map_err(SetupCause::io)?;
                 let file = dir.join("try.wav");
                 let result = (|| {
                     let wav = wav_bytes(&clip.samples, clip.sample_rate);
-                    write_private_file(&file, &wav).map_err(|e| io_user_text_in(locale, &e))?;
+                    write_private_file(&file, &wav).map_err(SetupCause::io)?;
                     library
                         .write(|_| {
                             if cancelled.load(Ordering::SeqCst) {
-                                return Err(broscribe_core::Error::InvalidInput(
-                                    "Try it cancelled".into(),
-                                ));
+                                // The flag is checked again after releasing the library lock.
+                                return Ok(());
                             }
                             Config::update(&data_dir, |config| {
                                 config.setup.voice_session = Some(session.clone());
@@ -5919,9 +5982,9 @@ impl SetupAssistant {
                             })
                             .map(|_| ())
                         })
-                        .map_err(|e| core_user_text_in(locale, &e))?;
+                        .map_err(SetupCause::core)?;
                     if cancelled.load(Ordering::SeqCst) {
-                        return Err(i18n::t_in(locale, Key::FeedbackCauseCanceled).into());
+                        return Err(SetupCause::Label(Key::FeedbackCauseCanceled));
                     }
                     let mut a = args(["setup", "try", "--from-file"]);
                     a.push(file.into());
@@ -5939,7 +6002,7 @@ impl SetupAssistant {
                         });
                     }
                     cli.run_blocking_cancellable(&a, ChildKind::Setup, stop)
-                        .map_err(|e| e.user_text_in(locale))
+                        .map_err(SetupCause::Command)
                 })();
                 let _ = invalidate_session(&library, &data_dir, &session, None);
                 remove_dir(&dir);
@@ -5955,13 +6018,11 @@ impl SetupAssistant {
                     return;
                 }
                 this.try_recording = None;
-                this.try_state = TryState::Done(
-                    result.and_then(|reply| TryResult::from_reply(i18n::locale(cx), reply)),
-                );
+                this.try_state = TryState::Done(result.and_then(TryResult::from_reply));
                 if let TryState::Done(Ok(result)) = &this.try_state {
                     if !result.text.trim().is_empty() {
                         let task = mark_step(&this.state, Step::TryIt.id(), cx);
-                        this.report(task, None, cx);
+                        this.report(task, cx);
                     }
                     if save {
                         this.state.update(cx, |s, cx| s.refresh_all(cx));
@@ -5986,7 +6047,6 @@ impl SetupAssistant {
         &mut self,
         retention: Retention,
         trigger: RetentionTrigger,
-        ok: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5997,23 +6057,13 @@ impl SetupAssistant {
             |this| &mut this.retention,
             retention,
             trigger,
-            move |this, cx| {
-                if let Some(text) = ok {
-                    this.legacy_outcome = Some(Outcome::Ok(text.into()));
-                }
-                cx.notify();
-            },
+            |_, cx| cx.notify(),
             window,
             cx,
         );
     }
 
-    fn report(
-        &mut self,
-        task: Task<Result<(), String>>,
-        ok: Option<&'static str>,
-        cx: &mut Context<Self>,
-    ) {
+    fn report(&mut self, task: Task<Result<(), String>>, cx: &mut Context<Self>) {
         let step = self.step;
         let generation = self.advance_generation;
         cx.spawn(async move |this, cx| {
@@ -6026,12 +6076,8 @@ impl SetupAssistant {
                     Err(e) if matches!(step, Step::Words | Step::Storage | Step::Existing) => {
                         this.legacy_outcome = Some(Outcome::Err(e));
                     }
-                    Err(e) => this.progress_error = Some(progress_failure(i18n::locale(cx), &e)),
-                    Ok(()) => {
-                        if let Some(text) = ok {
-                            this.legacy_outcome = Some(Outcome::Ok(text.into()));
-                        }
-                    }
+                    Err(e) => this.progress_error = Some(Outcome::ProgressFailed(e)),
+                    Ok(()) => {}
                 }
                 cx.notify();
             })
@@ -6228,57 +6274,58 @@ enum RecordingPermission {
 }
 
 impl RecordingPermission {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Microphone => "Microphone",
-            Self::SystemAudio => "System audio",
-            Self::Notifications => "Notifications",
-            Self::MeetingNames => "Meeting app names (optional)",
-        }
-    }
-
-    fn purpose(self) -> &'static str {
-        match self {
-            Self::Microphone => {
-                "Records your side of each meeting as the Me track, plus your voice samples and tests during setup."
-            }
-            Self::SystemAudio => {
-                "Records what the other participants say, from your computer's sound, as the Others track. The two tracks are never mixed."
-            }
-            Self::Notifications => {
-                "Tells you when a transcript is ready and asks before recording a meeting it detects."
-            }
-            Self::MeetingNames => {
-                "Reads participant names from meeting app windows. Recording works without it."
-            }
-        }
-    }
-}
-
-fn active_microphone(devices: &[super::settings::InputDevice], pinned: Option<&str>) -> String {
-    if let Some(device) = pinned.and_then(|id| devices.iter().find(|device| device.id == id)) {
-        format!("Microphone: {} (chosen in Settings)", device.name)
-    } else if let Some(device) = devices.iter().find(|device| device.is_default) {
-        let fallback = if pinned.is_some() {
-            ". The microphone chosen in Settings is unavailable."
-        } else {
-            ""
+    fn title_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Self::Microphone => Key::SettingsRecordingPermMicLabel,
+            Self::SystemAudio => Key::SettingsRecordingPermSystemAudioLabel,
+            Self::Notifications => Key::SettingsRecordingPermNotificationsLabel,
+            Self::MeetingNames => Key::SetupStepsNames,
         };
-        format!("Microphone: {} (system default){fallback}", device.name)
-    } else {
-        "No microphone found.".into()
+        i18n::t_in(locale, key)
+    }
+
+    fn purpose_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Self::Microphone => Key::SetupStepsMicPurpose,
+            Self::SystemAudio => Key::SetupStepsSystemPurpose,
+            Self::Notifications => Key::SetupStepsNotificationsPurpose,
+            Self::MeetingNames => Key::SetupStepsNamesPurpose,
+        };
+        i18n::t_in(locale, key)
     }
 }
 
-fn permission_words(state: Option<&str>) -> &'static str {
-    match state {
-        Some("granted") => "Allowed",
-        Some("denied") => "Denied",
-        Some("not_determined") => "Not asked yet",
-        Some("restricted") => "Restricted by the system",
-        Some("unsupported") => "No permission needed",
-        _ => "Unknown",
-    }
+fn active_microphone_in(
+    locale: Locale,
+    devices: &[super::settings::InputDevice],
+    pinned: Option<&str>,
+) -> String {
+    let (device, key) =
+        if let Some(device) = pinned.and_then(|id| devices.iter().find(|device| device.id == id)) {
+            (device, Key::SetupStepsMicChosen)
+        } else if let Some(device) = devices.iter().find(|device| device.is_default) {
+            let key = if pinned.is_some() {
+                Key::SetupStepsMicUnavailable
+            } else {
+                Key::SetupStepsMicDefault
+            };
+            (device, key)
+        } else {
+            return i18n::t_in(locale, Key::SetupStepsMicMissing).into();
+        };
+    i18n::fmt_in(locale, key, &[("name", &device.name)])
+}
+
+fn permission_words_in(locale: Locale, state: Option<&str>) -> &'static str {
+    let key = match state {
+        Some("granted") => Key::SettingsRecordingPermAllowed,
+        Some("denied") => Key::FeedbackAgentDenied,
+        Some("not_determined") => Key::SettingsRecordingPermNotAsked,
+        Some("restricted") => Key::SetupStepsPermRestricted,
+        Some("unsupported") => Key::SetupStepsPermUnneeded,
+        _ => Key::SettingsRecordingPermUnknown,
+    };
+    i18n::t_in(locale, key)
 }
 
 fn audio_permission_answered(state: Option<&str>) -> bool {
@@ -6319,8 +6366,7 @@ pub(crate) fn save_word_list(
     state: &Entity<AppState>,
     text: &str,
     cx: &App,
-) -> Option<Task<std::result::Result<Value, String>>> {
-    let locale = i18n::locale(cx);
+) -> Option<Task<Result<Value, SetupCause>>> {
     let words = terms(text);
     if words.is_empty() {
         return None;
@@ -6330,16 +6376,15 @@ pub(crate) fn save_word_list(
     let cache_dir = state.paths().cache_dir.clone();
     let cli = state.cli().clone();
     Some(cx.background_executor().spawn(async move {
-        let dir = private_dir(&cache_dir, &unique_name("words", 0))
-            .map_err(|e| io_user_text_in(locale, &e))?;
+        let dir = private_dir(&cache_dir, &unique_name("words", 0)).map_err(SetupCause::io)?;
         let file = dir.join("words.txt");
         let result = write_private_file(&file, body.as_bytes())
-            .map_err(|e| io_user_text_in(locale, &e))
+            .map_err(SetupCause::io)
             .and_then(|()| {
                 let mut a = args(["setup", "--non-interactive", "--words-file"]);
                 a.push(file.into());
                 cli.run_blocking(&a, ChildKind::Command)
-                    .map_err(|e| e.user_text_in(locale))
+                    .map_err(SetupCause::Command)
             });
         remove_dir(&dir);
         result
@@ -7001,7 +7046,10 @@ mod tests {
             );
             assert_eq!(
                 tree.read(tree.find("setup-microphone-purpose")),
-                ("Label", RecordingPermission::Microphone.purpose())
+                (
+                    "Label",
+                    RecordingPermission::Microphone.purpose_in(Locale::EnUs)
+                )
             );
             assert_eq!(
                 tree.read(tree.find("setup-continue")),
@@ -7026,7 +7074,10 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("setup-system_audio-purpose")),
-                ("Label", RecordingPermission::SystemAudio.purpose())
+                (
+                    "Label",
+                    RecordingPermission::SystemAudio.purpose_in(Locale::EnUs)
+                )
             );
             assert_eq!(
                 tree.read(tree.find("setup-continue")),
@@ -7262,7 +7313,7 @@ mod tests {
                 assert_eq!(tree.read(tree.find("setup-recording-microphone")), ("Label", "Microphone: Clover microphone (chosen in Settings)"));
                 assert!(tree.all("setup-open-microphone-settings").is_empty());
                 let devices = setup.read(cx).recording_devices.as_ref().unwrap().as_ref().unwrap();
-                assert_eq!(active_microphone(devices, Some("unplugged")),
+                assert_eq!(active_microphone_in(Locale::EnUs, devices, Some("unplugged")),
                     "Microphone: Acorn microphone (system default). The microphone chosen in Settings is unavailable.");
             });
         }
@@ -7372,6 +7423,23 @@ mod tests {
                 assert_eq!(tree.read(tree.find("setup-download-state")).1, expected);
             });
         }
+        // The download can outlive a language change. A literal registry
+        // name that looks like the fallback is still the model's real name.
+        let error = Err(CliError::answered("io", "/synthetic/private/download"));
+        for name in [None, Some("Unnamed model")] {
+            let PullState::Failed(failure) = PullState::finished(name, &error) else {
+                panic!("expected failed download");
+            };
+            for locale in Locale::ALL {
+                let text = failure.words_in(locale);
+                assert!(
+                    text.contains(
+                        name.unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel))
+                    )
+                );
+                assert!(!text.contains("private"));
+            }
+        }
         assert_eq!(download_percent(200, 800, 50, 1000), 60);
     }
 
@@ -7456,7 +7524,7 @@ mod tests {
             (Some("unrecognised"), "Unknown", false),
             (None, "Unknown", false),
         ] {
-            assert_eq!(permission_words(state), words);
+            assert_eq!(permission_words_in(Locale::EnUs, state), words);
             assert_eq!(audio_permission_answered(state), answered);
         }
     }
@@ -7625,12 +7693,12 @@ mod tests {
         let cache_dir = Path::new("/synthetic/cache");
         for locale in [Locale::PtBr, Locale::FrFr] {
             let invalid = serde_json::json!({"path": "/synthetic/private/sample.wav"});
-            let failure = helper_clip(locale, invalid, cache_dir).unwrap_err();
+            let failure = helper_clip(invalid, cache_dir).unwrap_err().text_in(locale);
             assert_eq!(failure, i18n::t_in(locale, Key::FeedbackAgentSampleInvalid));
             assert!(!failure.contains("private"));
 
             let cause =
-                CliError::answered("io", "/synthetic/private/clip.wav").user_text_in(locale);
+                SetupCause::Command(CliError::answered("io", "/synthetic/private/clip.wav"));
             let lines = reading_feedback_lines(locale, &ReadingFeedback::Failed(cause));
             assert_eq!(lines.len(), 1);
             let (failed, line) = &lines[0];
@@ -7662,9 +7730,13 @@ mod tests {
         let call = Call::KickQueue;
         let method = call.method();
         assert!(call.is_mutating());
-        let error =
-            helper_call_in(Locale::EnUs, dir.path(), call, Duration::from_millis(500)).unwrap_err();
-        assert_eq!(error, "BroScribe Agent isn't running.");
+        let error = helper_call(dir.path(), call, Duration::from_millis(500)).unwrap_err();
+        for locale in Locale::ALL {
+            assert_eq!(
+                error.text_in(locale),
+                i18n::t_in(locale, Key::AgentStatusStopped)
+            );
+        }
         let text = log.text();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
@@ -7753,14 +7825,14 @@ mod tests {
         let off_apps = parse_meeting_apps(&off);
         assert_eq!(off_apps.len(), 1);
         for apps in [&off_apps[..], &[]] {
-            let notice = meeting_apps_notice(apps, true).unwrap();
+            let notice = meeting_apps_notice_in(Locale::EnUs, apps, true).unwrap();
             assert!(notice.contains("detection is off"), "{notice}");
         }
         assert_eq!(
-            meeting_apps_notice(&[], false),
+            meeting_apps_notice_in(Locale::EnUs, &[], false),
             Some("No supported meeting app is configured.")
         );
-        assert_eq!(meeting_apps_notice(&off_apps, false), None);
+        assert_eq!(meeting_apps_notice_in(Locale::EnUs, &off_apps, false), None);
         let a: Vec<String> = detect_policy_args("synthetic-meet", "off")
             .into_iter()
             .map(|a| a.into_string().unwrap())
@@ -7995,7 +8067,7 @@ mod tests {
             FakeDeviceInfo::device("mic", DeviceTransport::BuiltIn, true, false),
             output,
         ]);
-        run_audio_check(Locale::EnUs, &devices, |_, _| {
+        run_audio_check(&devices, |_, _| {
             Ok(serde_json::json!({
                 "delay_ms": delay_ms, "leakage_db": leakage_db,
                 "recommendation": "none", "bluetooth_call_profile": false
@@ -8136,7 +8208,7 @@ mod tests {
                 })
             })
         };
-        let expected = |echo: [bool; 3], lang: [bool; 3], policy: [bool; 3]| {
+        let expected = |echo: [bool; 3], lang: &str, policy: [bool; 3]| {
             vec![
                 ChoiceNodes::radios(
                     "echo-handling",
@@ -8163,9 +8235,18 @@ mod tests {
                     "voice-language",
                     "Reading language",
                     &[
-                        ("voice-language-en", "English", lang[0]),
-                        ("voice-language-pt-BR", "Português (Brasil)", lang[1]),
-                        ("voice-language-pt-PT", "Português (Portugal)", lang[2]),
+                        ("voice-language-en", "English", lang == "en"),
+                        (
+                            "voice-language-pt-BR",
+                            "Português (Brasil)",
+                            lang == "pt-BR",
+                        ),
+                        (
+                            "voice-language-pt-PT",
+                            "Português (Portugal)",
+                            lang == "pt-PT",
+                        ),
+                        ("voice-language-fr-FR", "Français", lang == "fr-FR"),
                     ],
                 ),
                 ChoiceNodes::radios(
@@ -8187,21 +8268,15 @@ mod tests {
         set(cx, "none", "synthetic-builtin", "en", "ask");
         assert_eq!(
             read(cx),
-            expected(
-                [true, false, false],
-                [true, false, false],
-                [false, true, false]
-            )
+            expected([true, false, false], "en", [false, true, false])
         );
-        set(cx, "full_aec", "synthetic-usb", "pt-PT", "off");
-        assert_eq!(
-            read(cx),
-            expected(
-                [false, false, true],
-                [false, false, true],
-                [false, false, true]
-            )
-        );
+        for language in ["pt-BR", "pt-PT", "fr-FR"] {
+            set(cx, "full_aec", "synthetic-usb", language, "off");
+            assert_eq!(
+                read(cx),
+                expected([false, false, true], language, [false, false, true])
+            );
+        }
     }
 
     #[gpui::test]
@@ -8209,7 +8284,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (state, window) = acoustic_window(cx, dir.path(), acoustic_report(None, None));
         let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
-        for report in [None, Some(Err("synthetic capture error".into()))] {
+        for report in [
+            None,
+            Some(Err(SetupCause::Label(Key::FeedbackAgentCaptureFailed))),
+        ] {
             window
                 .update(cx, |this, _, cx| {
                     this.step = Step::AudioCheck;
@@ -8310,14 +8388,14 @@ mod tests {
             (Value::Null, (-30.0).into()),
         ] {
             let value = report(delay, leakage);
-            let result = run_audio_check(Locale::EnUs, &devices, |_, _| Ok(value)).unwrap();
+            let result = run_audio_check(&devices, |_, _| Ok(value)).unwrap();
             assert!(!result.measured());
             assert!(audio_check_to_save(&result, Some("full_aec")).is_none());
             assert!(audio_check_to_save(&result, None).is_none());
         }
         // A real measurement saves the user's choice, else the recommendation.
         let measured = report(12.5.into(), (-30.0).into());
-        let result = run_audio_check(Locale::EnUs, &devices, |_, _| Ok(measured)).unwrap();
+        let result = run_audio_check(&devices, |_, _| Ok(measured)).unwrap();
         assert_eq!(
             audio_check_to_save(&result, Some("full_aec")).map(|c| c.echo_handling),
             Some("full_aec".to_owned())
@@ -8344,7 +8422,7 @@ mod tests {
             "bluetooth_call_profile": false, "setup": "speakers_mic"
         });
         let mut asked = None;
-        let result = run_audio_check(Locale::EnUs, &devices, |call, timeout| {
+        let result = run_audio_check(&devices, |call, timeout| {
             asked = Some((call, timeout));
             Ok(report.clone())
         })
@@ -8360,8 +8438,11 @@ mod tests {
         assert_eq!(result.recommendation, "residue_gating");
         assert_eq!(result.delay_ms, Some(12.5));
         assert_eq!(result.setup.as_deref(), Some("speakers_mic"));
-        assert_eq!(setup_label("speakers_mic"), "Speakers and microphone");
-        assert_eq!(setup_label("future_setup"), "future_setup");
+        assert_eq!(
+            setup_label_in(Locale::EnUs, "speakers_mic"),
+            "Speakers and microphone"
+        );
+        assert_eq!(setup_label_in(Locale::EnUs, "future_setup"), "future_setup");
         // The saved choice is what the daemon looks up at record start.
         let mut config = Config::default();
         config.set_audio_check(audio_check_choice(&result, "full_aec"));
@@ -8376,7 +8457,7 @@ mod tests {
         // Devices changing mid-check void the measurement.
         let mut headphones = speakers.clone();
         headphones.output_data_source = Some("Headphones".into());
-        let error = run_audio_check(Locale::EnUs, &devices, |_, _| {
+        let error = run_audio_check(&devices, |_, _| {
             devices.set(vec![
                 FakeDeviceInfo::device("mic", DeviceTransport::BuiltIn, true, false),
                 headphones,
@@ -8384,15 +8465,18 @@ mod tests {
             Ok(report.clone())
         })
         .unwrap_err();
-        assert!(error.contains("changed"));
+        assert_eq!(error, SetupCause::Label(Key::FeedbackAgentDeviceChanged));
         // An unknown recommendation is refused rather than saved.
         let mut bogus = report.clone();
         bogus["recommendation"] = "bogus".into();
-        assert!(run_audio_check(Locale::EnUs, &devices, |_, _| Ok(bogus)).is_err());
+        assert!(run_audio_check(&devices, |_, _| Ok(bogus)).is_err());
         // Helper errors surface as-is.
         assert_eq!(
-            run_audio_check(Locale::EnUs, &devices, |_, _| Err("busy".into())).unwrap_err(),
-            "busy"
+            run_audio_check(&devices, |_, _| Err(SetupCause::Label(
+                Key::FeedbackCauseBusy
+            )))
+            .unwrap_err(),
+            SetupCause::Label(Key::FeedbackCauseBusy)
         );
     }
 
@@ -8549,8 +8633,17 @@ mod tests {
                 words.replace_all("Synthetica\n\n Kubernetes \nSynthetica\n", window, cx)
             });
         });
-        // The change event updated the count.
-        view.read_with(cx, |this, _| assert_eq!(this.words_count, 2));
+        // A language change updates the placeholder without replacing the draft.
+        cx.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.words_count, 2);
+            assert_eq!(
+                &*this.words.read(cx).value(),
+                "Synthetica\n\n Kubernetes \nSynthetica\n"
+            );
+        });
+        cx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         view.update_in(cx, |this, window, cx| {
             this.save_words(window, cx);
             assert!(this.busy);
@@ -8558,7 +8651,7 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |this, cx| {
             assert!(!this.busy);
-            assert!(matches!(this.legacy_outcome, Some(Outcome::Ok(_))));
+            assert!(matches!(this.legacy_outcome, Some(Outcome::WordsAdded(_))));
             assert!(this.words.read(cx).value().is_empty());
             assert_eq!(this.words_count, 0);
         });
@@ -8578,7 +8671,10 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |this, cx| {
-            assert!(matches!(this.legacy_outcome, Some(Outcome::Err(_))));
+            assert!(matches!(
+                this.legacy_outcome,
+                Some(Outcome::Failure(Key::SettingsSpeechWordSaveFailed, _))
+            ));
             assert_eq!(&*this.words.read(cx).value(), "Synthetica");
             assert_eq!(this.words_count, 1);
         });
@@ -8652,7 +8748,10 @@ mod tests {
             .update(cx, |this, _, _| {
                 assert!(!this.busy);
                 assert!(
-                    matches!(&this.legacy_outcome, Some(Outcome::Ok(text)) if text.starts_with("The manifest's meetings are queued")),
+                    matches!(
+                        &this.legacy_outcome,
+                        Some(Outcome::Done(Key::SetupManifestQueued))
+                    ),
                     "{:?}",
                     this.legacy_outcome
                 );
@@ -8722,8 +8821,12 @@ mod tests {
                 catalog.loaded() && catalog.error().is_none(),
                 "models not listed"
             );
-            let note =
-                hotword_note(catalog.list(), &this.state.read(cx).config().profile.asr).unwrap();
+            let note = hotword_note(
+                Locale::EnUs,
+                catalog.list(),
+                &this.state.read(cx).config().profile.asr,
+            )
+            .unwrap();
             assert_eq!(note.model, "Acorn Voice");
             assert_eq!(note.profiles, ["Clover Voice"]);
         });
@@ -9017,18 +9120,30 @@ mod tests {
     /// each step every named node has its own ID and a non-empty name.
     #[test]
     fn capture_times_speak_the_elapsed_time_and_target() {
+        use crate::ui::format::{seconds_in, spoken_seconds_in};
         assert_eq!(
-            meter_time_text(CapturePurpose::Passage, 1, 45, crate::ui::format::seconds),
+            meter_time_text(Locale::EnUs, CapturePurpose::Passage, 1, 45, seconds_in),
             "1 s of about 30 s",
         );
         assert_eq!(
             meter_time_text(
+                Locale::EnUs,
                 CapturePurpose::Passage,
                 1,
                 45,
-                crate::ui::format::spoken_seconds
+                spoken_seconds_in
             ),
             "1 second of about 30 seconds",
+        );
+        assert_eq!(
+            meter_time_text(
+                Locale::FrFr,
+                CapturePurpose::Passage,
+                1,
+                45,
+                spoken_seconds_in
+            ),
+            "1 seconde sur environ 30 secondes",
         );
     }
 
@@ -9037,7 +9152,10 @@ mod tests {
         use crate::ui::{a11y_name, spoken_log};
 
         assert_eq!(
-            a11y_name(&crate::ui::title("setup-step-title", Step::Models.title())),
+            a11y_name(&crate::ui::title(
+                "setup-step-title",
+                Step::Models.title_in(Locale::EnUs)
+            )),
             Some((
                 "setup-step-title".to_owned(),
                 Role::Heading,
@@ -9074,7 +9192,7 @@ mod tests {
                 for step in Step::ALL {
                     {
                         this.step = step;
-                        this.progress_error = Some(text.clone());
+                        this.progress_error = Some(Outcome::Err(text.clone()));
                         let (_, named) =
                             spoken_log::while_building(|| Render::render(this, window, cx));
                         let ids: BTreeSet<&str> =
@@ -9099,7 +9217,7 @@ mod tests {
                             &(
                                 "setup-step-title".to_owned(),
                                 Role::Heading,
-                                step.title().to_owned()
+                                step.title_in(Locale::EnUs).to_owned()
                             )
                         );
                         let (_, shown_role, shown) = find("setup-message");
@@ -9336,7 +9454,7 @@ mod tests {
             );
             let devices = this.recording_devices.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(
-                active_microphone(devices, None),
+                active_microphone_in(Locale::EnUs, devices, None),
                 "Microphone: Acorn microphone (system default)"
             );
         });
@@ -9419,7 +9537,7 @@ mod tests {
     fn install_agent_failure_is_shown_and_skips_start(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let outcome = run_install(cx, dir.path(), "install");
-        assert!(matches!(outcome, HelperInstall::Failed(e) if !e.is_empty()));
+        assert!(matches!(outcome, HelperInstall::Failed(e) if !e.user_text().is_empty()));
         let log = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert_eq!(log, "daemon install\naudio devices\n");
     }
@@ -9716,10 +9834,18 @@ mod tests {
             .update(cx, |this, _, cx| {
                 this.download_profile(cx);
                 assert!(!this.download(cx).read(cx).running());
-                let Some(Outcome::Err(e)) = &this.profile_notice else {
-                    panic!("no profile error: {:?}", this.profile_notice);
-                };
-                assert!(e.contains("declares no live_model"), "{e}");
+                let notice = this.profile_notice.as_ref().unwrap();
+                assert!(
+                    notice
+                        .text_in(Locale::EnUs)
+                        .contains("declares no live_model")
+                );
+                for locale in [Locale::FrFr, Locale::PtBr] {
+                    assert_eq!(
+                        notice.text_in(locale),
+                        i18n::t_in(locale, Key::SetupStepsModelsUnknown)
+                    );
+                }
             })
             .unwrap();
         cx.run_until_parked();
@@ -9970,6 +10096,17 @@ mod tests {
                 assert!(matches!(&this.identity_error, Some(IdentityError::Email(m)) if m.contains("email")));
                 assert!(this.voice_job.is_none());
                 assert!(this.passage_clip.is_some() && this.confirmation_clip.is_some());
+            })
+            .unwrap();
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |this, window, cx| {
+                assert_eq!(&*this.name.read(cx).value(), "Synthetic Me");
+                assert_eq!(&*this.emails.read(cx).value(), "not-an-email");
+                assert!(matches!(&this.identity_error, Some(IdentityError::Email(message))
+                    if *message == i18n::fmt(Key::SetupCheckEmail, &[("email", "not-an-email")], cx)));
+                assert!(this.passage_clip.is_some() && this.confirmation_clip.is_some());
                 // Fixed: the kept recordings go out with the name.
                 set(&this.emails.clone(), "me@example.org", window, cx);
                 let confirmation = this.confirmation_clip.take();
@@ -10085,7 +10222,6 @@ mod tests {
             // system default input.
             let pinned = (index % 2 == 1).then(|| format!("synthetic-usb-{index}"));
             let (clip, device) = capture_helper_sample(
-                Locale::EnUs,
                 purpose,
                 "synthetic".into(),
                 cache.path(),
@@ -10121,14 +10257,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let path = cache.path().join("unrelated.wav");
         write_private_file(&path, &wav_bytes(&[0.0], 16_000)).unwrap();
-        assert!(
-            helper_clip(
-                Locale::EnUs,
-                serde_json::json!({"path": path}),
-                cache.path()
-            )
-            .is_err()
-        );
+        assert!(helper_clip(serde_json::json!({"path": path}), cache.path()).is_err());
         assert!(path.is_file());
     }
 
@@ -10270,10 +10399,16 @@ mod tests {
                 assert_eq!(
                     lines,
                     [
-                        (true, READING_NOT_READY.to_owned()),
-                        (true, warning_text("low_level").to_owned()),
-                        (true, warning_text("short_speech").to_owned()),
-                        (false, QUIET_HINT.to_owned()),
+                        (
+                            true,
+                            i18n::t_in(Locale::EnUs, Key::SetupVoiceNotReady).to_owned()
+                        ),
+                        (true, warning_text(Locale::EnUs, "low_level").to_owned()),
+                        (true, warning_text(Locale::EnUs, "short_speech").to_owned()),
+                        (
+                            false,
+                            i18n::t_in(Locale::EnUs, Key::SetupVoiceQuietHint).to_owned()
+                        ),
                     ]
                 );
                 this.record_phrase(cx);
@@ -10299,8 +10434,11 @@ mod tests {
                 assert_eq!(
                     reading_feedback_lines(Locale::EnUs, this.reading_feedback.as_ref().unwrap()),
                     [
-                        (true, warning_text("low_level").to_owned()),
-                        (false, QUIET_HINT.to_owned()),
+                        (true, warning_text(Locale::EnUs, "low_level").to_owned()),
+                        (
+                            false,
+                            i18n::t_in(Locale::EnUs, Key::SetupVoiceQuietHint).to_owned()
+                        ),
                     ]
                 );
                 // An operational failure keeps the user on recording 1.
@@ -10317,7 +10455,9 @@ mod tests {
             .update(cx, |this, _, cx| {
                 assert_eq!(
                     this.reading_feedback,
-                    Some(ReadingFeedback::Failed("Synthetic check failure.".into()))
+                    Some(ReadingFeedback::Failed(SetupCause::Command(
+                        CliError::answered("synthetic", "synthetic check failure")
+                    )))
                 );
                 assert_eq!(this.voice_stage(), VoiceStage::Start);
                 assert!(this.passage_clip.is_none());
@@ -10445,9 +10585,7 @@ mod tests {
                 clip.clone(),
                 cancelled.clone(),
             );
-            std::thread::spawn(move || {
-                run_reading_check(Locale::EnUs, &cli, &cache, &session, clip, cancelled)
-            })
+            std::thread::spawn(move || run_reading_check(&cli, &cache, &session, clip, cancelled))
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while !ready.exists() {
@@ -10477,7 +10615,13 @@ mod tests {
         assert!(!session_dir.exists());
         // The original clip comes back; the stopped child's reply is a cancel error.
         assert_eq!(returned, clip);
-        assert_eq!(result.unwrap_err(), "It was canceled.");
+        let error = result.unwrap_err();
+        for locale in Locale::ALL {
+            assert_eq!(
+                error.text_in(locale),
+                i18n::t_in(locale, Key::FeedbackCauseCanceled)
+            );
+        }
     }
 
     fn unconfirmed_reply() -> serde_json::Value {
@@ -10535,7 +10679,7 @@ mod tests {
         // The only numbers shown are the detected speech (rounded down, so
         // it never reads as the minimum), the minimum and the retry target.
         let numbers = |u: &Unconfirmed| -> BTreeSet<String> {
-            unconfirmed_lines(u)
+            unconfirmed_lines(Locale::EnUs, u)
                 .iter()
                 .flat_map(|(_, l)| {
                     l.split(|c: char| !c.is_ascii_digit() && c != '.')
@@ -10550,13 +10694,16 @@ mod tests {
             numbers(&u),
             BTreeSet::from(["7.9".to_owned(), "8".to_owned(), target.clone()])
         );
+        assert!(unconfirmed_lines(Locale::PtBr, &u)[0].1.contains("7,9 s"));
+        assert!(
+            unconfirmed_lines(Locale::FrFr, &u)[0]
+                .1
+                .contains("7,9\u{a0}s")
+        );
         // Exactly the minimum is enough speech: never too short.
         let mut exact = short.clone();
         exact["confirmation_checks"]["speech_s"] = CONFIRM_MIN_SPEECH_S.into();
-        assert_eq!(
-            voice_outcome(&exact),
-            VoiceOutcome::Failed(MALFORMED_UNCONFIRMED.into())
-        );
+        assert_eq!(voice_outcome(&exact), VoiceOutcome::Incomplete);
         // Enough speech the model could not use: distinct, still no score.
         exact["confirmation_issue"] = "unusable".into();
         let VoiceOutcome::Unconfirmed(u) = voice_outcome(&exact) else {
@@ -10586,9 +10733,9 @@ mod tests {
             panic!("below threshold");
         };
         assert_eq!(c.score, None);
-        let summary = &unconfirmed_lines(&u)[0].1;
+        let summary = &unconfirmed_lines(Locale::EnUs, &u)[0].1;
         assert!(summary.contains("confirmation reading"), "{summary}");
-        assert_eq!(c.details(), None);
+        assert_eq!(c.details(Locale::EnUs), None);
         assert!(!summary.contains("0.00"), "{summary}");
         // Incomplete or contradictory reports offer no recovery.
         for edit in [
@@ -10608,11 +10755,7 @@ mod tests {
         ] {
             let mut v = unconfirmed_reply();
             v[edit.0] = edit.1;
-            assert_eq!(
-                voice_outcome(&v),
-                VoiceOutcome::Failed(MALFORMED_UNCONFIRMED.into()),
-                "{v}"
-            );
+            assert_eq!(voice_outcome(&v), VoiceOutcome::Incomplete, "{v}");
         }
         // Missing, invalid or contradictory detected speech, for every issue.
         for (issue, speech) in [
@@ -10635,25 +10778,21 @@ mod tests {
                 v
             };
             v["confirmation_checks"]["speech_s"] = speech;
-            assert_eq!(
-                voice_outcome(&v),
-                VoiceOutcome::Failed(MALFORMED_UNCONFIRMED.into()),
-                "{v}"
-            );
+            assert_eq!(voice_outcome(&v), VoiceOutcome::Incomplete, "{v}");
         }
         let mut missing = unconfirmed_reply();
         missing["confirmation_checks"]
             .as_object_mut()
             .unwrap()
             .remove("speech_s");
-        assert!(matches!(voice_outcome(&missing), VoiceOutcome::Failed(_)));
+        assert!(matches!(voice_outcome(&missing), VoiceOutcome::Incomplete));
         // An unusable confirmation never carries a score.
         let mut scored = exact.clone();
         scored["confirmation"] = serde_json::json!({"score": 0.5, "passed": false});
-        assert!(matches!(voice_outcome(&scored), VoiceOutcome::Failed(_)));
+        assert!(matches!(voice_outcome(&scored), VoiceOutcome::Incomplete));
         let mut boxed = short.clone();
         boxed["confirmation"] = serde_json::json!({"score": 0.5});
-        assert!(matches!(voice_outcome(&boxed), VoiceOutcome::Failed(_)));
+        assert!(matches!(voice_outcome(&boxed), VoiceOutcome::Incomplete));
         // A superseded session stays a cancellation.
         assert_eq!(
             voice_outcome(&serde_json::json!({
@@ -10670,8 +10809,10 @@ mod tests {
             panic!("committed");
         };
         assert_eq!(confirmation, None);
-        assert_eq!(enrolled_confirmation_line(None), PHRASE_SKIPPED);
-        assert!(PHRASE_SKIPPED.contains("skipped") && !PHRASE_SKIPPED.contains("matched"));
+        assert_eq!(
+            enrolled_confirmation_line(Locale::EnUs, None),
+            "The optional confirmation reading was skipped. Only the first reading was used."
+        );
     }
 
     /// A synthetic `broscribe` for `setup voice --from-file`: it checks the
@@ -11064,10 +11205,7 @@ mod tests {
                     reading: None,
                 });
                 this.voice_done(generation, Ok(unconfirmed_reply()), cx);
-                assert_eq!(
-                    this.voice_outcome,
-                    Some(VoiceOutcome::Failed(MALFORMED_UNCONFIRMED.into()))
-                );
+                assert_eq!(this.voice_outcome, Some(VoiceOutcome::Incomplete));
                 dropped(this);
                 assert_eq!(this.voice_stage(), VoiceStage::Start);
             })
@@ -11885,7 +12023,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn reading_language_radios_stay_on_one_row_at_both_text_sizes(cx: &mut TestAppContext) {
+        fn reading_language_radios_fit_without_overlap_at_both_text_sizes(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();
             let state = new_state(cx, dir.path());
             cx.update(gpui::init);
@@ -11895,31 +12033,48 @@ mod tests {
                 view.passage = Some(Ok(synthetic_passage()));
                 view
             });
-            visual.simulate_resize(gpui::size(px(640.), px(1150.)));
+            visual.simulate_resize(gpui::size(px(640.), px(1500.)));
             for rem in [16., 32.] {
-                visual.update(|window, cx| {
-                    window.set_rem_size(px(rem));
-                    let tree = draw_and_read(window, cx);
-                    assert_eq!(
-                        tree.read(tree.find("voice-language")),
-                        ("RadioGroup", "Reading language")
-                    );
-                    before(&tree, "setup-voice-language-label", "voice-language");
-                    let snapshots = gpui::base::test_support::snapshots(window);
-                    let bounds =
-                        ["English", "Português (Brasil)", "Português (Portugal)"].map(|label| {
+                for locale in Locale::ALL {
+                    visual.update(|window, cx| {
+                        i18n::apply_locale(locale, cx);
+                        window.set_rem_size(px(rem));
+                        let tree = draw_and_read(window, cx);
+                        assert_eq!(
+                            tree.read(tree.find("voice-language")),
+                            ("RadioGroup", i18n::t_in(locale, Key::SetupVoiceLanguage))
+                        );
+                        before(&tree, "setup-voice-language-label", "voice-language");
+                        let snapshots = gpui::base::test_support::snapshots(window);
+                        let bounds = [
+                            "English",
+                            "Português (Brasil)",
+                            "Português (Portugal)",
+                            "Français",
+                        ]
+                        .map(|label| {
                             snapshots
                                 .iter()
                                 .find(|node| node.label() == Some(label))
                                 .unwrap()
                                 .bounds()
                         });
-                    assert!(
-                        bounds.iter().all(|bound| bound.top() == bounds[0].top()),
-                        "{bounds:?}"
-                    );
-                    assert!(bounds[2].right() <= px(640.), "{bounds:?}");
-                });
+                        assert!(
+                            bounds.iter().all(|b| b.left() >= px(0.)
+                                && b.right() <= px(640.)
+                                && b.right() > b.left()),
+                            "{rem} {locale:?} {bounds:?}"
+                        );
+                        for pair in bounds.windows(2) {
+                            let (previous, next) = (&pair[0], &pair[1]);
+                            assert!(
+                                (next.top() == previous.top() && next.left() >= previous.right())
+                                    || next.top() >= previous.bottom(),
+                                "{rem} {locale:?} {bounds:?}"
+                            );
+                        }
+                    });
+                }
             }
         }
 
@@ -12056,23 +12211,20 @@ mod tests {
                 );
             });
             for (me, expected) in [
-                ("named", "Recognised you as Me."),
+                ("named", "Recognized you as Me."),
                 (
                     "suggested",
-                    "This test wasn't labelled as Me. Recording your voice again can help.",
+                    "This test wasn't labeled as Me. Recording your voice again can help.",
                 ),
                 (
                     "none",
-                    "This test wasn't labelled as Me. Recording your voice again can help.",
+                    "This test wasn't labeled as Me. Recording your voice again can help.",
                 ),
             ] {
                 setup.update(visual, |view, cx| {
-                    view.try_state = TryState::Done(TryResult::from_reply(
-                        Locale::EnUs,
-                        serde_json::json!({
-                            "transcript":"Synthetic test words", "me":me, "meeting_id":"m-a1b2c3",
-                        }),
-                    ));
+                    view.try_state = TryState::Done(TryResult::from_reply(serde_json::json!({
+                        "transcript":"Synthetic test words", "me":me, "meeting_id":"m-a1b2c3",
+                    })));
                     cx.notify();
                 });
                 visual.update(|window, cx| {
@@ -12097,7 +12249,6 @@ mod tests {
             );
             setup.update(visual, |view, cx| {
                 view.try_state = TryState::Done(TryResult::from_reply(
-                    Locale::EnUs,
                     serde_json::json!({"transcript":"", "me":"none"}),
                 ));
                 cx.notify();
@@ -12107,12 +12258,15 @@ mod tests {
                 assert!(
                     tree.read(tree.find("try-result"))
                         .1
-                        .starts_with("No speech was recognised.")
+                        .starts_with("No speech was recognized.")
                 );
                 assert!(tree.all("try-transcript").is_empty());
             });
             setup.update(visual, |view, cx| {
-                view.try_state = TryState::Done(Err("Synthetic failure.".into()));
+                view.try_state = TryState::Done(Err(SetupCause::Command(CliError::answered(
+                    "invalid_input",
+                    "Synthetic failure.",
+                ))));
                 cx.notify();
             });
             visual.update(|window, cx| {
@@ -12127,6 +12281,27 @@ mod tests {
                         .any(|node| node.role == "Button" && node.name.starts_with("Try again"))
                 );
             });
+            // The failed recording is retained while the app changes language.
+            setup.update(visual, |view, cx| {
+                view.run_try(
+                    Clip {
+                        samples: Vec::new(),
+                        sample_rate: 16_000,
+                        clipped: 0,
+                    },
+                    cx,
+                );
+            });
+            for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = draw_and_read(window, cx);
+                    assert_eq!(
+                        tree.read(tree.find("try-result")).1,
+                        try_failure_in(locale, i18n::t_in(locale, Key::FeedbackAgentEmpty))
+                    );
+                });
+            }
         }
 
         #[gpui::test]
@@ -12247,6 +12422,29 @@ mod tests {
                 );
                 assert!(tree.all("setup-too-loud").is_empty());
             });
+            for (locale, mic, system) in [
+                (
+                    Locale::FrFr,
+                    "Moi : enregistrement en cours, silence",
+                    "Autres : enregistrement en cours, son détecté",
+                ),
+                (
+                    Locale::PtBr,
+                    "Eu: gravando, sem som",
+                    "Outros: gravando, com som",
+                ),
+            ] {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let tree = draw_and_read(window, cx);
+                    assert_eq!(tree.read(tree.find("audio-check-me")), ("Meter", mic));
+                    assert_eq!(
+                        tree.read(tree.find("audio-check-others")),
+                        ("Meter", system)
+                    );
+                });
+            }
         }
 
         #[gpui::test]
@@ -12304,10 +12502,12 @@ mod tests {
                     policy: Some("ask".into()),
                     installed: Some(true),
                 }]));
-                view.policy_errors
-                    .insert("mock".into(), "Synthetic policy failure.".into());
+                view.policy_errors.insert(
+                    "mock".into(),
+                    Outcome::Err("Synthetic policy failure.".into()),
+                );
                 view.progress_error =
-                    Some(progress_failure(Locale::EnUs, "Synthetic write failure."));
+                    Some(Outcome::ProgressFailed("Synthetic write failure.".into()));
                 view
             });
             visual.simulate_resize(gpui::size(px(800.), px(900.)));
@@ -12419,7 +12619,7 @@ mod tests {
                 visual.run_until_parked();
                 visual.update(|window, cx| {
                     let tree = draw_and_read(window, cx);
-                    assert_eq!(tree.read(tree.find(id)).1, TEST_CANCELLED);
+                    assert_eq!(tree.read(tree.find(id)).1, "Canceled. Nothing was saved.");
                     assert!(tree.all("try-transcript").is_empty());
                     assert!(tree.all("sample-transcript").is_empty());
                 });
@@ -12622,8 +12822,8 @@ mod tests {
             );
             assert!(
                 this.progress_error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("custom-vad")),
+                    .as_ref()
+                    .is_some_and(|e| e.text_in(Locale::EnUs).contains("custom-vad")),
                 "resolution error must be surfaced: {:?}",
                 this.progress_error
             );
@@ -12635,6 +12835,61 @@ mod tests {
             !disk.setup.completed_steps.iter().any(|s| s == "models"),
             "models step must not be marked complete when profile resolution failed"
         );
+    }
+
+    #[gpui::test]
+    fn setup_confirmation_failure_follows_language_after_catalog_recovers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let confirmed = fp.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        let fail_next = fail.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.joined() != "models list" {
+                return Ok(serde_json::json!({}));
+            }
+            if fail_next.swap(false, Ordering::SeqCst) {
+                return Err(CliError::new("spawn", "/synthetic/private/tool"));
+            }
+            Ok(serde_json::json!({
+                "active_speech_profile": { "speech_profile_fingerprint": confirmed },
+                "profile_models": ["acorn"],
+                "models": [{"id":"acorn", "state":"installed", "roles":["asr"], "license_verified":true}]
+            }))
+        });
+        cx.update(gpui::init);
+        let (_view, vcx) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+        vcx.run_until_parked();
+        let downloads = state.read_with(vcx, |s, _| s.model_downloads().clone());
+        let catalog = state.read_with(vcx, |s, _| s.model_catalog().clone());
+        fail.store(true, Ordering::SeqCst);
+        downloads.update(vcx, |d, cx| {
+            assert!(d.retry_save_completion(state.clone(), fp, cx))
+        });
+        vcx.run_until_parked();
+        assert!(catalog.read_with(vcx, |c, _| c.error().is_some()));
+
+        // A separate refresh restores the installed rows without retrying the progress save.
+        vcx.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        catalog.update(vcx, |c, cx| c.refresh(cx));
+        vcx.run_until_parked();
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            vcx.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let label = tree.read(tree.find("setup-models-save-error")).1;
+                assert!(
+                    label.contains(i18n::t_in(locale, Key::FeedbackCauseToolFailed)),
+                    "{label}"
+                );
+                assert!(!label.contains("/synthetic"));
+                tree.find("setup-retry-save-models");
+            });
+        }
     }
 
     #[gpui::test]
@@ -12661,7 +12916,7 @@ mod tests {
         let downloads = state.read_with(cx, |s, _| s.model_downloads().clone());
         for expected in [false, true] {
             downloads.update(cx, |d, cx| {
-                d.completion_save_error = Some((fp.clone(), "Couldn’t save.".into()));
+                d.completion_save_error = Some((fp.clone(), Outcome::Err("Couldn’t save.".into())));
                 assert!(d.retry_save_completion(state.clone(), fp.clone(), cx));
                 assert!(!d.retry_save_completion(state.clone(), fp.clone(), cx));
             });
@@ -13014,7 +13269,8 @@ mod tests {
                 .model_downloads()
                 .clone()
                 .update(cx, |d, cx| {
-                    d.completion_save_error = Some((fp.clone(), "Couldn't write config.".into()));
+                    d.completion_save_error =
+                        Some((fp.clone(), Outcome::Err("Couldn't write config.".into())));
                     d.set_linux_ocr_status_for_test(
                         DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new(
                             "OCR",

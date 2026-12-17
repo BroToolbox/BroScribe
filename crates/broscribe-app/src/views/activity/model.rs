@@ -2149,9 +2149,13 @@ pub(super) fn rows_from(
                     Key::FeedbackGenerationActivityImportFailed,
                 ))
             } else if let Some(download) = download {
-                Some(SemanticText::Label {
-                    key: Key::FeedbackModelDownloadFailed,
-                    name: download.name.clone(),
+                let key = Key::FeedbackModelDownloadFailed;
+                Some(match &download.name {
+                    Some(name) => SemanticText::Label {
+                        key,
+                        name: name.clone(),
+                    },
+                    None => SemanticText::Static(key),
                 })
             } else if from_queue && !daemon_managed && queue_kind.is_some() {
                 job_heading(item.kind, item.state, &item.label, queue_kind)
