@@ -124,6 +124,19 @@ pub(crate) fn identity_similarity_reason(below: usize, total: usize) -> String {
     )
 }
 
+pub(crate) fn closer_person_reason_in(name: &str, score: f32, cx: &gpui::App) -> String {
+    let score = format!("{score:.2}");
+    let score = match i18n::locale(cx) {
+        i18n::Locale::EnUs => score,
+        i18n::Locale::PtBr | i18n::Locale::FrFr => score.replace('.', ","),
+    };
+    i18n::fmt(
+        Key::PeopleSectionCloser,
+        &[("name", name), ("score", &score)],
+        cx,
+    )
+}
+
 pub(crate) fn closer_person_reason(name: &str, score: f32) -> String {
     format!("Sounds closer to {name} · voice {score:.2}.")
 }

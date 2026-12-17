@@ -1948,11 +1948,21 @@ pub fn retry_line_with_id<V: 'static>(
         .gap(CONTROL_GAP)
         .child(status_line(id, StatusKind::Failed, failure.clone(), cx))
         .child(
-            button(retry_id, "Try again", true, cx, retry)
-                .debug_selector(move || selector.clone())
-                .ghost()
-                .small()
-                .accessibility_label(format!("Try again: {failure}")),
+            button(
+                retry_id,
+                crate::i18n::t(crate::i18n::Key::CommonTryAgain, cx),
+                true,
+                cx,
+                retry,
+            )
+            .debug_selector(move || selector.clone())
+            .ghost()
+            .small()
+            .accessibility_label(crate::i18n::fmt(
+                crate::i18n::Key::CommonRetryFailure,
+                &[("failure", &failure)],
+                cx,
+            )),
         )
 }
 
@@ -1977,9 +1987,6 @@ pub const FACT_LABEL_REMS: f32 = 8.;
 /// with less than the label column plus this (32 rem) available, the label
 /// sits above the value instead.
 pub const FACT_VALUE_REMS: f32 = 24.;
-
-/// What a [`fact_row`] shows (and speaks) for an empty value.
-pub const FACT_NONE: &str = "None";
 
 /// One label–value pair ("Library folder", "/ux/TEST-library"): a single
 /// `Role::Label` node named "Library folder: /ux/TEST-library", so the pair
@@ -2017,7 +2024,11 @@ fn fact(
 ) -> Stateful<Div> {
     let theme = cx.theme();
     let empty = value.trim().is_empty();
-    let shown: SharedString = if empty { FACT_NONE.into() } else { value };
+    let shown: SharedString = if empty {
+        crate::i18n::t(crate::i18n::Key::CommonEmptyValue, cx).into()
+    } else {
+        value
+    };
     // Test builds look the parts up by these; elsewhere they cost nothing.
     let selector = id.to_string();
     let value_selector = selector.clone();

@@ -206,6 +206,15 @@ struct HistoryEntry {
     list: Option<LibraryPlace>,
 }
 
+impl HistoryEntry {
+    fn people(person: Option<broscribe_core::PersonId>) -> Self {
+        Self {
+            route: Route::People { person },
+            list: None,
+        }
+    }
+}
+
 fn is_meeting_list(route: &Route) -> bool {
     matches!(route, Route::Meetings | Route::LibraryPerson { .. })
 }
@@ -1312,8 +1321,16 @@ impl MainWindow {
                 self.last_meetings_place = entry.list.clone();
             }
             if !traversing {
-                push_history(&mut self.back, entry);
-                self.forward.clear();
+                // A linked profile can already have returned to the list
+                // before the shell observes the route change.
+                if entry.route != route {
+                    remember_visit(&mut self.back, previous, entry);
+                    self.forward.clear();
+                } else if self.back.back().is_some_and(|last| last.route == route) {
+                    // The profile's Back button returned to this list. Keep
+                    // subsequent destinations just as the window's Back does.
+                    self.back.pop_back();
+                }
             }
         }
         if self.last_meetings_place.is_none() && matches!(route, Route::LibraryPerson { .. }) {
@@ -1399,6 +1416,17 @@ impl MainWindow {
                     let deps = self.deps.clone();
                     let people = cx.new(|cx| PeopleView::new(state, window, cx).embedded(deps));
                     crate::views::people::track_open_editor(&people, window, cx);
+                    self._subscriptions.push(cx.subscribe_in(
+                        &people,
+                        window,
+                        |this, _, _: &crate::views::people::OpenedFromList, window, cx| {
+                            if !this.forward.is_empty() {
+                                this.forward.clear();
+                                this.publish_menu(window, cx);
+                                cx.notify();
+                            }
+                        },
+                    ));
                     let mut pane = None;
                     self._subscriptions.push(cx.observe_in(
                         &people,
@@ -1418,11 +1446,13 @@ impl MainWindow {
                     people.update(cx, |view, cx| {
                         view.request_selection(id, true, window, cx);
                     });
-                } else if !keep_sidebar_focus
-                    && previous.is_some()
-                    && let Some(people) = &self.people
-                {
-                    people.focus_handle(cx).focus(window, cx);
+                } else if let Some(people) = &self.people {
+                    let from_profile = matches!(previous, Some(Route::People { person: Some(_) }));
+                    let restored = (traversing || from_profile)
+                        && people.update(cx, |view, cx| view.restore_history_list(window, cx));
+                    if !restored && !keep_sidebar_focus && previous.is_some() {
+                        people.focus_handle(cx).focus(window, cx);
+                    }
                 }
             }
             Route::Review | Route::Identify { .. } => {
@@ -1853,20 +1883,20 @@ impl MainWindow {
     }
 
     fn people_history_target(&self, cx: &App) -> Option<bool> {
-        (self.pane_layout == PaneLayout::Single
-            && matches!(self.shown.route, Route::People { person: None }))
-        .then_some(self.people.as_ref())
-        .flatten()
-        .and_then(|people| {
-            let people = people.read(cx);
-            people
-                .can_switch_single_pane()
-                .then(|| people.detail_is_visible(self.pane_layout))
-        })
+        matches!(self.shown.route, Route::People { person: None })
+            .then_some(self.people.as_ref())
+            .flatten()
+            .and_then(|people| {
+                let people = people.read(cx);
+                people
+                    .can_switch_single_pane()
+                    .then(|| people.detail_is_visible())
+            })
     }
 
     fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.people_history_target(cx) == Some(!forward)
+        let people_pane = self.people_history_target(cx);
+        if people_pane == Some(!forward)
             && let Some(people) = &self.people
         {
             people.update(cx, |people, cx| {
@@ -1891,7 +1921,20 @@ impl MainWindow {
             {
                 continue;
             }
-            push_history(destination, current);
+            if forward {
+                remember_visit(destination, &self.shown.route, current);
+            } else {
+                // Back past the list keeps its local Forward entry behind it.
+                if people_pane == Some(false)
+                    && let Some(id) = self
+                        .people
+                        .as_ref()
+                        .and_then(|view| view.read(cx).selected_person())
+                {
+                    push_history(destination, HistoryEntry::people(Some(id.clone())));
+                }
+                push_history(destination, current);
+            }
             let route = entry.route.clone();
             self.history_target = Some(entry);
             self.go(route, cx);
@@ -1916,18 +1959,19 @@ impl MainWindow {
     }
 
     fn history_entry(&self, route: &Route, cx: &App) -> HistoryEntry {
-        let route = if matches!(route, Route::People { .. }) {
-            Route::People {
-                person: self
-                    .people
-                    .as_ref()
-                    .and_then(|people| people.read(cx).selected_person().cloned()),
-            }
-        } else {
-            route.clone()
-        };
-        let list = is_meeting_list(&route).then(|| self.library.read(cx).place(cx));
-        HistoryEntry { route, list }
+        if matches!(route, Route::People { .. }) {
+            let person = self
+                .people
+                .as_ref()
+                .filter(|people| people.read(cx).detail_is_visible())
+                .and_then(|people| people.read(cx).selected_person().cloned());
+            return HistoryEntry::people(person);
+        }
+        let list = is_meeting_list(route).then(|| self.library.read(cx).place(cx));
+        HistoryEntry {
+            route: route.clone(),
+            list,
+        }
     }
 
     fn show_sidebar(&self, narrow: bool) -> bool {
@@ -2109,10 +2153,10 @@ impl MainWindow {
                 Route::People { .. } => {
                     if let Some(people) = &self.people {
                         let people = people.read(cx);
-                        if people.list_is_visible(self.pane_layout) {
+                        if people.list_is_visible() {
                             areas.push((2, people.focus_handle(cx), None));
                         }
-                        if people.detail_is_visible(self.pane_layout) {
+                        if people.detail_is_visible() {
                             areas.push((3, people.detail_focus().clone(), None));
                         }
                     }
@@ -2940,6 +2984,17 @@ impl MainWindow {
             .into_any_element(),
         )
     }
+}
+
+/// A profile opened inside the list shares its route. When leaving it,
+/// remember both pages in Back order. A direct link has its own route.
+fn remember_visit(back: &mut VecDeque<HistoryEntry>, route: &Route, entry: HistoryEntry) {
+    if matches!(route, Route::People { person: None })
+        && matches!(entry.route, Route::People { person: Some(_) })
+    {
+        push_history(back, HistoryEntry::people(None));
+    }
+    push_history(back, entry);
 }
 
 fn push_history(history: &mut VecDeque<HistoryEntry>, entry: HistoryEntry) {
@@ -7180,7 +7235,7 @@ mod tests {
             use broscribe_core::schema::{Meeting, Source};
 
             let mut meeting = Meeting::new(
-                MeetingId::random(),
+                MeetingId::parse(&format!("m-{n:06x}")).unwrap(),
                 Source::Import,
                 start + chrono::TimeDelta::seconds(n),
             );
@@ -8294,6 +8349,92 @@ mod tests {
         });
         assert_eq!(visual.update(review_label), "Review, count unavailable");
         assert!(visual.debug_bounds("nav-review-badge").is_none());
+    }
+
+    #[gpui::test]
+    fn people_list_and_linked_profiles_follow_window_history(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+        use broscribe_core::{PersonId, index::Index, schema::Person};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let person = Person::new(PersonId::random(), "Jo Fiction");
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            Index::open(tx.root())?.upsert_person(tx, &person)
+        })
+        .unwrap();
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1250.), px(900.)));
+        state.update(visual, |s, cx| s.navigate(Route::people(), cx));
+        visual.run_until_parked();
+        draw(visual);
+        let row = visual.debug_bounds("people-row-0").unwrap().center();
+        visual.simulate_click(row, gpui::Modifiers::none());
+        visual.run_until_parked();
+        click(visual, "person-back", Role::Button);
+
+        // Back across sections keeps both the list and the profile in order.
+        click(visual, "history-back", Role::Button);
+        click(visual, "history-forward", Role::Button);
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).list_is_visible()
+        }));
+        click(visual, "history-forward", Role::Button);
+        assert_eq!(
+            state.read_with(visual, |s, _| s.route().clone()),
+            Route::People {
+                person: Some(person.id.clone()),
+            }
+        );
+        click(visual, "person-back", Role::Button);
+
+        // A new destination replaces the local Forward entry.
+        let search = Route::Search { query: "Jo".into() };
+        state.update(visual, |s, cx| s.navigate(search.clone(), cx));
+        visual.run_until_parked();
+        click(visual, "history-back", Role::Button);
+        click(visual, "history-forward", Role::Button);
+        assert_eq!(state.read_with(visual, |s, _| s.route().clone()), search);
+
+        // A profile opened from Search must not replace the earlier list.
+        state.update(visual, |s, cx| s.open_person(person.id.clone(), cx));
+        visual.run_until_parked();
+        click(visual, "history-back", Role::Button);
+        click(visual, "history-back", Role::Button);
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).list_is_visible()
+        }));
+        click(visual, "history-forward", Role::Button);
+        assert_eq!(state.read_with(visual, |s, _| s.route().clone()), search);
+
+        // A fresh row visit supersedes Search even though the route stays People.
+        click(visual, "history-back", Role::Button);
+        assert!(main.read_with(visual, |m, cx| m.history_destination(true, cx).is_some()));
+        draw(visual);
+        visual.simulate_click(row, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            main.read_with(visual, |m, cx| m.people_history_target(cx) == Some(true)
+                && m.history_destination(true, cx).is_none())
+        );
+
+        // Leaving the local profile must keep the list just before it.
+        state.update(visual, |s, cx| s.navigate(Route::Actions, cx));
+        visual.run_until_parked();
+        click(visual, "history-back", Role::Button);
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).detail_is_visible()
+        }));
+        click(visual, "history-back", Role::Button);
+        assert_eq!(
+            state.read_with(visual, |s, _| s.route().clone()),
+            Route::people()
+        );
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).list_is_visible()
+        }));
     }
 
     #[gpui::test]
@@ -14598,7 +14739,7 @@ mod tests {
                 // Save in the inline text editor and Split line in the inline split editor.
                 "views/meeting/saved_transcript.rs" => 2,
                 // Save in the editor and Keep editing in its discard prompt.
-                "views/people/render.rs" => 2,
+                "views/people/editor.rs" => 2,
                 // Needs-you recovery (Try again / Review discard) and Unavailable worker retry.
                 "views/activity/render.rs" => 2,
                 _ => 0,
@@ -16742,8 +16883,12 @@ impl TranscriptView {\n\
                 &[".text_role(TextRole::Caption)", "tabular(div())"][..],
             ),
             (
+                include_str!("views/people/sections.rs"),
+                &["kit::meeting_row_content("][..],
+            ),
+            (
                 include_str!("views/people/render.rs"),
-                &["kit::meeting_row_content(", ".text_role(TextRole::Caption)"][..],
+                &[".text_role(TextRole::Caption)"][..],
             ),
             (
                 include_str!("views/settings/mod.rs"),

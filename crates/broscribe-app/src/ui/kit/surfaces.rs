@@ -616,6 +616,7 @@ pub fn card_header_with_caption(
             .items_center()
             .flex_wrap()
             .min_w_0()
+            .max_w_full()
             .gap(SPACE_2)
             .child(
                 header_line(title.clone(), None, cx)
@@ -626,6 +627,8 @@ pub fn card_header_with_caption(
             .when_some(caption, |line, caption| {
                 line.child(
                     crate::ui::text_line((id, "caption"), Role::Label, caption)
+                        .min_w_0()
+                        .max_w_full()
                         .text_role(TextRole::Caption)
                         .text_color(cx.theme().muted_foreground)
                         .whitespace_normal(),

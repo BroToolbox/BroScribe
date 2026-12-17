@@ -906,10 +906,11 @@ impl ReviewView {
     /// or a settled one without results, or one the user hid.
     pub fn recheck(&self, cx: &App) -> Option<ShownRecheck> {
         let state = self.state.read(cx);
-        let shown = self.recheck_status(state);
+        let locale = crate::i18n::locale(cx);
+        let shown = self.recheck_status(state, locale);
         let failure = state
             .recheck_error()
-            .map(|cause| learning::recheck_failure(cause, shown.is_some()));
+            .map(|cause| learning::recheck_failure_in(locale, cause, shown.is_some()));
         let RecheckText {
             outcome,
             lines,
@@ -928,7 +929,7 @@ impl ReviewView {
     }
 
     /// [`Self::recheck`] from the last status read alone.
-    fn recheck_status(&self, state: &AppState) -> Option<RecheckText> {
+    fn recheck_status(&self, state: &AppState, locale: crate::i18n::Locale) -> Option<RecheckText> {
         let recheck = state.recheck();
         let status = recheck.status.as_ref()?;
         if self.recheck_hidden.as_ref()
@@ -961,8 +962,14 @@ impl ReviewView {
             // here: an older settled result shown again, or a later one
             // requested elsewhere on the same job, says nothing.
             outcome: request.and_then(|r| learning::recheck_outcome(status, r)),
-            lines: learning::recheck_lines(status, focus, since, state.recheck_progress()),
-            links: learning::affected_links(recheck, since),
+            lines: learning::recheck_lines_in(
+                locale,
+                status,
+                focus,
+                since,
+                state.recheck_progress(),
+            ),
+            links: learning::affected_links_in(locale, recheck, since),
         })
     }
 

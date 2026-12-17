@@ -7,9 +7,7 @@
 //! meeting named in first. Counts and meeting titles only, never people's
 //! names. Nothing here runs the recheck or names anybody.
 
-use broscribe_core::learning::{
-    self, AffectedMeeting, LearningRequest, LearningStatus, counts_text,
-};
+use broscribe_core::learning::{self, AffectedMeeting, LearningRequest, LearningStatus};
 use broscribe_core::queue::JobState;
 use broscribe_core::{Error, Library, MeetingId, Result};
 use gpui::component::button::ButtonVariants as _;
@@ -20,6 +18,7 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::state::AppState;
 use crate::ui::kit::{self, StatusKind, button};
 use crate::ui::text_line;
@@ -50,6 +49,10 @@ impl Recheck {
 /// Reads the recheck of `model` and the titles its report links to. Reads
 /// files only, takes no lock. Call it off the main thread.
 pub fn read_recheck(lib: &Library, model: &str) -> Result<Recheck> {
+    read_recheck_in(Locale::EnUs, lib, model)
+}
+
+pub(crate) fn read_recheck_in(locale: Locale, lib: &Library, model: &str) -> Result<Recheck> {
     let status = learning::status(lib, model)?;
     let mut titles = Vec::new();
     if let Some(report) = status.as_ref().and_then(|s| s.report.as_ref()) {
@@ -59,8 +62,11 @@ pub fn read_recheck(lib: &Library, model: &str) -> Result<Recheck> {
                     m.meeting_id.clone(),
                     format!(
                         "{} ({})",
-                        meeting.title.as_deref().unwrap_or("Untitled meeting"),
-                        crate::ui::format::local_date(&meeting.started_at)
+                        meeting
+                            .title
+                            .as_deref()
+                            .unwrap_or(i18n::t_in(locale, Key::CommonUntitledMeeting)),
+                        crate::ui::format::local_date_in(locale, &meeting.started_at)
                     ),
                 )),
                 Err(Error::NotFound(_)) => {}
@@ -144,6 +150,11 @@ pub(crate) fn recheck_nodes(
 ) -> Vec<Stateful<Div>> {
     let id = |part: &str| SharedString::from(format!("{prefix}-{part}"));
     let outcome = outcome.map(|outcome| {
+        let outcome = match outcome {
+            FINISHED => i18n::t(Key::PeopleRecheckFinished, cx),
+            WAITING => i18n::t(Key::PeopleRecheckWaiting, cx),
+            other => other,
+        };
         text_line(id("outcome"), Role::Status, outcome).text_role(TextRole::Caption)
     });
     let lines = lines
@@ -175,14 +186,19 @@ pub(crate) fn render_recheck<V: 'static>(
             let state = state.clone();
             button(
                 (SharedString::from(format!("{prefix}-open")), index),
-                format!("Open meeting · {title}"),
+                i18n::fmt(Key::PeopleRecheckOpen, &[("title", &title)], cx),
                 true,
                 cx,
                 move |_, _, cx| state.update(cx, |state, cx| state.open_meeting(id.clone(), cx)),
             )
             .link()
             .small()
-            .accessibility_label(format!("Open meeting “{title}”"))
+            .max_w_full()
+            .accessibility_label(i18n::fmt(
+                Key::PeopleRecheckOpenLabel,
+                &[("title", &title)],
+                cx,
+            ))
         });
     let nodes = recheck_nodes(prefix, text.outcome, text.lines, failure, cx);
     // Counts are Labels so progress stays quiet. Only the outcome and read
@@ -190,7 +206,7 @@ pub(crate) fn render_recheck<V: 'static>(
     div()
         .id(prefix)
         .role(Role::Group)
-        .aria_label("Speaker recheck")
+        .aria_label(i18n::t(Key::PeopleRecheckTitle, cx))
         .flex()
         .flex_col()
         .gap_1()
@@ -201,7 +217,7 @@ pub(crate) fn render_recheck<V: 'static>(
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Speaker recheck"),
+                .child(i18n::t(Key::PeopleRecheckTitle, cx)),
         )
         .children(nodes.into_iter().enumerate().map(|(index, line)| {
             div()
@@ -211,20 +227,20 @@ pub(crate) fn render_recheck<V: 'static>(
                 .when(index == 0, |row| {
                     row.child(kit::glyph(phase.glyph_path(), theme.muted_foreground))
                 })
-                .child(line)
+                .child(line.min_w_0().whitespace_normal())
         }))
         .child(
             div().flex().flex_wrap().gap_2().children(links).child(
                 button(
                     SharedString::from(format!("{prefix}-hide")),
-                    "Dismiss",
+                    i18n::t(Key::CommonDismiss, cx),
                     true,
                     cx,
                     dismiss,
                 )
                 .ghost()
                 .small()
-                .accessibility_label("Dismiss the speaker recheck's result"),
+                .accessibility_label(i18n::t(Key::PeopleRecheckDismiss, cx)),
             ),
         )
 }
@@ -246,14 +262,18 @@ pub fn pending(status: &LearningStatus, since: Option<u64>) -> bool {
 /// A failed read of the speaker recheck, `cause` in words: with lines still
 /// shown (`stale_shown`), says they are its last known state.
 pub fn recheck_failure(cause: &str, stale_shown: bool) -> String {
+    recheck_failure_in(Locale::EnUs, cause, stale_shown)
+}
+
+pub(crate) fn recheck_failure_in(locale: Locale, cause: &str, stale_shown: bool) -> String {
     if stale_shown {
         crate::jobs::failure_text(
-            "Couldn't update the speaker recheck.",
+            i18n::t_in(locale, Key::PeopleRecheckUpdateFailed),
             cause,
-            "The lines above are its last known state.",
+            i18n::t_in(locale, Key::PeopleRecheckLastKnown),
         )
     } else {
-        crate::jobs::failure_text("Couldn't read the speaker recheck.", cause, "")
+        crate::jobs::failure_text(i18n::t_in(locale, Key::PeopleRecheckReadFailed), cause, "")
     }
 }
 
@@ -268,7 +288,21 @@ pub fn recheck_lines(
     since: Option<u64>,
     progress: Option<&str>,
 ) -> Vec<String> {
+    recheck_lines_in(Locale::EnUs, status, focus, since, progress)
+}
+
+pub(crate) fn recheck_lines_in(
+    locale: Locale,
+    status: &LearningStatus,
+    focus: Option<Focus<'_>>,
+    since: Option<u64>,
+    progress: Option<&str>,
+) -> Vec<String> {
     let pending = pending(status, since);
+    let report = status
+        .report
+        .as_ref()
+        .filter(|r| since.is_none_or(|g| r.generation >= g));
     let mut lines = Vec::new();
     if status.state == JobState::Failed {
         let cause = status
@@ -278,54 +312,130 @@ pub fn recheck_lines(
             .map(|error| crate::jobs::core_user_text(&error))
             .unwrap_or_default();
         lines.push(crate::jobs::failure_text(
-            "Checking other speakers stopped.",
+            i18n::t_in(locale, Key::PeopleRecheckStopped),
             &cause,
-            "Names you already saved are kept.",
+            i18n::t_in(locale, Key::PeopleRecheckSaved),
         ));
     } else if pending {
-        let mut line = "Checking other speakers".to_owned();
-        if focus.is_some_and(|f| status.source_meetings.contains(f.meeting)) {
-            line.push_str(", this meeting first");
-        }
-        match progress {
-            Some(p) => {
-                line.push_str(": ");
-                line.push_str(p);
-            }
-            None => line.push('…'),
-        }
-        lines.push(line);
+        let checking = i18n::t_in(
+            locale,
+            if focus.is_some_and(|f| status.source_meetings.contains(f.meeting)) {
+                Key::PeopleRecheckCheckingFirst
+            } else {
+                Key::PeopleRecheckChecking
+            },
+        );
+        // The worker emits an English summary. Use this generation's
+        // committed counts in other locales, never parse the message.
+        let progress = progress.and_then(|progress| match locale {
+            Locale::EnUs => Some(progress.to_owned()),
+            Locale::PtBr | Locale::FrFr => report.map(|report| {
+                i18n::plural_in(
+                    locale,
+                    PluralKey::PeopleRecheckUpdated,
+                    report.meetings.len() as u64,
+                )
+            }),
+        });
+        lines.push(match progress {
+            Some(progress) => i18n::fmt_in(
+                locale,
+                Key::PeopleRecheckProgress,
+                &[("checking", checking), ("progress", &progress)],
+            ),
+            None => format!("{checking}…"),
+        });
     }
-    let report = status
-        .report
-        .as_ref()
-        .filter(|r| since.is_none_or(|g| r.generation >= g));
     match report {
         Some(report) => {
-            lines.extend(report.result_lines(focus.map(|f| (f.meeting, f.label)), pending));
+            let first =
+                |m: &AffectedMeeting| focus.map_or(m.source, |f| f.meeting == &m.meeting_id);
+            let label = focus.map_or(i18n::t_in(locale, Key::PeopleRecheckNamedIn), |f| f.label);
+            let others = i18n::t_in(locale, Key::PeopleRecheckOthers);
+            for (here, label) in [(true, label), (false, others)] {
+                let meetings = report.meetings.iter().filter(|m| first(m) == here);
+                if let Some(counts) = counts_in(locale, meetings) {
+                    let key = if pending {
+                        Key::PeopleRecheckSoFar
+                    } else {
+                        Key::PeopleRecheckCounts
+                    };
+                    let line = i18n::fmt_in(locale, key, &[("label", label), ("counts", &counts)]);
+                    lines.push(format!("{line}."));
+                } else if !pending && !here {
+                    lines.push(i18n::t_in(locale, Key::PeopleRecheckOthersUnchanged).into());
+                } else if !pending && focus.is_some() {
+                    lines.push(i18n::fmt_in(
+                        locale,
+                        Key::PeopleRecheckUnchanged,
+                        &[("label", label)],
+                    ));
+                }
+            }
+            if !report.unreadable.is_empty() {
+                lines.push(i18n::plural_in(
+                    locale,
+                    PluralKey::PeopleRecheckUnreadable,
+                    report.unreadable.len() as u64,
+                ));
+            }
         }
         None if !pending && status.state != JobState::Failed => {
-            lines.push("Other speakers are up to date.".to_owned());
+            lines.push(i18n::t_in(locale, Key::PeopleRecheckCurrent).into());
         }
         None => {}
     }
     if !status.deferred.is_empty() {
-        lines.push(format!(
-            "{} until their other jobs finish.",
-            crate::ui::format::count(
-                status.deferred.len() as u64,
-                "meeting waits",
-                "meetings wait"
-            )
+        lines.push(i18n::plural_in(
+            locale,
+            PluralKey::PeopleRecheckDeferred,
+            status.deferred.len() as u64,
         ));
     }
     lines
+}
+
+/// Same categories and order as core's counts_text. Keep zero counts silent.
+fn counts_in<'a>(
+    locale: Locale,
+    meetings: impl IntoIterator<Item = &'a AffectedMeeting>,
+) -> Option<String> {
+    let mut totals = [0_usize; 5];
+    for m in meetings {
+        totals[0] += m.newly_named;
+        totals[1] += m.replaced;
+        totals[2] += m.demoted;
+        totals[3] += m.suggested;
+        totals[4] += m.cleared;
+    }
+    let keys = [
+        PluralKey::PeopleRecheckNamed,
+        PluralKey::PeopleRecheckReplaced,
+        PluralKey::PeopleRecheckReturned,
+        PluralKey::PeopleRecheckSuggestions,
+        PluralKey::PeopleRecheckWithdrawn,
+    ];
+    let parts: Vec<_> = keys
+        .into_iter()
+        .zip(totals)
+        .filter(|(_, count)| *count != 0)
+        .map(|(key, count)| i18n::plural_in(locale, key, count as u64))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// Links to the meetings a result changed, the ones named in first: the
 /// meeting, its title and its counts ("2 named automatically"). At most
 /// [`LINKED_MEETINGS`]; meetings without a read title are left out.
 pub fn affected_links(recheck: &Recheck, since: Option<u64>) -> Vec<(MeetingId, String)> {
+    affected_links_in(Locale::EnUs, recheck, since)
+}
+
+pub(crate) fn affected_links_in(
+    locale: Locale,
+    recheck: &Recheck,
+    since: Option<u64>,
+) -> Vec<(MeetingId, String)> {
     let Some(report) = recheck
         .status
         .as_ref()
@@ -337,8 +447,13 @@ pub fn affected_links(recheck: &Recheck, since: Option<u64>) -> Vec<(MeetingId, 
     ordered(&report.meetings)
         .filter_map(|m| {
             let title = recheck.title(&m.meeting_id)?;
-            let counts = counts_text([m])?;
-            Some((m.meeting_id.clone(), format!("{title}: {counts}")))
+            let counts = counts_in(locale, [m])?;
+            let label = i18n::fmt_in(
+                locale,
+                Key::PeopleRecheckCounts,
+                &[("label", title), ("counts", &counts)],
+            );
+            Some((m.meeting_id.clone(), label))
         })
         .take(LINKED_MEETINGS)
         .collect()
@@ -463,14 +578,32 @@ mod tests {
             affected(1, true, [1, 0, 0, 0, 0]),
             affected(2, false, [1, 1, 1, 2, 1]),
         ];
-        assert_eq!(
-            counts_text(&m).as_deref(),
-            Some(
-                "2 named automatically, 1 replaced, 1 returned to review, 2 suggestions, \
-                 1 suggestion withdrawn"
-            )
-        );
-        assert_eq!(counts_text(&[affected(3, false, [0; 5])]), None);
+        assert_eq!(counts_in(Locale::EnUs, &m), learning::counts_text(&m));
+        assert_eq!(counts_in(Locale::EnUs, &[affected(3, false, [0; 5])]), None);
+    }
+
+    #[test]
+    fn translated_recheck_uses_committed_counts_only_for_the_current_request() {
+        let s = status(2, 1, Some((2, vec![affected(1, true, [1, 0, 0, 2, 0])])));
+        for (locale, progress, suggestions) in [
+            (Locale::PtBr, "1 reunião atualizada", "2 sugestões"),
+            (Locale::FrFr, "1 réunion mise à jour", "2 suggestions"),
+        ] {
+            let lines = |generation| {
+                recheck_lines_in(locale, &s, None, Some(generation), Some("worker summary"))
+            };
+            let current = lines(2);
+            assert!(current[0].contains(progress));
+            assert!(current[1].contains(suggestions));
+            assert!(!current.join(" ").contains("worker summary"));
+            assert_eq!(
+                lines(3),
+                [format!(
+                    "{}…",
+                    i18n::t_in(locale, Key::PeopleRecheckChecking)
+                )]
+            );
+        }
     }
 
     /// Right after a naming, the previous run's counts are not presented as
