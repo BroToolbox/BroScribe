@@ -1,4 +1,6 @@
+use super::sections::voice_label;
 use super::*;
+use crate::i18n::{self, Key};
 use crate::ui::kit::DialogBody as _;
 use broscribe_core::SpeakerId;
 use broscribe_core::schema::{Meeting, RecordingState};
@@ -13,7 +15,7 @@ struct Choice {
 
 struct MeetingVoices {
     id: MeetingId,
-    title: String,
+    title: Option<String>,
     fence: ops::SpeakerFence,
     choices: Vec<Choice>,
 }
@@ -53,10 +55,7 @@ fn meeting_voices(meeting: &Meeting) -> MeetingVoices {
         .collect();
     MeetingVoices {
         id: meeting.id.clone(),
-        title: meeting
-            .title
-            .clone()
-            .unwrap_or_else(|| "Untitled meeting".into()),
+        title: meeting.title.clone(),
         fence: ops::SpeakerFence::of(meeting),
         choices,
     }
@@ -108,7 +107,7 @@ impl PeopleView {
             let dialog = dialog
                 .title(crate::ui::kit::dialog_heading(
                     "own-voice-title",
-                    "Use my voice from a meeting",
+                    i18n::t(Key::PeopleSectionOwnTitle, cx),
                 ))
                 // The design's own-voice dialog is 32 rem wide.
                 .width(window.rem_size() * 32.)
@@ -147,7 +146,11 @@ impl PeopleView {
                     Err(error) => {
                         dialog.status = Some((
                             StatusKind::Failed,
-                            failure_text("Couldn't load meetings.", &core_user_text(&error), ""),
+                            failure_text(
+                                i18n::t(Key::PeopleSectionLoadFailed, cx),
+                                &core_user_text(&error),
+                                "",
+                            ),
                         ))
                     }
                 }
@@ -177,7 +180,10 @@ impl PeopleView {
         dialog.selected = None;
         dialog.meeting_id = Some(id.clone());
         dialog.choice = None;
-        dialog.status = Some((StatusKind::Pending, "Reading voices…".into()));
+        dialog.status = Some((
+            StatusKind::Pending,
+            i18n::t(Key::PeopleSectionReading, cx).into(),
+        ));
         self.playback.stop(&self.state, cx);
         let lib = self.state.read(cx).library().clone();
         let work = cx.background_executor().spawn(async move {
@@ -203,7 +209,7 @@ impl PeopleView {
                         dialog.status = Some((
                             StatusKind::Failed,
                             failure_text(
-                                "Couldn't read this meeting.",
+                                i18n::t(Key::PeopleSectionReadFailed, cx),
                                 &core_user_text(&error),
                                 "",
                             ),
@@ -235,7 +241,10 @@ impl PeopleView {
         let (speaker, revision) = (choice.speaker, choice.revision.clone());
         let person = dialog.person.clone();
         dialog.working = true;
-        dialog.status = Some((StatusKind::Pending, "Saving your name…".into()));
+        dialog.status = Some((
+            StatusKind::Pending,
+            i18n::t(Key::PeopleSectionSaving, cx).into(),
+        ));
         self.playback.stop(&self.state, cx);
         let state = self.state.read(cx);
         let lib = state.library().clone();
@@ -255,9 +264,18 @@ impl PeopleView {
                         view.identity_undo = None;
                         view.own_voice_undo = edit.map(|edit| VoiceUndo::Ready(Box::new(edit)));
                         view.message = Some(
-                            format!(
-                                "{} in “{title}” is now Me. Checking other speakers.",
-                                crate::ui::format::voice_label(speaker)
+                            i18n::fmt(
+                                Key::PeopleSectionIdentified,
+                                &[
+                                    ("voice", &voice_label(speaker, cx)),
+                                    (
+                                        "title",
+                                        title
+                                            .as_deref()
+                                            .unwrap_or(i18n::t(Key::CommonUntitledMeeting, cx)),
+                                    ),
+                                ],
+                                cx,
                             )
                             .into(),
                         );
@@ -276,7 +294,7 @@ impl PeopleView {
                             dialog.status = Some((
                                 StatusKind::Failed,
                                 failure_text(
-                                    "Couldn't use this voice.",
+                                    i18n::t(Key::PeopleSectionVoiceFailed, cx),
                                     &core_user_text(&error),
                                     "",
                                 ),
@@ -303,7 +321,7 @@ impl PeopleView {
         let request = self.own_voice_serial;
         self.own_voice_undo = Some(VoiceUndo::Replaying(request));
         let lib = self.state.read(cx).library().clone();
-        self.message = Some("Undoing the voice identification…".into());
+        self.message = Some(i18n::t(Key::PeopleSectionUndoing, cx).into());
         self.message_kind = StatusKind::Pending;
         let work = cx.background_executor().spawn(async move {
             let result = edit.replay(&lib, false);
@@ -327,7 +345,7 @@ impl PeopleView {
                 match result {
                     Ok(()) => {
                         view.own_voice_undo = None;
-                        view.message = Some("Voice identification undone.".into());
+                        view.message = Some(i18n::t(Key::PeopleSectionUndone, cx).into());
                         view.message_kind = StatusKind::Done;
                     }
                     Err(error) => {
@@ -336,7 +354,7 @@ impl PeopleView {
                         view.own_voice_undo = Some(VoiceUndo::Ready(edit));
                         view.message = Some(
                             failure_text(
-                                "Couldn't undo the voice identification.",
+                                i18n::t(Key::PeopleSectionUndoFailed, cx),
                                 &core_user_text(&error),
                                 "",
                             )
@@ -357,12 +375,13 @@ impl PeopleView {
             return dialog;
         };
         let body = kit::stack()
+            .gap(kit::SPACE_3)
             .w_full()
             .min_w_0()
             .child(text_line(
                 "own-voice-instructions",
                 Role::Label,
-                "Pick a meeting where you spoke and listen for your voice.",
+                i18n::t(Key::PeopleSectionInstructions, cx),
             ))
             .children(voice.status.as_ref().map(|(kind, words)| {
                 kit::status_line("own-voice-status", *kind, words.clone(), cx)
@@ -371,7 +390,7 @@ impl PeopleView {
                 body.child(kit::status_line(
                     "own-voice-loading",
                     StatusKind::Pending,
-                    "Loading meetings…",
+                    i18n::t(Key::PeopleSectionLoading, cx),
                     cx,
                 ))
             })
@@ -388,7 +407,7 @@ impl PeopleView {
         let footer = kit::confirm_actions(
             button(
                 "own-voice-cancel",
-                "Cancel",
+                i18n::t(Key::CommonCancel, cx),
                 !voice.working,
                 cx,
                 |this, window, cx| {
@@ -401,7 +420,7 @@ impl PeopleView {
             kit::primary(
                 button(
                     "own-voice-use",
-                    "Use this voice",
+                    i18n::t(Key::PeopleSectionConfirmVoice, cx),
                     can_use_voice,
                     cx,
                     Self::confirm_own_voice,
@@ -431,7 +450,7 @@ impl PeopleView {
         if meetings.is_empty() {
             return muted(
                 "own-voice-no-meetings",
-                "No saved meetings are available.",
+                i18n::t(Key::PeopleSectionNoSaved, cx),
                 cx,
             )
             .into_any_element();
@@ -439,8 +458,12 @@ impl PeopleView {
         let options = meetings
             .iter()
             .map(|meeting| {
-                let title = meeting.title.as_deref().unwrap_or("Untitled meeting");
-                let date = crate::ui::format::local_date_time(&meeting.started_at);
+                let title = meeting
+                    .title
+                    .as_deref()
+                    .unwrap_or(i18n::t(Key::CommonUntitledMeeting, cx));
+                let date =
+                    crate::ui::format::local_date_time_in(i18n::locale(cx), &meeting.started_at);
                 OptionItem::new(meeting.meeting_id.to_string(), format!("{title} · {date}"))
             })
             .collect();
@@ -451,7 +474,7 @@ impl PeopleView {
             .unwrap_or_default();
         Picker::new(
             "own-voice-meeting",
-            "Meeting",
+            i18n::t(Key::PeopleSectionMeeting, cx),
             options,
             selected,
             cx,
@@ -470,7 +493,7 @@ impl PeopleView {
                 }
             },
         )
-        .clearable("Choose a meeting")
+        .clearable(i18n::t(Key::PeopleSectionChooseMeeting, cx))
         .disabled(voice.working)
         .into_any_element()
     }
@@ -481,14 +504,18 @@ impl PeopleView {
         voice: &VoiceFromMeeting,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let group = kit::ChoiceGroup::new(kit::stack(), "own-voice-options", "Which voice is you?");
+        let group = kit::ChoiceGroup::new(
+            kit::stack().gap(kit::SPACE_2),
+            "own-voice-options",
+            i18n::t(Key::PeopleSectionWhichVoice, cx),
+        );
         let separate_playback = meeting.choices.len() > 5;
         let choices = meeting
             .choices
             .iter()
             .enumerate()
             .fold(group, |group, (ix, choice)| {
-                let name = crate::ui::format::voice_label(choice.speaker);
+                let name = voice_label(choice.speaker, cx);
                 let option = kit::radio_option(
                     ("own-voice-choose", ix),
                     name,
@@ -511,16 +538,33 @@ impl PeopleView {
             });
         kit::stack()
             .w_full()
-            .when_else(meeting.choices.is_empty(), |body| {
-                body.child(muted("own-voice-none", "This meeting has no unnamed voice available to use.", cx))
-            }, |body| body.child(choices))
+            .when_else(
+                meeting.choices.is_empty(),
+                |body| {
+                    body.child(muted(
+                        "own-voice-none",
+                        i18n::t(Key::PeopleSectionNoVoices, cx),
+                        cx,
+                    ))
+                },
+                |body| body.child(choices),
+            )
             .when(separate_playback, |body| {
-                body.children(meeting.choices.iter().enumerate().map(|(ix, choice)| {
-                    self.own_voice_sample(meeting, voice, ix, choice, cx)
-                }))
+                body.children(
+                    meeting
+                        .choices
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, choice)| self.own_voice_sample(meeting, voice, ix, choice, cx)),
+                )
             })
-            .when(voice.choice.is_some(), |body| body.child(text_line("own-voice-consequences", Role::Note,
-                "Names the selected speaker Me and checks other speakers. BroScribe uses the selected voice when usable samples are available.")))
+            .when(voice.choice.is_some(), |body| {
+                body.child(text_line(
+                    "own-voice-consequences",
+                    Role::Note,
+                    i18n::t(Key::PeopleSectionConsequences, cx),
+                ))
+            })
     }
 
     fn own_voice_sample(
@@ -535,18 +579,28 @@ impl PeopleView {
         let play_key = key.clone();
         kit::stack()
             .min_w_0()
+            .gap(kit::SPACE_1)
             .children(choice.sample.clone().map(|clip| {
-                let label = if self.playback.is_playing(&key) {
-                    "Stop"
+                let label = if self.playback.is_playing(&key) || self.playback.is_pending(&key) {
+                    i18n::t(Key::PeopleSectionStop, cx)
                 } else {
-                    "Play"
+                    i18n::t(Key::PeopleSectionPlay, cx)
                 };
                 kit::design_button(
                     ("own-voice-play", ix),
-                    format!("{label} {}", crate::ui::format::voice_label(choice.speaker)),
+                    i18n::fmt(
+                        Key::PeopleSectionVoiceAction,
+                        &[
+                            ("action", label),
+                            ("voice", &voice_label(choice.speaker, cx)),
+                        ],
+                        cx,
+                    ),
                     kit::ActionStyle {
                         size: kit::ActionSize::Small,
-                        disabled_reason: voice.working.then(|| "Saving your name…".into()),
+                        disabled_reason: voice
+                            .working
+                            .then(|| i18n::t(Key::PeopleSectionSaving, cx).into()),
                         ..Default::default()
                     },
                     cx,
@@ -562,13 +616,19 @@ impl PeopleView {
                 )
             }))
             .when(!choice.quote.is_empty(), |row| {
-                row.child(muted(("own-voice-quote", ix), choice.quote.clone(), cx))
+                row.child(
+                    muted(("own-voice-quote", ix), choice.quote.clone(), cx).whitespace_normal(),
+                )
             })
             .children(self.playback.status_of(&key).map(|words| {
                 kit::status_line(
                     ("own-voice-playback", ix),
-                    StatusKind::Info,
-                    words.to_owned(),
+                    if self.playback.is_pending(&key) {
+                        StatusKind::Pending
+                    } else {
+                        StatusKind::Failed
+                    },
+                    SamplePlayback::status_text(words, cx).to_owned(),
                     cx,
                 )
             }))

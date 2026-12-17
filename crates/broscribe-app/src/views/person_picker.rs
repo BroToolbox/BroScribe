@@ -208,10 +208,30 @@ impl PeopleIndex {
     }
 }
 
+/// Contact search includes employment fields without changing the exact
+/// name and alias matches used to assign a speaker.
+pub(super) fn index_contacts(rows: Vec<PersonSummary>) -> PeopleIndex {
+    build_index(
+        rows.into_iter()
+            .map(|mut summary| {
+                let fields = [summary.company.take(), summary.role.take()];
+                let mut entry = PickerPerson::new(summary);
+                entry
+                    .keys
+                    .extend(fields.into_iter().flatten().map(|s| folded_name(&s)));
+                entry
+            })
+            .collect(),
+    )
+}
+
 /// Search keys for `people` (in `Index::list_people` order), flagging
 /// repeated display names; linear apart from the one browse-order sort.
 pub fn index_people(people: Vec<PersonSummary>) -> PeopleIndex {
-    let mut people: Vec<PickerPerson> = people.into_iter().map(PickerPerson::new).collect();
+    build_index(people.into_iter().map(PickerPerson::new).collect())
+}
+
+fn build_index(mut people: Vec<PickerPerson>) -> PeopleIndex {
     let folded: Vec<String> = people.iter().map(|p| folded_name(&p.name)).collect();
     let mut repeats: HashMap<&str, usize> = HashMap::with_capacity(folded.len());
     for name in &folded {

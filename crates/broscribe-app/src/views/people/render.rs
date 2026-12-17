@@ -1,7 +1,27 @@
 use super::*;
+use crate::i18n::PluralKey;
+use crate::ui::format::{due_in, length_in};
 use crate::ui::kit::{InSet as _, SetSize as _};
 use gpui::Div;
 use gpui::component::scroll::ScrollableElement as _;
+
+const PERSON_WIDTH: gpui::Rems = gpui::rems(45.);
+
+fn person_card(id: &'static str, cx: &App) -> gpui::Stateful<Div> {
+    kit::card(id, cx).w_full().max_w(PERSON_WIDTH).flex_none()
+}
+
+fn column(weight: f32) -> Div {
+    div().flex_basis(gpui::px(0.)).flex_grow(weight).min_w_0()
+}
+
+fn contact_name(name: &str, is_self: bool, id: &PersonId, cx: &App) -> String {
+    if is_self && name.trim().is_empty() {
+        i18n::t(Key::PeopleListMe, cx).to_owned()
+    } else {
+        person_picker::display_name(name, is_self, id)
+    }
+}
 
 impl PeopleView {
     pub(super) fn contacts_import_control(
@@ -9,13 +29,12 @@ impl PeopleView {
         empty: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        const NOTE: &str = "Imports names and email addresses from a vCard (.vcf) or CSV file. Nothing else is read.";
+        let note = i18n::t(Key::PeopleListImportHint, cx);
         let action = Button::new("people-import-contacts")
-            .label("Import contacts…")
-            .icon(gpui::assets::IconName::Import)
+            .label(i18n::t(Key::PeopleListImport, cx))
             .small()
-            .outline()
-            .tooltip(NOTE)
+            .ghost()
+            .tooltip(note)
             .tab_stop(true)
             .disabled(self.importing_contacts)
             .on_click(cx.listener(|this, _, _, cx| this.import_contacts(cx)));
@@ -27,18 +46,18 @@ impl PeopleView {
                 .items_center()
                 .gap(kit::SPACE_2)
         };
-        let controls = if empty && self.contacts_tip == Some(true) {
+        if empty && self.contacts_tip == Some(true) {
             kit::banner(
                 "people-import-contacts-note",
                 kit::StatusKind::Pending,
                 Role::Note,
-                NOTE,
+                note,
                 cx,
             )
             .child(
                 actions().child(action).child(
                     Button::new("people-import-contacts-dismiss")
-                        .label("Dismiss")
+                        .label(i18n::t(Key::CommonDismiss, cx))
                         .ghost()
                         .tab_stop(true)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -53,35 +72,31 @@ impl PeopleView {
                 .gap_1()
                 .child(
                     actions()
-                        .when(!empty, |row| row.child(self.add_button(cx)))
-                        .child(action),
+                        .child(action)
+                        .when(!empty, |row| row.child(self.add_button(cx))),
                 )
                 .when(empty, |controls| {
-                    controls.child(muted("people-import-contacts-note", NOTE, cx))
+                    controls.child(muted("people-import-contacts-note", note, cx))
                 })
+        }
+    }
+
+    fn contacts_result(
+        &self,
+        result: &Result<String, String>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (kind, text) = match result {
+            Ok(text) => (StatusKind::Done, text),
+            Err(text) => (StatusKind::Failed, text),
         };
-        controls.when_some(self.import_contacts_result.as_ref(), |el, result| {
-            el.child(match result {
-                Ok(text) => kit::status_line(
-                    "people-import-contacts-result",
-                    kit::StatusKind::Done,
-                    text.clone(),
-                    cx,
-                ),
-                Err(text) => kit::status_line(
-                    "people-import-contacts-result",
-                    kit::StatusKind::Failed,
-                    text.clone(),
-                    cx,
-                ),
-            })
-        })
+        kit::status_line("people-import-contacts-result", kind, text.clone(), cx)
     }
 
     pub(super) fn add_button(&self, cx: &Context<Self>) -> Button {
         button(
             "people-add",
-            "Add person…",
+            i18n::t(Key::PeopleListTitle, cx),
             self.editor.is_none(),
             cx,
             Self::start_add,
@@ -89,8 +104,8 @@ impl PeopleView {
         .small()
         .outline()
         .icon(gpui::assets::IconName::UserPlus)
-        .accessibility_label("Add person…")
-        .tooltip("Add person…")
+        .accessibility_label(i18n::t(Key::PeopleListTitle, cx))
+        .tooltip(i18n::t(Key::PeopleListTitle, cx))
         .track_focus(&self.add_focus)
         .debug_selector(|| "people-add".into())
     }
@@ -117,14 +132,15 @@ impl PeopleView {
 
     pub(super) fn render_list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let single = self.embedded
-            && crate::ui::PaneLayout::for_window(window) == crate::ui::PaneLayout::Single;
+        // At Large text sizes and on small windows, let each record use
+        // a second line for company and role instead of losing columns.
+        let compact = window.viewport_size().width / window.rem_size() < 58.;
         let query = self.search.read(cx).value();
         let list = div()
             .id("people-list")
             .debug_selector(|| "people-list-viewport".into())
             .role(Role::ListBox)
-            .aria_label("People")
+            .aria_label(i18n::t(Key::NavPeople, cx))
             .set_size(self.visible_rows.len())
             .track_focus(&self.focus_handle.clone().tab_index(0).tab_stop(true))
             .key_context("PeopleList")
@@ -168,7 +184,7 @@ impl PeopleView {
                             ix,
                             &this.people[this.visible_rows[ix]],
                             this.focus_handle.contains_focused(window, cx),
-                            single,
+                            compact,
                             cx,
                         )
                         .into_any_element()
@@ -178,93 +194,144 @@ impl PeopleView {
                 .pr(kit::LIST_SCROLLBAR_GUTTER),
             )
             .vertical_scrollbar(&self.list_scroll);
-        kit::stack()
-            .id("people-list-pane")
-            .debug_selector(|| "people-list-pane".into())
-            .items_stretch()
-            .gap(kit::SPACE_2)
-            .when_else(
-                single,
-                |list| list.w_full(),
-                |list| {
-                    kit::as_card(list, cx)
-                        .w(gpui::rems(LIST_WIDTH))
-                        .flex_none()
-                        .p(kit::DESK_PADDING)
-                },
+        let columns = div()
+            .id("people-columns")
+            .flex()
+            .flex_none()
+            .items_center()
+            .bg(theme.muted)
+            .border_y_1()
+            .border_color(theme.border)
+            .px(kit::SPACE_4)
+            .pr(kit::SPACE_4.to_pixels(window.rem_size()) + kit::LIST_SCROLLBAR_GUTTER)
+            .py(kit::SPACE_2)
+            .gap(kit::SPACE_3)
+            .text_role(TextRole::Caption)
+            .text_color(theme.muted_foreground)
+            .child(
+                column(1.45).child(
+                    div()
+                        .pl(gpui::rems(2.5))
+                        .child(i18n::t(Key::PeopleEditName, cx)),
+                ),
             )
-            .h_full()
+            .child(column(1.).child(i18n::t(Key::PeopleEditCompany, cx)))
+            .child(column(1.).child(i18n::t(Key::PeopleEditRole, cx)))
+            .child(column(0.9).child(i18n::t(Key::PeopleSectionVoice, cx)))
+            .child(
+                column(0.65)
+                    .text_right()
+                    .child(i18n::t(Key::NavMeetings, cx)),
+            )
+            .child(div().w(kit::SPACE_4).flex_none());
+
+        kit::desk_card("people-list-pane", cx)
+            .debug_selector(|| "people-list-pane".into())
+            .size_full()
             .overflow_hidden()
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .flex_wrap()
-                    .items_baseline()
-                    .gap(kit::SPACE_2)
-                    .when(self.embedded && !single, |line| {
-                        line.child(
-                            crate::ui::subheading("people-list-heading", "People")
-                                .aria_level(2)
+                    .items_center()
+                    .gap(kit::SPACE_3)
+                    .px(kit::SPACE_4)
+                    .py(kit::SPACE_3)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_baseline()
+                            .gap(kit::SPACE_2)
+                            .child(
+                                crate::ui::subheading(
+                                    "people-list-heading",
+                                    i18n::t(Key::NavPeople, cx),
+                                )
+                                .aria_level(if self.embedded { 2 } else { 1 })
                                 .text_role(TextRole::Subheading)
                                 .debug_selector(|| "people-list-heading".into()),
-                        )
-                    })
+                            )
+                            .child(
+                                text_line(
+                                    "people-count",
+                                    Role::Status,
+                                    i18n::plural(
+                                        PluralKey::PeopleListPeople,
+                                        self.visible_rows.len() as u64,
+                                        cx,
+                                    ),
+                                )
+                                .text_role(TextRole::Caption)
+                                .text_color(theme.muted_foreground)
+                                .debug_selector(|| "people-count".into()),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0())
                     .child(
-                        text_line(
-                            "people-count",
-                            Role::Status,
-                            count(self.visible_rows.len() as u64, "person", "people"),
-                        )
-                        .text_role(TextRole::Caption)
-                        .text_color(theme.muted_foreground)
-                        .debug_selector(|| "people-count".into()),
-                    ),
+                        div()
+                            .w(gpui::rems(15.))
+                            .id("people-query")
+                            .tooltip(kit::title_tooltip(i18n::t(Key::PeopleListHint, cx)))
+                            .max_w_full()
+                            .child(
+                                Input::new(&self.search)
+                                    .prefix(gpui::component::Icon::new(
+                                        gpui::assets::IconName::Search,
+                                    ))
+                                    .cleanable(true)
+                                    .aria_label(i18n::t(Key::PeopleListQuery, cx)),
+                            ),
+                    )
+                    .child(self.contacts_import_control(false, cx)),
             )
-            .child(
-                Input::new(&self.search)
-                    .prefix(gpui::component::Icon::new(gpui::assets::IconName::Search))
-                    .cleanable(true)
-                    .aria_label("Search people"),
-            )
-            .child(self.contacts_import_control(false, cx))
-            .when(
-                single
-                    && self
-                        .message
-                        .as_ref()
-                        .is_some_and(|message| message.copy.is_some()),
-                |pane| {
-                    pane.children(self.message_status(cx))
-                        .when(self.record_after_forget, |pane| {
-                            pane.child(self.record_voice_button("person-record-after-forget", cx))
-                        })
-                },
-            )
+            .when_some(self.import_contacts_result.as_ref(), |pane, result| {
+                pane.child(self.contacts_result(result, cx))
+            })
+            .children(self.message_status(cx))
+            .when(self.record_after_forget, |pane| {
+                pane.child(self.record_voice_button("person-record-after-forget", cx))
+            })
+            .children(self.recheck_panel(cx))
             .when_some(self.list_error.as_ref(), |pane, error| {
                 pane.child(kit::retry_line_with_id(
                     "people-list-error",
                     "people-list-retry",
-                    people_load_failure(error),
+                    localized_load_failure(error, cx),
                     cx,
                     |this, _, cx| this.reload(cx),
+                ))
+            })
+            .when(self.incomplete, |pane| {
+                pane.child(kit::status_line(
+                    "people-incomplete",
+                    StatusKind::Attention,
+                    i18n::t(Key::PeopleListIncomplete, cx),
+                    cx,
                 ))
             })
             .when(self.people.is_empty() && self.list_loading, |pane| {
                 pane.child(kit::status_line(
                     "people-list-loading",
                     StatusKind::Pending,
-                    "Loading people…",
+                    i18n::t(Key::PeopleListLoading, cx),
                     cx,
                 ))
             })
+            .when(!compact, |pane| pane.child(columns))
             .when(
                 !query.trim().is_empty() && self.visible_rows.is_empty() && !self.people.is_empty(),
                 |pane| {
-                    pane.child(text_line(
-                        "people-none",
-                        Role::Status,
-                        format!("Nobody matches “{}”.", query.trim()),
-                    ))
+                    pane.child(
+                        text_line(
+                            "people-none",
+                            Role::Status,
+                            i18n::fmt(Key::PeopleListNone, &[("query", query.trim())], cx),
+                        )
+                        .px(kit::SPACE_4)
+                        .py(kit::SPACE_3),
+                    )
                 },
             )
             // The list is one Tab stop; arrow keys move its selection.
@@ -282,96 +349,173 @@ impl PeopleView {
     ) -> impl IntoElement {
         let person = &row.summary;
         let selected = self.selected.as_ref() == Some(&person.id);
-        let name = person_picker::display_name(&person.name, person.is_self, &person.id);
-        let email = person.emails.first().map_or("No email", String::as_str);
-        let meetings = speaker_meetings(person.meetings);
-        let samples = if row.voice_samples == 0 {
-            "No voice yet".into()
+        let name = contact_name(&person.name, person.is_self, &person.id, cx);
+        let email = person
+            .emails
+            .first()
+            .map_or_else(|| i18n::t(Key::PeopleSectionNoEmail, cx), String::as_str);
+        let meetings = i18n::plural(PluralKey::PeopleListMeetings, person.meetings.into(), cx);
+        let samples = if row.enrolled {
+            i18n::t(Key::PeopleSectionEnrollment, cx).to_owned()
+        } else if row.voice_samples == 0 {
+            i18n::t(Key::PeopleListNoVoice, cx).to_owned()
         } else {
-            count(row.voice_samples as u64, "voice sample", "voice samples")
+            i18n::plural(PluralKey::ForgetSamples, row.voice_samples as u64, cx)
         };
-        let label = format!(
-            "{name}{}, {email}, {meetings}, {samples}",
-            if person.is_self { ", you" } else { "" }
-        );
+        let mut facts = vec![name.as_str()];
+        if person.is_self {
+            facts.push(i18n::t(Key::PeopleListYou, cx));
+        }
+        facts.push(email);
+        let employment: Vec<_> = [person.company.as_deref(), person.role.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        facts.extend_from_slice(&employment);
+        facts.push(if person.meetings == 0 {
+            i18n::t(Key::PeopleListNoMeetings, cx)
+        } else {
+            &meetings
+        });
+        facts.push(&samples);
+        let label = facts.join(", ");
         let id = person.id.clone();
         let menu_id = id.clone();
         let metadata = kit::row_metadata_colour(selected, cx);
-        kit::list_row(("person-row", ix), selected, focused, cx)
-            .debug_selector(move || format!("people-row-{ix}"))
-            .flex_shrink_0()
-            .role(Role::ListBoxOption)
-            .aria_label(label)
-            .aria_selected(selected)
-            .in_set(ix, self.visible_rows.len())
-            .when(selected && focused, |row| row.aria_active_descendant())
-            .items_start()
-            .gap(kit::SPACE_2)
-            .py(if compact { kit::SPACE_1 } else { kit::SPACE_2 })
-            .tooltip(kit::title_tooltip(name.clone()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.request_selection(id.clone(), true, window, cx);
-                if this.pending_selection.is_none()
-                    && (!this.single_detail
-                        || crate::ui::PaneLayout::for_window(window)
-                            != crate::ui::PaneLayout::Single)
-                {
-                    this.focus_handle.focus(window, cx);
-                }
-            }))
-            .child(div().pt(kit::SPACE_HALF).child(kit::profile_avatar(
-                if person.is_self {
-                    kit::AvatarIdentity::Me
-                } else {
-                    kit::AvatarIdentity::Person {
-                        name: &name,
-                        hue: person.hue,
-                    }
-                },
+        let voice = div()
+            .text_role(TextRole::Caption)
+            .text_color(if row.voice_samples == 0 && !selected {
+                cx.theme().warning
+            } else {
+                metadata
+            })
+            .child(samples);
+        let total = div()
+            .text_role(TextRole::Caption)
+            .text_color(metadata)
+            .child(meetings);
+        let contact = div()
+            .flex()
+            .items_center()
+            .gap(kit::SPACE_3)
+            .child(kit::contact_avatar(
+                &name,
+                person.is_self,
                 kit::AvatarSize::Md,
                 self.photos.get(&person.id),
                 cx,
-            )))
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .when(!compact, |facts| facts.gap(kit::SPACE_HALF))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(kit::SPACE_2)
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_role(TextRole::Label)
-                                    .when(selected, |line| {
-                                        line.font_weight(gpui::FontWeight::SEMIBOLD)
-                                    })
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(name),
                             )
                             .when(person.is_self, |row| {
-                                row.child(kit::badge(kit::BadgeTone::Neutral, "You", cx))
+                                row.child(kit::badge(
+                                    kit::BadgeTone::Neutral,
+                                    i18n::t(Key::PeopleListYou, cx),
+                                    cx,
+                                ))
                             }),
                     )
                     .child(
                         div()
-                            .whitespace_normal()
+                            .truncate()
                             .text_role(TextRole::Caption)
                             .text_color(metadata)
                             .child(email.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_role(TextRole::Caption)
-                            .text_color(metadata)
-                            .child(format!("{meetings} · {samples}")),
                     ),
+            );
+        let cells = if compact {
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_1)
+                .child(contact)
+                .when(!employment.is_empty(), |cells| {
+                    cells.child(
+                        div()
+                            .pl(gpui::rems(2.5))
+                            .truncate()
+                            .text_role(TextRole::Label)
+                            .child(employment.join(" · ")),
+                    )
+                })
+                .child(
+                    div()
+                        .pl(gpui::rems(2.5))
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(kit::SPACE_3)
+                        .child(voice)
+                        .child(total),
+                )
+        } else {
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(kit::SPACE_3)
+                .child(column(1.45).child(contact))
+                .child(
+                    column(1.)
+                        .truncate()
+                        .text_role(TextRole::Label)
+                        .child(person.company.clone().unwrap_or_default()),
+                )
+                .child(
+                    column(1.)
+                        .truncate()
+                        .text_role(TextRole::Label)
+                        .text_color(metadata)
+                        .child(person.role.clone().unwrap_or_default()),
+                )
+                .child(column(0.9).child(voice))
+                .child(column(0.65).text_right().child(total))
+        };
+        kit::selected_row(div().id(("person-row", ix)), selected, focused, cx)
+            .debug_selector(move || format!("people-row-{ix}"))
+            .w_full()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(kit::SPACE_3)
+            .min_h(gpui::rems(3.25))
+            .px(kit::SPACE_4)
+            .py(kit::SPACE_2)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .role(Role::ListBoxOption)
+            .aria_label(label.clone())
+            .in_set(ix, self.visible_rows.len())
+            .when(selected && focused, |row| row.aria_active_descendant())
+            .tooltip(kit::title_tooltip(label))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.request_selection(id.clone(), true, window, cx);
+            }))
+            .child(cells)
+            .child(
+                gpui::component::Icon::new(gpui::assets::IconName::ChevronRight)
+                    .small()
+                    .text_color(metadata),
             )
             .on_mouse_down(
                 gpui::MouseButton::Right,
@@ -394,38 +538,37 @@ impl PeopleView {
             .and_then(|i| self.people.get(i))
             .map(|row| &row.summary);
         let detail = self.detail.as_ref();
-        let (name, is_self, hue, email) = if let Some(detail) = detail {
-            let person = &detail.person;
-            (
-                display_name(person),
-                person.is_self,
-                person.hue(),
-                person.emails.first(),
-            )
+        let (name, is_self, email, company, role) = if let Some(detail) = detail {
+            let p = &detail.person;
+            (&p.name, p.is_self, p.emails.first(), &p.company, &p.role)
         } else {
-            let person = summary?;
-            (
-                person_picker::display_name(&person.name, person.is_self, id),
-                person.is_self,
-                person.hue,
-                person.emails.first(),
-            )
+            let p = summary?;
+            (&p.name, p.is_self, p.emails.first(), &p.company, &p.role)
         };
-        let avatar = if is_self {
-            kit::AvatarIdentity::Me
-        } else {
-            kit::AvatarIdentity::Person { name: &name, hue }
-        };
-        let mut facts = vec![email.cloned().unwrap_or_else(|| "No email".into())];
+        let name = contact_name(name, is_self, id, cx);
+        let work = [role.as_deref(), company.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut facts = vec![
+            email
+                .cloned()
+                .unwrap_or_else(|| i18n::t(Key::PeopleSectionNoEmail, cx).into()),
+        ];
         if let Some(summary) = summary {
-            facts.push(speaker_meetings(summary.meetings));
-            facts.push(format!("{} of speech", length(summary.talk_s)));
+            facts.push(i18n::plural(
+                PluralKey::PeopleListMeetings,
+                summary.meetings.into(),
+                cx,
+            ));
+            let time = length_in(i18n::locale(cx), summary.talk_s);
+            facts.push(i18n::fmt(Key::PeopleListSpeech, &[("time", &time)], cx));
         }
-        let single = self.embedded
-            && crate::ui::PaneLayout::for_window(window) == crate::ui::PaneLayout::Single;
         Some(
             div()
                 .debug_selector(|| "person-profile-header".into())
+                .max_w(PERSON_WIDTH)
                 .w_full()
                 .flex()
                 .flex_wrap()
@@ -440,13 +583,10 @@ impl PeopleView {
                         .flex_shrink(1.)
                         .flex_basis(gpui::rems(14.))
                         .min_w_0()
-                        .child(kit::profile_avatar(
-                            avatar,
-                            if single {
-                                kit::AvatarSize::Lg
-                            } else {
-                                kit::AvatarSize::Xl
-                            },
+                        .child(kit::contact_avatar(
+                            &name,
+                            is_self,
+                            kit::AvatarSize::Lg,
                             self.photos.get(id),
                             cx,
                         ))
@@ -467,11 +607,14 @@ impl PeopleView {
                                         .when(is_self, |row| {
                                             row.child(kit::badge(
                                                 kit::BadgeTone::Neutral,
-                                                "You",
+                                                i18n::t(Key::PeopleListYou, cx),
                                                 cx,
                                             ))
                                         }),
                                 )
+                                .child(div().when(!work.is_empty(), |el| {
+                                    el.text_role(TextRole::Label).child(work)
+                                }))
                                 .child(
                                     text_line("person-summary", Role::Label, facts.join(" · "))
                                         .text_role(TextRole::Caption)
@@ -490,7 +633,7 @@ impl PeopleView {
                         .child(
                             button(
                                 "person-edit",
-                                "Edit",
+                                i18n::t(Key::PeopleListEdit, cx),
                                 detail.is_some()
                                     && self.editor.is_none()
                                     && !self.forgetting_selected(),
@@ -500,7 +643,11 @@ impl PeopleView {
                             .track_focus(&self.edit_focus)
                             .icon(gpui::assets::IconName::Pencil)
                             .outline()
-                            .accessibility_label(format!("Edit {name}")),
+                            .accessibility_label(i18n::fmt(
+                                Key::PeopleListEditName,
+                                &[("name", &name)],
+                                cx,
+                            )),
                         )
                         .when(
                             detail.is_some()
@@ -515,7 +662,7 @@ impl PeopleView {
     fn person_more(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let trigger = kit::design_button(
             "person-more",
-            "More",
+            i18n::t(Key::PeopleListMore, cx),
             kit::ActionStyle {
                 after: Some(gpui::assets::IconName::ChevronDown),
                 ..Default::default()
@@ -527,7 +674,7 @@ impl PeopleView {
         self.more.render(
             "person-more-popover",
             trigger,
-            "Person actions",
+            i18n::t(Key::PeopleListOptions, cx),
             || {
                 if let Some((picker, _)) = &self.merge_picker {
                     return picker.clone().into_any_element();
@@ -537,15 +684,28 @@ impl PeopleView {
                     .child(
                         kit::text_action(
                             "person-merge",
-                            "Merge with another person…",
+                            i18n::t(Key::PeopleListMerge, cx),
                             cx,
                             Self::begin_profile_merge,
                         )
                         .track_focus(&self.more_action_focus),
                     )
+                    .child(
+                        kit::text_action(
+                            "person-more-import",
+                            i18n::t(Key::PeopleListImport, cx),
+                            cx,
+                            |this: &mut Self, window, cx| {
+                                this.more.dismiss(window, cx);
+                                this.import_contacts(cx);
+                            },
+                        )
+                        .disabled(self.importing_contacts)
+                        .tooltip(i18n::t(Key::PeopleListImportHint, cx)),
+                    )
                     .child(kit::text_action(
                         "person-more-forget-voice",
-                        "Forget voice",
+                        i18n::t(Key::PeopleSectionForgetVoice, cx),
                         cx,
                         |this: &mut Self, window, cx| {
                             this.forget_from_more(ForgetKind::Voice, window, cx)
@@ -553,7 +713,7 @@ impl PeopleView {
                     ))
                     .child(kit::text_action(
                         "person-more-forget-person",
-                        "Forget person",
+                        i18n::t(Key::PeopleSectionForgetPerson, cx),
                         cx,
                         |this: &mut Self, window, cx| {
                             this.forget_from_more(ForgetKind::Person, window, cx)
@@ -566,166 +726,252 @@ impl PeopleView {
         )
     }
 
+    fn person_actions(&self, detail: &PersonDetail, cx: &Context<Self>) -> impl IntoElement {
+        const INITIAL: usize = 5;
+        let count = detail.open_actions.as_ref().map(Vec::len);
+        let shown = if self.actions_expanded {
+            count.unwrap_or_default()
+        } else {
+            INITIAL
+        };
+        let today = chrono::Local::now().date_naive();
+        let card = person_card("person-actions", cx).child(kit::card_header(
+            "person-actions-heading",
+            i18n::t(Key::PeopleListActions, cx),
+            count,
+            [],
+            cx,
+        ));
+        let card = match &detail.open_actions {
+            None => card.child(kit::status_line(
+                "person-actions-error",
+                StatusKind::Attention,
+                i18n::t(Key::PeopleListActionsFailed, cx),
+                cx,
+            )),
+            Some(items) if items.is_empty() => card.child(muted(
+                "person-actions-empty",
+                i18n::t(Key::PeopleListNoActions, cx),
+                cx,
+            )),
+            Some(items) => card.children(items.iter().take(shown).enumerate().map(|(i, item)| {
+                let mut facts = Vec::new();
+                if let Some(day) = item.due {
+                    facts.push(due_in(i18n::locale(cx), day, today, day < today).0);
+                }
+                if let Some(title) = &item.meeting_title {
+                    facts.push(title.clone());
+                }
+                kit::stack()
+                    .gap(kit::SPACE_1)
+                    .child(text_line(
+                        ("person-action", i),
+                        Role::Label,
+                        item.text.clone(),
+                    ))
+                    .when(!facts.is_empty(), |row| {
+                        row.child(
+                            text_line(("person-action-meta", i), Role::Label, facts.join(" · "))
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                    })
+            })),
+        };
+        card.when(count.is_some_and(|n| n > INITIAL), |card| {
+            let key = if self.actions_expanded {
+                Key::PeopleListFewerActions
+            } else {
+                Key::PeopleListMoreActions
+            };
+            card.child(kit::disclosure(
+                "person-more-actions",
+                i18n::t(key, cx),
+                self.actions_expanded,
+                cx,
+                |this: &mut Self, _, cx| {
+                    this.actions_expanded = !this.actions_expanded;
+                    cx.notify();
+                },
+            ))
+        })
+        .child(kit::text_action(
+            "person-all-actions",
+            i18n::t(Key::PeopleListAllActions, cx),
+            cx,
+            |this: &mut Self, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.navigate(Route::Actions, cx))
+            },
+        ))
+    }
+
     pub(super) fn render_detail(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         if self.adding_person() {
-            let pane = kit::as_card(
-                kit::ScrollArea::from_div(kit::stack().id("person-detail")),
-                cx,
-            )
-            .track_scroll(&self.detail_scroll)
-            .track_focus(&self.detail_focus)
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .p_4()
-            .child(heading("add-person-heading", "Add person"))
-            .child(kit::focus_target(self.render_editor(cx)));
-            return pane.into_any_element();
+            return kit::ScrollArea::from_div(kit::stack().items_center().id("person-detail"))
+                .track_scroll(&self.detail_scroll)
+                .track_focus(&self.detail_focus)
+                .size_full()
+                .p(kit::SPACE_4)
+                .child(heading(
+                    "add-person-heading",
+                    i18n::t(Key::PeopleListTitle, cx),
+                ))
+                .child(
+                    person_card("person-contact-card", cx)
+                        .child(kit::focus_target(self.render_editor(cx))),
+                )
+                .into_any_element();
         }
-        let single = self.embedded
-            && crate::ui::PaneLayout::for_window(window) == crate::ui::PaneLayout::Single;
-        let pane = kit::as_card(
-            kit::ScrollArea::from_div(kit::stack().id("person-detail")),
-            cx,
-        )
-        .track_scroll(&self.detail_scroll)
-        .debug_selector(|| "person-detail-viewport".into())
-        .track_focus(&self.detail_focus)
-        .key_context("PeopleDetail")
-        .on_action(cx.listener(|this, _: &Undo, _, cx| {
-            if this.editor.is_none() && !this.identity_busy() && this.undo.is_some() {
-                this.undo_edit(cx);
-                cx.stop_propagation();
-            } else if this.editor.is_none()
-                && !this.identity_busy()
-                && matches!(
-                    &this.identity_undo,
-                    Some(IdentityUndo::Ready { person, .. }) if this.selected.as_ref() == Some(person)
-                )
-            {
-                this.undo_identity_action(cx);
-                cx.stop_propagation();
-            } else {
-                cx.propagate();
-            }
-        }))
-        .role(Role::Group)
-        .aria_label("Person details")
-        .gap(if single { kit::SPACE_2 } else { kit::SPACE_6 })
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .p(kit::DESK_PADDING)
-        .when(single, |pane| pane.p(kit::SPACE_4).py(kit::SPACE_3))
-        .when(single, |pane| {
-            pane.child(kit::design_button(
-                "person-back",
-                "Back to People",
-                kit::ActionStyle {
-                    variant: kit::ActionVariant::Ghost,
-                    size: kit::ActionSize::Small,
-                    before: Some(gpui::assets::IconName::ArrowLeft),
-                    ..Default::default()
-                },
-                cx,
-                |this: &mut Self, window, cx| {
-                    this.show_single_detail(false, window, cx);
-                },
-            ))
-        })
-        .when(!self.embedded && self.selected.is_none(), |pane| {
-            pane.child(title("people-title", "People"))
-        })
-        .children(
-            self.selected
-                .as_ref()
-                .and_then(|id| self.person_header(id, window, cx))
-                .map(kit::focus_target),
-        )
-        .children(self.message.as_ref().map(|message| {
-            let undo = self
-                .undo
-                .as_ref()
-                .filter(|undo| self.selected.as_ref() == Some(&undo.person));
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(kit::CONTROL_GAP)
-                .when(message.copy.is_some(), |row| row.w_full())
-                .children(self.message_status(cx))
-                .children(undo.map(|undo| {
-                    button(
-                        "person-undo-edit",
-                        if undo.running { "Undoing…" } else { "Undo" },
-                        !undo.running && !self.identity_busy(),
-                        cx,
-                        |this: &mut Self, _, cx| this.undo_edit(cx),
+        let pane = kit::ScrollArea::from_div(kit::stack().items_center().id("person-detail"))
+            .track_scroll(&self.detail_scroll)
+            .debug_selector(|| "person-detail-viewport".into())
+            .track_focus(&self.detail_focus)
+            .key_context("PeopleDetail")
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                if this.editor.is_none() && !this.identity_busy() && this.undo.is_some() {
+                    this.undo_edit(cx);
+                    cx.stop_propagation();
+                } else if this.editor.is_none()
+                    && !this.identity_busy()
+                    && matches!(
+                        &this.identity_undo,
+                        Some(IdentityUndo::Ready { person, .. })
+                            if this.selected.as_ref() == Some(person)
                     )
-                    .ghost()
-                    .tooltip("Undo the last edit of this person")
-                    .children(Kbd::binding_for_action_in(
-                        &Undo,
-                        &self.detail_focus,
-                        window,
-                    ))
-                }))
-                .when(
-                    matches!(self.own_voice_undo, Some(own_voice::VoiceUndo::Ready(_))),
-                    |line| {
-                        line.child(kit::text_action(
-                            "person-undo-own-voice",
-                            "Undo voice identification",
+                {
+                    this.undo_identity_action(cx);
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }));
+        let pane = pane
+            .role(Role::Group)
+            .aria_label(i18n::t(Key::PeopleListDetails, cx))
+            .gap(kit::SPACE_3)
+            .size_full()
+            .p(kit::SPACE_4);
+        let pane = pane
+            .when(self.editor.is_none(), |pane| {
+                pane.child(kit::focus_target(div().w_full().max_w(PERSON_WIDTH).child(
+                    kit::design_button(
+                        "person-back",
+                        i18n::t(Key::PeopleListBack, cx),
+                        kit::ActionStyle {
+                            variant: kit::ActionVariant::Ghost,
+                            size: kit::ActionSize::Small,
+                            before: Some(gpui::assets::IconName::ArrowLeft),
+                            ..Default::default()
+                        },
+                        cx,
+                        |this: &mut Self, window, cx| {
+                            this.show_single_detail(false, window, cx);
+                        },
+                    ),
+                )))
+            })
+            .children(
+                self.selected
+                    .as_ref()
+                    .and_then(|id| self.person_header(id, window, cx))
+                    .map(kit::focus_target),
+            );
+        let pane = pane
+            .when_some(self.import_contacts_result.as_ref(), |pane, result| {
+                pane.child(self.contacts_result(result, cx))
+            })
+            .children(self.message.as_ref().map(|message| {
+                let undo = self
+                    .undo
+                    .as_ref()
+                    .filter(|undo| self.selected.as_ref() == Some(&undo.person));
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::CONTROL_GAP)
+                    .when(message.copy.is_some(), |row| row.w_full())
+                    .children(self.message_status(cx))
+                    .children(undo.map(|undo| {
+                        button(
+                            "person-undo-edit",
+                            if undo.running {
+                                i18n::t(Key::PeopleListUndoing, cx)
+                            } else {
+                                i18n::t(Key::PeopleListUndo, cx)
+                            },
+                            !undo.running && !self.identity_busy(),
                             cx,
-                            |this: &mut Self, _, cx| this.undo_own_voice(cx),
-                        ))
-                    },
-                )
-                .when_some(
-                    match &self.identity_undo {
-                        Some(IdentityUndo::Ready { person, label, .. })
-                            if self.selected.as_ref() == Some(person) =>
-                        {
-                            Some(*label)
-                        }
-                        _ => None,
-                    },
-                    |line, label| {
-                        line.child(
-                            kit::text_action(
-                                "person-undo-identity-action",
-                                label,
-                                cx,
-                                |this: &mut Self, _, cx| this.undo_identity_action(cx),
-                            )
-                            .disabled(self.identity_busy()),
+                            |this: &mut Self, _, cx| this.undo_edit(cx),
                         )
-                    },
-                )
-                .when(self.record_after_forget, |line| {
-                    line.child(self.record_voice_button("person-record-after-forget", cx))
-                })
-        }))
-        .children(self.recheck_panel(cx))
-        .when(self.merge_blocks_selected(), |pane| {
-            pane.child(kit::status_line(
-                "person-pending-merge",
-                StatusKind::Attention,
-                "A profile merge is waiting to finish. Forget is available after it finishes.",
-                cx,
-            ))
-            .child(kit::text_action(
-                "person-resume-in-review",
-                "Open Review",
-                cx,
-                |this: &mut Self, _, cx| this.state.update(cx, |state, cx| state.open_review(cx)),
-            ))
-        });
+                        .ghost()
+                        .tooltip(i18n::t(Key::PeopleListUndoHint, cx))
+                        .children(Kbd::binding_for_action_in(
+                            &Undo,
+                            &self.detail_focus,
+                            window,
+                        ))
+                    }))
+                    .when(
+                        matches!(self.own_voice_undo, Some(own_voice::VoiceUndo::Ready(_))),
+                        |line| {
+                            line.child(kit::text_action(
+                                "person-undo-own-voice",
+                                i18n::t(Key::PeopleListUndoVoice, cx),
+                                cx,
+                                |this: &mut Self, _, cx| this.undo_own_voice(cx),
+                            ))
+                        },
+                    )
+                    .when_some(
+                        match &self.identity_undo {
+                            Some(IdentityUndo::Ready { person, label, .. })
+                                if self.selected.as_ref() == Some(person) =>
+                            {
+                                Some(*label)
+                            }
+                            _ => None,
+                        },
+                        |line, label| {
+                            line.child(
+                                kit::text_action(
+                                    "person-undo-identity-action",
+                                    label,
+                                    cx,
+                                    |this: &mut Self, _, cx| this.undo_identity_action(cx),
+                                )
+                                .disabled(self.identity_busy()),
+                            )
+                        },
+                    )
+                    .when(self.record_after_forget, |line| {
+                        line.child(self.record_voice_button("person-record-after-forget", cx))
+                    })
+            }));
+        let pane =
+            pane.children(self.recheck_panel(cx))
+                .when(self.merge_blocks_selected(), |pane| {
+                    pane.child(kit::status_line(
+                        "person-pending-merge",
+                        StatusKind::Attention,
+                        i18n::t(Key::PeopleListPendingMerge, cx),
+                        cx,
+                    ))
+                    .child(kit::text_action(
+                        "person-resume-in-review",
+                        i18n::t(Key::PeopleSectionReview, cx),
+                        cx,
+                        |this: &mut Self, _, cx| {
+                            this.state.update(cx, |state, cx| state.open_review(cx))
+                        },
+                    ))
+                });
         let Some(detail) = &self.detail else {
             let pane = if let Some(error) = &self.detail_error {
                 pane.child(kit::retry_line(
                     "person-detail-state",
-                    failure_text("Couldn't load this person.", error, ""),
+                    failure_text(i18n::t(Key::PeopleListPersonFailed, cx), error, ""),
                     cx,
                     |this, _, cx| this.load_detail(cx),
                 ))
@@ -733,68 +979,78 @@ impl PeopleView {
                 pane.child(kit::status_line(
                     "person-detail-loading",
                     StatusKind::Pending,
-                    "Loading voice samples and meetings…",
+                    i18n::t(Key::PeopleListPersonLoading, cx),
                     cx,
                 ))
-            } else if self.people.is_empty() && self.list_loading {
-                pane
             } else {
-                pane.child(kit::empty_state(
-                    "person-detail-empty-title",
-                    "No person selected",
-                    text_line(
-                        "person-detail-state",
-                        Role::Label,
-                        "Select a person to see their voice samples and meetings.",
-                    ),
-                    false,
-                    None,
-                    None,
-                    cx,
-                ))
+                pane
             };
             return pane.into_any_element();
         };
         let person = &detail.person;
-        let name = display_name(person);
-        let pane = if self.editor.is_some() {
-            pane.child(kit::focus_target(self.render_editor(cx)))
+        let name = contact_name(&person.name, person.is_self, &person.id, cx);
+        let contact = person_card("person-contact-card", cx).child(kit::card_header_with_caption(
+            "person-contact-heading",
+            i18n::t(Key::PeopleListContact, cx),
+            Some(i18n::t(Key::PeopleListContactUse, cx).into()),
+            [],
+            cx,
+        ));
+        let contact = if self.editor.is_some() {
+            contact.child(kit::focus_target(self.render_editor(cx)))
         } else {
-            pane.child(
-                kit::stack()
-                    .w_full()
-                    .gap(kit::SPACE_2)
-                    .child(fact_row(
+            contact
+                .child(fact_row(
+                    "person-emails",
+                    i18n::t(Key::PeopleEditEmails, cx),
+                    person.emails.join(", "),
+                    cx,
+                ))
+                .when_some(person.company.as_ref(), |card, value| {
+                    card.child(fact_row(
+                        "person-company",
+                        i18n::t(Key::PeopleEditCompany, cx),
+                        value.clone(),
+                        cx,
+                    ))
+                })
+                .when_some(person.role.as_ref(), |card, value| {
+                    card.child(fact_row(
+                        "person-role",
+                        i18n::t(Key::PeopleEditRole, cx),
+                        value.clone(),
+                        cx,
+                    ))
+                })
+                .when(!person.aliases.is_empty(), |card| {
+                    card.child(fact_row(
                         "person-aliases",
-                        "Other names",
+                        i18n::t(Key::PeopleEditAliases, cx),
                         person.aliases.join(", "),
                         cx,
                     ))
-                    .child(fact_row(
-                        "person-emails",
-                        "Emails",
-                        person.emails.join(", "),
-                        cx,
-                    ))
-                    .child(fact_row(
-                        "person-notes",
-                        "Notes",
-                        detail.notes.trim().to_owned(),
-                        cx,
-                    )),
-            )
+                })
+                .child(fact_row(
+                    "person-notes",
+                    i18n::t(Key::PeopleEditNotes, cx),
+                    detail.notes.trim().to_owned(),
+                    cx,
+                ))
         };
-
         let pane = pane
-            .child(self.person_voice(detail, &name, cx))
-            .child(self.person_meetings(detail, cx))
-            .child(kit::focus_target(self.render_identity_checks(detail, cx)))
+            .child(contact)
+            .child(person_card("person-voice-card", cx).child(self.person_voice(detail, &name, cx)))
+            .child(person_card("person-meetings-card", cx).child(self.person_meetings(detail, cx)))
+            .child(self.person_actions(detail, cx))
             .child(
-                kit::stack()
-                    .gap(kit::SPACE_2)
+                person_card("person-checks-card", cx)
+                    .child(kit::focus_target(self.render_identity_checks(detail, cx))),
+            )
+            .child(
+                person_card("person-directory-card", cx)
                     .child(kit::card_header(
                         "person-directory-section",
-                        "Work directory",
+                        i18n::t(Key::PeopleSectionWorkDirectory, cx),
                         None,
                         [],
                         cx,
@@ -802,1611 +1058,12 @@ impl PeopleView {
                     .child(kit::focus_target(self.directory_popover(&name, cx))),
             )
             .when(self.editor.is_none(), |pane| {
-                pane.child(kit::focus_target(self.forget_section(&name, cx)))
+                pane.child(
+                    person_card("person-forget-card", cx)
+                        .child(kit::focus_target(self.forget_section(&name, cx))),
+                )
             });
         pane.into_any_element()
-    }
-
-    fn person_voice(&self, detail: &PersonDetail, name: &str, cx: &Context<Self>) -> Div {
-        let empty = detail.samples.is_empty();
-        let outlier_count = detail
-            .samples
-            .iter()
-            .filter(|sample| sample.outlier.is_some())
-            .count();
-        let ordered_samples: Vec<&VoiceSample> = detail
-            .samples
-            .iter()
-            .filter(|sample| sample.outlier.is_some())
-            .chain(
-                detail
-                    .samples
-                    .iter()
-                    .filter(|sample| sample.outlier.is_none()),
-            )
-            .collect();
-        let section = kit::stack()
-            .w_full()
-            .gap(kit::SPACE_2)
-            .child(kit::card_header(
-                "person-samples-heading",
-                "Voice",
-                (!empty).then_some(detail.samples.len()),
-                [],
-                cx,
-            ));
-        let section = if empty {
-            let words = if detail.person.is_self {
-                "No voice samples yet. Record your voice to help BroScribe recognise you.".into()
-            } else {
-                format!(
-                    "No voice samples yet. BroScribe learns {name}’s voice when you name them in a meeting."
-                )
-            };
-            section.child(
-                text_line("person-samples-none", Role::Label, words)
-                    .debug_selector(|| "person-voice-status".into()),
-            )
-        } else {
-            let confirmed = detail
-                .samples
-                .iter()
-                .any(|sample| sample.strength == Strength::Confirmed);
-            section
-                .child(
-                    text_line(
-                        "person-voice-status",
-                        Role::Label,
-                        if confirmed {
-                            "Has confirmed voice samples"
-                        } else {
-                            "Has unconfirmed voice samples"
-                        },
-                    )
-                    .debug_selector(|| "person-voice-status".into()),
-                )
-                .when(outlier_count > 0, |section| {
-                    section.child(kit::status_line(
-                        "person-voice-outliers",
-                        StatusKind::Attention,
-                        format!(
-                            "{} from this person’s other recordings.",
-                            count(
-                                outlier_count as u64,
-                                "voice sample sounds different",
-                                "voice samples sound different",
-                            )
-                        ),
-                        cx,
-                    ))
-                })
-        };
-        section
-            .when(detail.person.is_self, |section| {
-                section.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(kit::SPACE_2)
-                        .when(!self.record_after_forget, |actions| {
-                            actions.child(kit::focus_target(
-                                self.record_voice_button("person-record-voice", cx),
-                            ))
-                        })
-                        .child(kit::focus_target(
-                            kit::design_button(
-                                "person-use-own-voice",
-                                "Use my voice from a meeting…",
-                                Default::default(),
-                                cx,
-                                Self::open_own_voice,
-                            )
-                            .track_focus(&self.own_voice_focus),
-                        )),
-                )
-            })
-            .when(!empty, |section| {
-                section
-                    .child(
-                        kit::as_inset(div(), cx)
-                            .id("voice-samples")
-                            .w_full()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .role(Role::List)
-                            .aria_label("Voice samples")
-                            .flex()
-                            .flex_col()
-                            .children(
-                                ordered_samples
-                                    .into_iter()
-                                    .take(if self.samples_expanded {
-                                        usize::MAX
-                                    } else {
-                                        PERSON_SAMPLES_SHOWN
-                                    })
-                                    .enumerate()
-                                    .map(|(ix, sample)| {
-                                        kit::focus_target(self.sample_row(
-                                            ix,
-                                            &detail.person.id,
-                                            sample,
-                                            cx,
-                                        ))
-                                    }),
-                            ),
-                    )
-                    .when(detail.samples.len() > PERSON_SAMPLES_SHOWN, |pane| {
-                        let words = if self.samples_expanded {
-                            "Show fewer samples".into()
-                        } else {
-                            format!("Show all {} samples", detail.samples.len())
-                        };
-                        pane.child(kit::focus_target(kit::text_action(
-                            "person-more-samples",
-                            words,
-                            cx,
-                            |this: &mut Self, _, cx| {
-                                if this.samples_expanded {
-                                    this.playback.stop(&this.state, cx);
-                                }
-                                this.samples_expanded = !this.samples_expanded;
-                                cx.notify();
-                            },
-                        )))
-                    })
-            })
-    }
-
-    fn person_meetings(&self, detail: &PersonDetail, cx: &Context<Self>) -> Div {
-        let section = kit::stack()
-            .w_full()
-            .gap(kit::SPACE_2)
-            .child(kit::card_header(
-                "person-meetings-heading",
-                "Meetings",
-                (!detail.meetings.is_empty()).then_some(detail.meetings.len()),
-                [],
-                cx,
-            ));
-        if detail.meetings.is_empty() {
-            section.child(muted(
-                "person-meetings-none",
-                "No meetings to show yet.",
-                cx,
-            ))
-        } else {
-            let id = detail.person.id.clone();
-            section
-                .child(
-                    kit::as_inset(div(), cx)
-                        .id("person-meetings")
-                        .role(Role::List)
-                        .aria_label("Meetings")
-                        .w_full()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .flex()
-                        .flex_col()
-                        .children(
-                            detail
-                                .meetings
-                                .iter()
-                                .take(PERSON_MEETINGS_SHOWN)
-                                .enumerate()
-                                .map(|(ix, meeting)| {
-                                    kit::focus_target(self.person_meeting_row(ix, meeting, cx))
-                                }),
-                        ),
-                )
-                .when(detail.meetings.len() > PERSON_MEETINGS_SHOWN, |pane| {
-                    pane.child(kit::focus_target(
-                        button(
-                            "person-meetings-all",
-                            format!("Show all {} meetings", detail.meetings.len()),
-                            true,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.state.update(cx, |state, cx| {
-                                    state.navigate(Route::LibraryPerson { person: id.clone() }, cx)
-                                });
-                            },
-                        )
-                        .link()
-                        .debug_selector(|| "person-meetings-all".into()),
-                    ))
-                })
-        }
-    }
-
-    fn person_meeting_row(
-        &self,
-        ix: usize,
-        meeting: &MeetingHit,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let title = meeting.title.as_deref().unwrap_or("Untitled meeting");
-        let date = crate::ui::format::local_date_time(&meeting.started_at);
-        let duration = length(meeting.duration_s);
-        let id = meeting.meeting_id.clone();
-        let row = kit::MeetingRow {
-            title,
-            facts: &[&date, &duration],
-            flag: None,
-            people: &[],
-            selected: false,
-            list_focused: false,
-        };
-        let theme = cx.theme();
-        let (hover, active) = (theme.list_hover, theme.list_active);
-        div()
-            .id(("person-meeting", ix))
-            .role(Role::ListItem)
-            .when(ix > 0, |row| row.border_t_1().border_color(theme.border))
-            .child(kit::focus_target(
-                kit::focus_ring(
-                    &self.meeting_focus[ix],
-                    gpui::base::Button::new(("person-meeting-open", ix))
-                        .accessibility_label(format!(
-                            "Open {title}, {}, {}",
-                            crate::ui::format::spoken_date_time(&meeting.started_at),
-                            spoken_length(meeting.duration_s)
-                        ))
-                        .track_focus(&self.meeting_focus[ix])
-                        .w_full()
-                        .min_w_0()
-                        .rounded(kit::RADIUS_CONTROL)
-                        .hover(move |style| style.bg(hover))
-                        .active(move |style| style.bg(active))
-                        // GPUI translates plain Enter and Space into clicks.
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state
-                                .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
-                            cx.stop_propagation();
-                        }))
-                        .child(kit::meeting_row_content(
-                            &row,
-                            kit::MeetingRowLayout::Flexible,
-                            cx,
-                        )),
-                )
-                .rounded(kit::RADIUS_CONTROL),
-            ))
-    }
-
-    pub(super) fn render_identity_checks(
-        &self,
-        detail: &PersonDetail,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let checks = detail.identity_checks.as_ref();
-        let ok_checks = checks.and_then(|result| result.as_ref().ok());
-        let standalone_outliers: usize = ok_checks
-            .map(|checks| {
-                checks
-                    .groups
-                    .iter()
-                    .map(|group| group.sample_outlier_indices.len())
-                    .sum()
-            })
-            .unwrap_or(0);
-        let has_actionable =
-            ok_checks.is_some_and(|checks| !checks.alerts.is_empty() || standalone_outliers > 0);
-        let kept_list = ok_checks
-            .map(|checks| checks.kept.as_slice())
-            .unwrap_or(&[]);
-        let kept_samples = ok_checks
-            .map(|checks| checks.kept_sample_outliers.as_slice())
-            .unwrap_or(&[]);
-        let kept_count = kept_list.len() + kept_samples.len();
-        let message = match checks {
-            _ if self.detail_loading => "Checking confirmed identifications…".into(),
-            Some(Ok(checks)) if !checks.alerts.is_empty() && standalone_outliers > 0 => format!(
-                "{} and {}",
-                count(
-                    checks.alerts.len() as u64,
-                    "confirmed name",
-                    "confirmed names",
-                ),
-                count(
-                    standalone_outliers as u64,
-                    "voice sample to check",
-                    "voice samples to check",
-                )
-            ),
-            Some(Ok(checks)) if !checks.alerts.is_empty() => count(
-                checks.alerts.len() as u64,
-                "confirmed name to check",
-                "confirmed names to check",
-            ),
-            Some(Ok(_)) if standalone_outliers > 0 => count(
-                standalone_outliers as u64,
-                "voice sample to check",
-                "voice samples to check",
-            ),
-            Some(Ok(checks)) if checks.compared > 0 => {
-                "No mismatches found in the voices checked.".into()
-            }
-            Some(Ok(_)) => {
-                "No confirmed identifications had enough speech and reference recordings to compare."
-                    .into()
-            }
-            Some(Err(error)) => {
-                failure_text("Couldn't check confirmed identifications.", error, "")
-            }
-            None => String::new(),
-        };
-        let can_mutate =
-            !self.identity_busy() && !self.forgetting_selected() && !self.merge_blocks_selected();
-        let person_id = detail.person.id.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(heading("person-identification-heading", "Identifications"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        button(
-                            "person-recheck-identifications",
-                            "Recheck identifications",
-                            !self.detail_loading,
-                            cx,
-                            |this: &mut Self, _, cx| this.load_detail(cx),
-                        )
-                        .outline(),
-                    )
-                    .when(has_actionable, |el| {
-                        el.child(
-                            button(
-                                "person-open-identification-review",
-                                "Open Review",
-                                true,
-                                cx,
-                                |this: &mut Self, _, cx| {
-                                    this.playback.stop(&this.state, cx);
-                                    this.state.update(cx, |state, cx| state.open_review(cx));
-                                },
-                            )
-                            .link(),
-                        )
-                    }),
-            )
-            .children((!message.is_empty()).then(|| {
-                kit::status_line(
-                    "person-identity-checks-status",
-                    if self.detail_loading {
-                        StatusKind::Pending
-                    } else if checks.is_some_and(|checks| checks.is_err()) {
-                        StatusKind::Failed
-                    } else {
-                        StatusKind::Info
-                    },
-                    message,
-                    cx,
-                )
-            }))
-            .children(
-                ok_checks
-                    .filter(|checks| checks.unreadable_meetings > 0)
-                    .map(|checks| {
-                        muted(
-                            "person-identity-checks-incomplete",
-                            count(
-                                checks.unreadable_meetings as u64,
-                                "meeting could not be checked",
-                                "meetings could not be checked",
-                            ),
-                            cx,
-                        )
-                    }),
-            )
-            .children(
-                ok_checks
-                    .filter(|checks| checks.unreadable_profiles > 0)
-                    .map(|checks| {
-                        muted(
-                            "person-identity-checks-incomplete-profiles",
-                            count(
-                                checks.unreadable_profiles as u64,
-                                "profile could not be checked",
-                                "profiles could not be checked",
-                            ),
-                            cx,
-                        )
-                    }),
-            )
-            .when(kept_count > 0, |section| {
-                let open = self.show_kept_checks;
-                let toggle_label = if open {
-                    format!("Hide kept identifications ({kept_count})")
-                } else {
-                    format!("Show kept identifications ({kept_count})")
-                };
-                let reopen_all_person = person_id.clone();
-                section
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                kit::disclosure(
-                                    "person-kept-identifications-toggle",
-                                    toggle_label.clone(),
-                                    open,
-                                    cx,
-                                    |this: &mut Self, _, cx| {
-                                        this.playback.stop(&this.state, cx);
-                                        this.show_kept_checks = !this.show_kept_checks;
-                                        cx.notify();
-                                    },
-                                )
-                                .accessibility_label(toggle_label),
-                            )
-                            .when(kept_count > 1, |row| {
-                                row.child(
-                                    button(
-                                        "person-kept-identifications-reopen-all",
-                                        "Reopen all",
-                                        can_mutate,
-                                        cx,
-                                        move |this: &mut Self, _, cx| {
-                                            this.reopen_kept_check(
-                                                reopen_all_person.clone(),
-                                                None,
-                                                None,
-                                                cx,
-                                            );
-                                        },
-                                    )
-                                    .ghost()
-                                    .small(),
-                                )
-                            }),
-                    )
-                    .when(open, |section| {
-                        let base_offset = kept_list.len();
-                        section.child(
-                            kit::as_inset(div(), cx)
-                                .id("person-kept-identifications-list")
-                                .w_full()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .role(Role::List)
-                                .aria_label("Kept identifications")
-                                .flex()
-                                .flex_col()
-                                .children(kept_list.iter().enumerate().map(|(ix, kept)| {
-                                    self.kept_identification_row(ix, kept, can_mutate, cx)
-                                }))
-                                .children(kept_samples.iter().enumerate().map(|(ix, kept)| {
-                                    self.kept_sample_row(base_offset + ix, kept, can_mutate, cx)
-                                })),
-                        )
-                    })
-            })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn kept_clip_button(
-        &self,
-        key: SharedString,
-        btn_id: SharedString,
-        status_id: SharedString,
-        action_label: &'static str,
-        row_label: &str,
-        clip: Clip,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        use gpui::assets::IconName;
-        let status = self.playback.status_of(&key);
-        let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
-        let playing = self.playback.is_playing(&key) || pending;
-        let (btn_label, icon) = if playing {
-            ("Stop", IconName::Square)
-        } else {
-            (action_label, IconName::Play)
-        };
-        let aria = format!("{btn_label}: {row_label}");
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                button(
-                    btn_id,
-                    btn_label,
-                    true,
-                    cx,
-                    move |this: &mut Self, _, cx| {
-                        let state = this.state.clone();
-                        this.playback
-                            .toggle(key.clone(), clip.clone(), &state, cx, playback_of);
-                    },
-                )
-                .icon(icon)
-                .ghost()
-                .small()
-                .accessibility_label(aria),
-            )
-            .children(status.map(|words| {
-                kit::status_line(
-                    status_id,
-                    if pending {
-                        StatusKind::Pending
-                    } else {
-                        StatusKind::Failed
-                    },
-                    words.to_owned(),
-                    cx,
-                )
-            }))
-    }
-
-    fn kept_identification_row(
-        &self,
-        ix: usize,
-        kept: &ops::IdentityAlert,
-        can_mutate: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let decision = &kept.decision;
-        let meeting_title = kept.meeting_title.as_deref().unwrap_or("Untitled meeting");
-        let speaker_label = crate::ui::format::voice_label(decision.speaker_id);
-        let label = format!("{speaker_label} · {meeting_title}");
-        let reason = crate::ui::format::identity_similarity_reason(
-            kept.recordings_below_floor,
-            kept.reference_recordings,
-        );
-        let closer_line = kept.closer_person.as_ref().map(|closer| {
-            crate::ui::format::closer_person_reason(&closer.person_name, closer.score)
-        });
-        let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
-            self.kept_clip_button(
-                format!(
-                    "kept-{}-{}-{}-{}",
-                    decision.meeting_id, decision.speaker_id, suffix, ix
-                )
-                .into(),
-                format!("person-kept-{suffix}-{ix}").into(),
-                format!("person-kept-{suffix}-status-{ix}").into(),
-                action_label,
-                &label,
-                clip,
-                cx,
-            )
-        };
-        let person_id = decision.person_id.clone();
-        let meeting_id = decision.meeting_id.clone();
-        let open_meeting_id = decision.meeting_id.clone();
-        let speaker_id = decision.speaker_id;
-        div()
-            .id(("person-kept-row", ix))
-            .role(Role::ListItem)
-            .when(ix > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
-            .p(kit::SPACE_2)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(text_line(
-                ("person-kept-label", ix),
-                Role::Label,
-                label.clone(),
-            ))
-            .child(muted(("person-kept-reason", ix), reason, cx))
-            .children(closer_line.map(|line| muted(("person-kept-closer", ix), line, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(
-                        kept.occurrence_sample
-                            .as_ref()
-                            .and_then(|src| clip_of(&decision.person_id, src))
-                            .map(|clip| play_clip("occurrence", "Play meeting voice", clip)),
-                    )
-                    .children(
-                        kept.reference_clip
-                            .clone()
-                            .or_else(|| clip_of(&decision.person_id, &kept.reference_sample))
-                            .map(|clip| play_clip("reference", "Play comparison voice", clip)),
-                    )
-                    .child(
-                        button(
-                            ("person-kept-reopen", ix),
-                            "Reopen check",
-                            can_mutate,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.reopen_kept_check(
-                                    person_id.clone(),
-                                    Some(meeting_id.clone()),
-                                    Some(speaker_id),
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .small()
-                        .accessibility_label(format!("Reopen check for {label}")),
-                    )
-                    .child(
-                        button(
-                            ("person-kept-meeting", ix),
-                            "Open meeting",
-                            true,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.playback.stop(&this.state, cx);
-                                this.state.update(cx, |state, cx| {
-                                    state.open_meeting(open_meeting_id.clone(), cx)
-                                });
-                            },
-                        )
-                        .link()
-                        .small()
-                        .accessibility_label(format!("Open meeting for {label}")),
-                    ),
-            )
-    }
-
-    fn kept_sample_row(
-        &self,
-        ix: usize,
-        kept: &ops::SampleOutlier,
-        can_mutate: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let label = crate::views::review::identity_checks::outlier_sample_label(kept);
-        let reason = crate::ui::format::identity_similarity_reason(
-            kept.recordings_below_floor,
-            kept.reference_recordings,
-        );
-        let closer_line = kept.closer_person.as_ref().map(|closer| {
-            crate::ui::format::closer_person_reason(&closer.person_name, closer.score)
-        });
-        let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
-            self.kept_clip_button(
-                format!("kept-sample-{}-{suffix}-{ix}", kept.sample_id).into(),
-                format!("person-kept-sample-{suffix}-{ix}").into(),
-                format!("person-kept-sample-{suffix}-status-{ix}").into(),
-                action_label,
-                &label,
-                clip,
-                cx,
-            )
-        };
-        let person_id = kept.person_id.clone();
-        let sample_id = kept.sample_id.clone();
-        let open_meeting_id = kept.source.meeting_id.clone();
-        div()
-            .id(("person-kept-row", ix))
-            .role(Role::ListItem)
-            .when(ix > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
-            .p(kit::SPACE_2)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(text_line(
-                ("person-kept-label", ix),
-                Role::Label,
-                label.clone(),
-            ))
-            .child(muted(("person-kept-reason", ix), reason, cx))
-            .children(closer_line.map(|line| muted(("person-kept-closer", ix), line, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(
-                        kept.source_clip
-                            .clone()
-                            .or_else(|| clip_of(&kept.person_id, &kept.source))
-                            .map(|clip| play_clip("sample", "Play sample", clip)),
-                    )
-                    .children(
-                        kept.reference_clip
-                            .clone()
-                            .or_else(|| clip_of(&kept.person_id, &kept.reference_sample))
-                            .map(|clip| play_clip("reference", "Play comparison voice", clip)),
-                    )
-                    .child(
-                        button(
-                            ("person-kept-reopen", ix),
-                            "Reopen check",
-                            can_mutate,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.reopen_sample_outlier(
-                                    person_id.clone(),
-                                    sample_id.clone(),
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .small()
-                        .accessibility_label(format!("Reopen check: {label}")),
-                    )
-                    .children(open_meeting_id.map(|meeting_id| {
-                        button(
-                            ("person-kept-meeting", ix),
-                            "Open meeting",
-                            true,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.playback.stop(&this.state, cx);
-                                this.state.update(cx, |state, cx| {
-                                    state.open_meeting(meeting_id.clone(), cx)
-                                });
-                            },
-                        )
-                        .link()
-                        .small()
-                        .accessibility_label(format!("Open meeting for {label}"))
-                    })),
-            )
-    }
-
-    pub(super) fn recheck_panel(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        use crate::learning::{self, RecheckText};
-        let request = self.forget_recheck.as_ref()?;
-        let state = self.state.read(cx);
-        let recheck = state.recheck();
-        let current = recheck
-            .status
-            .as_ref()
-            .filter(|status| status.job_id == request.job_id);
-        let since = Some(request.generation);
-        let failure = state
-            .recheck_error()
-            .map(|error| learning::recheck_failure(error, current.is_some()));
-        let text = if let Some(status) = current {
-            RecheckText {
-                outcome: learning::recheck_outcome(status, request),
-                lines: learning::recheck_lines(
-                    status,
-                    None,
-                    since,
-                    state
-                        .jobs()
-                        .active
-                        .iter()
-                        .find(|job| job.job_id == request.job_id.as_str())
-                        .and_then(|job| job.message.as_deref()),
-                ),
-                links: learning::affected_links(recheck, since),
-            }
-        } else {
-            RecheckText {
-                lines: vec!["Checking other speakers…".into()],
-                ..RecheckText::default()
-            }
-        };
-        Some(learning::render_recheck(
-            "people-recheck",
-            text,
-            failure,
-            learning::recheck_phase(current, since),
-            &self.state,
-            |this, _, cx| {
-                this.forget_recheck = None;
-                cx.notify();
-            },
-            cx,
-        ))
-    }
-
-    pub(super) fn record_voice_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
-        button(
-            id,
-            "Record your voice…",
-            self.setup_deps.is_some(),
-            cx,
-            |this: &mut Self, _, cx| {
-                if let Some(deps) = &this.setup_deps {
-                    match crate::ui::show_setup_window(&this.state, deps, cx) {
-                        Ok(()) => crate::ui::setup_window::request_step(
-                            crate::views::setup::Step::Voice,
-                            cx,
-                        ),
-                        Err(_) => {
-                            this.message = Some("Couldn’t open voice setup. Try again.".into());
-                            this.message_kind = StatusKind::Failed;
-                            cx.notify();
-                        }
-                    }
-                }
-            },
-        )
-        .icon(gpui::assets::IconName::Mic)
-        .outline()
-    }
-
-    pub(super) fn forget_section(&self, name: &str, cx: &Context<Self>) -> impl IntoElement {
-        let notes = [
-            (
-                ForgetKind::Voice,
-                "person-forget-voice",
-                "person-forget-voice-note",
-                "Forget voice",
-                format!(
-                    "Deletes {name}’s voice samples so BroScribe stops recognising them. Names in meetings stay."
-                ),
-                &self.forget_voice_focus,
-            ),
-            (
-                ForgetKind::Person,
-                "person-forget",
-                "person-forget-person-note",
-                "Forget person",
-                format!(
-                    "Deletes {name}, their notes and voice samples, and unnames their speakers."
-                ),
-                &self.forget_person_focus,
-            ),
-        ];
-        kit::stack()
-            .id("person-forget-section")
-            .role(Role::Group)
-            .aria_label("Forget")
-            .gap_2()
-            .child(heading("person-forget-heading", "Forget"))
-            .children(
-                notes
-                    .into_iter()
-                    .map(|(kind, id, note, label, words, focus)| {
-                        kit::as_inset(kit::stack(), cx)
-                            .w_full()
-                            .p(kit::SPACE_3)
-                            .gap(kit::SPACE_1)
-                            .items_start()
-                            .child(
-                                button(
-                                    id,
-                                    label,
-                                    !self.forgetting_selected() && !self.merge_blocks_selected(),
-                                    cx,
-                                    move |this: &mut Self, window, cx| {
-                                        this.ask_forget(kind, window, cx);
-                                    },
-                                )
-                                .track_focus(focus)
-                                .danger()
-                                .outline(),
-                            )
-                            .child(muted(note, words, cx))
-                    }),
-            )
-    }
-
-    pub(super) fn sample_row(
-        &self,
-        ix: usize,
-        person_id: &PersonId,
-        sample: &VoiceSample,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        use gpui::assets::IconName;
-        let kind = match sample.kind {
-            VoiceprintKind::Enrollment => "Your voice reading",
-            VoiceprintKind::Confirmation => "Named by you",
-            VoiceprintKind::LiveConfirmation => "Named while recording",
-            VoiceprintKind::Hint => "From an import",
-            VoiceprintKind::Auto => "Named automatically",
-            VoiceprintKind::Captions => "Named from captions",
-            VoiceprintKind::UiActivity => "Named from meeting app",
-        };
-        let title = sample.meeting_title.as_deref().unwrap_or(
-            if sample.kind == VoiceprintKind::Enrollment {
-                "Your voice reading"
-            } else {
-                "Untitled meeting"
-            },
-        );
-        let weak = sample.strength == Strength::Weak;
-        let mut facts = Vec::new();
-        let mut spoken_facts = Vec::new();
-        if title != kind {
-            facts.push(kind.to_owned());
-            spoken_facts.push(kind.to_owned());
-        }
-        if let Some(date) = &sample.meeting_date {
-            facts.push(crate::ui::format::local_date(date));
-            spoken_facts.push(crate::ui::format::spoken_local_date(date));
-        }
-        if let Some(clip) = &sample.clip {
-            let duration = clip.end_s - clip.start_s;
-            facts.push(length(duration));
-            spoken_facts.push(spoken_length(duration));
-        } else {
-            facts.push("Audio no longer available".into());
-            spoken_facts.push("Audio no longer available".into());
-        }
-        if weak {
-            spoken_facts.push("Unconfirmed".into());
-        }
-        if sample.outlier.is_some() {
-            spoken_facts.push("Sounds different".into());
-        }
-        let spoken = std::iter::once(title.to_owned())
-            .chain(spoken_facts)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let outlier_detail = sample.outlier.as_ref().map(|outlier| {
-            let mut line = crate::ui::format::identity_similarity_reason(
-                outlier.recordings_below_floor,
-                outlier.reference_recordings,
-            );
-            if let Some(closer) = &outlier.closer_person {
-                line.push(' ');
-                line.push_str(&crate::ui::format::closer_person_reason(
-                    &closer.person_name,
-                    closer.score,
-                ));
-            }
-            line
-        });
-        let key: SharedString = format!("sample-{}", sample.id).into();
-        let status = self.playback.status_of(&key);
-        let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
-        let playing = self.playback.is_playing(&key) || pending;
-        let play = sample.clip.clone().map(|clip| {
-            let (label, icon) = if playing {
-                ("Stop", IconName::Square)
-            } else {
-                ("Play", IconName::Play)
-            };
-            button(
-                ("sample-play", ix),
-                label,
-                true,
-                cx,
-                move |this: &mut Self, _, cx| {
-                    let state = this.state.clone();
-                    this.playback
-                        .toggle(key.clone(), clip.clone(), &state, cx, playback_of);
-                },
-            )
-            .icon(icon)
-            .ghost()
-            .small()
-            .accessibility_label(format!("{label} sample: {spoken}"))
-            .debug_selector(move || format!("person-sample-play-{ix}"))
-        });
-        let can_mutate =
-            !self.identity_busy() && !self.forgetting_selected() && !self.merge_blocks_selected();
-        let keep_outlier = sample.outlier.as_ref().map(|outlier| {
-            let decision = outlier.decision();
-            button(
-                ("sample-keep", ix),
-                "Keep sample",
-                can_mutate,
-                cx,
-                move |this: &mut Self, _, cx| {
-                    this.keep_outlier_sample(decision.clone(), cx);
-                },
-            )
-            .ghost()
-            .small()
-            .accessibility_label(format!("Keep sample: {spoken}"))
-            .debug_selector(move || format!("person-sample-keep-{ix}"))
-        });
-        let remove = sample.removable.then(|| {
-            let remove_person = person_id.clone();
-            let remove_sample_id = sample.id.clone();
-            button(
-                ("sample-remove", ix),
-                "Remove sample",
-                can_mutate,
-                cx,
-                move |this: &mut Self, _, cx| {
-                    this.remove_sample(remove_person.clone(), remove_sample_id.clone(), cx);
-                },
-            )
-            .ghost()
-            .small()
-            .accessibility_label(format!("Remove sample: {spoken}"))
-            .debug_selector(move || format!("person-sample-remove-{ix}"))
-        });
-        let title = if let Some(meeting) = &sample.meeting_id {
-            let meeting = meeting.clone();
-            button(
-                ("sample-meeting", ix),
-                title.to_owned(),
-                true,
-                cx,
-                move |this: &mut Self, _, cx| {
-                    this.state
-                        .update(cx, |state, cx| state.open_meeting(meeting.clone(), cx));
-                },
-            )
-            .link()
-            .small()
-            .into_any_element()
-        } else {
-            div()
-                .truncate()
-                .text_role(TextRole::Label)
-                .child(title.to_owned())
-                .into_any_element()
-        };
-        kit::list_row(("sample-row", ix), false, false, cx)
-            .role(Role::ListItem)
-            .aria_label(spoken)
-            .items_start()
-            .when(ix > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
-            .py_1()
-            .when_some(sample.device.clone(), |row, device| {
-                row.tooltip(kit::title_tooltip(device))
-            })
-            .children(play)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(title)
-                            .when(weak, |row| {
-                                row.child(kit::badge(kit::BadgeTone::Outline, "Unconfirmed", cx))
-                            })
-                            .when(sample.outlier.is_some(), |row| {
-                                row.child(kit::badge(
-                                    kit::BadgeTone::Attention,
-                                    "Sounds different",
-                                    cx,
-                                ))
-                            }),
-                    )
-                    .child(muted(("sample-facts", ix), facts.join(" · "), cx))
-                    .children(
-                        outlier_detail.map(|line| muted(("sample-outlier-detail", ix), line, cx)),
-                    )
-                    .children(status.map(|words| {
-                        if pending {
-                            kit::status_line(
-                                ("sample-status", ix),
-                                StatusKind::Pending,
-                                words.to_owned(),
-                                cx,
-                            )
-                            .into_any_element()
-                        } else {
-                            let clip = sample.clip.clone();
-                            let key: SharedString = format!("sample-{}", sample.id).into();
-                            kit::retry_line_with_id(
-                                ("sample-status", ix),
-                                ("sample-retry", ix),
-                                words.to_owned(),
-                                cx,
-                                move |this: &mut Self, _, cx| {
-                                    if let Some(clip) = &clip {
-                                        this.playback.play(
-                                            key.clone(),
-                                            clip.clone(),
-                                            &this.state,
-                                            cx,
-                                            playback_of,
-                                        );
-                                    }
-                                },
-                            )
-                            .into_any_element()
-                        }
-                    })),
-            )
-            .children(keep_outlier)
-            .children(remove)
-    }
-
-    pub(super) fn directory_popover(&self, name: &str, cx: &Context<Self>) -> impl IntoElement {
-        let person_name = name.to_owned();
-        let name = name.to_owned();
-        let view = cx.weak_entity();
-        Popover::new("person-directory-popover")
-            .anchor(gpui::Anchor::TopLeft)
-            .trigger(
-                Button::new("person-directory")
-                    .label("Find in directory…")
-                    .ghost()
-                    .small()
-                    .track_focus(&self.directory_focus)
-                    .debug_selector(|| "person-directory".to_owned()),
-            )
-            .open(self.directory.open)
-            .when(
-                !self.directory.searching
-                    && !self.directory.busy()
-                    && self
-                        .photo_accounts
-                        .choices
-                        .iter()
-                        .any(|choice| choice.available),
-                |popover| popover.track_focus(&self.directory_input.focus_handle(cx)),
-            )
-            .on_open_change(cx.listener(move |this, open, window, cx| {
-                this.directory.open = *open;
-                if *open {
-                    this.directory_input.update(cx, |input, cx| {
-                        input.set_value(person_name.clone(), window, cx);
-                    });
-                    this.load_photo_accounts(cx);
-                } else {
-                    this.directory_focus.focus(window, cx);
-                }
-                cx.notify();
-            }))
-            .content(kit::layered(
-                "person-directory-layer",
-                "Find in directory",
-                move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.render_directory(&name, cx).into_any_element()
-                    })
-                    .unwrap_or_else(|_| div().into_any_element())
-                },
-            ))
-    }
-
-    /// Directory calls remain bound to the person and the signed-in account.
-    pub(super) fn render_directory(&self, name: &str, cx: &Context<Self>) -> impl IntoElement {
-        let dir = &self.directory;
-        let accounts = &self.photo_accounts;
-        let enabled = !dir.searching && !dir.busy();
-        let options = accounts
-            .choices
-            .iter()
-            .map(|choice| {
-                let label = if choice.available {
-                    choice.label.clone()
-                } else {
-                    format!("{} (unavailable)", choice.label)
-                };
-                let mut item =
-                    crate::ui::select::OptionItem::new(choice.source.selection_key(), label);
-                item.disabled = !choice.available;
-                item
-            })
-            .collect();
-        let selected = accounts
-            .selected
-            .as_ref()
-            .map(|choice| choice.source.selection_key())
-            .unwrap_or_default();
-        let has_choice = !selected.is_empty();
-        let picker = crate::ui::select::Picker::new(
-            "person-photo-account",
-            "Photo from",
-            options,
-            selected,
-            cx,
-            |this: &mut Self, value, _, cx| {
-                if value.is_empty() {
-                    this.photo_accounts.selected = None;
-                    cx.notify();
-                } else if let Some(index) = this
-                    .photo_accounts
-                    .choices
-                    .iter()
-                    .position(|choice| choice.source.selection_key() == value)
-                {
-                    this.choose_photo_account(index, cx);
-                }
-            },
-        )
-        .clearable("Choose an account")
-        .disabled(accounts.loading || dir.busy());
-        let no_accounts = !accounts.loading
-            && accounts.error.is_none()
-            && !accounts.choices.iter().any(|choice| choice.available);
-        kit::scroll_y("person-directory-content")
-            .role(Role::Group)
-            .aria_label("Work directory")
-            .w(gpui::rems(25.))
-            .max_h(gpui::rems(27.5))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .child(heading("person-directory-heading", "Work directory"))
-            .when(no_accounts, |section| {
-                section
-                    .child(text_line(
-                        "person-directory-none",
-                        Role::Label,
-                        "Connect a Microsoft 365 or Google account to search your work directory.",
-                    ))
-                    .child(
-                        button(
-                            "person-directory-integrations",
-                            "Connect an account…",
-                            true,
-                            cx,
-                            |this: &mut Self, _, cx| {
-                                this.state.update(cx, |_, cx| {
-                                    cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                                        crate::state::SettingsPage::Calendars,
-                                    )))
-                                });
-                            },
-                        )
-                        .link(),
-                    )
-            })
-            .when(!no_accounts, |section| {
-                section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.directory_input)
-                                    .aria_label("Search the directory")
-                                    .disabled(!enabled),
-                            ),
-                        )
-                        .child(
-                            button(
-                                "person-directory-search",
-                                if dir.searching {
-                                    "Searching…"
-                                } else {
-                                    "Search"
-                                },
-                                enabled,
-                                cx,
-                                |this: &mut Self, _, cx| this.search_directory(cx),
-                            )
-                            .small(),
-                        ),
-                )
-            })
-            .children(
-                dir.search
-                    .as_ref()
-                    .map(|search| self.directory_results(search, name, cx)),
-            )
-            .children(dir.message.as_ref().map(|message| {
-                kit::status_line(
-                    "person-directory-status",
-                    StatusKind::Info,
-                    message.clone(),
-                    cx,
-                )
-            }))
-            .children(accounts.error.as_ref().map(|error| {
-                kit::status_line("photo-account-error", StatusKind::Failed, error.clone(), cx)
-            }))
-            .child(text_line("person-photo-label", Role::Label, "Photo from"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().min_w_0().flex_1().child(picker))
-                    .child(
-                        button(
-                            "person-photo-accounts",
-                            "Refresh",
-                            !accounts.loading && !dir.busy(),
-                            cx,
-                            |this: &mut Self, _, cx| this.load_photo_accounts(cx),
-                        )
-                        .icon(gpui::assets::IconName::RefreshCw)
-                        .ghost()
-                        .small(),
-                    ),
-            )
-            .child(
-                button(
-                    "person-photo",
-                    if dir.photo_busy {
-                        "Getting photo…"
-                    } else {
-                        "Get photo"
-                    },
-                    has_choice && enabled && !accounts.loading,
-                    cx,
-                    |this: &mut Self, _, cx| this.request_photo(cx),
-                )
-                .tooltip(format!("Directory photo for {name}"))
-                .debug_selector(|| "person-photo".to_owned())
-                .outline(),
-            )
-            .when(!has_choice, |section| {
-                section.child(muted("person-photo-reason", "Choose an account first", cx))
-            })
-    }
-
-    pub(super) fn directory_results(
-        &self,
-        search: &DirectorySearch,
-        name: &str,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id("person-directory-results")
-            .role(Role::List)
-            .aria_label("Directory results")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(search.results.iter().enumerate().map(|(ix, found)| {
-                let who = found
-                    .name
-                    .as_deref()
-                    .or(found.email.as_deref())
-                    .unwrap_or("Unnamed");
-                let source = found.source.as_ref().map_or(PhotoSource::Google, |source| {
-                    PhotoSource::Microsoft(source.account.clone())
-                });
-                let origin = self
-                    .photo_accounts
-                    .choices
-                    .iter()
-                    .find(|choice| choice.source == source)
-                    .map_or_else(
-                        || {
-                            match found.integration {
-                                IntegrationId::MicrosoftGraph => "Microsoft",
-                                IntegrationId::Google => "Google",
-                                IntegrationId::SystemCalendar => "System Calendar",
-                            }
-                            .to_owned()
-                        },
-                        |choice| choice.label.clone(),
-                    );
-                let text = match &found.email {
-                    Some(email) if found.name.is_some() => format!("{who} · {email} · {origin}"),
-                    _ => format!("{who} · {origin}"),
-                };
-                div()
-                    .id(("person-directory-result", ix))
-                    .role(Role::ListItem)
-                    .aria_label(text.clone())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().text_role(TextRole::Body).child(text))
-                    .map(|row| match &found.email {
-                        Some(email) => row.child(
-                            button(
-                                ("person-directory-link", ix),
-                                if self.directory.linking == Some(ix) {
-                                    "Adding…"
-                                } else {
-                                    "Add email"
-                                },
-                                !self.directory.busy(),
-                                cx,
-                                move |this: &mut Self, _, cx| this.link_directory_match(ix, cx),
-                            )
-                            .outline()
-                            .small()
-                            .tooltip(format!("Add {email} to {name} and get their photo")),
-                        ),
-                        None => row.child(muted(("person-directory-no-email", ix), "No email", cx)),
-                    })
-            }))
-            .when(
-                search.results.is_empty() && search.errors.is_empty(),
-                |rows| {
-                    rows.child(text_line(
-                        "person-directory-no-results",
-                        Role::Label,
-                        "No directory matches.",
-                    ))
-                },
-            )
-            .children(search.errors.iter().enumerate().map(|(ix, error)| {
-                kit::status_line(
-                    ("person-directory-error", ix),
-                    StatusKind::Failed,
-                    error.clone(),
-                    cx,
-                )
-            }))
-    }
-
-    pub(super) fn render_editor(&self, cx: &Context<Self>) -> impl IntoElement {
-        let Some(editor) = &self.editor else {
-            return div().into_any_element();
-        };
-        let enabled = !editor.saving && self.pending_selection.is_none();
-        let actions = kit::confirm_actions(
-            button(
-                "person-cancel-edit",
-                "Cancel",
-                enabled,
-                cx,
-                |this: &mut Self, window, cx| this.cancel_edit(window, cx),
-            )
-            .outline(),
-            button(
-                "person-save",
-                if editor.saving { "Saving…" } else { "Save" },
-                enabled,
-                cx,
-                |this: &mut Self, _, cx| this.save_edit(cx),
-            )
-            .map(|button| kit::primary(button, !enabled, cx)),
-            cx,
-        );
-        div()
-            .id("person-editor")
-            .debug_selector(|| "person-editor".into())
-            .role(Role::Form)
-            .aria_label(if editor.baseline.is_some() {
-                "Edit person"
-            } else {
-                "Add person"
-            })
-            .key_context("PersonEditor")
-            .w(kit::FORM_WIDTH)
-            .max_w_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .on_action(cx.listener(|this, _: &SavePerson, _, cx| {
-                this.save_edit(cx);
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|this, _: &CancelPersonEdit, window, cx| {
-                this.dismiss_editor(window, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
-                    this.dismiss_editor(window, cx);
-                }),
-            )
-            .child(kit::field(
-                "person-name-label",
-                "Name",
-                None,
-                |label| {
-                    Input::new(&editor.name)
-                        .aria_label(label)
-                        .disabled(!enabled)
-                },
-                cx,
-            ))
-            .children(editor.name_error.as_ref().map(|message| {
-                kit::status_line("person-name-error", StatusKind::Failed, message.clone(), cx)
-            }))
-            .when(editor.baseline.is_some(), |form| {
-                form.child(kit::field(
-                    "person-aliases-label",
-                    "Other names",
-                    Some(("person-aliases-help".into(), "Separate with commas".into())),
-                    |label| {
-                        Input::new(&editor.aliases)
-                            .aria_label(label)
-                            .disabled(!enabled)
-                    },
-                    cx,
-                ))
-            })
-            .child(kit::field(
-                "person-emails-label",
-                "Emails",
-                Some(("person-emails-help".into(), "Separate with commas".into())),
-                |label| {
-                    Input::new(&editor.emails)
-                        .aria_label(label)
-                        .disabled(!enabled)
-                },
-                cx,
-            ))
-            .child(kit::field(
-                "person-notes-label",
-                "Notes",
-                None,
-                |label| {
-                    Textarea::new(&editor.notes)
-                        .h(gpui::rems(7.5))
-                        .aria_label(label)
-                        .disabled(!enabled)
-                },
-                cx,
-            ))
-            .children(external_change_notice(&editor.external).map(|notice| {
-                kit::status_line("person-edit-external", StatusKind::Attention, notice, cx)
-            }))
-            .child(kit::focus_target(actions))
-            .when(editor.saving, |form| {
-                form.child(kit::status_line(
-                    "person-save-status",
-                    StatusKind::Pending,
-                    format!("Saving {}…", editor.name.read(cx).value().trim()),
-                    cx,
-                ))
-            })
-            .children(editor.error.as_ref().map(|message| {
-                kit::status_line("person-edit-error", StatusKind::Failed, message.clone(), cx)
-            }))
-            .when(self.pending_selection.is_some(), |form| {
-                let words = editor.baseline.as_ref().map_or_else(
-                    || "Discard the new person?".to_owned(),
-                    |baseline| {
-                        format!(
-                            "Discard your changes to {}?",
-                            display_name(&baseline.person)
-                        )
-                    },
-                );
-                let fields = field_list(&editor.dirty_fields(cx));
-                form.child(kit::focus_context(
-                    div()
-                        .id("person-discard")
-                        .debug_selector(|| "person-discard".into())
-                        .role(Role::AlertDialog)
-                        .aria_label(words.clone())
-                        .child(
-                            kit::confirm_box(kit::ConfirmTone::Warning, cx)
-                                .child(heading("person-discard-heading", words))
-                                .child(text_line(
-                                    "person-discard-fields",
-                                    Role::Label,
-                                    format!("Your edits to {fields} aren’t saved."),
-                                ))
-                                .child(kit::focus_target(kit::confirm_actions(
-                                    button(
-                                        "person-keep-editing",
-                                        "Keep editing",
-                                        true,
-                                        cx,
-                                        |this: &mut Self, window, cx| {
-                                            this.resolve_selection(false, window, cx)
-                                        },
-                                    )
-                                    .key_context("PersonDiscard")
-                                    .on_action(cx.listener(
-                                        |this, _: &KeepEditingPerson, window, cx| {
-                                            this.resolve_selection(false, window, cx);
-                                            cx.stop_propagation();
-                                        },
-                                    ))
-                                    .track_focus(&self.discard_focus)
-                                    .map(|button| kit::primary(button, false, cx)),
-                                    button(
-                                        "person-discard-changes",
-                                        "Discard changes",
-                                        true,
-                                        cx,
-                                        |this: &mut Self, window, cx| {
-                                            this.resolve_selection(true, window, cx)
-                                        },
-                                    )
-                                    .outline(),
-                                    cx,
-                                ))),
-                        ),
-                ))
-            })
-            .into_any_element()
     }
 }
 
@@ -2429,13 +1086,14 @@ impl Render for PeopleView {
         let page = div()
             .id("people")
             .role(Role::Main)
-            .aria_label("People")
+            .aria_label(i18n::t(Key::NavPeople, cx))
             .size_full()
             .flex()
             .text_color(theme.foreground);
         if self.people.is_empty()
             && !self.adding_person()
             && !self.list_loading
+            && !self.incomplete
             && self.list_error.is_none()
             && self.selected.is_none()
             && self.detail.is_none()
@@ -2446,37 +1104,60 @@ impl Render for PeopleView {
                     "setup-contacts-tip",
                 ));
             }
-            return page.flex_col().p_4().track_focus(&self.focus_handle.clone().tab_index(0).tab_stop(true))
-                .when(!self.embedded, |el| el.child(title("people-title", "People")))
-                .child(kit::empty_state(
-                    "people-empty-title", "No people yet",
-                    crate::ui::text_line("people-list-empty", Role::Label,
-                        "People appear when you name a speaker or import a meeting with participants."),
-                    true, None, None, cx,
-                ))
-                .child(self.add_button(cx))
-                .child(self.contacts_import_control(true, cx))
-                .children(self.message_status(cx))
-                .when(self.record_after_forget, |page| page.child(self.record_voice_button("person-record-after-forget", cx)))
-                .children(self.recheck_panel(cx));
+            return page
+                .track_focus(&self.focus_handle.clone().tab_index(0).tab_stop(true))
+                .child(
+                    kit::scroll_y("people-empty")
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .p_4()
+                        .when(!self.embedded, |el| {
+                            el.child(title("people-title", i18n::t(Key::NavPeople, cx)))
+                        })
+                        .child(
+                            kit::empty_state(
+                                "people-empty-title",
+                                i18n::t(Key::PeopleListEmpty, cx),
+                                crate::ui::text_line(
+                                    "people-list-empty",
+                                    Role::Label,
+                                    i18n::t(Key::PeopleListEmptyBody, cx),
+                                ),
+                                true,
+                                None,
+                                None,
+                                cx,
+                            )
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .mb(kit::SPACE_3)
+                                .child(self.add_button(cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(kit::focus_target(self.contacts_import_control(true, cx))),
+                        )
+                        .when_some(self.import_contacts_result.as_ref(), |el, result| {
+                            el.child(self.contacts_result(result, cx))
+                        })
+                        .children(self.message_status(cx))
+                        .when(self.record_after_forget, |page| {
+                            page.child(self.record_voice_button("person-record-after-forget", cx))
+                        })
+                        .children(self.recheck_panel(cx)),
+                );
         }
-        let layout = crate::ui::PaneLayout::for_window(window);
-        let pane = page
-            .gap(kit::SPACE_4)
-            .p(if layout == crate::ui::PaneLayout::Single {
-                kit::SPACE_4
-            } else {
-                kit::DESK_PADDING
-            });
-        if self.embedded && layout == crate::ui::PaneLayout::Single {
-            if self.detail_is_visible(layout) {
-                pane.child(self.render_detail(window, cx))
-            } else {
-                pane.child(self.render_list(window, cx))
-            }
+        if self.detail_is_visible() {
+            page.p(kit::SPACE_2).child(self.render_detail(window, cx))
         } else {
-            pane.child(self.render_list(window, cx))
-                .child(self.render_detail(window, cx))
+            page.p(kit::SPACE_2).child(self.render_list(window, cx))
         }
     }
 }

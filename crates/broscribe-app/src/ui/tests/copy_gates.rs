@@ -764,6 +764,46 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
+    LocalizedScope::Items(
+        "views/people/editor.rs",
+        &[
+            "field_label",
+            "field_list",
+            "external_change_notice",
+            "conflict_message",
+        ],
+    ),
+    LocalizedScope::Items("views/people/mod.rs", &["photo_message", "forget_message"]),
+    LocalizedScope::Items(
+        "views/people/own_voice.rs",
+        &[
+            "PeopleView::render_own_voice",
+            "PeopleView::own_voice_meetings",
+            "PeopleView::own_voice_choices",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/people/render.rs",
+        &[
+            "contact_name",
+            "PeopleView::contacts_import_control",
+            "PeopleView::add_button",
+            "PeopleView::person_row",
+            "PeopleView::person_header",
+            "PeopleView::person_actions",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/people/sections.rs",
+        &[
+            "sample_kind",
+            "similarity_reason",
+            "PeopleView::person_meetings",
+            "PeopleView::person_meeting_row",
+            "PeopleView::render_identity_checks",
+            "PeopleView::render_directory",
+        ],
+    ),
     LocalizedScope::WholeFile("views/settings/about_page.rs"),
     LocalizedScope::WholeFile("views/settings/calendars.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
@@ -2307,6 +2347,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "dialog_heading"
                             | "app_banner"
                             | "card"
+                            | "card_header"
+                            | "card_header_with_caption"
+                            | "person_card"
                             | "design_button"
                             | "fact_row"
                             | "confirm_line"

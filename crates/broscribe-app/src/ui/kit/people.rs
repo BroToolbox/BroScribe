@@ -125,20 +125,48 @@ pub(crate) fn profile_avatar(
     photo: Option<&std::sync::Arc<gpui::Image>>,
     cx: &App,
 ) -> Div {
+    photo.map_or_else(
+        || avatar_disc(person, size, cx),
+        |photo| photo_avatar(photo, size),
+    )
+}
+
+fn photo_avatar(photo: &std::sync::Arc<gpui::Image>, size: AvatarSize) -> Div {
     use gpui::StyledImage as _;
+    div()
+        .size(size.metrics().0)
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden()
+        .child(
+            gpui::img(photo.clone())
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover),
+        )
+}
+
+/// Contact cards use initials on a neutral ground. Speech discs still
+/// follow the timeline palette, including the person's stored hue.
+pub(crate) fn contact_avatar(
+    name: &str,
+    me: bool,
+    size: AvatarSize,
+    photo: Option<&std::sync::Arc<gpui::Image>>,
+    cx: &App,
+) -> Div {
     if let Some(photo) = photo {
-        return div()
-            .size(size.metrics().0)
-            .flex_none()
-            .rounded_full()
-            .overflow_hidden()
-            .child(
-                gpui::img(photo.clone())
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover),
-            );
+        return photo_avatar(photo, size);
     }
-    avatar_disc(person, size, cx)
+    let (diameter, text) = size.metrics();
+    let theme = cx.theme();
+    avatar_frame(diameter, text)
+        .bg(if me { theme.primary } else { theme.muted })
+        .text_color(if me {
+            theme.primary_foreground
+        } else {
+            theme.foreground
+        })
+        .child(initials(name))
 }
 
 fn avatar_disc(person: AvatarIdentity<'_>, size: AvatarSize, cx: &App) -> Div {

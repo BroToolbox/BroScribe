@@ -41,7 +41,7 @@ use crate::jobs::{
     JobSource, JobsStatus, MAX_CONSECUTIVE_CRASHES, WorkerBatch, WorkerControl, WorkerMsg,
     WorkerState,
 };
-use crate::learning::{Recheck, read_recheck};
+use crate::learning::{Recheck, read_recheck_in};
 use crate::views::generate::{
     GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, list_providers,
     providers_fingerprint,
@@ -918,6 +918,7 @@ impl AppState {
                 .thresholds(&self.config.profile.speaker_embedding)
                 != config.thresholds(&config.profile.speaker_embedding);
         let retention_changed = self.config.retention != config.retention;
+        let language_changed = self.config.app.language != config.app.language;
         self.config = config;
         let new_profile = self.config.profile.clone();
         if old_profile != new_profile {
@@ -937,6 +938,10 @@ impl AppState {
         }
         if retention_changed {
             self.refresh_activity(cx);
+        }
+        if language_changed {
+            // The recheck keeps dated meeting labels from the background read.
+            self.refresh_recheck(cx);
         }
         if review_changed {
             self.refresh_review_count(cx);
@@ -1659,6 +1664,7 @@ impl AppState {
     /// requested by a forget of evidence from an earlier model. Only the
     /// newest background read applies.
     pub fn refresh_recheck(&mut self, cx: &mut Context<Self>) {
+        let locale = crate::i18n::resolve_app_language(&self.config.app.language, cx);
         self.recheck.generation += 1;
         let generation = self.recheck.generation;
         let lib = self.library.clone();
@@ -1684,7 +1690,7 @@ impl AppState {
             } else {
                 model
             };
-            read_recheck(&lib, &model)
+            read_recheck_in(locale, &lib, &model)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;

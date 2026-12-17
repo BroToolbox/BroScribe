@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::learning::{
-    Focus, RecheckText, affected_links, recheck_failure, recheck_lines, recheck_outcome,
+    Focus, RecheckText, affected_links_in, recheck_failure_in, recheck_lines_in, recheck_outcome,
     recheck_phase, render_recheck,
 };
 use crate::ui::kit::{BadgeTone, InSet as _, OpenRowMenu, SetSize as _};
@@ -189,6 +189,8 @@ fn shortcut(
 
 impl MeetingView {
     fn recheck_panel(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        use crate::i18n::{self, Key};
+        let locale = i18n::locale(cx);
         let state = self.state.read(cx);
         let recheck = state.recheck();
         let request = state
@@ -221,29 +223,30 @@ impl MeetingView {
                 // Only for the generation requested here, never for a
                 // later one requested elsewhere on the same job.
                 outcome: request.and_then(|request| recheck_outcome(status, request)),
-                lines: recheck_lines(
+                lines: recheck_lines_in(
+                    locale,
                     status,
                     Some(Focus {
                         meeting: &self.meeting_id,
-                        label: "This meeting",
+                        label: i18n::t(Key::PeopleRecheckFocus, cx),
                     }),
                     Some(since),
                     state.recheck_progress(),
                 ),
-                links: affected_links(recheck, Some(since))
+                links: affected_links_in(locale, recheck, Some(since))
                     .into_iter()
                     .filter(|(id, _)| *id != self.meeting_id)
                     .collect(),
             },
             None if error.is_some() => RecheckText::default(),
             None => RecheckText {
-                lines: vec!["Checking other speakers, this meeting first…".to_owned()],
+                lines: vec![format!("{}…", i18n::t(Key::PeopleRecheckCheckingFirst, cx))],
                 ..RecheckText::default()
             },
         };
         // A failed newer read is reported even when an older status is
         // shown; that status stays, marked as the last known state.
-        let error = error.map(|cause| recheck_failure(cause, current.is_some()));
+        let error = error.map(|cause| recheck_failure_in(locale, cause, current.is_some()));
         Some(render_recheck(
             "speaker-recheck",
             text,

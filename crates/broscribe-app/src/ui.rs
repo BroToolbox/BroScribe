@@ -1853,16 +1853,15 @@ impl MainWindow {
     }
 
     fn people_history_target(&self, cx: &App) -> Option<bool> {
-        (self.pane_layout == PaneLayout::Single
-            && matches!(self.shown.route, Route::People { person: None }))
-        .then_some(self.people.as_ref())
-        .flatten()
-        .and_then(|people| {
-            let people = people.read(cx);
-            people
-                .can_switch_single_pane()
-                .then(|| people.detail_is_visible(self.pane_layout))
-        })
+        matches!(self.shown.route, Route::People { person: None })
+            .then_some(self.people.as_ref())
+            .flatten()
+            .and_then(|people| {
+                let people = people.read(cx);
+                people
+                    .can_switch_single_pane()
+                    .then(|| people.detail_is_visible())
+            })
     }
 
     fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1921,6 +1920,7 @@ impl MainWindow {
                 person: self
                     .people
                     .as_ref()
+                    .filter(|people| people.read(cx).detail_is_visible())
                     .and_then(|people| people.read(cx).selected_person().cloned()),
             }
         } else {
@@ -2109,10 +2109,10 @@ impl MainWindow {
                 Route::People { .. } => {
                     if let Some(people) = &self.people {
                         let people = people.read(cx);
-                        if people.list_is_visible(self.pane_layout) {
+                        if people.list_is_visible() {
                             areas.push((2, people.focus_handle(cx), None));
                         }
-                        if people.detail_is_visible(self.pane_layout) {
+                        if people.detail_is_visible() {
                             areas.push((3, people.detail_focus().clone(), None));
                         }
                     }
@@ -14598,7 +14598,7 @@ mod tests {
                 // Save in the inline text editor and Split line in the inline split editor.
                 "views/meeting/saved_transcript.rs" => 2,
                 // Save in the editor and Keep editing in its discard prompt.
-                "views/people/render.rs" => 2,
+                "views/people/editor.rs" => 2,
                 // Needs-you recovery (Try again / Review discard) and Unavailable worker retry.
                 "views/activity/render.rs" => 2,
                 _ => 0,
@@ -16742,8 +16742,12 @@ impl TranscriptView {\n\
                 &[".text_role(TextRole::Caption)", "tabular(div())"][..],
             ),
             (
+                include_str!("views/people/sections.rs"),
+                &["kit::meeting_row_content("][..],
+            ),
+            (
                 include_str!("views/people/render.rs"),
-                &["kit::meeting_row_content(", ".text_role(TextRole::Caption)"][..],
+                &[".text_role(TextRole::Caption)"][..],
             ),
             (
                 include_str!("views/settings/mod.rs"),
