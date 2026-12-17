@@ -327,11 +327,13 @@ absent_indicators
 capture people.png "$main_window"
 
 click "$main_window" Review "list item"
-a11y find "To identify" --role heading --timeout 20 > /dev/null
+a11y find "Identify (" --role "page tab" --timeout 20 > /dev/null
+a11y find "Dismissed (" --role "page tab" --timeout 20 > /dev/null
+a11y find "Possible duplicates (" --role "page tab" --timeout 20 > /dev/null
 a11y find "Start identifying" --role button --timeout 20 > /dev/null
 a11y find "Sponsor call: Lumen & Lathe Optics" --contains --timeout 20 > /dev/null
 a11y find "School outreach: Juniper Lane Primary" --contains --timeout 20 > /dev/null
-a11y find Confirm --role button --timeout 20 > /dev/null
+a11y find "Accept Priya Halvorsen" --role button --timeout 20 > /dev/null
 # Clear the completed seeding recheck receipt so Review shows only the queue.
 if a11y find "Dismiss the speaker recheck's result" --role button --timeout 2 > /dev/null 2>&1; then
   click "$main_window" "Dismiss the speaker recheck's result" button
