@@ -438,6 +438,9 @@ fn people_list_search_keyboard_and_self_metadata_are_mounted(cx: &mut TestAppCon
         assert_eq!(view.visible_rows.len(), 3);
         assert_eq!(view.selected.as_ref(), Some(&an.id));
     });
+    visual.update(|_, cx| crate::i18n::apply_locale(crate::i18n::Locale::PtBr, cx));
+    visual.simulate_keystrokes("e u");
+    people.read_with(&visual, |view, _| assert_eq!(view.visible_rows, [0]));
 }
 
 #[gpui::test]

@@ -1312,7 +1312,11 @@ impl MainWindow {
                 self.last_meetings_place = entry.list.clone();
             }
             if !traversing {
-                push_history(&mut self.back, entry);
+                // A linked profile can already have returned to the list
+                // before the shell observes the route change.
+                if entry.route != route {
+                    push_history(&mut self.back, entry);
+                }
                 self.forward.clear();
             }
         }
@@ -1418,11 +1422,12 @@ impl MainWindow {
                     people.update(cx, |view, cx| {
                         view.request_selection(id, true, window, cx);
                     });
-                } else if !keep_sidebar_focus
-                    && previous.is_some()
-                    && let Some(people) = &self.people
-                {
-                    people.focus_handle(cx).focus(window, cx);
+                } else if let Some(people) = &self.people {
+                    let restored = traversing
+                        && people.update(cx, |view, cx| view.restore_history_list(window, cx));
+                    if !restored && !keep_sidebar_focus && previous.is_some() {
+                        people.focus_handle(cx).focus(window, cx);
+                    }
                 }
             }
             Route::Review | Route::Identify { .. } => {
@@ -8294,6 +8299,50 @@ mod tests {
         });
         assert_eq!(visual.update(review_label), "Review, count unavailable");
         assert!(visual.debug_bounds("nav-review-badge").is_none());
+    }
+
+    #[gpui::test]
+    fn people_list_and_linked_profiles_follow_window_history(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+        use broscribe_core::{PersonId, index::Index, schema::Person};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let person = Person::new(PersonId::random(), "Jo Fiction");
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            Index::open(tx.root())?.upsert_person(tx, &person)
+        })
+        .unwrap();
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1250.), px(900.)));
+        state.update(visual, |s, cx| s.navigate(Route::people(), cx));
+        visual.run_until_parked();
+        draw(visual);
+        let row = visual.debug_bounds("people-row-0").unwrap().center();
+        visual.simulate_click(row, gpui::Modifiers::none());
+        visual.run_until_parked();
+        click(visual, "person-back", Role::Button);
+
+        // A new destination replaces the local Forward entry.
+        let search = Route::Search { query: "Jo".into() };
+        state.update(visual, |s, cx| s.navigate(search.clone(), cx));
+        visual.run_until_parked();
+        click(visual, "history-back", Role::Button);
+        click(visual, "history-forward", Role::Button);
+        assert_eq!(state.read_with(visual, |s, _| s.route().clone()), search);
+
+        // A profile opened from Search must not replace the earlier list.
+        state.update(visual, |s, cx| s.open_person(person.id.clone(), cx));
+        visual.run_until_parked();
+        click(visual, "history-back", Role::Button);
+        click(visual, "history-back", Role::Button);
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).list_is_visible()
+        }));
+        click(visual, "history-forward", Role::Button);
+        assert_eq!(state.read_with(visual, |s, _| s.route().clone()), search);
     }
 
     #[gpui::test]

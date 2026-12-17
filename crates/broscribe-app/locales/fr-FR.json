@@ -1778,7 +1778,7 @@
   "people.section.remove_sample": "Retirer l’échantillon",
   "people.section.similarity": {
     "one": "Faible similarité vocale pour {below} enregistrement de référence sur {n}.",
-    "other": "Faible similarité vocale pour {below} enregistrements de référence sur {n}."
+    "other": "Faible similarité vocale pour {below} des {n} enregistrements de référence."
   },
   "people.section.closer": "Voix plus proche de celle de {name} · similarité {score}.",
   "people.section.voice_number": "Voix {number}",

@@ -508,7 +508,7 @@ impl PeopleView {
             let adding = self.adding_person();
             self.pending_selection = None;
             if self.editor.as_ref().is_some_and(|editor| editor.merged) {
-                self.show_list(false, window, cx);
+                self.show_list(ListReturn::Back, window, cx);
                 return;
             }
             self.editor = None;

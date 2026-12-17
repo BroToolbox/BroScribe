@@ -1699,9 +1699,16 @@ enum ListAction {
     Forget(ForgetKind),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListReturn {
+    Back,
+    Search,
+    History,
+}
+
 enum AfterDiscard {
     Select(PersonId, bool),
-    List { search: bool },
+    List(ListReturn),
     Quit(fn(&mut App)),
     Close(AnyWindowHandle),
 }
@@ -1962,6 +1969,20 @@ impl PeopleView {
             || self.selected.is_some() && (self.single_detail || self.single_forward)
     }
 
+    /// Shell history stores new drafts without a person ID. Keep those drafts
+    /// open, but restore a list entry over a profile visited through a link.
+    pub(crate) fn restore_history_list(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.adding_person() || !self.detail_is_visible() {
+            return false;
+        }
+        self.return_to_list(ListReturn::History, window, cx);
+        true
+    }
+
     pub(crate) fn show_single_detail(
         &mut self,
         detail: bool,
@@ -1969,7 +1990,7 @@ impl PeopleView {
         cx: &mut Context<Self>,
     ) -> bool {
         if !detail && self.detail_is_visible() {
-            self.return_to_list(false, window, cx);
+            self.return_to_list(ListReturn::Back, window, cx);
             return true;
         }
         if self.selected.is_none() || self.single_detail == detail {
@@ -2001,6 +2022,8 @@ impl PeopleView {
         let focus_handle = cx.focus_handle();
         let subscriptions = vec![
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this: &mut Self, window, cx| {
+                this.type_select = None;
+                this.index_contacts(cx);
                 for (field, key) in [
                     (&this.directory_input, Key::PeopleStateDirectoryQuery),
                     (&this.search, Key::PeopleListQuery),
@@ -2063,6 +2086,8 @@ impl PeopleView {
                         cx.notify();
                     }
                 } else if this.embedded {
+                    // A visit outside People supersedes the local Forward entry.
+                    this.single_forward = false;
                     if this.unnamed_draft(cx) {
                         this.editor = None;
                         this.pending_selection = None;
@@ -2225,11 +2250,8 @@ impl PeopleView {
                         for image in dropped_photos(&view.photos, &photos) {
                             ImageSource::Image(image).remove_asset(cx);
                         }
-                        view.people_index = person_picker::index_contacts(
-                            people.iter().map(|row| row.summary.clone()).collect(),
-                        );
                         view.people = people;
-                        view.filter_rows(cx);
+                        view.index_contacts(cx);
                         view.photos = photos;
                         view.list_error = None;
                     }
@@ -2318,7 +2340,7 @@ impl PeopleView {
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_is_visible() {
-            self.return_to_list(true, window, cx);
+            self.return_to_list(ListReturn::Search, window, cx);
         } else if self.list_is_visible() {
             self.search.update(cx, |field, cx| field.focus(window, cx));
         }
@@ -2332,7 +2354,7 @@ impl PeopleView {
         })
     }
 
-    fn return_to_list(&mut self, search: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn return_to_list(&mut self, target: ListReturn, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_selection.is_some() {
             return;
         }
@@ -2342,7 +2364,7 @@ impl PeopleView {
             }
             if self.has_unsaved_edits(cx) {
                 self.pending_selection = Some(PendingSelection {
-                    action: AfterDiscard::List { search },
+                    action: AfterDiscard::List(target),
                     return_focus: editor.last_field.clone(),
                 });
                 self.discard_focus.focus(window, cx);
@@ -2350,17 +2372,18 @@ impl PeopleView {
                 return;
             }
         }
-        self.show_list(search, window, cx);
+        self.show_list(target, window, cx);
     }
 
-    fn show_list(&mut self, search: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_list(&mut self, target: ListReturn, window: &mut Window, cx: &mut Context<Self>) {
         // A merged profile only survives while its editor is open for copying.
         if self.editor.as_ref().is_some_and(|editor| editor.merged) {
             self.clear_selection(cx);
         }
         self.playback.stop(&self.state, cx);
         if self.single_detail {
-            self.single_forward = self.selected.is_some() && !self.adding_person();
+            self.single_forward =
+                target != ListReturn::History && self.selected.is_some() && !self.adding_person();
             self.single_detail = false;
         }
         self.editor = None;
@@ -2379,13 +2402,27 @@ impl PeopleView {
             self.state
                 .update(cx, |state, cx| state.navigate(Route::people(), cx));
         }
-        let focus = if search && self.list_is_visible() {
+        let focus = if target == ListReturn::Search && self.list_is_visible() {
             self.search.focus_handle(cx)
         } else {
             self.focus_handle.clone()
         };
         window.on_next_frame(move |window, cx| focus.focus(window, cx));
         cx.notify();
+    }
+
+    fn index_contacts(&mut self, cx: &App) {
+        let contacts = self.people.iter().map(|row| {
+            let mut summary = row.summary.clone();
+            // The picker keeps its canonical keys. People also matches the
+            // displayed fallback when filtering or typing a name in the list.
+            if summary.is_self && summary.name.trim().is_empty() {
+                summary.name = i18n::t(Key::PeopleListMe, cx).to_owned();
+            }
+            summary
+        });
+        self.people_index = person_picker::index_contacts(contacts.collect());
+        self.filter_rows(cx);
     }
 
     fn filter_rows(&mut self, cx: &App) {
@@ -2508,7 +2545,7 @@ impl PeopleView {
                     crate::ui::windows::close_window_checked(window, cx);
                 });
             }),
-            AfterDiscard::Select(_, _) | AfterDiscard::List { .. } => {}
+            AfterDiscard::Select(_, _) | AfterDiscard::List(_) => {}
         }
     }
 
@@ -2576,8 +2613,8 @@ impl PeopleView {
                 self.cancel_edit(window, cx);
                 Self::finish_exit(action, cx);
             }
-            AfterDiscard::List { search } if discard => {
-                self.show_list(search, window, cx);
+            AfterDiscard::List(target) if discard => {
+                self.show_list(target, window, cx);
             }
             AfterDiscard::Select(person, open_detail) if discard => {
                 self.editor = None;
@@ -3559,10 +3596,7 @@ impl PeopleView {
                     .iter()
                     .position(|&index| &self.people[index].summary.id == person);
                 self.people.retain(|row| &row.summary.id != person);
-                self.people_index = person_picker::index_contacts(
-                    self.people.iter().map(|row| row.summary.clone()).collect(),
-                );
-                self.filter_rows(cx);
+                self.index_contacts(cx);
                 if still_shown {
                     self.clear_selection(cx);
                     self.single_detail = false;
@@ -5320,7 +5354,7 @@ mod tests {
                 view.finish_detail(&a.id, stale, Err(Error::NotFound("gone".into())), cx);
                 assert!(view.editor.is_some() && view.selected.as_ref() == Some(&a.id));
                 // A current deletion must also dismiss any guard owned by this editor.
-                view.return_to_list(false, window, cx);
+                view.return_to_list(ListReturn::Back, window, cx);
                 assert!(view.pending_selection.is_some());
                 view.finish_detail(
                     &a.id,
