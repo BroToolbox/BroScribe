@@ -1006,16 +1006,17 @@ impl Render for ImportSheet {
                     cx.stop_propagation();
                 }
             }))
-            .when(self.page && !self.paths.is_empty(), |el| {
+            .when((self.page && !empty) || self.has_private_work(), |el| {
                 el.on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                        this.cancel(window, cx);
+                        this.cancel_shortcut(window, cx);
                         cx.stop_propagation();
                     }
                 }))
                 .on_action(cx.listener(
                     |this, _: &gpui::base::actions::Cancel, window, cx| {
-                        this.cancel(window, cx);
+                        this.cancel_shortcut(window, cx);
+                        cx.stop_propagation();
                     },
                 ))
             })

@@ -1002,12 +1002,15 @@ impl ImportRun {
         matches!(&self.status, ImportRunStatus::Done(outcome) if outcome.unfinished())
     }
 
-    pub fn words(&self) -> String {
+    pub fn words(&self, locale: Locale) -> String {
         let name = file_label(&self.path);
+        let progress = |key| i18n::fmt_in(locale, key, &[("name", &name)]);
         match &self.status {
-            ImportRunStatus::Waiting => format!("Waiting: {name}"),
-            ImportRunStatus::Running if self.retry == Retry::Prepared => format!("Saving {name}…"),
-            ImportRunStatus::Running => format!("Importing and transcribing {name}…"),
+            ImportRunStatus::Waiting => progress(Key::ImportWaitingFile),
+            ImportRunStatus::Running if self.retry == Retry::Prepared => {
+                progress(Key::ImportSavingFile)
+            }
+            ImportRunStatus::Running => progress(Key::ImportRunningFile),
             ImportRunStatus::Done(outcome) => outcome.words(&name),
             ImportRunStatus::Failed(cause) => {
                 crate::jobs::failure_text(&format!("Couldn't import {name}."), cause, "")
@@ -1019,6 +1022,7 @@ impl ImportRun {
 /// Imports started from the sheet, run one at a time.
 #[derive(Default)]
 pub struct ImportRuns {
+    locale: Locale,
     runs: Vec<ImportRun>,
     next_id: u64,
     draining: bool,
@@ -1086,7 +1090,7 @@ impl ActivityProvider for ImportRuns {
                     confirmation: None,
                     progress: ActivityProgress {
                         fraction: (state == ActivityState::DoneRecently).then_some(1.0),
-                        words: run.words(),
+                        words: run.words(self.locale),
                     },
                     failure_attempt: None,
                     needs_model: false,
@@ -1120,7 +1124,19 @@ impl ImportRuns {
         if let Some(global) = cx.try_global::<GlobalImportRuns>() {
             return global.0.clone();
         }
-        let runs = cx.new(|_| Self::default());
+        let runs = cx.new(|cx: &mut Context<Self>| {
+            cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
+                this.locale = i18n::locale(cx);
+                if this.runs.iter().any(|run| !run.status.is_finished()) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            Self {
+                locale: i18n::locale(cx),
+                ..Self::default()
+            }
+        });
         cx.set_global(GlobalImportRuns(runs.clone()));
         runs
     }
@@ -1773,7 +1789,7 @@ impl ImportSheet {
             return;
         }
         let empty = self.paths.is_empty();
-        let (mut options, label) = if folder {
+        let (options, label) = if folder {
             (
                 crate::views::library::import_folder_options(),
                 Key::ImportPickFolder,
@@ -1789,15 +1805,45 @@ impl ImportSheet {
                 Key::ImportAdd,
             )
         };
+        self.prompt_paths(options, label, window, cx);
+    }
+
+    /// File menu commands always choose just files or just folders.
+    pub(crate) fn pick_command(
+        &mut self,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_private_work() {
+            self.message(kit::StatusKind::Attention, Key::ImportFinishFirst, cx);
+            return;
+        }
+        let options = if folder {
+            crate::views::library::import_folder_options()
+        } else {
+            crate::views::library::import_recordings_options()
+        };
+        self.prompt_paths(options, Key::ShortcutsGroupImport, window, cx);
+    }
+
+    fn prompt_paths(
+        &mut self,
+        mut options: PathPromptOptions,
+        label: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         options.prompt = Some(i18n::t(label, cx).into());
         let picked = pick_import_paths(options, cx);
         // A drop while the panel is open belongs to the same draft. A
         // reset, however, replaces the form and invalidates the picker.
         let draft = self.focus.clone();
+        let stage = std::mem::discriminant(&self.flow);
         cx.spawn_in(window, async move |this, cx| {
             let paths = picked.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.focus != draft || !matches!(this.flow, Flow::Draft) {
+                if this.focus != draft || std::mem::discriminant(&this.flow) != stage {
                     return;
                 }
                 match paths {
@@ -1831,6 +1877,13 @@ impl ImportSheet {
         }
         if before != self.paths.len() {
             if before == 0 {
+                // Settings can change while the empty page is open. Start a
+                // selection with the current defaults, then preserve the draft.
+                let config = self.state.read(cx).config();
+                self.handling = config.import_handling;
+                let language = config.default_language.clone().unwrap_or_default();
+                self.language
+                    .update(cx, |input, cx| input.set_value(language, window, cx));
                 self.focus.focus(window, cx);
             }
             self.read_paths(window, cx);
@@ -1913,6 +1966,22 @@ impl ImportSheet {
             language: self.language.read(cx).value().to_string(),
             handling: self.handling,
             participants: self.participants.read(cx).selected_values(),
+        }
+    }
+
+    fn cancel_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Only the explicit “Transcribe another file” button discards the
+        // result while staying on the page.
+        if let Flow::Result { action, .. } = &mut self.flow
+            && (self.page || *action != ResultAction::Idle)
+        {
+            if matches!(action, ResultAction::Formats | ResultAction::Handling) {
+                *action = ResultAction::Idle;
+                self.focus.focus(window, cx);
+                cx.notify();
+            }
+        } else {
+            self.cancel(window, cx);
         }
     }
 
@@ -2332,6 +2401,20 @@ mod tests {
             sheet.read_with(visual, |sheet, cx| sheet.form(cx).title),
             "Draft title"
         );
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sheet.update_in(visual, |s, w, cx| {
+            s.flow = Flow::Transcribing(flag.clone());
+            s.focus.focus(w, cx);
+            cx.notify();
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(sheet.read(cx).form(cx).title, "Draft title");
+        });
+        visual.refresh().unwrap();
         visual.simulate_keystrokes("escape");
         visual.update(|window, cx| {
             assert!(!window.has_active_dialog(cx));

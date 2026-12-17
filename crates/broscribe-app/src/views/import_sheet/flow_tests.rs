@@ -197,6 +197,31 @@ fn import_cancel_late_receipt_and_dismissal_cannot_repopulate_the_page(cx: &mut 
     visual.run_until_parked();
     let path = outputs.lock().unwrap().last().unwrap().clone();
     assert!(path.exists());
+    for option in [
+        ResultAction::Formats,
+        ResultAction::Handling,
+        ResultAction::Idle,
+    ] {
+        sheet.update_in(visual, |s, w, cx| {
+            if option != ResultAction::Idle {
+                s.result_options(option, cx);
+            }
+            s.focus.focus(w, cx);
+        });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        sheet.read_with(visual, |s, _| {
+            assert!(matches!(
+                s.flow,
+                Flow::Result {
+                    action: ResultAction::Idle,
+                    ..
+                }
+            ))
+        });
+        assert!(path.exists());
+    }
     sheet.update_in(visual, |s, w, cx| {
         assert!(matches!(s.flow, Flow::Result { .. }));
         s.append_paths(vec![dir.path().into()], w, cx);
@@ -406,4 +431,67 @@ fn import_kind_and_move_apply_only_to_raw_media_in_mixed_batches() {
             .iter()
             .all(|r| r.title.is_none() && r.date.is_none() && r.participants.is_empty())
     );
+}
+
+#[gpui::test]
+fn import_empty_page_uses_current_defaults_only_for_the_first_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, _) = fixtures::state(cx, dir.path());
+    let defaults = |state: &mut AppState, handling, lang: &str, cx: &mut Context<AppState>| {
+        let mut next = state.config().clone();
+        next.import_handling = handling;
+        next.default_language = Some(lang.into());
+        state.set_config(next, cx);
+    };
+    state.update(cx, |s, cx| defaults(s, Handling::Move, "fr", cx));
+    let (sheet, visual) = kit::root_window(cx, 880., 800., |w, cx| {
+        cx.new(|cx| ImportSheet::page(state.clone(), w, cx))
+    });
+    state.update(visual, |s, cx| defaults(s, Handling::Copy, "pt-BR", cx));
+    let recording = dir.path().join("draft.wav");
+    std::fs::write(&recording, []).unwrap();
+    sheet.update_in(visual, |s, w, cx| s.append_paths(vec![recording], w, cx));
+    visual.run_until_parked();
+    sheet.update(visual, |s, cx| {
+        let request = &s.form(cx).validate().unwrap()[0];
+        assert_eq!(request.handling, Handling::Copy);
+        assert_eq!(request.language.as_deref(), Some("pt-BR"));
+        s.set_handling(Handling::Reference, cx);
+    });
+    state.update(visual, |s, cx| defaults(s, Handling::Move, "fr", cx));
+    sheet.update_in(visual, |s, w, cx| {
+        s.append_paths(vec![dir.path().to_owned()], w, cx)
+    });
+    visual.run_until_parked();
+    sheet.read_with(visual, |s, cx| {
+        assert_eq!(s.handling, Handling::Reference);
+        assert_eq!(s.language.read(cx).value(), "pt-BR");
+    });
+}
+
+#[gpui::test]
+fn import_global_file_command_rejects_a_response_after_the_draft_is_replaced(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, _) = fixtures::state(cx, dir.path());
+    let (main, visual) = ui::u56_tests::root_shell(&state, cx);
+    state.update(visual, |s, cx| s.navigate(crate::state::Route::Import, cx));
+    visual.run_until_parked();
+    let sheet = main.read_with(visual, |m, _| m.open_import_for_test().unwrap());
+    for folder in [false, true] {
+        visual.update(|w, cx| {
+            let root = w.window_handle().downcast::<Root>().unwrap();
+            ui::main_window_command(root, crate::menu::AppCommand::Import { folder }, cx);
+        });
+        visual.run_until_parked();
+        sheet.update_in(visual, |s, w, cx| s.reset(w, cx));
+        let path = dir.path().join("late.wav");
+        visual.simulate_path_prompt_response(move |options| {
+            assert_eq!((options.files, options.directories), (!folder, folder));
+            Some(vec![path])
+        });
+        visual.run_until_parked();
+        sheet.read_with(visual, |s, _| assert!(s.paths.is_empty()));
+    }
 }

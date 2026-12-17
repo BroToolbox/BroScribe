@@ -19,7 +19,7 @@
 //! of its own: the popover is its frame.
 
 use crate::i18n::{self, Key, t};
-use crate::ui::format::{full_month, full_weekday, short_weekday};
+use crate::ui::format::{full_month, full_weekday, short_month, short_weekday};
 use std::rc::Rc;
 
 use chrono::{Datelike as _, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime};
@@ -619,7 +619,7 @@ impl DateField {
                     let name = month_name(choice, cx);
                     self.pick(
                         CalendarPart::Month(choice).id(&id),
-                        &name.chars().take(3).collect::<String>(),
+                        short_month(i18n::locale(cx), choice as usize - 1),
                         if shown {
                             i18n::fmt(Key::CalendarShown, &[("choice", name)], cx)
                         } else {

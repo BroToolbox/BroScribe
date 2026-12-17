@@ -1200,6 +1200,10 @@ impl MainWindow {
             }
             PendingLeaveAction::Search => self.focus_toolbar_search(window, cx),
             PendingLeaveAction::Import { folder } => {
+                if let Some(page) = &self.import_page {
+                    page.update(cx, |form, cx| form.pick_command(folder, window, cx));
+                    return;
+                }
                 self.library.update(cx, |library, cx| {
                     if folder {
                         library.choose_folder(cx);
