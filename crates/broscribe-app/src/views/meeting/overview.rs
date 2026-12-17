@@ -866,24 +866,19 @@ impl MeetingView {
                     ops::edit_action(tx, index, &id, &action, edit)
                 })
             },
-            move |view, result, window, cx| match result {
-                Ok(_) => {
-                    if view
+            move |view, result, window, cx| {
+                let notice = Notice::action_result(result, "Action updated.", cx);
+                if !matches!(notice, Notice::Error(_))
+                    && view
                         .overview
                         .action_editor
                         .as_ref()
                         .is_some_and(|editor| Some(&editor.save_focus) == saving_focus.as_ref())
-                        && due_editor(view, cx) == saving_date
-                    {
-                        view.close_action_editor(window, cx);
-                    }
-                    Notice::Info("Action updated.".into())
+                    && due_editor(view, cx) == saving_date
+                {
+                    view.close_action_editor(window, cx);
                 }
-                Err(error) => Notice::Error(failure_text(
-                    "Couldn't update the action.",
-                    &meeting_user_text(&error),
-                    "",
-                )),
+                notice
             },
         );
     }
@@ -1381,6 +1376,95 @@ mod tests {
             .update(cx, |view, _, _| {
                 assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("This action item changed")));
                 assert!(view.undo_edits.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn action_history_restores_provenance_and_retires_a_published_undo(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |m, _| m.enrichment = Some(result()));
+        let read = || {
+            lib.load_meeting(&fixture.meeting)
+                .unwrap()
+                .enrichment
+                .unwrap()
+                .actions
+                .remove(0)
+        };
+        let original = read();
+        let toggle = |cx: &mut TestAppContext| {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.set_action_status(
+                        "a1".into(),
+                        (&original).into(),
+                        ActionStatus::Done,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let replay = |redo, cx: &mut TestAppContext| {
+            handle
+                .update(cx, |view, window, cx| view.replay_edit(redo, window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        toggle(cx);
+        let done = read();
+        assert_eq!(done.status, ActionStatus::Done);
+        replay(false, cx);
+        assert_eq!(read(), original);
+        replay(true, cx);
+        assert_eq!(read(), done);
+
+        crate::test_support::reject_meeting_index_updates(&lib);
+        replay(false, cx);
+        assert_eq!(read(), original);
+        let check_warning = |cx: &mut TestAppContext| {
+            handle
+                .update(cx, |view, _, _| {
+                    assert!(matches!(view.last_notice(), Some(Notice::Attention(_))));
+                    assert!(view.undo_edits.is_empty() && view.redo_edits.is_empty());
+                })
+                .unwrap();
+        };
+        check_warning(cx);
+        toggle(cx);
+        assert_eq!(read().status, ActionStatus::Done);
+        check_warning(cx);
+    }
+
+    #[gpui::test]
+    fn published_due_edit_closes_with_a_warning_when_indexing_fails(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |m, _| m.enrichment = Some(result()));
+        crate::test_support::reject_meeting_index_updates(&lib);
+        handle
+            .update(cx, |view, window, cx| {
+                gpui::init(cx);
+                view.open_action_editor("a1".into(), false, result().actions[0].due, window, cx);
+                view.save_action_edit(
+                    "a1".into(),
+                    ops::ActionEdit {
+                        clear_due: true,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.enrichment.unwrap().actions[0].due, None);
+        handle
+            .update(cx, |view, _, _| {
+                assert!(view.overview.action_editor.is_none());
+                assert!(matches!(view.last_notice(), Some(Notice::Attention(_))));
             })
             .unwrap();
     }

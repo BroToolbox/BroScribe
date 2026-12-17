@@ -36,6 +36,8 @@ use gpui::{
 use super::{
     Button, CONTROL_MD, KitPopover, RADIUS_CONTROL, RADIUS_SMALL, SPACE_1, SPACE_2, SPACE_HALF,
 };
+use crate::i18n::{self, Key};
+use crate::ui::format;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 
 /// A day's square, and the gap between days.
@@ -47,25 +49,15 @@ const DAY_GAP: Rems = SPACE_HALF;
 const CALENDAR_WIDTH: Rems = rems(7. * DAY.0 + 6. * DAY_GAP.0);
 
 /// How a day is read: its weekday, day, month and year.
-fn day_name(day: NaiveDate) -> String {
-    day.format("%A %-d %B %Y").to_string()
-}
-
-fn month_name(month: u32) -> &'static str {
-    [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ][month.clamp(1, 12) as usize - 1]
+fn day_name(day: NaiveDate, locale: i18n::Locale) -> String {
+    let weekday = format::full_weekday(locale, day.weekday());
+    let month = format::full_month(locale, day.month0() as usize);
+    let date = day.day();
+    let year = day.year();
+    match locale {
+        i18n::Locale::PtBr => format!("{weekday}, {date} de {month} de {year}"),
+        _ => format!("{weekday} {date} {month} {year}"),
+    }
 }
 
 /// The field's value changed (a day or a complete range was chosen, a
@@ -218,6 +210,20 @@ impl DateField {
             format: format.into(),
             ..Self::new(id, name, placeholder, false, true, window, cx)
         }
+    }
+
+    /// Keep a live range selection and its keyboard focus across a language change.
+    pub(crate) fn relabel_range(
+        &mut self,
+        name: &'static str,
+        placeholder: &'static str,
+        presets: impl Fn(NaiveDate) -> Vec<(SharedString, NaiveDate, NaiveDate)> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.name = name.into();
+        self.placeholder = placeholder.into();
+        self.presets = Some(Rc::new(presets));
+        cx.notify();
     }
 
     /// Ranges offered above the calendar (a range field only).
@@ -460,12 +466,21 @@ impl DateField {
         let view = state.view();
         let year = state.current_year();
         let month = u32::from(state.current_month());
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
+        let month_name = format::full_month(locale, month as usize - 1);
         let (previous, next) = match view {
-            CalendarView::Day => (("Previous month", true), ("Next month", true)),
-            CalendarView::Month => (("Previous month", false), ("Next month", false)),
+            CalendarView::Day => (
+                (t(Key::CalendarPreviousMonth), true),
+                (t(Key::CalendarNextMonth), true),
+            ),
+            CalendarView::Month => (
+                (t(Key::CalendarPreviousMonth), false),
+                (t(Key::CalendarNextMonth), false),
+            ),
             CalendarView::Year => (
-                ("Earlier years", state.has_prev_year_page()),
-                ("Later years", state.has_next_year_page()),
+                (t(Key::CalendarEarlierYears), state.has_prev_year_page()),
+                (t(Key::CalendarLaterYears), state.has_next_year_page()),
             ),
         };
         let step = |(label, enabled): (&'static str, bool), forward: bool| {
@@ -552,13 +567,13 @@ impl DateField {
                     .min_w_0()
                     .child(toggle(
                         CalendarView::Month,
-                        month_name(month).into(),
-                        format!("Choose month, {}", month_name(month)),
+                        month_name.into(),
+                        i18n::fmt(Key::CalendarChooseMonth, &[("month", month_name)], cx),
                     ))
                     .child(toggle(
                         CalendarView::Year,
                         year.to_string().into(),
-                        format!("Choose year, {year}"),
+                        i18n::fmt(Key::CalendarChooseYear, &[("year", &year.to_string())], cx),
                     )),
             )
             .child(step(next, true));
@@ -567,12 +582,12 @@ impl DateField {
             CalendarView::Month => {
                 let months = (1..=12u32).map(|choice| {
                     let shown = choice == month;
-                    let name = month_name(choice);
+                    let name = format::full_month(locale, choice as usize - 1);
                     self.pick(
                         SharedString::from(format!("{id}-month-{choice}")),
-                        &name[..3],
+                        format::short_month(locale, choice as usize - 1),
                         if shown {
-                            format!("{name}, shown")
+                            i18n::fmt(Key::CalendarShown, &[("choice", name)], cx)
                         } else {
                             name.to_owned()
                         },
@@ -597,7 +612,7 @@ impl DateField {
                         SharedString::from(format!("{id}-year-{choice}")),
                         &choice.to_string(),
                         if shown {
-                            format!("{choice}, shown")
+                            i18n::fmt(Key::CalendarShown, &[("choice", &choice.to_string())], cx)
                         } else {
                             choice.to_string()
                         },
@@ -656,19 +671,25 @@ impl DateField {
         let first = NaiveDate::from_ymd_opt(state.current_year(), month, 1).unwrap_or(today);
         let stop = self.stop_day(cx);
         let range = matches!(date, Date::Range(..));
-        let weekdays =
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
+        let weekdays = div().flex().gap(DAY_GAP).children((0..7).map(|offset| {
+            let weekday: String = format::short_weekday(
+                locale,
+                chrono::Weekday::try_from(((offset + 6) % 7) as u8).unwrap(),
+            )
+            .chars()
+            // Portuguese needs the third letter in seg/sex and qua/qui.
+            .take(if locale == i18n::Locale::PtBr { 3 } else { 2 })
+            .collect();
             div()
+                .w(DAY)
                 .flex()
-                .gap(DAY_GAP)
-                .children(["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map(|weekday| {
-                    div()
-                        .w(DAY)
-                        .flex()
-                        .justify_center()
-                        .text_role(TextRole::Caption)
-                        .text_color(theme.muted_foreground)
-                        .child(weekday)
-                }));
+                .justify_center()
+                .text_role(TextRole::Caption)
+                .text_color(theme.muted_foreground)
+                .child(weekday)
+        }));
         let weeks = state.days().into_iter().map(|week| {
             div()
                 .flex()
@@ -679,16 +700,16 @@ impl DateField {
                     let disabled = state
                         .disabled_matcher_ref()
                         .is_some_and(|matcher| matcher.matched(&day));
-                    let mut words = vec![day_name(day)];
+                    let mut words = vec![day_name(day, locale)];
                     if day == today {
-                        words.push("today".into());
+                        words.push(t(Key::FormatTodayLower).into());
                     }
                     let place = match (range, date.start() == Some(day), date.end() == Some(day)) {
-                        (true, true, true) => Some("start and end of range"),
-                        (true, true, false) => Some("start of range"),
-                        (true, false, true) => Some("end of range"),
-                        (true, false, false) if between => Some("in range"),
-                        (false, _, _) if chosen => Some("chosen"),
+                        (true, true, true) => Some(t(Key::CalendarStartEnd)),
+                        (true, true, false) => Some(t(Key::CalendarStart)),
+                        (true, false, true) => Some(t(Key::CalendarEnd)),
+                        (true, false, false) if between => Some(t(Key::CalendarBetween)),
+                        (false, _, _) if chosen => Some(t(Key::CalendarChosen)),
                         _ => None,
                     };
                     words.extend(place.map(str::to_owned));
@@ -731,7 +752,11 @@ impl DateField {
         div()
             .id(SharedString::from(format!("{id}-days")))
             .role(Role::Group)
-            .aria_label(first.format("%B %Y").to_string())
+            .aria_label(format!(
+                "{} {}",
+                format::full_month(locale, first.month0() as usize),
+                first.year()
+            ))
             .flex()
             .flex_col()
             .gap(DAY_GAP)
@@ -793,10 +818,10 @@ impl Render for DateField {
         let empty = if self.speak_placeholder {
             self.placeholder.as_ref()
         } else {
-            "not set"
+            i18n::t(Key::CalendarEmpty, cx)
         };
         let spoken_day = match self.applied {
-            Date::Single(Some(day)) if self.time.is_none() => Some(day_name(day)),
+            Date::Single(Some(day)) if self.time.is_none() => Some(day_name(day, i18n::locale(cx))),
             _ => None,
         };
         let value = spoken_day.as_deref().or(shown.as_deref()).unwrap_or(empty);
@@ -821,6 +846,7 @@ impl Render for DateField {
             .map(|time| self.render_time(time, window, cx));
         let id = self.id.clone();
         let view = cx.entity().downgrade();
+        let clear = i18n::t(Key::CalendarClear, cx);
         let content = move || {
             let mut content = super::stack().gap(SPACE_2);
             if let Some(presets) = presets {
@@ -862,7 +888,7 @@ impl Render for DateField {
                 let view = view.clone();
                 content = content.child(
                     Button::new(SharedString::from(format!("{id}-clear")))
-                        .label("Clear")
+                        .label(clear)
                         .outline()
                         .on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| this.clear(window, cx));

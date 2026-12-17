@@ -1869,6 +1869,7 @@ pub fn identity_failure(failed: &str, e: &Error) -> String {
 #[derive(Clone, Debug, PartialEq)]
 enum Notice {
     Info(String),
+    Attention(String),
     RemovalResult {
         words: String,
         details: String,
@@ -1876,6 +1877,26 @@ enum Notice {
     },
     Error(String),
     RecordingDeletionPending(String),
+}
+
+impl Notice {
+    fn action_result<T>(result: Result<T>, success: &str, cx: &App) -> Self {
+        match result {
+            Ok(_) => Self::Info(success.to_owned()),
+            Err(error) => Self::published_action_warning(&error, cx).unwrap_or_else(|| {
+                Self::Error(failure_text(
+                    "Couldn't update the action.",
+                    &meeting_user_text(&error),
+                    "",
+                ))
+            }),
+        }
+    }
+
+    fn published_action_warning(error: &Error, cx: &App) -> Option<Self> {
+        crate::views::actions::data::published_warning(error)
+            .map(|key| Self::Attention(crate::i18n::t(key, cx).to_owned()))
+    }
 }
 
 #[derive(Clone)]
@@ -4355,6 +4376,7 @@ impl MeetingView {
         } else {
             match self.edit_status.get(target)? {
                 Notice::Info(text) => (StatusKind::Done, text.as_str()),
+                Notice::Attention(text) => (StatusKind::Attention, text.as_str()),
                 Notice::RemovalResult {
                     words,
                     details,
@@ -4477,6 +4499,7 @@ impl MeetingView {
     fn emit_write_result(notice: &Notice, cx: &mut Context<Self>) {
         let (kind, words, details) = match notice {
             Notice::Info(words) => (StatusKind::Done, words, None),
+            Notice::Attention(words) => (StatusKind::Attention, words, None),
             Notice::RemovalResult { words, details, .. } => {
                 (StatusKind::Done, words, Some(details.clone()))
             }
@@ -4591,9 +4614,28 @@ impl MeetingView {
                     });
                     view.settled_live_focus = Some((*decision, next));
                 }
+                let action_changed = matches!(target, EditTarget::Action(_))
+                    && matches!(notice, Notice::Info(_) | Notice::Attention(_));
+                if matches!(notice, Notice::Attention(_)) {
+                    // The file changed without a fresh, checked history step.
+                    view.undo_edits.retain(|step| step.target != target);
+                    view.redo_edits.retain(|step| step.target != target);
+                }
                 Self::emit_write_result(&notice, cx);
                 view.edit_status.insert(target, notice);
-                view.state.update(cx, |s, cx| s.refresh_review_count(cx));
+                view.state.update(cx, |s, cx| {
+                    if action_changed {
+                        s.library_changed(
+                            &crate::watch::Changes {
+                                index: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    } else {
+                        s.refresh_review_count(cx);
+                    }
+                });
                 view.reload(window, cx);
                 cx.notify();
             })
@@ -5365,20 +5407,16 @@ impl MeetingView {
                     },
                 )
             },
-            move |_, result, _, _| match result {
-                Ok(_) => Notice::Info(
+            move |_, result, _, cx| {
+                Notice::action_result(
+                    result,
                     match status {
                         ActionStatus::Done => "Marked done.",
                         ActionStatus::Dropped => "Dropped.",
                         ActionStatus::Open => "Reopened.",
-                    }
-                    .to_owned(),
-                ),
-                Err(e) => Notice::Error(failure_text(
-                    "Couldn't update the action.",
-                    &meeting_user_text(&e),
-                    "",
-                )),
+                    },
+                    cx,
+                )
             },
         );
     }

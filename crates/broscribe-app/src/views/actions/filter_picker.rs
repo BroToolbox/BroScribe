@@ -94,6 +94,7 @@ impl SearchableListDelegate for Options {
 
 struct MountedPicker {
     select: Entity<SelectState<Options>>,
+    label: &'static str,
     options: Arc<[OptionItem]>,
     selected: String,
     _subscription: Subscription,
@@ -111,6 +112,7 @@ pub(super) struct FilterPicker {
     pub options: Arc<[OptionItem]>,
     pub selected: String,
     pub clearable: bool,
+    pub disabled: bool,
     pub view: WeakEntity<ActionsView>,
     pub choose: Choose,
 }
@@ -137,13 +139,17 @@ impl RenderOnce for FilterPicker {
             });
             MountedPicker {
                 select,
+                label: self.label,
                 options: self.options.clone(),
                 selected: self.selected.clone(),
                 _subscription: subscription,
             }
         });
         let current = state.read(cx);
-        let options_changed = !Arc::ptr_eq(&current.options, &self.options);
+        // An unlinked owner adds a temporary choice to the people catalog.
+        // Rebuilding that slice must not reset an in-progress search.
+        let options_changed = current.label != self.label
+            || (!Arc::ptr_eq(&current.options, &self.options) && current.options != self.options);
         if options_changed || current.selected != self.selected {
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {
@@ -156,6 +162,7 @@ impl RenderOnce for FilterPicker {
                     }
                     select.set_selected_value(&self.selected, window, cx);
                 });
+                state.label = self.label;
                 state.options = self.options;
                 state.selected = self.selected;
             });
@@ -166,6 +173,7 @@ impl RenderOnce for FilterPicker {
             .empty(move |_, cx| select::no_matches(self.label.into(), cx))
             .small()
             .menu_width(rems(16.))
+            .disabled(self.disabled)
             .cleanable(self.clearable)
             .placeholder(self.placeholder);
         // Select fills its parent on both axes. Size the flex item from the

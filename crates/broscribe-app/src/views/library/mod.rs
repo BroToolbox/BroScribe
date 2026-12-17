@@ -1226,6 +1226,18 @@ impl LibraryView {
         self.search_now(cx);
     }
 
+    pub(crate) fn show_without_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_filters(window, cx);
+        self.selected = None;
+        self.selected_id = None;
+        self.scroll.base_handle().set_offset(point(px(0.), px(0.)));
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.filters.has_summary = Some(false);
+        self.search_now(cx);
+        self.focus_list(window, cx);
+    }
+
     /// Applies an exact tag result from global Search to the Meetings list.
     pub(crate) fn show_tag_meetings(
         &mut self,
@@ -1936,7 +1948,7 @@ impl LibraryView {
         });
     }
 
-    fn filter_values(&self) -> [Option<String>; 7] {
+    fn filter_values(&self, cx: &gpui::App) -> [Option<String>; 7] {
         [
             non_blank(&self.filters.person)
                 .map(|person| format!("Person: {}", self.choices.person_name(&person))),
@@ -1961,11 +1973,15 @@ impl LibraryView {
                 .into()
             }),
             self.filters.has_summary.map(|active| {
-                if active {
-                    "Has a summary"
-                } else {
-                    "No summary"
-                }
+                use crate::i18n::{self, Key};
+                i18n::t(
+                    if active {
+                        Key::LibraryHasSummary
+                    } else {
+                        Key::LibraryNoSummary
+                    },
+                    cx,
+                )
                 .into()
             }),
         ]

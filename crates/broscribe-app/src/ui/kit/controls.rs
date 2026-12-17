@@ -195,6 +195,7 @@ impl Input {
         aria_label(label: impl Into<SharedString>);
         prefix(prefix: impl IntoElement);
         cleanable(cleanable: bool);
+        readonly(readonly: bool);
         disabled(disabled: bool);
     }
 }

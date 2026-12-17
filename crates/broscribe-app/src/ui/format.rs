@@ -304,7 +304,7 @@ const fn weekday_index(day: Weekday) -> usize {
     day.num_days_from_monday() as usize
 }
 
-fn short_weekday(locale: Locale, day: Weekday) -> &'static str {
+pub(super) fn short_weekday(locale: Locale, day: Weekday) -> &'static str {
     const EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const PT: [&str; 7] = ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."];
     const FR: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
@@ -317,7 +317,7 @@ fn short_weekday(locale: Locale, day: Weekday) -> &'static str {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn full_weekday(locale: Locale, day: Weekday) -> &'static str {
+pub(super) fn full_weekday(locale: Locale, day: Weekday) -> &'static str {
     const EN: [&str; 7] = [
         "Monday",
         "Tuesday",
@@ -347,7 +347,7 @@ fn full_weekday(locale: Locale, day: Weekday) -> &'static str {
     }
 }
 
-fn short_month(locale: Locale, month0: usize) -> &'static str {
+pub(super) fn short_month(locale: Locale, month0: usize) -> &'static str {
     const EN: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -367,7 +367,7 @@ fn short_month(locale: Locale, month0: usize) -> &'static str {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn full_month(locale: Locale, month0: usize) -> &'static str {
+pub(super) fn full_month(locale: Locale, month0: usize) -> &'static str {
     const EN: [&str; 12] = [
         "January",
         "February",

@@ -6,7 +6,7 @@ mod render;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use broscribe_core::calendar::EventRecordingPolicy;
@@ -346,8 +346,10 @@ enum Calendar {
     Unavailable(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct LibraryVersion {
+    root: PathBuf,
+    day: chrono::NaiveDate,
     meetings: u64,
     people: u64,
     config: u64,
@@ -396,6 +398,9 @@ pub(crate) struct TodayView {
     review_count: Option<usize>,
     review_error: Option<String>,
     rows: Option<LibraryRows>,
+    action_write: Option<Task<()>>,
+    action_undo: Option<super::actions::data::Edit>,
+    action_feedback: Option<(StatusKind, crate::i18n::Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
     index_problem: Option<IndexProblem>,
@@ -435,7 +440,7 @@ impl TodayView {
             cx.observe(&state, |view: &mut Self, _, cx| {
                 view.sync_local_worker(cx);
                 view.sync_activity(cx);
-                view.sync_library(cx);
+                view.sync_library(false, cx);
             }),
             cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
         ];
@@ -475,6 +480,9 @@ impl TodayView {
             review_count: None,
             review_error: None,
             rows: None,
+            action_write: None,
+            action_undo: None,
+            action_feedback: None,
             library_version: None,
             library_read: None,
             index_problem: None,
@@ -521,7 +529,7 @@ impl TodayView {
         }
         self.sync_local_worker(cx);
         self.sync_activity(cx);
-        self.sync_library(cx);
+        self.sync_library(true, cx);
         self.sync_capture(cx);
         self.sync_grace(cx);
         self.refresh_calendar(cx);
@@ -531,6 +539,13 @@ impl TodayView {
                 if view
                     .update(cx, |view, cx| {
                         view.sync_capture(cx);
+                        if view
+                            .library_version
+                            .as_ref()
+                            .is_some_and(|v| v.day != chrono::Local::now().date_naive())
+                        {
+                            view.sync_library(false, cx);
+                        }
                         view.refresh_calendar(cx);
                     })
                     .is_err()
@@ -664,7 +679,23 @@ impl TodayView {
         }
     }
 
-    fn sync_library(&mut self, cx: &mut Context<Self>) {
+    fn has_action_warning(&self) -> bool {
+        use crate::i18n::Key;
+        matches!(
+            self.action_feedback,
+            Some((_, Key::ActionsSavedPending | Key::ActionsSyncUncertain))
+        )
+    }
+
+    fn reset_action_day(&mut self) {
+        self.action_undo = None;
+        // A write that crossed midnight can still need index repair.
+        if !self.has_action_warning() {
+            self.action_feedback = None;
+        }
+    }
+
+    fn sync_library(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
         if !self.active {
             return;
         }
@@ -672,6 +703,8 @@ impl TodayView {
         let count = state.review_count();
         let error = state.review_count_error().map(str::to_owned);
         let version = LibraryVersion {
+            root: state.library().root().to_path_buf(),
+            day: chrono::Local::now().date_naive(),
             meetings: state.meetings_revision(),
             people: state.people_revision(),
             config: state.config().revision(),
@@ -680,27 +713,53 @@ impl TodayView {
         };
         let lib = state.library().clone();
         let config = state.config().clone();
+        if let Some(prior) = &self.library_version
+            && (prior.day != version.day || prior.root != version.root)
+        {
+            if prior.root != version.root {
+                self.action_feedback = None;
+            }
+            // The new version describes the pending read, not the previous day's checkboxes.
+            self.rows = None;
+            self.reset_action_day();
+            cx.notify();
+        }
         if self.review_count != count || self.review_error != error {
             self.review_count = count;
             self.review_error = error;
             cx.notify();
         }
-        if self.library_version == Some(version) {
-            return;
+        if self.library_version.as_ref() == Some(&version) {
+            // A temporary fault can clear without a library revision. Retry
+            // on an explicit request or a return visit, never on every notification.
+            let failed = self.index_problem.is_some()
+                || self.rows.as_ref().is_some_and(|rows| rows.action_error);
+            if !retry_failed || !failed || self.library_read.is_some() {
+                return;
+            }
         }
-        self.library_version = Some(version);
+        self.library_version = Some(version.clone());
         let read = cx
             .background_executor()
             .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });
         self.library_read = Some(cx.spawn(async move |view, cx| {
             let result = read.await;
             let _ = view.update(cx, |view, cx| {
-                if view.library_version != Some(version) {
+                if view.library_version.as_ref() != Some(&version) {
                     return;
                 }
                 view.library_read = None;
                 match result {
                     Ok(rows) => {
+                        // Opening the index can itself repair pending manual actions.
+                        if !rows.action_error
+                            && matches!(
+                                view.action_feedback,
+                                Some((_, crate::i18n::Key::ActionsSavedPending))
+                            )
+                        {
+                            view.action_feedback = None;
+                        }
                         view.rows = Some(rows);
                         view.index_problem = None;
                     }
@@ -712,6 +771,93 @@ impl TodayView {
                 cx.notify();
             });
         }));
+    }
+
+    fn save_action(
+        &mut self,
+        shown: Option<&LibraryVersion>,
+        edit: super::actions::data::Edit,
+        undo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use super::actions::data;
+        use crate::i18n::Key;
+        if !self.active || self.action_write.is_some() {
+            return;
+        }
+        let lib = self.state.read(cx).library().clone();
+        let root = lib.root().to_path_buf();
+        let day = chrono::Local::now().date_naive();
+        // An input event from the previous frame can outlive a complete refresh.
+        if shown != self.library_version.as_ref()
+            || shown.is_none_or(|v| v.root != root || v.day != day)
+        {
+            self.sync_library(false, cx);
+            if !self.has_action_warning() {
+                self.action_feedback = Some((StatusKind::Attention, Key::ActionsListRefreshed));
+            }
+            cx.notify();
+            return;
+        }
+        if (undo && self.action_undo.is_none()) || (!undo && self.rows.is_none()) {
+            return;
+        }
+        let previous = self.action_undo.take();
+        self.action_feedback = Some((StatusKind::Pending, Key::CommonSaving));
+        let job = cx.background_spawn(async move { data::write(&lib, edit) });
+        self.action_write = Some(cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.action_write = None;
+                if view.state.read(cx).library().root() != root {
+                    view.action_feedback = None;
+                    cx.notify();
+                    return;
+                }
+                // Discard any pre-write read even if Today is now hidden. The
+                // revision bump below schedules a fresh read on the next visit.
+                view.library_read = None;
+                view.action_feedback = Some(match result {
+                    Ok(reverse) => {
+                        view.action_undo = (!undo).then_some(reverse);
+                        (
+                            StatusKind::Done,
+                            if undo {
+                                Key::ActionsReopened
+                            } else {
+                                Key::ActionsMarkedDone
+                            },
+                        )
+                    }
+                    Err(error) => {
+                        if let Some(key) = data::published_warning(&error) {
+                            (StatusKind::Attention, key)
+                        } else {
+                            // Failed attempts don't replace the last successful
+                            // toggle. Retry Undo only if the writer was busy.
+                            if !undo || matches!(error, broscribe_core::Error::LibraryBusy(_)) {
+                                view.action_undo = previous;
+                            }
+                            (StatusKind::Failed, data::failure_key(&error))
+                        }
+                    }
+                });
+                if chrono::Local::now().date_naive() != day {
+                    view.reset_action_day();
+                }
+                view.state.update(cx, |state, cx| {
+                    state.library_changed(
+                        &crate::watch::Changes {
+                            index: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn repair_index(&mut self, cx: &mut Context<Self>) {

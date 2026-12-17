@@ -18,7 +18,7 @@ gpui::actions!(transient, [CancelTransient]);
 
 const TRANSIENT_EDITORS: &str =
     "MeetingView || (SetupAssistant && !Select && !List && !KitMenu) || RecordingTitleEditor";
-const CANCELABLE_SURFACE: &str = "Dialog || PopoverContent || KitMenu || Select || MeetingView || SetupAssistant || RecordingTitleEditor || PersonEditor || PersonPicker";
+const CANCELABLE_SURFACE: &str = "Dialog || PopoverContent || KitMenu || Select || MeetingView || SetupAssistant || RecordingTitleEditor || PersonEditor || ActionEditor || PersonPicker";
 
 pub(super) fn bind_startup_error(cx: &mut App) {
     cx.bind_keys([

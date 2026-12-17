@@ -72,9 +72,10 @@ pub use page::{
 };
 pub use schema::INDEX_SCHEMA_VERSION;
 pub use search::{
-    CatalogCursor, CatalogPage, MeetingHit, MeetingOrder, MeetingParticipant, MeetingRowDetails,
-    MetadataMatch, PendingWindow, PersonMeetingCandidate, PersonRelation, PersonSearchHit,
-    PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode, SearchQuery, fts_query,
+    ActionMeeting, CatalogCursor, CatalogPage, MeetingHit, MeetingOrder, MeetingParticipant,
+    MeetingRowDetails, MetadataMatch, PendingWindow, PersonMeetingCandidate, PersonRelation,
+    PersonSearchHit, PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode, SearchQuery,
+    fts_query,
 };
 pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};

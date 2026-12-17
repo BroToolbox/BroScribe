@@ -760,6 +760,12 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    // The Actions footer counts meetings awaiting summaries. Other audio
+    // stays available in ordinary browsing and in general CLI/MCP searches.
+    fn include_meeting(&self, hit: &MeetingHit) -> bool {
+        self.query.has_summary != Some(false) || hit.row.import_kind.is_meeting()
+    }
+
     /// Pages from `from` until `want` new meetings are read, everything is
     /// read, or [`TRANSCRIPT_PAGES_PER_LOAD`] transcript pages were read.
     /// A transcript page the CLI fails to read (other than for a cursor or
@@ -849,7 +855,7 @@ impl Reader<'_> {
             .search_meetings_page(self.query, &request)
             .map_err(Step::from_index)?;
         for hit in page.items {
-            if listed.insert(hit.meeting_id.clone()) {
+            if self.include_meeting(&hit) && listed.insert(hit.meeting_id.clone()) {
                 hits.push(hit);
             }
         }
@@ -939,7 +945,7 @@ impl Reader<'_> {
             .index
             .search_meetings(&query)
             .map_err(TranscriptStep::from_index)?;
-        Ok(hits.into_iter().next())
+        Ok(hits.into_iter().find(|hit| self.include_meeting(hit)))
     }
 }
 

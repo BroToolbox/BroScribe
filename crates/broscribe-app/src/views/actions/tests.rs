@@ -17,6 +17,18 @@ use super::*;
 use crate::ui::a11y_tree::draw_and_read;
 use crate::views::setup::SetupDeps;
 
+// A key pressed and released: buttons act on the release.
+fn press(visual: &mut VisualTestContext, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    visual.run_until_parked();
+}
+
 #[cfg(test)]
 #[gpui::test]
 fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppContext) {
@@ -29,7 +41,7 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
     visual.simulate_resize(capture_size);
     let first_row = visual.update(|_, cx| {
         view.update(cx, |view, cx| {
-            // Both synthetic tasks are due on this date, including on Sundays.
+            view.advanced = true;
             let results = view.results.as_mut().unwrap();
             results.today = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
             let first = &results.actions[0];
@@ -48,7 +60,6 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
             crate::ui::apply_reading_size(reading, cx);
             draw_and_read(window, cx);
             assert_eq!(window.viewport_size(), capture_size);
-            assert_eq!(render::wide(window), reading == ReadingSize::Standard);
             let snapshots = gpui::base::test_support::snapshots(window);
             let due = snapshots
                 .iter()
@@ -64,7 +75,13 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
                 .expect("due-date filter trigger");
             let heading = snapshots
                 .iter()
-                .find(|node| node.label() == Some("Due this week"))
+                .find(|node| {
+                    node.label() == Some("Open")
+                        && node
+                            .path()
+                            .iter()
+                            .any(|id| id.to_string() == "action-group-heading-0")
+                })
                 .expect("first due group heading");
             let row = snapshots
                 .iter()
@@ -88,11 +105,7 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
             }
             row.bounds()
         });
-        let list_id = if reading == ReadingSize::Standard {
-            "actions-list"
-        } else {
-            "actions-and-decisions-list"
-        };
+        let list_id = "actions-list";
         let viewport = visual.debug_bounds(list_id).unwrap();
         let track = gpui::component::scroll::Scrollbar::width();
         assert!(
@@ -103,25 +116,41 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext) {
+fn space_reveals_an_externally_reordered_action_before_toggling_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
-    seed(&lib, 24);
-    let app = state(cx, dir.path(), lib);
-    let (_view, visual) = mount_in_shell(app.clone(), cx);
-    let [width, height] = [1440., 900.].map(gpui::Pixels::from);
-    visual.simulate_resize(size(width, height));
-    for reading in [ReadingSize::Standard, ReadingSize::Largest] {
-        shell_text_size(&app, visual, reading);
-        // Wide windows show actions and decisions in two lists, both
-        // `actions-rows` lists.
-        crate::ui::kit::assert_tab_region(
-            visual,
-            "Actions",
-            "actions-rows",
-            &["Due date", "Meeting date range"],
-        );
-    }
+    seed(&lib, 65);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    assert!(crate::ui::kit::tab_to(visual, "Action item list"));
+    visual.simulate_keystrokes("home");
+    let edit = view.read_with(visual, |view, _| {
+        Edit::toggle(&view.results.as_ref().unwrap().actions[0])
+    });
+    data::write(&lib, edit).unwrap();
+    app.update(visual, |s, cx| {
+        s.library_changed(
+            &crate::watch::Changes {
+                index: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    visual.run_until_parked();
+    let done = || {
+        items(&lib)
+            .into_iter()
+            .filter(|item| item.status == ActionStatus::Done)
+            .count()
+    };
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(done(), 1);
+    crate::ui::kit::dialog_gate::draw(visual);
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(done(), 0);
 }
 
 /// The date filter's calendar is a kit popover: at both sizes Tab reveals
@@ -135,6 +164,8 @@ fn actions_date_filter_popover_tab_reveals_and_escape_returns(cx: &mut TestAppCo
     seed(&lib, 4);
     let app = state(cx, dir.path(), lib);
     let (view, visual) = mount_in_shell(app.clone(), cx);
+    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    visual.run_until_parked();
     for reading in [ReadingSize::Standard, ReadingSize::Largest] {
         shell_text_size(&app, visual, reading);
         view.update_in(visual, |view, window, cx| {
@@ -177,17 +208,8 @@ fn actions_date_filter_is_named_and_works_from_the_keyboard(cx: &mut TestAppCont
     seed(&lib, 4);
     let app = state(cx, dir.path(), lib);
     let (view, visual) = mount(app, cx);
-    // A key pressed and released: buttons act on the release.
-    fn press(visual: &mut VisualTestContext, key: &'static str) {
-        let keystroke = gpui::Keystroke::parse(key).unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke });
-        visual.run_until_parked();
-    }
+    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    visual.run_until_parked();
     assert!(
         crate::ui::kit::tab_to(visual, "Meeting date range, not set"),
         "Tab reaches the named date filter"
@@ -217,8 +239,7 @@ fn actions_date_filter_is_named_and_works_from_the_keyboard(cx: &mut TestAppCont
 /// selection; it used to say so to a div that ignored it). When the wheel
 /// has moved its selected row out of view, Tab back to the list shows that
 /// row again, at both sizes, so Enter and Space never act out of view. The
-/// text size change in between swaps the wide lists for the combined one
-/// while the list holds focus: focus moves to the combined list.
+/// text size change in between keeps focus in the active tab.
 #[cfg(test)]
 #[gpui::test]
 fn r14_action_list_is_a_tab_stop_that_shows_its_selection(cx: &mut TestAppContext) {
@@ -230,20 +251,15 @@ fn r14_action_list_is_a_tab_stop_that_shows_its_selection(cx: &mut TestAppContex
     visual.update(|window, _| window.activate_window());
     for reading in [ReadingSize::Standard, ReadingSize::Largest] {
         shell_text_size(&app, visual, reading);
-        // Wide windows show the action list; narrow ones one combined list.
-        let pane = visual.update(|window, _| Pane::Actions.in_layout(window));
+        let pane = Pane::Actions;
         if reading == ReadingSize::Largest {
             let focus = view.read_with(visual, |view, _| view.panes[pane.slot()].focus.clone());
             assert!(
                 visual.update(|window, _| focus.is_focused(window)),
-                "focus followed the list into the combined layout"
+                "the active list kept focus across a change in text size"
             );
         }
-        let label = if pane == Pane::Actions {
-            "Action item list"
-        } else {
-            "Action items and decisions"
-        };
+        let label = "Action item list";
         assert!(
             crate::ui::kit::tab_to(visual, label),
             "{reading:?}: Tab reaches {label:?}"
@@ -815,6 +831,8 @@ fn r16_actions_page_reaches_its_filters_and_rows_in_a_short_window(cx: &mut Test
     seed(&lib, 6);
     let app = state(cx, dir.path(), lib);
     let (_, visual) = mount_in_shell(app.clone(), cx);
+    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    visual.run_until_parked();
     crate::ui::kit::resize(visual, 900., 420.);
     for (size, name) in [
         (ReadingSize::Standard, "Standard"),
@@ -927,16 +945,20 @@ fn wide_rows_have_unique_ids_that_survive_filtering(cx: &mut TestAppContext) {
     let second_decision = format!("decision-row-{second}-decision-1");
 
     visual.update(|window, cx| {
-        assert!(render::wide(window));
+        let tree = draw_and_read(window, cx);
+        for id in [&first_action, &second_action] {
+            let rows = tree.all(id);
+            assert_eq!(rows.len(), 1, "{id}");
+            assert_eq!(tree.nodes[rows[0]].role, "ListItem");
+        }
+        view.update(cx, |view, cx| {
+            view.pane = Pane::Decisions;
+            cx.notify();
+        });
         let tree = draw_and_read(window, cx);
         let source = tree.assert_button_label("decision-source-0", "Decided at 0:08");
         assert_eq!(source.description, "Open the transcript at 8 seconds");
-        for id in [
-            &first_action,
-            &second_action,
-            &first_decision,
-            &second_decision,
-        ] {
+        for id in [&first_decision, &second_decision] {
             let rows = tree.all(id);
             assert_eq!(rows.len(), 1, "{id}");
             assert_eq!(tree.nodes[rows[0]].role, "ListItem");
@@ -949,10 +971,15 @@ fn wide_rows_have_unique_ids_that_survive_filtering(cx: &mut TestAppContext) {
     visual.run_until_parked();
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
-        assert!(tree.all(&first_action).is_empty());
         assert!(tree.all(&first_decision).is_empty());
-        assert_eq!(tree.all(&second_action).len(), 1);
         assert_eq!(tree.all(&second_decision).len(), 1);
+        view.update(cx, |view, cx| {
+            view.pane = Pane::Actions;
+            cx.notify();
+        });
+        let tree = draw_and_read(window, cx);
+        assert!(tree.all(&first_action).is_empty());
+        assert_eq!(tree.all(&second_action).len(), 1);
     });
 }
 
@@ -967,10 +994,12 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
     let app = state_with_fake_cli(cx, dir.path(), lib.clone(), retention_cli(dir.path()));
     app.update(cx, |state, cx| state.navigate(Route::Actions, cx));
     let (view, visual) = mount(app, cx);
+    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    visual.run_until_parked();
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
-        tree.assert_heading("action-items-heading", 2);
-        tree.assert_heading("decisions-heading", 2);
+        tree.assert_heading("action-group-heading-0", 2);
+        assert_eq!(tree.read(tree.find("actions-tabs")).0, "TabList");
         assert_eq!(
             tree.read(tree.find("actions-status-filter")),
             ("RadioGroup", "Action item status")
@@ -1005,6 +1034,14 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
         let focus = view.read(cx).panes[Pane::Actions.slot()].focus.clone();
         focus.focus(window, cx);
     });
+    // A refreshed list can have focus without a selected action.
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert!(
+        items(&lib)
+            .iter()
+            .all(|item| item.status == ActionStatus::Open)
+    );
     visual.simulate_keystrokes("home space");
     visual.run_until_parked();
     assert_eq!(
@@ -1037,8 +1074,8 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
         window.resize(size(px(800.), px(640.)));
         let tree = draw_and_read(window, cx);
         assert_eq!(
-            tree.read(tree.find("actions-and-decisions-list")),
-            ("List", "Action items and decisions")
+            tree.read(tree.find("actions-list")),
+            ("List", "Action item list")
         );
         assert!(tree.all("decisions-list").is_empty());
     });
@@ -1186,13 +1223,9 @@ fn undo_focuses_the_visible_list_after_resizing(cx: &mut TestAppContext) {
     let app = state(cx, dir.path(), lib.clone());
     let (view, visual) = mount(app, cx);
 
-    for (before, width, after) in [
-        (Pane::Actions, 800., Pane::Combined),
-        (Pane::Combined, 1280., Pane::Actions),
-    ] {
+    for width in [800., 1280.] {
         visual.update(|window, cx| {
-            assert_eq!(before.in_layout(window), before);
-            let focus = view.read(cx).panes[before.slot()].focus.clone();
+            let focus = view.read(cx).panes[Pane::Actions.slot()].focus.clone();
             focus.focus(window, cx);
         });
         visual.simulate_keystrokes("home space");
@@ -1206,10 +1239,9 @@ fn undo_focuses_the_visible_list_after_resizing(cx: &mut TestAppContext) {
         visual.simulate_resize(size(px(width), px(900.)));
         crate::ui::kit::dialog_gate::click(visual, "actions-undo", gpui::Role::Button);
         visual.update(|window, cx| {
-            assert_eq!(before.in_layout(window), after);
             let panes = &view.read(cx).panes;
-            assert!(panes[after.slot()].focus.is_focused(window));
-            assert!(!panes[before.slot()].focus.is_focused(window));
+            assert!(panes[Pane::Actions.slot()].focus.is_focused(window));
+            assert!(!panes[Pane::Decisions.slot()].focus.is_focused(window));
         });
         assert!(
             items(&lib)
@@ -1289,13 +1321,15 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
 /// so the actions below the fold could not be marked done from the
 /// keyboard. Tab and Shift+Tab now walk every row.
 #[gpui::test]
-fn r14_actions_tab_reaches_rows_below_the_fold(cx: &mut TestAppContext) {
+fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
     seed(&lib, 40);
     let app = state(cx, dir.path(), lib);
-    let (_view, visual) = mount_in_shell(app.clone(), cx);
-    visual.simulate_resize(size(gpui::Pixels::from(1440.), gpui::Pixels::from(900.)));
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    visual.run_until_parked();
+    visual.simulate_resize(size(px(1440.), px(900.)));
     for (reading, name) in [
         (ReadingSize::Standard, "Standard"),
         (ReadingSize::Largest, "Largest"),
@@ -1306,10 +1340,413 @@ fn r14_actions_tab_reaches_rows_below_the_fold(cx: &mut TestAppContext) {
             &format!("Actions at {name}"),
             "actions-rows",
             &[
+                "Due date",
+                "Meeting date range",
                 "Done: Synthetic action 0",
                 "Done: Synthetic action 39",
-                "Decided at",
             ],
         );
+
+        view.update(visual, |view, cx| {
+            view.pane = Pane::Decisions;
+            cx.notify();
+        });
+        crate::ui::kit::assert_tab_region(visual, name, "actions-rows", &["Decided at"]);
+        view.update(visual, |view, cx| {
+            view.pane = Pane::Actions;
+            cx.notify();
+        });
     }
+}
+
+#[gpui::test]
+fn meeting_action_opens_a_focused_form_and_saves_the_preset_and_selected_person(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::kit::dialog_gate::{click, draw};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, _, owner) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    app.update(visual, |s, cx| s.open_meeting(meeting.clone(), cx));
+    visual.run_until_parked();
+    click(visual, "meeting-new-action", gpui::Role::Button);
+    assert_eq!(
+        app.read_with(visual, |s, _| s.route().clone()),
+        Route::Actions
+    );
+    visual.simulate_input("Review the map");
+    draw(visual);
+    let trigger = visual.update(|window, cx| {
+        let editor = view.read(cx).editor.as_ref().unwrap();
+        assert_eq!(editor.text.read(cx).value().as_str(), "Review the map");
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                node.path()
+                    .last()
+                    .is_some_and(|id| id.to_string() == "input")
+                    && node
+                        .path()
+                        .iter()
+                        .any(|id| id.to_string() == "action-edit-owner")
+            })
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(trigger, gpui::Modifiers::none());
+    draw(visual);
+    visual.simulate_input("nav");
+    draw(visual);
+    visual.simulate_keystrokes("down enter");
+    visual.run_until_parked();
+    click(visual, "action-save", gpui::Role::Button);
+    let saved = broscribe_core::manual_actions::load(&lib).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].owner_person_id, Some(owner));
+    assert_eq!(saved[0].meeting_id, Some(meeting));
+    assert_eq!(
+        saved[0].due,
+        Some(data::week_end(chrono::Local::now().date_naive()))
+    );
+    assert_eq!(saved[0].text, "Review the map");
+    assert!(view.read_with(visual, |v, _| v.editor.is_none()));
+}
+
+#[gpui::test]
+fn standalone_action_edit_and_delete_use_the_revision_shown_before_confirmation(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::kit::dialog_gate::{click, draw};
+    use broscribe_core::manual_actions;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app, cx);
+    click(visual, "actions-new", gpui::Role::Button);
+    visual.simulate_keystrokes("enter");
+    assert!(manual_actions::load(&lib).unwrap().is_empty());
+    visual.simulate_input("  Prepare the draft  ");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    let shown = items(&lib).pop().unwrap();
+    assert_eq!(shown.text, "Prepare the draft");
+    assert!(shown.meeting_id.is_none());
+    let menu = format!("actions-options--{}", shown.action_id);
+    click(visual, &menu, gpui::Role::Button);
+    visual.simulate_keystrokes("home enter");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let text = view
+            .read(cx)
+            .editor
+            .as_ref()
+            .expect("Edit opens the form")
+            .text
+            .clone();
+        text.update(cx, |field, cx| {
+            field.set_value("Check the draft", window, cx)
+        });
+    });
+    click(visual, "action-save", gpui::Role::Button);
+    let current = items(&lib).pop().unwrap();
+    assert_eq!(current.text, "Check the draft");
+    view.read_with(visual, |v, _| {
+        assert_eq!(
+            v.panes[Pane::Actions.slot()].selected,
+            Some(Selection::Action(Key::from(&current)))
+        );
+    });
+    assert_ne!(current.revision, shown.revision);
+    let open = |visual: &mut VisualTestContext, item: &ActionItem| {
+        click(visual, &menu, gpui::Role::Button);
+        visual.simulate_keystrokes("end enter");
+        visual.run_until_parked();
+        draw(visual);
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("action-delete-text")).1, item.text);
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|node| node
+                        .path()
+                        .last()
+                        .is_some_and(|id| id.to_string() == "action-delete-cancel")
+                        && node.focused() == Some(true))
+            );
+        });
+    };
+    open(visual, &current);
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(items(&lib), std::slice::from_ref(&current));
+    open(visual, &current);
+    let _reverse = data::write(&lib, data::Edit::toggle(&current)).unwrap();
+    click(visual, "action-delete-confirm", gpui::Role::Button);
+    let changed = items(&lib).pop().unwrap();
+    assert_eq!(changed.status, ActionStatus::Done);
+    assert_eq!(
+        view.read_with(visual, |v, _| v.outcome.map(|(_, key)| key)),
+        Some(CopyKey::ActionsChanged)
+    );
+    let stale = data::save_fields(
+        &lib,
+        Some(&current),
+        manual_actions::Create {
+            text: "Overwrite".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(stale.code(), "action_changed");
+    open(visual, &changed);
+    click(visual, "action-delete-confirm", gpui::Role::Button);
+    assert!(items(&lib).is_empty());
+    assert!(manual_actions::load(&lib).unwrap().is_empty());
+}
+
+#[test]
+fn summary_corrections_preserve_text_and_reject_a_changed_owner_or_deadline() {
+    use broscribe_core::manual_actions::Create;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 0);
+    let shown = items(&lib).remove(0);
+    assert!(shown.owner_person_id.is_some());
+    let fields = || Create {
+        meeting_id: shown.meeting_id.clone(),
+        text: "Unexpected".into(),
+        ..Default::default()
+    };
+    data::save_fields(&lib, Some(&shown), fields(), false).unwrap();
+    let corrected = items(&lib)
+        .into_iter()
+        .find(|a| a.meeting_id == shown.meeting_id)
+        .unwrap();
+    assert_eq!(corrected.text, shown.text);
+    assert_eq!(corrected.owner_person_id, None);
+    assert_eq!(corrected.due, None);
+    assert_eq!(
+        data::save_fields(&lib, Some(&shown), fields(), false)
+            .unwrap_err()
+            .code(),
+        "action_changed"
+    );
+    assert!(
+        broscribe_core::manual_actions::load(&lib)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let today = chrono::Local::now().date_naive();
+    for due in [Some(today), today.succ_opt()] {
+        data::save_fields(
+            &lib,
+            None,
+            broscribe_core::manual_actions::Create {
+                text: format!("Task {}", due.unwrap()),
+                due,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    }
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    app.update(visual, |s, cx| s.navigate(Route::Today, cx));
+    visual.run_until_parked();
+    click(visual, "today-action-done-0", gpui::Role::CheckBox);
+    for due in [Due::Today, Due::Week] {
+        let filters = Filters {
+            due,
+            status: Status::Done,
+            ..Default::default()
+        };
+        let done = data::read(&lib, &filters, None).unwrap().actions;
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].status, ActionStatus::Done);
+        assert_eq!(done[0].due, Some(today));
+    }
+    click(visual, "today-action-undo", gpui::Role::Button);
+    assert!(items(&lib).iter().all(|a| a.status == ActionStatus::Open));
+    click(visual, "today-actions-due", gpui::Role::Button);
+    view.read_with(visual, |v, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        assert_eq!(v.filters.due, Due::Today);
+        let rows = &v.results.as_ref().unwrap().actions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].due, Some(today));
+    });
+}
+
+#[gpui::test]
+fn missing_summary_footer_navigates_to_the_filtered_meeting_library(cx: &mut TestAppContext) {
+    use broscribe_core::schema::ImportKind;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 0);
+    ops::with_index(&lib, |tx, index| {
+        for (title, kind) in [
+            ("Workshop without notes", ImportKind::Meeting),
+            ("Recorded lecture", ImportKind::OtherAudio),
+        ] {
+            let mut meeting = Meeting::new(
+                MeetingId::random(),
+                MeetingSource::Import,
+                chrono::Local::now().fixed_offset(),
+            );
+            meeting.import_kind = kind;
+            meeting.title = Some(title.into());
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    assert_eq!(
+        view.read_with(visual, |v, _| v
+            .results
+            .as_ref()
+            .unwrap()
+            .catalog
+            .without_summary),
+        1
+    );
+    crate::ui::kit::dialog_gate::click(visual, "actions-without-summary", gpui::Role::Button);
+    visual.update(|window, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Meetings);
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.name == "Remove filter No summary")
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.name.contains("Workshop without notes"))
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("Recorded lecture"))
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("Synthetic trial"))
+        );
+    });
+}
+
+#[test]
+fn action_sorts_keep_status_groups_and_put_unset_fields_last() {
+    use broscribe_core::manual_actions::Create;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (_, _, owner) = seed(&lib, 0);
+    let today = chrono::Local::now().date_naive();
+    for (text, owner, due) in [
+        ("Task one", None, Some(today)),
+        ("Task two", Some(owner), None),
+        ("Task three", None, today.succ_opt()),
+    ] {
+        data::save_fields(
+            &lib,
+            None,
+            Create {
+                text: text.into(),
+                owner,
+                due,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    }
+    let mut filter = Filters {
+        words: "Task".into(),
+        ..Default::default()
+    };
+    let result = data::read(&lib, &filter, None).unwrap();
+    assert_eq!(
+        result
+            .actions
+            .iter()
+            .map(|a| a.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Task one", "Task three", "Task two"]
+    );
+    let reverse = data::write(&lib, Edit::set(&result.actions[0], ActionStatus::Dropped)).unwrap();
+    data::write(&lib, Edit::toggle(&result.actions[1])).unwrap();
+    filter.sort = data::Sort::Owner;
+    let result = data::read(&lib, &filter, None).unwrap();
+    assert_eq!(result.open_count, 1);
+    assert_eq!(
+        result.actions.iter().map(|a| a.status).collect::<Vec<_>>(),
+        [
+            ActionStatus::Open,
+            ActionStatus::Done,
+            ActionStatus::Dropped
+        ]
+    );
+    data::write(&lib, reverse).unwrap();
+    let result = data::read(&lib, &filter, None).unwrap();
+    assert_eq!(result.open_count, 2);
+    assert_eq!(result.actions[0].text, "Task two");
+    assert_eq!(result.actions[1].text, "Task one");
+}
+
+#[gpui::test]
+fn escape_returns_from_the_new_action_form_and_row_menu_to_their_openers(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::{click, draw};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, _, _) = seed(&lib, 0);
+    let (view, visual) = mount_in_shell(state(cx, dir.path(), lib.clone()), cx);
+    click(visual, "actions-new", gpui::Role::Button);
+    visual.simulate_input("Cancel this draft");
+    visual.simulate_keystrokes("escape");
+    draw(visual);
+    visual.update(|window, cx| {
+        assert!(view.read(cx).editor.is_none());
+        assert!(view.read(cx).new_action_focus.is_focused(window));
+    });
+    assert!(
+        broscribe_core::manual_actions::load(&lib)
+            .unwrap()
+            .is_empty()
+    );
+    let trigger = format!("actions-options-{meeting}-action-1");
+    click(visual, &trigger, gpui::Role::Button);
+    visual.simulate_keystrokes("escape");
+    draw(visual);
+    let opener = visual.update(|window, cx| window.focused(cx).unwrap());
+    press(visual, "enter");
+    draw(visual);
+    visual.simulate_keystrokes("home enter");
+    draw(visual);
+    assert!(view.read_with(visual, |v, _| v.editor.is_some()));
+    visual.simulate_keystrokes("escape");
+    draw(visual);
+    visual.update(|window, cx| {
+        assert!(view.read(cx).editor.is_none());
+        assert!(opener.is_focused(window));
+    });
 }

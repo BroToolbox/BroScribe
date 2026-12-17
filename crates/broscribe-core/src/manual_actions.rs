@@ -230,10 +230,7 @@ pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
     tx.index_changed(IndexItem::ManualActions)?;
     let mut published = false;
     match fsutil::write_atomic_tracked_with_mode(&path, &bytes, Some(0o600), &mut published) {
-        Err(_) if published => Err(Error::Service {
-            code: "action_sync_uncertain",
-            message: "The action change is visible, but may not survive a power loss. Check the action list before retrying.".into(),
-        }),
+        Err(_) if published => Err(ops::action_sync_uncertain()),
         result => result,
     }
 }
@@ -250,17 +247,9 @@ fn publish(tx: &WriteTx<'_>, index: &mut Index, items: &[ManualAction]) -> Resul
         .map(|item| item.resolved(tx.library()))
         .collect::<Result<Vec<_>>>()?;
     save(tx, items)?;
-    index.replace_manual_actions(&rows).map_err(|error| {
-        tracing::warn!(
-            code = error.code(),
-            "manual actions saved with index repair pending"
-        );
-        Error::Service {
-            code: "action_saved_index_pending",
-            message: "The action change was saved. Repair the library index before continuing."
-                .into(),
-        }
-    })?;
+    index
+        .replace_manual_actions(&rows)
+        .map_err(ops::action_saved_index_pending)?;
     tx.index_synced(&IndexItem::ManualActions);
     Ok(())
 }

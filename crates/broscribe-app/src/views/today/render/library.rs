@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
+use crate::i18n::{self, Key, PluralKey};
 use crate::ui::kit::Button;
 use broscribe_core::schema::{ProcessingStatus, Source};
 use chrono::Local;
 use gpui::component::ActiveTheme as _;
+use gpui::component::Disableable as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role,
@@ -178,6 +180,9 @@ impl TodayView {
             ));
         }
 
+        if let Some(due) = self.due_today(cx) {
+            rows.push(due);
+        }
         let count = self.review_count.filter(|count| *count > 0);
         if count.is_some()
             && let Some(library) = &self.rows
@@ -271,96 +276,226 @@ impl TodayView {
         })))
     }
 
+    fn due_today(&self, cx: &Context<Self>) -> Option<Div> {
+        let n = self.rows.as_ref()?.actions.due_count;
+        (n > 0).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .child(kit::focus_target(kit::text_action(
+                    "today-actions-due",
+                    i18n::plural(PluralKey::ActionsDueCount, n as u64, cx),
+                    cx,
+                    |view, _, cx| {
+                        view.emit(AppEvent::OpenTodayActions { due_today: true }, cx);
+                    },
+                )))
+        })
+    }
+
     pub(super) fn actions(&self, cx: &Context<Self>) -> Option<Div> {
-        let rows = self.rows.as_ref()?;
-        if rows.action_error {
-            return Some(column(kit::SPACE_2).child(kit::status_line(
-                "today-action-read-error",
-                StatusKind::Failed,
-                "Couldn’t read your action items.",
+        let t = |key| i18n::t(key, cx);
+        let feedback = self.action_feedback.map(|(kind, key)| {
+            kit::notice_line(
+                "today-action-status",
+                kind,
+                t(key),
+                "",
+                self.action_undo.as_ref().map(|edit| {
+                    let edit = edit.clone();
+                    let shown = self.library_version.clone();
+                    let label = i18n::fmt(Key::ActionsUndoNamed, &[("text", &edit.text)], cx);
+                    kit::text_action(
+                        "today-action-undo",
+                        t(Key::ActionsUndo),
+                        cx,
+                        move |view, _, cx| view.save_action(shown.as_ref(), edit.clone(), true, cx),
+                    )
+                    .accessibility_label(label)
+                    .into_any_element()
+                }),
                 cx,
-            )));
+            )
+        });
+        // A saved edit can itself leave the index awaiting repair.
+        let Some(rows) = &self.rows else {
+            return feedback;
+        };
+        if rows.action_error {
+            return Some(
+                column(kit::SPACE_2)
+                    .children(feedback)
+                    .child(kit::focus_target(kit::retry_line(
+                        "today-action-read-error",
+                        t(Key::ActionsTodayFailed),
+                        cx,
+                        |view, _, cx| view.sync_library(true, cx),
+                    ))),
+            );
         }
-        if rows.actions.items.is_empty() {
+        let actions = &rows.actions;
+        let due = actions.due_count > 0;
+        if actions.items.is_empty() && !due && feedback.is_none() {
             return None;
         }
         let all = kit::text_action(
             "today-all-actions",
-            "All action items",
+            t(Key::ActionsAllItems),
             cx,
-            |view, _, cx| view.navigate(Route::Actions, cx),
+            |view, _, cx| {
+                view.emit(AppEvent::OpenTodayActions { due_today: false }, cx);
+            },
         );
-        let section = section(
+        let mut section = section(
             "today-actions",
-            "Your action items",
-            Some(plural(rows.actions.total, "open item")),
+            t(if due {
+                Key::ActionsToday
+            } else {
+                Key::ActionsYours
+            }),
+            Some(if due {
+                format::integer_in(i18n::locale(cx), actions.due_count)
+            } else {
+                i18n::plural(PluralKey::ActionsPersonalCount, actions.total as u64, cx)
+            }),
             Some(kit::focus_target(all).into_any_element()),
             cx,
-        );
-        let today = Local::now().date_naive();
-        Some(
-            section.child(
+        )
+        .children(feedback);
+        // Keep the five personal items available even when other people have deadlines today.
+        let personal: Vec<_> = actions
+            .items
+            .iter()
+            .filter(|item| !actions.today.contains(item))
+            .collect();
+        if due {
+            section = section.child(
+                kit::desk_card("today-due-list", cx)
+                    .role(Role::List)
+                    .aria_label(t(Key::ActionsToday))
+                    .children(
+                        actions
+                            .today
+                            .iter()
+                            .enumerate()
+                            .map(|(i, item)| self.action_row(i, i != 0, item, cx)),
+                    ),
+            );
+            if !personal.is_empty() {
+                section = section.child(
+                    crate::ui::heading("today-personal", t(Key::ActionsYours))
+                        .aria_level(3)
+                        .text_role(TextRole::Label),
+                );
+            }
+        }
+        if !personal.is_empty() {
+            section = section.child(
                 kit::desk_card("today-action-list", cx)
                     .role(Role::List)
-                    .aria_label("Your open action items")
-                    .children(rows.actions.items.iter().enumerate().map(|(i, item)| {
-                        let meeting = item.meeting_id.clone().map(|id| {
-                            let title = meeting_title(item.meeting_title.as_deref());
-                            kit::design_button(
-                                ("today-action-meeting", i),
-                                title.to_owned(),
-                                ActionStyle {
-                                    variant: ActionVariant::Link,
-                                    size: ActionSize::Small,
-                                    ..ActionStyle::default()
-                                },
-                                cx,
-                                move |view, _, cx| view.open_meeting(id.clone(), cx),
-                            )
-                            .text_color(cx.theme().muted_foreground)
-                            .tooltip("Open meeting")
-                        });
-                        row(("today-action-row", i), i != 0, cx)
-                            .role(Role::ListItem)
-                            .flex_col()
-                            .items_start()
-                            .py(if self.layout.compact() {
-                                kit::SPACE_1
-                            } else {
-                                kit::SPACE_2
-                            })
-                            .gap(kit::SPACE_1)
-                            .child(body(("today-action-text", i), item.text.clone()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(kit::SPACE_2)
-                                    .children(item.due.map(|date| {
-                                        let overdue = date < today;
-                                        let (shown, spoken) = format::due(date, today, overdue);
-                                        div()
-                                            .id(("today-action-due", i))
-                                            .spoken(Role::Label, spoken)
-                                            .text_role(TextRole::Caption)
-                                            .whitespace_normal()
-                                            .text_color(if overdue {
-                                                crate::ui::brand::brand(cx).warning
-                                            } else {
-                                                cx.theme().muted_foreground
-                                            })
-                                            .child(if overdue {
-                                                format!("Overdue · was due {shown}")
-                                            } else {
-                                                format!("Due {shown}")
-                                            })
-                                    }))
-                                    .children(meeting.map(kit::focus_target)),
-                            )
+                    .aria_label(t(Key::ActionsYourList))
+                    .children(personal.into_iter().enumerate().map(|(i, item)| {
+                        self.action_row(actions.today.len() + i, i != 0, item, cx)
                     })),
-            ),
-        )
+            );
+        }
+        Some(section)
+    }
+
+    fn action_row(
+        &self,
+        i: usize,
+        divider: bool,
+        item: &broscribe_core::index::ActionItem,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        use crate::views::actions::data;
+        let locale = i18n::locale(cx);
+        let today = Local::now().date_naive();
+        let edit = data::Edit::toggle(item);
+        let shown = self.library_version.clone();
+        let checkbox = kit::Checkbox::new(("today-action-done", i))
+            .checked(false)
+            .disabled(self.action_write.is_some())
+            .accessibility_label(i18n::fmt(
+                Key::ActionsDoneNamed,
+                &[("text", &item.text)],
+                cx,
+            ))
+            .on_change(cx.listener(move |view, _, _, cx| {
+                view.save_action(shown.as_ref(), edit.clone(), false, cx)
+            }));
+        let meeting = item.meeting_id.clone().map(|id| {
+            let title = item
+                .meeting_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| i18n::t(Key::CommonUntitledMeeting, cx));
+            kit::design_button(
+                ("today-action-meeting", i),
+                title.to_owned(),
+                ActionStyle {
+                    variant: ActionVariant::Link,
+                    size: ActionSize::Small,
+                    ..Default::default()
+                },
+                cx,
+                move |view, _, cx| view.open_meeting(id.clone(), cx),
+            )
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(i18n::t(Key::ActionsOpenMeeting, cx))
+        });
+        row(("today-action-row", i), divider, cx)
+            .role(Role::ListItem)
+            .items_start()
+            .gap(kit::SPACE_2)
+            .py(if self.layout.compact() {
+                kit::SPACE_1
+            } else {
+                kit::SPACE_2
+            })
+            .child(kit::focus_target(checkbox))
+            .child(
+                column(kit::SPACE_1)
+                    .flex_1()
+                    .min_w_0()
+                    .child(body(("today-action-text", i), item.text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .when_some(item.owner.as_ref(), |row, owner| {
+                                row.child(caption(("today-action-owner", i), owner.clone(), cx))
+                            })
+                            .children(item.due.map(|date| {
+                                let overdue = date < today;
+                                let (shown, spoken) = format::due_in(locale, date, today, overdue);
+                                div()
+                                    .id(("today-action-due", i))
+                                    .spoken(Role::Label, spoken)
+                                    .text_role(TextRole::Caption)
+                                    .whitespace_normal()
+                                    .text_color(if overdue {
+                                        crate::ui::brand::brand(cx).warning
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(i18n::fmt(
+                                        if overdue {
+                                            Key::ActionsOverdueDate
+                                        } else {
+                                            Key::FormatDueOn
+                                        },
+                                        &[("date", &shown)],
+                                        cx,
+                                    ))
+                            }))
+                            .children(meeting.map(kit::focus_target)),
+                    ),
+            )
     }
 
     pub(super) fn recent(&self, empty: bool, cx: &Context<Self>) -> Div {

@@ -532,6 +532,32 @@ impl MainWindow {
                 &state,
                 window,
                 |this, _, event: &crate::state::AppEvent, window, cx| {
+                    if let crate::state::AppEvent::NewMeetingAction(id) = event
+                        && this.state.read(cx).route() == &Route::meeting(id.clone())
+                    {
+                        this.state
+                            .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                        this.sync_route(window, cx);
+                        this.actions.begin(Some(id.clone()), window, cx);
+                    }
+                    if let crate::state::AppEvent::OpenTodayActions { due_today } = event
+                        && matches!(this.state.read(cx).route(), Route::Today)
+                    {
+                        this.state
+                            .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                        this.sync_route(window, cx);
+                        this.actions.show_today(*due_today, window, cx);
+                    }
+                    if matches!(event, crate::state::AppEvent::MeetingsWithoutSummary)
+                        && matches!(this.state.read(cx).route(), Route::Actions)
+                    {
+                        this.state
+                            .update(cx, |state, cx| state.navigate(Route::Meetings, cx));
+                        // Restore the destination before applying the new library-wide filter.
+                        this.sync_route(window, cx);
+                        this.library
+                            .update(cx, |view, cx| view.show_without_summary(window, cx));
+                    }
                     if let crate::state::AppEvent::ConfirmRetriedDeletion {
                         id,
                         recording_plan,
@@ -2651,6 +2677,20 @@ impl MainWindow {
                             .tooltip(kit::title_tooltip(label)),
                     )
                     .when(
+                        matches!(self.shown.route, Route::Actions) && main_width >= 46.,
+                        |title| {
+                            title.when_some(self.actions.open_count(cx), |title, count| {
+                                title.child(
+                                    text_line("actions-open-count", Role::Status, count)
+                                        .text_role(TextRole::Caption)
+                                        .text_color(theme.muted_foreground)
+                                        .min_w_0()
+                                        .truncate(),
+                                )
+                            })
+                        },
+                    )
+                    .when(
                         !compact_search && matches!(self.shown.route, Route::Today),
                         |title| {
                             title.child(
@@ -2690,6 +2730,21 @@ impl MainWindow {
             })
             .when(compact_search && !search_in_navigation, |end| {
                 end.child(search_button())
+            })
+            .when(matches!(self.shown.route, Route::Actions), |end| {
+                end.child(
+                    kit::design_button(
+                        "actions-new",
+                        i18n::t_in(locale, Key::ActionsNew),
+                        kit::ActionStyle {
+                            before: Some(icons::ADD),
+                            ..Default::default()
+                        },
+                        cx,
+                        |this, window, cx| this.actions.begin(None, window, cx),
+                    )
+                    .track_focus(&self.actions.new_action_focus(cx)),
+                )
             })
             .when(!wrap, |end| end.children(self.main_menu_control(cx)));
         let (bar, extra) = if wrap {
@@ -6792,7 +6847,7 @@ mod tests {
                     "Today",
                     "Meetings",
                     "Review",
-                    "Action items",
+                    "Actions",
                     "People",
                 ]
             );
@@ -7139,7 +7194,7 @@ mod tests {
                     "Today",
                     meetings_label.as_str(),
                     "Review",
-                    "Action items",
+                    "Actions",
                     "People",
                     "Live",
                     "Transcribe a file",
@@ -8221,11 +8276,7 @@ mod tests {
         let (_main, visual) = split_shell(&state, cx);
         let visits = [
             (Route::Today, "Back to Today", "Forward to Today"),
-            (
-                Route::Actions,
-                "Back to Action items",
-                "Forward to Action items",
-            ),
+            (Route::Actions, "Back to Actions", "Forward to Actions"),
             (Route::Activity, "Back to Activity", "Forward to Activity"),
             (Route::Live, "Back to Live", "Forward to Live"),
             (
@@ -17800,7 +17851,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                 }
             });
         }
-        // ArrowUp returns to Today and ⌘4 focuses content on Action items.
+        // ArrowUp returns to Today and ⌘4 focuses content on Actions.
         for _ in 1..SidebarPlace::ALL.len() {
             visual.simulate_keystrokes("up");
             visual.run_until_parked();

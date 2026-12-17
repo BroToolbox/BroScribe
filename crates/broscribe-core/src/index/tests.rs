@@ -2541,6 +2541,13 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     {
         let legacy = Index::open_unmigrated(lib.root()).unwrap();
         assert_eq!(legacy.count_meetings_without_summary().unwrap(), expected);
+        let rows = legacy
+            .search_meetings(&SearchQuery {
+                meeting: Some(m.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].row.import_kind, ImportKind::OtherAudio);
         let hits = legacy.search(&text("começa")).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].display_speaker_name(), "");

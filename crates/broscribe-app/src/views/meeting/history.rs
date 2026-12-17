@@ -196,7 +196,17 @@ impl FieldEdit {
                         index.upsert_meeting(tx, &meeting)?;
                     }
                     (Scope::Action(action), Value::Action(previous)) => {
-                        ops::set_action_status(tx, index, id, action, previous.status)?;
+                        // Summary regeneration preserves user-edited statuses.
+                        // Undo must also restore who supplied the original.
+                        ops::restore_action_status(
+                            tx,
+                            index,
+                            id,
+                            action,
+                            previous.status,
+                            previous.status_source,
+                            previous.status_updated_at,
+                        )?;
                     }
                     (Scope::Line { fingerprints, .. }, Value::Line(overlays)) => {
                         let person = overlays.first().map(|overlay| &overlay.person_id);
@@ -433,6 +443,9 @@ impl MeetingView {
                         )
                     }
                     Err(error) => {
+                        if let Some(notice) = Notice::published_action_warning(&error, cx) {
+                            return notice;
+                        }
                         from.push(step);
                         Notice::Error(failure_text(
                             if redo {

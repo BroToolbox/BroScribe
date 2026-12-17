@@ -29,6 +29,8 @@ pub(super) struct LibraryRows {
 pub(super) struct ActionPreview {
     pub items: Vec<ActionItem>,
     pub total: usize,
+    pub today: Vec<ActionItem>,
+    pub due_count: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,7 +106,7 @@ impl LibraryRows {
         // can't, leave recent meetings and review work available.
         let (index, actions) = match Index::open_for_actions(lib) {
             Ok(index) => {
-                let actions = read_actions(lib, &index);
+                let actions = index.read_snapshot(|| read_actions(lib, &index));
                 (index, actions)
             }
             Err(error) => (
@@ -196,8 +198,34 @@ fn preview(text: &str) -> String {
 }
 
 fn read_actions(lib: &Library, index: &Index) -> Result<ActionPreview> {
+    let today = chrono::Local::now().date_naive();
+    let mut preview = ActionPreview::default();
+    // Due today includes people other than Me and unassigned manual actions.
+    // Keep the existing personal preview independent, including name/alias matches.
+    let all = ActionQuery {
+        status: Some(ActionStatus::Open),
+        ..Default::default()
+    };
+    let mut request = CursorRequest::first(ACTION_PAGE_SIZE);
+    loop {
+        let page = index.list_actions_page(&all, &request)?;
+        for item in page
+            .items
+            .into_iter()
+            .filter(|item| item.due == Some(today))
+        {
+            preview.due_count += 1;
+            if preview.today.len() < ACTION_PREVIEW_LIMIT {
+                preview.today.push(item);
+            }
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        request = CursorRequest::after(cursor, ACTION_PAGE_SIZE);
+    }
     let Some(me) = lib.self_person()? else {
-        return Ok(ActionPreview::default());
+        return Ok(preview);
     };
     let query = ActionQuery {
         owner: Some(me.id),
@@ -205,10 +233,6 @@ fn read_actions(lib: &Library, index: &Index) -> Result<ActionPreview> {
         ..ActionQuery::default()
     };
     let mut request = CursorRequest::first(ACTION_PAGE_SIZE);
-    let mut preview = ActionPreview {
-        items: Vec::with_capacity(ACTION_PREVIEW_LIMIT),
-        total: 0,
-    };
     // The index pages newest meetings first. Keep the earliest due items
     // seen on any page and count every match from the same index revision.
     let order = |item: &ActionItem| (item.due.is_none(), item.due, Reverse(item.started_at));

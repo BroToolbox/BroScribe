@@ -1,6 +1,7 @@
 //! The Actions route owns cross-meeting reads, selection and status Undo.
 
 pub(super) mod data;
+mod editor;
 mod filter_picker;
 mod render;
 #[cfg(test)]
@@ -18,9 +19,11 @@ use gpui::{
     ListAlignment, ListState, Subscription, Task, Window,
 };
 
-use self::data::{Due, Edit, Filters, Group, Key, Results, Source, Status};
+use self::data::{Due, Edit, Filters, Key, Results, Source, Status};
+use crate::i18n::{self, Key as CopyKey, PluralKey};
 use crate::state::{AppEvent, AppState, Route, SummarySettingsSection};
 use crate::ui::{MainWindow, kit};
+use editor::Editor;
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -42,14 +45,59 @@ impl Surface {
         cx: &mut Context<MainWindow>,
     ) -> Self {
         let view = cx.new(|cx| ActionsView::new(state.clone(), window, cx));
-        let menu = cx.observe_in(&view, window, |main, _, window, cx| {
+        let mut count = None;
+        let menu = cx.observe_in(&view, window, move |main, view, window, cx| {
             main.publish_menu(window, cx);
+            let next = view.read(cx).results.as_ref().map(|r| r.open_count);
+            if next != count && matches!(view.read(cx).state.read(cx).route(), Route::Actions) {
+                count = next;
+                cx.notify();
+            }
         });
         Self {
             view,
             search_words: None,
             _menu: menu,
         }
+    }
+
+    pub(crate) fn new_action_focus(&self, cx: &gpui::App) -> FocusHandle {
+        self.view.read(cx).new_action_focus.clone()
+    }
+
+    pub(crate) fn begin(
+        &self,
+        meeting: Option<MeetingId>,
+        window: &mut Window,
+        cx: &mut Context<MainWindow>,
+    ) {
+        self.view
+            .update(cx, |view, cx| view.begin(None, meeting, window, cx));
+    }
+
+    pub(crate) fn show_today(
+        &self,
+        due_today: bool,
+        window: &mut Window,
+        cx: &mut Context<MainWindow>,
+    ) {
+        self.view.update(cx, |view, cx| {
+            view.pane = Pane::Actions;
+            view.advanced = due_today;
+            view.clear(window, cx);
+            if due_today {
+                view.filters.due = Due::Today;
+                view.filters.status = Status::Open;
+                view.filter_changed(false, cx);
+            }
+        });
+    }
+
+    pub(crate) fn open_count(&self, cx: &gpui::App) -> Option<String> {
+        let view = self.view.read(cx);
+        view.results
+            .as_ref()
+            .map(|results| i18n::plural(PluralKey::ActionsOpenCount, results.open_count as u64, cx))
     }
 
     pub(crate) fn focus_words(&self, window: &mut Window, cx: &mut Context<MainWindow>) {
@@ -89,6 +137,8 @@ impl Surface {
         self.view.update(cx, |view, cx| {
             let active = matches!(route, Route::Actions);
             if active && let Some(words) = from_search {
+                view.resume_focus = None;
+                view.pane = Pane::Actions;
                 view.words
                     .update(cx, |input, cx| input.set_value(words, window, cx));
                 view.words_changed(false, cx);
@@ -105,7 +155,6 @@ impl Surface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pane {
-    Combined,
     Actions,
     Decisions,
 }
@@ -113,27 +162,17 @@ enum Pane {
 impl Pane {
     fn slot(self) -> usize {
         match self {
-            Self::Combined => 0,
-            Self::Actions => 1,
-            Self::Decisions => 2,
-        }
-    }
-
-    fn in_layout(self, window: &Window) -> Self {
-        match (render::wide(window), self) {
-            (false, _) => Self::Combined,
-            (true, Self::Combined) => Self::Actions,
-            (true, pane) => pane,
+            Self::Actions => 0,
+            Self::Decisions => 1,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    Actions,
-    ActionGroup(Group),
+    ActionGroup(ActionStatus),
+    Footer,
     Action(usize),
-    Decisions,
     DecisionMeeting(usize),
     Decision(usize),
 }
@@ -158,22 +197,29 @@ struct UndoOffer {
 
 struct ActionsView {
     state: Entity<AppState>,
+    new_action_focus: FocusHandle,
     words: Entity<InputState>,
     dates: Entity<DateField>,
     filters: Filters,
     results: Option<Results>,
-    rows: [Vec<Row>; 3],
-    panes: [ListPane; 3],
+    rows: [Vec<Row>; 2],
+    panes: [ListPane; 2],
+    pane: Pane,
+    editor: Option<Editor>,
+    advanced: bool,
+    locale: i18n::Locale,
     resume_focus: Option<Pane>,
     active: bool,
     revisions: (u64, u64),
     results_revision: Option<(u64, u64)>,
     read: Option<Task<()>>,
-    read_error: Option<String>,
+    day_watch: Option<Task<()>>,
+    read_error: Option<CopyKey>,
     write: Option<Task<()>>,
     undo: Option<UndoOffer>,
     undo_generation: u64,
-    outcome: Option<(kit::StatusKind, String)>,
+    outcome: Option<(kit::StatusKind, CopyKey)>,
+    reveal_after_edit: bool,
     edit_pane: Option<Pane>,
     source: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -181,20 +227,45 @@ struct ActionsView {
 
 impl ActionsView {
     fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let words = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by words"));
+        let locale = i18n::locale(cx);
+        let words = cx
+            .new(|cx| InputState::new(window, cx).placeholder(i18n::t(CopyKey::ActionsWords, cx)));
         let dates = cx.new(|cx| {
-            DateField::range("actions-dates", "Meeting date range", "When", window, cx).presets(
-                |today| {
-                    vec![
-                        ("Today".into(), today, today),
-                        ("Last 7 days".into(), today - chrono::Days::new(6), today),
-                        ("Last 30 days".into(), today - chrono::Days::new(29), today),
-                    ]
-                },
+            DateField::range(
+                "actions-dates",
+                i18n::t(CopyKey::ActionsDateRange, cx),
+                i18n::t(CopyKey::ActionsWhen, cx),
+                window,
+                cx,
             )
+            .presets(move |today| date_presets(locale, today))
         });
         let revisions = Self::revisions(state.read(cx));
         let subscriptions = vec![
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                let locale = i18n::locale(cx);
+                this.locale = locale;
+                this.words.update(cx, |input, cx| {
+                    input.set_placeholder(i18n::t(CopyKey::ActionsWords, cx), window, cx)
+                });
+                this.dates.update(cx, |dates, cx| {
+                    dates.relabel_range(
+                        i18n::t(CopyKey::ActionsDateRange, cx),
+                        i18n::t(CopyKey::ActionsWhen, cx),
+                        move |today| date_presets(locale, today),
+                        cx,
+                    )
+                });
+                if let Some(editor) = &this.editor {
+                    editor.text.update(cx, |input, cx| {
+                        input.set_placeholder(i18n::t(CopyKey::ActionsWhat, cx), window, cx)
+                    });
+                }
+                this.results_revision = None;
+                if this.active {
+                    this.read(true, false, cx);
+                }
+            }),
             cx.observe(&state, |this, state, cx| {
                 let revisions = Self::revisions(state.read(cx));
                 if revisions != this.revisions {
@@ -220,11 +291,16 @@ impl ActionsView {
         ];
         let mut view = Self {
             state,
+            new_action_focus: cx.focus_handle(),
             words,
             dates,
             filters: Filters::default(),
             results: None,
             rows: Default::default(),
+            pane: Pane::Actions,
+            editor: None,
+            advanced: false,
+            locale,
             panes: std::array::from_fn(|_| ListPane {
                 list: kit::list_state(
                     ListAlignment::Top,
@@ -238,18 +314,20 @@ impl ActionsView {
             revisions,
             results_revision: None,
             read: None,
+            day_watch: None,
             read_error: None,
             write: None,
             undo: None,
             undo_generation: 0,
             outcome: None,
+            reveal_after_edit: false,
             edit_pane: None,
             source: None,
             _subscriptions: subscriptions,
         };
         // A list that takes focus shows its selected row: Enter and Space
         // act on it, which must not happen out of view.
-        for pane in [Pane::Combined, Pane::Actions, Pane::Decisions] {
+        for pane in [Pane::Actions, Pane::Decisions] {
             let focus = view.panes[pane.slot()].focus.clone();
             let shown = crate::ui::kit::on_keyboard_focus(
                 &focus,
@@ -298,15 +376,36 @@ impl ActionsView {
         self.active = active;
         if active {
             self.read(true, false, cx);
+            // A window can stay on Actions overnight. Only refresh the
+            // filters, labels and editor when the local date changes.
+            let mut day = chrono::Local::now().date_naive();
+            self.day_watch = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let now = chrono::Local::now().date_naive();
+                    if day != now {
+                        day = now;
+                        if view
+                            .update(cx, |view, cx| view.read(true, false, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }));
             if !keep_focus {
                 if let Some(pane) = self.resume_focus.take() {
-                    let pane = pane.in_layout(window);
+                    self.pane = pane;
                     self.panes[pane.slot()].focus.focus(window, cx);
                 } else {
                     self.focus_words(window, cx);
                 }
             }
         } else {
+            self.day_watch = None;
             self.read = None;
             self.source = None;
         }
@@ -356,28 +455,53 @@ impl ActionsView {
         let library = self.state.read(cx).library().clone();
         let filters = self.filters.clone();
         let revision = self.revisions;
-        let catalog = if refresh || self.results_revision != Some(revision) {
+        let pending = Some((kit::StatusKind::Attention, CopyKey::ActionsSavedPending));
+        let check_repair = *self.last_write_notice() == pending;
+        let catalog = if refresh || check_repair || self.results_revision != Some(revision) {
             None
         } else {
             self.results.as_ref().map(|results| results.catalog.clone())
         };
         let executor = cx.background_executor().clone();
+        let locale = self.locale;
         self.read = Some(cx.spawn(async move |weak, cx| {
             if debounce {
                 executor.timer(DEBOUNCE).await;
             }
-            let results = executor
-                .spawn(async move { data::read(&library, &filters, catalog) })
+            let (results, repaired) = executor
+                .spawn(async move {
+                    let results = data::read_in(&library, &filters, catalog, locale);
+                    // A read can repair manual actions but still return stale meeting rows.
+                    let repaired = check_repair
+                        && results.is_ok()
+                        && broscribe_core::index::Index::health_for(&library)
+                            .is_ok_and(|health| health.is_current());
+                    (results, repaired)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.read = None;
                 match results {
                     Ok(results) => {
+                        if revision == Self::revisions(this.state.read(cx)) {
+                            if repaired && *this.last_write_notice() == pending {
+                                *this.last_write_notice() = None;
+                            }
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.initial_owner(&results.catalog);
+                            }
+                        }
                         this.results = Some(results);
                         this.results_revision = Some(revision);
                         this.rebuild();
+                        // An edit can move a row across groups or sort order while the
+                        // list keeps keyboard focus. Reveal that move only once.
+                        if std::mem::take(&mut this.reveal_after_edit) && this.pane == Pane::Actions
+                        {
+                            this.show_selection(Pane::Actions, cx);
+                        }
                     }
-                    Err(error) => this.read_error = Some(data::error_text(&error).to_owned()),
+                    Err(error) => this.read_error = Some(data::failure_key(&error)),
                 }
                 cx.notify();
             });
@@ -387,17 +511,18 @@ impl ActionsView {
 
     fn rebuild(&mut self) {
         let Some(results) = &self.results else { return };
-        let mut actions = vec![Row::Actions];
+        let mut actions = Vec::new();
         let mut previous = None;
         for (index, item) in results.actions.iter().enumerate() {
-            let group = data::group(item, results.today);
+            let group = item.status;
             if previous != Some(group) {
                 actions.push(Row::ActionGroup(group));
                 previous = Some(group);
             }
             actions.push(Row::Action(index));
         }
-        let mut decisions = vec![Row::Decisions];
+        actions.push(Row::Footer);
+        let mut decisions = Vec::new();
         let mut previous = None;
         for (index, item) in results.decisions.iter().enumerate() {
             if previous != Some(&item.meeting_id) {
@@ -406,8 +531,7 @@ impl ActionsView {
             }
             decisions.push(Row::Decision(index));
         }
-        let combined = actions.iter().chain(&decisions).cloned().collect();
-        self.rows = [combined, actions, decisions];
+        self.rows = [actions, decisions];
         for (pane, rows) in self.panes.iter_mut().zip(&self.rows) {
             let top = pane.list.logical_scroll_top();
             pane.list.reset(rows.len());
@@ -468,15 +592,28 @@ impl ActionsView {
                 .and_then(|index| rows[..index].iter().rposition(selectable))
                 .or(current)
                 .or_else(last),
-            "enter" | "space" => {
-                if let Some(row) = current.or_else(first).map(|index| rows[index].clone()) {
-                    if event.keystroke.key == "space" {
-                        if let Row::Action(index) = row {
-                            self.toggle(index, pane, window, cx);
-                        }
-                    } else if let Some(source) = self.row_source(&row) {
-                        self.open_source(source, pane, cx);
+            "space" => {
+                // Refresh can remove the selection or move it to another
+                // group. Reveal an offscreen target before accepting a toggle.
+                if !event.is_held
+                    && let Some(i) = current
+                    && let Row::Action(index) = rows[i]
+                {
+                    if kit::show_list_item(&self.panes[slot].list, i) {
+                        cx.notify();
+                    } else {
+                        self.toggle(index, pane, window, cx);
                     }
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "enter" => {
+                if let Some(source) = current
+                    .or_else(first)
+                    .and_then(|i| self.row_source(&rows[i]))
+                {
+                    self.open_source(source, pane, cx);
                 }
                 cx.stop_propagation();
                 return;
@@ -568,7 +705,7 @@ impl ActionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.write.is_some() {
+        if self.write.is_some() || self.editor.is_some() {
             return;
         }
         self.panes[pane.slot()].selected = Some(Selection::Action(edit.key.clone()));
@@ -581,6 +718,7 @@ impl ActionsView {
         self.undo.as_ref().filter(|offer| {
             self.active
                 && self.write.is_none()
+                && self.editor.is_none()
                 && offer.library == self.state.read(cx).library().root()
         })
     }
@@ -594,7 +732,7 @@ impl ActionsView {
         };
         let edit = offer.edit.clone();
         if let Some(pane) = self.edit_pane {
-            let pane = pane.in_layout(window);
+            self.pane = pane;
             self.panes[pane.slot()].focus.focus(window, cx);
         }
         self.save(edit, true, cx);
@@ -608,7 +746,7 @@ impl ActionsView {
         let library = self.state.read(cx).library().clone();
         let root = library.root().to_path_buf();
         let next = edit.next_status();
-        self.outcome = Some((kit::StatusKind::Pending, "Saving action item…".into()));
+        self.outcome = Some((kit::StatusKind::Pending, CopyKey::CommonSaving));
         let job = cx.background_spawn(async move { data::write(&library, edit) });
         self.write = Some(cx.spawn(async move |weak, cx| {
             let result = job.await;
@@ -616,6 +754,7 @@ impl ActionsView {
                 this.write = None;
                 match result {
                     Ok(reverse) => {
+                        this.reveal_after_edit = this.active;
                         this.undo_generation += 1;
                         this.undo = (!undoing).then_some(UndoOffer {
                             generation: this.undo_generation,
@@ -623,61 +762,52 @@ impl ActionsView {
                             edit: reverse,
                         });
                         let status = match next {
-                            ActionStatus::Done => "marked done",
-                            ActionStatus::Open => "reopened",
-                            ActionStatus::Dropped => "dropped",
+                            ActionStatus::Done => CopyKey::ActionsMarkedDone,
+                            ActionStatus::Open => CopyKey::ActionsReopened,
+                            ActionStatus::Dropped => CopyKey::ActionsDroppedNotice,
                         };
-                        this.outcome =
-                            Some((kit::StatusKind::Done, format!("Action item {status}.")));
-                        this.state.update(cx, |state, cx| {
-                            state.library_changed(
-                                &crate::watch::Changes {
-                                    index: true,
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    Err(error)
-                        if matches!(
-                            error.code(),
-                            "action_saved_index_pending" | "action_sync_uncertain"
-                        ) =>
-                    {
-                        // The file changed, so the previous Undo and visible rows are stale.
-                        this.undo = None;
-                        this.results = None;
-                        let key = if error.code() == "action_saved_index_pending" {
-                            crate::i18n::Key::ActionsSavedPending
-                        } else {
-                            crate::i18n::Key::ActionsSyncUncertain
-                        };
-                        this.outcome =
-                            Some((kit::StatusKind::Attention, crate::i18n::t(key, cx).into()));
-                        if this.active {
-                            this.read(true, false, cx);
-                        }
+                        this.outcome = Some((kit::StatusKind::Done, status));
+                        this.library_changed(cx);
                     }
                     Err(error) => {
-                        if error.code() == "action_changed" && undoing {
+                        if undoing && !matches!(error, broscribe_core::Error::LibraryBusy(_)) {
                             this.undo = None;
                         }
-                        let words = crate::jobs::failure_text(
-                            "Couldn't update the action item.",
-                            data::error_text(&error),
-                            "",
-                        );
-                        this.outcome = Some((kit::StatusKind::Failed, words));
-                        if this.active {
-                            this.read(true, false, cx);
-                        }
+                        this.failed(&error, cx);
                     }
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn library_changed(&self, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.library_changed(
+                &crate::watch::Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    }
+
+    fn failed(&mut self, error: &broscribe_core::Error, cx: &mut Context<Self>) {
+        self.outcome = Some(if let Some(key) = data::published_warning(error) {
+            // The file did change. Never leave a duplicate submit or stale Undo available.
+            self.undo = None;
+            self.editor = None;
+            self.results = None;
+            self.library_changed(cx);
+            (kit::StatusKind::Attention, key)
+        } else {
+            if self.active {
+                self.read(true, false, cx);
+            }
+            (kit::StatusKind::Failed, data::failure_key(error))
+        });
     }
 
     fn summary_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -692,4 +822,23 @@ impl ActionsView {
         self.state
             .update(cx, |state, cx| state.navigate(Route::Meetings, cx));
     }
+}
+
+fn date_presets(
+    locale: i18n::Locale,
+    today: chrono::NaiveDate,
+) -> Vec<(gpui::SharedString, chrono::NaiveDate, chrono::NaiveDate)> {
+    [
+        (CopyKey::FormatToday, 0),
+        (CopyKey::ActionsLastWeek, 6),
+        (CopyKey::ActionsLastMonth, 29),
+    ]
+    .map(|(key, n)| {
+        (
+            i18n::t_in(locale, key).into(),
+            today - chrono::Days::new(n),
+            today,
+        )
+    })
+    .into()
 }

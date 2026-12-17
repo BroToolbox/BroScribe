@@ -5024,8 +5024,46 @@ fn write_action_status(
     action.status_source = source;
     action.status_updated_at = updated_at;
     let updated = action.clone();
-    save_and_index(tx, index, &mut meeting)?;
+    save_action_and_index(tx, index, &mut meeting)?;
     Ok(updated)
+}
+
+// A busy index after publication must not be reported as a refused
+// write. The pending marker survives until the meeting is reindexed.
+fn save_action_and_index(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &mut Meeting,
+) -> Result<()> {
+    meeting.updated_at = schema::now();
+    if let Some(error) = tx.publish_meeting_edit(meeting)? {
+        tracing::warn!(
+            code = error.code(),
+            "action published with an incomplete meeting save"
+        );
+        return Err(action_sync_uncertain());
+    }
+    index
+        .upsert_meeting(tx, meeting)
+        .map_err(action_saved_index_pending)
+}
+
+pub(crate) fn action_saved_index_pending(error: Error) -> Error {
+    tracing::warn!(
+        code = error.code(),
+        "action saved with index repair pending"
+    );
+    Error::Service {
+        code: "action_saved_index_pending",
+        message: "The action change was saved. Repair the library index before continuing.".into(),
+    }
+}
+
+pub(crate) fn action_sync_uncertain() -> Error {
+    Error::Service {
+        code: "action_sync_uncertain",
+        message: "The action change is visible. Saving did not finish. Check the action list before retrying.".into(),
+    }
 }
 
 fn find_action<'a>(

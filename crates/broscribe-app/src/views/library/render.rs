@@ -238,7 +238,7 @@ impl LibraryView {
 
     fn filters_button(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let library = cx.weak_entity();
-        let active = self.filter_values().into_iter().flatten().count();
+        let active = self.filter_values(cx).into_iter().flatten().count();
         let focus_first = std::mem::take(&mut self.focus_first_filter);
         gpui::component::popover::Popover::new("library-filters-popover")
             .trigger(
@@ -535,7 +535,7 @@ impl LibraryView {
             .label("Clear filters")
             .small()
             .ghost()
-            .disabled(self.filter_values().iter().all(Option::is_none))
+            .disabled(self.filter_values(cx).iter().all(Option::is_none))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.reset_filters(window, cx);
                 if id == "clear-library-filters" {
@@ -546,7 +546,7 @@ impl LibraryView {
     }
 
     fn filter_tokens(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let values = self.filter_values();
+        let values = self.filter_values(cx);
         if values.iter().all(Option::is_none) {
             return None;
         }
@@ -576,7 +576,11 @@ impl LibraryView {
                         Button::new(("library-filter-token", index))
                             .debug_selector(move || format!("library-filter-token-{index}"))
                             .icon(crate::ui::icons::DISMISS)
-                            .accessibility_label(format!("Remove filter {value}"))
+                            .accessibility_label(crate::i18n::fmt(
+                                crate::i18n::Key::LibraryRemoveFilter,
+                                &[("value", &value)],
+                                cx,
+                            ))
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -854,7 +858,7 @@ impl LibraryView {
         let theme = cx.theme();
         if filtering || transcripts_unknown {
             let query = self.state.read(cx).search().query().text.clone();
-            let filters: Vec<_> = self.filter_values().into_iter().flatten().collect();
+            let filters: Vec<_> = self.filter_values(cx).into_iter().flatten().collect();
             let heading = query.as_ref().map_or_else(
                 || "No meetings match these filters".to_owned(),
                 |query| format!("No results for “{query}”"),

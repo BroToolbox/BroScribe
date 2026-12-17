@@ -3276,7 +3276,7 @@ impl ReviewEdit {
             }
             if self.line_merge {
                 meeting.updated_at = schema::now();
-                if let Some(error) = tx.publish_transcript_edit(&meeting)? {
+                if let Some(error) = tx.publish_meeting_edit(&meeting)? {
                     followup_error.get_or_insert(("meeting_save_incomplete", error));
                 }
                 if let Err(error) = index.upsert_meeting(tx, &meeting) {
