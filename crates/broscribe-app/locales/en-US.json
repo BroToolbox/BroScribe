@@ -246,7 +246,8 @@
   "actions.summary_settings": "Summary settings",
   "actions.open_meetings": "Open Meetings",
   "actions.saved_pending": "Change saved. Repair the library index if the list stays out of date.",
-  "actions.sync_uncertain": "A power loss could undo this change. Check the list before trying again.",
+  "actions.sync_uncertain": "The change is visible. Saving didn’t finish. Check the list before trying again.",
+  "actions.list_refreshed": "The list changed. Check the updated items and try again.",
   "actions.source_manual": {
     "one": "{n} manual action",
     "other": "{n} manual actions"

@@ -388,7 +388,7 @@ impl ActionsView {
                     if day != now {
                         day = now;
                         if view
-                            .update(cx, |view, cx| view.read(false, false, cx))
+                            .update(cx, |view, cx| view.read(true, false, cx))
                             .is_err()
                         {
                             break;
@@ -488,7 +488,7 @@ impl ActionsView {
                             this.show_selection(Pane::Actions, cx);
                         }
                     }
-                    Err(error) => this.read_error = Some(data::error_key(&error)),
+                    Err(error) => this.read_error = Some(data::failure_key(&error)),
                 }
                 cx.notify();
             });
@@ -750,7 +750,7 @@ impl ActionsView {
                         this.library_changed(cx);
                     }
                     Err(error) => {
-                        if data::error_key(&error) == CopyKey::ActionsChanged && undoing {
+                        if undoing && !matches!(error, broscribe_core::Error::LibraryBusy(_)) {
                             this.undo = None;
                         }
                         this.failed(&error, cx);
@@ -775,24 +775,19 @@ impl ActionsView {
     }
 
     fn failed(&mut self, error: &broscribe_core::Error, cx: &mut Context<Self>) {
-        let saved = matches!(
-            error.code(),
-            "action_saved_index_pending" | "action_sync_uncertain"
-        );
-        let kind = if saved {
+        self.outcome = Some(if let Some(key) = data::published_warning(error) {
             // The file did change. Never leave a duplicate submit or stale Undo available.
             self.undo = None;
             self.editor = None;
             self.results = None;
             self.library_changed(cx);
-            kit::StatusKind::Attention
+            (kit::StatusKind::Attention, key)
         } else {
             if self.active {
                 self.read(true, false, cx);
             }
-            kit::StatusKind::Failed
-        };
-        self.outcome = Some((kind, data::error_key(error)));
+            (kit::StatusKind::Failed, data::failure_key(error))
+        });
     }
 
     fn summary_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {

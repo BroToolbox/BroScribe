@@ -1079,7 +1079,12 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/actions/filter_picker.rs"),
     LocalizedScope::Items(
         "views/actions/data.rs",
-        &["Catalog::read", "meeting_title", "error_key"],
+        &[
+            "Catalog::read",
+            "meeting_title",
+            "failure_key",
+            "published_warning",
+        ],
     ),
     LocalizedScope::Items("views/meeting/header.rs", &["MeetingView::new_action"]),
     LocalizedScope::Items(

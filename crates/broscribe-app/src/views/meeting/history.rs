@@ -433,6 +433,9 @@ impl MeetingView {
                         )
                     }
                     Err(error) => {
+                        if let Some(notice) = Notice::published_action_warning(&error, cx) {
+                            return notice;
+                        }
                         from.push(step);
                         Notice::Error(failure_text(
                             if redo {

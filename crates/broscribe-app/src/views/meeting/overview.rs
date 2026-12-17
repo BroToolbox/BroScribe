@@ -866,24 +866,19 @@ impl MeetingView {
                     ops::edit_action(tx, index, &id, &action, edit)
                 })
             },
-            move |view, result, window, cx| match result {
-                Ok(_) => {
-                    if view
+            move |view, result, window, cx| {
+                let notice = Notice::action_result(result, "Action updated.", cx);
+                if !matches!(notice, Notice::Error(_))
+                    && view
                         .overview
                         .action_editor
                         .as_ref()
                         .is_some_and(|editor| Some(&editor.save_focus) == saving_focus.as_ref())
-                        && due_editor(view, cx) == saving_date
-                    {
-                        view.close_action_editor(window, cx);
-                    }
-                    Notice::Info("Action updated.".into())
+                    && due_editor(view, cx) == saving_date
+                {
+                    view.close_action_editor(window, cx);
                 }
-                Err(error) => Notice::Error(failure_text(
-                    "Couldn't update the action.",
-                    &meeting_user_text(&error),
-                    "",
-                )),
+                notice
             },
         );
     }

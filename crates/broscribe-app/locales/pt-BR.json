@@ -240,7 +240,8 @@
   "actions.summary_settings": "Configurações de resumo",
   "actions.open_meetings": "Abrir Reuniões",
   "actions.saved_pending": "Alteração salva. Repare o índice da biblioteca se a lista continuar desatualizada.",
-  "actions.sync_uncertain": "Uma queda de energia pode desfazer a alteração. Confira a lista antes de tentar de novo.",
+  "actions.sync_uncertain": "A alteração está visível. O salvamento ficou incompleto. Confira a lista antes de tentar de novo.",
+  "actions.list_refreshed": "A lista mudou. Confira os itens atualizados e tente de novo.",
   "actions.source_manual": {
     "one": "{n} ação manual",
     "other": "{n} ações manuais"

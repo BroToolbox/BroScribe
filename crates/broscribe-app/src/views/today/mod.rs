@@ -760,6 +760,8 @@ impl TodayView {
             .is_none_or(|v| v.root != root || v.day != day)
         {
             self.sync_library(cx);
+            self.action_feedback = Some((StatusKind::Attention, Key::ActionsListRefreshed));
+            cx.notify();
             return;
         }
         if undo && self.action_undo.is_none() {
@@ -790,25 +792,16 @@ impl TodayView {
                         )
                     }
                     Err(error) => {
-                        let saved = matches!(
-                            error.code(),
-                            "action_saved_index_pending" | "action_sync_uncertain"
-                        );
-                        // Failed attempts don't replace the last successful
-                        // toggle. Retry Undo only if the writer was busy.
-                        if !saved
-                            && (!undo || matches!(error, broscribe_core::Error::LibraryBusy(_)))
-                        {
-                            view.action_undo = previous;
+                        if let Some(key) = data::published_warning(&error) {
+                            (StatusKind::Attention, key)
+                        } else {
+                            // Failed attempts don't replace the last successful
+                            // toggle. Retry Undo only if the writer was busy.
+                            if !undo || matches!(error, broscribe_core::Error::LibraryBusy(_)) {
+                                view.action_undo = previous;
+                            }
+                            (StatusKind::Failed, data::failure_key(&error))
                         }
-                        (
-                            if saved {
-                                StatusKind::Attention
-                            } else {
-                                StatusKind::Failed
-                            },
-                            data::error_key(&error),
-                        )
                     }
                 });
                 if chrono::Local::now().date_naive() != day {

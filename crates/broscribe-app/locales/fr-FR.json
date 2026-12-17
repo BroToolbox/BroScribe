@@ -240,7 +240,8 @@
   "actions.summary_settings": "Réglages des résumés",
   "actions.open_meetings": "Ouvrir Réunions",
   "actions.saved_pending": "Modification enregistrée. Réparez l’index de la bibliothèque si la liste reste obsolète.",
-  "actions.sync_uncertain": "Une panne de courant pourrait annuler cette modification. Vérifiez la liste avant de réessayer.",
+  "actions.sync_uncertain": "La modification est visible. L’enregistrement est incomplet. Vérifiez la liste avant de réessayer.",
+  "actions.list_refreshed": "La liste a changé. Vérifiez les éléments mis à jour et réessayez.",
   "actions.source_manual": {
     "one": "{n} action manuelle",
     "other": "{n} actions manuelles"

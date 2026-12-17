@@ -295,7 +295,6 @@ impl TodayView {
     }
 
     pub(super) fn actions(&self, cx: &Context<Self>) -> Option<Div> {
-        let rows = self.rows.as_ref()?;
         let t = |key| i18n::t(key, cx);
         let feedback = self.action_feedback.map(|(kind, key)| {
             kit::notice_line(
@@ -318,6 +317,10 @@ impl TodayView {
                 cx,
             )
         });
+        // A saved edit can itself leave the index awaiting repair.
+        let Some(rows) = &self.rows else {
+            return feedback;
+        };
         if rows.action_error {
             return Some(
                 column(kit::SPACE_2)

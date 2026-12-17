@@ -581,11 +581,18 @@ impl Source {
     }
 }
 
-pub(in crate::views) fn error_key(error: &Error) -> CopyKey {
+/// These writes changed the source file. Do not offer to repeat them.
+pub(in crate::views) fn published_warning(error: &Error) -> Option<CopyKey> {
+    match error.code() {
+        "action_saved_index_pending" => Some(CopyKey::ActionsSavedPending),
+        "action_sync_uncertain" => Some(CopyKey::ActionsSyncUncertain),
+        _ => None,
+    }
+}
+
+pub(in crate::views) fn failure_key(error: &Error) -> CopyKey {
     match error.code() {
         "action_changed" | "action_owner_changed" | "action_due_changed" => CopyKey::ActionsChanged,
-        "action_saved_index_pending" => CopyKey::ActionsSavedPending,
-        "action_sync_uncertain" => CopyKey::ActionsSyncUncertain,
         "actions_index_missing" => CopyKey::ActionsMissingIndex,
         "deletion_pending" => CopyKey::ActionsDeleting,
         _ => match error {

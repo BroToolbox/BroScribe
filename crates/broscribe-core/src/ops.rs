@@ -5062,7 +5062,7 @@ pub(crate) fn action_saved_index_pending(error: Error) -> Error {
 pub(crate) fn action_sync_uncertain() -> Error {
     Error::Service {
         code: "action_sync_uncertain",
-        message: "The action change is visible, but may not survive a power loss. Check the action list before retrying.".into(),
+        message: "The action change is visible. Saving did not finish. Check the action list before retrying.".into(),
     }
 }
 
