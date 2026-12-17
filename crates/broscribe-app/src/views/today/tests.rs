@@ -439,6 +439,76 @@ mod cases {
         });
     }
 
+    #[gpui::test]
+    fn stale_day_refuses_a_toggle_and_index_repair_keeps_the_saved_notice(cx: &mut TestAppContext) {
+        use crate::views::actions::data::Edit;
+        use broscribe_core::schema::{ActionStatus, Meeting, Source};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let now = chrono::Local::now();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now.fixed_offset());
+        meeting.enrichment = Some(
+            serde_json::from_value(json!({
+                "provider": "synthetic", "created_at": now,
+                "actions": [{"id":"a1","text":"Check the calendar","due":now.date_naive()}],
+            }))
+            .unwrap(),
+        );
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = TodayView::new(state, cx);
+            view.set_active(true, window, cx);
+            view
+        });
+        visual.run_until_parked();
+        let item = view.read_with(visual, |v, _| {
+            v.rows.as_ref().unwrap().actions.today[0].clone()
+        });
+        view.update(visual, |view, cx| {
+            view.library_version.as_mut().unwrap().day = now.date_naive().pred_opt().unwrap();
+            view.save_action(Edit::toggle(&item), false, cx);
+            assert!(view.action_write.is_none());
+            assert_eq!(
+                view.action_feedback.unwrap().1,
+                crate::i18n::Key::ActionsListRefreshed
+            );
+        });
+        visual.run_until_parked();
+        crate::test_support::reject_meeting_index_updates(&lib);
+        view.update(visual, |view, cx| {
+            view.save_action(Edit::toggle(&item), false, cx)
+        });
+        visual.run_until_parked();
+        let saved = lib.load_meeting(&meeting.id).unwrap();
+        assert_eq!(
+            saved.enrichment.unwrap().actions[0].status,
+            ActionStatus::Done
+        );
+        view.update(visual, |view, cx| {
+            view.library_version.as_mut().unwrap().day = now.date_naive().pred_opt().unwrap();
+            view.sync_library(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(view.rows.is_none() && view.action_undo.is_none());
+            assert_eq!(
+                view.action_feedback.unwrap().1,
+                crate::i18n::Key::ActionsSavedPending
+            );
+        });
+        let tree = visual.update(a11y_tree::draw_and_read);
+        tree.find("today-index-attention");
+        tree.find("today-action-status");
+    }
+
     struct TestAgent {
         agenda: UpcomingCalendar,
         calls: Mutex<Vec<Call>>,

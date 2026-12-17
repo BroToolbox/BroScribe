@@ -580,10 +580,17 @@ impl ActionsView {
                 .or(current)
                 .or_else(last),
             "space" => {
-                // A refresh or deletion can remove the selection. Never
-                // substitute the first item for a missing mutation target.
-                if let Some(Row::Action(index)) = current.map(|i| &rows[i]) {
-                    self.toggle(*index, pane, window, cx);
+                // Refresh can remove the selection or move it to another
+                // group. Reveal an offscreen target before accepting a toggle.
+                if !event.is_held
+                    && let Some(i) = current
+                    && let Row::Action(index) = rows[i]
+                {
+                    if kit::show_list_item(&self.panes[slot].list, i) {
+                        cx.notify();
+                    } else {
+                        self.toggle(index, pane, window, cx);
+                    }
                 }
                 cx.stop_propagation();
                 return;

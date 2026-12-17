@@ -32,6 +32,17 @@
 
 use std::path::{Path, PathBuf};
 
+/// Fail the index update after a canonical meeting write, on any platform.
+pub(crate) fn reject_meeting_index_updates(library: &broscribe_core::Library) {
+    rusqlite::Connection::open(broscribe_core::index::Index::path(library.root()))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_update BEFORE INSERT ON meetings
+             BEGIN SELECT RAISE(FAIL, 'synthetic index failure'); END;",
+        )
+        .unwrap();
+}
+
 pub(crate) fn admission(data_dir: &Path) -> std::sync::Arc<broscribe_core::maintenance::ModeLease> {
     std::sync::Arc::new(
         broscribe_core::maintenance::ModeLease::acquire(data_dir, std::time::Duration::ZERO)

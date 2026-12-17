@@ -116,26 +116,41 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext) {
+fn space_reveals_an_externally_reordered_action_before_toggling_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
-    seed(&lib, 24);
-    let app = state(cx, dir.path(), lib);
-    let (_view, visual) = mount_in_shell(app.clone(), cx);
-    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    seed(&lib, 65);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    assert!(crate::ui::kit::tab_to(visual, "Action item list"));
+    visual.simulate_keystrokes("home");
+    let edit = view.read_with(visual, |view, _| {
+        Edit::toggle(&view.results.as_ref().unwrap().actions[0])
+    });
+    data::write(&lib, edit).unwrap();
+    app.update(visual, |s, cx| {
+        s.library_changed(
+            &crate::watch::Changes {
+                index: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
     visual.run_until_parked();
-    let [width, height] = [1440., 900.].map(gpui::Pixels::from);
-    visual.simulate_resize(size(width, height));
-    for reading in [ReadingSize::Standard, ReadingSize::Largest] {
-        shell_text_size(&app, visual, reading);
-
-        crate::ui::kit::assert_tab_region(
-            visual,
-            "Actions",
-            "actions-rows",
-            &["Due date", "Meeting date range"],
-        );
-    }
+    let done = || {
+        items(&lib)
+            .into_iter()
+            .filter(|item| item.status == ActionStatus::Done)
+            .count()
+    };
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(done(), 1);
+    crate::ui::kit::dialog_gate::draw(visual);
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(done(), 0);
 }
 
 /// The date filter's calendar is a kit popover: at both sizes Tab reveals
@@ -1306,13 +1321,15 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
 /// so the actions below the fold could not be marked done from the
 /// keyboard. Tab and Shift+Tab now walk every row.
 #[gpui::test]
-fn r14_actions_tab_reaches_rows_below_the_fold(cx: &mut TestAppContext) {
+fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
     seed(&lib, 40);
     let app = state(cx, dir.path(), lib);
     let (view, visual) = mount_in_shell(app.clone(), cx);
-    visual.simulate_resize(size(gpui::Pixels::from(1440.), gpui::Pixels::from(900.)));
+    crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
+    visual.run_until_parked();
+    visual.simulate_resize(size(px(1440.), px(900.)));
     for (reading, name) in [
         (ReadingSize::Standard, "Standard"),
         (ReadingSize::Largest, "Largest"),
@@ -1322,7 +1339,12 @@ fn r14_actions_tab_reaches_rows_below_the_fold(cx: &mut TestAppContext) {
             visual,
             &format!("Actions at {name}"),
             "actions-rows",
-            &["Done: Synthetic action 0", "Done: Synthetic action 39"],
+            &[
+                "Due date",
+                "Meeting date range",
+                "Done: Synthetic action 0",
+                "Done: Synthetic action 39",
+            ],
         );
 
         view.update(visual, |view, cx| {

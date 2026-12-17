@@ -679,6 +679,14 @@ impl TodayView {
         }
     }
 
+    fn reset_action_day(&mut self) {
+        self.action_undo = None;
+        // A write that crossed midnight can still need index repair.
+        if !matches!(self.action_feedback, Some((StatusKind::Attention, _))) {
+            self.action_feedback = None;
+        }
+    }
+
     fn sync_library(&mut self, cx: &mut Context<Self>) {
         if !self.active {
             return;
@@ -702,9 +710,9 @@ impl TodayView {
         {
             if prior.root != version.root {
                 self.rows = None;
+                self.action_feedback = None;
             }
-            self.action_undo = None;
-            self.action_feedback = None;
+            self.reset_action_day();
         }
         if self.review_count != count || self.review_error != error {
             self.review_count = count;
@@ -805,8 +813,7 @@ impl TodayView {
                     }
                 });
                 if chrono::Local::now().date_naive() != day {
-                    view.action_undo = None;
-                    view.action_feedback = None;
+                    view.reset_action_day();
                 }
                 view.state.update(cx, |state, cx| {
                     state.library_changed(
