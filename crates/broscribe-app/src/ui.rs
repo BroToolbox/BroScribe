@@ -7209,7 +7209,7 @@ mod tests {
             use broscribe_core::schema::{Meeting, Source};
 
             let mut meeting = Meeting::new(
-                MeetingId::random(),
+                MeetingId::parse(&format!("m-{n:06x}")).unwrap(),
                 Source::Import,
                 start + chrono::TimeDelta::seconds(n),
             );
