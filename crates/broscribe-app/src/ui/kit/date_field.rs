@@ -679,7 +679,8 @@ impl DateField {
                 chrono::Weekday::try_from(((offset + 6) % 7) as u8).unwrap(),
             )
             .chars()
-            .take(2)
+            // Portuguese needs the third letter in seg/sex and qua/qui.
+            .take(if locale == i18n::Locale::PtBr { 3 } else { 2 })
             .collect();
             div()
                 .w(DAY)

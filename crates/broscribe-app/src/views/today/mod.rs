@@ -346,8 +346,9 @@ enum Calendar {
     Unavailable(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct LibraryVersion {
+    root: PathBuf,
     day: chrono::NaiveDate,
     meetings: u64,
     people: u64,
@@ -398,7 +399,7 @@ pub(crate) struct TodayView {
     review_error: Option<String>,
     rows: Option<LibraryRows>,
     action_write: Option<Task<()>>,
-    action_undo: Option<(PathBuf, super::actions::data::Edit)>,
+    action_undo: Option<super::actions::data::Edit>,
     action_feedback: Option<(StatusKind, crate::i18n::Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
@@ -686,6 +687,7 @@ impl TodayView {
         let count = state.review_count();
         let error = state.review_count_error().map(str::to_owned);
         let version = LibraryVersion {
+            root: state.library().root().to_path_buf(),
             day: chrono::Local::now().date_naive(),
             meetings: state.meetings_revision(),
             people: state.people_revision(),
@@ -695,14 +697,12 @@ impl TodayView {
         };
         let lib = state.library().clone();
         let config = state.config().clone();
-        if self
-            .library_version
-            .is_some_and(|prior| prior.day != version.day)
-            || self
-                .action_undo
-                .as_ref()
-                .is_some_and(|(root, _)| root != lib.root())
+        if let Some(prior) = &self.library_version
+            && (prior.day != version.day || prior.root != version.root)
         {
+            if prior.root != version.root {
+                self.rows = None;
+            }
             self.action_undo = None;
             self.action_feedback = None;
         }
@@ -711,17 +711,17 @@ impl TodayView {
             self.review_error = error;
             cx.notify();
         }
-        if self.library_version == Some(version) {
+        if self.library_version.as_ref() == Some(&version) {
             return;
         }
-        self.library_version = Some(version);
+        self.library_version = Some(version.clone());
         let read = cx
             .background_executor()
             .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });
         self.library_read = Some(cx.spawn(async move |view, cx| {
             let result = read.await;
             let _ = view.update(cx, |view, cx| {
-                if view.library_version != Some(version) {
+                if view.library_version.as_ref() != Some(&version) {
                     return;
                 }
                 view.library_read = None;
@@ -753,15 +753,16 @@ impl TodayView {
         }
         let lib = self.state.read(cx).library().clone();
         let root = lib.root().to_path_buf();
-        if undo
-            && self
-                .action_undo
-                .as_ref()
-                .is_none_or(|(origin, _)| *origin != root)
+        let day = chrono::Local::now().date_naive();
+        if self
+            .library_version
+            .as_ref()
+            .is_none_or(|v| v.root != root || v.day != day)
+            || (undo && self.action_undo.is_none())
         {
             return;
         }
-        self.action_undo = None;
+        let retry = self.action_undo.take().filter(|_| undo);
         self.action_feedback = Some((StatusKind::Pending, Key::CommonSaving));
         let job = cx.background_spawn(async move { data::write(&lib, edit) });
         self.action_write = Some(cx.spawn(async move |weak, cx| {
@@ -775,7 +776,7 @@ impl TodayView {
                 }
                 view.action_feedback = Some(match result {
                     Ok(reverse) => {
-                        view.action_undo = (!undo).then_some((root, reverse));
+                        view.action_undo = (!undo).then_some(reverse);
                         (
                             StatusKind::Done,
                             if undo {
@@ -786,6 +787,11 @@ impl TodayView {
                         )
                     }
                     Err(error) => {
+                        // A busy writer refused admission. The original
+                        // checked reverse edit is still safe to offer.
+                        if matches!(error, broscribe_core::Error::LibraryBusy(_)) {
+                            view.action_undo = retry;
+                        }
                         let saved = matches!(
                             error.code(),
                             "action_saved_index_pending" | "action_sync_uncertain"
@@ -800,6 +806,10 @@ impl TodayView {
                         )
                     }
                 });
+                if chrono::Local::now().date_naive() != day {
+                    view.action_undo = None;
+                    view.action_feedback = None;
+                }
                 view.state.update(cx, |state, cx| {
                     state.library_changed(
                         &crate::watch::Changes {

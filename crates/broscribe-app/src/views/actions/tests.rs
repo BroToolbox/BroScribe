@@ -1431,6 +1431,12 @@ fn standalone_action_edit_and_delete_use_the_revision_shown_before_confirmation(
     click(visual, "action-save", gpui::Role::Button);
     let current = items(&lib).pop().unwrap();
     assert_eq!(current.text, "Check the draft");
+    view.read_with(visual, |v, _| {
+        assert_eq!(
+            v.panes[Pane::Actions.slot()].selected,
+            Some(Selection::Action(Key::from(&current)))
+        );
+    });
     assert_ne!(current.revision, shown.revision);
     let open = |visual: &mut VisualTestContext, item: &ActionItem| {
         click(visual, &menu, gpui::Role::Button);
@@ -1539,13 +1545,17 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
     app.update(visual, |s, cx| s.navigate(Route::Today, cx));
     visual.run_until_parked();
     click(visual, "today-action-done-0", gpui::Role::CheckBox);
-    assert_eq!(
-        items(&lib)
-            .iter()
-            .filter(|a| a.status == ActionStatus::Done)
-            .count(),
-        1
-    );
+    for due in [Due::Today, Due::Week] {
+        let filters = Filters {
+            due,
+            status: Status::Done,
+            ..Default::default()
+        };
+        let done = data::read(&lib, &filters, None).unwrap().actions;
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].status, ActionStatus::Done);
+        assert_eq!(done[0].due, Some(today));
+    }
     click(visual, "today-action-undo", gpui::Role::Button);
     assert!(items(&lib).iter().all(|a| a.status == ActionStatus::Open));
     click(visual, "today-actions-due", gpui::Role::Button);

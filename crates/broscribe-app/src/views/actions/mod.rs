@@ -218,7 +218,7 @@ struct ActionsView {
     undo: Option<UndoOffer>,
     undo_generation: u64,
     outcome: Option<(kit::StatusKind, CopyKey)>,
-    reveal_after_status: bool,
+    reveal_after_edit: bool,
     edit_pane: Option<Pane>,
     source: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -318,7 +318,7 @@ impl ActionsView {
             undo: None,
             undo_generation: 0,
             outcome: None,
-            reveal_after_status: false,
+            reveal_after_edit: false,
             edit_pane: None,
             source: None,
             _subscriptions: subscriptions,
@@ -450,16 +450,17 @@ impl ActionsView {
                 this.read = None;
                 match results {
                     Ok(results) => {
-                        if let Some(editor) = this.editor.as_mut() {
+                        if revision == Self::revisions(this.state.read(cx))
+                            && let Some(editor) = this.editor.as_mut()
+                        {
                             editor.initial_owner(&results.catalog);
                         }
                         this.results = Some(results);
                         this.results_revision = Some(revision);
                         this.rebuild();
-                        // A checked item can move between distant groups while the
+                        // An edit can move a row across groups or sort order while the
                         // list keeps keyboard focus. Reveal that move only once.
-                        if std::mem::take(&mut this.reveal_after_status)
-                            && this.pane == Pane::Actions
+                        if std::mem::take(&mut this.reveal_after_edit) && this.pane == Pane::Actions
                         {
                             this.show_selection(Pane::Actions, cx);
                         }
@@ -710,7 +711,7 @@ impl ActionsView {
                 this.write = None;
                 match result {
                     Ok(reverse) => {
-                        this.reveal_after_status = this.active;
+                        this.reveal_after_edit = this.active;
                         this.undo_generation += 1;
                         this.undo = (!undoing).then_some(UndoOffer {
                             generation: this.undo_generation,

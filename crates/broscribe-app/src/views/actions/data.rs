@@ -65,16 +65,13 @@ impl Due {
     fn matches(self, item: &ActionItem, today: NaiveDate) -> bool {
         match self {
             Self::Any => true,
-            Self::Today => item.status == ActionStatus::Open && item.due == Some(today),
+            Self::Today => item.due == Some(today),
             Self::Overdue => {
                 item.status == ActionStatus::Open && item.due.is_some_and(|date| date < today)
             }
-            Self::Week => {
-                item.status == ActionStatus::Open
-                    && item
-                        .due
-                        .is_some_and(|date| (today..=week_end(today)).contains(&date))
-            }
+            Self::Week => item
+                .due
+                .is_some_and(|date| (today..=week_end(today)).contains(&date)),
             Self::None => item.due.is_none(),
         }
     }

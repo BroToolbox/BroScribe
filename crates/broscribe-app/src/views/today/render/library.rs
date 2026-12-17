@@ -303,7 +303,7 @@ impl TodayView {
                 kind,
                 t(key),
                 "",
-                self.action_undo.as_ref().map(|(_, edit)| {
+                self.action_undo.as_ref().map(|edit| {
                     let edit = edit.clone();
                     let label = i18n::fmt(Key::ActionsUndoNamed, &[("text", &edit.text)], cx);
                     kit::text_action(

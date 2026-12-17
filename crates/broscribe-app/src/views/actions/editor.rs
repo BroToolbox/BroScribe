@@ -91,6 +91,16 @@ fn presets(today: NaiveDate) -> [(Key, Option<NaiveDate>); 5] {
 }
 
 impl ActionsView {
+    // On entry from a meeting the retained page may still have the people
+    // from an earlier visit. Wait for the current catalog before choosing Me.
+    fn editor_catalog(&self, cx: &App) -> Option<&data::Catalog> {
+        let revision = Self::revisions(self.state.read(cx));
+        self.results
+            .as_ref()
+            .filter(|_| self.results_revision == Some(revision))
+            .map(|r| r.catalog.as_ref())
+    }
+
     pub(super) fn begin(
         &mut self,
         shown: Option<ActionItem>,
@@ -152,8 +162,8 @@ impl ActionsView {
             today,
             _input: input,
         };
-        if let Some(results) = &self.results {
-            editor.initial_owner(&results.catalog);
+        if let Some(catalog) = self.editor_catalog(cx) {
+            editor.initial_owner(catalog);
         }
         editor.text.update(cx, |input, cx| input.focus(window, cx));
         self.editor = Some(editor);
@@ -171,7 +181,7 @@ impl ActionsView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.write.is_some() || self.results.is_none() || self.read_error.is_some() {
+        if self.write.is_some() || self.editor_catalog(cx).is_none() || self.read_error.is_some() {
             return;
         }
         let Some(editor) = &self.editor else { return };
@@ -209,8 +219,19 @@ impl ActionsView {
                 this.write = None;
                 match result {
                     Ok(()) => {
-                        this.editor = None;
-                        this.panes[Pane::Actions.slot()].selected = None;
+                        // Keep the edited row in reach even if sorting or
+                        // changing its meeting moved it. Never reuse a
+                        // previous selection for an add or a deletion.
+                        let updated = this.editor.take().and_then(|editor| {
+                            editor.shown.map(|item| {
+                                super::Selection::Action(data::Key {
+                                    meeting: editor.meeting,
+                                    id: item.action_id,
+                                })
+                            })
+                        });
+                        this.reveal_after_edit = this.active && updated.is_some();
+                        this.panes[Pane::Actions.slot()].selected = updated;
                         this.undo = None;
                         this.outcome = Some((kit::StatusKind::Done, success));
                         this.library_changed(cx);
@@ -295,7 +316,7 @@ impl ActionsView {
     pub(super) fn editor_form(&self, editor: &Editor, cx: &Context<Self>) -> impl IntoElement {
         let t = |key| i18n::t(key, cx);
         let busy = self.write.is_some();
-        let catalog = self.results.as_ref().map(|r| &r.catalog);
+        let catalog = self.editor_catalog(cx);
         let owner = t(Key::ActionsOwner);
         let mut owners = catalog.map(|c| c.owners.clone()).unwrap_or_default();
         let mut chosen = editor.owner.as_ref().map_or("", PersonId::as_str);
@@ -332,8 +353,10 @@ impl ActionsView {
         }
         let reason = if busy {
             Some(Key::CommonSaving)
-        } else if self.read_error.is_some() || catalog.is_none() {
+        } else if self.read_error.is_some() {
             Some(Key::ActionsCheckLibrary)
+        } else if catalog.is_none() {
+            Some(Key::ActionsLoading)
         } else {
             editor.fields(cx).err()
         };
@@ -394,7 +417,7 @@ impl ActionsView {
                         options: owners,
                         selected: chosen.into(),
                         clearable: true,
-                        disabled: busy,
+                        disabled: busy || catalog.is_none(),
                         view: cx.weak_entity(),
                         choose: |this, value, cx| {
                             if let Some(editor) = &mut this.editor {
@@ -439,7 +462,7 @@ impl ActionsView {
                             options: catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
                             selected: editor.meeting.as_ref().map_or("", MeetingId::as_str).into(),
                             clearable: true,
-                            disabled: busy,
+                            disabled: busy || catalog.is_none(),
                             view: cx.weak_entity(),
                             choose: |this, value, cx| {
                                 if let Some(editor) = &mut this.editor {
