@@ -402,11 +402,17 @@ place "$main_window" "$width" "$height" 80 50
 read -r main_x main_y < <(origin "$main_window")
 read -r panel_w panel_h < <(xwininfo -id "$panel" | awk '/Width:/ {w=$NF} /Height:/ {h=$NF} END {print w, h}')
 log "recording controls are ${panel_w}x${panel_h}"
-# The paused recording can push Today's recent cards below the viewport.
-# Open the first saved meeting from Meetings after the Now row is in place.
+# The two windows have just moved. Wait for the sidebar, then use the
+# Meetings shortcut so navigation doesn't depend on its screen coordinates.
 xdotool windowmove --sync "$panel" $((1440 - panel_w)) 0
-click "$main_window" Meetings "list item"
-a11y find "Telescope loan agreement, Paused" --role "list item" --timeout 20 > /dev/null
+a11y find Meetings --role "list item" --timeout 20 > /dev/null
+xdotool windowactivate --sync "$main_window"
+xdotool key ctrl+2
+# The Now row shifts the saved meetings down when the paused session arrives.
+a11y find "Telescope loan agreement, Paused" --role "list item" --timeout 20 > /dev/null || {
+  a11y dump > "$diag/missing-paused-row.atspi.json" || :
+  fail "the paused recording did not appear in Meetings"
+}
 click "$main_window" "$featured_title" "list item"
 wait_meeting
 # Then place the controls at the main window's right edge, as they sit
