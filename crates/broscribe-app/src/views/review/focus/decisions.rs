@@ -77,7 +77,7 @@ impl ReviewView {
             let action = person.map_or(Action::Dismiss(true), Action::Reject);
             self.run_with(
                 key,
-                speaker_label(&row.entry.item),
+                voice_label(&row.entry.item, cx),
                 row.fence.clone(),
                 action,
                 row.speaker_revision(),
@@ -97,7 +97,7 @@ impl ReviewView {
         };
         if selected.is_empty() {
             self.message_kind = StatusKind::Info;
-            self.message = Some("Select at least one meeting.".into());
+            self.message = Some(i18n::t(Key::ReviewSelectMeeting, cx).into());
             cx.notify();
             return;
         }
@@ -109,7 +109,7 @@ impl ReviewView {
         let library = app.library().clone();
         let config = app.config().clone();
         let cli = app.cli().clone();
-        let label = speaker_label(&row.entry.item);
+        let label = voice_label(&row.entry.item, cx);
         let route = self.route_generation;
         self.clear_identity_preview();
         self.end_naming(cx);
@@ -119,8 +119,16 @@ impl ReviewView {
         self.identity.saving = true;
         cx.notify();
 
+        let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move {
-            let result = apply_group(&library, &config, &group, &selected, person.as_ref());
+            let result = apply_group(
+                &library,
+                &config,
+                &group,
+                &selected,
+                person.as_ref(),
+                locale,
+            );
             if reject && let Ok(outcome) = &result {
                 crate::views::apply_retention_after_edit(&cli, outcome.publications.values());
             }
@@ -134,22 +142,20 @@ impl ReviewView {
                     Ok(outcome) => {
                         let count = outcome.changed.len();
                         let action = if reject {
-                            "Rejected the suggestion for"
+                            i18n::t(Key::ReviewRejectBatch, cx)
                         } else {
-                            "Set aside"
+                            i18n::t(Key::ReviewDeferBatch, cx)
                         };
-                        view.show_batch_result(action, count, &outcome.failed);
+                        view.show_batch_result(action, count, &outcome.failed, cx);
                         if !reject && count > 0 && view.route_generation == route {
-                            view.focus_intend(&key, "Can’t tell");
+                            view.focus_intend(&key, i18n::t(Key::ReviewCantOutcome, cx));
                             view.offer_undo(key, label, fence, None, cx);
                             if let Some(undo) = &mut view.undo {
                                 undo.group = Some(outcome.changed);
                             }
                         }
                     }
-                    Err(error) => {
-                        view.show_batch_error("Couldn't update the selected voices.", &error)
-                    }
+                    Err(error) => view.show_batch_error(i18n::t(Key::ReviewBatchError, cx), &error),
                 }
                 view.clear_focus_selection();
                 view.refresh_after_group(cx);
@@ -219,18 +225,26 @@ impl ReviewView {
                         } else {
                             StatusKind::Attention
                         };
-                        let voices =
-                            |n: usize| crate::ui::format::count(n as u64, "voice", "voices");
-                        let mut message = format!("Restored {}.", voices(batch.restored));
+                        let voices = |n: usize| i18n::plural(PluralKey::ReviewVoices, n as u64, cx);
+                        let mut message = i18n::fmt(
+                            Key::ReviewBatchRestored,
+                            &[("count", &voices(batch.restored))],
+                            cx,
+                        );
                         if batch.conflicts > 0 {
-                            message.push_str(&format!(
-                                " Skipped {} because the meeting or speaker changed.",
-                                voices(batch.conflicts)
+                            message.push(' ');
+                            message.push_str(&i18n::fmt(
+                                Key::ReviewBatchSkipped,
+                                &[("count", &voices(batch.conflicts))],
+                                cx,
                             ));
                         }
                         if let Some(cause) = batch.retry_cause {
-                            let heading =
-                                format!("Couldn’t restore {}.", voices(batch.retry.len()));
+                            let heading = i18n::fmt(
+                                Key::ReviewBatchFailed,
+                                &[("count", &voices(batch.retry.len()))],
+                                cx,
+                            );
                             message.push(' ');
                             message.push_str(&failure_text(&heading, &cause, ""));
                         }
@@ -243,13 +257,14 @@ impl ReviewView {
                                 view.undo = None;
                             } else if let Some(undo) = &mut view.undo {
                                 undo.group = Some(batch.retry);
-                                message.push_str(" Choose Undo to retry.");
+                                message.push(' ');
+                                message.push_str(i18n::t(Key::ReviewBatchRetry, cx));
                             }
                         }
                         view.message = Some(message);
                     }
                     Err(error) => {
-                        view.show_batch_error("Couldn't restore the selected voices.", &error)
+                        view.show_batch_error(i18n::t(Key::ReviewBatchRestoreError, cx), &error)
                     }
                 }
                 view.refresh_after_group(cx);
@@ -259,8 +274,8 @@ impl ReviewView {
         .detach();
     }
 
-    fn show_batch_result(&mut self, action: &str, count: usize, failures: &[String]) {
-        let changed = crate::ui::format::count(count as u64, "voice", "voices");
+    fn show_batch_result(&mut self, action: &str, count: usize, failures: &[String], cx: &App) {
+        let changed = i18n::plural(PluralKey::ReviewVoices, count as u64, cx);
         self.message_kind = if failures.is_empty() {
             StatusKind::Done
         } else {
@@ -269,9 +284,18 @@ impl ReviewView {
         self.message = Some(failures.first().map_or_else(
             || format!("{action} {changed}."),
             |first| {
-                format!(
-                    "{action} {changed}. {} could not be updated. {first}",
-                    crate::ui::format::count(failures.len() as u64, "voice", "voices")
+                i18n::fmt(
+                    Key::ReviewBatchPartial,
+                    &[
+                        ("action", action),
+                        ("changed", &changed),
+                        (
+                            "count",
+                            &i18n::plural(PluralKey::ReviewVoices, failures.len() as u64, cx),
+                        ),
+                        ("first", first),
+                    ],
+                    cx,
                 )
             },
         ));
@@ -297,11 +321,12 @@ fn apply_group(
     group: &identity::Group,
     selected: &[IdentityOccurrence],
     person: Option<&PersonId>,
+    locale: Locale,
 ) -> Result<BatchResult> {
     ops::with_index(lib, |tx, index| {
         // Check every selection against one canonical queue read under the
         // writer lock before any occurrence can change.
-        group.validate(tx.library(), config)?;
+        group.validate(tx.library(), config, locale)?;
         let model = &config.profile.speaker_embedding;
         let thresholds = config.thresholds(model);
         let mut result = BatchResult {
@@ -335,7 +360,7 @@ fn apply_group(
                 }
                 let saved = after.speaker(speaker).ok_or_else(|| {
                     broscribe_core::Error::NotFound(
-                        "A matching voice vanished while updating it.".into(),
+                        i18n::t_in(locale, Key::ReviewMissingVoice).into(),
                     )
                 })?;
                 if person.is_some() {

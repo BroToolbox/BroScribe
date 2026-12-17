@@ -6,7 +6,7 @@ use crate::views::people::Clip;
 
 #[derive(Default)]
 pub(super) struct Evidence {
-    names: HashMap<PersonId, String>,
+    names: HashMap<PersonId, Option<String>>,
     lines: HashMap<String, u32>,
 }
 
@@ -24,12 +24,10 @@ impl Evidence {
                 .map(|(_, meeting)| meeting);
             for item in &record.items {
                 if let Some(person) = &item.person_id {
-                    evidence.names.entry(person.clone()).or_insert_with(|| {
-                        lib.load_person(person).map_or_else(
-                            |_| "Name could not be read".to_owned(),
-                            |person| person.name,
-                        )
-                    });
+                    evidence
+                        .names
+                        .entry(person.clone())
+                        .or_insert_with(|| lib.load_person(person).ok().map(|person| person.name));
                 }
                 if let Some(segment) = meeting.and_then(|meeting| {
                     meeting.segments.iter().find(|segment| {
@@ -57,9 +55,13 @@ impl ReviewView {
         let name = item
             .person_id
             .as_ref()
-            .and_then(|id| self.live_evidence.names.get(id));
+            .and_then(|id| self.live_evidence.names.get(id))
+            .map(|name| {
+                name.as_deref()
+                    .unwrap_or_else(|| i18n::t(Key::ReviewLiveUnreadable, cx))
+            });
         let (when, reason) =
-            crate::views::meeting::live_review_text(item, name.map(String::as_str));
+            crate::views::meeting::live_review_text_in(item, name, i18n::locale(cx));
         let key: SharedString =
             format!("review-live/{}/{}", meeting.meeting_id, item.review_key).into();
         let clip = meeting
@@ -108,7 +110,7 @@ impl ReviewView {
                     .children(line.map(|segment| {
                         kit::text_action(
                             ("review-live-line", at),
-                            "Open line in meeting",
+                            i18n::t(Key::ReviewOpenLine, cx),
                             cx,
                             move |this: &mut Self, _, cx| {
                                 this.state.update(cx, |state, cx| {

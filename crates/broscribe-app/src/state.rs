@@ -350,7 +350,7 @@ struct ReviewCount {
     error: Option<String>,
     view: Option<WeakEntity<crate::views::review::ReviewView>>,
     reader: Arc<ReviewReader>,
-    open_duplicates: std::cell::Cell<bool>,
+    requested_tab: std::cell::Cell<Option<crate::views::review::ReviewTab>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2386,17 +2386,27 @@ impl AppState {
     }
 
     pub(crate) fn open_review(&mut self, cx: &mut Context<Self>) {
-        self.navigate(Route::Review, cx);
+        self.open_review_tab(crate::views::review::ReviewTab::Identify, cx);
     }
 
     pub(crate) fn open_review_duplicates(&mut self, cx: &mut Context<Self>) {
-        self.review.open_duplicates.set(true);
-        self.open_review(cx);
+        self.open_review_tab(crate::views::review::ReviewTab::Duplicates, cx);
+    }
+
+    // Only explicit destinations choose a tab. History navigation restores the
+    // tab and selection we left, including when returning from a profile.
+    pub(crate) fn open_review_tab(
+        &mut self,
+        tab: crate::views::review::ReviewTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.review.requested_tab.set(Some(tab));
+        self.navigate(Route::Review, cx);
         cx.notify();
     }
 
-    pub(crate) fn take_review_duplicates_request(&self) -> bool {
-        self.route == Route::Review && self.review.open_duplicates.replace(false)
+    pub(crate) fn take_review_tab(&self) -> Option<crate::views::review::ReviewTab> {
+        self.review.requested_tab.take()
     }
 
     pub(crate) fn open_people_merge(
@@ -2404,7 +2414,7 @@ impl AppState {
         pair: broscribe_core::ops::PersonPair,
         cx: &mut Context<Self>,
     ) {
-        self.open_review(cx);
+        self.open_review_duplicates(cx);
         cx.emit(AppEvent::PreviewPeopleMerge(pair));
     }
 
@@ -2417,7 +2427,7 @@ impl AppState {
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         if self.route != route {
             if route != Route::Review {
-                self.review.open_duplicates.set(false);
+                self.review.requested_tab.set(None);
             }
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);

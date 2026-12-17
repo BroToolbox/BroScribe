@@ -34,6 +34,7 @@
 //! The picker only reports [`PersonPickerEvent`]s; the host binds the choice
 //! to the meeting / speaker it opened the picker for and writes it.
 
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::ui::kit::{self, BadgeTone, button};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -121,22 +122,30 @@ impl PickerPerson {
 
     /// What tells this candidate apart: email, aliases, the ID when the
     /// display name repeats (or is the ID), and the speaker-meeting count.
-    pub fn detail(&self) -> String {
+    pub fn detail(&self, locale: Locale) -> String {
         let mut parts = Vec::new();
         if self.is_self {
-            parts.push("you".to_owned());
+            parts.push(i18n::t_in(locale, Key::ReviewPickerYouDetail).to_owned());
         }
         if let Some(email) = self.emails.first() {
             parts.push(email.clone());
         }
         if !self.aliases.is_empty() {
             let shown: Vec<&str> = self.aliases.iter().take(3).map(String::as_str).collect();
-            parts.push(format!("also {}", shown.join(", ")));
+            parts.push(i18n::fmt_in(
+                locale,
+                Key::ReviewPickerAlso,
+                &[("alias", &shown.join(", "))],
+            ));
         }
         if self.duplicate_name {
-            parts.push(format!("ID {}", self.id));
+            parts.push(i18n::fmt_in(
+                locale,
+                Key::ReviewPickerId,
+                &[("id", &self.id.to_string())],
+            ));
         }
-        parts.push(speaker_meetings(self.meetings));
+        parts.push(speaker_meetings_in(self.meetings, locale));
         parts.join(" · ")
     }
 
@@ -172,10 +181,14 @@ pub(super) fn display_name(name: &str, is_self: bool, id: &PersonId) -> String {
 /// names a whole speaker (confirmed or automatic). Corrected lines and
 /// attendance are not counted, so zero never claims "no meetings".
 pub fn speaker_meetings(meetings: u32) -> String {
-    match meetings {
-        0 => "Not named in a meeting yet".to_owned(),
-        1 => "Named in 1 meeting".to_owned(),
-        n => format!("Named in {n} meetings"),
+    speaker_meetings_in(meetings, Locale::EnUs)
+}
+
+fn speaker_meetings_in(meetings: u32, locale: Locale) -> String {
+    if meetings == 0 {
+        i18n::t_in(locale, Key::ReviewPickerUnseen).to_owned()
+    } else {
+        i18n::plural_in(locale, PluralKey::ReviewPickerMeetings, meetings as u64)
     }
 }
 
@@ -388,8 +401,15 @@ fn compose_with_limit(
 }
 
 /// "voice 0.87": a raw similarity with two decimals, not a probability.
-pub fn voice_score(score: f32) -> String {
-    format!("voice {score:.2}")
+fn voice_score(score: f32, locale: Locale) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::ReviewVoiceScore,
+        &[(
+            "score",
+            &crate::ui::format::voice_score_number_in(locale, score),
+        )],
+    )
 }
 
 /// The speaker [`PersonPicker::set_voice_target`] ranks people against: the
@@ -571,9 +591,8 @@ impl PersonPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search people by name, alias or email")
-        });
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ReviewPickerInput, cx)));
         let subscriptions = vec![
             cx.subscribe(
                 &input,
@@ -1042,7 +1061,7 @@ impl PersonPicker {
             Some(ix) if ix == self.matches.shown.len() => self.use_typed(cx),
             Some(ix) => self.pick(ix, cx),
             None => {
-                self.hint = Some("Highlight a person with ↓ first.");
+                self.hint = Some(i18n::t(Key::ReviewPickerHighlight, cx));
                 cx.notify();
             }
         }
@@ -1076,17 +1095,19 @@ impl PersonPicker {
         cx.emit(PersonPickerEvent::Cancelled);
     }
 
-    fn status(&self) -> String {
+    fn status(&self, locale: Locale) -> String {
         if !self.loaded || self.loading {
-            return "Loading people…".to_owned();
+            return i18n::t_in(locale, Key::ReviewPickerLoading).to_owned();
         }
         if let Some(hint) = self.hint {
             return hint.to_owned();
         }
         match self.typed() {
-            TypedName::Registered(name) => return format!("{name} is already in the list."),
+            TypedName::Registered(name) => {
+                return i18n::fmt_in(locale, Key::ReviewPickerRegistered, &[("name", &name)]);
+            }
             TypedName::Reference => {
-                return "Emails and IDs only match people already in the list.".to_owned();
+                return i18n::t_in(locale, Key::ReviewPickerReference).to_owned();
             }
             _ => {}
         }
@@ -1095,21 +1116,26 @@ impl PersonPicker {
             (0, true)
                 if self.external_voice_options.is_some() && self.people.iter().next().is_some() =>
             {
-                "Search for someone else or type a new name.".to_owned()
+                i18n::t_in(locale, Key::ReviewPickerOther).to_owned()
             }
             (0, true) if self.excluded_person.is_some() => {
-                "There are no other profiles to compare.".to_owned()
+                i18n::t_in(locale, Key::ReviewPickerNoProfiles).to_owned()
             }
-            (0, true) => "No people yet. Type a name to add one.".to_owned(),
-            (0, false) => format!("Nobody matches “{}”.", self.query.trim()),
-            _ if self.matches.total > shown => {
-                format!(
-                    "Showing {shown} of {} · keep typing to narrow",
-                    self.matches.total
-                )
-            }
-            (1, _) => "1 person".to_owned(),
-            _ => format!("{shown} people"),
+            (0, true) => i18n::t_in(locale, Key::ReviewPickerEmpty).to_owned(),
+            (0, false) => i18n::fmt_in(
+                locale,
+                Key::ReviewPickerNone,
+                &[("query", self.query.trim())],
+            ),
+            _ if self.matches.total > shown => i18n::fmt_in(
+                locale,
+                Key::ReviewPickerMore,
+                &[
+                    ("shown", &shown.to_string()),
+                    ("total", &self.matches.total.to_string()),
+                ],
+            ),
+            _ => i18n::plural_in(locale, PluralKey::ReviewPickerCount, shown as u64),
         }
     }
 
@@ -1120,42 +1146,68 @@ impl PersonPicker {
     /// highlighted option; and the highlight stays out of the live status
     /// line (ACC-18). Its own `Label` keeps it readable without speaking on
     /// every arrow key (design §4.2).
-    fn highlight_text(&self) -> Option<String> {
+    fn highlight_text(&self, locale: Locale) -> Option<String> {
         let ix = self.highlighted?;
         if let Some(person) = self.highlighted_person() {
-            return Some(match self.option_voice(ix, person) {
-                Some(voice) => {
-                    format!("{}, voice similarity {:.2}", person.name, voice.score_value)
-                }
+            return Some(match self.option_voice(ix, person, locale) {
+                Some(voice) => i18n::fmt_in(
+                    locale,
+                    Key::ReviewSuggestionScore,
+                    &[
+                        ("name", &person.name),
+                        (
+                            "score",
+                            &crate::ui::format::voice_score_number_in(locale, voice.score_value),
+                        ),
+                    ],
+                ),
                 None => person.name.clone(),
             });
         }
         if let TypedName::Offer(name) = self.typed() {
-            return Some(format!("Add “{name}” as a new person"));
+            return Some(i18n::fmt_in(
+                locale,
+                Key::ReviewPickerAdd,
+                &[("name", &name)],
+            ));
         }
         None
     }
 
     /// What option `ix` (showing `person`) says about their voice: in the
-    /// closest voices section, the similarity, the "likely" badge and the
+    /// closest voices section, the similarity, the i18n::t_in(locale,Key::ReviewPickerLikelyDetail) badge and the
     /// current suggestion; with a query, the similarity and the current
     /// suggestion.
-    fn option_voice(&self, ix: usize, person: &PickerPerson) -> Option<OptionVoice> {
+    fn option_voice(
+        &self,
+        ix: usize,
+        person: &PickerPerson,
+        locale: Locale,
+    ) -> Option<OptionVoice> {
         let in_section = ix < self.matches.voice;
         if !in_section && query_tokens(&self.query).is_empty() {
             return None;
         }
         let v = self.voice_of(&person.id)?;
         let likely = in_section && v.likely;
-        let mut aria = format!("voice similarity {:.2}", v.score);
+        let mut aria = i18n::fmt_in(
+            locale,
+            Key::ReviewPickerScore,
+            &[(
+                "score",
+                &crate::ui::format::voice_score_number_in(locale, v.score),
+            )],
+        );
         if likely {
-            aria.push_str(", likely");
+            aria.push_str(", ");
+            aria.push_str(i18n::t_in(locale, Key::ReviewPickerLikelyDetail));
         }
         if v.current_suggestion {
-            aria.push_str(", current suggestion");
+            aria.push_str(", ");
+            aria.push_str(i18n::t_in(locale, Key::ReviewPickerCurrent));
         }
         Some(OptionVoice {
-            score: voice_score(v.score),
+            score: voice_score(v.score, locale),
             score_value: v.score,
             aria,
             likely,
@@ -1171,8 +1223,9 @@ impl PersonPicker {
         cx: &Context<Self>,
     ) -> AnyElement {
         let highlighted = self.highlighted == Some(ix);
-        let detail = person.detail();
-        let voice = self.option_voice(ix, person);
+        let locale = i18n::locale(cx);
+        let detail = person.detail(locale);
+        let voice = self.option_voice(ix, person, locale);
         let aria = match &voice {
             Some(v) => format!("{}, {}, {detail}", person.name, v.aria),
             None => format!("{}, {detail}", person.name),
@@ -1182,7 +1235,7 @@ impl PersonPicker {
         if let Some(email) = person.emails.first() {
             facts.push(email.clone());
         }
-        facts.push(speaker_meetings(person.meetings));
+        facts.push(speaker_meetings_in(person.meetings, locale));
         if person.duplicate_name {
             facts.push(format!("ID {}", person.id));
         }
@@ -1193,7 +1246,7 @@ impl PersonPicker {
                 .iter()
                 .find(|name| folded_name(name).contains(&folded))
         {
-            facts.push(format!("also {alias}"));
+            facts.push(i18n::fmt(Key::ReviewPickerAlso, &[("alias", alias)], cx));
         }
         let metadata = kit::row_metadata_colour(highlighted, cx);
         kit::list_row(("person-picker-option", ix), highlighted, focused, cx)
@@ -1227,18 +1280,26 @@ impl PersonPicker {
                             .child(person.name.clone()),
                     )
                     .when(person.is_self, |row| {
-                        row.child(kit::badge(BadgeTone::Neutral, "You", cx))
+                        row.child(kit::badge(
+                            BadgeTone::Neutral,
+                            i18n::t(Key::ReviewPickerYou, cx),
+                            cx,
+                        ))
                     })
                     .when(voice.as_ref().is_some_and(|v| v.current), |row| {
                         row.child(
-                            kit::badge(BadgeTone::Suggested, "Suggested", cx)
+                            kit::badge(BadgeTone::Suggested, i18n::t(Key::ReviewSuggested, cx), cx)
                                 .debug_selector(move || format!("picker-suggested-{ix}")),
                         )
                     })
                     .when(voice.as_ref().is_some_and(|v| v.likely), |row| {
                         row.child(
-                            kit::badge(BadgeTone::Suggested, "Likely", cx)
-                                .debug_selector(move || format!("picker-likely-{ix}")),
+                            kit::badge(
+                                BadgeTone::Suggested,
+                                i18n::t(Key::ReviewPickerLikely, cx),
+                                cx,
+                            )
+                            .debug_selector(move || format!("picker-likely-{ix}")),
                         )
                     })
                     .when_some(voice, |row, voice| {
@@ -1323,14 +1384,14 @@ impl Render for PersonPicker {
             let rest = options.split_off(self.matches.voice);
             let mut groups = vec![option_group(
                 "person-picker-voices",
-                "Closest voices",
+                i18n::t(Key::ReviewPickerClosest, cx),
                 options,
                 muted,
             )];
             if !rest.is_empty() {
                 groups.push(option_group(
                     "person-picker-others",
-                    "Everyone else",
+                    i18n::t(Key::ReviewPickerOthers, cx),
                     rest,
                     muted,
                 ));
@@ -1341,7 +1402,7 @@ impl Render for PersonPicker {
             if !options.is_empty() {
                 options = vec![option_group(
                     "person-picker-others",
-                    "Everyone else",
+                    i18n::t(Key::ReviewPickerOthers, cx),
                     options,
                     muted,
                 )];
@@ -1350,7 +1411,7 @@ impl Render for PersonPicker {
             if !options.is_empty() {
                 options = vec![option_group(
                     "person-picker-others",
-                    "Everyone else",
+                    i18n::t(Key::ReviewPickerOthers, cx),
                     options,
                     muted,
                 )];
@@ -1359,7 +1420,7 @@ impl Render for PersonPicker {
                 0,
                 option_group(
                     "person-picker-voices",
-                    "Closest voices",
+                    i18n::t(Key::ReviewPickerClosest, cx),
                     vec![
                         div()
                             .id("person-picker-voice-placeholder")
@@ -1369,7 +1430,7 @@ impl Render for PersonPicker {
                             .child(kit::status_line(
                                 "person-picker-comparing",
                                 kit::StatusKind::Pending,
-                                "Comparing voices…",
+                                i18n::t(Key::ReviewPickerComparing, cx),
                                 cx,
                             ))
                             .into_any_element(),
@@ -1379,7 +1440,7 @@ impl Render for PersonPicker {
             );
         }
         if let TypedName::Offer(text) = self.typed() {
-            let label = format!("Add “{text}” as a new person");
+            let label = i18n::fmt(Key::ReviewPickerAdd, &[("name", &text)], cx);
             let highlighted = self.highlighted == Some(self.matches.shown.len());
             options.push(
                 kit::list_row("person-picker-use-typed", highlighted, focused, cx)
@@ -1390,9 +1451,7 @@ impl Render for PersonPicker {
                     .items_center()
                     .child(crate::ui::icons::icon(crate::ui::icons::ADD))
                     .child(div().truncate().child(label))
-                    .tooltip(kit::title_tooltip(
-                        "Creates a new person and names this speaker.",
-                    ))
+                    .tooltip(kit::title_tooltip(i18n::t(Key::ReviewPickerCreate, cx)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.typed() == TypedName::Offer(text.clone()) {
                             this.use_typed(cx);
@@ -1453,37 +1512,45 @@ impl Render for PersonPicker {
             .when_some(self.error.as_ref(), |el, error| {
                 el.child(kit::retry_line(
                     "person-picker-status",
-                    crate::jobs::failure_text("Cannot read registered people.", error, ""),
+                    crate::jobs::failure_text(i18n::t(Key::ReviewPickerReadError, cx), error, ""),
                     cx,
                     |this, _, cx| this.reload(cx),
                 ))
             })
             .when(self.error.is_none() && show_results, |el| {
                 el.child(
-                    text_line("person-picker-status", Role::Status, self.status())
-                        .text_role(TextRole::Caption)
-                        .text_color(muted),
+                    text_line(
+                        "person-picker-status",
+                        Role::Status,
+                        self.status(i18n::locale(cx)),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(muted),
                 )
             })
             .when(self.voice_failed, |el| {
                 el.child(kit::retry_line(
                     "person-picker-voice-error",
-                    "Couldn't compare voices.",
+                    i18n::t(Key::ReviewPickerCompareError, cx),
                     cx,
                     |this, _, cx| this.request_voices(cx),
                 ))
             })
-            .children(self.highlight_text().filter(|_| show_results).map(|text| {
-                text_line("person-picker-highlight", Role::Label, text)
-                    .text_role(TextRole::Caption)
-                    .text_color(muted)
-            }))
+            .children(
+                self.highlight_text(i18n::locale(cx))
+                    .filter(|_| show_results)
+                    .map(|text| {
+                        text_line("person-picker-highlight", Role::Label, text)
+                            .text_role(TextRole::Caption)
+                            .text_color(muted)
+                    }),
+            )
             .when(show_results, |el| {
                 el.child(
                     crate::ui::kit::scroll_y("person-picker-list")
                         .scrolls(!self.cancel_button || self.result_scroll.is_some())
                         .role(Role::ListBox)
-                        .aria_label("People")
+                        .aria_label(i18n::t(Key::NavPeople, cx))
                         .flex()
                         .flex_col()
                         .when(!self.cancel_button, |list| list.max_h(gpui::rems(16.)))
@@ -1512,13 +1579,21 @@ impl Render for PersonPicker {
                                     .gap_1()
                                     .children(keys.into_iter().flatten())
                                     .child(
-                                        text_line("picker-move-hint", Role::Label, "Move")
-                                            .text_role(TextRole::Caption),
+                                        text_line(
+                                            "picker-move-hint",
+                                            Role::Label,
+                                            i18n::t(Key::ReviewPickerMove, cx),
+                                        )
+                                        .text_role(TextRole::Caption),
                                     )
                                     .children(enter)
                                     .child(
-                                        text_line("picker-choose-hint", Role::Label, "Choose")
-                                            .text_role(TextRole::Caption),
+                                        text_line(
+                                            "picker-choose-hint",
+                                            Role::Label,
+                                            i18n::t(Key::ReviewPickerChoose, cx),
+                                        )
+                                        .text_role(TextRole::Caption),
                                     ),
                             )
                         },
@@ -1527,16 +1602,16 @@ impl Render for PersonPicker {
                         row.child(kit::focus_target(
                             button(
                                 "person-picker-cancel",
-                                "Cancel",
+                                i18n::t(Key::CommonCancel, cx),
                                 true,
                                 cx,
                                 |this: &mut Self, _, cx| this.cancel(cx),
                             )
                             .accessibility_label(
                                 if self.excluded_person.is_some() {
-                                    "Cancel profile comparison"
+                                    i18n::t(Key::ReviewPickerCancelComparison, cx)
                                 } else {
-                                    "Cancel naming"
+                                    i18n::t(Key::ReviewPickerCancelName, cx)
                                 },
                             ),
                         ))
@@ -1911,10 +1986,22 @@ mod tests {
         assert!(people[0].duplicate_name && people[1].duplicate_name);
         assert!(!people[2].duplicate_name);
         assert_ne!(people[0].id, people[1].id);
-        assert!(people[0].detail().contains("ana@example.com"));
-        assert!(people[0].detail().contains(people[0].id.as_str()));
-        assert!(people[1].detail().contains(people[1].id.as_str()));
-        assert!(!people[2].detail().contains(people[2].id.as_str()));
+        assert!(people[0].detail(Locale::EnUs).contains("ana@example.com"));
+        assert!(
+            people[0]
+                .detail(Locale::EnUs)
+                .contains(people[0].id.as_str())
+        );
+        assert!(
+            people[1]
+                .detail(Locale::EnUs)
+                .contains(people[1].id.as_str())
+        );
+        assert!(
+            !people[2]
+                .detail(Locale::EnUs)
+                .contains(people[2].id.as_str())
+        );
     }
 
     #[test]
@@ -1988,7 +2075,7 @@ mod tests {
             .update(cx, |picker, window, cx| {
                 picker.set_query("Carla Nova", window, cx);
                 assert_eq!(picker.highlighted(), None);
-                assert_eq!(picker.status(), "Nobody matches “Carla Nova”.");
+                assert_eq!(picker.status(Locale::EnUs), "Nobody matches “Carla Nova”.");
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), "enter");
@@ -1996,7 +2083,10 @@ mod tests {
         assert_eq!(events.borrow().len(), 1);
         window
             .update(cx, |picker, _, _| {
-                assert_eq!(picker.status(), "Highlight a person with ↓ first.");
+                assert_eq!(
+                    picker.status(Locale::EnUs),
+                    "Highlight a person with ↓ first."
+                );
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), "down enter");
@@ -2480,7 +2570,7 @@ mod tests {
         // A query keeps search order and has no section.
         assert_eq!(compose(&people, "a", &voices), search(&people, "a"));
         assert_eq!(compose(&people, "", &[]), search(&people, ""));
-        assert_eq!(voice_score(0.874), "voice 0.87");
+        assert_eq!(voice_score(0.874, Locale::EnUs), "voice 0.87");
     }
 
     /// A keystroke orders only the people it shows: the shown candidates
@@ -2581,7 +2671,7 @@ mod tests {
                 let ix = picker.highlighted.unwrap();
                 assert_eq!(picker.candidates().nth(ix).unwrap().id, s.me);
                 let jose = picker.candidates().nth(1).unwrap().clone();
-                let v = picker.option_voice(1, &jose).unwrap();
+                let v = picker.option_voice(1, &jose, Locale::EnUs).unwrap();
                 assert_eq!(v.score, "voice 0.80");
                 assert_eq!(v.aria, "voice similarity 0.80, current suggestion");
                 assert!(
@@ -2589,20 +2679,23 @@ mod tests {
                     "a lower-ranked suggestion is not likely"
                 );
                 assert!(
-                    !picker.status().contains("highlighted"),
+                    !picker.status(Locale::EnUs).contains("highlighted"),
                     "highlight changes stay out of the live status line: {}",
-                    picker.status()
+                    picker.status(Locale::EnUs)
                 );
                 // Below the section nobody shows a score.
                 let me = picker.candidates().nth(ix).unwrap().clone();
-                assert!(ix >= 2 && picker.option_voice(ix, &me).is_none());
+                assert!(ix >= 2 && picker.option_voice(ix, &me, Locale::EnUs).is_none());
                 picker.confirm_highlighted(cx);
                 // With a query, matching people keep search order and their score.
                 picker.set_query("jose", window, cx);
                 assert_eq!(picker.closest_voices().count(), 0);
                 let jose = picker.candidates().next().unwrap().clone();
                 assert_eq!(jose.id, s.jose);
-                assert_eq!(picker.option_voice(0, &jose).unwrap().score, "voice 0.80");
+                assert_eq!(
+                    picker.option_voice(0, &jose, Locale::EnUs).unwrap().score,
+                    "voice 0.80"
+                );
             })
             .unwrap();
         cx.run_until_parked();
@@ -2641,9 +2734,9 @@ mod tests {
             .update(cx, |picker, _, _| {
                 let ana = picker.candidates().next().unwrap().clone();
                 assert_eq!(ana.id, s.ana);
-                assert!(picker.option_voice(0, &ana).unwrap().likely);
+                assert!(picker.option_voice(0, &ana, Locale::EnUs).unwrap().likely);
                 assert_eq!(
-                    picker.option_voice(0, &ana).unwrap().aria,
+                    picker.option_voice(0, &ana, Locale::EnUs).unwrap().aria,
                     "voice similarity 1.00, likely"
                 );
             })

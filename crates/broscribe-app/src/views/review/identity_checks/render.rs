@@ -3,19 +3,42 @@ use gpui::prelude::FluentBuilder as _;
 
 use super::*;
 
-fn group_summary(group: &IdentityCheckGroup) -> String {
-    let mut parts = Vec::new();
-    if group.meeting_count > 0 {
-        parts.push(count(group.meeting_count as u64, "meeting", "meetings"));
-    }
-    if !group.sample_outlier_indices.is_empty() {
-        parts.push(count(
-            group.sample_outlier_indices.len() as u64,
-            "voice sample",
-            "voice samples",
-        ));
-    }
-    format!("{} to double-check", parts.join(" and "))
+use super::super::voice_score;
+use crate::i18n::PluralKey;
+
+fn group_summary(group: &IdentityCheckGroup, cx: &gpui::App) -> String {
+    let count = group.sample_outlier_indices.len() as u64;
+    let meetings = i18n::plural(PluralKey::ReviewMeetings, group.meeting_count as u64, cx);
+    let samples = i18n::plural(PluralKey::ForgetSamples, count, cx);
+    let parts = if count == 0 {
+        meetings
+    } else if group.meeting_count == 0 {
+        samples
+    } else {
+        i18n::fmt(
+            Key::ReviewPair,
+            &[("first", &meetings), ("second", &samples)],
+            cx,
+        )
+    };
+    i18n::fmt(Key::ReviewChecks, &[("items", &parts)], cx)
+}
+
+fn similarity_reason(below: usize, total: usize, cx: &gpui::App) -> String {
+    i18n::fmt_plural(
+        PluralKey::ReviewLowSimilarity,
+        total as u64,
+        &[("below", &below.to_string())],
+        cx,
+    )
+}
+
+fn closer_reason(name: &str, score: f32, cx: &gpui::App) -> String {
+    i18n::fmt(
+        Key::ReviewCloser,
+        &[("name", name), ("score", &voice_score(score, cx))],
+        cx,
+    )
 }
 
 impl ReviewView {
@@ -38,7 +61,7 @@ impl ReviewView {
             Err(error) => {
                 return Some(div().px_3().child(kit::retry_line(
                     "identity-checks-error",
-                    failure_text("Couldn't check confirmed identifications.", error, ""),
+                    failure_text(i18n::t(Key::ReviewCheckError, cx), error, ""),
                     cx,
                     |this: &mut Self, _, cx| this.reload(cx),
                 )));
@@ -61,7 +84,7 @@ impl ReviewView {
                 .py_2()
                 .child(kit::card_header(
                     "identity-checks-heading",
-                    "To double-check",
+                    i18n::t(Key::ReviewCheckTitle, cx),
                     (active_total > 0).then_some(active_total),
                     [],
                     cx,
@@ -70,10 +93,10 @@ impl ReviewView {
                     kit::status_line(
                         "identity-checks-incomplete",
                         StatusKind::Info,
-                        count(
+                        i18n::plural(
+                            PluralKey::ReviewChecksMeetings,
                             checks.unreadable_meetings as u64,
-                            "meeting could not be checked",
-                            "meetings could not be checked",
+                            cx,
                         ),
                         cx,
                     )
@@ -82,10 +105,10 @@ impl ReviewView {
                     kit::status_line(
                         "identity-checks-incomplete-profiles",
                         StatusKind::Info,
-                        count(
+                        i18n::plural(
+                            PluralKey::ReviewChecksProfiles,
                             checks.unreadable_profiles as u64,
-                            "profile could not be checked",
-                            "profiles could not be checked",
+                            cx,
                         ),
                         cx,
                     )
@@ -94,7 +117,7 @@ impl ReviewView {
                     div()
                         .id("identity-check-groups")
                         .role(Role::List)
-                        .aria_label("To double-check")
+                        .aria_label(i18n::t(Key::ReviewCheckTitle, cx))
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -124,9 +147,9 @@ impl ReviewView {
                 }))
                 .children((kept_count > 0).then(|| {
                     let toggle_label = if kept_open {
-                        "Hide kept identifications"
+                        i18n::t(Key::ReviewHideKept, cx)
                     } else {
-                        "Show kept identifications"
+                        i18n::t(Key::ReviewShowKept, cx)
                     };
                     div()
                         .flex()
@@ -152,7 +175,7 @@ impl ReviewView {
                             div()
                                 .id("identity-check-kept-list")
                                 .role(Role::List)
-                                .aria_label("Kept identifications")
+                                .aria_label(i18n::t(Key::ReviewKept, cx))
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -179,9 +202,13 @@ impl ReviewView {
     ) -> impl gpui::IntoElement {
         let person = group.person_id.clone();
         let open = self.open_identity_check.as_ref() == Some(&person);
-        let action = if open { "Hide checks" } else { "Show checks" };
-        let id = |part: &str| SharedString::from(format!("identity-check-{part}/{person}"));
-        let summary = group_summary(group);
+        let action = if open {
+            i18n::t(Key::ReviewHideChecks, cx)
+        } else {
+            i18n::t(Key::ReviewShowChecks, cx)
+        };
+        let id = |part: &str| group_id(&person, part);
+        let summary = group_summary(group, cx);
         div()
             .id(id("group"))
             .role(Role::ListItem)
@@ -213,7 +240,11 @@ impl ReviewView {
                                 cx.notify();
                             },
                         )
-                        .accessibility_label(format!("{action} for {}", group.person_name)),
+                        .accessibility_label(i18n::fmt(
+                            Key::ReviewChecksAction,
+                            &[("action", action), ("person", &group.person_name)],
+                            cx,
+                        )),
                     ),
             )
             .children(open.then(|| {
@@ -244,14 +275,10 @@ impl ReviewView {
         let person_id = decision.person_id.clone();
         let person_name = check.person_name.clone();
         let fence = check.speaker_fence.clone();
-        let prefix = if kept {
-            "identity-check/kept"
-        } else {
-            "identity-check"
-        };
+        let prefix = check_prefix(kept, false);
         let key = format!("{prefix}/{meeting}/{}", decision.speaker_id);
         let id = |part: &str| SharedString::from(format!("{key}/{part}"));
-        let label = label_of(decision.speaker_id, check.meeting_title.as_deref());
+        let label = voice_in(decision.speaker_id, check.meeting_title.as_deref(), cx);
         let heading_label = if kept {
             format!("{} · {label}", check.person_name)
         } else {
@@ -260,7 +287,7 @@ impl ReviewView {
         let name_check = check.clone();
         let name_trigger = button(
             id("name"),
-            "Name…",
+            i18n::t(Key::ReviewName, cx),
             enabled,
             cx,
             move |this: &mut Self, window, cx| {
@@ -268,7 +295,7 @@ impl ReviewView {
             },
         )
         .outline()
-        .accessibility_label(format!("Name… {label}"));
+        .accessibility_label(format!("{} {label}", i18n::t(Key::ReviewName, cx)));
 
         div()
             .id(id("row"))
@@ -280,16 +307,13 @@ impl ReviewView {
             .child(text_line(
                 id("reason"),
                 Role::Label,
-                identity_similarity_reason(
-                    check.recordings_below_floor,
-                    check.reference_recordings,
-                ),
+                similarity_reason(check.recordings_below_floor, check.reference_recordings, cx),
             ))
             .children(check.closer_person.as_ref().map(|closer| {
                 text_line(
                     id("closer"),
                     Role::Label,
-                    closer_person_reason(&closer.person_name, closer.score),
+                    closer_reason(&closer.person_name, closer.score, cx),
                 )
             }))
             .child(
@@ -304,7 +328,12 @@ impl ReviewView {
                             .as_ref()
                             .and_then(|src| clip_of(person, src))
                             .map(|clip| {
-                                self.check_sample(id("occurrence"), "Play meeting voice", clip, cx)
+                                self.check_sample(
+                                    id("occurrence"),
+                                    i18n::t(Key::ReviewCheckPlay, cx),
+                                    clip,
+                                    cx,
+                                )
                             }),
                     )
                     .children(
@@ -315,7 +344,7 @@ impl ReviewView {
                             .map(|clip| {
                                 self.check_sample(
                                     id("reference"),
-                                    "Play comparison voice",
+                                    i18n::t(Key::ReviewCheckCompare, cx),
                                     clip,
                                     cx,
                                 )
@@ -327,10 +356,14 @@ impl ReviewView {
                         let label = label.clone();
                         let target_id = closer.person_id.as_str().to_owned();
                         let target_name = closer.person_name.clone();
-                        let aria = format!("Change to {target_name}: {label}");
+                        let aria = i18n::fmt(
+                            Key::ReviewChangeVoice,
+                            &[("target_name", &target_name), ("label", &label)],
+                            cx,
+                        );
                         button(
                             id("change-closer"),
-                            format!("Change to {target_name}"),
+                            i18n::fmt(Key::ReviewChangeTo, &[("target_name", &target_name)], cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -354,10 +387,14 @@ impl ReviewView {
                         let fence = fence.clone();
                         let person_name = person_name.clone();
                         let label = label.clone();
-                        let aria = format!("Not {person_name}: remove confirmation for {label}");
+                        let aria = i18n::fmt(
+                            Key::ReviewRemoveConfirmation,
+                            &[("person_name", &person_name), ("label", &label)],
+                            cx,
+                        );
                         button(
                             id("not-person"),
-                            format!("Not {person_name}"),
+                            i18n::fmt(Key::ReviewNotPerson, &[("person_name", &person_name)], cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -380,7 +417,7 @@ impl ReviewView {
                         let label_for_reopen = label.clone();
                         button(
                             id("reopen"),
-                            "Reopen check",
+                            i18n::t(Key::ReviewReopen, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -395,13 +432,17 @@ impl ReviewView {
                             },
                         )
                         .outline()
-                        .accessibility_label(format!("Reopen check for {label}"))
+                        .accessibility_label(i18n::fmt(
+                            Key::ReviewReopenFor,
+                            &[("label", &label)],
+                            cx,
+                        ))
                     } else {
                         let decision = decision.clone();
                         let label_for_keep = label.clone();
                         button(
                             id("keep"),
-                            "Keep identification",
+                            i18n::t(Key::ReviewKeepId, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -414,12 +455,16 @@ impl ReviewView {
                             },
                         )
                         .outline()
-                        .accessibility_label(format!("Keep identification for {label}"))
+                        .accessibility_label(i18n::fmt(
+                            Key::ReviewKeepFor,
+                            &[("label", &label)],
+                            cx,
+                        ))
                     })
                     .child(
                         button(
                             id("meeting"),
-                            "Open meeting",
+                            i18n::t(Key::ReviewOpenMeeting, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, _, cx| {
@@ -430,7 +475,11 @@ impl ReviewView {
                             },
                         )
                         .link()
-                        .accessibility_label(format!("Open meeting for {label}")),
+                        .accessibility_label(i18n::fmt(
+                            Key::ReviewOpenFor,
+                            &[("label", &label)],
+                            cx,
+                        )),
                     ),
             )
     }
@@ -446,14 +495,10 @@ impl ReviewView {
         let person_id = outlier.person_id.clone();
         let person_name = outlier.person_name.clone();
         let sample_id = outlier.sample_id.clone();
-        let prefix = if kept {
-            "identity-check/kept-sample"
-        } else {
-            "identity-check/sample"
-        };
+        let prefix = check_prefix(kept, true);
         let key = format!("{prefix}/{person}/{sample_id}");
         let id = |part: &str| SharedString::from(format!("{key}/{part}"));
-        let label = outlier_sample_label(outlier);
+        let label = outlier_sample_label_in(outlier, i18n::locale(cx));
         let heading_label = if kept {
             format!("{person_name} · {label}")
         } else {
@@ -471,16 +516,17 @@ impl ReviewView {
             .child(text_line(
                 id("reason"),
                 Role::Label,
-                identity_similarity_reason(
+                similarity_reason(
                     outlier.recordings_below_floor,
                     outlier.reference_recordings,
+                    cx,
                 ),
             ))
             .children(outlier.closer_person.as_ref().map(|closer| {
                 text_line(
                     id("closer"),
                     Role::Label,
-                    closer_person_reason(&closer.person_name, closer.score),
+                    closer_reason(&closer.person_name, closer.score, cx),
                 )
             }))
             .child(
@@ -494,7 +540,14 @@ impl ReviewView {
                             .source_clip
                             .clone()
                             .or_else(|| clip_of(person, &outlier.source))
-                            .map(|clip| self.check_sample(id("sample"), "Play sample", clip, cx)),
+                            .map(|clip| {
+                                self.check_sample(
+                                    id("sample"),
+                                    i18n::t(Key::ReviewPlay, cx),
+                                    clip,
+                                    cx,
+                                )
+                            }),
                     )
                     .children(
                         outlier
@@ -504,7 +557,7 @@ impl ReviewView {
                             .map(|clip| {
                                 self.check_sample(
                                     id("reference"),
-                                    "Play comparison voice",
+                                    i18n::t(Key::ReviewCheckCompare, cx),
                                     clip,
                                     cx,
                                 )
@@ -514,10 +567,14 @@ impl ReviewView {
                         let reopen_person = person_id.clone();
                         let reopen_sample = sample_id.clone();
                         let reopen_label = label.clone();
-                        let aria = format!("Reopen check: {label} ({person_name})");
+                        let aria = i18n::fmt(
+                            Key::ReviewReopenSample,
+                            &[("label", &label), ("person_name", &person_name)],
+                            cx,
+                        );
                         button(
                             id("reopen"),
-                            "Reopen check",
+                            i18n::t(Key::ReviewReopen, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -534,10 +591,14 @@ impl ReviewView {
                         .accessibility_label(aria)
                     } else {
                         let keep_label = label.clone();
-                        let aria = format!("Keep sample: {label} ({person_name})");
+                        let aria = i18n::fmt(
+                            Key::ReviewKeepSampleFor,
+                            &[("label", &label), ("person_name", &person_name)],
+                            cx,
+                        );
                         button(
                             id("keep"),
-                            "Keep sample",
+                            i18n::t(Key::ReviewKeepSample, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -556,10 +617,14 @@ impl ReviewView {
                         let person_id = person_id.clone();
                         let sample_id = sample_id.clone();
                         let person_name = person_name.clone();
-                        let aria = format!("Remove sample: {label} ({person_name})");
+                        let aria = i18n::fmt(
+                            Key::ReviewRemoveSampleFor,
+                            &[("label", &label), ("person_name", &person_name)],
+                            cx,
+                        );
                         button(
                             id("remove"),
-                            "Remove sample",
+                            i18n::t(Key::ReviewRemoveSample, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -578,7 +643,7 @@ impl ReviewView {
                     .child(
                         button(
                             id("person"),
-                            "Open person",
+                            i18n::t(Key::ReviewOpenPerson, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, _, cx| {
@@ -594,12 +659,16 @@ impl ReviewView {
                             },
                         )
                         .link()
-                        .accessibility_label(format!("Open person: {person_name}")),
+                        .accessibility_label(i18n::fmt(
+                            Key::ReviewOpenPersonFor,
+                            &[("person_name", &person_name)],
+                            cx,
+                        )),
                     )
                     .children(meeting.map(|meeting_id| {
                         button(
                             id("meeting"),
-                            "Open meeting",
+                            i18n::t(Key::ReviewOpenMeeting, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, _, cx| {
@@ -610,7 +679,11 @@ impl ReviewView {
                             },
                         )
                         .link()
-                        .accessibility_label(format!("Open meeting for {label}"))
+                        .accessibility_label(i18n::fmt(
+                            Key::ReviewOpenFor,
+                            &[("label", &label)],
+                            cx,
+                        ))
                     })),
             )
     }

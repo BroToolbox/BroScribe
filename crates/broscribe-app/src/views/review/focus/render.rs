@@ -78,10 +78,17 @@ impl ReviewView {
         let bar = div()
             .id("identify-progress")
             .role(Role::ProgressIndicator)
-            .aria_label("Voices answered")
+            .aria_label(i18n::t(Key::ReviewProgress, cx))
             .aria_numeric_value(answered as f64)
             .aria_max_numeric_value(total as f64)
-            .aria_value(format!("{answered} of {total} answered"))
+            .aria_value(i18n::fmt(
+                Key::ReviewProgressAt,
+                &[
+                    ("answered", &answered.to_string()),
+                    ("total", &total.to_string()),
+                ],
+                cx,
+            ))
             .w(gpui::rems(12.))
             .max_w_full()
             .flex()
@@ -155,10 +162,10 @@ impl ReviewView {
                 .iter()
                 .find(|r| r.entry.item.meeting_id == m)
                 .and_then(|r| r.entry.item.meeting_title.clone())
-                .unwrap_or_else(|| "this meeting".to_owned())
+                .unwrap_or_else(|| i18n::t(Key::ReviewThisMeeting, cx).to_owned())
         });
         let rows: Vec<_> = self
-            .scoped_rows()
+            .scoped_rows(i18n::locale(cx))
             .into_iter()
             .map(|(_, key, label)| (key, label))
             .collect();
@@ -166,14 +173,22 @@ impl ReviewView {
         let heading = match phase {
             Phase::Voice(_) => {
                 let (at, total) = progress.unwrap_or((1, 1));
-                format!("Identify voices · {at} of {total}")
+                i18n::fmt(
+                    Key::ReviewFocusAt,
+                    &[("at", &at.to_string()), ("total", &total.to_string())],
+                    cx,
+                )
             }
             Phase::Duplicate(ix) => {
                 let total = self.identity.snapshot.duplicates.len();
-                format!("Possible duplicates · {} of {total}", ix + 1)
+                i18n::fmt(
+                    Key::ReviewDuplicatesAt,
+                    &[("at", &(ix + 1).to_string()), ("total", &total.to_string())],
+                    cx,
+                )
             }
-            Phase::Loading => "Identify voices".to_owned(),
-            Phase::Finished => "Identify voices · finished".to_owned(),
+            Phase::Loading => i18n::t(Key::ReviewFocus, cx).to_owned(),
+            Phase::Finished => i18n::t(Key::ReviewFinished, cx).to_owned(),
         };
         let available = window.viewport_size().width / window.rem_size();
         let compact = available < 48.;
@@ -181,7 +196,7 @@ impl ReviewView {
         let header_padding = if compact { kit::SPACE_4 } else { kit::SPACE_6 };
         let leave = kit::design_button(
             "identify-leave",
-            "Done for now",
+            i18n::t(Key::ReviewDone, cx),
             kit::ActionStyle {
                 variant: kit::ActionVariant::Ghost,
                 before: Some(gpui::assets::IconName::ArrowLeft),
@@ -190,13 +205,11 @@ impl ReviewView {
             cx,
             |this: &mut Self, window, cx| this.leave_focus(window, cx),
         )
-        .tooltip("Back to the review queue (Esc)")
+        .tooltip(i18n::t(Key::ReviewBackEscape, cx))
         .children(key_hint("escape"));
         let legend = match phase {
-            Phase::Voice(_) => Some(
-                "1–3 choose · Enter confirm · N search · D can’t tell · R not this person · S skip · Space play",
-            ),
-            Phase::Duplicate(_) => Some("S skip"),
+            Phase::Voice(_) => Some(i18n::t(Key::ReviewLegend, cx)),
+            Phase::Duplicate(_) => Some(i18n::t(Key::ReviewSkipKey, cx)),
             _ => None,
         };
         let mut legend_line = div()
@@ -229,13 +242,18 @@ impl ReviewView {
         let header = div()
             .id("identify-header")
             .role(Role::Group)
-            .aria_label("Identify voices")
+            .aria_label(i18n::t(Key::ReviewFocus, cx))
             .flex()
             .items_center()
             .justify_between()
             .gap(kit::SPACE_2)
             .when(stack_header, |header| header.flex_col().items_start())
-            .child(div().flex_1().min_w_0().child(leave))
+            .child(
+                div()
+                    .when_else(compact, |cell| cell.flex_none(), |cell| cell.flex_1())
+                    .min_w_0()
+                    .child(leave),
+            )
             .child(
                 div()
                     .flex_1()
@@ -264,7 +282,7 @@ impl ReviewView {
                             .text_color(theme.muted_foreground)
                     })),
             )
-            .when(!stack_header, |header| {
+            .when(!compact, |header| {
                 header.child(
                     div()
                         .flex_1()
@@ -280,16 +298,19 @@ impl ReviewView {
             .flatten();
         let redo = self.replay_target(true);
         let body = match phase {
-            Phase::Loading if self.error.is_some() => {
-                kit::retry_line("identify-load-error", self.summary(), cx, |this, _, cx| {
+            Phase::Loading if self.error.is_some() => kit::retry_line(
+                "identify-load-error",
+                self.summary_in(i18n::locale(cx)),
+                cx,
+                |this, _, cx| {
                     this.reload(cx);
-                })
-                .into_any_element()
-            }
+                },
+            )
+            .into_any_element(),
             Phase::Loading => kit::status_line(
                 "identify-loading",
                 StatusKind::Pending,
-                "Reading the review queue…",
+                i18n::t(Key::ReviewLoading, cx),
                 cx,
             )
             .into_any_element(),
@@ -313,7 +334,7 @@ impl ReviewView {
         div()
             .id("identify")
             .role(Role::Main)
-            .aria_label("Identify voices")
+            .aria_label(i18n::t(Key::ReviewFocus, cx))
             .key_context("IdentifyVoices")
             .track_focus(&self.focus_handle.clone().tab_index(0).tab_stop(true))
             .capture_key_down(cx.listener(move |this, event, window, cx| {
@@ -353,7 +374,7 @@ impl ReviewView {
                     .track_scroll(&self.identify_scroll)
                     .debug_selector(|| "identify-card".into())
                     .role(Role::Group)
-                    .aria_label("Identify voice details")
+                    .aria_label(i18n::t(Key::ReviewDetails, cx))
                     .flex_1()
                     .min_h_0()
                     .child(
@@ -403,22 +424,22 @@ impl ReviewView {
         let enabled = readable && !writing;
         let group = self.displayed_group(&key);
         let snapshot = self.displayed_snapshot();
-        let meeting = meeting_title(item.meeting_title.as_deref());
-        let context = match group {
-            Some(group) if group.meeting_count() > 1 => format!(
-                "{} · heard in {} meetings · {} of speech",
-                speaker_name(item.speaker_id),
-                group.meeting_count(),
-                speech_length(item.talk_s, false)
-            ),
-            _ => format!(
-                "{} · {} · {} of speech",
-                speaker_name(item.speaker_id),
-                local_date(&item.started_at),
-                speech_length(item.talk_s, false)
-            ),
+        let locale = i18n::locale(cx);
+        let meeting = title_or_untitled(item.meeting_title.as_deref(), cx);
+        let where_heard = match group {
+            Some(group) if group.meeting_count() > 1 => {
+                i18n::plural(PluralKey::ReviewHeard, group.meeting_count() as u64, cx)
+            }
+            _ => crate::ui::format::local_date_in(locale, &item.started_at),
         };
-        let label = label_of(key.1, item.meeting_title.as_deref());
+        let voice = voice_name(item.speaker_id, cx);
+        let speech = i18n::fmt(
+            Key::ReviewSpeech,
+            &[("duration", &duration(item.talk_s, false, cx))],
+            cx,
+        );
+        let context = format!("{voice} · {where_heard} · {speech}");
+        let label = voice_label(item, cx);
         let pkey = playback_key(&key);
         let samples = SampleControls {
             key: &pkey,
@@ -468,7 +489,11 @@ impl ReviewView {
                 div()
                     .id(("identify-quote", qi))
                     .role(Role::Group)
-                    .aria_label(format!("Transcript excerpt {idx}", idx = qi + 1))
+                    .aria_label(i18n::fmt(
+                        Key::ReviewExcerpt,
+                        &[("idx", &(qi + 1).to_string())],
+                        cx,
+                    ))
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -526,13 +551,13 @@ impl ReviewView {
         let option_rows = options.iter().enumerate().map(|(oi, option)| {
             let score = option
                 .score
-                .map(crate::views::person_picker::voice_score)
+                .map(|s| i18n::fmt(Key::ReviewVoiceScore, &[("score", &voice_score(s, cx))], cx))
                 .map_or_else(String::new, |s| format!(" · {s}"));
             let detail = format!("{}{score}", option.why);
             let aria = format!("{}, {detail}", option.name);
             let selected = chosen == Some(&option.person);
             let detail = if selected {
-                format!("Chosen · {detail}")
+                i18n::fmt(Key::ReviewChosen, &[("detail", &detail)], cx)
             } else {
                 detail
             };
@@ -551,7 +576,7 @@ impl ReviewView {
                         cx.stop_propagation();
                     })),
                 !enabled,
-                "This voice is temporarily unavailable.",
+                i18n::t(Key::ReviewUnavailable, cx),
                 cx,
             )
             .w_full()
@@ -605,11 +630,11 @@ impl ReviewView {
                 .children(self.focus_reference_button(option, &key, cx))
         });
         let choose_heading = if options.is_empty() {
-            "Search or add a person"
+            i18n::t(Key::ReviewSearch, cx)
         } else if accept_target(item).is_some() {
-            "Is it…"
+            i18n::t(Key::ReviewIsIt, cx)
         } else {
-            "No suggestion. Closest voices:"
+            i18n::t(Key::ReviewClosest, cx)
         };
         let has_suggestion = accept_target(item).is_some();
         let selected_count = self
@@ -626,24 +651,22 @@ impl ReviewView {
                         .count()
                 })
             });
-        let dismiss_label = selected_count.map_or_else(
-            || "Can't tell".to_owned(),
-            |n| {
-                format!(
-                    "Can't tell · {} selected",
-                    crate::ui::format::count(n as u64, "meeting", "meetings")
-                )
-            },
-        );
-        let reject_label = selected_count.map_or_else(
-            || "Not this person".to_owned(),
-            |n| {
-                format!(
-                    "Not this person · {} selected",
-                    crate::ui::format::count(n as u64, "meeting", "meetings")
-                )
-            },
-        );
+        let action_for_selection = |key| {
+            let action = i18n::t(key, cx);
+            selected_count.map_or_else(
+                || action.to_owned(),
+                |n| {
+                    i18n::fmt_plural(
+                        PluralKey::ReviewSelectedMeetings,
+                        n as u64,
+                        &[("action", action)],
+                        cx,
+                    )
+                },
+            )
+        };
+        let dismiss_label = action_for_selection(Key::ReviewCantTell);
+        let reject_label = action_for_selection(Key::ReviewNotThis);
         let can_answer = enabled && selected_count != Some(0);
         let search = self
             .naming
@@ -660,7 +683,7 @@ impl ReviewView {
                         crate::ui::text_line(
                             "identify-search-label",
                             Role::Label,
-                            "Someone else, or someone new",
+                            i18n::t(Key::ReviewSomeone, cx),
                         )
                         .debug_selector(|| "identify-search-label".into())
                         .text_role(TextRole::Caption)
@@ -684,12 +707,23 @@ impl ReviewView {
                 })
                 .map(|name| {
                     let label = if let Some(meetings) = selected_count {
-                        format!(
-                            "Review link to {name} in {}…",
-                            crate::ui::format::count(meetings as u64, "meeting", "meetings")
+                        i18n::fmt(
+                            Key::ReviewReviewLink,
+                            &[
+                                ("name", name),
+                                (
+                                    "count",
+                                    &i18n::plural(PluralKey::ReviewMeetings, meetings as u64, cx),
+                                ),
+                            ],
+                            cx,
                         )
                     } else {
-                        self.focus_link_label(name, row)
+                        i18n::fmt(
+                            Key::ReviewLinkName,
+                            &[("name", name), ("count", meeting)],
+                            cx,
+                        )
                     };
                     kit::design_button(
                         "identify-confirm-single",
@@ -698,7 +732,7 @@ impl ReviewView {
                             variant: kit::ActionVariant::Primary,
                             size: kit::ActionSize::Large,
                             disabled_reason: (selected_count == Some(0))
-                                .then_some("Select at least one meeting.".into()),
+                                .then_some(i18n::t(Key::ReviewSelectMeeting, cx).into()),
                             ..Default::default()
                         },
                         cx,
@@ -731,7 +765,7 @@ impl ReviewView {
                     },
                 )
                 .outline()
-                .tooltip("Set this voice aside without naming it. Restore it from Dismissed.")
+                .tooltip(i18n::t(Key::ReviewFocusDismissHelp, cx))
                 .children(key_hint("d")),
             )
             .when(has_suggestion, |el| {
@@ -748,20 +782,20 @@ impl ReviewView {
                         },
                     )
                     .outline()
-                    .tooltip("BroScribe won’t suggest this person for this voice again")
+                    .tooltip(i18n::t(Key::ReviewFocusRejectHelp, cx))
                     .children(key_hint("r")),
                 )
             })
             .child(
                 button(
                     "identify-skip",
-                    "Skip",
+                    i18n::t(Key::ReviewSkip, cx),
                     !writing,
                     cx,
                     |this: &mut Self, _, cx| this.focus_skip(cx),
                 )
                 .ghost()
-                .tooltip("Leave it for later; it stays in the review queue")
+                .tooltip(i18n::t(Key::ReviewSkipHelp, cx))
                 .children(key_hint("s")),
             );
         div()
@@ -796,7 +830,7 @@ impl ReviewView {
                             }),
                     )
                     .child(
-                        crate::ui::heading("identify-question", question(item))
+                        crate::ui::heading("identify-question", question(item, locale))
                             .debug_selector(|| "identify-question".into())
                             .text_role(if compact {
                                 TextRole::Title
@@ -809,7 +843,7 @@ impl ReviewView {
                 el.child(kit::retry_line_with_id(
                     "identify-unreadable",
                     "identify-retry",
-                    "Can’t read this meeting",
+                    i18n::t(Key::ReviewUnreadable, cx),
                     cx,
                     |this, _, cx| this.reload(cx),
                 ))
@@ -821,7 +855,7 @@ impl ReviewView {
                         div()
                             .id("identify-samples")
                             .role(Role::Group)
-                            .aria_label(format!("Voice samples of {label}"))
+                            .aria_label(i18n::fmt(Key::ReviewSamples, &[("label", &label)], cx))
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -836,15 +870,17 @@ impl ReviewView {
                                     .flex_col()
                                     .gap(kit::SPACE_1)
                                     .children(self.render_waveform(compact, cx))
-                                    .children(samples.clip_caption(&self.cursor).map(|caption| {
-                                        crate::ui::text_line(
-                                            "identify-sample-caption",
-                                            Role::Label,
-                                            format!("{caption} · {meeting}"),
-                                        )
-                                        .text_role(TextRole::Caption)
-                                        .text_color(theme.muted_foreground)
-                                    })),
+                                    .children(samples.clip_caption(&self.cursor, cx).map(
+                                        |caption| {
+                                            crate::ui::text_line(
+                                                "identify-sample-caption",
+                                                Role::Label,
+                                                format!("{caption} · {meeting}"),
+                                            )
+                                            .text_role(TextRole::Caption)
+                                            .text_color(theme.muted_foreground)
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
@@ -854,23 +890,16 @@ impl ReviewView {
                             ),
                     )
                     .children(samples.line("identify-sample-line", &self.cursor, cx))
-                    .children(self.playback.status_of(&pkey).map(|words| {
-                        kit::status_line(
-                            "identify-sample-status",
-                            StatusKind::Info,
-                            words.to_owned(),
-                            cx,
-                        )
-                    }))
+                    .children(samples.status("identify-sample-status", &self.playback, cx))
                     .when(row.source.is_none() || row.samples.is_empty(), |el| {
                         el.child(
                             crate::ui::text_line(
                                 "identify-no-sample",
                                 Role::Label,
                                 if row.source.is_some() {
-                                    "No voice sample for this speaker."
+                                    i18n::t(Key::ReviewNoSample, cx)
                                 } else {
-                                    "Recording unavailable."
+                                    i18n::t(Key::ReviewNoRecording, cx)
                                 },
                             )
                             .text_role(TextRole::Caption),
@@ -887,7 +916,7 @@ impl ReviewView {
                 div()
                     .id("identify-choose")
                     .role(Role::Group)
-                    .aria_label("Who is it")
+                    .aria_label(i18n::t(Key::ReviewWhoIsIt, cx))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -931,7 +960,7 @@ impl ReviewView {
                 el.child(kit::status_line(
                     "identify-saving",
                     StatusKind::Pending,
-                    "Saving…",
+                    i18n::t(Key::ReviewSaving, cx),
                     cx,
                 ))
             })
@@ -954,14 +983,14 @@ impl ReviewView {
                 .p(kit::SPACE_3)
                 .child(kit::card_header(
                     "identify-heard-heading",
-                    "Where it was heard",
+                    i18n::t(Key::ReviewWhere, cx),
                     None,
                     [],
                     cx,
                 ))
                 .child(self.identify_list(
                     "identify-heard-list",
-                    "Meetings where this voice was heard",
+                    i18n::t(Key::ReviewHeardList, cx),
                     ListKind::Meetings,
                     count,
                     self.list_rows(
@@ -1020,13 +1049,15 @@ impl ReviewView {
         );
         let mixed = selected > 0 && selected < total;
         let explanation = match eligible {
-            0 => Some("Earlier speaker decisions exclude this meeting from the link.".into()),
-            n if n < total => Some(format!(
-                "{n} of {total} voices can be linked. Earlier speaker decisions exclude the others."
+            0 => Some(i18n::t(Key::ReviewExclude, cx).into()),
+            n if n < total => Some(i18n::fmt(
+                Key::ReviewPartialLink,
+                &[("n", &n.to_string()), ("total", &total.to_string())],
+                cx,
             )),
             _ => None,
         };
-        let title = meeting_title(occurrence.meeting_title.as_deref()).to_owned();
+        let title = title_or_untitled(occurrence.meeting_title.as_deref(), cx).to_owned();
         let select_key = key.clone();
         let select_meeting = meeting.clone();
         let open_meeting = meeting.clone();
@@ -1067,7 +1098,7 @@ impl ReviewView {
                     .child(
                         kit::text_action(
                             ("identify-heard-open", ix),
-                            "Open meeting",
+                            i18n::t(Key::ReviewOpenMeeting, cx),
                             cx,
                             move |this: &mut Self, _, cx| {
                                 this.state.update(cx, |state, cx| {
@@ -1075,7 +1106,10 @@ impl ReviewView {
                                 })
                             },
                         )
-                        .accessibility_label(format!("Open meeting: {title}"))
+                        .accessibility_label(format!(
+                            "{}: {title}",
+                            i18n::t(Key::ReviewOpenMeeting, cx)
+                        ))
                         .when(self.heard_list.target == Some(ix), |button| {
                             button.track_focus(&self.heard_list.row_focus)
                         }),
@@ -1102,31 +1136,34 @@ impl ReviewView {
             .max_w(gpui::rems(44.))
             .child(crate::ui::heading(
                 "identify-duplicate-question",
-                format!(
-                    "Is {} the same person as {}?",
-                    duplicate.names[0], duplicate.names[1]
+                i18n::fmt(
+                    Key::ReviewSame,
+                    &[("one", &duplicate.names[0]), ("two", &duplicate.names[1])],
+                    cx,
                 ),
             ))
             .child(
                 crate::ui::text_line(
                     "identify-duplicate-hint",
                     Role::Label,
-                    "Merging keeps one profile and moves the other’s meetings, notes and voice samples to it.",
+                    i18n::t(Key::ReviewMergeHint, cx),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground),
             )
-            .child(kit::focus_target(self.render_duplicate(ix, duplicate, enabled, cx)))
+            .child(kit::focus_target(
+                self.render_duplicate(ix, duplicate, enabled, cx),
+            ))
             .child(
                 button(
                     "identify-duplicate-skip",
-                    "Skip",
+                    i18n::t(Key::ReviewSkip, cx),
                     enabled,
                     cx,
                     |this: &mut Self, _, cx| this.focus_skip(cx),
                 )
                 .ghost()
-                .tooltip("Leave it for later; it stays under Possible duplicates")
+                .tooltip(i18n::t(Key::ReviewSkipPair, cx))
                 .children(key_hint("s")),
             )
     }
@@ -1144,38 +1181,42 @@ impl ReviewView {
         let skipped = focus.skipped_count(rows);
         let heading = if answers.is_empty() && skipped == 0 {
             if focus.scope.is_some() {
-                "No voices to identify in this meeting"
+                i18n::t(Key::ReviewNoScoped, cx)
             } else {
-                "No voices to identify"
+                i18n::t(Key::ReviewNoFocus, cx)
             }
         } else if skipped == 0 {
-            "All voices answered"
+            i18n::t(Key::ReviewAnswered, cx)
         } else {
-            "Done for now"
+            i18n::t(Key::ReviewDone, cx)
         };
         let meetings: HashSet<_> = answers
             .iter()
             .filter_map(|answer| focus.changed_meetings.get(&answer.key))
             .flatten()
             .collect();
-        let mut words = vec![crate::ui::format::count(
+        let mut words = vec![i18n::plural(
+            PluralKey::ReviewAnswers,
             answers.len() as u64,
-            "voice answered",
-            "voices answered",
+            cx,
         )];
         if !meetings.is_empty() {
-            words.push(crate::ui::format::count(
+            words.push(i18n::plural(
+                PluralKey::ReviewNamedIn,
                 meetings.len() as u64,
-                "meeting named in",
-                "meetings named in",
+                cx,
             ));
         }
         if skipped > 0 {
-            words.push(format!("{skipped} skipped, still in the review queue"));
+            words.push(i18n::fmt(
+                Key::ReviewSkipped,
+                &[("skipped", &skipped.to_string())],
+                cx,
+            ));
         }
         let back = button(
             "identify-finish-back",
-            "Back to the review queue",
+            i18n::t(Key::ReviewBack, cx),
             true,
             cx,
             |this: &mut Self, window, cx| this.leave_focus(window, cx),
@@ -1183,7 +1224,7 @@ impl ReviewView {
         let again = (skipped > 0).then(|| {
             button(
                 "identify-finish-skipped",
-                format!("Go over skipped voices ({skipped})"),
+                i18n::fmt(Key::ReviewRevisit, &[("skipped", &skipped.to_string())], cx),
                 true,
                 cx,
                 |this: &mut Self, _, cx| {
@@ -1212,7 +1253,7 @@ impl ReviewView {
             .when(!answers.is_empty(), |el| {
                 el.child(self.identify_list(
                     "identify-results",
-                    "Answered voices",
+                    i18n::t(Key::ReviewResults, cx),
                     ListKind::Answers,
                     answers.len(),
                     self.list_rows(
@@ -1249,7 +1290,9 @@ impl ReviewView {
             .border_color(cx.theme().border)
             .child(div().text_role(TextRole::Label).child(answer.voice.clone()))
             .when_else(
-                answer.outcome.starts_with("Named "),
+                self.focus
+                    .as_ref()
+                    .is_some_and(|focus| focus.changed_meetings.contains_key(&answer.key)),
                 |row| row.child(kit::badge(BadgeTone::Named, answer.outcome.clone(), cx)),
                 |row| {
                     row.child(

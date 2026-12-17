@@ -103,7 +103,7 @@ use crate::views::import_sheet::{ImportRuns, ImportSheet, accepts_drop, dropped_
 use crate::views::library::{LibraryEvent, LibraryPlace, LibraryView};
 use crate::views::meeting::{MeetingView, MeetingWriteResult};
 use crate::views::people::PeopleView;
-use crate::views::review::ReviewView;
+use crate::views::review::{ReviewTab, ReviewView};
 use crate::views::setup::{self, SetupDeps};
 
 const PANE_WIDE_BREAKPOINT: f32 = 62.5;
@@ -203,6 +203,7 @@ impl ToolbarChrome {
 
 struct HistoryEntry {
     route: Route,
+    review_tab: Option<ReviewTab>,
     list: Option<LibraryPlace>,
 }
 
@@ -211,6 +212,7 @@ impl HistoryEntry {
         Self {
             route: Route::People { person },
             list: None,
+            review_tab: None,
         }
     }
 }
@@ -653,6 +655,7 @@ impl MainWindow {
                         } else {
                             HistoryEntry {
                                 route: Route::Meetings,
+                                review_tab: None,
                                 list: None,
                             }
                         };
@@ -1534,6 +1537,9 @@ impl MainWindow {
                         review
                     }
                 };
+                // Resolve the tab before picking the focus target, even when
+                // this observer runs before the existing Review view.
+                review.update(cx, |view, cx| view.apply_requested_tab(cx));
                 if !keep_sidebar_focus && previous.is_some() {
                     review.focus_handle(cx).focus(window, cx);
                 }
@@ -1680,8 +1686,12 @@ impl MainWindow {
     }
 
     fn go(&mut self, route: Route, cx: &mut Context<Self>) {
+        let review_tab = self
+            .history_target
+            .as_ref()
+            .and_then(|entry| entry.review_tab);
         self.state.update(cx, |state, cx| match route {
-            Route::Review => state.open_review(cx),
+            Route::Review => state.open_review_tab(review_tab.unwrap_or_default(), cx),
             Route::People {
                 person: Some(person),
             } => state.open_person(person, cx),
@@ -2015,6 +2025,7 @@ impl MainWindow {
                 push_history(destination, current);
                 self.history_target = Some(HistoryEntry {
                     route: route.clone(),
+                    review_tab: None,
                     list: None,
                 });
                 self.go(route, cx);
@@ -2033,9 +2044,15 @@ impl MainWindow {
             return HistoryEntry::people(person);
         }
         let list = is_meeting_list(route).then(|| self.library.read(cx).place(cx));
+        let review_tab = if *route == Route::Review {
+            self.review.as_ref().map(|view| view.read(cx).active_tab())
+        } else {
+            None
+        };
         HistoryEntry {
             route: route.clone(),
             list,
+            review_tab,
         }
     }
 
@@ -14825,9 +14842,10 @@ mod tests {
                 "views/export.rs" | "views/meeting/header.rs" => 1,
                 // The selected speaker has one primary decision.
                 "views/meeting/speakers.rs" => 1,
-                // Start identifying, a single-voice confirmation and a batch Link
-                // each lead their own state. The mounted Review test checks the fill.
+                // Start identifying, Accept, focused confirmation and batch Link
+                // each lead their own state. Mounted Review tests check the fill.
                 "views/review/render.rs"
+                | "views/review/render/row.rs"
                 | "views/review/focus/render.rs"
                 | "views/review/identity/render.rs" => 1,
                 // Save is the affirmative action of the due-date editor.

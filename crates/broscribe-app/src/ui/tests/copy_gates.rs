@@ -1122,6 +1122,44 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "TodayView::due_today",
         ],
     ),
+    LocalizedScope::Items(
+        "views/person_picker.rs",
+        &[
+            "PersonPicker::status",
+            "PersonPicker::highlight_text",
+            "PersonPicker::option_voice",
+            "PickerPerson::detail",
+            "speaker_meetings_in",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/speaker_review.rs",
+        &[
+            "sample_position",
+            "sample_label",
+            "sample_line_text",
+            "sample_aria",
+            "sample_number_in",
+            "SampleControls::clip_caption",
+        ],
+    ),
+    LocalizedScope::Items("views/meeting/mod.rs", &["live_review_text_in"]),
+    LocalizedScope::WholeFile("views/review/focus/render.rs"),
+    LocalizedScope::WholeFile("views/review/identity/render.rs"),
+    LocalizedScope::WholeFile("views/review/identity_checks/render.rs"),
+    LocalizedScope::WholeFile("views/review/short_reviews/render.rs"),
+    LocalizedScope::Items(
+        "views/review/mod.rs",
+        &[
+            "ReviewView::summary_in",
+            "review_summary_in",
+            "ReviewView::open_row_menu",
+            "Decision::label",
+        ],
+    ),
+    LocalizedScope::WholeFile("views/review/render.rs"),
+    LocalizedScope::WholeFile("views/review/render/list.rs"),
+    LocalizedScope::WholeFile("views/review/render/row.rs"),
     LocalizedScope::WholeFile("views/activity/render.rs"),
     LocalizedScope::Items(
         "views/activity/actions.rs",
@@ -1515,6 +1553,28 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
     assert!(
         !whole.iter().any(|f| f.contains("Test string only")),
         "expected WholeFile scan to skip #[cfg(test)]: {whole:?}"
+    );
+}
+
+#[test]
+fn review_copy_gate_distinguishes_control_ids_from_labels() {
+    let path = "views/review/render/row.rs";
+    let source = r#"
+        fn row() {
+            kit::card_header("card-id", "Hardcoded heading", None, [], cx);
+            kit::retry_line_with_id("line-id", "retry-id", "Hardcoded retry", cx, retry);
+            self.decision_button(("action-id", ix), "Hardcoded decision", cx);
+        }
+    "#;
+    let findings = check_localized_scopes(
+        &[(path.into(), source.into())],
+        &[LocalizedScope::WholeFile(path)],
+    );
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.contains("Hardcoded "))
     );
 }
 
@@ -2175,11 +2235,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
         let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
         for field in &st.fields {
-            let is_allowed = (struct_name.as_deref() == Some("Shortcut")
-                && matches!(
-                    &field.member,
-                    syn::Member::Named(id) if id == "keys" || id == "context"
-                ))
+            let is_allowed = (self.path.starts_with("views/review/")
+                && struct_name.as_deref() == Some("SampleKeyboard")
+                && matches!(&field.member, syn::Member::Named(id) if id == "context"))
+                || (struct_name.as_deref() == Some("Shortcut")
+                    && matches!(
+                        &field.member,
+                        syn::Member::Named(id) if id == "keys" || id == "context"
+                    ))
                 || (matches!(
                     struct_name.as_deref(),
                     Some("NotificationRequest" | "FilterPicker")
@@ -2247,7 +2310,21 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
-        let allow_arg0 = (self.path == "views/actions/render.rs" && method == "person")
+        // Review's private helpers take an element ID first. The second
+        // argument of identity_play is the playback key, never its caption.
+        let review = self.path.starts_with("views/review/");
+        let allow_arg0 = (review
+            && matches!(
+                method.as_str(),
+                "decision_button" | "identity_play" | "identify_list" | "aria_keyshortcuts"
+            ))
+            || (review
+                && matches!(method.as_str(), "line" | "status")
+                && path_last(&call.receiver).as_deref() == Some("samples"))
+            || (self.path == "views/review/render/row.rs"
+                && method == "render"
+                && path_last(&call.receiver).as_deref() == Some("popover"))
+            || (self.path == "views/actions/render.rs" && method == "person")
             || matches!(
                 method.as_str(),
                 "id" | "aria_id"
@@ -2271,7 +2348,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && path_last(&call.receiver)
                     .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
             || (method == "join" && receiver_looks_like_path(&call.receiver));
-        let allow_arg1 = matches!(method.as_str(), "binding_for" | "hold_banner");
+        let allow_arg1 = (review && method == "identity_play")
+            || matches!(method.as_str(), "binding_for" | "hold_banner");
         let allow_arg2 = method == "tooltip_with_action";
         let allow_icon_path = method == "path"
             && matches!(
@@ -2403,6 +2481,34 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 }
             {
                 return true;
+            }
+            if path.starts_with("views/review/") {
+                if last.as_deref() == Some("retry_line_with_id") {
+                    return idx < 2;
+                }
+                if idx == 0
+                    && (matches!(
+                        last.as_deref(),
+                        Some(
+                            "card_header"
+                                | "desk_card"
+                                | "empty_state"
+                                | "person_avatar"
+                                | "scope_note"
+                                | "section_disclosure"
+                                | "playback_status_line"
+                                | "render_recheck"
+                                | "tabs_with_content"
+                                | "virtual_list"
+                                | "key_hint"
+                        )
+                    ) || (path == "views/review/identity/render.rs"
+                        && last.as_deref() == Some("button_for"))
+                        || (path == "views/review/identity_checks/render.rs"
+                            && last.as_deref() == Some("id")))
+                {
+                    return true;
+                }
             }
             if tail.as_deref() == Some("KeyBinding::new") {
                 return idx == 0 || idx == 2;

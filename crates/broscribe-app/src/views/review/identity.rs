@@ -60,7 +60,7 @@ impl Group {
             })
     }
 
-    pub(super) fn validate(&self, lib: &Library, config: &Config) -> Result<()> {
+    pub(super) fn validate(&self, lib: &Library, config: &Config, locale: Locale) -> Result<()> {
         let queue = ops::configured_review_queue(lib, config)?;
         if queue
             .groups?
@@ -71,20 +71,16 @@ impl Group {
         } else {
             Err(broscribe_core::Error::Service {
                 code: "review_selection_changed",
-                message: "The matching voices changed. Review the selection again.".into(),
+                message: i18n::t_in(locale, Key::ReviewMatchesChanged).into(),
             })
         }
     }
 
-    pub(super) fn caption(&self) -> String {
+    pub(super) fn caption(&self, cx: &App) -> String {
         if self.meeting_count() == 1 {
-            crate::ui::format::count(
-                self.members.len() as u64,
-                "matching speaker",
-                "matching speakers",
-            )
+            i18n::plural(PluralKey::ReviewMatching, self.members.len() as u64, cx)
         } else {
-            format!("{} meetings", self.meeting_count())
+            i18n::plural(PluralKey::ReviewMeetings, self.meeting_count() as u64, cx)
         }
     }
 
@@ -204,6 +200,7 @@ pub(super) struct ReviewIdentity {
     edit_generation: u64,
     pub(super) merge: Option<MergeSelection>,
     pub(super) manual_merge: Option<PersonMergePreview>,
+    pub(super) comparing: bool,
     manual_merge_request: u64,
 }
 
@@ -211,6 +208,7 @@ impl ReviewIdentity {
     pub fn clear_preview(&mut self) {
         self.merge = None;
         self.manual_merge = None;
+        self.comparing = false;
         self.manual_merge_request += 1;
     }
 }
@@ -256,13 +254,13 @@ impl ReviewIdentity {
         }
     }
 
-    pub(super) fn remember_short(&mut self, receipt: ops::BulkDismiss) {
+    pub(super) fn remember_short(&mut self, receipt: ops::BulkDismiss, cx: &App) {
         if !receipt.is_empty() {
             self.redo_edits.clear();
             self.push(HistoryEntry {
                 generation: 0,
-                label: "short voice dismissal",
-                outcome: "Short voices dismissed.".into(),
+                label: i18n::t(Key::ReviewShortHistory, cx),
+                outcome: i18n::t(Key::ReviewShortDone, cx).into(),
                 edit: HistoryEdit::Short(receipt),
             });
         }
@@ -297,6 +295,8 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
+        self.select_tab(ReviewTab::Duplicates, cx);
+        self.scroll.set_offset(gpui::Point::default());
         self.clear_identity_preview();
         self.playback.stop(&self.state, cx);
         self.end_naming(cx);
@@ -305,8 +305,8 @@ impl ReviewView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let model = app.config().profile.speaker_embedding.clone();
-        self.message = Some("Loading profiles for comparison…".into());
-        self.message_kind = StatusKind::Pending;
+        self.message = None;
+        self.identity.comparing = true;
         let work = cx
             .background_executor()
             .spawn(async move { ops::preview_person_merge(&lib, &pair, &model) });
@@ -316,6 +316,7 @@ impl ReviewView {
                 if view.identity.manual_merge_request != request {
                     return;
                 }
+                view.identity.comparing = false;
                 match result {
                     Ok(preview) => {
                         view.identity.merge = Some(MergeSelection {
@@ -323,12 +324,10 @@ impl ReviewView {
                             preview: preview.clone(),
                         });
                         view.identity.manual_merge = Some(preview);
-                        view.reveal_duplicates = true;
-                        view.message = None;
                     }
                     Err(error) => {
                         view.message = Some(failure_text(
-                            "Couldn't open the merge preview.",
+                            i18n::t(Key::ReviewCannotCompare, cx),
                             &core_user_text(&error),
                             "",
                         ));
@@ -421,7 +420,7 @@ impl ReviewView {
         let occurrences: Vec<_> = preview.selected().cloned().collect();
         if occurrences.is_empty() {
             self.message_kind = StatusKind::Info;
-            self.message = Some("Select at least one eligible meeting.".into());
+            self.message = Some(i18n::t(Key::ReviewEligible, cx).into());
             cx.notify();
             return;
         }
@@ -447,24 +446,22 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) {
         let mut spec = kit::ConfirmSpec::new(
-            kit::confirm_line("duplicate-merge-title", "Merge profiles?"),
+            kit::confirm_line("duplicate-merge-title", i18n::t(Key::ReviewMergeTitle, cx)),
             "duplicate-merge-body",
             "duplicate-merge-footer",
             "duplicate-merge-no",
-            kit::confirm_line("duplicate-merge-yes", "Merge profiles"),
+            kit::confirm_line("duplicate-merge-yes", i18n::t(Key::ReviewMerge, cx)),
         );
         spec.goes = vec![kit::confirm_line(
             "duplicate-merge-removed",
-            format!("The profile for {removed} will be removed."),
+            i18n::fmt(Key::ReviewMergeRemoved, &[("removed", removed)], cx),
         )];
         spec.changes = vec![kit::confirm_line(
             "duplicate-merge-kept",
-            format!(
-                "Keep the profile for {kept} and transfer the removed profile’s meetings, notes, and voice samples to it."
-            ),
+            i18n::fmt(Key::ReviewMergeKept, &[("kept", kept)], cx),
         )];
         spec.irreversible = false;
-        spec.success_focus = Some(self.focus_handle.clone());
+        spec.success_focus = Some(self.selected_list_focus().clone());
         let view = cx.weak_entity();
         kit::confirm_dialog(
             self.duplicate_merge_focus.clone(),
@@ -500,7 +497,7 @@ impl ReviewView {
             Write::Identify(batch, _) => batch.occurrences.first().map(|occurrence| {
                 (
                     occurrence.meeting_id.clone(),
-                    meeting_title(occurrence.meeting_title.as_deref()).to_owned(),
+                    title_or_untitled(occurrence.meeting_title.as_deref(), cx).to_owned(),
                 )
             }),
             Write::Merge(_) | Write::ResumeMerge(_) | Write::Separate(..) => None,
@@ -510,6 +507,7 @@ impl ReviewView {
             .identify
             .as_ref()
             .map(|identification| identification.key.clone());
+        let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move {
             let thresholds = thresholds.as_ref();
             ops::with_index(&lib, |tx, index| {
@@ -517,17 +515,17 @@ impl ReviewView {
                     && ops::pending_person_merge(tx.library())?.as_ref() != Some(spec)
                 {
                     return Err(broscribe_core::Error::InvalidInput(
-                        "The pending merge changed. Review the latest selection.".into(),
+                        i18n::t_in(locale, Key::ReviewPendingChanged).into(),
                     ));
                 }
                 ops::record_review_edit(tx, index, &model, |tx, index| match write {
                     Write::Identify(batch, group) => {
-                        group.validate(tx.library(), &config)?;
+                        group.validate(tx.library(), &config, locale)?;
                         ops::identify_batch(tx, index, &batch, &model, thresholds).map(|result| {
-                            let meetings = crate::ui::format::count(
+                            let meetings = i18n::plural_in(
+                                locale,
+                                PluralKey::ReviewMeetings,
                                 result.meeting_count as u64,
-                                "meeting",
-                                "meetings",
                             );
                             let learning = result.named.last().map(|named| named.learning.clone());
                             let named_meetings: Vec<_> = result
@@ -535,42 +533,62 @@ impl ReviewView {
                                 .iter()
                                 .filter_map(|named| named.learning.source_meeting.clone())
                                 .collect();
-                            let mut message = format!(
-                                "Linked {} in {meetings}. Checking other speakers.",
-                                result.person_name
+                            let mut message = i18n::fmt_in(
+                                locale,
+                                Key::ReviewLinked,
+                                &[("name", &result.person_name), ("meetings", &meetings)],
                             );
                             if !result.skipped_conflicts.is_empty() {
-                                let skipped = crate::ui::format::count(
+                                let skipped = i18n::plural_in(
+                                    locale,
+                                    PluralKey::ReviewVoices,
                                     result.skipped_conflicts.len() as u64,
-                                    "voice",
-                                    "voices",
                                 );
-                                message.push_str(&format!(
-                                    " Skipped {skipped} with conflicting names."
+                                message.push(' ');
+                                message.push_str(&i18n::fmt_in(
+                                    locale,
+                                    Key::ReviewSkippedNames,
+                                    &[("skipped", &skipped)],
                                 ));
                             }
-                            ("identification", message, learning, true, named_meetings)
+                            (
+                                i18n::t_in(locale, Key::ReviewIdentification),
+                                message,
+                                learning,
+                                true,
+                                named_meetings,
+                            )
                         })
                     }
                     Write::Merge(spec) | Write::ResumeMerge(spec) => {
                         ops::merge_people(tx, index, &spec, &model, thresholds).map(|result| {
-                            let meetings = crate::ui::format::count(
+                            let meetings = i18n::plural_in(
+                                locale,
+                                PluralKey::ReviewMeetings,
                                 result.meetings_changed as u64,
-                                "meeting",
-                                "meetings",
                             );
-                            let mut message = format!("Profiles merged. Updated {meetings}.");
+                            let mut message =
+                                i18n::fmt_in(locale, Key::ReviewMerged, &[("meetings", &meetings)]);
                             if !result.left_in_place.is_empty() {
-                                let files = crate::ui::format::count(
+                                let files = i18n::plural_in(
+                                    locale,
+                                    PluralKey::ReviewFiles,
                                     result.left_in_place.len() as u64,
-                                    "file",
-                                    "files",
                                 );
-                                message.push_str(&format!(
-                                    " Left {files} in the source profile folder. See Activity for details."
+                                message.push(' ');
+                                message.push_str(&i18n::fmt_in(
+                                    locale,
+                                    Key::ReviewLeftFiles,
+                                    &[("files", &files)],
                                 ));
                             }
-                            ("profile merge", message, None, true, Vec::new())
+                            (
+                                i18n::t_in(locale, Key::ReviewMergeLabel),
+                                message,
+                                None,
+                                true,
+                                Vec::new(),
+                            )
                         })
                     }
                     Write::Separate(pair, revision) => {
@@ -581,13 +599,13 @@ impl ReviewView {
                             })
                         {
                             return Err(broscribe_core::Error::InvalidInput(
-                                "This duplicate suggestion changed. Review it again.".into(),
+                                i18n::t_in(locale, Key::ReviewDuplicateChanged).into(),
                             ));
                         }
                         ops::dismiss_person_duplicate(tx, &pair).map(|()| {
                             (
-                                "different people decision",
-                                "Marked as different people.".into(),
+                                i18n::t_in(locale, Key::ReviewDifferentLabel),
+                                i18n::t_in(locale, Key::ReviewSeparated).into(),
                                 None,
                                 false,
                                 Vec::new(),
@@ -635,7 +653,7 @@ impl ReviewView {
                         }
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(failure_text(
-                            "Couldn't save the decision.",
+                            i18n::t(Key::ReviewDecisionError, cx),
                             &core_user_text(&e),
                             "",
                         ));
@@ -703,7 +721,14 @@ impl ReviewView {
         self.end_naming(cx);
         self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
-        self.message = Some(if redo { "Redoing…" } else { "Undoing…" }.into());
+        self.message = Some(
+            if redo {
+                i18n::t(Key::ReviewRedoing, cx)
+            } else {
+                i18n::t(Key::ReviewUndoing, cx)
+            }
+            .into(),
+        );
         let lib = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
             let HistoryEdit::Identity(edit) = &mut entry.edit else {
@@ -727,9 +752,9 @@ impl ReviewView {
                         to.push(entry);
                         view.message_kind = StatusKind::Done;
                         view.message = Some(if redo {
-                            format!("Redid the {label}.")
+                            i18n::fmt(Key::ReviewRedid, &[("label", label)], cx)
                         } else {
-                            format!("Undid the {label}.")
+                            i18n::fmt(Key::ReviewUndid, &[("label", label)], cx)
                         });
                         view.state.update(cx, |state, cx| {
                             state.kick_jobs(cx);
@@ -749,9 +774,9 @@ impl ReviewView {
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(failure_text(
                             if redo {
-                                "Couldn't redo the decision."
+                                i18n::t(Key::ReviewRedoError, cx)
                             } else {
-                                "Couldn't undo the decision."
+                                i18n::t(Key::ReviewUndoError, cx)
                             },
                             &core_user_text(&e),
                             "",
@@ -779,9 +804,9 @@ impl ReviewView {
         self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(if redo {
-            "Redoing…".into()
+            i18n::t(Key::ReviewRedoing, cx).into()
         } else {
-            "Undoing…".into()
+            i18n::t(Key::ReviewUndoing, cx).into()
         });
         let state = self.state.read(cx);
         let lib = state.library().clone();
@@ -801,7 +826,7 @@ impl ReviewView {
                     HistoryEntry {
                         generation: *generation,
                         label,
-                        outcome: "Short voices dismissed.".into(),
+                        outcome: i18n::t(Key::ReviewShortDone, cx).into(),
                         edit: HistoryEdit::Short(edit),
                     }
                 };
@@ -818,19 +843,15 @@ impl ReviewView {
                         if !opposite.is_empty() {
                             to.push(entry(opposite));
                         }
-                        view.finish_short_decision(
-                            if redo { "Dismissed" } else { "Restored" },
-                            &outcome,
-                            cx,
-                        );
+                        view.finish_short_decision(redo, &outcome, cx);
                     }
                     Err(error) => {
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(failure_text(
                             if redo {
-                                "Couldn't redo the dismissal."
+                                i18n::t(Key::ReviewRedoDismissError, cx)
                             } else {
-                                "Couldn't undo the dismissal."
+                                i18n::t(Key::ReviewUndoDismissError, cx)
                             },
                             &core_user_text(&error),
                             "",
@@ -848,7 +869,7 @@ impl ReviewView {
     fn undo_recording_name(&mut self, entry: super::RecordedSpeakerNaming, cx: &mut Context<Self>) {
         self.identity.saving = true;
         self.message_kind = StatusKind::Pending;
-        self.message = Some("Undoing…".into());
+        self.message = Some(i18n::t(Key::ReviewUndoing, cx).into());
         let lib = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
             ops::with_index(&lib, |tx, index| {
@@ -866,14 +887,15 @@ impl ReviewView {
                             state.refresh_recheck(cx);
                             state.refresh_review_count(cx);
                         });
-                        (
-                            StatusKind::Done,
-                            "Undid the name given while recording.".into(),
-                        )
+                        (StatusKind::Done, i18n::t(Key::ReviewUndidLive, cx).into())
                     }
                     Err(error) => (
                         StatusKind::Failed,
-                        failure_text("Couldn't undo the decision.", &core_user_text(&error), ""),
+                        failure_text(
+                            i18n::t(Key::ReviewUndoError, cx),
+                            &core_user_text(&error),
+                            "",
+                        ),
                     ),
                 };
                 view.message_kind = kind;
@@ -936,6 +958,16 @@ mod tests {
         view.update(cx, |view, cx| {
             assert!(view.identity.snapshot.duplicates.is_empty());
             view.preview_people_merge(pair.clone(), cx);
+            assert!(view.identity.comparing);
+            view.select_tab(ReviewTab::Dismissed, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.identity.comparing);
+            assert!(view.identity.manual_merge.is_none());
+            assert_eq!(view.tab, ReviewTab::Dismissed);
+            view.preview_people_merge(pair.clone(), cx);
+            assert_eq!(view.tab, ReviewTab::Duplicates);
         });
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
@@ -1001,7 +1033,7 @@ mod tests {
         for person in [&fixture.ana, &fixture.jose] {
             fixtures::enroll(&lib, person, &fixtures::voice(1.0));
         }
-        app.update(cx, |state, cx| state.open_review(cx));
+        app.update(cx, |state, cx| state.open_review_duplicates(cx));
         let mut entity = None;
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|cx| ReviewView::new(app.clone(), window, cx));
@@ -1190,7 +1222,7 @@ mod tests {
                 if identify {
                     state.open_identify(None, cx);
                 } else {
-                    state.open_review(cx);
+                    state.open_review_duplicates(cx);
                 }
             });
             let mut view = None;
