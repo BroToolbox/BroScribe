@@ -1564,7 +1564,7 @@ impl WriteTx<'_> {
 
     /// The JSON rename is the point at which the edit becomes visible.
     /// A later sync or rendered-output failure still leaves an undoable edit.
-    pub(crate) fn publish_transcript_edit(&mut self, meeting: &Meeting) -> Result<Option<Error>> {
+    pub(crate) fn publish_meeting_edit(&mut self, meeting: &Meeting) -> Result<Option<Error>> {
         let dir = self.save_dir(meeting)?;
         let mut published = false;
         match self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, None, &mut published) {
@@ -2464,7 +2464,7 @@ mod tests {
                 tx.save_voiceprints(&Voiceprints::empty(person.id.clone()))?;
                 if published {
                     meeting.segments[0].speaker = None;
-                    tx.publish_transcript_edit(&meeting)?;
+                    tx.publish_meeting_edit(&meeting)?;
                 }
                 Ok(())
             })

@@ -27,10 +27,9 @@ pub(super) struct Editor {
     unlinked_owner: bool,
     default_owner: bool,
     meeting: Option<MeetingId>,
-    due: Option<NaiveDate>,
-    // On weekends two presets can mean the same date. Keep the chosen label.
+    // Keep an explicit relative choice until submit. Without a choice,
+    // an existing item's date stays fixed even across a local day change.
     preset: Option<Key>,
-    today: NaiveDate,
     _input: Subscription,
 }
 
@@ -52,7 +51,12 @@ impl Editor {
             .is_none_or(|item| item.source == ActionSource::Manual)
     }
 
-    fn fields(&self, cx: &App) -> Result<Create, Key> {
+    fn fields(&self, today: NaiveDate, cx: &App) -> Result<Create, Key> {
+        let due = deadline(
+            self.preset,
+            self.shown.as_ref().and_then(|item| item.due),
+            today,
+        );
         let text = self.text.read(cx).value().trim().to_owned();
         if self.manual()
             && (text.is_empty()
@@ -65,7 +69,7 @@ impl Editor {
             && (!self.manual() || item.text == text)
             && self.owner == item.owner_person_id
             && (item.owner_person_id.is_some() || self.unlinked_owner == item.owner.is_some())
-            && self.due == item.due
+            && due == item.due
             && self.meeting == item.meeting_id
         {
             return Err(Key::ActionsNoChanges);
@@ -74,9 +78,16 @@ impl Editor {
             text,
             owner: self.owner.clone(),
             meeting_id: self.meeting.clone(),
-            due: self.due,
+            due,
         })
     }
+}
+
+fn deadline(preset: Option<Key>, stored: Option<NaiveDate>, today: NaiveDate) -> Option<NaiveDate> {
+    presets(today)
+        .into_iter()
+        .find(|(key, _)| Some(*key) == preset)
+        .map_or(stored, |(_, date)| date)
 }
 
 fn presets(today: NaiveDate) -> [(Key, Option<NaiveDate>); 5] {
@@ -121,7 +132,6 @@ impl ActionsView {
         }
         self.pane = Pane::Actions;
         let previous_outcome = self.outcome.take();
-        let today = Local::now().date_naive();
         let text =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ActionsWhat, cx)));
         if let Some(item) = &shown {
@@ -149,9 +159,6 @@ impl ActionsView {
             previous_outcome,
             text,
             preset: shown.is_none().then_some(Key::ActionsThisWeek),
-            due: shown
-                .as_ref()
-                .map_or_else(|| Some(data::week_end(today)), |item| item.due),
             owner: shown.as_ref().and_then(|item| item.owner_person_id.clone()),
             unlinked_owner: shown
                 .as_ref()
@@ -159,7 +166,6 @@ impl ActionsView {
             default_owner: shown.is_none(),
             meeting: meeting.or_else(|| shown.as_ref().and_then(|item| item.meeting_id.clone())),
             shown,
-            today,
             _input: input,
         };
         if let Some(catalog) = self.editor_catalog(cx) {
@@ -185,7 +191,7 @@ impl ActionsView {
             return;
         }
         let Some(editor) = &self.editor else { return };
-        let Ok(fields) = editor.fields(cx) else {
+        let Ok(fields) = editor.fields(Local::now().date_naive(), cx) else {
             return;
         };
         let shown = editor.shown.clone();
@@ -328,7 +334,9 @@ impl ActionsView {
                 .chain(owners.iter().cloned())
                 .collect();
         }
-        let choices = presets(editor.today);
+        let today = Local::now().date_naive();
+        let choices = presets(today);
+        let stored = editor.shown.as_ref().and_then(|item| item.due);
         let mut dates: Vec<_> = choices
             .iter()
             .map(|(key, _)| OptionItem::new(key.id(), t(*key)))
@@ -338,17 +346,17 @@ impl ActionsView {
             .or_else(|| {
                 choices
                     .iter()
-                    .find(|(_, date)| *date == editor.due)
+                    .find(|(_, date)| *date == stored)
                     .map(|entry| entry.0)
             })
             .unwrap_or(Key::ActionsDue)
             .id();
         if selected == Key::ActionsDue.id()
-            && let Some(date) = editor.due
+            && let Some(date) = stored
         {
             dates.push(OptionItem::new(
                 Key::ActionsDue.id(),
-                crate::ui::format::due_in(self.locale, date, editor.today, false).0,
+                crate::ui::format::due_in(self.locale, date, today, false).0,
             ));
         }
         let reason = if busy {
@@ -358,7 +366,7 @@ impl ActionsView {
         } else if catalog.is_none() {
             Some(Key::ActionsLoading)
         } else {
-            editor.fields(cx).err()
+            editor.fields(today, cx).err()
         };
         let editing = editor.shown.is_some();
         let title = t(if editing {
@@ -441,10 +449,6 @@ impl ActionsView {
                                         let chosen =
                                             choices.iter().find(|entry| entry.0.id() == value);
                                         editor.preset = chosen.map(|entry| entry.0);
-                                        editor.due = chosen.map_or_else(
-                                            || editor.shown.as_ref().and_then(|i| i.due),
-                                            |entry| entry.1,
-                                        );
                                         cx.notify();
                                     }
                                 },
@@ -523,6 +527,19 @@ mod tests {
                 None
             ]
         );
-        assert_eq!(dates(sunday.succ_opt().unwrap())[2], Some(next));
+        let monday = sunday.succ_opt().unwrap();
+        assert_eq!(
+            deadline(Some(Key::ActionsThisWeek), None, monday),
+            Some(next)
+        );
+        assert_eq!(
+            deadline(Some(Key::FormatToday), Some(sunday), monday),
+            Some(monday)
+        );
+        assert_eq!(deadline(None, Some(sunday), monday), Some(sunday));
+        assert_eq!(
+            deadline(Some(Key::ActionsNoDue), Some(sunday), monday),
+            None
+        );
     }
 }

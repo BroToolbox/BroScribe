@@ -213,6 +213,7 @@ struct ActionsView {
     revisions: (u64, u64),
     results_revision: Option<(u64, u64)>,
     read: Option<Task<()>>,
+    day_watch: Option<Task<()>>,
     read_error: Option<CopyKey>,
     write: Option<Task<()>>,
     undo: Option<UndoOffer>,
@@ -313,6 +314,7 @@ impl ActionsView {
             revisions,
             results_revision: None,
             read: None,
+            day_watch: None,
             read_error: None,
             write: None,
             undo: None,
@@ -374,6 +376,26 @@ impl ActionsView {
         self.active = active;
         if active {
             self.read(true, false, cx);
+            // A window can stay on Actions overnight. Only refresh the
+            // filters, labels and editor when the local date changes.
+            let mut day = chrono::Local::now().date_naive();
+            self.day_watch = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let now = chrono::Local::now().date_naive();
+                    if day != now {
+                        day = now;
+                        if view
+                            .update(cx, |view, cx| view.read(false, false, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }));
             if !keep_focus {
                 if let Some(pane) = self.resume_focus.take() {
                     self.pane = pane;
@@ -383,6 +405,7 @@ impl ActionsView {
                 }
             }
         } else {
+            self.day_watch = None;
             self.read = None;
             self.source = None;
         }

@@ -1590,7 +1590,7 @@ fn publish_with_confirmations(
     meeting.pending_confirmations.extend(requests);
     meeting.updated_at = schema::now();
     let mut followup_warnings = Vec::new();
-    if let Some(error) = tx.publish_transcript_edit(meeting)? {
+    if let Some(error) = tx.publish_meeting_edit(meeting)? {
         tracing::warn!(
             code = error.code(),
             "transcript edit published; meeting save incomplete"

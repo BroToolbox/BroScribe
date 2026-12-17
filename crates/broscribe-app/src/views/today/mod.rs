@@ -758,11 +758,14 @@ impl TodayView {
             .library_version
             .as_ref()
             .is_none_or(|v| v.root != root || v.day != day)
-            || (undo && self.action_undo.is_none())
         {
+            self.sync_library(cx);
             return;
         }
-        let retry = self.action_undo.take().filter(|_| undo);
+        if undo && self.action_undo.is_none() {
+            return;
+        }
+        let previous = self.action_undo.take();
         self.action_feedback = Some((StatusKind::Pending, Key::CommonSaving));
         let job = cx.background_spawn(async move { data::write(&lib, edit) });
         self.action_write = Some(cx.spawn(async move |weak, cx| {
@@ -787,15 +790,17 @@ impl TodayView {
                         )
                     }
                     Err(error) => {
-                        // A busy writer refused admission. The original
-                        // checked reverse edit is still safe to offer.
-                        if matches!(error, broscribe_core::Error::LibraryBusy(_)) {
-                            view.action_undo = retry;
-                        }
                         let saved = matches!(
                             error.code(),
                             "action_saved_index_pending" | "action_sync_uncertain"
                         );
+                        // Failed attempts don't replace the last successful
+                        // toggle. Retry Undo only if the writer was busy.
+                        if !saved
+                            && (!undo || matches!(error, broscribe_core::Error::LibraryBusy(_)))
+                        {
+                            view.action_undo = previous;
+                        }
                         (
                             if saved {
                                 StatusKind::Attention

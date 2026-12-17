@@ -148,7 +148,7 @@ pub fn edit_action(
     }
     if action != enrichment.actions[i] {
         enrichment.actions[i] = action.clone();
-        save_and_index(tx, index, &mut meeting)?;
+        super::save_action_and_index(tx, index, &mut meeting)?;
     }
     Ok(action)
 }
