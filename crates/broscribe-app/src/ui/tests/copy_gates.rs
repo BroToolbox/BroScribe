@@ -923,6 +923,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "StartupFailure::guidance_in",
             "AgentRecovery::label_in",
             "AgentStartStatus::message_in",
+            "start_failure_in",
         ],
     ),
     LocalizedScope::Items(
@@ -931,11 +932,21 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "SettingsPage::title_in",
             "SettingsPage::description_in",
             "IndexUpgrade::progress_key",
+            "MeetingDeletion::heading_in",
+            "MeetingDeletion::words_in",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/generate.rs",
+        &[
+            "GeneratePanel::restore_control",
+            "GeneratePanel::cancel_control",
         ],
     ),
     LocalizedScope::Items(
         "views/meeting/mod.rs",
         &[
+            "credit_text",
             "MeetingEditKind::label_in",
             "MenuReason::text_in",
             "command_menu",
@@ -1105,8 +1116,86 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::Items(
+        "views/about.rs",
+        &[
+            "agent_protocol_in",
+            "build_text_in",
+            "signature_line_in",
+            "notarization_line_in",
+            "AboutView::diagnostics_status",
+            "AboutView::render",
+        ],
+    ),
+    LocalizedScope::Items("views/search/read.rs", &["IndexFailure::user_text_in"]),
+    LocalizedScope::Items(
+        "views/search/render.rs",
+        &[
+            "Moment::speaker",
+            "SearchView::status",
+            "SearchView::failure",
+            "SearchView::meeting",
+            "SearchView::action_row",
+            "title",
+        ],
+    ),
+    LocalizedScope::Items("views/template_catalog.rs", &["list_failure_in"]),
+    LocalizedScope::Items(
+        "views/meeting/templates.rs",
+        &[
+            "TemplatesTab::render",
+            "TemplatesTab::render_result_actions",
+            "template_credit",
+            "Inline::spoken_in",
+            "result_number",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/library/mod.rs",
+        &["search_speaker_in", "search_failure_in", "summary_in"],
+    ),
+    LocalizedScope::Items(
+        "views/delete_meeting.rs",
+        &[
+            "DeletePlan::words_in",
+            "deleted_text_in",
+            "PendingReason::read",
+            "PendingReason::words_in",
+            "delete_refusal_in",
+            "DeleteFailure::words_in",
+            "DeleteMeetingPrompt::present",
+            "DeleteMeetingPrompt::spec",
+            "DeleteMeetingPrompt::render",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/export.rs",
+        &[
+            "SectionChoice::label_in",
+            "SectionChoice::caption_in",
+            "section_choices",
+            "ExportError::message_in",
+            "ExportForm::render",
+            "ExportForm::export",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/removal_result.rs",
+        &[
+            "LeftInPlace::describe_in",
+            "left_reason_in",
+            "copy_details",
+            "show_folder",
+        ],
+    ),
+    LocalizedScope::Items(
         "views/library/render.rs",
         &[
+            "row_flag",
+            "LibraryView::filter_tokens",
+            "LibraryView::empty_state",
+            "LibraryView::index_attention",
+            "LibraryView::render_meeting",
+            "LibraryView::render_now",
             "LibraryView::import_split_button",
             "LibraryView::waiting_section",
             "waiting_phase_badge_and_status",
@@ -1785,7 +1874,7 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
 }
 
 #[test]
-fn review_copy_gate_distinguishes_control_ids_from_labels() {
+fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     let path = "views/review/render/row.rs";
     let source = r#"
         fn row() {
@@ -1794,11 +1883,25 @@ fn review_copy_gate_distinguishes_control_ids_from_labels() {
             self.decision_button(("action-id", ix), Decision::Accept, (&key, "Hardcoded target", fence), cx, apply);
         }
     "#;
+    let generate = "views/generate.rs";
+    let controls = r#"
+        fn controls() {
+            button(self.live_id("cancel"), "Hardcoded cancel", true, cx, cancel);
+            args(["queue", "cancel", job.as_str(), "--run", token]);
+            args([format!("Hardcoded expression")]);
+        }
+    "#;
     let findings = check_localized_scopes(
-        &[(path.into(), source.into())],
-        &[LocalizedScope::WholeFile(path)],
+        &[
+            (path.into(), source.into()),
+            (generate.into(), controls.into()),
+        ],
+        &[
+            LocalizedScope::WholeFile(path),
+            LocalizedScope::WholeFile(generate),
+        ],
     );
-    assert_eq!(findings.len(), 3, "{findings:?}");
+    assert_eq!(findings.len(), 5, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2598,6 +2701,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && method == "render"
                 && path_last(&call.receiver).as_deref() == Some("popover"))
             || (self.path == "views/actions/render.rs" && method == "person")
+            || (self.path == "views/search/render.rs" && method == "failure")
+            || (self.path == "views/generate.rs" && method == "live_id")
+            || (self.path == "views/library/render.rs" && method == "clear_filters_button")
             || matches!(
                 method.as_str(),
                 "id" | "aria_id"
@@ -2648,6 +2754,21 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.func);
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
+
+        // The generation controls pass literal command words to settings::args.
+        // Keep checking expressions inside argv and all of the button labels.
+        if self.path == "views/generate.rs"
+            && last.as_deref() == Some("args")
+            && call.args.len() == 1
+            && let Expr::Array(argv) = &call.args[0]
+        {
+            for arg in &argv.elems {
+                if !is_str_literal(arg) {
+                    self.visit_expr(arg);
+                }
+            }
+            return;
+        }
 
         if self.path == "menu.rs"
             && last.as_deref() == Some("keys")
@@ -2746,6 +2867,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         )
                     ),
                     "views/actions/mod.rs" => tail.as_deref() == Some("DateField::range"),
+                    "views/search/render.rs" => matches!(
+                        tail.as_deref(),
+                        Some("kit::desk_card" | "kit::notice_line" | "kit::meeting_row")
+                    ),
+                    "views/library/render.rs" => {
+                        matches!(tail.as_deref(), Some("kit::list_row" | "kit::empty_state"))
+                    }
                     "views/today/render/library.rs" => matches!(
                         last.as_deref(),
                         Some("notice_line" | "desk_card" | "row" | "body" | "caption")

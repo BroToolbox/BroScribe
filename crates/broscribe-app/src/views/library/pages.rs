@@ -43,7 +43,8 @@ use broscribe_core::index::{
 };
 use broscribe_core::{Error, MeetingId};
 
-use crate::jobs::{ChildKind, CliError, CliRunner, core_user_text};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::{ChildKind, CliError, CliRunner, io_cause_key};
 
 /// Meetings per index page (and per "Load more").
 pub const MEETING_PAGE_SIZE: usize = 100;
@@ -98,16 +99,19 @@ enum Next {
 /// index pages were read, a `broscribe search` page was not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptError {
-    /// The CLI's error code, for tests and logs; never shown.
-    pub code: String,
-    /// The cause shown to the user: [`CliError::user_text`], words without
-    /// the code; empty when nothing is known.
-    pub message: String,
+    /// Keep the cause until rendering, including whether the child answered.
+    cause: SearchCause,
     /// It failed during "Load more": the meetings read before the failed
     /// page stay listed and "Load more" reads that page again. Otherwise
     /// only title, people and tag matches are listed and the search is run
     /// again.
     pub retry_more: bool,
+}
+
+impl TranscriptError {
+    pub(super) fn user_text_in(&self, locale: Locale) -> String {
+        self.cause.user_text_in(locale)
+    }
 }
 
 /// The meeting search the library view shows; held by
@@ -178,11 +182,7 @@ impl MeetingSearch {
         self.loading
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_ref().map(SearchError::user_text)
-    }
-
-    pub fn failure(&self) -> Option<&SearchError> {
+    pub fn error(&self) -> Option<&SearchError> {
         self.error.as_ref()
     }
 
@@ -429,28 +429,58 @@ pub enum ReadError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchError {
     pub code: &'static str,
-    pub message: String,
+    cause: SearchCause,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SearchCause {
+    Label(Key),
+    Command(CliError),
+}
+
+impl SearchCause {
+    pub(crate) fn user_text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Label(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Command(error) => error.user_text_in(locale),
+        }
+    }
 }
 
 impl SearchError {
     fn index(e: &Error) -> Self {
         Self {
             code: e.code(),
-            message: core_user_text(e),
+            cause: match e {
+                Error::Io { source, .. } => SearchCause::Label(io_cause_key(source)),
+                _ => SearchCause::Command(CliError::from_core(e)),
+            },
         }
     }
 
-    pub fn user_text(&self) -> &str {
-        &self.message
+    pub(super) fn user_text_in(&self, locale: Locale) -> String {
+        self.cause.user_text_in(locale)
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptMatch {
     pub snippet: String,
-    pub speaker: String,
+    speaker_id: Option<broscribe_core::SpeakerId>,
+    speaker_name: Option<String>,
+    speaker_display_name: Option<String>,
     pub start: f64,
     pub segment: Option<u32>,
+}
+
+impl TranscriptMatch {
+    pub(super) fn speaker_in(&self, locale: Locale) -> String {
+        let display = self.speaker_display_name.as_deref();
+        match self.speaker_name.as_deref().or(display) {
+            Some(raw) => super::search_speaker_in(locale, self.speaker_id, raw, display),
+            None => i18n::t_in(locale, Key::MeetingVoiceUnknown).to_owned(),
+        }
+    }
 }
 
 /// The result of [`PageJob::run`].
@@ -599,13 +629,9 @@ impl PageJob {
                         next: collected.next,
                         listed,
                         matched,
-                        transcript_error: collected.transcript_error.map(|(code, message)| {
-                            TranscriptError {
-                                code,
-                                message,
-                                retry_more,
-                            }
-                        }),
+                        transcript_error: collected
+                            .transcript_error
+                            .map(|cause| TranscriptError { cause, retry_more }),
                     });
                 }
                 Err(Step::Stale) => {
@@ -625,7 +651,7 @@ impl PageJob {
         }
         Err(ReadError::Failed(SearchError {
             code: "library_changed",
-            message: "the library kept changing while it was read; it is read again after the next change".into(),
+            cause: SearchCause::Label(Key::LibrarySearchChanging),
         }))
     }
 }
@@ -673,10 +699,8 @@ enum TranscriptStep {
     Cancelled,
     /// Fatal index error while looking up a meeting hit.
     Fatal(SearchError),
-    /// Non-fatal CLI transcript search failure: return metadata hits read
-    /// so far along with `(code, cause)`, the cause in words without the
-    /// code ([`CliError::user_text`]).
-    TranscriptFailed(String, String),
+    /// Non-fatal CLI failure: the metadata matches are still usable.
+    TranscriptFailed(SearchCause),
 }
 
 fn is_cursor_code(code: &str) -> bool {
@@ -711,10 +735,7 @@ impl TranscriptStep {
         match e.code.as_str() {
             "cancelled" => Self::Cancelled,
             code if is_cursor_code(code) => Self::Stale,
-            _ => {
-                let cause = e.user_text();
-                Self::TranscriptFailed(e.code, cause)
-            }
+            _ => Self::TranscriptFailed(SearchCause::Command(e)),
         }
     }
 }
@@ -723,8 +744,8 @@ struct Collected {
     hits: Vec<MeetingHit>,
     snippets: Vec<(MeetingId, TranscriptMatch)>,
     next: Option<Next>,
-    /// `(code, cause)` of a failed transcript page; `next` is that page.
-    transcript_error: Option<(String, String)>,
+    /// Cause of a failed transcript page; `next` is that page.
+    transcript_error: Option<SearchCause>,
     /// `hits[..metadata]` came from meeting (title, tags, participants)
     /// pages, which are read before any transcript page.
     metadata: usize,
@@ -815,14 +836,14 @@ impl Reader<'_> {
                         Err(TranscriptStep::Stale) => return Err(Step::Stale),
                         Err(TranscriptStep::Cancelled) => return Err(Step::Cancelled),
                         Err(TranscriptStep::Fatal(message)) => return Err(Step::Failed(message)),
-                        Err(TranscriptStep::TranscriptFailed(code, message)) => {
+                        Err(TranscriptStep::TranscriptFailed(cause)) => {
                             // A failed page adds nothing, so it can be read
                             // again from the same cursor.
                             return Ok(Collected {
                                 hits,
                                 snippets,
                                 next: Some(Next::Transcript(after)),
-                                transcript_error: Some((code, message)),
+                                transcript_error: Some(cause),
                                 metadata,
                             });
                         }
@@ -880,12 +901,11 @@ impl Reader<'_> {
             .cli
             .run_blocking_cancellable_stdin(&args, ChildKind::Command, stdin, self.cancel.clone())
             .map_err(TranscriptStep::from_cli)?;
-        let utterances = value["results"].as_array().ok_or_else(|| {
-            TranscriptStep::TranscriptFailed(
-                "bad_output".into(),
-                "The search tool's answer couldn't be read.".into(),
-            )
-        })?;
+        let utterances = value["results"]
+            .as_array()
+            .ok_or(TranscriptStep::TranscriptFailed(SearchCause::Label(
+                Key::LibrarySearchUnreadable,
+            )))?;
         // Utterances come in rank order: a meeting's first is its best.
         for utterance in utterances {
             let Some(id) = utterance["meeting_id"]
@@ -899,11 +919,13 @@ impl Reader<'_> {
             }
             let snippet = utterance["snippet"].as_str().map(|text| TranscriptMatch {
                 snippet: text.to_owned(),
-                speaker: utterance["speaker_display_name"]
+                speaker_id: utterance["speaker_id"]
                     .as_str()
-                    .or_else(|| utterance["speaker_name"].as_str())
-                    .unwrap_or("Unknown")
-                    .to_owned(),
+                    .and_then(|id| id.parse().ok()),
+                speaker_name: utterance["speaker_name"].as_str().map(str::to_owned),
+                speaker_display_name: utterance["speaker_display_name"]
+                    .as_str()
+                    .map(str::to_owned),
                 start: utterance["start"].as_f64().unwrap_or_default(),
                 segment: utterance["segment_id"]
                     .as_u64()
@@ -1018,6 +1040,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_errors_keep_recovery_context_and_hide_paths_after_a_locale_change() {
+        let path = "/synthetic/unreadable/profile";
+        let denied = SearchError::index(&Error::io(
+            path,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        ));
+        let transcript = |error| {
+            let TranscriptStep::TranscriptFailed(cause) = TranscriptStep::from_cli(error) else {
+                panic!("expected failed transcript page");
+            };
+            TranscriptError {
+                cause,
+                retry_more: true,
+            }
+        };
+        let local = transcript(CliError::new("io", path));
+        let answered = transcript(CliError::answered("io", path));
+        let unknown = transcript(CliError::answered(
+            "new_service_code",
+            "private English advice",
+        ));
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let t = |key| i18n::t_in(locale, key);
+            assert_eq!(denied.user_text_in(locale), t(Key::FeedbackCausePermission));
+            assert_eq!(local.user_text_in(locale), t(Key::FeedbackCauseToolStopped));
+            assert_eq!(answered.user_text_in(locale), t(Key::FeedbackCauseFile));
+            if locale != Locale::EnUs {
+                assert_eq!(unknown.user_text_in(locale), t(Key::FeedbackCauseRefusal));
+            }
+        }
+        assert!(!format!("{denied:?}").contains(path));
+    }
+
+    #[test]
     fn transcript_query_carries_index_boolean_filters() {
         let (args, _) = transcript_command(
             &SearchQuery {
@@ -1079,10 +1135,17 @@ mod tests {
     }
 
     /// The transcript failure as `(code, message, retry_more)`.
-    fn transcript(search: &MeetingSearch) -> Option<(&str, &str, bool)> {
-        search
-            .transcript_error()
-            .map(|e| (e.code.as_str(), e.message.as_str(), e.retry_more))
+    fn transcript(search: &MeetingSearch) -> Option<(&str, String, bool)> {
+        search.transcript_error().map(|e| {
+            let SearchCause::Command(error) = &e.cause else {
+                panic!("expected CLI failure");
+            };
+            (
+                error.code.as_str(),
+                e.user_text_in(Locale::EnUs),
+                e.retry_more,
+            )
+        })
     }
 
     /// Runs the next read to completion and applies it.
@@ -1213,7 +1276,7 @@ mod tests {
             first_generation,
             Err(ReadError::Failed(SearchError {
                 code: "internal",
-                message: "late".into(),
+                cause: SearchCause::Command(CliError::answered("internal", "late")),
             })),
         );
         assert!(!stale);
@@ -1317,7 +1380,7 @@ mod tests {
             assert_eq!(search.results().len(), 1, "one page of metadata matches");
             while let Some(job) = search.more() {
                 run(&mut search, job, &lib, &cli);
-                assert!(search.error().is_none(), "{}", search.error().unwrap_or(""));
+                assert_eq!(search.error(), None);
             }
             let listed = ids(&search);
             assert_eq!(listed.len(), 4, "each meeting once: {listed:?}");
@@ -1412,7 +1475,13 @@ mod tests {
             // with the listed meetings kept.
             let job = search.more().unwrap();
             run(&mut search, job, &lib, &cli);
-            assert!(search.error().unwrap().contains("kept changing"));
+            assert!(
+                search
+                    .error()
+                    .unwrap()
+                    .user_text_in(Locale::EnUs)
+                    .contains("kept changing")
+            );
             assert_eq!(ids(&search), [a]);
             assert!(search.has_more(), "a failed Load more can be tried again");
             let calls = argv(dir.path()).len();
@@ -1429,7 +1498,11 @@ mod tests {
             assert_eq!(search.error(), None);
             assert_eq!(
                 transcript(&search),
-                Some(("internal", "Something went wrong inside BroScribe.", false))
+                Some((
+                    "internal",
+                    "Something went wrong inside BroScribe.".into(),
+                    false
+                ))
             );
             assert!(ids(&search).is_empty());
             assert!(!search.has_more());
@@ -1469,7 +1542,7 @@ mod tests {
             assert_eq!(search.error(), None);
             assert_eq!(
                 transcript(&search),
-                Some(("unavailable", "Transcript index busy.", false))
+                Some(("unavailable", "Transcript index busy.".into(), false))
             );
             assert!(!search.has_more());
 
@@ -1481,7 +1554,7 @@ mod tests {
             assert_eq!(search.error(), None);
             assert_eq!(
                 transcript(&search),
-                Some(("unavailable", "Transcript index busy.", false))
+                Some(("unavailable", "Transcript index busy.".into(), false))
             );
 
             // A subsequent clean search clears transcript_error.
@@ -1537,7 +1610,11 @@ mod tests {
             assert!(!snippet.contains("we said"), "{snippet}");
             assert_eq!(
                 transcript(&search),
-                Some(("internal", "Something went wrong inside BroScribe.", false))
+                Some((
+                    "internal",
+                    "Something went wrong inside BroScribe.".into(),
+                    false
+                ))
             );
             assert_eq!(search.error(), None);
             assert!(!search.has_more());
@@ -1582,7 +1659,11 @@ mod tests {
             assert_eq!(ids(&search), [roadmap.clone(), weekly.clone()]);
             assert_eq!(
                 transcript(&search),
-                Some(("internal", "Something went wrong inside BroScribe.", true))
+                Some((
+                    "internal",
+                    "Something went wrong inside BroScribe.".into(),
+                    true
+                ))
             );
             assert_eq!(search.error(), None);
             assert!(search.has_more(), "Load more reads the failed page again");
@@ -1740,8 +1821,7 @@ mod tests {
             listed: BTreeSet::new(),
             matched: BTreeSet::new(),
             transcript_error: Some(TranscriptError {
-                code: "internal".into(),
-                message: "late error".into(),
+                cause: SearchCause::Command(CliError::answered("internal", "late error")),
                 retry_more: false,
             }),
             ..PageBatch::empty()
@@ -1751,7 +1831,7 @@ mod tests {
             first_gen,
             Err(ReadError::Failed(SearchError {
                 code: "internal",
-                message: "late fatal".into(),
+                cause: SearchCause::Command(CliError::answered("internal", "late fatal")),
             }))
         ));
         assert_eq!(ids(&search), [alpha]);

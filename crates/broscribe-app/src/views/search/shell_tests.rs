@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use crate::i18n::{Locale, apply_locale};
 
     #[gpui::test]
     fn search_results_clear_the_scrollbar_at_both_text_sizes(cx: &mut TestAppContext) {
@@ -115,6 +116,16 @@ mod tests {
                     .iter()
                     .any(|node| node.name.contains("Check the spelling"))
             );
+            apply_locale(Locale::PtBr, cx);
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("search-failure")),
+                (
+                    "Alert",
+                    "Não foi possível buscar na biblioteca. O índice de busca não foi encontrado."
+                )
+            );
+            tree.assert_button_label("search-failure-retry", "Tentar novamente");
         });
     }
 
@@ -330,6 +341,44 @@ mod tests {
                     .is_focused(window)
             );
         });
+        // The same loaded rows, query and keyboard target survive both switches.
+        for (locale, title, mode, moment, tag) in [
+            (
+                Locale::PtBr,
+                "Resultados da busca",
+                "Resultados por palavras e significado",
+                "Voz 1 em 1 minuto 35 segundos, Second orbit note",
+                "Mostrar reuniões com a tag Orbit, 1 reunião",
+            ),
+            (
+                Locale::FrFr,
+                "Résultats de recherche",
+                "Résultats par mots et par sens",
+                "Voix 1 à 1 minute 35 secondes, Second orbit note",
+                "Afficher les réunions avec le tag Orbit, 1 réunion",
+            ),
+        ] {
+            visual.update(|window, cx| {
+                apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("search-view")), ("Main", title));
+                assert_eq!(tree.read(tree.find("search-mode")), ("Status", mode));
+                assert_eq!(tree.read(tree.find(&moment_two)), ("ListBoxOption", moment));
+                assert_eq!(
+                    tree.read(tree.find("search-tag-Orbit")),
+                    ("ListBoxOption", tag)
+                );
+                let shell = main.read(cx);
+                assert_eq!(shell.search.test_view().read(cx).test_query(), "orbit");
+                assert!(
+                    shell
+                        .toolbar_search
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+            });
+        }
         visual.simulate_keystrokes("down down down down down enter");
         visual.run_until_parked();
         assert_eq!(

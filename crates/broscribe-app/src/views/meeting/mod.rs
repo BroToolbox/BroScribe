@@ -788,7 +788,8 @@ pub fn enrichment_credit(
     dates: (&str, &str),
 ) -> (String, String) {
     let (mut text, mut aria) = credit_text(
-        "AI summary",
+        Locale::EnUs,
+        Key::ResultSummary,
         provider,
         enrichment.model.as_deref(),
         enrichment.requested_model.as_deref(),
@@ -810,42 +811,70 @@ pub fn enrichment_credit(
 /// The AI credit and its accessible name,
 /// for any generated content (summary or template result).
 pub fn credit_text(
-    kind: &str,
+    locale: Locale,
+    kind: Key,
     provider: &str,
     model: Option<&str>,
     requested: Option<&str>,
     model_reported: bool,
     (when, spoken): (&str, &str),
 ) -> (String, String) {
+    let kind = i18n::t_in(locale, kind);
     match model {
         Some(model) if model_reported => {
             let asked = match requested {
-                Some(req) if req != model => format!(" (requested: {req})"),
+                Some(req) if req != model => {
+                    i18n::fmt_in(locale, Key::ResultDifferent, &[("requested", req)])
+                }
                 Some(_) => String::new(),
-                None => " for its default model".to_owned(),
+                None => i18n::t_in(locale, Key::ResultDefaultRequest).to_owned(),
             };
             (
                 format!("{kind} · {provider} · {model} · {when}"),
-                format!(
-                    "{kind} by {provider} {spoken} using model {model}, as reported \
-                     by the provider{asked}."
+                i18n::fmt_in(
+                    locale,
+                    Key::ResultReported,
+                    &[
+                        ("kind", kind),
+                        ("provider", provider),
+                        ("model", model),
+                        ("date", spoken),
+                        ("asked", &asked),
+                    ],
                 ),
             )
         }
-        Some(model) => (
-            format!("{kind} · {provider} · {model} (requested) · {when}"),
-            format!(
-                "{kind} by {provider} {spoken}. Model {model} was requested; the \
-                 provider did not report which version ran."
-            ),
-        ),
-        None => (
-            format!("{kind} · {provider} · provider default model · {when}"),
-            format!(
-                "{kind} by {provider} {spoken} using the provider's default model; \
-                 the provider did not report which version ran."
-            ),
-        ),
+        Some(model) => {
+            let credit = |key, date| {
+                i18n::fmt_in(
+                    locale,
+                    key,
+                    &[
+                        ("kind", kind),
+                        ("provider", provider),
+                        ("model", model),
+                        ("date", date),
+                    ],
+                )
+            };
+            (
+                credit(Key::ResultRequested, when),
+                credit(Key::ResultRequestedSpoken, spoken),
+            )
+        }
+        None => {
+            let credit = |key, date| {
+                i18n::fmt_in(
+                    locale,
+                    key,
+                    &[("kind", kind), ("provider", provider), ("date", date)],
+                )
+            };
+            (
+                credit(Key::ResultDefault, when),
+                credit(Key::ResultDefaultSpoken, spoken),
+            )
+        }
     }
 }
 
@@ -3105,7 +3134,7 @@ impl MeetingView {
         }
         let Some(data) = &self.data else { return };
         self.export_result = None;
-        let title = self.window_title(cx);
+        let title = self.saved_title().map(str::to_owned);
         let state = self.state.clone();
         let meeting = data.meeting.clone();
         let form = cx.new(|_| ExportForm::new(state, meeting));
@@ -3133,6 +3162,7 @@ impl MeetingView {
             let cancel = cancel.clone();
             let opener = opener.clone();
             let heading = i18n::t(Key::ShortcutsLabelExportMeeting, cx);
+            let title = shown_title_in(i18n::locale(cx), title.as_deref());
             // The design's Export dialog is 32 rem wide.
             dialog
                 .width(window.rem_size() * 32.)
@@ -3711,7 +3741,7 @@ impl MeetingView {
                 let opener = window
                     .focused(cx)
                     .unwrap_or_else(|| self.delete_focus.clone());
-                self.present_delete_from(opener, Some(self.window_title(cx)), window, cx);
+                self.present_delete_from(opener, self.saved_title().map(str::to_owned), window, cx);
             }
         }
     }
@@ -5935,7 +5965,7 @@ impl MeetingView {
     /// "Delete meeting": opens the confirmation, which first asks the CLI
     /// what deleting would remove.
     pub fn open_delete(&mut self, cx: &mut Context<Self>) {
-        self.open_delete_with_title(Some(self.window_title(cx)), cx);
+        self.open_delete_with_title(self.saved_title().map(str::to_owned), cx);
     }
 
     fn open_delete_with_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
@@ -5966,7 +5996,7 @@ impl MeetingView {
     pub(crate) fn present_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.present_delete_from(
             self.delete_focus.clone(),
-            Some(self.window_title(cx)),
+            self.saved_title().map(str::to_owned),
             window,
             cx,
         );
@@ -10326,6 +10356,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn untitled_delete_follows_the_locale_from_the_library_and_meeting(cx: &mut TestAppContext) {
+        use crate::ui::a11y_tree::draw_and_read;
+        let (view, visual, _, _, _, dir) =
+            open_edited_rooted(cx, |meeting, _| meeting.title = None);
+        reply(
+            dir.path(),
+            json!({
+                "state": "planned", "dry_run": true, "preview_confirmation": "synthetic-preview"
+            }),
+        );
+        for (from_library, locale, expected) in [
+            (
+                true,
+                Locale::PtBr,
+                "Excluir “Reunião sem título” permanentemente?",
+            ),
+            (
+                false,
+                Locale::FrFr,
+                "Supprimer définitivement «\u{a0}Réunion sans titre\u{a0}»\u{a0}?",
+            ),
+        ] {
+            view.update_in(visual, |view, window, cx| {
+                if from_library {
+                    view.open_library_command(
+                        crate::views::library::RowCommand::Delete,
+                        window,
+                        cx,
+                    );
+                } else {
+                    view.present_delete(window, cx);
+                }
+            });
+            visual.run_until_parked();
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let tree = visual.update(draw_and_read);
+            assert_eq!(tree.read(tree.find("delete-meeting-title")).1, expected);
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
     fn delete_meeting_shows_the_plan_and_only_confirm_deletes(cx: &mut TestAppContext) {
         use crate::views::delete_meeting::DeletePhase;
         let (window, app, lib, s, dir) = open_edited(cx, |_, _| {});
@@ -10349,6 +10423,7 @@ mod tests {
         let DeletePhase::Planned(consequences) = phase else {
             panic!("a plan: {phase:?}");
         };
+        let consequences = consequences.words_in(crate::i18n::Locale::EnUs);
         assert_eq!(consequences.warning, None);
         assert!(
             consequences

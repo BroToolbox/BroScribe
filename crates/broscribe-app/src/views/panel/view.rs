@@ -2273,8 +2273,7 @@ impl RecordingPanel {
             return;
         }
         let state = self.state.clone();
-        let title = title.unwrap_or_else(|| "Untitled meeting".to_owned());
-        let prompt = cx.new(|cx| DeleteMeetingPrompt::new(state, id, title, cx));
+        let prompt = cx.new(|cx| DeleteMeetingPrompt::with_title(state, id, title, cx));
         let subscription = cx.subscribe(&prompt, |this, _, ev: &DeleteEvent, cx| {
             this.delete = None;
             if let DeleteEvent::Deleted {

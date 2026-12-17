@@ -356,6 +356,13 @@ impl CommandReceipt {
     }
 }
 
+struct RemovalResult {
+    item: ActivityItem,
+    details: String,
+    folder: Option<PathBuf>,
+    deletion: Option<Rc<crate::state::MeetingDeletion>>,
+}
+
 pub struct ActivityFeed {
     queue: Vec<ActivityItem>,
     queue_ids: HashSet<String>,
@@ -369,7 +376,7 @@ pub struct ActivityFeed {
     suppressed_failures: HashMap<String, Option<String>>,
     suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>>,
     session_meetings: HashMap<String, MeetingId>,
-    removal_results: Vec<(ActivityItem, String, Option<std::path::PathBuf>)>,
+    removal_results: Vec<RemovalResult>,
     local: BTreeMap<&'static str, LocalActivity>,
     downloads: BTreeMap<String, DownloadRow>,
     shown: Vec<ActivityItem>,
@@ -593,22 +600,53 @@ impl ActivityFeed {
             .or_else(|| self.extra_cleanup_folders.get(id).map(PathBuf::as_path))
     }
 
+    fn next_removal_id(&mut self) -> String {
+        self.next_id += 1;
+        format!("removal-result:{}", self.next_id)
+    }
+
     pub(crate) fn removal_completed(
         &mut self,
         label: String,
         result: crate::views::removal_result::LeftInPlace,
         cx: &mut Context<Self>,
     ) {
-        self.next_id += 1;
+        let id = self.next_removal_id();
+        self.removal_completed_at(id, label, result, now(), None, None, None, cx);
+    }
+
+    pub(crate) fn deletion_completed(
+        &mut self,
+        receipt: Rc<crate::state::MeetingDeletion>,
+        result: crate::views::removal_result::LeftInPlace,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_removal_id();
         self.removal_completed_at(
-            format!("removal-result:{}", self.next_id),
-            label,
+            id,
+            receipt.heading_in(crate::i18n::locale(cx)),
             result,
             now(),
             None,
             None,
+            Some(receipt),
             cx,
         );
+    }
+
+    pub(crate) fn relabel_deletions(&mut self, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let mut changed = false;
+        for result in &mut self.removal_results {
+            if let Some(deletion) = &result.deletion {
+                result.item.label = deletion.heading_in(locale);
+                result.item.progress.words = deletion.left_in(locale);
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish(cx);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -620,11 +658,12 @@ impl ActivityFeed {
         at: DateTime<FixedOffset>,
         session_id: Option<String>,
         copy_meta: Option<ActivityCopyMeta>,
+        deletion: Option<Rc<crate::state::MeetingDeletion>>,
         cx: &mut Context<Self>,
     ) {
-        self.removal_results.retain(|(row, _, _)| row.id != id);
-        self.removal_results.push((
-            ActivityItem {
+        self.removal_results.retain(|r| r.item.id != id);
+        self.removal_results.push(RemovalResult {
+            item: ActivityItem {
                 id,
                 kind: ActivityKind::Other,
                 label,
@@ -648,9 +687,10 @@ impl ActivityFeed {
                 missing_model_id: None,
                 copy_meta,
             },
-            result.details,
-            result.folder,
-        ));
+            details: result.details,
+            folder: result.folder,
+            deletion,
+        });
         self.publish(cx);
     }
 
@@ -668,7 +708,7 @@ impl ActivityFeed {
             || self
                 .removal_results
                 .iter()
-                .any(|(row, _, _)| row.id == id && row.started_at == at)
+                .any(|r| r.item.id == id && r.item.started_at == at)
         {
             return;
         }
@@ -718,6 +758,7 @@ impl ActivityFeed {
                 recording_remains: receipt.recording_remains,
                 ..Default::default()
             }),
+            None,
             cx,
         );
     }
@@ -1482,8 +1523,7 @@ impl ActivityFeed {
 
     pub(crate) fn publish(&mut self, cx: &mut Context<Self>) {
         let at = now();
-        self.removal_results
-            .retain(|(item, _, _)| visible(item, at));
+        self.removal_results.retain(|r| visible(&r.item, at));
         self.downloads.retain(|_, row| visible(&row.item, at));
         self.download_actions.retain(|id, _| {
             self.downloads.get(id).is_some_and(|row| {
@@ -1504,7 +1544,13 @@ impl ActivityFeed {
             }
         }
         self.extra_cleanup_folders.clear();
-        for (item, details, folder) in &self.removal_results {
+        for RemovalResult {
+            item,
+            details,
+            folder,
+            ..
+        } in &self.removal_results
+        {
             self.extra_cleanup_details
                 .entry(item.id.clone())
                 .or_insert_with(|| details.clone());
@@ -1591,7 +1637,7 @@ impl ActivityFeed {
             rows.push(item.clone());
         }
         rows.extend(self.downloads.values().map(|row| row.item.clone()));
-        rows.extend(self.removal_results.iter().map(|(item, _, _)| item.clone()));
+        rows.extend(self.removal_results.iter().map(|r| r.item.clone()));
         // An in-flight queue read cannot restore Retry or Discard after
         // disconnect or a newer agent state. Only publish grants proved for
         // the current state.

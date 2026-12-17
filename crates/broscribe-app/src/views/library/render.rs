@@ -295,7 +295,7 @@ impl LibraryView {
             }))
             .content(kit::layered(
                 "library-filters-layer",
-                "Filters",
+                i18n::t_in(locale, Key::LibraryListFilters),
                 move |_, window, cx| {
                     let max_height = window.viewport_size().height * 0.65;
                     let fields = library
@@ -315,7 +315,7 @@ impl LibraryView {
             .max_w_full()
             .p(kit::SPACE_2)
             .children(self.filter_pickers(focus_first, false, cx))
-            .children(self.custom_date_field())
+            .children(self.custom_date_field(cx))
             .child(self.filter_checks(cx))
             .child(self.clear_filters_button("popover-clear-filters", cx))
     }
@@ -326,8 +326,10 @@ impl LibraryView {
         inline: bool,
         cx: &Context<Self>,
     ) -> impl Iterator<Item = Div> {
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
         let date_options =
-            DateFilter::PRESETS.map(|(_, value, label)| OptionItem::new(value, label));
+            DateFilter::PRESETS.map(|(_, value, key)| OptionItem::new(value, t(key)));
         let selected_date = match self.filters.date {
             _ if self.custom_date_open => "custom",
             Some(DateFilter::Custom(..)) => "custom",
@@ -343,10 +345,10 @@ impl LibraryView {
         [
             (
                 "person",
-                "Person",
+                t(Key::LibraryFilterPerson),
                 Picker::new(
                     "filter-person",
-                    "Person",
+                    t(Key::LibraryFilterPerson),
                     self.choices.people.clone(),
                     &self.filters.person,
                     cx,
@@ -355,16 +357,16 @@ impl LibraryView {
                         this.search_now(cx);
                     },
                 )
-                .clearable("Anyone")
+                .clearable(t(Key::LibraryFilterAnyone))
                 .focus_on_mount(focus_first),
             ),
             (
                 "tag",
-                "Tag",
+                t(Key::MeetingHeaderTag),
                 Picker::new(
                     "filter-tag",
-                    "Tag",
-                    self.choices.tags.clone(),
+                    t(Key::MeetingHeaderTag),
+                    self.choices.tag_options(locale),
                     &self.filters.tag,
                     cx,
                     |this, value, _, cx| {
@@ -372,14 +374,14 @@ impl LibraryView {
                         this.search_now(cx);
                     },
                 )
-                .clearable("Any tag"),
+                .clearable(t(Key::LibraryFilterAnyTag)),
             ),
             (
                 "app",
-                "App",
+                t(Key::LibraryFilterApp),
                 Picker::new(
                     "filter-app",
-                    "App",
+                    t(Key::LibraryFilterApp),
                     self.apps()
                         .iter()
                         .map(|app| OptionItem::new(app.clone(), self.choices.app_name(app)))
@@ -388,17 +390,17 @@ impl LibraryView {
                     cx,
                     |this, value, _, cx| this.set_app_filter(non_blank(value), cx),
                 )
-                .clearable("Any app"),
+                .clearable(t(Key::LibraryFilterAnyApp)),
             ),
             (
                 "source",
-                "Source",
+                t(Key::MeetingSource),
                 Picker::new(
                     "filter-source",
-                    "Source",
+                    t(Key::MeetingSource),
                     vec![
-                        OptionItem::new("recorded", "Recorded"),
-                        OptionItem::new("imported", "Imported"),
+                        OptionItem::new("recorded", t(Key::MeetingRecorded)),
+                        OptionItem::new("imported", t(Key::MeetingImported)),
                     ],
                     match self.filters.source {
                         Some(Source::Recording) => "recorded",
@@ -417,17 +419,17 @@ impl LibraryView {
                         )
                     },
                 )
-                .clearable("Recorded and imported"),
+                .clearable(t(Key::LibraryFilterAllSources)),
             ),
             (
                 "date",
-                "Date",
+                t(Key::ImportDate),
                 Picker::new(
                     "filter-date",
-                    "Date",
+                    t(Key::ImportDate),
                     date_options
                         .into_iter()
-                        .chain([OptionItem::new("custom", "Custom range…")])
+                        .chain([OptionItem::new("custom", t(Key::LibraryFilterCustom))])
                         .collect(),
                     selected_date,
                     cx,
@@ -444,7 +446,7 @@ impl LibraryView {
                         }
                     },
                 )
-                .clearable("Any time"),
+                .clearable(t(Key::LibraryFilterAnyTime)),
             ),
         ]
         .into_iter()
@@ -460,7 +462,7 @@ impl LibraryView {
         })
     }
 
-    fn custom_date_field(&self) -> Option<Div> {
+    fn custom_date_field(&self, cx: &App) -> Option<Div> {
         (self.custom_date_open || matches!(self.filters.date, Some(DateFilter::Custom(..)))).then(
             || {
                 div()
@@ -470,7 +472,7 @@ impl LibraryView {
                     .child(text_line(
                         "filter-range-label",
                         Role::Label,
-                        "Custom date range",
+                        i18n::t(Key::LibraryFilterRange, cx),
                     ))
                     // A named button that opens the calendar (the toolkit's
                     // picker could not be named).
@@ -519,7 +521,7 @@ impl LibraryView {
             .child(
                 Checkbox::new("filter-needs-names")
                     .debug_selector(|| "filter-needs-names".into())
-                    .label("Needs names")
+                    .label(i18n::t(Key::LibraryFilterNeedsNames, cx))
                     .checked(self.filters.needs_names == Some(true))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.filters.needs_names = checked.then_some(true);
@@ -529,7 +531,7 @@ impl LibraryView {
             .child(
                 Checkbox::new("filter-has-summary")
                     .debug_selector(|| "filter-has-summary".into())
-                    .label("Has a summary")
+                    .label(i18n::t(Key::LibraryHasSummary, cx))
                     .checked(self.filters.has_summary == Some(true))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.filters.has_summary = checked.then_some(true);
@@ -548,7 +550,7 @@ impl LibraryView {
             .when(narrow, |bar| bar.child(self.filters_button(cx)))
             .when(!narrow, |bar| {
                 bar.children(self.filter_pickers(false, true, cx))
-                    .children(self.custom_date_field())
+                    .children(self.custom_date_field(cx))
                     .child(self.filter_checks(cx))
             })
             .when(narrow && self.embedded, |bar| {
@@ -560,7 +562,7 @@ impl LibraryView {
     fn clear_filters_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
         Button::new(id)
             .debug_selector(move || id.into())
-            .label("Clear filters")
+            .label(i18n::t(Key::ActionsClear, cx))
             .small()
             .ghost()
             .disabled(self.filter_values(cx).iter().all(Option::is_none))
@@ -582,7 +584,7 @@ impl LibraryView {
         let row = div()
             .id("library-filter-tokens")
             .role(Role::Group)
-            .aria_label("Active filters")
+            .aria_label(i18n::t(Key::LibraryFilterActive, cx))
             .flex()
             .flex_wrap()
             .items_center()
@@ -947,8 +949,8 @@ impl LibraryView {
             let query = self.state.read(cx).search().query().text.clone();
             let filters: Vec<_> = self.filter_values(cx).into_iter().flatten().collect();
             let heading = query.as_ref().map_or_else(
-                || "No meetings match these filters".to_owned(),
-                |query| format!("No results for “{query}”"),
+                || i18n::t(Key::LibraryEmptyNoMatches, cx).to_owned(),
+                |query| i18n::fmt(Key::LibraryEmptyNoResults, &[("query", query)], cx),
             );
             let description = div()
                 .id("library-no-match-description")
@@ -959,19 +961,28 @@ impl LibraryView {
                     el.child(text_line(
                         "library-no-match",
                         Role::Status,
-                        no_match_message(true),
+                        i18n::t(Key::LibraryEmptyNoMetadata, cx),
                     ))
                 })
-                .when(!filters.is_empty(), |el| {
+                .when_some(filters.split_last(), |el, (last, before)| {
+                    let joined = if before.is_empty() {
+                        last.clone()
+                    } else {
+                        i18n::fmt(
+                            Key::PeopleEditAnd,
+                            &[("before", &before.join(", ")), ("last", last)],
+                            cx,
+                        )
+                    };
                     el.child(text_line(
                         "library-no-match-filters",
                         Role::Label,
-                        format!("Filtered by {}.", filters.join(" and ")),
+                        i18n::fmt(Key::LibraryEmptyFilteredBy, &[("filters", &joined)], cx),
                     ))
                 });
             let clear_search = query.is_some().then(|| {
                 Button::new("library-clear-search")
-                    .label("Clear search")
+                    .label(i18n::t(Key::LibraryEmptyClearSearch, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.search_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1000,7 +1011,7 @@ impl LibraryView {
         let ready = self.daemon_connected;
         // Always the primary action here (it is only offered when the agent
         // is connected), so its record dot is in the label colour.
-        let words = "Start recording";
+        let words = i18n::t(Key::RecordButtonStart, cx);
         let start = Button::new("library-start-recording")
             .accessibility_label(words)
             .child(kit::record_dot(true, false, cx))
@@ -1010,7 +1021,11 @@ impl LibraryView {
             });
         let choose = Button::new("library-choose")
             .debug_selector(|| "library-choose".into())
-            .label("Import recordings…")
+            .label(i18n::t_menu(
+                i18n::MenuKey::MenuFileImportRecordings,
+                false,
+                cx,
+            ))
             .on_click(cx.listener(|this, _, _, cx| this.choose_recordings(cx)));
         let (primary, secondary) = if ready {
             (start, Some(choose))
@@ -1020,7 +1035,7 @@ impl LibraryView {
         div()
             .id("library-drop-zone")
             .role(Role::Group)
-            .aria_label("No meetings yet")
+            .aria_label(i18n::t(Key::LibraryEmptyTitle, cx))
             .flex()
             .flex_col()
             .flex_grow_1()
@@ -1037,18 +1052,25 @@ impl LibraryView {
             .text_color(theme.muted_foreground)
             .child(kit::empty_state(
                 "library-empty-title",
-                "No meetings yet",
+                i18n::t(Key::LibraryEmptyTitle, cx),
                 text_line(
                     "library-empty-drop-hint",
                     Role::Label,
-                    "Record a call or import recordings you already have. You can also drop files or folders here.",
+                    i18n::t(Key::LibraryEmptyDrop, cx),
                 ),
                 true,
                 Some(primary),
                 secondary,
                 cx,
             ))
-            .when_some(self.transcription_block.clone(), |el, words| {
+            .when_some(self.missing_models, |el, (count, bytes)| {
+                let size = crate::ui::format::bytes_in(i18n::locale(cx), bytes);
+                let words = i18n::fmt_plural(
+                    PluralKey::LibraryEmptyModels,
+                    count as u64,
+                    &[("size", &size)],
+                    cx,
+                );
                 el.child(kit::status_line(
                     "library-transcription-blocked",
                     kit::StatusKind::Attention,
@@ -1057,7 +1079,7 @@ impl LibraryView {
                 ))
                 .child(
                     Button::new("library-download-settings")
-                        .label("Open settings")
+                        .label(i18n::t(Key::LibraryEmptySettings, cx))
                         .ghost()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |_, cx| {
@@ -1074,13 +1096,13 @@ impl LibraryView {
     pub(super) fn index_attention(&self, missing: bool, cx: &Context<Self>) -> Div {
         let (label, words) = if missing {
             (
-                "Rebuild index",
-                "The library index is missing. Your meetings are safe in their folders.",
+                i18n::t(Key::LibraryIndexRebuild, cx),
+                i18n::t(Key::LibraryIndexMissing, cx),
             )
         } else {
             (
-                "Repair index",
-                "The library index needs repair. Your meetings are safe in their folders.",
+                i18n::t(Key::LibraryIndexRepair, cx),
+                i18n::t(Key::LibraryIndexDamaged, cx),
             )
         };
         kit::banner(
@@ -1094,10 +1116,7 @@ impl LibraryView {
             kit::button(
                 "library-index-repair",
                 label,
-                !self
-                    .index_repair
-                    .as_ref()
-                    .is_some_and(|(kind, _)| *kind == kit::StatusKind::Pending),
+                !matches!(self.index_repair, Some(IndexRepair::Pending)),
                 cx,
                 |this, _, cx| this.repair_index(cx),
             )
@@ -1222,28 +1241,35 @@ impl LibraryView {
                 }
             })
             .collect();
-        let transcript = search.transcript_match(&hit.meeting_id);
+        let transcript = search
+            .transcript_match(&hit.meeting_id)
+            .map(|hit| (hit, hit.speaker_in(locale)));
         let metadata = hit
             .snippet
             .as_deref()
             .filter(|_| transcript.is_none())
             .map(plain_snippet);
         let metadata_label = match (hit.metadata_match, metadata) {
-            (Some(MetadataMatch::Title), _) => Some("Matched in title".to_owned()),
-            (Some(MetadataMatch::Tags), Some(text)) => Some(format!("Matched in tags: {text}")),
-            (Some(MetadataMatch::People), text) => hit
-                .matched_person
-                .clone()
-                .or(text)
-                .map(|name| format!("Matched in people: {name}")),
+            (Some(MetadataMatch::Title), _) => {
+                Some(i18n::t_in(locale, Key::LibraryRowTitleMatch).to_owned())
+            }
+            (Some(MetadataMatch::Tags), Some(text)) => Some(i18n::fmt_in(
+                locale,
+                Key::LibraryRowTagsMatch,
+                &[("text", &text)],
+            )),
+            (Some(MetadataMatch::People), text) => {
+                hit.matched_person.clone().or(text).map(|name| {
+                    i18n::fmt_in(locale, Key::LibraryRowPeopleMatch, &[("name", &name)])
+                })
+            }
             _ => None,
         };
         let match_label = transcript
-            .map(|hit| {
-                format!(
-                    "match in transcript: {}",
-                    spoken_snippet(&hit.speaker, hit.start, &hit.snippet)
-                )
+            .as_ref()
+            .map(|(hit, speaker)| {
+                let text = spoken_snippet(locale, speaker, hit.start, &hit.snippet);
+                i18n::fmt_in(locale, Key::LibraryRowTranscriptMatch, &[("text", &text)])
             })
             .or_else(|| metadata_label.clone());
         let spoken_time = spoken_date_time_in(locale, &hit.started_at);
@@ -1343,10 +1369,10 @@ impl LibraryView {
                         .truncate()
                         .text_role(TextRole::Caption)
                         .text_color(kit::row_metadata_colour(selected, cx));
-                    column.child(if let Some(hit) = transcript {
+                    column.child(if let Some((hit, speaker)) = transcript {
                         line.child(highlighted_snippet(
-                            &format!("{} · “", snippet_position(&hit.speaker, hit.start)),
-                            &format!("{}”", hit.snippet),
+                            &format!("{} · ", snippet_position(&speaker, hit.start)),
+                            &i18n::fmt_in(locale, Key::LibraryRowQuote, &[("text", &hit.snippet)]),
                             cx,
                         ))
                     } else {
@@ -1689,7 +1715,7 @@ impl LibraryView {
         }
         let locale = i18n::locale(cx);
         let theme = cx.theme();
-        let count_text = visible.len().to_string();
+        let count_text = integer_in(locale, visible.len());
         let heading = i18n::t_in(locale, Key::LibraryWaitingHeading);
         let see_activity = i18n::t_in(locale, Key::LibraryWaitingSeeActivity);
         let controls_label = i18n::t_in(locale, Key::LibraryWaitingControls);
@@ -1707,7 +1733,7 @@ impl LibraryView {
             .bg(theme.background);
 
         for (index, row) in visible.iter().enumerate() {
-            let warning = waiting_stop_warning(row);
+            let warning = waiting_stop_warning(row).map(|key| i18n::t_in(locale, key));
             let (tone, phase_label, detail, needs_controls) =
                 waiting_phase_badge_and_status(row, locale);
             let mut label_parts: Vec<&str> = vec![row.title.as_str()];
@@ -1920,7 +1946,7 @@ impl Render for LibraryView {
             let search = self.state.read(cx).search();
             let count = search.results().len();
             (
-                search.failure().cloned(),
+                search.error().cloned(),
                 search.transcript_error().cloned(),
                 count == 0 && matches!(search.loading(), None | Some(Load::Refresh)),
                 search.loading(),
@@ -2102,7 +2128,7 @@ impl Render for LibraryView {
             .children(toolbar)
             .children(empty_header)
             .children(header)
-            .children(self.state.read(cx).meeting_deletion().map(
+            .children(self.state.read(cx).meeting_deletion(locale).map(
                 |(text, attention, details, folder)| {
                     kit::status_line(
                         "library-deleted-meeting",
@@ -2111,7 +2137,7 @@ impl Render for LibraryView {
                         } else {
                             kit::StatusKind::Done
                         },
-                        text.to_owned(),
+                        text,
                         cx,
                     )
                     .when_some(folder, |status, folder| {
@@ -2136,13 +2162,9 @@ impl Render for LibraryView {
             })
             .when_some(
                 self.index_repair.as_ref().filter(|_| !self.embedded),
-                |el, (kind, text)| {
-                    el.child(kit::status_line(
-                        "library-index-status",
-                        *kind,
-                        text.clone(),
-                        cx,
-                    ))
+                |el, repair| {
+                    let (kind, text) = repair.status(locale);
+                    el.child(kit::status_line("library-index-status", kind, text, cx))
                 },
             )
             .when_some(
@@ -2151,7 +2173,7 @@ impl Render for LibraryView {
                     el.child(kit::retry_line_with_id(
                         "library-search-error",
                         "library-search-retry",
-                        search_failure(&sentence(error.user_text())),
+                        search_failure_in(locale, &sentence(&error.user_text_in(locale))),
                         cx,
                         |this, window, cx| {
                             this.retry_search(cx);
@@ -2172,7 +2194,8 @@ impl Render for LibraryView {
                             "library-transcript-error",
                             kit::StatusKind::Attention,
                             transcript_error_message(
-                                &transcript_error.message,
+                                locale,
+                                &transcript_error.user_text_in(locale),
                                 transcript_error.retry_more,
                             ),
                             cx,
@@ -2180,7 +2203,7 @@ impl Render for LibraryView {
                         .child(
                             kit::button(
                                 "library-transcript-retry",
-                                "Try again",
+                                i18n::t(Key::CommonTryAgain, cx),
                                 true,
                                 cx,
                                 |this: &mut Self, _, cx| this.retry_transcripts(cx),
@@ -2188,7 +2211,7 @@ impl Render for LibraryView {
                             .debug_selector(|| "library-transcript-retry".into())
                             .small()
                             .ghost()
-                            .accessibility_label("Try again"),
+                            .accessibility_label(i18n::t(Key::CommonTryAgain, cx)),
                         ),
                 )
             })
@@ -2200,7 +2223,11 @@ impl Render for LibraryView {
                     el.child(kit::retry_line_with_id(
                         "library-page-error",
                         "library-page-retry",
-                        failure_text("Couldn't load more meetings.", error.user_text(), ""),
+                        failure_text(
+                            i18n::t_in(locale, Key::LibrarySearchMore),
+                            &error.user_text_in(locale),
+                            "",
+                        ),
                         cx,
                         |this, window, cx| {
                             this.load_more(cx);

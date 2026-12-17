@@ -324,7 +324,7 @@ impl TodayView {
                 .map(|action| {
                     visor_action(
                         "today-recover-agent",
-                        action.label(false),
+                        action.label_in(crate::i18n::locale(cx), false),
                         true,
                         cx,
                         |view, _, cx| {
@@ -336,8 +336,8 @@ impl TodayView {
                     .into_any_element()
                 });
             let reason = status
-                .message()
-                .unwrap_or_else(|| "BroScribe Agent is unavailable.".into());
+                .message_in(crate::i18n::locale(cx))
+                .unwrap_or_else(|| crate::i18n::t(crate::i18n::Key::AgentStatusIdle, cx).into());
             if status.is_pending() {
                 return kit::visor_status(
                     "today-capture-visor",

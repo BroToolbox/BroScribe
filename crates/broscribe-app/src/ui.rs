@@ -7535,7 +7535,14 @@ mod tests {
             };
             delete_meeting(&lib, &FakeProcessProbe::new(1), &opts, &id).unwrap();
             state.update(cx, |state, cx| {
-                state.meeting_deleted(id.clone(), "Synthetic meeting", 0, None, None, cx);
+                state.meeting_deleted(
+                    id.clone(),
+                    Some("Synthetic meeting"),
+                    0,
+                    &serde_json::Value::Null,
+                    false,
+                    cx,
+                );
                 state.rerun_search(cx);
             });
         });
@@ -9493,6 +9500,64 @@ mod tests {
                     .contains("Kept captions.jsonl in place without using it.")
             }));
         }
+    }
+
+    #[gpui::test]
+    fn deletion_relabels_the_library_and_activity_but_keeps_support_details(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::i18n::{self, Key, Locale};
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let report = serde_json::json!({
+            "left_in_place": [{"path": "/synthetic/private/audio.m4a", "reason": "changed"}],
+            "left_in_place_details": "synthetic diagnostic"
+        });
+        state.update(cx, |state, cx| {
+            state.meeting_deleted(MeetingId::random(), None, 2, &report, true, cx);
+        });
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            cx.run_until_parked();
+            state.read_with(cx, |state, cx| {
+                let (words, attention, details, _) = state.meeting_deletion(locale).unwrap();
+                assert!(
+                    attention && words.contains(i18n::t_in(locale, Key::CommonUntitledMeeting))
+                );
+                assert!(words.contains(i18n::t_in(locale, Key::DeleteManualSaveFailed)));
+                assert!(words.contains("2 ") && !words.contains("private"));
+                let feed = state.activity().read(cx);
+                let item = feed
+                    .items()
+                    .iter()
+                    .find(|row| row.id.starts_with("removal-result:"))
+                    .unwrap();
+                assert!(words.starts_with(&item.label));
+                assert!(
+                    item.progress.words.contains("audio.m4a")
+                        && words.contains(&item.progress.words)
+                );
+                assert_eq!(details, Some("synthetic diagnostic"));
+                assert_eq!(feed.cleanup_details(&item.id), details);
+            });
+        }
+        state.update(cx, |state, cx| {
+            state.meeting_deleted(
+                MeetingId::random(),
+                Some("{n}"),
+                1,
+                &serde_json::Value::Null,
+                false,
+                cx,
+            );
+            assert!(
+                state
+                    .meeting_deletion(Locale::EnUs)
+                    .unwrap()
+                    .0
+                    .starts_with("Deleted “{n}”. 1 leftover file ")
+            );
+        });
     }
 
     #[gpui::test]
@@ -17021,7 +17086,7 @@ impl TranscriptView {\n\
             (
                 include_str!("views/meeting/templates.rs"),
                 &[
-                    ".id((rcx.id(\"p\"),j)).spoken(Role::Label,text.spoken()).text_role(TextRole::Reading)",
+                    ".id((rcx.id(\"p\"),j)).spoken(Role::Label,text.spoken_in(i18n::locale(cx))).text_role(TextRole::Reading)",
                 ][..],
             ),
             (

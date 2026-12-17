@@ -32,19 +32,21 @@ use gpui::{
 use markdown::mdast;
 
 use crate::generation::GenerationTarget;
-use crate::jobs::{failure_text, sentence};
+use crate::i18n::{self, Key, Locale};
 use crate::state::{AppEvent, AppState, SummarySettingsSection};
-use crate::ui::format::{local_date, local_date_time, spoken_date_time, spoken_local_date};
+use crate::ui::format::{
+    integer_in, local_date_in, local_date_time_in, spoken_date_time_in, spoken_local_date_in,
+};
 use crate::ui::kit::{self, BadgeTone, InSet as _, SetSize as _, StatusKind, button};
 use crate::ui::rich_text::{OpenLink, RichLink, RichText};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, text_line};
-use crate::views::export::run_export;
+use crate::views::export::{ExportError, run_export};
 use crate::views::generate::{
     GenerateEvent, GeneratePanel, Phase, ProviderLookup, is_usable_provider, job_state,
     providers_fingerprint,
 };
-use crate::views::template_catalog::list_templates;
+use crate::views::template_catalog::{list_failure_in, list_templates};
 
 use super::credit_text;
 
@@ -101,14 +103,9 @@ pub fn template_rows(definitions: &[Template], meeting: &Meeting) -> Vec<Templat
 
 // ---- the meeting tab ----
 
-/// The tab's alert when a result's link does not open. It names no
-/// address: the launcher's error may hold one, and a link's words may hide
-/// a query string.
-pub const LINK_FAILED: &str = "Couldn't open this link in your browser.";
-
 /// What one load of the tab read.
 struct TabLoad {
-    definitions: std::result::Result<Vec<Template>, String>,
+    definitions: broscribe_core::Result<Vec<Template>>,
     jobs: HashMap<String, Option<JobState>>,
 }
 
@@ -127,25 +124,20 @@ enum ResultFeedback {
     Copied,
     Exporting,
     Exported(PathBuf),
-    Failed(String),
+    Failed(ExportError),
 }
-
-const DELETED_RUN_REASON: &str = "The template was deleted, so it can’t run again.";
-const TEMPLATES_INTRO: &str = "Templates use an AI provider you turned on to write notes, an outline, a follow-up email and more from the transcript.";
-const NO_TEMPLATE_PROVIDER: &str =
-    "Templates are written by an AI provider. Turn one on to run them.";
 
 pub struct TemplatesTab {
     state: Entity<AppState>,
     meeting_id: MeetingId,
     meeting: Option<(Meeting, PeopleLookup)>,
-    definitions: Option<std::result::Result<Vec<Template>, String>>,
+    definitions: Option<broscribe_core::Result<Vec<Template>>>,
     jobs: HashMap<String, Option<JobState>>,
     load_generation: u64,
     open: HashMap<String, bool>,
     panels: HashMap<String, TemplatePanel>,
     result_actions: HashMap<String, ResultActions>,
-    notice: Option<(String, bool)>,
+    link_failed: bool,
     catalog: Option<(String, ProviderLookup)>,
     auto: Vec<String>,
     window: Option<gpui::AnyWindowHandle>,
@@ -174,7 +166,7 @@ impl TemplatesTab {
             open: HashMap::new(),
             panels: HashMap::new(),
             result_actions: HashMap::new(),
-            notice: None,
+            link_failed: false,
             catalog: None,
             auto: Vec::new(),
             window: None,
@@ -284,11 +276,6 @@ impl TemplatesTab {
                     .any(|result| result.template_id == id)
             })
         })
-    }
-
-    #[cfg(test)]
-    pub fn notice(&self) -> Option<&(String, bool)> {
-        self.notice.as_ref()
     }
 
     fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -451,14 +438,14 @@ impl TemplatesTab {
 
     /// Opens a web link of a result (http or https only, which the launcher
     /// checks again) through the platform's browser launcher, off the UI
-    /// thread. A failure shows as the tab's alert, [`LINK_FAILED`], which
+    /// thread. A failure shows as the tab’s localized alert, which
     /// holds no address: a launcher's error may quote it (macOS's does),
     /// and a link's words can hide a query string. Only the error's code
     /// is logged, never the address or the error's text.
     pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         let Some(browser) = self.state.read(cx).browser() else {
             tracing::warn!("no browser launcher; a template link was not opened");
-            self.notice = Some((LINK_FAILED.to_owned(), true));
+            self.link_failed = true;
             cx.notify();
             return;
         };
@@ -470,7 +457,7 @@ impl TemplatesTab {
             if let Err(e) = opened.await {
                 tracing::warn!(code = e.code(), "a template link could not be opened");
                 this.update(cx, |this, cx| {
-                    this.notice = Some((LINK_FAILED.to_owned(), true));
+                    this.link_failed = true;
                     cx.notify();
                 })
                 .ok();
@@ -550,13 +537,7 @@ impl TemplatesTab {
                 Ok(Some(path)) => path,
                 result => {
                     this.update(cx, |this, cx| {
-                        this.finish_export(
-                            &id,
-                            result
-                                .err()
-                                .map(|cause| ResultFeedback::Failed(Self::export_refusal(&cause))),
-                            cx,
-                        );
+                        this.finish_export(&id, result.err().map(ResultFeedback::Failed), cx);
                     })
                     .ok();
                     return;
@@ -576,10 +557,8 @@ impl TemplatesTab {
                 return;
             };
             let result = match started {
-                Ok(task) => task
-                    .await
-                    .map_err(|e| crate::views::export::export_failure(&e)),
-                Err(refusal) => Err(Self::export_refusal(&refusal)),
+                Ok(task) => task.await.map_err(ExportError::Command),
+                Err(refusal) => Err(refusal),
             };
             let config = if result.is_ok() {
                 crate::views::export::remember_export_dir(data_dir, library, path.clone(), executor)
@@ -606,14 +585,6 @@ impl TemplatesTab {
         .detach();
     }
 
-    fn export_refusal(cause: &str) -> String {
-        failure_text(
-            "Couldn't export.",
-            &sentence(cause),
-            "Choose another folder, then try again.",
-        )
-    }
-
     fn finish_export(&mut self, id: &str, result: Option<ResultFeedback>, cx: &mut Context<Self>) {
         if let Some(actions) = self.result_actions.get_mut(id) {
             actions.exporting = false;
@@ -633,51 +604,72 @@ impl TemplatesTab {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let text = |key| i18n::t_in(locale, key);
+        let named = |key| i18n::fmt_in(locale, key, &[("name", &row.name)]);
         let open = self.is_open(&row.id);
         let deleted = matches!(self.definitions, Some(Ok(_))) && !row.defined;
         let id = row.id.clone();
         let panel = self.panels.get(&row.id).map(|p| &p.entity);
         let phase = panel.map(|p| p.read(cx).phase());
         let (tone, status, spoken) = match phase {
-            Some(Phase::Queued(_)) => (BadgeTone::Neutral, "Queued".into(), "Queued".into()),
+            Some(Phase::Queued(_)) => (
+                BadgeTone::Neutral,
+                text(Key::RecordSavingQueued).into(),
+                text(Key::RecordSavingQueued).into(),
+            ),
             Some(Phase::Submitting | Phase::Running(_)) => (
                 BadgeTone::Neutral,
-                "Generating…".into(),
-                "Generating".into(),
+                text(Key::FeedbackGenerationRunning).into(),
+                text(Key::TemplatesGenerating).into(),
             ),
             _ if row.stale => (
                 BadgeTone::Attention,
-                "Out of date".into(),
-                "Out of date".into(),
+                text(Key::TemplatesStale).into(),
+                text(Key::TemplatesStale).into(),
             ),
             _ => match &row.result {
                 Some(result) => (
                     BadgeTone::Neutral,
-                    format!("Ready · {}", local_date(&result.created_at)),
-                    format!("Ready, {}", spoken_local_date(&result.created_at)),
+                    i18n::fmt_in(
+                        locale,
+                        Key::TemplatesReady,
+                        &[("date", &local_date_in(locale, &result.created_at))],
+                    ),
+                    i18n::fmt_in(
+                        locale,
+                        Key::TemplatesReadySpoken,
+                        &[("date", &spoken_local_date_in(locale, &result.created_at))],
+                    ),
                 ),
-                None => (BadgeTone::Outline, "Not run".into(), "Not run".into()),
+                None => (
+                    BadgeTone::Outline,
+                    text(Key::TemplatesNotRun).into(),
+                    text(Key::TemplatesNotRun).into(),
+                ),
             },
         };
         let automatic = row.defined && self.auto.contains(&row.id);
         let mut disclosure_name = format!("{}, {spoken}", row.name);
         if automatic {
-            disclosure_name.push_str(", runs automatically");
+            disclosure_name.push_str(", ");
+            disclosure_name.push_str(text(Key::TemplatesAutomaticSpoken));
         }
         if deleted {
-            disclosure_name.push_str(", template deleted");
+            disclosure_name.push_str(", ");
+            disclosure_name.push_str(text(Key::TemplatesDeletedSpoken));
         }
 
         let trigger = if deleted {
             Some(
                 kit::disable_with_reason(
                     Button::new(SharedString::from(format!("template-run-{}", row.id)))
-                        .label("Run…")
-                        .accessibility_label(format!("Run… {}", row.name))
+                        .label(format!("{}…", text(Key::TemplatesRun)))
+                        .accessibility_label(format!("{}… {}", text(Key::TemplatesRun), row.name))
                         .outline()
                         .small(),
                     true,
-                    DELETED_RUN_REASON,
+                    text(Key::TemplatesDisabled),
                     cx,
                 )
                 .into_any_element(),
@@ -700,7 +692,7 @@ impl TemplatesTab {
         let mut el = div()
             .id(SharedString::from(format!("template-row-{}", row.id)))
             .role(Role::Group)
-            .aria_label(SharedString::from(format!("{} template", row.name)))
+            .aria_label(SharedString::from(named(Key::TemplatesGroup)))
             .flex()
             .flex_col()
             .flex_none()
@@ -728,10 +720,18 @@ impl TemplatesTab {
                     )
                     .child(kit::badge(tone, status, cx))
                     .when(automatic, |header| {
-                        header.child(kit::badge(BadgeTone::Neutral, "Runs automatically", cx))
+                        header.child(kit::badge(
+                            BadgeTone::Neutral,
+                            text(Key::TemplatesAutomatic),
+                            cx,
+                        ))
                     })
                     .when(deleted, |header| {
-                        header.child(kit::badge(BadgeTone::Outline, "Template deleted", cx))
+                        header.child(kit::badge(
+                            BadgeTone::Outline,
+                            text(Key::TemplatesDeleted),
+                            cx,
+                        ))
                     })
                     .children(restore)
                     .children(trigger),
@@ -756,7 +756,7 @@ impl TemplatesTab {
                 text_line(
                     ("template-not-run", ix),
                     Role::Label,
-                    "Not run for this meeting yet.",
+                    text(Key::TemplatesNotRunYet),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground),
@@ -767,7 +767,7 @@ impl TemplatesTab {
                 text_line(
                     ("template-deleted", ix),
                     Role::Label,
-                    "The template was deleted. Its result stays with this meeting.",
+                    text(Key::TemplatesRemains),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground),
@@ -778,8 +778,14 @@ impl TemplatesTab {
             .read(cx)
             .provider_name(&result.provider)
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("unknown provider ({})", result.provider));
-        let (credit, credit_aria) = template_credit(result, &provider);
+            .unwrap_or_else(|| {
+                i18n::fmt_in(
+                    locale,
+                    Key::ResultUnknownProvider,
+                    &[("id", &result.provider)],
+                )
+            });
+        let (credit, credit_aria) = template_credit(locale, result, &provider);
         el = el
             .child(
                 div()
@@ -793,7 +799,7 @@ impl TemplatesTab {
                 text_line(
                     ("template-ai-note", ix),
                     Role::Label,
-                    crate::views::generate::AI_RESULT_NOTE,
+                    i18n::t(Key::ResultNote, cx),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground),
@@ -802,7 +808,7 @@ impl TemplatesTab {
             el = el.child(kit::status_line(
                 ("template-stale", ix),
                 StatusKind::Attention,
-                "The transcript or its names changed after this result was written.",
+                text(Key::TemplatesStaleDetail),
                 cx,
             ));
         }
@@ -821,7 +827,7 @@ impl TemplatesTab {
             div()
                 .id(("template-result", ix))
                 .role(Role::Article)
-                .aria_label(SharedString::from(format!("{} result", row.name)))
+                .aria_label(SharedString::from(named(Key::TemplatesResult)))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -838,6 +844,9 @@ impl TemplatesTab {
         row: &TemplateRow,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let named = |key| i18n::fmt_in(locale, key, &[("name", &row.name)]);
+        let exported = |file: &str| i18n::fmt_in(locale, Key::TemplatesExported, &[("file", file)]);
         let copy_id = row.id.clone();
         let export_id = row.id.clone();
         let actions = self.result_actions.get(&row.id);
@@ -845,18 +854,24 @@ impl TemplatesTab {
             .and_then(|actions| actions.feedback.as_ref())
             .map(|feedback| {
                 let (kind, words) = match feedback {
-                    ResultFeedback::Copied => (StatusKind::Done, "Copied.".to_owned()),
-                    ResultFeedback::Exporting => (StatusKind::Pending, "Exporting…".to_owned()),
+                    ResultFeedback::Copied => (
+                        StatusKind::Done,
+                        i18n::t(Key::TemplatesCopied, cx).to_owned(),
+                    ),
+                    ResultFeedback::Exporting => (
+                        StatusKind::Pending,
+                        i18n::t(Key::ExportRunning, cx).to_owned(),
+                    ),
                     ResultFeedback::Exported(path) => (
                         StatusKind::Done,
-                        format!(
-                            "Exported {}",
-                            path.file_name()
+                        exported(
+                            &path
+                                .file_name()
                                 .unwrap_or(path.as_os_str())
-                                .to_string_lossy()
+                                .to_string_lossy(),
                         ),
                     ),
-                    ResultFeedback::Failed(words) => (StatusKind::Failed, words.clone()),
+                    ResultFeedback::Failed(error) => (StatusKind::Failed, error.message_in(locale)),
                 };
                 kit::status_line(
                     format!("template-result-status-{}", row.id),
@@ -866,9 +881,7 @@ impl TemplatesTab {
                 )
                 .when_some(
                     match feedback {
-                        ResultFeedback::Exported(path) => {
-                            Some(format!("Exported {}", path.display()))
-                        }
+                        ResultFeedback::Exported(path) => Some(exported(&path.to_string_lossy())),
                         _ => None,
                     },
                     |line, label| line.aria_label(label),
@@ -883,7 +896,7 @@ impl TemplatesTab {
             .child(
                 button(
                     ("template-copy", ix),
-                    "Copy",
+                    i18n::t(Key::MenuEditCopy, cx),
                     true,
                     cx,
                     move |this, _, cx| this.copy(&copy_id, cx),
@@ -891,36 +904,37 @@ impl TemplatesTab {
                 .ghost()
                 .small()
                 .icon(IconName::Copy)
-                .accessibility_label(format!("Copy {}", row.name)),
+                .accessibility_label(named(Key::TemplatesCopy)),
             )
             .child(
                 button(
                     ("template-export", ix),
-                    "Export…",
+                    i18n::t(Key::ImportExport, cx),
                     !actions.is_some_and(|actions| actions.exporting),
                     cx,
                     move |this, _, cx| this.export(&export_id, cx),
                 )
                 .outline()
                 .small()
-                .accessibility_label(format!("Export… {}", row.name))
-                .tooltip(format!("Export {}", row.name)),
+                .accessibility_label(named(Key::TemplatesExportLabel))
+                .tooltip(named(Key::TemplatesExportHint)),
             )
             .children(feedback)
     }
 }
 
 /// The credit line of a template result (like the summary's).
-pub fn template_credit(result: &TemplateResult, provider: &str) -> (String, String) {
+fn template_credit(locale: Locale, result: &TemplateResult, provider: &str) -> (String, String) {
     credit_text(
-        "AI result",
+        locale,
+        Key::ResultTemplate,
         provider,
         result.model.as_deref(),
         result.requested_model.as_deref(),
         result.model_reported,
         (
-            &local_date_time(&result.created_at),
-            &spoken_date_time(&result.created_at),
+            &local_date_time_in(locale, &result.created_at),
+            &spoken_date_time_in(locale, &result.created_at),
         ),
     )
 }
@@ -998,18 +1012,23 @@ impl Inline {
     /// the words of a link that opens (that link is also a node of its own,
     /// named by its words), so what the marks show is also said, and the
     /// block never carries its only link's name.
-    pub fn spoken(&self) -> String {
+    fn spoken_in(&self, locale: Locale) -> String {
         let mut cues: Vec<(usize, u8, &str)> = self
             .links
             .iter()
-            .map(|(range, _)| (range.end, 0, " (link)"))
-            .chain(self.struck.iter().map(|range| (range.end, 1, " (deleted)")))
+            .map(|(range, _)| (range.end, 0, i18n::t_in(locale, Key::ResultLink)))
+            .chain(
+                self.struck
+                    .iter()
+                    .map(|range| (range.end, 1, i18n::t_in(locale, Key::ResultDeleted))),
+            )
             .collect();
         cues.sort_unstable();
         let mut out = String::with_capacity(self.text.len() + cues.len() * 10);
         let mut at = 0;
         for (end, _, cue) in cues {
             out.push_str(&self.text[at..end]);
+            out.push(' ');
             out.push_str(cue);
             at = end;
         }
@@ -1536,7 +1555,7 @@ fn result_block(rcx: &mut ResultCx, block: &ResultBlock, cx: &App) -> AnyElement
             let text_id = (rcx.id("h-text"), j);
             div()
                 .id((rcx.id("h"), j))
-                .spoken(Role::Heading, text.spoken())
+                .spoken(Role::Heading, text.spoken_in(i18n::locale(cx)))
                 .text_role(TextRole::Section)
                 .aria_level(level + 1)
                 .child(rcx.text(text_id, text))
@@ -1546,7 +1565,7 @@ fn result_block(rcx: &mut ResultCx, block: &ResultBlock, cx: &App) -> AnyElement
             let text_id = (rcx.id("p-text"), j);
             div()
                 .id((rcx.id("p"), j))
-                .spoken(Role::Label, text.spoken())
+                .spoken(Role::Label, text.spoken_in(i18n::locale(cx)))
                 .text_role(TextRole::Reading)
                 .child(rcx.text(text_id, text))
                 .into_any_element()
@@ -1565,6 +1584,17 @@ fn result_block(rcx: &mut ResultCx, block: &ResultBlock, cx: &App) -> AnyElement
             items,
         } => result_list(rcx, j, *ordered, *start, items, cx),
         ResultBlock::Table { header, rows } => result_table(rcx, j, header, rows, cx),
+    }
+}
+
+fn result_number(cx: &App, key: Key, name: &str, n: usize) -> String {
+    let locale = i18n::locale(cx);
+    let number = integer_in(locale, n);
+    match key {
+        Key::ResultList | Key::ResultTable => {
+            i18n::fmt_in(locale, key, &[("name", name), ("n", &number)])
+        }
+        _ => i18n::fmt_in(locale, key, &[("n", &number)]),
     }
 }
 
@@ -1590,7 +1620,10 @@ fn result_list(
     let text_id = SharedString::from(format!("{}-li-text-{ix}-{j}", rcx.prefix));
     let mut list = div()
         .id((rcx.id("list"), j))
-        .spoken(Role::List, format!("{} list {}", rcx.name, rcx.lists))
+        .spoken(
+            Role::List,
+            result_number(cx, Key::ResultList, rcx.name, rcx.lists),
+        )
         .set_size(count)
         .flex()
         .flex_col()
@@ -1603,9 +1636,9 @@ fn result_list(
         };
         let has_text = !item.text.text.trim().is_empty();
         let name = if has_text {
-            item.text.spoken()
+            item.text.spoken_in(i18n::locale(cx))
         } else {
-            format!("Item {}", k + 1)
+            result_number(cx, Key::ResultItem, "", k + 1)
         };
         // Named before what it holds, so names are given in reading order.
         let el = div()
@@ -1631,11 +1664,10 @@ fn result_list(
     list.into_any_element()
 }
 
-/// Table `j` of a result: a `Table` named "<name> table N" whose rows are
-/// named by their place ("Column headers", "Row N"), never by a cell's
-/// text; its column headers and cells are named by their text, an empty
-/// cell reading a muted "None" (as in the Actions tab) and an empty column
-/// header "Column N". Cell text is selectable, in reading order.
+/// Table `j` of a result. Rows use their position as the accessible name,
+/// such as “Column headers” or “Row N”. Cells and headers use their text.
+/// Empty cells show a muted “None” and empty headers use “Column N”.
+/// Cell text is selectable in reading order.
 fn result_table(
     rcx: &mut ResultCx,
     j: usize,
@@ -1664,7 +1696,7 @@ fn result_table(
     let mut table = div()
         .id((rcx.id("table"), j))
         .role(Role::Table)
-        .aria_label(format!("{} table {}", rcx.name, rcx.tables))
+        .aria_label(result_number(cx, Key::ResultTable, rcx.name, rcx.tables))
         .aria_row_count(rows.len() + 1)
         .aria_column_count(columns)
         .flex()
@@ -1672,7 +1704,8 @@ fn result_table(
         .text_role(TextRole::Body);
     let header_id = SharedString::from(format!("{}-th-{ix}-{j}", rcx.prefix));
     let header_text_id = SharedString::from(format!("{}-th-text-{ix}-{j}", rcx.prefix));
-    let mut header_row = row(0, "Column headers".to_owned()).font_weight(FontWeight::SEMIBOLD);
+    let mut header_row =
+        row(0, i18n::t(Key::ResultHeaders, cx).to_owned()).font_weight(FontWeight::SEMIBOLD);
     for (c, text) in header.iter().enumerate() {
         let empty = text.text.trim().is_empty();
         let mut cell = div()
@@ -1680,9 +1713,9 @@ fn result_table(
             .spoken(
                 Role::ColumnHeader,
                 if empty {
-                    format!("Column {}", c + 1)
+                    result_number(cx, Key::ResultColumn, "", c + 1)
                 } else {
-                    text.spoken()
+                    text.spoken_in(i18n::locale(cx))
                 },
             )
             .aria_column_index(c + 1)
@@ -1698,10 +1731,10 @@ fn result_table(
     for (r, cells) in rows.iter().enumerate() {
         let cell_id = SharedString::from(format!("{}-td-{ix}-{j}-{r}", rcx.prefix));
         let text_id = SharedString::from(format!("{}-td-text-{ix}-{j}-{r}", rcx.prefix));
-        let mut el = row(r + 1, format!("Row {}", r + 1));
+        let mut el = row(r + 1, result_number(cx, Key::ResultRow, "", r + 1));
         for (c, text) in cells.iter().enumerate() {
             let empty = text.text.trim().is_empty();
-            let empty_label = "None";
+            let empty_label = i18n::t(Key::CommonEmptyValue, cx);
             let cell = div()
                 .id((cell_id.clone(), c))
                 .spoken(
@@ -1709,7 +1742,7 @@ fn result_table(
                     if empty {
                         empty_label.to_owned()
                     } else {
-                        text.spoken()
+                        text.spoken_in(i18n::locale(cx))
                     },
                 )
                 .aria_column_index(c + 1)
@@ -1792,16 +1825,20 @@ impl Render for TemplatesTab {
                     .gap_2()
                     .items_start()
                     .child(
-                        text_line("templates-intro", Role::Label, TEMPLATES_INTRO)
-                            .w_full()
-                            .whitespace_normal()
-                            .text_role(TextRole::Caption)
-                            .text_color(theme.muted_foreground),
+                        text_line(
+                            "templates-intro",
+                            Role::Label,
+                            i18n::t(Key::TemplatesIntro, cx),
+                        )
+                        .w_full()
+                        .whitespace_normal()
+                        .text_role(TextRole::Caption)
+                        .text_color(theme.muted_foreground),
                     )
                     .child(
                         button(
                             "templates-edit",
-                            "Edit templates",
+                            i18n::t(Key::TemplatesEdit, cx),
                             true,
                             cx,
                             |this, _, cx| this.open_settings(SummarySettingsSection::Templates, cx),
@@ -1809,15 +1846,12 @@ impl Render for TemplatesTab {
                         .link(),
                     ),
             );
-        if let Some((text, error)) = &self.notice {
+        if self.link_failed {
+            // Neither the URL nor the browser’s error belongs in this alert.
             el = el.child(kit::status_line(
                 "templates-notice",
-                if *error {
-                    StatusKind::Failed
-                } else {
-                    StatusKind::Done
-                },
-                text.clone(),
+                StatusKind::Failed,
+                i18n::t(Key::TemplatesLinkFailed, cx),
                 cx,
             ));
         }
@@ -1826,14 +1860,14 @@ impl Render for TemplatesTab {
                 return el.child(kit::status_line(
                     "templates-loading",
                     StatusKind::Pending,
-                    "Reading the templates…",
+                    i18n::t(Key::SettingsTemplatesLoading, cx),
                     cx,
                 ));
             }
             Some(Err(e)) => {
                 el = el.child(kit::retry_line(
                     "templates-error",
-                    e.clone(),
+                    list_failure_in(i18n::locale(cx), e),
                     cx,
                     |this, _, cx| this.reload(cx),
                 ));
@@ -1852,12 +1886,12 @@ impl Render for TemplatesTab {
                         .child(text_line(
                             "templates-no-provider",
                             Role::Status,
-                            NO_TEMPLATE_PROVIDER,
+                            i18n::t(Key::TemplatesNoProvider, cx),
                         ))
                         .child(
                             button(
                                 "templates-set-up-provider",
-                                "Set up AI providers",
+                                i18n::t(Key::TemplatesSetup, cx),
                                 true,
                                 cx,
                                 |this, _, cx| {
@@ -1887,7 +1921,7 @@ impl Render for TemplatesTab {
                 el = el.child(kit::status_line(
                     "templates-provider-loading",
                     StatusKind::Pending,
-                    "Listing AI providers…",
+                    i18n::t(Key::FeedbackGenerationLookupProviders, cx),
                     cx,
                 ));
                 false
@@ -2242,7 +2276,7 @@ mod tests {
         assert_eq!(ship.text, "Ship Friday Monday");
         assert_eq!(words(&ship, &ship.struck), ["Friday"]);
         assert!(ship.code.is_empty() && ship.links.is_empty());
-        assert_eq!(ship.spoken(), "Ship Friday (deleted) Monday");
+        assert_eq!(ship.spoken_in(Locale::EnUs), "Ship Friday (deleted) Monday");
 
         let plan = marked(
             "Read the [plan](https://example.com/plan), run `make test`, see [notes](notes.md).",
@@ -2252,7 +2286,7 @@ mod tests {
         assert_eq!(&plan.text[plan.code[0].clone()], "make test");
         assert!(plan.struck.is_empty());
         assert_eq!(
-            plan.spoken(),
+            plan.spoken_in(Locale::EnUs),
             "Read the plan (link), run make test, see notes."
         );
 
@@ -2281,7 +2315,10 @@ mod tests {
         let both = marked("~~[old plan](https://example.com/old)~~ kept");
         assert_eq!(words(&both, &both.struck), ["old plan"]);
         assert_eq!(both.links, [(0..8, "https://example.com/old".to_owned())]);
-        assert_eq!(both.spoken(), "old plan (link) (deleted) kept");
+        assert_eq!(
+            both.spoken_in(Locale::EnUs),
+            "old plan (link) (deleted) kept"
+        );
 
         // Marks in headings, after a task's box and in table cells.
         let blocks = markdown_blocks(
@@ -2296,14 +2333,20 @@ mod tests {
         else {
             panic!("{blocks:?}");
         };
-        assert_eq!(heading.spoken(), "Draft (deleted) Plan");
+        assert_eq!(heading.spoken_in(Locale::EnUs), "Draft (deleted) Plan");
         assert_eq!(items[0].text.text, "[x] Send the agenda");
         assert_eq!(
             items[0].text.links,
             [(13..19, "https://example.com/a".to_owned())]
         );
-        assert_eq!(items[0].text.spoken(), "[x] Send the agenda (link)");
-        assert_eq!(rows[0][0].spoken(), "https://example.com/d (link)");
+        assert_eq!(
+            items[0].text.spoken_in(Locale::EnUs),
+            "[x] Send the agenda (link)"
+        );
+        assert_eq!(
+            rows[0][0].spoken_in(Locale::EnUs),
+            "https://example.com/d (link)"
+        );
     }
 
     /// INS-59: raw HTML comments are hidden, as `TextView` hid them, and
@@ -2397,7 +2440,10 @@ mod tests {
             panic!("one paragraph: {blocks:?}");
         };
         assert_eq!(inline.text, "A bold and slanted both link word");
-        assert_eq!(inline.spoken(), "A bold and slanted both link (link) word");
+        assert_eq!(
+            inline.spoken_in(Locale::EnUs),
+            "A bold and slanted both link (link) word"
+        );
         let (highlights, _) = inline_styles(inline, &colors);
         let bold = Some(FontWeight::SEMIBOLD);
         let italic = Some(FontStyle::Italic);
@@ -2857,9 +2903,9 @@ mod tests {
             window
                 .root::<TemplatesTab>()
                 .flatten()
-                .and_then(|tab| tab.read(cx).notice().cloned())
+                .is_some_and(|tab| tab.read(cx).link_failed)
         });
-        assert_eq!(notice, None, "nothing failed");
+        assert!(!notice, "nothing failed");
     }
 
     /// A link that wraps can be clicked on every row it spans, while it
@@ -3138,8 +3184,7 @@ mod tests {
             "{log}"
         );
 
-        let notice = tab.read_with(&cx, |tab, _| tab.notice().cloned());
-        assert_eq!(notice, Some((LINK_FAILED.to_owned(), true)));
+        assert!(tab.read_with(&cx, |tab, _| tab.link_failed));
         let tree = cx.update(a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("templates-notice")),
@@ -3466,12 +3511,20 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            let restore = tree.find("generate-template-synthetic-gone-restore");
-            assert_eq!(tree.read(restore).1, "Restore previous result");
-        })
-        .unwrap();
+        for (locale, expected) in [
+            (Locale::EnUs, "Restore previous result"),
+            (Locale::PtBr, "Restaurar resultado anterior"),
+            (Locale::FrFr, "Restaurer le résultat précédent"),
+        ] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let restore = tree.find("generate-template-synthetic-gone-restore");
+                assert_eq!(tree.read(restore).1, expected);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui::test]
@@ -3555,6 +3608,21 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(row_label(cx), "Synthetic retro, Generating");
+        for (locale, expected) in [
+            (Locale::EnUs, "Cancel"),
+            (Locale::PtBr, "Cancelar"),
+            (Locale::FrFr, "Annuler"),
+        ] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let cancel = tree.find("generate-template-synthetic-retro-cancel");
+                assert_eq!(tree.read(cancel).1, expected);
+            })
+            .unwrap();
+            assert!(ticking(cx), "still following the same generation");
+        }
         window
             .update(cx, |tab, _, cx| tab.set_visible(false, cx))
             .unwrap();

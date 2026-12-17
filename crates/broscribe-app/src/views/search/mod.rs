@@ -15,9 +15,11 @@ use gpui::{
     ListState, Subscription, Task, Window,
 };
 
+use crate::i18n::Key;
 use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
-use read::{Batch, Cursors, MatchMode, Moment, Read, ReadError};
+use crate::views::library::pages::SearchCause;
+use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, Read, ReadError};
 
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(250);
 const PAGE_AHEAD: usize = 20;
@@ -47,7 +49,7 @@ enum ResultKey {
 #[derive(Clone)]
 enum Row {
     Heading(Section, usize),
-    MeetingGroup(&'static str),
+    MeetingGroup(Key),
     MomentGroup(usize),
     Result(ResultKey),
 }
@@ -102,7 +104,7 @@ impl Results {
         if meetings != 0 {
             rows.push(Row::Heading(Section::Meetings, meetings));
             if !self.meetings.is_empty() {
-                rows.push(Row::MeetingGroup("Title, people or tags"));
+                rows.push(Row::MeetingGroup(Key::LibraryListMetadataMatches));
                 rows.extend(
                     self.meetings
                         .iter()
@@ -110,7 +112,7 @@ impl Results {
                 );
             }
             if !transcript_only.is_empty() {
-                rows.push(Row::MeetingGroup("In what was said"));
+                rows.push(Row::MeetingGroup(Key::SearchInSpeech));
                 rows.extend(
                     transcript_only
                         .into_iter()
@@ -188,8 +190,8 @@ pub(crate) struct SearchView {
     results: Results,
     rows: Vec<Row>,
     mode: Option<MatchMode>,
-    error: Option<(Load, String)>,
-    transcript_error: Option<String>,
+    error: Option<(Load, IndexFailure)>,
+    transcript_error: Option<SearchCause>,
     cursors: Cursors,
     depth: usize,
     running: Option<Running>,

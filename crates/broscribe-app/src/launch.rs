@@ -522,8 +522,10 @@ pub enum AgentStartStatus {
         agent_protocol: Option<u32>,
     },
     DidNotConnect,
-    /// Why it failed, as a sentence ([`CliError::user_text`]).
-    Failed(String),
+    /// Keep the command result until display so language changes reach the cause.
+    Failed(CliError),
+    /// Setup already supplies safe, localized guidance for its service probe.
+    SetupFailed(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -545,10 +547,10 @@ impl AgentRecovery {
             Self::Retry => i18n::t_menu_in(locale, MenuKey::AgentRecoveryRetry, mac_menu),
         }
     }
+}
 
-    pub(crate) fn label(self, mac_menu: bool) -> &'static str {
-        self.label_in(Locale::EnUs, mac_menu)
-    }
+fn start_failure_in(locale: Locale, cause: &str) -> String {
+    crate::jobs::failure_text(i18n::t_in(locale, Key::AgentStatusFailedPrefix), cause, "")
 }
 
 impl AgentStartStatus {
@@ -557,7 +559,9 @@ impl AgentStartStatus {
             return None;
         }
         Some(match status {
-            Self::Starting | Self::WaitingForAgent | Self::Failed(_) => status.clone(),
+            Self::Starting | Self::WaitingForAgent | Self::Failed(_) | Self::SetupFailed(_) => {
+                status.clone()
+            }
             _ if daemon.incompatible_agent.is_some() => Self::Outdated {
                 agent_protocol: daemon.incompatible_agent.flatten(),
             },
@@ -573,7 +577,7 @@ impl AgentStartStatus {
             Self::NotInstalled => AgentRecovery::Setup,
             Self::NeedsApproval => AgentRecovery::LoginItems,
             Self::Outdated { .. } => AgentRecovery::Reinstall,
-            Self::DidNotConnect | Self::Failed(_) => AgentRecovery::Retry,
+            Self::DidNotConnect | Self::Failed(_) | Self::SetupFailed(_) => AgentRecovery::Retry,
         })
     }
 
@@ -586,7 +590,7 @@ impl AgentStartStatus {
                 agent_protocol.map_or_else(|| "Unknown".into(), |version| version.to_string())
             ),
             Self::DidNotConnect => "Agent connection timed out after 20 seconds.".to_owned(),
-            Self::Failed(_) => "Agent startup failed.".to_owned(),
+            Self::Failed(_) | Self::SetupFailed(_) => "Agent startup failed.".to_owned(),
             _ => return None,
         };
         Some(format!("BroScribe {app} (protocol {protocol})\n{detail}"))
@@ -604,13 +608,10 @@ impl AgentStartStatus {
             Self::NeedsApproval => Key::AgentStatusNeedsApproval,
             Self::Outdated { .. } => Key::AgentStatusOutdated,
             Self::DidNotConnect => Key::AgentStatusDidNotConnect,
-            Self::Failed(cause) => {
-                return Some(crate::jobs::failure_text(
-                    i18n::t_in(locale, Key::AgentStatusFailedPrefix),
-                    cause,
-                    "",
-                ));
+            Self::Failed(error) => {
+                return Some(start_failure_in(locale, &error.user_text_in(locale)));
             }
+            Self::SetupFailed(cause) => return Some(start_failure_in(locale, cause)),
         };
         Some(i18n::t_in(locale, key).to_owned())
     }
@@ -622,7 +623,10 @@ impl AgentStartStatus {
 
     /// A failure (`Alert`) rather than progress (`Status`).
     pub fn is_failure(&self) -> bool {
-        matches!(self, Self::DidNotConnect | Self::Failed(_))
+        matches!(
+            self,
+            Self::DidNotConnect | Self::Failed(_) | Self::SetupFailed(_)
+        )
     }
 
     /// Whether the control must ignore another click.
@@ -796,7 +800,7 @@ impl AgentStarter {
                             )
                         });
                         if let Err(error) = child.await {
-                            return AgentStartStatus::Failed(error.user_text());
+                            return AgentStartStatus::Failed(error);
                         }
                     }
                     let child = cx.update(|cx| {
@@ -862,7 +866,7 @@ impl AgentStarter {
 fn start_outcome(result: std::result::Result<Value, CliError>) -> AgentStartStatus {
     match result {
         // `CliRunner` logged it with its code.
-        Err(error) => AgentStartStatus::Failed(error.user_text()),
+        Err(error) => AgentStartStatus::Failed(error),
         Ok(reply) if reply["installed"].as_bool() == Some(false) => AgentStartStatus::NotInstalled,
         Ok(_) => AgentStartStatus::WaitingForAgent,
     }
@@ -937,6 +941,15 @@ mod tests {
             assert_eq!(state.message().as_deref(), Some(message));
             assert_eq!(state.recovery(), recovery);
             assert_eq!(state.copy_details().is_some(), details);
+        }
+        let failed = start_outcome(Err(CliError::new("spawn", "/synthetic/private path")));
+        let details = failed.copy_details().unwrap();
+        assert!(details.ends_with("Agent startup failed."));
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let message = failed.message_in(locale).unwrap();
+            assert!(message.contains(i18n::t_in(locale, Key::FeedbackCauseToolFailed)));
+            assert!(!message.contains("private"));
+            assert_eq!(failed.copy_details().as_deref(), Some(details.as_str()));
         }
     }
 

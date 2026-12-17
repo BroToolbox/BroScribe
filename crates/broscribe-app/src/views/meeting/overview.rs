@@ -1049,7 +1049,10 @@ mod tests {
         let mut enrichment = result();
         enrichment.stale = false;
         enrichment.instructions = None;
-        let expected = crate::ui::format::local_date_time(&enrichment.created_at);
+        let expected = crate::ui::format::local_date_time_in(
+            crate::i18n::Locale::EnUs,
+            &enrichment.created_at,
+        );
         lib.write(|tx| {
             let mut meeting = lib.load_meeting(&fixture.meeting)?;
             meeting.enrichment = Some(enrichment);
@@ -1301,7 +1304,10 @@ mod tests {
         assert!(tree.find("about-summary") < tree.find("summary-h-0-0"));
         assert_eq!(
             tree.read(tree.find("summary-ai-note")),
-            ("Label", crate::views::generate::AI_RESULT_NOTE)
+            (
+                "Label",
+                crate::i18n::t_in(crate::i18n::Locale::EnUs, crate::i18n::Key::ResultNote)
+            )
         );
         assert_eq!(tree.all("summary-stale").len(), 1);
         assert!(tree.find("summary-stale") < tree.find("summary-h-0-0"));

@@ -32,7 +32,7 @@ use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::views::settings::render::{settings_card, settings_card_row};
 use crate::views::settings::{args, muted, reload_config};
-use crate::views::template_catalog::list_templates;
+use crate::views::template_catalog::{list_failure_in, list_templates};
 
 /// `{"name","description","body"[,"baseline"]}`: what `templates new | edit
 /// <id> --stdin` reads. `baseline` (edit only) is the definition the editor
@@ -194,7 +194,7 @@ enum SaveOutcome {
 
 pub struct TemplatesSettings {
     state: Entity<AppState>,
-    templates: Option<std::result::Result<Vec<Template>, String>>,
+    templates: Option<broscribe_core::Result<Vec<Template>>>,
     /// Bumped by every list; an older list's late answer is dropped.
     load_generation: u64,
     editor: Option<Editor>,
@@ -256,7 +256,7 @@ impl TemplatesSettings {
     }
 
     #[cfg(test)]
-    pub(crate) fn templates(&self) -> Option<&std::result::Result<Vec<Template>, String>> {
+    pub(crate) fn templates(&self) -> Option<&broscribe_core::Result<Vec<Template>>> {
         self.templates.as_ref()
     }
 
@@ -1433,7 +1433,7 @@ impl Render for TemplatesSettings {
             Some(Err(e)) => {
                 return el.child(kit::retry_line(
                     "templates-settings-error",
-                    e.clone(),
+                    list_failure_in(locale, e),
                     cx,
                     |this, _, cx| this.load(cx),
                 ));
@@ -2340,12 +2340,11 @@ mod tests {
             (Role::Status, "Reading the templates…")
         );
         let unreadable = named(cx, &|t| {
-            t.templates = Some(Err("synthetic read failure".into()))
+            t.templates = Some(Err(Error::Internal("synthetic read failure".into())))
         });
-        assert_eq!(
-            node(&unreadable, "templates-settings-error"),
-            (Role::Alert, "synthetic read failure")
-        );
+        let (role, words) = node(&unreadable, "templates-settings-error");
+        assert_eq!(role, Role::Alert);
+        assert!(words.starts_with("Couldn't load the templates."));
     }
 
     /// The body typed into the open editor.

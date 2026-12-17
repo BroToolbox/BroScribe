@@ -1,15 +1,20 @@
 //! Shared template definition reads for Meeting and Settings.
 
-use crate::jobs::{core_user_text, failure_text};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::{core_user_text_in, failure_text};
 use broscribe_core::templates::{self, Template};
 
-pub(super) fn list_templates(
-    data_dir: &std::path::Path,
-) -> std::result::Result<Vec<Template>, String> {
-    templates::list(data_dir).map_err(|e| {
-        tracing::warn!(code = e.code(), "reading the templates");
-        failure_text("Couldn't load the templates.", &core_user_text(&e), "")
-    })
+pub(super) fn list_templates(data_dir: &std::path::Path) -> broscribe_core::Result<Vec<Template>> {
+    templates::list(data_dir)
+        .inspect_err(|e| tracing::warn!(code = e.code(), "reading the templates"))
+}
+
+pub(super) fn list_failure_in(locale: Locale, error: &broscribe_core::Error) -> String {
+    failure_text(
+        i18n::t_in(locale, Key::TemplatesLoadFailed),
+        &core_user_text_in(locale, error),
+        "",
+    )
 }
 
 #[cfg(test)]

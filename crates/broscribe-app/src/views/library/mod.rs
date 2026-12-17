@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
-use crate::ui::format::{count, date_heading_in, full_month, integer_in};
+use crate::ui::format::{date_heading_in, full_month, integer_in, month_day_year};
 use crate::ui::kit::{DateField, DateFieldEvent};
 use crate::ui::select::OptionItem;
 use crate::views::activity::{PendingPhase, PendingRecordingRow, pending_recordings};
@@ -43,7 +43,7 @@ use gpui::{
     Task, Window, actions, point, px,
 };
 
-use crate::jobs::{ChildKind, failure_text, sentence};
+use crate::jobs::{ChildKind, CliError, failure_text, sentence};
 use crate::state::{AppState, Route};
 use crate::ui::kit;
 use crate::views::import_sheet::{ImportRuns, pick_import_paths};
@@ -61,21 +61,14 @@ actions!(
 
 /// `PathPromptOptions` for choosing recording files ("Import recordings…").
 pub fn import_recordings_options() -> PathPromptOptions {
-    PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: true,
-        prompt: Some("Import".into()),
-    }
+    import_main_options(false)
 }
 
 /// `PathPromptOptions` for choosing folders ("Import folder…").
 pub fn import_folder_options() -> PathPromptOptions {
     PathPromptOptions {
         files: false,
-        directories: true,
-        multiple: true,
-        prompt: Some("Import".into()),
+        ..import_main_options(true)
     }
 }
 
@@ -86,40 +79,30 @@ pub fn import_main_options(can_select_mixed: bool) -> PathPromptOptions {
         files: true,
         directories: can_select_mixed,
         multiple: true,
-        prompt: Some("Import".into()),
+        // Window callers supply the action in the active locale when opening.
+        prompt: Some(i18n::t_in(Locale::EnUs, Key::ShortcutsGroupImport).into()),
     }
 }
 
-/// The Attention line beside meetings listed without (all of) their
-/// transcript matches (LIB-61), in the pattern "Couldn't <do X>. <Cause>.
-/// <Next step>." (WRT-04): `cause` is [`crate::jobs::CliError::user_text`],
-/// never a code; a blank one reads "The search tool didn't answer.".
-/// `retry_more`: it failed during Load more, so the meetings read before
-/// stay listed; otherwise only title, people and tag matches are.
-pub fn transcript_error_message(cause: &str, retry_more: bool) -> String {
+/// A failed transcript page leaves earlier matches in place. A failed
+/// first read still has metadata results, so say which fields were searched.
+fn transcript_error_message(locale: Locale, cause: &str, retry_more: bool) -> String {
     let mut cause = sentence(cause);
     if cause.is_empty() {
-        cause = "The search tool didn't answer.".to_owned();
+        cause = i18n::t_in(locale, Key::LibrarySearchUnanswered).to_owned();
     }
     if retry_more {
-        failure_text("Couldn't load more transcript matches.", &cause, "")
+        failure_text(
+            i18n::t_in(locale, Key::LibrarySearchMoreTranscripts),
+            &cause,
+            "",
+        )
     } else {
         failure_text(
-            "Couldn't search transcripts.",
+            i18n::t_in(locale, Key::LibrarySearchTranscripts),
             &cause,
-            "Showing matches in titles, people and tags.",
+            i18n::t_in(locale, Key::LibrarySearchMetadata),
         )
-    }
-}
-
-/// What the list says when nothing is listed for the filters. While the
-/// transcripts couldn't be searched, only the title, people and tag
-/// matches are known to be none.
-pub fn no_match_message(transcripts_unknown: bool) -> &'static str {
-    if transcripts_unknown {
-        "No titles, people or tags match."
-    } else {
-        "No meetings match these filters."
     }
 }
 
@@ -197,10 +180,11 @@ struct WaitingSnapshot {
 impl WaitingSnapshot {
     fn from_state(state: &AppState, cx: &App) -> Self {
         use crate::views::panel::{
-            SaveFailure, is_recovery_placeholder, save_failure, save_failure_text,
+            SaveFailure, is_recovery_placeholder, save_failure, save_failure_text_in,
         };
         use broscribe_ipc::{StoppedRecordingState, recording_words};
 
+        let locale = i18n::locale(cx);
         let mut rows = pending_recordings(state, cx);
         let feed = state.activity().read(cx);
         let feed_has_daemon = feed.daemon_activity().is_some();
@@ -253,11 +237,11 @@ impl WaitingSnapshot {
                     Some(SaveFailure::Repair) => PendingPhase::Failed {
                         retryable: false,
                         save_failed: true,
-                        cause: Some(save_failure_text(SaveFailure::Repair, error)),
+                        cause: Some(save_failure_text_in(SaveFailure::Repair, error, locale)),
                         missing_model_id: None,
                     },
                     Some(failure @ SaveFailure::Automatic { .. }) => PendingPhase::Retrying {
-                        cause: Some(save_failure_text(failure, error)),
+                        cause: Some(save_failure_text_in(failure, error, locale)),
                         conflict_paths: conflict_paths.clone(),
                     },
                     Some(SaveFailure::Manual) => {
@@ -277,7 +261,7 @@ impl WaitingSnapshot {
                             save_failed: conflict_paths.is_some()
                                 || broscribe_core::activity::final_save_recovery(error).is_some()
                                 || recording_words::recording_save_conflict(error).is_some(),
-                            cause: Some(save_failure_text(SaveFailure::Manual, error)),
+                            cause: Some(save_failure_text_in(SaveFailure::Manual, error, locale)),
                             missing_model_id: error
                                 .and_then(broscribe_core::activity::model_missing_id)
                                 .map(str::to_owned),
@@ -308,7 +292,7 @@ impl WaitingSnapshot {
                 };
                 rows.push(PendingRecordingRow {
                     session_id: stopped.session_id.clone(),
-                    title: recording_words::meeting_title(stopped.title.as_deref()).to_owned(),
+                    title: meeting_title(stopped.title.as_deref(), locale).to_owned(),
                     phase,
                     display_time: Some(stopped.stopped_at.fixed_offset()),
                     stop_reason: stopped.stop_reason.clone(),
@@ -328,12 +312,19 @@ impl WaitingSnapshot {
 
 /// Whether a waiting row carries an interrupted-stop warning (`LIB-F09`) that
 /// must remain visible even while filters are active.
-pub(super) fn waiting_stop_warning(row: &PendingRecordingRow) -> Option<&'static str> {
+pub(super) fn waiting_stop_warning(row: &PendingRecordingRow) -> Option<Key> {
     if matches!(row.phase, PendingPhase::Discarding { .. }) {
         return None;
     }
     let reason = broscribe_ipc::recording_words::interrupted_stop(row.stop_reason.as_deref())?;
-    (reason != "start_failed").then(|| broscribe_ipc::recording_words::stop_reason_text(reason))
+    Some(match reason {
+        "start_failed" => return None,
+        "disk_low" => Key::LibraryWaitingDiskLow,
+        "disk_check_failed" => Key::LibraryWaitingDiskCheck,
+        "capture_device_unavailable" => Key::LibraryWaitingDevice,
+        "journal_error" => Key::LibraryWaitingWrite,
+        _ => Key::LibraryWaitingUnexpected,
+    })
 }
 
 /// The filters next to the search box.
@@ -360,12 +351,24 @@ pub enum DateFilter {
 }
 
 impl DateFilter {
-    const PRESETS: [(Self, &str, &str); 4] = [
-        (Self::Today, "today", "Today"),
-        (Self::Week, "week", "Last 7 days"),
-        (Self::Month, "month", "Last 30 days"),
-        (Self::Year, "year", "This year"),
+    const PRESETS: [(Self, &str, Key); 4] = [
+        (Self::Today, "today", Key::FormatToday),
+        (Self::Week, "week", Key::ActionsLastWeek),
+        (Self::Month, "month", Key::ActionsLastMonth),
+        (Self::Year, "year", Key::LibraryFilterYear),
     ];
+
+    fn presets(locale: Locale) -> impl Fn(NaiveDate) -> Vec<(SharedString, NaiveDate, NaiveDate)> {
+        move |today| {
+            Self::PRESETS
+                .iter()
+                .map(|(date, _, key)| {
+                    let (start, end) = date.dates(today);
+                    (i18n::t_in(locale, *key).into(), start, end)
+                })
+                .collect()
+        }
+    }
 
     fn dates(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
         let start = match self {
@@ -378,19 +381,20 @@ impl DateFilter {
         (start, today)
     }
 
-    fn display(self) -> String {
+    fn display(self, locale: Locale) -> String {
         match self {
             Self::Custom(start, end) => format!(
                 "{} – {}",
-                start.format("%-d %b %Y"),
-                end.format("%-d %b %Y")
+                month_day_year(locale, start),
+                month_day_year(locale, end)
             ),
-            _ => Self::PRESETS
-                .iter()
-                .find(|(value, _, _)| *value == self)
-                .unwrap()
-                .2
-                .to_owned(),
+            _ => {
+                let (_, _, key) = Self::PRESETS
+                    .iter()
+                    .find(|(value, _, _)| *value == self)
+                    .unwrap();
+                i18n::t_in(locale, *key).to_owned()
+            }
         }
     }
 
@@ -508,13 +512,42 @@ pub(crate) fn snippet_position(speaker: &str, start: f64) -> String {
     }
 }
 
-pub(crate) fn spoken_snippet(speaker: &str, start: f64, snippet: &str) -> String {
-    let time = crate::ui::format::spoken_position(start);
+/// Search returns a distinct display label for synthesized numbered voices
+/// and for names with control characters. Keep real names (including names
+/// that look like voice labels) and the empty speaker of non-meeting audio.
+pub(crate) fn search_speaker_in(
+    locale: Locale,
+    id: Option<broscribe_core::SpeakerId>,
+    raw: &str,
+    display: Option<&str>,
+) -> String {
+    use broscribe_core::render::{NameStyle, display_speaker_label, voice_label};
+    let plain = NameStyle::Plain.apply(raw);
+    if let (Some(id), Some(display)) = (id, display)
+        && display != plain
+    {
+        let voice = crate::ui::format::voice_label_in(locale, id);
+        if display == voice_label(id.number()) {
+            return voice;
+        }
+        if display == display_speaker_label(raw, Some(id), NameStyle::Plain) {
+            return i18n::fmt_in(locale, Key::MeetingVoiceMic, &[("voice", &voice)]);
+        }
+    }
+    display.map_or(plain, |name| NameStyle::Plain.apply(name))
+}
+
+pub(crate) fn spoken_snippet(locale: Locale, speaker: &str, start: f64, snippet: &str) -> String {
+    let time = crate::ui::format::spoken_position_in(locale, start);
     let text = plain_snippet(snippet);
     if speaker.is_empty() {
         format!("{time}, {text}")
     } else {
-        format!("{speaker} at {time}, {text}")
+        i18n::fmt_in(
+            locale,
+            Key::LibraryRowSnippet,
+            &[("speaker", speaker), ("time", &time), ("text", &text)],
+        )
     }
 }
 
@@ -626,9 +659,13 @@ pub fn meeting_row(rows: &[LibraryRow], hits: &[MeetingHit], id: &MeetingId) -> 
     })
 }
 
-/// Search failure wording shared by the alert and its tests.
+fn search_failure_in(locale: Locale, cause: &str) -> String {
+    failure_text(i18n::t_in(locale, Key::LibrarySearchFailed), cause, "")
+}
+
+#[cfg(test)]
 pub fn search_failure(cause: &str) -> String {
-    failure_text("Couldn't search the library.", cause, "")
+    search_failure_in(Locale::EnUs, cause)
 }
 
 /// The status line above the list: how many meetings are listed, whether
@@ -667,7 +704,7 @@ struct FilterChoices {
     apps: Vec<String>,
     app_names: BTreeMap<String, String>,
     people: Vec<OptionItem>,
-    tags: Vec<OptionItem>,
+    tags: Vec<(String, u32)>,
 }
 
 impl FilterChoices {
@@ -692,22 +729,23 @@ impl FilterChoices {
                     .search_terms(person.aliases.into_iter().chain(person.emails))
             })
             .collect();
-        let tags = index
-            .meeting_tags()?
-            .into_iter()
-            .map(|(tag, n)| {
-                OptionItem::new(
-                    tag.clone(),
-                    format!("{tag}, {}", count(n as u64, "meeting", "meetings")),
-                )
-            })
-            .collect();
         Ok(Self {
             apps: index.meeting_apps()?,
             app_names,
             people,
-            tags,
+            tags: index.meeting_tags()?,
         })
+    }
+
+    fn tag_options(&self, locale: Locale) -> Vec<OptionItem> {
+        self.tags
+            .iter()
+            .map(|(tag, count)| {
+                let meetings =
+                    i18n::plural_in(locale, PluralKey::LibraryListMeetingCount, (*count).into());
+                OptionItem::new(tag.clone(), format!("{tag}, {meetings}"))
+            })
+            .collect()
     }
 
     fn app_name(&self, id: &str) -> String {
@@ -748,7 +786,7 @@ pub struct LibraryView {
     daemon_connected: bool,
     row_menu: Option<kit::RowPopup>,
     row_menu_lookup: Option<Task<()>>,
-    index_repair: Option<(kit::StatusKind, String)>,
+    index_repair: Option<IndexRepair>,
     shown: Option<Shown>,
     seen_revisions: Option<(u64, u64, u64)>,
     /// The selected row and the meeting it shows (kept across refreshes).
@@ -773,12 +811,42 @@ pub struct LibraryView {
     runs: Entity<ImportRuns>,
     import_details: bool,
     import_focus: FocusHandle,
-    transcription_block: Option<String>,
+    missing_models: Option<(usize, u64)>,
     model_check_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<LibraryEvent> for LibraryView {}
+
+enum IndexRepair {
+    Pending,
+    Done,
+    Failed(CliError),
+}
+
+impl IndexRepair {
+    fn status(&self, locale: Locale) -> (kit::StatusKind, String) {
+        let words = |key| i18n::t_in(locale, key);
+        match self {
+            Self::Pending => (
+                kit::StatusKind::Pending,
+                words(Key::LibraryIndexRebuilding).into(),
+            ),
+            Self::Done => (
+                kit::StatusKind::Done,
+                words(Key::LibraryIndexRebuilt).into(),
+            ),
+            Self::Failed(error) => (
+                kit::StatusKind::Failed,
+                failure_text(
+                    words(Key::LibraryIndexFailed),
+                    &error.user_text_in(locale),
+                    "",
+                ),
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IndexBannerState {
@@ -845,22 +913,15 @@ impl LibraryView {
                 .default_value(current.text.clone().unwrap_or_default())
         });
         let date_picker = cx.new(|cx| {
+            let locale = i18n::locale(cx);
             DateField::range(
                 "library-date-range",
-                "Custom date range",
-                "Choose dates",
+                i18n::t_in(locale, Key::LibraryFilterRange),
+                i18n::t_in(locale, Key::LibraryFilterDates),
                 window,
                 cx,
             )
-            .presets(|today| {
-                DateFilter::PRESETS
-                    .iter()
-                    .map(|(date, _, label)| {
-                        let (start, end) = date.dates(today);
-                        (SharedString::from(*label), start, end)
-                    })
-                    .collect()
-            })
+            .presets(DateFilter::presets(locale))
         });
         let date = current.since.zip(current.until).and_then(|(since, until)| {
             Some(DateFilter::Custom(
@@ -872,6 +933,20 @@ impl LibraryView {
         let activity = state.read(cx).activity().clone();
         let mut subscriptions = vec![
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                this.date_picker.update(cx, |picker, cx| {
+                    let locale = i18n::locale(cx);
+                    picker.relabel_range(
+                        i18n::t_in(locale, Key::LibraryFilterRange),
+                        i18n::t_in(locale, Key::LibraryFilterDates),
+                        DateFilter::presets(locale),
+                        cx,
+                    );
+                });
+                // RowPopup captures labels when opened. Retire a stale menu
+                // and restore focus to the selected meeting.
+                if this.row_menu.is_some() {
+                    this.close_row_menu(window, cx);
+                }
                 this.search_input.update(cx, |input, cx| {
                     input.set_placeholder(i18n::t(Key::LibraryListSearchPlaceholder, cx), window, cx)
                 });
@@ -982,7 +1057,7 @@ impl LibraryView {
             runs,
             import_details: true,
             import_focus: cx.focus_handle(),
-            transcription_block: None,
+            missing_models: None,
             model_check_generation: 0,
             _subscriptions: subscriptions,
         };
@@ -1008,7 +1083,7 @@ impl LibraryView {
     }
 
     fn check_transcription_models(&mut self, cx: &mut Context<Self>) {
-        use super::settings::{parse_models_list, transcription_block};
+        use super::settings::parse_models_list;
         self.model_check_generation += 1;
         let generation = self.model_check_generation;
         let task = self.state.read(cx).run_cli(
@@ -1020,8 +1095,11 @@ impl LibraryView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.model_check_generation == generation {
-                    this.transcription_block = result.ok().and_then(|v| {
-                        transcription_block(&parse_models_list(&v).missing_profile_models())
+                    this.missing_models = result.ok().and_then(|v| {
+                        let models = parse_models_list(&v);
+                        let missing = models.missing_profile_models();
+                        (!missing.is_empty())
+                            .then(|| (missing.len(), missing.iter().map(|row| row.bytes).sum()))
                     });
                     cx.notify();
                 }
@@ -1208,9 +1286,12 @@ impl LibraryView {
         IndexBannerState {
             missing: search.index_missing(),
             needs_repair: search
-                .failure()
+                .error()
                 .is_some_and(|error| error.code == "index_repair"),
-            status: self.index_repair.clone(),
+            status: self
+                .index_repair
+                .as_ref()
+                .map(|repair| repair.status(i18n::locale(cx))),
         }
     }
 
@@ -1442,7 +1523,7 @@ impl LibraryView {
         let (revision, loading, error, transcript_error, more) = (
             search.revision(),
             search.loading(),
-            search.failure(),
+            search.error(),
             search.transcript_error(),
             search.has_more(),
         );
@@ -1988,39 +2069,49 @@ impl LibraryView {
     }
 
     fn filter_values(&self, cx: &gpui::App) -> [Option<String>; 7] {
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
+        let value = |key, text: &str| {
+            i18n::fmt_in(
+                locale,
+                Key::LibraryFilterValue,
+                &[("label", t(key)), ("value", text)],
+            )
+        };
         [
             non_blank(&self.filters.person)
-                .map(|person| format!("Person: {}", self.choices.person_name(&person))),
-            non_blank(&self.filters.tag).map(|tag| format!("Tag: {tag}")),
+                .map(|person| value(Key::LibraryFilterPerson, &self.choices.person_name(&person))),
+            non_blank(&self.filters.tag).map(|tag| value(Key::MeetingHeaderTag, &tag)),
             self.filters
                 .app
                 .as_deref()
-                .map(|app| format!("App: {}", self.choices.app_name(app))),
-            self.filters.source.map(|source| match source {
-                Source::Recording => "Source: Recorded".into(),
-                Source::Import => "Source: Imported".into(),
+                .map(|app| value(Key::LibraryFilterApp, &self.choices.app_name(app))),
+            self.filters.source.map(|source| {
+                value(
+                    Key::MeetingSource,
+                    t(match source {
+                        Source::Recording => Key::MeetingRecorded,
+                        Source::Import => Key::MeetingImported,
+                    }),
+                )
             }),
             self.filters
                 .date
-                .map(|date| format!("Date: {}", date.display())),
+                .map(|date| value(Key::ImportDate, &date.display(locale))),
             self.filters.needs_names.map(|active| {
-                if active {
-                    "Needs names"
+                t(if active {
+                    Key::LibraryFilterNeedsNames
                 } else {
-                    "No names needed"
-                }
+                    Key::LibraryFilterNamed
+                })
                 .into()
             }),
             self.filters.has_summary.map(|active| {
-                use crate::i18n::{self, Key};
-                i18n::t(
-                    if active {
-                        Key::LibraryHasSummary
-                    } else {
-                        Key::LibraryNoSummary
-                    },
-                    cx,
-                )
+                t(if active {
+                    Key::LibraryHasSummary
+                } else {
+                    Key::LibraryNoSummary
+                })
                 .into()
             }),
         ]
@@ -2052,14 +2143,10 @@ impl LibraryView {
     }
 
     fn repair_index(&mut self, cx: &mut Context<Self>) {
-        if self
-            .index_repair
-            .as_ref()
-            .is_some_and(|(kind, _)| *kind == kit::StatusKind::Pending)
-        {
+        if matches!(self.index_repair, Some(IndexRepair::Pending)) {
             return;
         }
-        self.index_repair = Some((kit::StatusKind::Pending, "Rebuilding the index…".into()));
+        self.index_repair = Some(IndexRepair::Pending);
         cx.notify();
         let task = self.state.read(cx).run_cli(
             ["library", "repair", "--only", "index", "--yes"]
@@ -2075,12 +2162,9 @@ impl LibraryView {
                 view.index_repair = Some(match result {
                     Ok(_) => {
                         view.state.update(cx, |state, cx| state.refresh_all(cx));
-                        (kit::StatusKind::Done, "Index rebuilt".into())
+                        IndexRepair::Done
                     }
-                    Err(error) => (
-                        kit::StatusKind::Failed,
-                        failure_text("Couldn't rebuild the index.", &error.user_text(), ""),
-                    ),
+                    Err(error) => IndexRepair::Failed(error),
                 });
                 cx.notify();
             });
@@ -2216,6 +2300,13 @@ mod tests {
         assert_eq!(DateFilter::Week.dates(today).0.day(), 17);
         assert_eq!(DateFilter::Month.dates(today).0.day(), 25);
         assert_eq!(DateFilter::Year.dates(today).0.ordinal(), 1);
+        let range = DateFilter::Custom(today, today.succ_opt().unwrap());
+        assert_eq!(range.display(Locale::EnUs), "Nov 23, 2026 – Nov 24, 2026");
+        assert_eq!(
+            range.display(Locale::PtBr),
+            "23 de nov. de 2026 – 24 de nov. de 2026"
+        );
+        assert_eq!(range.display(Locale::FrFr), "23 nov. 2026 – 24 nov. 2026");
         let (since, until) = DateFilter::Custom(today, today).bounds(today);
         assert_eq!(since.unwrap().with_timezone(&Local).date_naive(), today);
         assert_eq!(
@@ -2267,7 +2358,10 @@ mod tests {
                 assert!(person.matches("evora tavi"));
                 assert!(person.matches("example.invalid"));
                 assert_eq!(person.value, person_id.as_str());
-                assert_eq!(view.choices.tags[0].label.as_ref(), "synthetic, 1 meeting");
+                assert_eq!(
+                    view.choices.tag_options(i18n::locale(cx))[0].label.as_ref(),
+                    "synthetic, 1 meeting"
+                );
                 view.filters.person = person_id.to_string();
                 view.filters.tag = "synthetic".into();
                 view.filters.date = Some(DateFilter::Today);
@@ -2331,6 +2425,39 @@ mod tests {
             }
         });
         visual.simulate_keystrokes("escape");
+        let generation = state.read_with(&visual, |s, _| s.search().generation());
+        for (locale, person, date, tag) in [
+            (
+                Locale::PtBr,
+                "Remover filtro Pessoa: Évora Sample",
+                "Data: Hoje",
+                "synthetic, 1 reunião",
+            ),
+            (
+                Locale::FrFr,
+                "Supprimer le filtre Personne : Évora Sample",
+                "Date : Aujourd’hui",
+                "synthetic, 1 réunion",
+            ),
+        ] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("library-filter-token-0")).1, person);
+                assert!(
+                    tree.read(tree.find("library-filter-token-4"))
+                        .1
+                        .ends_with(date)
+                );
+                assert_eq!(
+                    view.read(cx).choices.tag_options(locale)[0].label.as_ref(),
+                    tag
+                );
+                assert_eq!(state.read(cx).search().generation(), generation);
+            });
+        }
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         visual.refresh().unwrap();
         let remove = visual.debug_bounds("library-filter-token-0").unwrap();
         visual.simulate_click(remove.center(), gpui::Modifiers::none());
@@ -3136,25 +3263,43 @@ mod tests {
     }
 
     #[test]
+    fn only_generated_speaker_labels_follow_the_locale() {
+        let id = Some(broscribe_core::SpeakerId::new(2).unwrap());
+        assert_eq!(
+            search_speaker_in(Locale::PtBr, id, "Speaker 2", Some("Voice 2")),
+            "Voz 2"
+        );
+        assert_eq!(
+            search_speaker_in(Locale::FrFr, id, "Unknown (mic)", Some("Voice 2 (mic)")),
+            "Voix 2 (micro)"
+        );
+        for name in ["Speaker 2", "Voice 2", "Unknown (mic)", ""] {
+            assert_eq!(search_speaker_in(Locale::FrFr, id, name, None), name);
+        }
+        assert_eq!(
+            search_speaker_in(Locale::FrFr, id, "Voice\n2", Some("Voice 2")),
+            "Voice 2"
+        );
+    }
+
+    #[test]
     fn transcript_error_lines_capitalise_the_cause_and_never_show_a_code() {
         assert_eq!(
-            transcript_error_message("index is busy.", false),
+            transcript_error_message(Locale::EnUs, "index is busy.", false),
             "Couldn't search transcripts. Index is busy. Showing matches in titles, people and tags."
         );
         assert_eq!(
-            transcript_error_message("  ", false),
+            transcript_error_message(Locale::EnUs, "  ", false),
             "Couldn't search transcripts. The search tool didn't answer. Showing matches in titles, people and tags."
         );
         assert_eq!(
-            transcript_error_message("index is busy", true),
+            transcript_error_message(Locale::EnUs, "index is busy", true),
             "Couldn't load more transcript matches. Index is busy."
         );
         assert_eq!(
-            transcript_error_message("", true),
+            transcript_error_message(Locale::EnUs, "", true),
             "Couldn't load more transcript matches. The search tool didn't answer."
         );
-        assert_eq!(no_match_message(false), "No meetings match these filters.");
-        assert_eq!(no_match_message(true), "No titles, people or tags match.");
     }
 
     /// In a short Meetings window, the page scrolls to the imports box and
@@ -3870,10 +4015,10 @@ mod tests {
             );
             assert!(lib.load_meeting(&ids[0]).is_ok());
             view.update(cx, |view, cx| view.repair_index(cx));
-            assert_eq!(
-                view.read(cx).index_repair.as_ref().unwrap().0,
-                kit::StatusKind::Pending
-            );
+            assert!(matches!(
+                view.read(cx).index_repair,
+                Some(IndexRepair::Pending)
+            ));
         });
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -3883,6 +4028,21 @@ mod tests {
                     .1
                     .starts_with("Couldn't rebuild the index.")
             );
+            i18n::apply_locale(Locale::FrFr, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("library-index-repair")).1,
+                "Reconstruire l’index"
+            );
+            let status = tree.read(tree.find("library-index-status")).1;
+            assert!(
+                status.starts_with("Impossible de reconstruire l’index."),
+                "{status}"
+            );
+            assert!(!status.contains("no-such-cli"));
         });
     }
 
@@ -3890,15 +4050,18 @@ mod tests {
     fn grouped_search_keeps_speaker_position_and_exact_segment(cx: &mut gpui::TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
 
-        let (_dir, _lib, state, window, view, ids) =
-            setup_library_test_with_fake_cli(cx, &["Zephyr review", "Synthetic orbit"], |ids| {
+        let (_dir, _lib, state, window, view, ids) = setup_library_test_with_fake_cli(
+            cx,
+            &["Zephyr review", "Synthetic orbit"],
+            |ids| {
                 let result = serde_json::json!({"results": [{
                     "meeting_id": ids[1], "snippet": "The **zephyr** draft",
-                    "speaker_name": "Unknown (mic)", "speaker_display_name": "Voice 2 (mic)",
+                    "speaker_id": "S2", "speaker_name": "Unknown (mic)", "speaker_display_name": "Voice 2 (mic)",
                     "start": 763, "segment_id": 12
                 }]});
                 move |_, _| crate::test_support::cli_result_json(result.clone())
-            });
+            },
+        );
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         type_search(&mut visual, window, &view, "zephyr");
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -3925,6 +4088,15 @@ mod tests {
                 "match in transcript: Voice 2 (mic) at 12 minutes 43 seconds, The zephyr draft"
             ));
             view.update(cx, |view, cx| view.focus_list(window, cx));
+            i18n::apply_locale(Locale::FrFr, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.read(tree.find("library-meeting-1")).1.contains("Résultat dans le titre"));
+            assert!(tree.read(tree.find("library-meeting-3")).1.contains(
+                "résultat dans la transcription : Voix 2 (micro) à 12 minutes 43 secondes, The zephyr draft"
+            ));
         });
         visual.simulate_keystrokes("end space");
         assert!(
@@ -3933,6 +4105,7 @@ mod tests {
         }) if id == &ids[1])
         );
 
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         type_search(&mut visual, window, &view, "saturn");
         view.update(&mut visual, |view, cx| {
             view.set_app_filter(Some("zoom".into()), cx)

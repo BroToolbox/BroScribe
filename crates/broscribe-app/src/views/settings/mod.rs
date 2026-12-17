@@ -1521,7 +1521,7 @@ pub struct SettingsView {
     uninstall: uninstall::RemovalDialog,
     uninstall_focus: FocusHandle,
     about_reader: Arc<dyn PlatformAboutReader>,
-    about_facts: Option<std::result::Result<broscribe_platform::about::AboutFacts, String>>,
+    about_facts: Option<broscribe_core::Result<broscribe_platform::about::AboutFacts>>,
     about_generation: u64,
     about_licence_counts_open: bool,
     about_licences_focus: FocusHandle,
@@ -3014,8 +3014,7 @@ impl SettingsView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.about_generation == generation {
-                    this.about_facts =
-                        Some(result.map_err(|e| core_user_text_in(i18n::locale(cx), &e)));
+                    this.about_facts = Some(result);
                     cx.notify();
                 }
             });
@@ -13173,7 +13172,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         // Actually run load_about_facts cleanly before settling to observe about-loading right after reset.
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.about_facts = Some(Err("synthetic failure".into()));
+                this.about_facts = Some(Err(broscribe_core::Error::Internal(
+                    "synthetic failure".into(),
+                )));
                 this.load_about_facts(cx);
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);

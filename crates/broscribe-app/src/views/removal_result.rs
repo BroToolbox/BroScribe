@@ -23,10 +23,6 @@ impl LeftInPlace {
         Self::read_with_tense(report, false, false, locale)
     }
 
-    pub(crate) fn preview(report: &Value) -> Option<Self> {
-        Self::read_with_tense(report, true, false, Locale::EnUs)
-    }
-
     pub(crate) fn recording_preview(report: &Value, audio_stays: bool) -> Option<Self> {
         Self::read_with_tense(report, true, audio_stays, Locale::EnUs)
     }
@@ -37,16 +33,8 @@ impl LeftInPlace {
         audio_stays: bool,
         locale: Locale,
     ) -> Option<Self> {
-        let items: Vec<LeftItem> =
-            serde_json::from_value(report.get("left_in_place")?.clone()).ok()?;
-        if items.is_empty() {
-            return None;
-        }
+        let (items, has_legacy_audio) = Self::items(report)?;
         let primary = report.get("legacy_recording_kept");
-        let has_legacy_audio = primary.map_or_else(
-            || items.iter().any(|item| item.reason == Left::LegacyAudio),
-            Value::is_string,
-        );
         let folder = primary
             .and_then(Value::as_str)
             .and_then(|path| Path::new(path).parent().map(Path::to_owned))
@@ -62,6 +50,49 @@ impl LeftInPlace {
                     _ => None,
                 })
             });
+        let words = Self::describe_in(&items, has_legacy_audio, preview, audio_stays, locale);
+        Some(Self {
+            words,
+            details: report["left_in_place_details"]
+                .as_str()
+                .map_or_else(|| LeftItem::details(&items), str::to_owned),
+            folder,
+        })
+    }
+
+    pub(crate) fn items(report: &Value) -> Option<(Vec<LeftItem>, bool)> {
+        let items: Vec<LeftItem> =
+            serde_json::from_value(report.get("left_in_place")?.clone()).ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        let primary = report.get("legacy_recording_kept");
+        let has_legacy_audio = primary.map_or_else(
+            || items.iter().any(|item| item.reason == Left::LegacyAudio),
+            Value::is_string,
+        );
+        Some((items, has_legacy_audio))
+    }
+
+    pub(crate) fn words_in(items: &[LeftItem], has_legacy_audio: bool, locale: Locale) -> String {
+        Self::describe_in(items, has_legacy_audio, false, false, locale)
+    }
+
+    pub(super) fn preview_words_in(
+        items: &[LeftItem],
+        has_legacy_audio: bool,
+        locale: Locale,
+    ) -> String {
+        Self::describe_in(items, has_legacy_audio, true, false, locale)
+    }
+
+    fn describe_in(
+        items: &[LeftItem],
+        has_legacy_audio: bool,
+        preview: bool,
+        audio_stays: bool,
+        locale: Locale,
+    ) -> String {
         let mut names = items
             .iter()
             .filter(|item| item.reason != Left::LegacyJob)
@@ -101,7 +132,7 @@ impl LeftInPlace {
         if let Some(first) = names.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        let words = if has_legacy_audio {
+        if has_legacy_audio {
             if preview {
                 i18n::t_in(locale, Key::ActivityLeftLegacyPreview).to_owned()
             } else {
@@ -123,7 +154,7 @@ impl LeftInPlace {
                 }
             }
         } else {
-            match items.as_slice() {
+            match items {
                 [item]
                     if audio_stays
                         && item.reason == Left::Changed
@@ -147,14 +178,7 @@ impl LeftInPlace {
                     i18n::fmt_in(locale, key, &[("names", &names)])
                 }
             }
-        };
-        Some(Self {
-            words,
-            details: report["left_in_place_details"]
-                .as_str()
-                .map_or_else(|| LeftItem::details(&items), str::to_owned),
-            folder,
-        })
+        }
     }
 }
 
@@ -219,9 +243,14 @@ pub(crate) fn copy_details<V: 'static>(
     details: String,
     cx: &Context<V>,
 ) -> impl IntoElement {
-    kit::text_action(id, "Copy details", cx, move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
-    })
+    kit::text_action(
+        id,
+        i18n::t(Key::CommonCopyDetails, cx),
+        cx,
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
+        },
+    )
 }
 
 pub(crate) fn show_folder<V: 'static>(
@@ -229,14 +258,43 @@ pub(crate) fn show_folder<V: 'static>(
     folder: PathBuf,
     cx: &Context<V>,
 ) -> impl IntoElement {
-    kit::text_action(id, "Show folder", cx, move |_, _, cx| {
-        super::export::reveal_file(&folder, cx);
-    })
+    kit::text_action(
+        id,
+        i18n::t(Key::ActivityActionShowFolder, cx),
+        cx,
+        move |_, _, cx| {
+            super::export::reveal_file(&folder, cx);
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_and_result_share_the_file_name_but_keep_their_own_tense() {
+        let report = serde_json::json!({
+            "left_in_place": [{"path": "/synthetic/private/plan.txt", "reason": "unlisted"}],
+            "left_in_place_details": "Synthetic support details"
+        });
+        let (items, legacy) = LeftInPlace::items(&report).unwrap();
+        for (locale, before, after) in [
+            (Locale::EnUs, "will be left", "were left"),
+            (Locale::PtBr, "serão mantidos", "foram mantidos"),
+            (Locale::FrFr, "seront laissés", "ont été laissés"),
+        ] {
+            let preview = LeftInPlace::preview_words_in(&items, legacy, locale);
+            let result = LeftInPlace::read_in(&report, locale).unwrap();
+            assert!(preview.contains(before));
+            assert!(result.words.contains(after));
+            assert_eq!(result.words, LeftInPlace::words_in(&items, legacy, locale));
+            assert_eq!(result.details, "Synthetic support details");
+            for words in [preview, result.words] {
+                assert!(words.contains("plan.txt") && !words.contains("/synthetic"));
+            }
+        }
+    }
 
     #[test]
     fn r57_legacy_audio_result_uses_plain_message_and_folder_without_inline_path() {

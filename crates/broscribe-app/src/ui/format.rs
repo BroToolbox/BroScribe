@@ -6,13 +6,6 @@ pub use broscribe_core::display_units::{bytes, estimate, length};
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 
-pub(crate) fn spoken_local_date(at: &DateTime<FixedOffset>) -> String {
-    spoken_day(
-        at.with_timezone(&Local).date_naive(),
-        Local::now().date_naive(),
-    )
-}
-
 pub fn local_date(at: &DateTime<FixedOffset>) -> String {
     date(
         at.with_timezone(&Local).date_naive(),
@@ -425,7 +418,7 @@ pub(crate) fn full_month(locale: Locale, month0: usize) -> &'static str {
     }
 }
 
-fn month_day_year(locale: Locale, day: NaiveDate) -> String {
+pub(crate) fn month_day_year(locale: Locale, day: NaiveDate) -> String {
     let m = short_month(locale, day.month0() as usize);
     let d = day.day();
     let y = day.year();
