@@ -680,9 +680,13 @@ impl TodayView {
     }
 
     fn reset_action_day(&mut self) {
+        use crate::i18n::Key;
         self.action_undo = None;
         // A write that crossed midnight can still need index repair.
-        if !matches!(self.action_feedback, Some((StatusKind::Attention, _))) {
+        if !matches!(
+            self.action_feedback,
+            Some((_, Key::ActionsSavedPending | Key::ActionsSyncUncertain))
+        ) {
             self.action_feedback = None;
         }
     }
@@ -709,10 +713,12 @@ impl TodayView {
             && (prior.day != version.day || prior.root != version.root)
         {
             if prior.root != version.root {
-                self.rows = None;
                 self.action_feedback = None;
             }
+            // The new version describes the pending read, not the previous day's checkboxes.
+            self.rows = None;
             self.reset_action_day();
+            cx.notify();
         }
         if self.review_count != count || self.review_error != error {
             self.review_count = count;
@@ -735,6 +741,18 @@ impl TodayView {
                 view.library_read = None;
                 match result {
                     Ok(rows) => {
+                        // Wait for a healthy read. A repair can succeed only in part.
+                        let recovered = view.index_problem.is_some()
+                            || view.rows.as_ref().is_some_and(|prior| prior.action_error);
+                        if recovered
+                            && !rows.action_error
+                            && matches!(
+                                view.action_feedback,
+                                Some((_, crate::i18n::Key::ActionsSavedPending))
+                            )
+                        {
+                            view.action_feedback = None;
+                        }
                         view.rows = Some(rows);
                         view.index_problem = None;
                     }
@@ -772,7 +790,7 @@ impl TodayView {
             cx.notify();
             return;
         }
-        if undo && self.action_undo.is_none() {
+        if (undo && self.action_undo.is_none()) || (!undo && self.rows.is_none()) {
             return;
         }
         let previous = self.action_undo.take();

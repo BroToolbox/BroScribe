@@ -440,7 +440,7 @@ mod cases {
     }
 
     #[gpui::test]
-    fn stale_day_refuses_a_toggle_and_index_repair_keeps_the_saved_notice(cx: &mut TestAppContext) {
+    fn stale_day_refuses_toggles_and_a_saved_warning_lasts_until_repair(cx: &mut TestAppContext) {
         use crate::views::actions::data::Edit;
         use broscribe_core::schema::{ActionStatus, Meeting, Source};
 
@@ -480,6 +480,9 @@ mod cases {
                 view.action_feedback.unwrap().1,
                 crate::i18n::Key::ActionsListRefreshed
             );
+            // The refresh started, but the new day's rows haven't arrived yet.
+            view.save_action(Edit::toggle(&item), false, cx);
+            assert!(view.action_write.is_none());
         });
         visual.run_until_parked();
         crate::test_support::reject_meeting_index_updates(&lib);
@@ -507,6 +510,20 @@ mod cases {
         let tree = visual.update(a11y_tree::draw_and_read);
         tree.find("today-index-attention");
         tree.find("today-action-status");
+
+        use broscribe_core::index::Index;
+        rusqlite::Connection::open(Index::path(lib.root()))
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_update")
+            .unwrap();
+        lib.write(Index::repair_pending).unwrap();
+        view.update(visual, |view, cx| {
+            view.state.update(cx, |state, cx| state.refresh_all(cx));
+        });
+        visual.run_until_parked();
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert!(tree.all("today-index-attention").is_empty());
+        assert!(tree.all("today-action-status").is_empty());
     }
 
     struct TestAgent {
