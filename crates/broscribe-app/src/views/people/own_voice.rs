@@ -146,11 +146,7 @@ impl PeopleView {
                     Err(error) => {
                         dialog.status = Some((
                             StatusKind::Failed,
-                            failure_text(
-                                i18n::t(Key::PeopleSectionLoadFailed, cx),
-                                &core_user_text(&error),
-                                "",
-                            ),
+                            people_failure(Key::PeopleSectionLoadFailed, &error, cx),
                         ))
                     }
                 }
@@ -208,11 +204,7 @@ impl PeopleView {
                     Err(error) => {
                         dialog.status = Some((
                             StatusKind::Failed,
-                            failure_text(
-                                i18n::t(Key::PeopleSectionReadFailed, cx),
-                                &core_user_text(&error),
-                                "",
-                            ),
+                            people_failure(Key::PeopleSectionReadFailed, &error, cx),
                         ))
                     }
                 }
@@ -293,11 +285,7 @@ impl PeopleView {
                             dialog.working = false;
                             dialog.status = Some((
                                 StatusKind::Failed,
-                                failure_text(
-                                    i18n::t(Key::PeopleSectionVoiceFailed, cx),
-                                    &core_user_text(&error),
-                                    "",
-                                ),
+                                people_failure(Key::PeopleSectionVoiceFailed, &error, cx),
                             ));
                         }
                     }
@@ -352,14 +340,8 @@ impl PeopleView {
                         // Replay can update the receipt before a partial write
                         // fails. Retrying needs that exact receipt.
                         view.own_voice_undo = Some(VoiceUndo::Ready(edit));
-                        view.message = Some(
-                            failure_text(
-                                i18n::t(Key::PeopleSectionUndoFailed, cx),
-                                &core_user_text(&error),
-                                "",
-                            )
-                            .into(),
-                        );
+                        view.message =
+                            Some(people_failure(Key::PeopleSectionUndoFailed, &error, cx).into());
                         view.message_kind = StatusKind::Failed;
                     }
                 }
@@ -628,7 +610,7 @@ impl PeopleView {
                     } else {
                         StatusKind::Failed
                     },
-                    SamplePlayback::status_text(words, cx).to_owned(),
+                    words.text(cx),
                     cx,
                 )
             }))

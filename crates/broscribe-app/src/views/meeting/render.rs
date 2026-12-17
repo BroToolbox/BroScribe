@@ -84,19 +84,19 @@ impl MeetingView {
         let mut panel = div()
             .id("live-review")
             .role(Role::List)
-            .aria_label("Line names to check")
+            .aria_label(i18n::t(Key::MeetingLiveHeading, cx))
             .flex()
             .flex_col()
             .gap_2()
             .child(crate::ui::heading(
                 "live-review-title",
-                "Line names to check",
+                i18n::t(Key::MeetingLiveHeading, cx),
             ))
             .child(
                 text_line(
                     "live-review-caption",
                     Role::Label,
-                    "Check these names from the recording and choose how to label each line.",
+                    i18n::t(Key::MeetingLiveHelp, cx),
                 )
                 .text_role(TextRole::Caption),
             );
@@ -104,8 +104,8 @@ impl MeetingView {
             let name = item
                 .person_id
                 .as_ref()
-                .and_then(|p| data.people.display_name(p));
-            let (text, aria) = live_review_text(item, name);
+                .and_then(|p| person_name_in(i18n::locale(cx), &data.people, p));
+            let (text, aria) = live_review_text_in(item, name, i18n::locale(cx));
             let decision = item.decision;
             let key = live_review_key(decision);
             let mut actions = div().flex().flex_wrap().gap_2();
@@ -114,19 +114,29 @@ impl MeetingView {
                 actions = actions.child(
                     button(
                         ("live-review-play", ix),
-                        if playing { "Stop" } else { "Play" },
+                        i18n::t(
+                            if playing {
+                                Key::ReviewStop
+                            } else {
+                                Key::PeopleSectionPlay
+                            },
+                            cx,
+                        ),
                         true,
                         cx,
                         move |this, _, cx| this.toggle_live_review_audio(decision, cx),
                     )
                     .track_focus(&self.live_first_focus[&decision])
                     .accessibility_label(if playing {
-                        "Stop this stretch of the recording".to_owned()
+                        i18n::t(Key::MeetingLiveStop, cx).to_owned()
                     } else {
-                        format!(
-                            "Play from {} to {} of the recording",
-                            spoken_position(item.from_s),
-                            spoken_position(item.to_s)
+                        i18n::fmt(
+                            Key::MeetingLivePlay,
+                            &[
+                                ("start", &spoken_position_in(i18n::locale(cx), item.from_s)),
+                                ("end", &spoken_position_in(i18n::locale(cx), item.to_s)),
+                            ],
+                            cx,
                         )
                     }),
                 );
@@ -135,7 +145,7 @@ impl MeetingView {
                 actions = actions.child(
                     button(
                         ("live-review-show", ix),
-                        "Show lines",
+                        i18n::t(Key::MeetingLiveShow, cx),
                         true,
                         cx,
                         move |this, window, cx| this.show_live_review(decision, window, cx),
@@ -149,14 +159,16 @@ impl MeetingView {
                 actions = actions.child(
                     button(
                         ("live-review-apply", ix),
-                        format!("Name as {name}"),
+                        i18n::fmt(Key::MeetingVoiceNameAs, &[("name", name)], cx),
                         true,
                         cx,
                         move |this, window, cx| this.apply_live_review(decision, window, cx),
                     )
-                    .tooltip(format!(
-                        "Attribute the {} it touches to {name}",
-                        crate::ui::format::plural(item.lines.len() as u64, "line", "lines")
+                    .tooltip(i18n::fmt_plural(
+                        i18n::PluralKey::MeetingLiveApply,
+                        item.lines.len() as u64,
+                        &[("name", name)],
+                        cx,
                     )),
                 );
             }
@@ -165,7 +177,7 @@ impl MeetingView {
             actions = actions.child(
                 button(
                     ("live-review-keep", ix),
-                    "Leave as transcribed",
+                    i18n::t(Key::MeetingLineLeave, cx),
                     true,
                     cx,
                     move |this, window, cx| this.leave_live_review(decision, window, cx),
@@ -212,12 +224,15 @@ impl MeetingView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(crate::ui::heading("voice-review-title", "Voices to check"))
+                .child(crate::ui::heading(
+                    "voice-review-title",
+                    i18n::t(Key::MeetingVoiceCheck, cx),
+                ))
                 .child(
                     div()
                         .id("voice-review")
                         .role(Role::List)
-                        .aria_label("Voices to check")
+                        .aria_label(i18n::t(Key::MeetingVoiceCheck, cx))
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -238,7 +253,7 @@ impl MeetingView {
     ) -> Stateful<Div> {
         let speaker = row.id;
         let id = speaker.number() as usize;
-        let voice = voice_label(speaker);
+        let voice = voice_label_in(i18n::locale(cx), speaker);
         let focus = &self.voice_review_focus[&speaker];
         let has_audio = matches!(data.audio, AudioSource::Available { .. });
         let playable = has_audio && !row.samples.is_empty();
@@ -264,13 +279,13 @@ impl MeetingView {
                 ),
             );
             listen.push(play.accessibility_label(if self.sample_playing(speaker) {
-                format!("Stop: {voice} sample from this meeting")
+                i18n::fmt(Key::MeetingVoiceStop, &[("voice", &voice)], cx)
             } else {
-                format!("Play sample: listen to {voice} from this meeting")
+                i18n::fmt(Key::MeetingVoicePlay, &[("voice", &voice)], cx)
             }));
             listen.extend(navigation);
         }
-        let names = identity_conflict_names(conflict, &data.people);
+        let names = identity_conflict_names(i18n::locale(cx), conflict, &data.people);
         let play_lines = disputed_voice_play_lines(conflict);
         if has_audio {
             let multiple = play_lines.len() > 1;
@@ -281,9 +296,12 @@ impl MeetingView {
                     self.samples.is_playing(&line_key) || self.samples.is_pending(&line_key);
                 let time = broscribe_core::render::format_hms(span.start);
                 let (label, accessible) = if active {
-                    ("Stop".to_owned(), format!("Stop the line at {time}"))
+                    (
+                        i18n::t(Key::ReviewStop, cx).to_owned(),
+                        i18n::fmt(Key::MeetingVoiceStopLine, &[("time", &time)], cx),
+                    )
                 } else {
-                    let label = format!("Play the line at {time}");
+                    let label = i18n::fmt(Key::MeetingVoicePlayLine, &[("time", &time)], cx);
                     (label.clone(), label)
                 };
                 let button_id: ElementId = if ix == 0 {
@@ -292,12 +310,21 @@ impl MeetingView {
                     format!("voice-review-play-line-{id}-{ix}").into()
                 };
                 let aria = if multiple {
-                    format!(
-                        "{accessible}: {}, {voice} from this meeting",
-                        names[*person_id]
+                    i18n::fmt(
+                        Key::MeetingVoiceHearNamed,
+                        &[
+                            ("action", &accessible),
+                            ("voice", &voice),
+                            ("name", &names[*person_id]),
+                        ],
+                        cx,
                     )
                 } else {
-                    format!("{accessible}: {voice} from this meeting")
+                    i18n::fmt(
+                        Key::MeetingVoiceHear,
+                        &[("action", &accessible), ("voice", &voice)],
+                        cx,
+                    )
                 };
                 listen.push(
                     button(button_id, label, true, cx, move |this, _, cx| {
@@ -334,16 +361,20 @@ impl MeetingView {
             listen.push(
                 button(
                     ("voice-review-show", id),
-                    "Show in transcript",
+                    i18n::t(Key::MeetingVoiceShowTranscript, cx),
                     true,
                     cx,
                     move |this, window, cx| this.show_review_segment(segment, window, cx),
                 )
                 .small()
                 .ghost()
-                .accessibility_label(format!(
-                    "Show in transcript: {voice} at {}",
-                    spoken_position(start)
+                .accessibility_label(i18n::fmt(
+                    Key::MeetingVoiceShow,
+                    &[
+                        ("voice", &voice),
+                        ("time", &spoken_position_in(i18n::locale(cx), start)),
+                    ],
+                    cx,
                 )),
             );
         }
@@ -372,7 +403,7 @@ impl MeetingView {
                     text_line(
                         ("voice-review-no-reference", ix),
                         Role::Label,
-                        format!("No saved voice of {name} from other meetings."),
+                        i18n::fmt(Key::MeetingVoiceNoReference, &[("name", name)], cx),
                     )
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground),
@@ -395,7 +426,7 @@ impl MeetingView {
                     Some(
                         kit::design_button(
                             ("voice-review-name", ix),
-                            format!("Name as {name}"),
+                            i18n::fmt(Key::MeetingVoiceNameAs, &[("name", name)], cx),
                             kit::ActionStyle {
                                 size: kit::ActionSize::Small,
                                 ..Default::default()
@@ -405,13 +436,17 @@ impl MeetingView {
                                 this.name_voice_review_speaker(speaker, person.clone(), window, cx);
                             },
                         )
-                        .accessibility_label(format!("Name as {name}: name {voice} as {name}")),
+                        .accessibility_label(i18n::fmt(
+                            Key::MeetingVoiceNameAsHelp,
+                            &[("name", name), ("voice", &voice)],
+                            cx,
+                        )),
                     )
                 }));
         let anchor = voice_review_naming_id(speaker);
         let trigger = button(
             anchor,
-            "Someone else…",
+            i18n::t(Key::MeetingVoiceSomeoneElse, cx),
             true,
             cx,
             move |this, window, cx| this.start_voice_review_naming(speaker, window, cx),
@@ -419,24 +454,31 @@ impl MeetingView {
         .small()
         .ghost()
         .track_focus(&focus.naming)
-        .accessibility_label(format!("Someone else…: name {voice} as someone else"));
+        .accessibility_label(i18n::fmt(
+            Key::MeetingVoiceSomeoneElseHelp,
+            &[("voice", &voice)],
+            cx,
+        ));
         decisions = decisions
             .child(self.speaker_naming_trigger(speaker, Some(anchor.into()), trigger, window, cx))
             .child(
                 button(
                     ("voice-review-dismiss", id),
-                    "Can't tell",
+                    i18n::t(Key::ReviewCantTell, cx),
                     true,
                     cx,
                     move |this, window, cx| this.dismiss_voice_review(speaker, window, cx),
                 )
                 .small()
                 .ghost()
-                .accessibility_label(format!(
-                    "Can't tell: dismiss {voice} from review without naming it"
+                .accessibility_label(i18n::fmt(
+                    Key::MeetingVoiceDismiss,
+                    &[("voice", &voice)],
+                    cx,
                 )),
             );
-        let message = row.identity_conflict.as_deref().expect("conflict message");
+        let message =
+            crate::views::review::conflict_message(speaker, conflict, |id| names[id].clone(), cx);
         let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
         let line_status = play_lines.iter().find_map(|(segment_id, _, _)| {
             self.comparison_status(
@@ -456,7 +498,7 @@ impl MeetingView {
             .gap_1()
             .child(text_line(("voice-review-message", id), Role::Note, message).whitespace_normal())
             .children(listen)
-            .children(audio_unavailable(&data.audio).map(|text| {
+            .children(audio_unavailable(&data.audio, cx).map(|text| {
                 text_line(("voice-review-no-audio", id), Role::Label, text)
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground)
@@ -614,15 +656,22 @@ impl MeetingView {
                         .as_ref()
                         .filter(|undo| settled_voice == Some(undo.speaker))
                         .map(|undo| {
-                            button("voice-review-undo", "Undo", true, cx, |this, window, cx| {
-                                this.review_focus.focus(window, cx);
-                                this.undo_dismiss(window, cx);
-                            })
+                            button(
+                                "voice-review-undo",
+                                i18n::t(Key::MenuEditUndo, cx),
+                                true,
+                                cx,
+                                |this, window, cx| {
+                                    this.review_focus.focus(window, cx);
+                                    this.undo_dismiss(window, cx);
+                                },
+                            )
                             .small()
                             .ghost()
-                            .accessibility_label(format!(
-                                "Undo: return {} to the review queue",
-                                undo.label
+                            .accessibility_label(i18n::fmt(
+                                Key::ReviewUndoReturn,
+                                &[("voice", &self.speaker_label(undo.speaker, cx))],
+                                cx,
                             ))
                         }),
                 )
@@ -642,13 +691,17 @@ impl MeetingView {
                         "meeting-voices-read-failed",
                         StatusKind::Failed,
                         Role::Alert,
-                        failure_text("Couldn't check which voices need names.", cause, ""),
+                        failure_text(
+                            i18n::t(Key::MeetingFailureCheckVoices, cx),
+                            &core_user_text_in(i18n::locale(cx), cause),
+                            "",
+                        ),
                         cx,
                     )
                     .child(
                         button(
                             "meeting-voices-retry",
-                            "Try again",
+                            i18n::t(Key::CommonTryAgain, cx),
                             true,
                             cx,
                             |this, window, cx| {
@@ -666,11 +719,7 @@ impl MeetingView {
         let anchor = ElementId::from("meeting-name-voices");
         let trigger = button(
             "meeting-name-voices",
-            crate::i18n::t_menu_in(
-                crate::i18n::Locale::EnUs,
-                crate::i18n::MenuKey::MenuMeetingNameVoices,
-                false,
-            ),
+            i18n::t_menu(i18n::MenuKey::MenuMeetingNameVoices, false, cx),
             true,
             cx,
             move |this, window, cx| {
@@ -699,11 +748,7 @@ impl MeetingView {
                 "meeting-voices-to-name",
                 StatusKind::Attention,
                 Role::Note,
-                if count == 1 {
-                    "1 voice needs a name.".to_owned()
-                } else {
-                    format!("{count} voices need names.")
-                },
+                i18n::plural(i18n::PluralKey::MeetingIdentityNeedsNames, count as u64, cx),
                 cx,
             )
             .child(action),
@@ -737,38 +782,33 @@ impl MeetingView {
                     .children(self.recording_notice(data, cx))
                     .children(self.processing_notice(data, cx))
                     .children(self.voice_notice(data, window, cx))
-                    .when(
-                        data.speakers
-                            .iter()
-                            .any(|row| row.identity_conflict.is_some()),
-                        |notices| {
-                            notices.child(kit::notice_line(
-                                "meeting-identity-conflicts",
-                                StatusKind::Attention,
-                                "Some speaker names conflict.",
-                                "Check the affected voices under Who spoke.",
-                                Some(
-                                    button(
-                                        "meeting-show-who-spoke",
-                                        "Check voices",
-                                        true,
-                                        cx,
-                                        |this, window, cx| {
-                                            this.set_tab(MeetingTab::Speakers, cx);
-                                            this.focus_about(
-                                                super::about::Section::Speakers,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )
-                                    .small()
-                                    .into_any_element(),
-                                ),
-                                cx,
-                            ))
-                        },
-                    )
+                    .when(voice_review_rows(data).next().is_some(), |notices| {
+                        notices.child(kit::notice_line(
+                            "meeting-identity-conflicts",
+                            StatusKind::Attention,
+                            i18n::t(Key::MeetingIdentityConflict, cx),
+                            i18n::t(Key::MeetingIdentityConflictHelp, cx),
+                            Some(
+                                button(
+                                    "meeting-show-who-spoke",
+                                    i18n::t(Key::MeetingIdentityCheck, cx),
+                                    true,
+                                    cx,
+                                    |this, window, cx| {
+                                        this.set_tab(MeetingTab::Speakers, cx);
+                                        this.focus_about(
+                                            super::about::Section::Speakers,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .small()
+                                .into_any_element(),
+                            ),
+                            cx,
+                        ))
+                    })
                     .when(data.enrichment_stale, |notices| {
                         notices.child(kit::notice_line(
                             "meeting-ai-stale",
@@ -790,7 +830,7 @@ impl MeetingView {
             .min_w_0()
             .key_context("MeetingControls")
             .children(self.playback_bar(data, cx))
-            .when_some(audio_unavailable(&data.audio), |body, text| {
+            .when_some(audio_unavailable(&data.audio, cx), |body, text| {
                 body.child(
                     div()
                         .flex()
@@ -813,7 +853,8 @@ impl MeetingView {
                 )
             })
             .child(self.transcript_tools(cx))
-            .when_some(self.vector_refresh_failed.clone(), |tools, detail| {
+            .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
+                let detail = meeting_user_text_in(i18n::locale(cx), error);
                 tools.child(
                     div()
                         .id("transcript-vector-refresh-banner")
@@ -826,16 +867,16 @@ impl MeetingView {
                         .child(kit::status_line(
                             "transcript-vector-refresh-status",
                             StatusKind::Failed,
-                            format!("Search index refresh wasn't queued: {detail}"),
+                            i18n::fmt(Key::MeetingFailureRefreshRetry, &[("detail", &detail)], cx),
                             cx,
                         ))
                         .child(
                             button(
                                 "retry-vector-refresh",
                                 if self.vector_refresh_retrying {
-                                    "Retrying…"
+                                    i18n::t(Key::RecordSavingRetryingEllipsis, cx)
                                 } else {
-                                    "Retry search refresh"
+                                    i18n::t(Key::MeetingLineRetryRefresh, cx)
                                 },
                                 !self.vector_refresh_retrying,
                                 cx,
@@ -852,12 +893,12 @@ impl MeetingView {
                     tools.child(kit::status_line(
                         "transcript-copy-status",
                         StatusKind::Done,
-                        "Line copied.",
+                        i18n::t(Key::MeetingLineCopied, cx),
                         cx,
                     ))
                 },
             )
-            .children(self.empty_transcript(data))
+            .children(self.empty_transcript(data, cx))
     }
 
     pub(super) fn stacked_page_start(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -931,10 +972,11 @@ impl Render for MeetingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // The landmark says which meeting it is (MTG-53).
-        let landmark = match &self.data {
-            Some(data) if self.embedded => shown_title(&data.meeting),
-            Some(data) => format!("Meeting: {}", shown_title(&data.meeting)),
-            None => "Untitled meeting".to_owned(),
+        let title = self.window_title(cx);
+        let landmark = if self.embedded || self.data.is_none() {
+            title
+        } else {
+            i18n::fmt(Key::MeetingIdentityLandmark, &[("title", &title)], cx)
         };
         let root =
             div()
@@ -1027,7 +1069,7 @@ impl Render for MeetingView {
                 .child(
                     kit::desk_card("meeting-transcript-card", cx)
                         .role(Role::Region)
-                        .aria_label("Transcript")
+                        .aria_label(i18n::t(Key::ShortcutsGroupTranscript, cx))
                         .debug_selector(|| "meeting-transcript-card".into())
                         .min_w_0()
                         .min_h_0()
@@ -1035,21 +1077,27 @@ impl Render for MeetingView {
                         .child(self.transcript_start(data, cx))
                         .child(self.transcript(cx))
                         .when(!data.lines.is_empty(), |card| {
-                            let menu = if NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs {
-                                "Control-click"
+                            let menu = if NativePlatform::host_platform()
+                                == broscribe_platform::HostPlatform::MacOs
+                            {
+                                i18n::t(Key::MeetingLineControlClick, cx)
                             } else {
                                 "Shift+F10"
                             };
                             let edits = if data.meeting.import_kind.is_meeting() {
-                                "N names · E edits · S splits"
+                                i18n::t(Key::MeetingLineEditKeys, cx)
                             } else {
-                                "E edits"
+                                i18n::t(Key::MeetingLineEditKey, cx)
                             };
-                            let hint = if matches!(self.playable(), Playable::Nothing) {
-                                format!("↑↓ move · {edits} · {menu} opens the line menu")
-                            } else {
-                                format!("Click a line to play it · ↑↓ move · Enter plays · {edits} · {menu} opens the line menu")
-                            };
+                            let hint = i18n::fmt(
+                                if matches!(self.playable(), Playable::Nothing) {
+                                    Key::MeetingLineNavigation
+                                } else {
+                                    Key::MeetingLineNavigationAudio
+                                },
+                                &[("edits", edits), ("menu", menu)],
+                                cx,
+                            );
                             card.child(
                                 text_line("transcript-navigation-hint", Role::Note, hint)
                                     .border_t_1()
@@ -1066,11 +1114,11 @@ impl Render for MeetingView {
 }
 
 /// Why this meeting's recording can't play, in words; `None` when it can.
-fn audio_unavailable(audio: &AudioSource) -> Option<&'static str> {
+fn audio_unavailable(audio: &AudioSource, cx: &App) -> Option<&'static str> {
     match audio {
-        AudioSource::NoRecording => Some("No recording to play."),
-        AudioSource::Deleted => Some("The recording was deleted."),
-        AudioSource::Missing { .. } => Some("The recording is missing."),
+        AudioSource::NoRecording => Some(i18n::t(Key::MeetingVoiceNoAudio, cx)),
+        AudioSource::Deleted => Some(i18n::t(Key::PeopleStateRecordingDeleted, cx)),
+        AudioSource::Missing { .. } => Some(i18n::t(Key::MeetingVoiceAudioMissing, cx)),
         AudioSource::Available { .. } => None,
     }
 }

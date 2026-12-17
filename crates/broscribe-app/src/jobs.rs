@@ -1439,6 +1439,9 @@ pub fn answered_cause_in(locale: Locale, code: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
+    if let Some(key) = identity_cause(locale, code) {
+        return i18n::t_in(locale, key).to_owned();
+    }
     if let Some(cause) = answered_cause_in(locale, code) {
         return cause.to_owned();
     }
@@ -1465,6 +1468,23 @@ pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
         _ => return refusal_text_in(locale, message),
     };
     i18n::t_in(locale, key).to_owned()
+}
+
+// Keep the original English advice (and CLI diagnostics). These codes
+// distinguish a stale choice from a new analysis or a changed grouping.
+fn identity_cause(locale: Locale, code: &str) -> Option<Key> {
+    if locale == Locale::EnUs {
+        return None;
+    }
+    Some(match code {
+        "identity_edit_changed" => Key::IdentityDecisionChanged,
+        "review_suggestion_changed" => Key::ReviewSuggestionChanged,
+        "review_profile_changed" => Key::IdentityProfileChanged,
+        "speaker_changed" => Key::ReviewSpeakerChanged,
+        "speakers_regrouped" => Key::MeetingFailureRegrouped,
+        "speakers_reanalysed" => Key::MeetingFailureReanalyzed,
+        _ => return None,
+    })
 }
 
 // The importer reports this as invalid_input. A test checks the wire value
@@ -1659,6 +1679,16 @@ pub fn stored_error(stored: &str) -> Option<Error> {
     ))
 }
 
+/// Native players can put the full file URL in either error message.
+pub(crate) fn player_error_in(locale: Locale, error: &Error) -> String {
+    match error {
+        Error::InvalidInput(_) | Error::Service { .. } => {
+            i18n::t_in(locale, Key::MeetingFailurePlayerFile).to_owned()
+        }
+        _ => core_user_text_in(locale, error),
+    }
+}
+
 /// A playback-cache job's stored error, which can contain the recording path.
 pub(crate) fn playback_cache_failure_in(locale: Locale, stored: Option<&str>) -> String {
     if matches!(stored, Some("worker crashed")) {
@@ -1695,9 +1725,11 @@ pub fn core_user_text_in(locale: Locale, error: &Error) -> String {
         Error::IdentityRepairPreviewChanged { .. } => {
             i18n::t_in(locale, Key::FeedbackCauseVoiceChanged).to_owned()
         }
-        Error::InvalidInput(message) | Error::Service { message, .. } => {
-            refusal_text_in(locale, message)
-        }
+        Error::Service { code, message } => identity_cause(locale, code).map_or_else(
+            || refusal_text_in(locale, message),
+            |key| i18n::t_in(locale, key).to_owned(),
+        ),
+        Error::InvalidInput(message) => refusal_text_in(locale, message),
         Error::ConsentRequired(message) => {
             let key = match known_refusal(message) {
                 Some(
@@ -1727,12 +1759,15 @@ pub fn meeting_user_text(error: &Error) -> String {
 
 /// Hide the path and system error number even for local file failures.
 pub fn io_user_text_in(locale: Locale, error: &std::io::Error) -> String {
-    let key = match error.kind() {
+    i18n::t_in(locale, io_cause_key(error)).to_owned()
+}
+
+pub(crate) fn io_cause_key(error: &std::io::Error) -> Key {
+    match error.kind() {
         std::io::ErrorKind::NotFound => Key::FeedbackCauseMissing,
         std::io::ErrorKind::PermissionDenied => Key::FeedbackCausePermission,
         _ => Key::FeedbackCauseFile,
-    };
-    i18n::t_in(locale, key).to_owned()
+    }
 }
 
 pub fn io_user_text(error: &std::io::Error) -> String {
@@ -3103,6 +3138,13 @@ mod tests {
                 i18n::t_in(locale, Key::FeedbackCauseRefusal)
             );
             assert_eq!(custom.to_string(), format!("{private} (unknown_service)"));
+            let changed = Error::Service {
+                code: "identity_edit_changed",
+                message: private.into(),
+            };
+            let expected = i18n::t_in(locale, Key::IdentityDecisionChanged);
+            assert_eq!(core_user_text_in(locale, &changed), expected);
+            assert_eq!(CliError::from_core(&changed).user_text_in(locale), expected);
             for (raw, key) in [
                 (LIBRARY_SOURCE_REFUSED, Key::FeedbackCauseLibrarySource),
                 ("/synthetic/config.toml: secret", Key::FeedbackCauseSettings),

@@ -538,7 +538,7 @@ pub struct PersonPicker {
     people: PeopleIndex,
     loaded: bool,
     loading: bool,
-    error: Option<String>,
+    error: Option<broscribe_core::Error>,
     generation: u64,
     seen_people_revision: u64,
     query: String,
@@ -722,7 +722,7 @@ impl PersonPicker {
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading registered people");
-                self.error = Some(crate::jobs::core_user_text(&e))
+                self.error = Some(e)
             }
         }
         cx.notify();
@@ -1530,7 +1530,11 @@ impl Render for PersonPicker {
             .when_some(self.error.as_ref(), |el, error| {
                 el.child(kit::retry_line(
                     "person-picker-status",
-                    crate::jobs::failure_text(i18n::t(Key::ReviewPickerReadError, cx), error, ""),
+                    crate::jobs::failure_text(
+                        i18n::t(Key::ReviewPickerReadError, cx),
+                        &crate::jobs::core_user_text_in(i18n::locale(cx), error),
+                        "",
+                    ),
                     cx,
                     |this, _, cx| this.reload(cx),
                 ))

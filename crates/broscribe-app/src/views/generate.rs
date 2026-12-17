@@ -2650,6 +2650,8 @@ impl GeneratePanel {
                     cx,
                     |this, _, cx| this.retry_providers(cx),
                 )
+                .w_full()
+                .min_w_0()
                 .into_any_element(),
             ),
             Some(Ok(_)) => None,
@@ -2762,9 +2764,9 @@ impl GeneratePanel {
         let label = if self.phase.in_flight() {
             i18n::t(Key::FeedbackGenerationRunning, cx)
         } else if has_result {
-            "Regenerate…"
+            i18n::t(Key::MeetingAboutRegenerate, cx)
         } else {
-            "Options…"
+            i18n::t(Key::FeedbackGenerationOptions, cx)
         };
         let trigger = kit::disable_action(
             Button::new("regenerate")
@@ -2815,7 +2817,7 @@ impl GeneratePanel {
         } else {
             header = header.child(self.options_trigger(trigger, enabled, window, cx));
         }
-        let mut panel = kit::stack().min_w_0().max_w_full().child(header);
+        let mut panel = kit::stack().min_w_0().w_full().child(header);
         if has_result && self.stale {
             panel = panel.child(div().flex().items_center().flex_wrap().gap_2()
                 .child(status_line("summary-stale", StatusKind::Attention,

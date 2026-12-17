@@ -933,7 +933,7 @@ impl PeopleView {
                             Some(IdentityUndo::Ready { person, label, .. })
                                 if self.selected.as_ref() == Some(person) =>
                             {
-                                Some(*label)
+                                Some(i18n::t(*label, cx))
                             }
                             _ => None,
                         },
@@ -975,7 +975,7 @@ impl PeopleView {
             let pane = if let Some(error) = &self.detail_error {
                 pane.child(kit::retry_line(
                     "person-detail-state",
-                    failure_text(i18n::t(Key::PeopleListPersonFailed, cx), error, ""),
+                    people_failure(Key::PeopleListPersonFailed, error, cx),
                     cx,
                     |this, _, cx| this.load_detail(cx),
                 ))

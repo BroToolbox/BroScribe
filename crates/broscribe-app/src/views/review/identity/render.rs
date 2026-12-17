@@ -126,12 +126,15 @@ impl ReviewView {
         let enabled = self.saving.is_none() && !self.identity.saving;
         let meetings = preview.selected_meeting_count();
         let count = i18n::plural(PluralKey::ReviewMeetings, meetings as u64, cx);
-        let confirm = if preview.label.is_empty() {
+        let label = preview
+            .label
+            .action_text_in(i18n::locale(cx), &self.names, preview.person());
+        let confirm = if label.is_empty() {
             i18n::fmt(Key::ReviewLink, &[("count", &count)], cx)
         } else {
             i18n::fmt(
                 Key::ReviewLinkName,
-                &[("name", &preview.label), ("count", &count)],
+                &[("name", &label), ("count", &count)],
                 cx,
             )
         };
@@ -320,7 +323,7 @@ impl ReviewView {
                     .map(|error| {
                         kit::retry_line(
                             "review-duplicates-error",
-                            failure_text(i18n::t(Key::ReviewCompareError, cx), error, ""),
+                            review_failure_in(i18n::locale(cx), Key::ReviewCompareError, error),
                             cx,
                             |this: &mut Self, _, cx| this.reload(cx),
                         )
@@ -398,19 +401,17 @@ impl ReviewView {
         let separate = pair.clone();
         let separate_revision = duplicate.revision.clone();
         let comparison = duplicate.clone();
+        let display = self.names.pair(&pair, &duplicate.names, i18n::locale(cx));
         let names = i18n::fmt(
             Key::ReviewPair,
-            &[
-                ("first", &duplicate.names[0]),
-                ("second", &duplicate.names[1]),
-            ],
+            &[("first", display[0]), ("second", display[1])],
             cx,
         );
         let profile_name = |side: usize, person: &PersonId| {
-            if duplicate.names[0].eq_ignore_ascii_case(&duplicate.names[1]) {
-                format!("{} · {person}", duplicate.names[side])
+            if display[0].eq_ignore_ascii_case(display[1]) {
+                format!("{} · {person}", display[side])
             } else {
-                duplicate.names[side].clone()
+                display[side].to_owned()
             }
         };
         div()

@@ -63,7 +63,9 @@ impl AvatarIdentity<'_> {
     /// The spoken name including identity status where it is still uncertain.
     pub fn accessible_name(self, cx: &App) -> SharedString {
         match self {
-            Self::Suggested { name } => format!("Suggested person, {name}").into(),
+            Self::Suggested { name } => {
+                i18n::fmt(Key::IdentitySuggestedPerson, &[("name", name)], cx).into()
+            }
             _ => self.label(i18n::locale(cx)),
         }
     }
@@ -72,8 +74,10 @@ impl AvatarIdentity<'_> {
         match self {
             Self::Person { name, .. } => name.to_owned().into(),
             Self::Me => i18n::t_in(locale, Key::PeopleListMe).into(),
-            Self::Suggested { name } => format!("{name}?").into(),
-            Self::Voice { number } => broscribe_core::render::voice_label(number).into(),
+            Self::Suggested { name } => {
+                i18n::fmt_in(locale, Key::IdentitySuggestedName, &[("name", name)]).into()
+            }
+            Self::Voice { number } => crate::ui::format::voice_number_in(locale, number).into(),
         }
     }
 
@@ -444,6 +448,27 @@ mod tests {
             person.avatar_mark(AvatarSize::Sm, Locale::EnUs).as_ref(),
             "M"
         );
+    }
+
+    #[gpui::test]
+    fn unnamed_and_suggested_avatars_keep_their_identity_on_locale_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let voice = AvatarIdentity::Voice { number: 12 };
+            let suggestion = AvatarIdentity::Suggested { name: "Mira" };
+            for (locale, title, label, spoken) in [
+                (Locale::EnUs, "Voice 12", "Mira?", "Suggested person, Mira"),
+                (Locale::PtBr, "Voz 12", "Mira?", "Pessoa sugerida, Mira"),
+                (Locale::FrFr, "Voix 12", "Mira ?", "Personne suggérée, Mira"),
+            ] {
+                i18n::apply_locale(locale, cx);
+                assert_eq!(voice.accessible_name(cx).as_ref(), title);
+                assert_eq!(voice.avatar_mark(AvatarSize::Sm, locale).as_ref(), "12");
+                assert_eq!(suggestion.label(locale).as_ref(), label);
+                assert_eq!(suggestion.accessible_name(cx).as_ref(), spoken);
+            }
+        });
     }
 
     #[gpui::test]

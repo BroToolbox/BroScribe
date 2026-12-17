@@ -64,18 +64,25 @@ impl Decision {
         matches!(self, Self::Suggested | Self::Unnamed)
     }
 
-    fn badge(self, row: &SpeakerRow) -> (BadgeTone, String) {
+    fn badge(self, row: &SpeakerRow, locale: Locale) -> (BadgeTone, String) {
         let (tone, label) = match self {
-            Self::Dismissed => (BadgeTone::Outline, "Dismissed from review"),
-            Self::Confirmed => (BadgeTone::Strong, "Named by you"),
-            Self::Automatic => (BadgeTone::Neutral, "Named automatically"),
-            Self::Unnamed => (BadgeTone::Attention, "Needs a name"),
+            Self::Dismissed => (BadgeTone::Outline, Key::MeetingVoiceDismissed),
+            Self::Confirmed => (BadgeTone::Strong, Key::ReviewByYou),
+            Self::Automatic => (BadgeTone::Neutral, Key::ReviewAutomatic),
+            Self::Unnamed => (BadgeTone::Attention, Key::MeetingVoiceUnnamed),
             Self::Suggested => {
-                let name = &row.proposal.as_ref().expect("suggested speaker").name;
-                return (BadgeTone::Suggested, format!("Suggested · {name}"));
+                let name = row
+                    .proposal
+                    .as_ref()
+                    .expect("suggested speaker")
+                    .name_in(locale);
+                return (
+                    BadgeTone::Suggested,
+                    format!("{} · {name}", i18n::t_in(locale, Key::ReviewSuggested)),
+                );
             }
         };
-        (tone, label.to_owned())
+        (tone, i18n::t_in(locale, label).to_owned())
     }
 
     fn primary_control(self) -> SpeakerControl {
@@ -91,63 +98,83 @@ impl Decision {
     }
 }
 
-/// Shared wording for the speaker list and for other views that show time spoken.
-pub(crate) fn speech_time(seconds: f64, spoken: bool) -> String {
-    format!("{} of speech", speech_length(seconds, spoken))
-}
-
-pub(crate) fn speech_length(seconds: f64, spoken: bool) -> String {
-    if seconds > 0.0 && seconds < 1.0 {
-        if spoken { "less than 1 second" } else { "<1 s" }.into()
+fn speech_time_in(locale: Locale, seconds: f64, spoken: bool) -> String {
+    let duration = if seconds > 0.0 && seconds < 1.0 {
+        if spoken {
+            i18n::t_in(locale, Key::ReviewSubsecond).to_owned()
+        } else {
+            format!("<{}", length_in(locale, 1.))
+        }
     } else if spoken {
-        spoken_length(seconds)
+        spoken_length_in(locale, seconds)
     } else {
-        length(seconds)
-    }
+        length_in(locale, seconds)
+    };
+    i18n::fmt_in(locale, Key::ReviewSpeech, &[("duration", &duration)])
 }
 
-fn metadata(row: &SpeakerRow, spoken: bool) -> String {
-    let mut parts = vec![speech_time(row.talk_s, spoken)];
-    parts.extend(row.live_source.iter().cloned());
+fn metadata_in(locale: Locale, row: &SpeakerRow, spoken: bool) -> String {
+    let mut parts = vec![speech_time_in(locale, row.talk_s, spoken)];
+    if let Some(lines) = row.live_lines {
+        parts.push(i18n::plural_in(
+            locale,
+            i18n::PluralKey::ReviewNamedLive,
+            lines as u64,
+        ));
+    }
+    let voice_score = |score| {
+        i18n::fmt_in(
+            locale,
+            Key::ReviewVoiceScore,
+            &[("score", &voice_score_number_in(locale, score))],
+        )
+    };
     if let Some(score) = row.proposal.as_ref().and_then(|proposal| proposal.score) {
-        parts.push(format!("voice {score:.2}"));
+        parts.push(voice_score(score));
     }
     if let Some(group) = &row.merged {
         let members = group
             .members
             .iter()
-            .copied()
-            .map(voice_label)
+            .map(|id| voice_label_in(locale, *id))
             .collect::<Vec<_>>()
             .join(", ");
         match group.origin {
             GroupOrigin::Auto { score } => {
-                parts.push(format!("includes {members}"));
-                parts.push("merged automatically".into());
-                parts.push(format!("voice {score:.2}"));
+                parts.push(i18n::fmt_in(
+                    locale,
+                    Key::MeetingVoiceIncludes,
+                    &[("members", &members)],
+                ));
+                parts.push(i18n::t_in(locale, Key::MeetingVoiceMergedAutomatically).into());
+                parts.push(voice_score(score));
             }
-            GroupOrigin::User => parts.push(format!("includes {members}, merged by you")),
+            GroupOrigin::User => parts.push(i18n::fmt_in(
+                locale,
+                Key::MeetingVoiceMergedByYou,
+                &[("members", &members)],
+            )),
         }
     }
     parts.join(if spoken { ", " } else { " · " })
 }
 
-fn unavailable_audio(audio: &AudioSource) -> Option<&'static str> {
-    Some(match audio {
-        AudioSource::NoRecording => "Voice samples can't be played: this meeting has no recording.",
-        AudioSource::Deleted => {
-            "Voice samples can't be played: the audio was deleted. Names and the transcript stay."
-        }
-        AudioSource::Missing { .. } => {
-            "Voice samples can't be played until the recording file is back."
-        }
-        AudioSource::Available { .. } => return None,
-    })
+fn unavailable_audio(audio: &AudioSource, cx: &App) -> Option<&'static str> {
+    Some(i18n::t(
+        match audio {
+            AudioSource::NoRecording => Key::MeetingVoiceNoRecording,
+            AudioSource::Deleted => Key::MeetingVoiceDeleted,
+            AudioSource::Missing { .. } => Key::MeetingVoiceMissing,
+            AudioSource::Available { .. } => return None,
+        },
+        cx,
+    ))
 }
 
-fn speaker_count(data: &MeetingData) -> String {
+fn speaker_count(data: &MeetingData, cx: &App) -> String {
+    use i18n::PluralKey;
     let count = data.speakers.len();
-    let mut words = crate::ui::format::count(count as u64, "speaker", "speakers");
+    let mut words = i18n::plural(PluralKey::PeopleStateSpeakers, count as u64, cx);
     let Ok(review) = &data.voice_review else {
         return words;
     };
@@ -157,15 +184,19 @@ fn speaker_count(data: &MeetingData) -> String {
             .iter()
             .all(|row| matches!(row.assignment, Assignment::Auto | Assignment::Confirmed)) =>
         {
-            "all named".into()
+            i18n::t(Key::MeetingVoiceAllNamed, cx).into()
         }
-        0 => "none need a decision".into(),
-        1 => "1 needs a decision".into(),
-        decisions => format!("{decisions} need a decision"),
+        0 => i18n::t(Key::MeetingVoiceNonePending, cx).into(),
+        decisions => i18n::plural(PluralKey::MeetingVoicePending, decisions as u64, cx),
     };
     words.push_str(&format!(" · {status}"));
     if !review.too_short.is_empty() {
-        words.push_str(&format!(" · {} too short to tell", review.too_short.len()));
+        words.push_str(" · ");
+        words.push_str(&i18n::plural(
+            PluralKey::MeetingVoiceShortCount,
+            review.too_short.len() as u64,
+            cx,
+        ));
     }
     words
 }
@@ -217,7 +248,7 @@ impl MeetingView {
         if self.speaker_recheck_dismissed.as_ref() == Some(&revision) {
             return None;
         }
-        let error = state.recheck_error();
+        let error = state.recheck_error_in(locale);
         let text = match current {
             Some(status) => RecheckText {
                 // Only for the generation requested here, never for a
@@ -246,7 +277,9 @@ impl MeetingView {
         };
         // A failed newer read is reported even when an older status is
         // shown; that status stays, marked as the last known state.
-        let error = error.map(|cause| recheck_failure_in(locale, cause, current.is_some()));
+        let error = error
+            .as_deref()
+            .map(|cause| recheck_failure_in(locale, cause, current.is_some()));
         Some(render_recheck(
             "speaker-recheck",
             text,
@@ -269,28 +302,35 @@ impl MeetingView {
         id: impl Into<ElementId>,
         sid: SpeakerId,
         label: &str,
-        play_text: &str,
         cx: &Context<Self>,
     ) -> Button {
         let playing = self.sample_playing(sid);
         let playable = playing || self.speaker_sample(sid).is_some();
         button(
             id,
-            if playing { "Stop" } else { play_text }.to_owned(),
+            if playing {
+                i18n::t(Key::ReviewStop, cx).to_owned()
+            } else {
+                i18n::fmt(Key::MeetingVoicePlayNamed, &[("voice", label)], cx)
+            },
             playable,
             cx,
             move |this, _, cx| this.toggle_sample(sid, cx),
         )
         .ghost()
         .small()
-        .tooltip(if playing {
-            format!("Stop {label}'s sample")
-        } else {
-            format!("Play a sample of {label}")
-        })
+        .tooltip(i18n::fmt(
+            if playing {
+                Key::ReviewStopHelp
+            } else {
+                Key::ReviewPlayHelp
+            },
+            &[("speaker", label)],
+            cx,
+        ))
     }
 
-    /// "Possible duplicates": pairs that may be one voice, each with Play
+    /// Possible duplicates are pairs that may be one voice, each with Play
     /// (both), Merge and "Not the same person".
     fn duplicates_list(&self, data: &MeetingData, cx: &Context<Self>) -> Option<impl IntoElement> {
         let visible = |id| data.speakers.iter().any(|row| row.id == id);
@@ -303,13 +343,15 @@ impl MeetingView {
         let playable = matches!(data.audio, AudioSource::Available { .. });
         duplicates.peek()?;
         let theme = cx.theme();
-        let label = |id: SpeakerId| speaker_label(&data.meeting, id, &data.people);
+        let locale = i18n::locale(cx);
+        let label = |id: SpeakerId| speaker_label_in(locale, &data.meeting, id, &data.people);
         let rows = duplicates.enumerate().map(|(ix, d)| {
             let (a, b) = (d.a, d.b);
             let (a_label, b_label) = (label(a), label(b));
+            let description = d.text_in(locale, &b_label, &a_label);
             let merge = button(
                 ("duplicate-merge", ix),
-                format!("Merge into {a_label}"),
+                i18n::fmt(Key::MeetingVoiceMergeTarget, &[("target", &a_label)], cx),
                 true,
                 cx,
                 move |this, window, cx| {
@@ -324,10 +366,14 @@ impl MeetingView {
                 },
             )
             .small()
-            .accessibility_label(format!("Merge into {a_label}: {b_label}"));
+            .accessibility_label(i18n::fmt(
+                Key::MeetingVoiceMergePair,
+                &[("target", &a_label), ("source", &b_label)],
+                cx,
+            ));
             let not_same = button(
                 ("duplicate-not-same", ix),
-                "Not the same person",
+                i18n::t(Key::MeetingVoiceNotSameButton, cx),
                 true,
                 cx,
                 move |this, window, cx| {
@@ -336,17 +382,25 @@ impl MeetingView {
             )
             .ghost()
             .small()
-            .accessibility_label(format!("Not the same person · {b_label} and {a_label}"))
-            .tooltip(format!("{b_label} and {a_label} are not the same person"));
+            .accessibility_label(i18n::fmt(
+                Key::MeetingVoiceNotSamePair,
+                &[("first", &b_label), ("second", &a_label)],
+                cx,
+            ))
+            .tooltip(i18n::fmt(
+                Key::MeetingVoiceNotSameHint,
+                &[("first", &b_label), ("second", &a_label)],
+                cx,
+            ));
             div()
                 .id(("duplicate", ix))
                 .role(Role::ListItem)
-                .aria_label(d.text.clone())
+                .aria_label(description.clone())
                 .flex()
                 .flex_col()
                 .gap_1()
                 .py_1()
-                .child(div().text_role(TextRole::Reading).child(d.text.clone()))
+                .child(div().text_role(TextRole::Reading).child(description))
                 .child(
                     div()
                         .flex()
@@ -358,14 +412,12 @@ impl MeetingView {
                                     ("duplicate-play-b", ix),
                                     b,
                                     &b_label,
-                                    &format!("Play {b_label}"),
                                     cx,
                                 ))
                                 .child(self.sample_button(
                                     ("duplicate-play-a", ix),
                                     a,
                                     &a_label,
-                                    &format!("Play {a_label}"),
                                     cx,
                                 ))
                         })
@@ -386,17 +438,22 @@ impl MeetingView {
                 .border_color(theme.warning)
                 .child(crate::ui::heading(
                     "duplicates-heading",
-                    "Possible duplicates",
+                    i18n::t(Key::ReviewDuplicates, cx),
                 ))
-                .child(text_line(
-                    "duplicates-explanation", Role::Label,
-                    "Merging shows two speakers as one. No line changes, and Unmerge undoes it.",
-                ).text_role(TextRole::Caption).text_color(theme.muted_foreground))
+                .child(
+                    text_line(
+                        "duplicates-explanation",
+                        Role::Label,
+                        i18n::t(Key::MeetingVoiceMergeHelp, cx),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(theme.muted_foreground),
+                )
                 .child(
                     div()
                         .id("possible-duplicates")
                         .role(Role::List)
-                        .aria_label("Possible duplicate pairs")
+                        .aria_label(i18n::t(Key::MeetingVoicePairs, cx))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -624,7 +681,8 @@ impl MeetingView {
         let unconfirm_person = (Decision::of(row) == Decision::Confirmed)
             .then(|| row.confirmed_person.clone())
             .flatten();
-        let source_name = row.label.clone();
+        let locale = i18n::locale(cx);
+        let source_name = row.label_in(locale);
         let group = row.merged.as_ref().map(|group| group.group_id.clone());
         let targets = data
             .grouping
@@ -633,7 +691,7 @@ impl MeetingView {
             .into_iter()
             .flatten()
             .filter_map(|target| data.speakers.iter().find(|row| row.id == *target))
-            .map(|row| (row.id, row.label.clone(), row.talk_s))
+            .map(|row| (row.id, row.label_in(i18n::locale(cx)), row.talk_s))
             .collect::<Vec<_>>();
         self.end_naming(cx);
         self.select_speaker(speaker, cx);
@@ -668,7 +726,7 @@ impl MeetingView {
                 }
             }
         };
-        let name = format!("More actions for {source_name}");
+        let name = i18n::fmt_in(locale, Key::MeetingVoiceMore, &[("voice", &source_name)]);
         let popup = kit::RowPopup::open(
             position,
             &opener,
@@ -678,38 +736,49 @@ impl MeetingView {
             |menu| {
                 menu.when(dismiss_speaker, |menu| {
                     menu.item(
-                        kit::MenuItem::new("Can't tell").on_click(command(MenuCommand::Dismiss)),
+                        kit::MenuItem::new(i18n::t_in(locale, Key::ReviewCantTell))
+                            .on_click(command(MenuCommand::Dismiss)),
                     )
                 })
                 .when_some(unconfirm_person, |menu, person| {
                     menu.item(
-                        kit::MenuItem::new("Not this person")
+                        kit::MenuItem::new(i18n::t_in(locale, Key::ReviewNotThis))
                             .on_click(command(MenuCommand::Unconfirm(person))),
                     )
                 })
                 .when(!targets.is_empty(), |menu| {
                     let command = command.clone();
-                    menu.submenu("Merge into", move |menu| {
-                        targets.iter().fold(menu, |menu, (target, name, time)| {
-                            let label = format!("{name} · {}", speech_time(*time, false));
-                            let kept = *target;
-                            menu.item(
-                                kit::MenuItem::new(label)
-                                    .id(("speaker-merge-target-label", kept.number() as usize))
-                                    .accessible_name(format!("Merge {source_name} into {name}"))
-                                    .on_click(command(MenuCommand::Group(GroupingChange::Merge {
-                                        kept,
-                                        members: vec![speaker],
-                                    }))),
-                            )
-                        })
-                    })
+                    menu.submenu(
+                        i18n::t_in(locale, Key::MeetingVoiceMergeInto),
+                        move |menu| {
+                            targets.iter().fold(menu, |menu, (target, name, time)| {
+                                let label =
+                                    format!("{name} · {}", speech_time_in(locale, *time, false));
+                                let kept = *target;
+                                menu.item(
+                                    kit::MenuItem::new(label)
+                                        .id(("speaker-merge-target-label", kept.number() as usize))
+                                        .accessible_name(i18n::fmt_in(
+                                            locale,
+                                            Key::MeetingVoiceMergeAction,
+                                            &[("source", &source_name), ("target", name)],
+                                        ))
+                                        .on_click(command(MenuCommand::Group(
+                                            GroupingChange::Merge {
+                                                kept,
+                                                members: vec![speaker],
+                                            },
+                                        ))),
+                                )
+                            })
+                        },
+                    )
                 })
                 .when_some(group, |menu, group| {
                     menu.item(
-                        kit::MenuItem::new("Unmerge").on_click(command(MenuCommand::Group(
-                            GroupingChange::Unmerge { group },
-                        ))),
+                        kit::MenuItem::new(i18n::t_in(locale, Key::MeetingVoiceUnmerge)).on_click(
+                            command(MenuCommand::Group(GroupingChange::Unmerge { group })),
+                        ),
                     )
                 })
             },
@@ -766,7 +835,7 @@ impl MeetingView {
             session.target == NamingTarget::Speaker(speaker) && session.speaker_anchor == anchor
         }) {
             let id = speaker.number() as usize;
-            let voice = voice_label(speaker);
+            let voice = voice_label_in(i18n::locale(cx), speaker);
             session.popover.render(
                 ("speaker-naming", id),
                 trigger,
@@ -778,7 +847,7 @@ impl MeetingView {
                     ))
                     .child(crate::ui::naming_popover::scope_note(
                         ("speaker-naming-scope", id),
-                        crate::ui::naming_popover::all_lines(&voice),
+                        i18n::fmt(Key::ReviewAllLines, &[("voice", &voice)], cx),
                     ))
                     .child(session.picker.clone()),
                 window,
@@ -811,9 +880,9 @@ impl MeetingView {
             .as_ref()
             .is_ok_and(|review| review.too_short.contains(&speaker))
         {
-            (BadgeTone::Outline, "Too short to tell".into())
+            (BadgeTone::Outline, i18n::t(Key::ReviewTooShort, cx).into())
         } else {
-            decision.badge(row)
+            decision.badge(row, i18n::locale(cx))
         };
         let primary = |button: Button, control| {
             button.when(
@@ -821,8 +890,11 @@ impl MeetingView {
                 |button| kit::primary(button, false, cx),
             )
         };
-        let label = &row.label;
-        let aria = format!("{label}, {state}, {}", metadata(row, true));
+        let label = &row.label_in(i18n::locale(cx));
+        let aria = format!(
+            "{label}, {state}, {}",
+            metadata_in(i18n::locale(cx), row, true)
+        );
         let caption = kit::row_metadata_colour(selected, cx);
         let playable = matches!(data.audio, AudioSource::Available { .. });
         let samples = SampleControls {
@@ -876,21 +948,26 @@ impl MeetingView {
         if let Some(proposal) = proposal {
             let accept = proposal.person_id.clone();
             let reject = accept.clone();
+            let name = proposal.name_in(i18n::locale(cx));
             let accept_name = if decision == Decision::Automatic {
-                format!("Accept {}, named automatically", proposal.name)
+                i18n::fmt(Key::MeetingVoiceAcceptAuto, &[("name", name)], cx)
             } else {
-                format!("Accept {} for {}", proposal.name, voice_label(speaker))
+                i18n::fmt(
+                    Key::MeetingVoiceAccept,
+                    &[
+                        ("name", name),
+                        ("voice", &voice_label_in(i18n::locale(cx), speaker)),
+                    ],
+                    cx,
+                )
             };
-            let reject_tip = format!(
-                "BroScribe won't suggest {} for this speaker again",
-                proposal.name
-            );
+            let reject_tip = i18n::fmt(Key::MeetingVoiceRejectTip, &[("name", name)], cx);
             actions = actions
                 .child(hint(
                     primary(
                         button(
                             ("speaker-accept", id),
-                            "Accept",
+                            i18n::t(Key::ReviewAccept, cx),
                             true,
                             cx,
                             move |this, window, cx| {
@@ -907,12 +984,12 @@ impl MeetingView {
                         SpeakerControl::Accept,
                     ),
                     &Decide,
-                    "BroScribe learns this voice from the speaker's samples",
+                    i18n::t(Key::MeetingVoiceLearnTip, cx),
                 ))
                 .child(hint(
                     button(
                         ("speaker-reject", id),
-                        "Reject",
+                        i18n::t(Key::ReviewReject, cx),
                         true,
                         cx,
                         move |this, window, cx| {
@@ -924,10 +1001,13 @@ impl MeetingView {
                     .ghost()
                     .tab_stop(selected)
                     .track_focus(focus(SpeakerControl::Reject))
-                    .accessibility_label(format!(
-                        "Reject {} for {}",
-                        proposal.name,
-                        voice_label(speaker)
+                    .accessibility_label(i18n::fmt(
+                        Key::MeetingVoiceReject,
+                        &[
+                            ("name", name),
+                            ("voice", &voice_label_in(i18n::locale(cx), speaker)),
+                        ],
+                        cx,
                     )),
                     &Reject,
                     &reject_tip,
@@ -937,7 +1017,7 @@ impl MeetingView {
                         ("speaker-reference-voice", id),
                         data,
                         &proposal.person_id,
-                        &proposal.name,
+                        name,
                         reference_origin,
                         cx,
                     )
@@ -948,11 +1028,14 @@ impl MeetingView {
             let named = matches!(decision, Decision::Confirmed | Decision::Automatic);
             let (visible, name) = if named {
                 (
-                    "Change person…",
-                    format!("Change person… for {label}'s voice"),
+                    i18n::t(Key::MeetingVoiceChange, cx),
+                    i18n::fmt(Key::MeetingVoiceChangeFor, &[("voice", label)], cx),
                 )
             } else {
-                ("Name…", format!("Name… {label}"))
+                (
+                    i18n::t(Key::ReviewName, cx),
+                    i18n::fmt(Key::MeetingVoiceNameFor, &[("voice", label)], cx),
+                )
             };
             let name_button = button(
                 ("speaker-name", id),
@@ -979,11 +1062,11 @@ impl MeetingView {
             if decision == Decision::Confirmed
                 && let Some(person) = row.confirmed_person.clone()
             {
-                let tip = format!("Remove {label} from this speaker and stop suggesting them here");
+                let tip = i18n::fmt(Key::MeetingVoiceRemoveTip, &[("name", label)], cx);
                 actions = actions.child(hint(
                     button(
                         ("speaker-unconfirm", id),
-                        "Not this person",
+                        i18n::t(Key::ReviewNotThis, cx),
                         true,
                         cx,
                         move |this, window, cx| {
@@ -995,9 +1078,13 @@ impl MeetingView {
                     .ghost()
                     .tab_stop(selected)
                     .track_focus(focus(SpeakerControl::Unconfirm))
-                    .accessibility_label(format!(
-                        "Not this person: remove confirmation of {label} for {}",
-                        voice_label(speaker)
+                    .accessibility_label(i18n::fmt(
+                        Key::MeetingVoiceUnconfirm,
+                        &[
+                            ("name", label),
+                            ("voice", &voice_label_in(i18n::locale(cx), speaker)),
+                        ],
+                        cx,
                     )),
                     &Reject,
                     &tip,
@@ -1007,11 +1094,14 @@ impl MeetingView {
         if matches!(decision, Decision::Dismissed | Decision::Unnamed) {
             let restore = decision == Decision::Dismissed;
             let (visible, name) = if restore {
-                ("Restore", format!("Restore {label} to the review queue"))
+                (
+                    i18n::t(Key::ReviewRestore, cx),
+                    i18n::fmt(Key::ReviewRestoreHelp, &[("label", label)], cx),
+                )
             } else {
                 (
-                    "Can't tell",
-                    format!("Can't tell: dismiss {label} from review without naming it"),
+                    i18n::t(Key::ReviewCantTell, cx),
+                    i18n::fmt(Key::MeetingVoiceDismiss, &[("voice", label)], cx),
                 )
             };
             let review_button = button(
@@ -1048,7 +1138,7 @@ impl MeetingView {
         }
         let has_menu = self.speaker_has_menu(row, data);
         if has_menu {
-            let name = format!("More actions for {label}");
+            let name = i18n::fmt(Key::MeetingVoiceMore, &[("voice", label)], cx);
             let more = Button::new(("speaker-more", id))
                 .icon(gpui::assets::IconName::Ellipsis)
                 .small()
@@ -1074,7 +1164,7 @@ impl MeetingView {
             actions = actions.child(
                 button(
                     ("speaker-transcript", id),
-                    "Go to transcript",
+                    i18n::t(Key::MeetingVoiceTranscript, cx),
                     true,
                     cx,
                     move |this: &mut Self, window, cx| {
@@ -1086,7 +1176,11 @@ impl MeetingView {
                 .ghost()
                 .small()
                 .tab_stop(selected)
-                .accessibility_label(format!("Go to transcript for {label}")),
+                .accessibility_label(i18n::fmt(
+                    Key::MeetingVoiceTranscriptFor,
+                    &[("voice", label)],
+                    cx,
+                )),
             );
         }
         let detail_popover = self
@@ -1101,9 +1195,9 @@ impl MeetingView {
             move |this, window, cx| this.toggle_speaker_details(speaker, window, cx),
         )
         .accessibility_label(if detail_popover.is_some() {
-            format!("Close voice controls for {label}")
+            i18n::fmt(Key::MeetingVoiceControlsClose, &[("voice", label)], cx)
         } else {
-            format!("Open voice controls for {label}")
+            i18n::fmt(Key::MeetingVoiceControlsOpen, &[("voice", label)], cx)
         })
         .track_focus(focus(SpeakerControl::Details))
         .tab_stop(selected);
@@ -1120,7 +1214,7 @@ impl MeetingView {
             let heading = popover.render(
                 ("speaker-details-popover", id),
                 details,
-                format!("Voice controls for {label}"),
+                i18n::fmt(Key::MeetingVoiceControls, &[("voice", label)], cx),
                 || {
                     kit::stack()
                         .child(crate::ui::heading(
@@ -1200,34 +1294,42 @@ impl MeetingView {
             .child(
                 div()
                     .id(("speaker-talk", id))
-                    .spoken(Role::Label, metadata(row, true))
+                    .spoken(Role::Label, metadata_in(i18n::locale(cx), row, true))
                     .whitespace_normal()
                     .text_role(TextRole::Caption)
                     .text_color(caption)
-                    .child(metadata(row, false))
+                    .child(metadata_in(i18n::locale(cx), row, false))
                     .test_support(),
             )
             .when(total_speech > 0., |item| {
-                let share = crate::ui::format::percent(
+                let share = crate::ui::format::percent_in(
+                    i18n::locale(cx),
                     (row.talk_s.max(0.) * 100. / total_speech).round() as u8,
                 );
                 item.child(
                     text_line(
                         ("speaker-share", id),
                         Role::Label,
-                        format!("{share} of speech"),
+                        i18n::fmt(Key::ReviewSpeech, &[("duration", &share)], cx),
                     )
                     .text_role(TextRole::Caption)
                     .text_color(caption),
                 )
             })
-            .children(row.identity_conflict.iter().map(|note| {
-                text_line(("speaker-identity-conflict", id), Role::Label, note.clone())
+            .children(conflict.map(|conflict| {
+                let names = identity_conflict_names(i18n::locale(cx), conflict, &data.people);
+                let note = crate::views::review::conflict_message(
+                    speaker,
+                    conflict,
+                    |id| names[id].clone(),
+                    cx,
+                );
+                text_line(("speaker-identity-conflict", id), Role::Label, note)
                     .text_role(TextRole::Caption)
                     .text_color(caption)
             }))
             .children(conflict.and_then(|conflict| {
-                let names = identity_conflict_names(conflict, &data.people);
+                let names = identity_conflict_names(i18n::locale(cx), conflict, &data.people);
                 let mut buttons = conflict
                     .people()
                     .enumerate()
@@ -1265,7 +1367,7 @@ impl MeetingView {
                     text_line(
                         ("speaker-no-sample", id),
                         Role::Label,
-                        "No voice sample for this speaker.",
+                        i18n::t(Key::ReviewNoSample, cx),
                     )
                     .text_role(TextRole::Caption)
                     .text_color(caption),
@@ -1286,7 +1388,7 @@ impl MeetingView {
                         .map(|undo| {
                             button(
                                 ("undo-dismiss", id),
-                                "Undo",
+                                i18n::t(Key::MenuEditUndo, cx),
                                 true,
                                 cx,
                                 |this, window, cx| this.undo_dismiss(window, cx),
@@ -1294,9 +1396,10 @@ impl MeetingView {
                             .ghost()
                             .small()
                             .tab_stop(selected)
-                            .accessibility_label(format!(
-                                "Undo: return {} to the review queue",
-                                undo.label
+                            .accessibility_label(i18n::fmt(
+                                Key::ReviewUndoReturn,
+                                &[("voice", &self.speaker_label(undo.speaker, cx))],
+                                cx,
                             ))
                         }),
                 )
@@ -1313,8 +1416,11 @@ impl MeetingView {
         if rows.is_empty() {
             return None;
         }
-        let title = "Voices without a transcript";
-        let heading = format!("{title} ({})", rows.len());
+        let title = i18n::t(Key::ReviewWithout, cx);
+        let heading = format!(
+            "{title} ({})",
+            crate::ui::format::count_in(i18n::locale(cx), rows.len() as u64)
+        );
         Some(
             div()
                 .id("speakers-without-evidence")
@@ -1343,7 +1449,7 @@ impl MeetingView {
                             text_line(
                                 "speakers-without-evidence-hint",
                                 Role::Label,
-                                "No playable samples for these speakers.",
+                                i18n::t(Key::MeetingVoiceNoSamples, cx),
                             )
                             .text_role(TextRole::Caption)
                             .text_color(cx.theme().muted_foreground),
@@ -1359,14 +1465,14 @@ impl MeetingView {
                                         Role::ListItem,
                                         format!(
                                             "{} · {}",
-                                            row.label,
-                                            speech_time(row.talk_s, false)
+                                            row.label_in(i18n::locale(cx)),
+                                            speech_time_in(i18n::locale(cx), row.talk_s, false)
                                         ),
                                     )
                                     .aria_label(format!(
                                         "{}, {}",
-                                        row.label,
-                                        speech_time(row.talk_s, true)
+                                        row.label_in(i18n::locale(cx)),
+                                        speech_time_in(i18n::locale(cx), row.talk_s, true)
                                     ))
                                     .px_3()
                                     .py_2()
@@ -1392,7 +1498,7 @@ impl MeetingView {
             return caption(
                 "speakers-empty",
                 Role::Status,
-                "Speaker identification was off for this import.".into(),
+                i18n::t(Key::MeetingVoiceOff, cx).into(),
             )
             .into_any_element();
         }
@@ -1405,7 +1511,7 @@ impl MeetingView {
         let list = div()
             .id("speaker-list")
             .role(Role::List)
-            .aria_label("Meeting speakers")
+            .aria_label(i18n::t(Key::MeetingVoiceList, cx))
             .set_size(data.speakers.len())
             .aria_keyshortcuts("Enter R N D ArrowUp ArrowDown ArrowLeft ArrowRight Space")
             .track_focus(&self.speaker_list_focus.clone().tab_index(0).tab_stop(true))
@@ -1456,9 +1562,9 @@ impl MeetingView {
                         "speakers-empty",
                         Role::Status,
                         if data.meeting.processing.status == ProcessingStatus::Done {
-                            "No speakers were found in this recording.".into()
+                            i18n::t(Key::MeetingVoiceEmpty, cx).into()
                         } else {
-                            "Speakers appear when the final transcript is ready.".into()
+                            i18n::t(Key::MeetingVoiceWait, cx).into()
                         },
                     )
                     .p_2(),
@@ -1491,7 +1597,7 @@ impl MeetingView {
                     .px_4()
                     .py_2()
                     .when_some(
-                        unavailable_audio(&data.audio).filter(|_| !data.speakers.is_empty()),
+                        unavailable_audio(&data.audio, cx).filter(|_| !data.speakers.is_empty()),
                         |view, reason| {
                             view.child(caption("speakers-no-audio", Role::Status, reason.into()))
                         },
@@ -1508,16 +1614,20 @@ impl MeetingView {
                                 .items_center()
                                 .gap(kit::SPACE_2)
                                 .child(
-                                    caption("speakers-count", Role::Status, speaker_count(data))
-                                        .min_w_0()
-                                        .max_w_full(),
+                                    caption(
+                                        "speakers-count",
+                                        Role::Status,
+                                        speaker_count(data, cx),
+                                    )
+                                    .min_w_0()
+                                    .max_w_full(),
                                 )
                                 .when(can_identify, |row| {
                                     let meeting = self.meeting_id.clone();
                                     row.child(
                                         button(
                                             "speakers-identify",
-                                            "Identify voices",
+                                            i18n::t(Key::NavIdentifyVoices, cx),
                                             true,
                                             cx,
                                             move |this, _, cx| {
@@ -1529,7 +1639,7 @@ impl MeetingView {
                                         )
                                         .small()
                                         .outline()
-                                        .tooltip("Answer this meeting’s voices one at a time"),
+                                        .tooltip(i18n::t(Key::MeetingVoiceIdentifyTip, cx)),
                                     )
                                 }),
                         )
@@ -1729,7 +1839,7 @@ mod tests {
                     ),
                 ]) {
                     let state = Decision::of(row);
-                    assert_eq!(state.badge(row), (tone, words.into()));
+                    assert_eq!(state.badge(row, Locale::EnUs), (tone, words.into()));
                     assert_eq!(state.primary_control(), primary);
                     assert!(
                         tree.read(tree.find(&format!("speaker-{}", row.id.number())))
@@ -1834,10 +1944,10 @@ mod tests {
         handle.update(cx, |view, _, _| {
             let rows = &view.data.as_ref().unwrap().speakers;
             assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [sid(2), sid(1)]);
-            assert_eq!(metadata(&rows[0], false), "52 s of speech · voice 0.70 · includes Voice 3 · merged automatically · voice 0.93");
+            assert_eq!(metadata_in(Locale::EnUs, &rows[0], false), "52 s of speech · voice 0.70 · includes Voice 3 · merged automatically · voice 0.93");
             let mut row = rows[0].clone();
             row.merged.as_mut().unwrap().origin = GroupOrigin::User;
-            assert_eq!(metadata(&row, false), "52 s of speech · voice 0.70 · includes Voice 3, merged by you");
+            assert_eq!(metadata_in(Locale::EnUs, &row, false), "52 s of speech · voice 0.70 · includes Voice 3, merged by you");
         }).unwrap();
         let named = spoken_nodes(&handle, cx);
         assert_eq!(

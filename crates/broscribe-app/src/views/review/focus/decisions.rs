@@ -15,7 +15,7 @@ pub(in crate::views::review) struct RestoreOccurrence {
 
 struct BatchResult {
     changed: Vec<RestoreOccurrence>,
-    failed: Vec<String>,
+    failed: Vec<broscribe_core::Error>,
     publications: BTreeMap<MeetingId, TranscriptRevision>,
 }
 
@@ -25,7 +25,7 @@ struct RestoreResult {
     first_restored: Option<RowKey>,
     conflicts: usize,
     retry: Vec<RestoreOccurrence>,
-    retry_cause: Option<String>,
+    retry_cause: Option<broscribe_core::Error>,
 }
 
 impl ReviewView {
@@ -78,7 +78,7 @@ impl ReviewView {
             let action = person.map_or(Action::Dismiss(true), Action::Reject);
             self.run_with(
                 key,
-                voice_label(&row.entry.item, cx),
+                row.entry.item.meeting_title.clone(),
                 row.fence.clone(),
                 action,
                 row.speaker_revision(),
@@ -110,7 +110,7 @@ impl ReviewView {
         let library = app.library().clone();
         let config = app.config().clone();
         let cli = app.cli().clone();
-        let label = voice_label(&row.entry.item, cx);
+        let meeting_title = row.entry.item.meeting_title.clone();
         let route = self.route_generation;
         self.clear_identity_preview(cx);
         self.end_naming(cx);
@@ -147,14 +147,14 @@ impl ReviewView {
                         };
                         view.show_batch_result(action, count, &outcome.failed, cx);
                         if !reject && count > 0 && view.route_generation == route {
-                            view.focus_intend(&key, i18n::t(Key::ReviewCantOutcome, cx));
-                            view.offer_undo(key, label, fence, None, cx);
+                            view.focus_intend(&key, Outcome::CantTell);
+                            view.offer_undo(key, meeting_title, fence, None, cx);
                             if let Some(undo) = &mut view.undo {
                                 undo.group = Some(outcome.changed);
                             }
                         }
                     }
-                    Err(error) => view.show_batch_error(i18n::t(Key::ReviewBatchError, cx), &error),
+                    Err(error) => view.show_batch_error(Key::ReviewBatchError, &error, cx),
                 }
                 view.clear_focus_selection();
                 view.refresh_after_group(cx);
@@ -212,9 +212,7 @@ impl ReviewView {
                             batch.conflicts += 1
                         }
                         Err(error) => {
-                            batch
-                                .retry_cause
-                                .get_or_insert_with(|| core_user_text(&error));
+                            batch.retry_cause.get_or_insert(error);
                             batch.retry.push(receipt);
                         }
                     }
@@ -254,7 +252,11 @@ impl ReviewView {
                                 cx,
                             );
                             message.push(' ');
-                            message.push_str(&failure_text(&heading, &cause, ""));
+                            message.push_str(&failure_text(
+                                &heading,
+                                &review_cause_in(i18n::locale(cx), &cause),
+                                "",
+                            ));
                         }
                         if view
                             .undo
@@ -272,9 +274,7 @@ impl ReviewView {
                         }
                         view.message = Some(message);
                     }
-                    Err(error) => {
-                        view.show_batch_error(i18n::t(Key::ReviewBatchRestoreError, cx), &error)
-                    }
+                    Err(error) => view.show_batch_error(Key::ReviewBatchRestoreError, &error, cx),
                 }
                 view.refresh_after_group(cx);
             })
@@ -283,7 +283,13 @@ impl ReviewView {
         .detach();
     }
 
-    fn show_batch_result(&mut self, action: &str, count: usize, failures: &[String], cx: &App) {
+    fn show_batch_result(
+        &mut self,
+        action: &str,
+        count: usize,
+        failures: &[broscribe_core::Error],
+        cx: &App,
+    ) {
         let changed = i18n::plural(PluralKey::ReviewVoices, count as u64, cx);
         self.message_kind = if failures.is_empty() {
             StatusKind::Done
@@ -302,7 +308,7 @@ impl ReviewView {
                             "count",
                             &i18n::plural(PluralKey::ReviewVoices, failures.len() as u64, cx),
                         ),
-                        ("first", first),
+                        ("first", &review_cause_in(i18n::locale(cx), first)),
                     ],
                     cx,
                 )
@@ -310,9 +316,9 @@ impl ReviewView {
         ));
     }
 
-    fn show_batch_error(&mut self, heading: &str, error: &broscribe_core::Error) {
+    fn show_batch_error(&mut self, heading: Key, error: &broscribe_core::Error, cx: &App) {
         self.message_kind = StatusKind::Failed;
-        self.message = Some(failure_text(heading, &core_user_text(error), ""));
+        self.message = Some(review_failure_in(i18n::locale(cx), heading, error));
     }
 
     fn refresh_after_group(&mut self, cx: &mut Context<Self>) {
@@ -387,7 +393,7 @@ fn apply_group(
             match change {
                 Ok(Some(receipt)) => result.changed.push(receipt),
                 Ok(None) => {}
-                Err(error) => result.failed.push(core_user_text(&error)),
+                Err(error) => result.failed.push(error),
             }
         }
         Ok(result)

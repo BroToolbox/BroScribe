@@ -100,54 +100,58 @@ pub(super) fn keep_recording_label(kept: bool, locale: i18n::Locale) -> &'static
 pub(super) fn retention_description(
     data: &MeetingData,
     config: &broscribe_core::config::Config,
+    locale: i18n::Locale,
 ) -> String {
+    let text = |key| i18n::t_in(locale, key).to_owned();
     if let Some(entry) = &data.retention_pending {
-        return entry.heading().into();
+        return text(if entry.needs_confirmation() {
+            Key::MeetingHeaderConfirm
+        } else if !entry.untouched {
+            Key::MeetingHeaderInterrupted
+        } else {
+            Key::MeetingHeaderAttention
+        });
     }
     match data.audio {
-        AudioSource::NoRecording => return "No recording".into(),
-        AudioSource::Missing { .. } => return "Recording missing".into(),
-        AudioSource::Deleted => return "Recording deleted".into(),
+        AudioSource::NoRecording => return text(Key::MeetingNoRecording),
+        AudioSource::Missing { .. } => return text(Key::MeetingRecordingMissing),
+        AudioSource::Deleted => return text(Key::MeetingHeaderDeleted),
         AudioSource::Available { .. } => {}
     }
     if !is_referenced(data) && data.recording_legacy {
-        return "Created by an older version of BroScribe (left in place by the Storage rule)"
-            .into();
+        return text(Key::MeetingHeaderLegacy);
     }
     if !is_referenced(data) && is_kept(data) {
-        return "Kept whatever Storage settings say".into();
+        return text(Key::MeetingHeaderKept);
     }
     let now = broscribe_core::schema::now();
     let status =
         broscribe_core::retention::explain(&data.meeting, config, now, data.recording_in_use);
-    match status.verdict {
-        Verdict::Keep(KeepReason::NoRecording) => "No recording".into(),
-        Verdict::Keep(KeepReason::NotAvailable) => {
-            if matches!(data.audio, AudioSource::Deleted) {
-                "Recording deleted".into()
-            } else {
-                "Recording missing".into()
+    text(match status.verdict {
+        Verdict::Keep(KeepReason::NoRecording) => Key::MeetingNoRecording,
+        Verdict::Keep(KeepReason::NotAvailable) => Key::MeetingRecordingMissing,
+        Verdict::Keep(KeepReason::Reference) => Key::MeetingHeaderReference,
+        Verdict::Keep(KeepReason::Legacy) => Key::MeetingHeaderLegacy,
+        Verdict::Keep(KeepReason::NotProcessed) => Key::MeetingHeaderProcessing,
+        Verdict::Keep(KeepReason::LiveJobs) => Key::MeetingHeaderInUse,
+        Verdict::Keep(KeepReason::Override) => Key::MeetingHeaderOverride,
+        Verdict::Keep(KeepReason::Policy) => Key::MeetingHeaderPolicy,
+        Verdict::Keep(KeepReason::WaitingForNames) => Key::MeetingHeaderReview,
+        Verdict::Keep(KeepReason::NotYetDue) => {
+            if let Some(date) = status.due_at {
+                return i18n::fmt_in(
+                    locale,
+                    Key::MeetingHeaderUntil,
+                    &[(
+                        "date",
+                        &crate::ui::format::local_date_time_in(locale, &date),
+                    )],
+                );
             }
+            Key::MeetingHeaderPolicy
         }
-        Verdict::Keep(KeepReason::Reference) => "Original file kept outside the library".into(),
-        Verdict::Keep(KeepReason::Legacy) => {
-            "Created by an older version of BroScribe (left in place by the Storage rule)".into()
-        }
-        Verdict::Keep(KeepReason::NotProcessed) => "Kept while transcription is unfinished".into(),
-        Verdict::Keep(KeepReason::LiveJobs) => {
-            "Kept while background work uses the recording".into()
-        }
-        Verdict::Keep(KeepReason::Override) => "Kept for this meeting by your choice".into(),
-        Verdict::Keep(KeepReason::Policy) => "Kept by your library’s retention policy".into(),
-        Verdict::Keep(KeepReason::WaitingForNames) => {
-            "Kept while voices are waiting for review".into()
-        }
-        Verdict::Keep(KeepReason::NotYetDue) => status.due_at.map_or_else(
-            || "Kept by your library’s retention policy".into(),
-            |date| format!("Kept until {}", local_date_time(&date)),
-        ),
-        Verdict::Delete(_) => "Due for deletion".into(),
-    }
+        Verdict::Delete(_) => Key::MeetingHeaderDue,
+    })
 }
 
 fn sweep_timing() -> String {
@@ -342,7 +346,12 @@ fn plan_has_dialog(plan: &serde_json::Value) -> bool {
 }
 
 /// Reports the primary recording's result and any related items kept.
+#[cfg(test)]
 fn delete_recording_notice(reply: &serde_json::Value) -> Notice {
+    delete_recording_notice_in(Locale::EnUs, reply)
+}
+
+fn delete_recording_notice_in(locale: Locale, reply: &serde_json::Value) -> Notice {
     let deleted = reply["deleted"] == true || reply["state"] == "deleted";
     let done = if reply["recording_outcome"] == "already_absent" {
         if reply["files_removed"].as_u64().unwrap_or_default() > 0 {
@@ -377,7 +386,7 @@ fn delete_recording_notice(reply: &serde_json::Value) -> Notice {
         Notice::Info(done.into())
     } else if pending.is_object() {
         let lead = if pending["untouched"] == true && !started {
-            "Nothing was deleted."
+            i18n::t_in(locale, Key::MeetingFailureNothingDeleted)
         } else {
             interrupted
         };
@@ -599,7 +608,7 @@ impl MeetingView {
                     }
                     Ok(ops::RecordingKeepOutcome::Changed(edit, effect)) => {
                         if let Some(redo) = redo {
-                            view.finish_recording_keep_replay(redo, Ok(edit.recording))
+                            view.finish_recording_keep_replay(redo, Ok(edit.recording), cx)
                         } else {
                             let (kind, message) = if let Some(effect) = effect {
                                 let timing = policy_effect(
@@ -627,11 +636,11 @@ impl MeetingView {
                     }
                     Err(error) => {
                         if let Some(redo) = redo {
-                            view.finish_recording_keep_replay(redo, Err(error))
+                            view.finish_recording_keep_replay(redo, Err(error), cx)
                         } else {
                             Notice::Error(failure_text(
-                                "Couldn't change how this recording is kept.",
-                                &meeting_user_text(&error),
+                                i18n::t(Key::MeetingFailureKeep, cx),
+                                &meeting_user_text_in(i18n::locale(cx), &error),
                                 "",
                             ))
                         }
@@ -693,7 +702,10 @@ impl MeetingView {
                         {
                             data.retention_pending_saved = pending.preview_only;
                             data.retention_pending = Some(pending);
-                            view.recording_action_error("Nothing was deleted.", cx);
+                            view.recording_action_error(
+                                i18n::t(Key::MeetingFailureNothingDeleted, cx),
+                                cx,
+                            );
                             if !view.recording_retention_open(cx) {
                                 view.show_recording_retention_from(false, &opener, window, cx);
                             }
@@ -711,9 +723,9 @@ impl MeetingView {
                         view.recording_options_open = false;
                         view.recording_action_error(
                             &failure_text(
-                                "Couldn't check recording deletion.",
-                                &error.user_text(),
-                                "Nothing was deleted.",
+                                i18n::t(Key::MeetingFailureDeleteCheck, cx),
+                                &error.user_text_in(i18n::locale(cx)),
+                                i18n::t(Key::MeetingFailureNothingDeleted, cx),
                             ),
                             cx,
                         );
@@ -954,7 +966,7 @@ impl MeetingView {
                         view.focus_about(about::Section::Details, window, cx);
                     }
                     if let Some(left) = crate::views::removal_result::LeftInPlace::read(&reply) {
-                        let label = format!("Recording cleanup for “{}”", view.window_title());
+                        let label = format!("Recording cleanup for “{}”", view.window_title(cx));
                         view.state
                             .read(cx)
                             .activity()
@@ -963,16 +975,16 @@ impl MeetingView {
                                 feed.removal_completed(label, left, cx);
                             });
                     }
-                    Some(delete_recording_notice(&reply))
+                    Some(delete_recording_notice_in(i18n::locale(cx), &reply))
                 }
                 Ok(Err(e)) => Some(Notice::Error(failure_text(
-                    "Couldn't delete this recording.",
-                    &e.user_text(),
+                    i18n::t(Key::MeetingFailureDelete, cx),
+                    &e.user_text_in(i18n::locale(cx)),
                     "",
                 ))),
                 Err(e) => Some(Notice::Error(failure_text(
-                    "Couldn't delete this recording.",
-                    &meeting_user_text(&e),
+                    i18n::t(Key::MeetingFailureDelete, cx),
+                    &meeting_user_text_in(i18n::locale(cx), &e),
                     "",
                 ))),
             },
@@ -1009,7 +1021,7 @@ impl MeetingView {
                     Err(error) => {
                         view.recording_options_open = false;
                         view.edit_status.insert(EditTarget::Processing, Notice::Error(
-                            failure_text("Couldn't list transcription models.", &error.user_text(), ""),
+                            failure_text(i18n::t(Key::MeetingFailureModels, cx), &error.user_text_in(i18n::locale(cx)), ""),
                         ));
                         cx.notify();
                         return None;
@@ -1018,7 +1030,7 @@ impl MeetingView {
                 let Some(search_confirmation) = reply["search"]["search_confirmation"].as_str() else {
                     view.recording_options_open = false;
                     view.edit_status.insert(EditTarget::Processing, Notice::Error(
-                        "Couldn't check the Search destination. Try again.".into(),
+                        i18n::t(Key::MeetingFailureSearch, cx).into(),
                     ));
                     cx.notify();
                     return None;
@@ -1111,7 +1123,7 @@ impl MeetingView {
             self.recording_options_open = false;
             self.edit_status.insert(
                 EditTarget::Processing,
-                Notice::Error("Couldn't check recording retention. Try again.".into()),
+                Notice::Error(i18n::t(Key::MeetingFailureRetention, cx).into()),
             );
             cx.notify();
             return;
@@ -1263,7 +1275,7 @@ impl MeetingView {
                             None
                         }
                         Ok(_) => Some("The recording changed. Choose a model again."),
-                        Err(_) => Some("Couldn't check recording retention. Try again."),
+                        Err(_) => Some(i18n::t(Key::MeetingFailureRetention, cx)),
                     };
                     if let Some(error) = error {
                         view.edit_status
@@ -1292,8 +1304,8 @@ impl MeetingView {
         kit::stack()
             .child(kit::fact_row(
                 "meeting-retention",
-                "Recording retention",
-                retention_description(data, self.state.read(cx).config()),
+                i18n::t(Key::MeetingHeaderRetention, cx),
+                retention_description(data, self.state.read(cx).config(), i18n::locale(cx)),
                 cx,
             ))
             .when(
@@ -1452,7 +1464,7 @@ impl MeetingView {
         self.recording_retention_more.render(
             "more-recording-retention",
             trigger,
-            "The recording",
+            i18n::t(Key::MeetingRecordingTitle, cx),
             || self.recording_retention_panel(data, cx),
             window,
             cx,
@@ -1486,12 +1498,18 @@ impl MeetingView {
                     .gap(kit::SPACE_2)
                     .child(status)
                     .child(
-                        kit::text_action("recording-keep-undo", "Undo", cx, |view, window, cx| {
-                            view.replay_edit(false, window, cx);
-                        })
-                        .accessibility_label(format!(
-                            "Undo {}",
-                            step.kind.label_in(crate::i18n::Locale::EnUs)
+                        kit::text_action(
+                            "recording-keep-undo",
+                            i18n::t(Key::MenuEditUndo, cx),
+                            cx,
+                            |view, window, cx| {
+                                view.replay_edit(false, window, cx);
+                            },
+                        )
+                        .accessibility_label(i18n::fmt(
+                            Key::MenuEditUndoNamed,
+                            &[("step", step.kind.label_in(i18n::locale(cx)))],
+                            cx,
                         )),
                     )
                     .into_any_element(),
@@ -1507,20 +1525,20 @@ impl MeetingView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let config = self.state.read(cx).config();
-        let reason = retention_description(data, config);
+        let reason = retention_description(data, config, i18n::locale(cx));
         let why = kit::text_action(
             "meeting-recording-why",
-            "Why?",
+            i18n::t(Key::MeetingHeaderWhy, cx),
             cx,
             Self::show_recording_retention,
         )
         .track_focus(&self.recording_retention_focus)
-        .accessibility_label("Why this recording is kept or due")
-        .tooltip("When BroScribe deletes recordings and how to keep this one");
+        .accessibility_label(i18n::t(Key::MeetingHeaderWhyLabel, cx))
+        .tooltip(i18n::t(Key::MeetingHeaderWhyHelp, cx));
         let popover = self.recording_retention.render(
             "meeting-recording-retention",
             why,
-            "The recording",
+            i18n::t(Key::MeetingRecordingTitle, cx),
             || self.recording_retention_panel(data, cx),
             window,
             cx,
@@ -1534,7 +1552,7 @@ impl MeetingView {
                 text_line(
                     "meeting-recording-retention-label",
                     Role::Label,
-                    format!("Recording · {reason}"),
+                    i18n::fmt(Key::MeetingHeaderRecording, &[("reason", &reason)], cx),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground),
@@ -1548,7 +1566,7 @@ impl MeetingView {
         let blocked = self.recording_request_block(data, cx);
         let other_profile = blocked == Some(broscribe_core::cleanup::OTHER_PROFILE);
         let can_manage = !is_referenced(data) && blocked.is_none();
-        let reason = retention_description(data, config);
+        let reason = retention_description(data, config, i18n::locale(cx));
         let notice = self.edit_status.get(&EditTarget::Recording);
         let duplicates_advice = matches!(
             notice,
@@ -1788,7 +1806,8 @@ impl MeetingView {
             move |_| Ok(cli.run_blocking(&args, ChildKind::Command)),
             |view, result, _, cx| {
                 if matches!(result, Ok(Ok(_))) {
-                    view.state.update(cx, |state, cx| state.refresh_activity(cx));
+                    view.state
+                        .update(cx, |state, cx| state.refresh_activity(cx));
                 }
                 Some(match result {
                     Ok(Ok(reply)) if reply["state"] == "confirm_recording" => {
@@ -1802,9 +1821,11 @@ impl MeetingView {
                     Ok(Ok(reply))
                         if reply["pending"].is_object()
                             || reply["state"] == "deleted"
-                            || reply["left_in_place"].as_array().is_some_and(|items| !items.is_empty()) =>
+                            || reply["left_in_place"]
+                                .as_array()
+                                .is_some_and(|items| !items.is_empty()) =>
                     {
-                        delete_recording_notice(&reply)
+                        delete_recording_notice_in(i18n::locale(cx), &reply)
                     }
                     Ok(Ok(reply))
                         if let Some(details) =
@@ -1820,11 +1841,11 @@ impl MeetingView {
                         (StatusKind::Done, words) => Notice::Info(words),
                         (_, words) => Notice::Error(words),
                     },
-                    Ok(Err(err)) if err.code == "cleanup_not_pending" => Notice::Error(
-                        "This removal request changed or was dismissed. Check the current recording status.".into(),
-                    ),
-                    Ok(Err(err)) => Notice::Error(err.user_text()),
-                    Err(err) => Notice::Error(meeting_user_text(&err)),
+                    Ok(Err(err)) if err.code == "cleanup_not_pending" => {
+                        Notice::Error(i18n::t(Key::MeetingFailureCleanup, cx).into())
+                    }
+                    Ok(Err(err)) => Notice::Error(err.user_text_in(i18n::locale(cx))),
+                    Err(err) => Notice::Error(meeting_user_text_in(i18n::locale(cx), &err)),
                 })
             },
         );
@@ -3454,10 +3475,12 @@ mod tests {
             dir.path(),
             &mut data,
         );
-        assert_eq!(
-            retention_description(&data, &config),
-            "Recording deletion interrupted"
-        );
+        for locale in [i18n::Locale::EnUs, i18n::Locale::PtBr, i18n::Locale::FrFr] {
+            assert_eq!(
+                retention_description(&data, &config, locale),
+                i18n::t_in(locale, Key::MeetingHeaderInterrupted)
+            );
+        }
         let why = recording_retention_explanation(&data, &config, false);
         assert!(why.contains("couldn't be removed"), "{why}");
         assert!(why.contains(broscribe_core::cleanup::ADVICE), "{why}");

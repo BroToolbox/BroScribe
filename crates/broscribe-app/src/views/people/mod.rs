@@ -75,7 +75,9 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
 
-use crate::jobs::{ChildKind, CliError, CliRunner, core_user_text, failure_text, sentence};
+use crate::jobs::{
+    ChildKind, CliError, CliRunner, core_user_text_in, failure_text, playback_cache_failure_in,
+};
 use crate::state::{AppState, Route};
 #[cfg(test)]
 use crate::ui::format::spoken_length;
@@ -128,7 +130,7 @@ pub enum ClipPlan {
         meeting_id: MeetingId,
         sha256: String,
     },
-    Unavailable(String),
+    Unavailable(Key),
 }
 
 /// Decides how to play `clip` given its files and what the player plays
@@ -141,7 +143,19 @@ pub fn plan_clip(files: ClipFiles, clip: &Clip, natively: impl Fn(&Path) -> bool
         end_s: clip.end_s,
     };
     match files {
-        ClipFiles::Unavailable(message) => ClipPlan::Unavailable(message),
+        // Core supplies prose, not a reason code. Translate it once at this
+        // boundary and never display an unknown response or use it as state.
+        ClipFiles::Unavailable(message) => ClipPlan::Unavailable(match message.as_str() {
+            "The voice reading was deleted." => Key::PeopleStateReadingDeleted,
+            "The meeting was deleted." => Key::PeopleStateMeetingDeleted,
+            "This meeting has no recording." => Key::PeopleStateNoRecording,
+            "The recording this sample came from is no longer in the meeting." => {
+                Key::PeopleStateSampleReplaced
+            }
+            "The recording was deleted." => Key::PeopleStateRecordingDeleted,
+            "The recording file is missing." => Key::PeopleStateRecordingMissing,
+            _ => Key::PeopleStatePlaybackUnavailable,
+        }),
         ClipFiles::Found {
             audio,
             cache,
@@ -156,7 +170,7 @@ pub fn plan_clip(files: ClipFiles, clip: &Clip, natively: impl Fn(&Path) -> bool
                     meeting_id: c.meeting_id,
                     sha256: c.sha256,
                 },
-                None => ClipPlan::Unavailable(UNSUPPORTED_FORMAT.into()),
+                None => ClipPlan::Unavailable(Key::PeopleStateUnsupported),
             }
         }
     }
@@ -178,7 +192,7 @@ enum StartOutcome {
         meeting_id: MeetingId,
         sha256: String,
     },
-    Unavailable(String),
+    Unavailable(SampleStatus),
 }
 
 /// A start whose file the player is preparing.
@@ -197,9 +211,11 @@ struct PendingStart {
 
 /// Takes the player and asks it to prepare `clip`'s file (UI loop: the
 /// player does no file I/O here).
-fn begin_clip(state: &mut AppState, files: ClipFiles, clip: &Clip, cx: &App) -> StartOutcome {
+fn begin_clip(state: &mut AppState, files: ClipFiles, clip: &Clip) -> StartOutcome {
     let Some(player) = state.player_mut() else {
-        return StartOutcome::Unavailable(i18n::t(Key::PeopleStatePlaybackUnavailable, cx).into());
+        return StartOutcome::Unavailable(SampleStatus::Unavailable(
+            Key::PeopleStatePlaybackUnavailable,
+        ));
     };
     match plan_clip(files.clone(), clip, |path| player.can_play_natively(path)) {
         ClipPlan::Play {
@@ -224,13 +240,16 @@ fn begin_clip(state: &mut AppState, files: ClipFiles, clip: &Clip, cx: &App) -> 
                         cache,
                     },
                 },
-                Err(e) => StartOutcome::Unavailable(sample_failure(&core_user_text(&e), cx)),
+                Err(e) => StartOutcome::Unavailable(SampleStatus::Failed(
+                    Key::PeopleStateSampleFailed,
+                    Box::new(e),
+                )),
             }
         }
         ClipPlan::PrepareCache { meeting_id, sha256 } => {
             StartOutcome::MakeCache { meeting_id, sha256 }
         }
-        ClipPlan::Unavailable(message) => StartOutcome::Unavailable(message),
+        ClipPlan::Unavailable(key) => StartOutcome::Unavailable(SampleStatus::Unavailable(key)),
     }
 }
 
@@ -239,8 +258,17 @@ pub fn people_load_failure(cause: &str) -> String {
     load_failure_in(cause, i18n::Locale::EnUs)
 }
 
-fn localized_load_failure(cause: &str, cx: &App) -> String {
-    load_failure_in(cause, i18n::locale(cx))
+fn localized_load_failure(error: &Error, cx: &App) -> String {
+    let locale = i18n::locale(cx);
+    load_failure_in(&core_user_text_in(locale, error), locale)
+}
+
+fn people_failure(heading: Key, error: &Error, cx: &App) -> String {
+    failure_text(
+        i18n::t(heading, cx),
+        &core_user_text_in(i18n::locale(cx), error),
+        "",
+    )
 }
 
 fn load_failure_in(cause: &str, locale: i18n::Locale) -> String {
@@ -251,9 +279,50 @@ fn load_failure_in(cause: &str, locale: i18n::Locale) -> String {
     )
 }
 
-/// "Couldn't play the sample. {Cause}."
-fn sample_failure(cause: &str, cx: &App) -> String {
-    failure_text(i18n::t(Key::PeopleStateSampleFailed, cx), cause, "")
+/// Sample actions depend on the phase, including while the language changes.
+/// Resolve both the heading and any cause in the same locale at render time.
+#[derive(Debug)]
+pub(super) enum SampleStatus {
+    Loading,
+    PreparingCache,
+    Unavailable(Key),
+    Failed(Key, Box<Error>),
+    PlayerFailed,
+    CacheFailed(Option<String>),
+    PreparedMissing,
+}
+
+impl SampleStatus {
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Loading | Self::PreparingCache)
+    }
+
+    pub(super) fn text(&self, cx: &App) -> String {
+        let locale = i18n::locale(cx);
+        let (heading, cause) = match self {
+            Self::Loading => return i18n::t(Key::PeopleStateLoadingSample, cx).to_owned(),
+            Self::PreparingCache => return i18n::t(Key::PeopleStatePreparingCache, cx).to_owned(),
+            Self::Unavailable(key) => return i18n::t(*key, cx).to_owned(),
+            Self::Failed(Key::PeopleStateSampleFailed, error) => (
+                Key::PeopleStateSampleFailed,
+                crate::jobs::player_error_in(locale, error),
+            ),
+            Self::Failed(key, error) => (*key, core_user_text_in(locale, error)),
+            Self::PlayerFailed => (
+                Key::PeopleStateSampleFailed,
+                i18n::t(Key::MeetingFailurePlayerStopped, cx).to_owned(),
+            ),
+            Self::CacheFailed(error) => (
+                Key::PeopleStatePrepareFailed,
+                playback_cache_failure_in(locale, error.as_deref()),
+            ),
+            Self::PreparedMissing => (
+                Key::PeopleStatePrepareFailed,
+                i18n::t(Key::PeopleStatePreparedMissing, cx).to_owned(),
+            ),
+        };
+        failure_text(i18n::t(heading, cx), &cause, "")
+    }
 }
 
 /// How long finding a sample's file may take before the start is abandoned.
@@ -268,7 +337,7 @@ pub const SAMPLE_START_DEADLINE: std::time::Duration = std::time::Duration::from
 pub struct SamplePlayback {
     active: Option<SharedString>,
     playing: bool,
-    status: Option<String>,
+    status: Option<SampleStatus>,
     generation: u64,
     tick: Option<Task<()>>,
     cache_wait: Option<Task<()>>,
@@ -293,36 +362,15 @@ impl SamplePlayback {
         self.playing && self.active.as_ref().is_some_and(|k| k.as_ref() == key)
     }
 
-    /// Status of `key` ("Loading…", why it cannot play), if any.
-    pub fn status_of(&self, key: &str) -> Option<&str> {
+    pub(super) fn status_of(&self, key: &str) -> Option<&SampleStatus> {
         match &self.active {
-            Some(k) if k.as_ref() == key => self.status.as_deref(),
+            Some(k) if k.as_ref() == key => self.status.as_ref(),
             _ => None,
         }
     }
 
-    /// Keep the shared loading markers stable for Review and toggle checks.
-    /// Also translate the unavailability messages returned by locate_clip.
-    pub(super) fn status_text<'a>(status: &'a str, cx: &App) -> &'a str {
-        match status {
-            LOADING => i18n::t(Key::PeopleStateLoadingSample, cx),
-            PREPARING_CACHE => i18n::t(Key::PeopleStatePreparingCache, cx),
-            UNSUPPORTED_FORMAT => i18n::t(Key::PeopleStateUnsupported, cx),
-            "The voice reading was deleted." => i18n::t(Key::PeopleStateReadingDeleted, cx),
-            "The meeting was deleted." => i18n::t(Key::PeopleStateMeetingDeleted, cx),
-            "This meeting has no recording." => i18n::t(Key::PeopleStateNoRecording, cx),
-            "The recording this sample came from is no longer in the meeting." => {
-                i18n::t(Key::PeopleStateSampleReplaced, cx)
-            }
-            "The recording was deleted." => i18n::t(Key::PeopleStateRecordingDeleted, cx),
-            "The recording file is missing." => i18n::t(Key::PeopleStateRecordingMissing, cx),
-            _ => status,
-        }
-    }
-
     pub(crate) fn is_pending(&self, key: &str) -> bool {
-        self.status_of(key)
-            .is_some_and(|status| matches!(status, LOADING | PREPARING_CACHE))
+        self.status_of(key).is_some_and(SampleStatus::is_pending)
     }
 
     /// Plays `clip`, or stops it when `key` is already playing or loading.
@@ -360,7 +408,7 @@ impl SamplePlayback {
         }
         let generation = self.generation;
         self.active = Some(key);
-        self.status = Some(LOADING.into());
+        self.status = Some(SampleStatus::Loading);
         let cancel = PlaybackCancel::default();
         self.cancel = Some(cancel.clone());
         cx.notify();
@@ -384,7 +432,7 @@ impl SamplePlayback {
                     this.update(cx, |view, cx| {
                         let pb = field(view);
                         if pb.generation == generation {
-                            pb.abandon(i18n::t(Key::PeopleStateSampleTimeout, cx));
+                            pb.abandon();
                             cx.notify();
                         }
                     })
@@ -400,11 +448,10 @@ impl SamplePlayback {
                     return;
                 }
                 let outcome = match files {
-                    Ok(files) => state.update(cx, |s, cx| begin_clip(s, files, &clip, cx)),
-                    Err(e) => StartOutcome::Unavailable(failure_text(
-                        i18n::t(Key::PeopleStateSampleOpenFailed, cx),
-                        &core_user_text(&e),
-                        "",
+                    Ok(files) => state.update(cx, |s, _| begin_clip(s, files, &clip)),
+                    Err(e) => StartOutcome::Unavailable(SampleStatus::Failed(
+                        Key::PeopleStateSampleOpenFailed,
+                        Box::new(e),
                     )),
                 };
                 match outcome {
@@ -430,9 +477,9 @@ impl SamplePlayback {
                             cx,
                             field,
                         ));
-                        field(view).status = Some(PREPARING_CACHE.into());
+                        field(view).status = Some(SampleStatus::PreparingCache);
                     }
-                    StartOutcome::Unavailable(message) => field(view).status = Some(message),
+                    StartOutcome::Unavailable(status) => field(view).status = Some(status),
                 }
                 cx.notify();
             })
@@ -462,21 +509,15 @@ impl SamplePlayback {
         self.status = None;
     }
 
-    /// Gives up the current start (deadline passed): its late result is
-    /// discarded and `message` explains why nothing plays.
-    fn abandon(&mut self, message: &str) {
+    /// Discard late results after the start deadline passes.
+    fn abandon(&mut self) {
         self.generation += 1;
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
-        self.status = Some(message.into());
+        self.status = Some(SampleStatus::Unavailable(Key::PeopleStateSampleTimeout));
     }
 }
-
-/// Status while a sample's file is found, prepared or still loading.
-pub(super) const LOADING: &str = "Loading the sample…";
-const UNSUPPORTED_FORMAT: &str = "Playback is not supported for this format.";
-const PREPARING_CACHE: &str = "Preparing the recording for playback…";
 
 /// Runs `preparation` (checking and probing the file, bounded by the
 /// player's `PREPARE_TIMEOUT`) on the background executor, never on the UI
@@ -569,11 +610,14 @@ fn start_prepared<V: 'static>(
         }
         Ok(Some(Err(e))) | Err(e) if e.code() == PLAYBACK_CACHE_CHANGED => {
             pb.owner = None;
-            pb.status = Some(i18n::t(Key::PeopleStateRecordingChanged, cx).into());
+            pb.status = Some(SampleStatus::Unavailable(Key::PeopleStateRecordingChanged));
         }
         Ok(Some(Err(e))) | Err(e) => {
             pb.owner = None;
-            pb.status = Some(sample_failure(&core_user_text(&e), cx));
+            pb.status = Some(SampleStatus::Failed(
+                Key::PeopleStateSampleFailed,
+                Box::new(e),
+            ));
         }
     }
     cx.notify();
@@ -594,7 +638,7 @@ fn play_from_cache<V: 'static>(
     let Some((files, clip)) = pending.retry else {
         let pb = field(view);
         pb.owner = None;
-        pb.status = Some(UNSUPPORTED_FORMAT.into());
+        pb.status = Some(SampleStatus::Unavailable(Key::PeopleStateUnsupported));
         return;
     };
     match plan_clip(files, &clip, |_| false) {
@@ -622,14 +666,17 @@ fn play_from_cache<V: 'static>(
             Some(Err(e)) => {
                 let pb = field(view);
                 pb.owner = None;
-                pb.status = Some(sample_failure(&core_user_text(&e), cx));
+                pb.status = Some(SampleStatus::Failed(
+                    Key::PeopleStateSampleFailed,
+                    Box::new(e),
+                ));
             }
             None => field(view).reset(),
         },
         ClipPlan::PrepareCache { meeting_id, sha256 } => {
             let pb = field(view);
             pb.owner = None;
-            pb.status = Some(PREPARING_CACHE.into());
+            pb.status = Some(SampleStatus::PreparingCache);
             pb.cache_wait = Some(prepare_cache(
                 state.clone(),
                 meeting_id,
@@ -640,10 +687,10 @@ fn play_from_cache<V: 'static>(
                 field,
             ));
         }
-        ClipPlan::Unavailable(message) => {
+        ClipPlan::Unavailable(key) => {
             let pb = field(view);
             pb.owner = None;
-            pb.status = Some(message);
+            pb.status = Some(SampleStatus::Unavailable(key));
         }
     }
 }
@@ -681,7 +728,7 @@ fn observe<V: 'static>(
     match polled {
         Some(PlayerState::Loading { .. }) => {
             if pb.status.is_none() {
-                pb.status = Some(LOADING.into());
+                pb.status = Some(SampleStatus::Loading);
                 cx.notify();
             }
             true
@@ -710,9 +757,9 @@ fn observe<V: 'static>(
             cx.notify();
             false
         }
-        Some(PlayerState::Failed { message }) => {
+        Some(PlayerState::Failed { .. }) => {
             pb.playing = false;
-            pb.status = Some(sample_failure(&sentence(&message), cx));
+            pb.status = Some(SampleStatus::PlayerFailed);
             cx.notify();
             false
         }
@@ -791,7 +838,7 @@ fn prepare_cache<V: 'static>(
     let lib = state.read(cx).library().clone();
     let cache_dir = state.read(cx).paths().cache_dir.clone();
     let executor = cx.background_executor().clone();
-    let locale = i18n::locale(cx);
+    let failed = |error| SampleStatus::Failed(Key::PeopleStatePrepareFailed, Box::new(error));
     let enqueue = executor.spawn({
         let lib = lib.clone();
         let meeting_id = meeting_id.clone();
@@ -800,9 +847,7 @@ fn prepare_cache<V: 'static>(
     });
     cx.spawn(async move |this, cx| {
         let result = async {
-            let job = enqueue
-                .await
-                .map_err(|error| crate::jobs::core_user_text_in(locale, &error))?;
+            let job = enqueue.await.map_err(failed)?;
             state.update(cx, |state, cx| state.kick_jobs(cx));
             loop {
                 let lib = lib.clone();
@@ -819,27 +864,21 @@ fn prepare_cache<V: 'static>(
                             &meeting_id,
                             &sha256,
                         )
-                        .map_err(|error| crate::jobs::core_user_text_in(locale, &error))?
+                        .map_err(failed)?
                         .is_some()
                         {
                             return Ok(true);
                         }
-                        let job =
-                            job.map_err(|error| crate::jobs::core_user_text_in(locale, &error))?;
+                        let job = job.map_err(failed)?;
                         match job.state {
-                            JobState::Failed => Err(crate::jobs::playback_cache_failure_in(
-                                locale,
-                                job.error.as_deref(),
-                            )),
-                            JobState::Done => {
-                                Err(i18n::t_in(locale, Key::PeopleStatePreparedMissing).into())
-                            }
+                            JobState::Failed => Err(SampleStatus::CacheFailed(job.error)),
+                            JobState::Done => Err(SampleStatus::PreparedMissing),
                             _ => Ok(false),
                         }
                     })
                     .await?;
                 if ready {
-                    return Ok::<_, String>(());
+                    return Ok::<_, SampleStatus>(());
                 }
                 executor.timer(PLAYBACK_TICK).await;
             }
@@ -850,12 +889,8 @@ fn prepare_cache<V: 'static>(
             if playback.generation != generation {
                 return;
             }
-            if let Err(cause) = result {
-                playback.status = Some(failure_text(
-                    i18n::t(Key::PeopleStatePrepareFailed, cx),
-                    &cause,
-                    "",
-                ));
+            if let Err(status) = result {
+                playback.status = Some(status);
                 cx.notify();
             } else if let Some(key) = playback.active.clone() {
                 playback.play(key, clip, &state, cx, field);
@@ -897,7 +932,7 @@ pub struct VoiceSample {
 }
 
 /// The selected person.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct PersonDetail {
     pub person: Person,
     pub notes: String,
@@ -908,7 +943,7 @@ pub struct PersonDetail {
     pub meetings: Vec<MeetingHit>,
     /// A damaged action file must not make a contact unavailable.
     pub open_actions: Option<Vec<ActionItem>>,
-    identity_checks: Option<std::result::Result<ops::IdentityChecks, String>>,
+    identity_checks: Option<Result<ops::IdentityChecks>>,
 }
 
 /// Every indexed person with their voice-sample count; empty without an index.
@@ -1212,7 +1247,7 @@ pub struct DirectoryMatch {
 pub struct DirectorySearch {
     pub results: Vec<DirectoryMatch>,
     /// One line per signed-in account that could not be searched.
-    pub errors: Vec<String>,
+    pub errors: Vec<AccountProblem>,
 }
 
 /// Each account's generation (its sign-in epoch) when read.
@@ -1286,7 +1321,45 @@ pub fn parse_lookup(
     search
 }
 
-fn account_errors(value: &serde_json::Value) -> Vec<String> {
+/// Keep the account identity separate from the localized cause. Two accounts
+/// from the same provider can have the same display name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountProblem {
+    account: String,
+    error: CliError,
+}
+
+impl AccountProblem {
+    fn text_in(&self, locale: i18n::Locale) -> String {
+        let cause = match self.error.code.as_str() {
+            "conditional_access_blocked" => {
+                i18n::t_in(locale, Key::FeedbackSettingsCalendarBlocked).to_owned()
+            }
+            "signed_out" => i18n::t_in(locale, Key::FeedbackCauseReauth).to_owned(),
+            "forbidden" => i18n::t_in(locale, Key::PeopleStateDirectoryForbidden).to_owned(),
+            "transient" | "timeout" => {
+                i18n::t_in(locale, Key::PeopleStateDirectoryUnavailable).to_owned()
+            }
+            "superseded" => i18n::t_in(locale, Key::PeopleStateAccountChanged).to_owned(),
+            _ => self.error.user_text_in(locale),
+        };
+        let cause = if cause.is_empty() {
+            i18n::t_in(locale, Key::FeedbackCauseRefusal)
+        } else {
+            &cause
+        };
+        if self.account.is_empty() {
+            return cause.to_owned();
+        }
+        i18n::fmt_in(
+            locale,
+            Key::PeopleStateAccountProblem,
+            &[("account", &self.account), ("cause", cause)],
+        )
+    }
+}
+
+fn account_errors(value: &serde_json::Value) -> Vec<AccountProblem> {
     value["errors"]
         .as_array()
         .into_iter()
@@ -1295,20 +1368,24 @@ fn account_errors(value: &serde_json::Value) -> Vec<String> {
             let integration = e["account"]["integration"]
                 .as_str()
                 .or_else(|| e["integration"].as_str())
-                .unwrap_or("integration");
-            let identity = e["account"]["account_id"]
+                .unwrap_or_default();
+            let mut account = e["account"]["account_id"]
                 .as_str()
                 .map(|handle| format!("{integration}/{handle}"))
                 .unwrap_or_else(|| integration.to_owned());
-            let label = e["account_label"]
+            if let Some(label) = e["account_label"]
                 .as_str()
-                .filter(|label| !label.is_empty());
-            format!(
-                "{}{}: {}",
-                identity,
-                label.map(|label| format!(" ({label})")).unwrap_or_default(),
-                e["message"].as_str().unwrap_or("failed")
-            )
+                .filter(|label| !label.is_empty())
+            {
+                account = format!("{account} ({label})");
+            }
+            AccountProblem {
+                account,
+                error: CliError::answered(
+                    e["code"].as_str().unwrap_or_default(),
+                    e["message"].as_str().unwrap_or_default(),
+                ),
+            }
         })
         .collect()
 }
@@ -1331,7 +1408,7 @@ fn search_directory(
         .map_err(|e| {
             failure_text(
                 i18n::t_in(locale, Key::PeopleStateDirectoryFailed),
-                &e.user_text(),
+                &e.user_text_in(locale),
                 "",
             )
         })?;
@@ -1378,7 +1455,7 @@ pub fn link_refusal(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhotoOutcome {
     pub photo: Option<PathBuf>,
-    pub errors: Vec<String>,
+    pub errors: Vec<AccountProblem>,
 }
 
 pub fn parse_photo(value: &serde_json::Value) -> PhotoOutcome {
@@ -1437,7 +1514,7 @@ pub fn parse_photo_accounts(
             tracing::warn!(category = ?error.classify(), "reading the photo accounts");
             failure_text(
                 i18n::t_in(locale, Key::PeopleStateCheckAccountsFailed),
-                &CliError::new("bad_output", "the photo accounts couldn't be read").user_text(),
+                i18n::t_in(locale, Key::FeedbackCauseToolStopped),
                 "",
             )
         })?;
@@ -1455,7 +1532,7 @@ pub fn parse_photo_accounts(
             let available = account.status == broscribe_integrations::AccountStatus::Active
                 && account.access_error.is_none();
             choices.push(PhotoAccountChoice {
-                label: crate::views::integrations::microsoft_account_label(&account, index),
+                label: crate::views::integrations::microsoft_account_label(&account, index, locale),
                 source: PhotoSource::Microsoft(account.account),
                 available,
             });
@@ -1494,7 +1571,7 @@ fn request_photo(
         Err(e) => {
             return Err(failure_text(
                 i18n::t_in(locale, Key::PeopleStatePhotoFailed),
-                &core_user_text(&e),
+                &core_user_text_in(locale, &e),
                 "",
             ));
         }
@@ -1503,7 +1580,7 @@ fn request_photo(
     let value = cli.run_blocking(&args, ChildKind::Command).map_err(|e| {
         failure_text(
             i18n::t_in(locale, Key::PeopleStatePhotoFailed),
-            &e.user_text(),
+            &e.user_text_in(locale),
             "",
         )
     })?;
@@ -1549,7 +1626,7 @@ fn link_directory_match(
     let current = match lib.load_person(person) {
         Ok(p) => Some(p),
         Err(Error::NotFound(_)) => None,
-        Err(e) => return Err(link_failure(&core_user_text(&e), locale)),
+        Err(e) => return Err(link_failure(&core_user_text_in(locale, &e), locale)),
     };
     // Early refusal without a child; the child re-checks at the commit.
     // The child rechecks Microsoft authority atomically under its account lock.
@@ -1560,7 +1637,7 @@ fn link_directory_match(
                 let public = e.public();
                 tracing::warn!(code = %public.code, "reading the account generation");
                 link_failure(
-                    &CliError::answered(&public.code, public.message).user_text(),
+                    &CliError::answered(&public.code, public.message).user_text_in(locale),
                     locale,
                 )
             },
@@ -1578,7 +1655,7 @@ fn link_directory_match(
             ChildKind::Command,
             spec_stdin(&spec),
         )
-        .map_err(|e| link_failure(&e.user_text(), locale))?;
+        .map_err(|e| link_failure(&e.user_text_in(locale), locale))?;
     }
     let source = found.source.as_ref().map_or(PhotoSource::Google, |source| {
         PhotoSource::Microsoft(source.account.clone())
@@ -1737,16 +1814,16 @@ struct PersonUndo {
 pub(super) enum IdentityUndo {
     Ready {
         person: PersonId,
-        label: &'static str,
-        undone_message: &'static str,
-        fail_prefix: &'static str,
+        label: Key,
+        undone_message: Key,
+        fail_prefix: Key,
         edit: Box<ops::ReviewEdit>,
     },
     Replaying(u64),
 }
 
 struct PeopleIdentityWrite {
-    undo: Option<(ops::ReviewEdit, &'static str, &'static str, &'static str)>,
+    undo: Option<(ops::ReviewEdit, Key, Key, Key)>,
     message: String,
     learning: Option<broscribe_core::learning::LearningRequest>,
 }
@@ -1808,7 +1885,7 @@ pub struct PeopleView {
     forget_person_focus: FocusHandle,
     people: Vec<PersonRow>,
     list_loading: bool,
-    list_error: Option<String>,
+    list_error: Option<Error>,
     list_generation: u64,
     seen_revisions: (u64, u64, u64),
     /// The library changed since the last load while the view was hidden:
@@ -1818,7 +1895,7 @@ pub struct PeopleView {
     detail: Option<PersonDetail>,
     detail_loading: bool,
     list_action_on_load: Option<ListAction>,
-    detail_error: Option<String>,
+    detail_error: Option<Error>,
     detail_generation: u64,
     editor: Option<Editor>,
     add_focus: FocusHandle,
@@ -1921,14 +1998,17 @@ impl DirectoryPane {
 
 /// What the user sees after a photo request.
 pub fn photo_message(outcome: &PhotoOutcome, locale: i18n::Locale) -> String {
-    let mut message = if outcome.photo.is_some() {
-        i18n::t_in(locale, Key::PeopleStatePhotoUpdated).to_owned()
+    let heading = if outcome.photo.is_some() {
+        Key::PeopleStatePhotoUpdated
+    } else if outcome.errors.is_empty() {
+        Key::PeopleStateNoPhoto
     } else {
-        i18n::t_in(locale, Key::PeopleStateNoPhoto).to_owned()
+        Key::PeopleStatePhotoFailed
     };
+    let mut message = i18n::t_in(locale, heading).to_owned();
     for error in &outcome.errors {
         message.push(' ');
-        message.push_str(error);
+        message.push_str(&error.text_in(locale));
     }
     message
 }
@@ -2265,7 +2345,7 @@ impl PeopleView {
                     }
                     Err(e) => {
                         tracing::warn!(code = e.code(), "reading people");
-                        view.list_error = Some(core_user_text(&e))
+                        view.list_error = Some(e)
                     }
                 }
                 cx.notify();
@@ -2685,7 +2765,7 @@ impl PeopleView {
                 view.directory.searching = false;
                 match result {
                     Ok(search) => {
-                        if search.results.is_empty() {
+                        if search.results.is_empty() && search.errors.is_empty() {
                             view.directory.message =
                                 Some(i18n::t(Key::PeopleSectionNoMatches, cx).into());
                         }
@@ -2772,7 +2852,7 @@ impl PeopleView {
                 .map_err(|error| {
                     failure_text(
                         i18n::t_in(locale, Key::PeopleStateCheckAccountsFailed),
-                        &error.user_text(),
+                        &error.user_text_in(locale),
                         "",
                     )
                 })
@@ -2895,8 +2975,7 @@ impl PeopleView {
                     result => result?,
                 };
                 let checks =
-                    ops::identity_checks_for_person_indexed(&lib, &detail.person.id, &config)
-                        .map_err(|error| core_user_text(&error));
+                    ops::identity_checks_for_person_indexed(&lib, &detail.person.id, &config);
                 if let Ok(ref checks) = checks {
                     for sample in &mut detail.samples {
                         sample.outlier = checks
@@ -2976,7 +3055,7 @@ impl PeopleView {
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading a person");
-                self.detail_error = Some(core_user_text(&e))
+                self.detail_error = Some(e)
             }
         }
         cx.notify();
@@ -2999,7 +3078,7 @@ impl PeopleView {
     fn run_identity_action(
         &mut self,
         person_id: PersonId,
-        fail_prefix: &'static str,
+        fail_prefix: Key,
         work: impl FnOnce(
             Library,
             broscribe_core::config::Config,
@@ -3057,8 +3136,7 @@ impl PeopleView {
                     }
                     Err(error) => {
                         if view.selected.as_ref() == Some(&person_id) {
-                            view.message =
-                                Some(failure_text(fail_prefix, &core_user_text(&error), "").into());
+                            view.message = Some(people_failure(fail_prefix, &error, cx).into());
                             view.message_kind = StatusKind::Failed;
                         }
                     }
@@ -3080,7 +3158,7 @@ impl PeopleView {
         let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
-            i18n::t(Key::PeopleStateRemoveFailed, cx),
+            Key::PeopleStateRemoveFailed,
             move |lib, config| {
                 let model = config.profile.speaker_embedding;
                 let (outcome, edit) = ops::with_index(&lib, |tx, index| {
@@ -3092,9 +3170,9 @@ impl PeopleView {
                     undo: edit.map(|edit| {
                         (
                             edit,
-                            i18n::t_in(locale, Key::PeopleStateUndoRemove),
-                            i18n::t_in(locale, Key::PeopleStateSampleRestored),
-                            i18n::t_in(locale, Key::PeopleStateUndoRemoveFailed),
+                            Key::PeopleStateUndoRemove,
+                            Key::PeopleStateSampleRestored,
+                            Key::PeopleStateUndoRemoveFailed,
                         )
                     }),
                     message: i18n::t_in(locale, Key::PeopleStateRemoved).to_owned(),
@@ -3116,7 +3194,7 @@ impl PeopleView {
         let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
-            i18n::t(Key::PeopleStateReopenFailed, cx),
+            Key::PeopleStateReopenFailed,
             move |lib, config| {
                 let model = config.profile.speaker_embedding;
                 let (reopened, edit) = ops::with_index(&lib, |tx, index| {
@@ -3143,9 +3221,9 @@ impl PeopleView {
                     undo: edit.map(|edit| {
                         (
                             edit,
-                            i18n::t_in(locale, Key::PeopleStateUndoReopen),
-                            i18n::t_in(locale, Key::PeopleStateIdentificationRestored),
-                            i18n::t_in(locale, Key::PeopleStateUndoReopenFailed),
+                            Key::PeopleStateUndoReopen,
+                            Key::PeopleStateIdentificationRestored,
+                            Key::PeopleStateUndoReopenFailed,
                         )
                     }),
                     message,
@@ -3165,7 +3243,7 @@ impl PeopleView {
         let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
-            i18n::t(Key::PeopleStateKeepFailed, cx),
+            Key::PeopleStateKeepFailed,
             move |lib, config| {
                 let model = config.profile.speaker_embedding.clone();
                 let ((), edit) = ops::with_index(&lib, |tx, index| {
@@ -3177,9 +3255,9 @@ impl PeopleView {
                     undo: edit.map(|edit| {
                         (
                             edit,
-                            i18n::t_in(locale, Key::PeopleStateUndoKeep),
-                            i18n::t_in(locale, Key::PeopleStateCheckReopened),
-                            i18n::t_in(locale, Key::PeopleStateUndoKeepFailed),
+                            Key::PeopleStateUndoKeep,
+                            Key::PeopleStateCheckReopened,
+                            Key::PeopleStateUndoKeepFailed,
                         )
                     }),
                     message: i18n::t_in(locale, Key::PeopleStateKept).to_owned(),
@@ -3200,7 +3278,7 @@ impl PeopleView {
         let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
-            i18n::t(Key::PeopleStateReopenSampleFailed, cx),
+            Key::PeopleStateReopenSampleFailed,
             move |lib, config| {
                 let model = config.profile.speaker_embedding;
                 let (reopened, edit) = ops::with_index(&lib, |tx, index| {
@@ -3217,9 +3295,9 @@ impl PeopleView {
                     undo: edit.map(|edit| {
                         (
                             edit,
-                            i18n::t_in(locale, Key::PeopleStateUndoReopen),
-                            i18n::t_in(locale, Key::PeopleStateKeptRestored),
-                            i18n::t_in(locale, Key::PeopleStateUndoReopenSampleFailed),
+                            Key::PeopleStateUndoReopen,
+                            Key::PeopleStateKeptRestored,
+                            Key::PeopleStateUndoReopenSampleFailed,
                         )
                     }),
                     message,
@@ -3275,7 +3353,7 @@ impl PeopleView {
                 match result {
                     Ok(()) => {
                         view.identity_undo = None;
-                        view.message = Some(undone_message.into());
+                        view.message = Some(i18n::t(undone_message, cx).into());
                         view.message_kind = StatusKind::Done;
                     }
                     Err(error) => {
@@ -3286,8 +3364,7 @@ impl PeopleView {
                             fail_prefix,
                             edit,
                         });
-                        view.message =
-                            Some(failure_text(fail_prefix, &core_user_text(&error), "").into());
+                        view.message = Some(people_failure(fail_prefix, &error, cx).into());
                         view.message_kind = StatusKind::Failed;
                     }
                 }
@@ -3585,15 +3662,12 @@ impl PeopleView {
                     None => words.into(),
                 }
             }
-            Err(error) if message_kind == StatusKind::Attention => failure_text(
-                i18n::t(Key::PeopleStateCleanupPending, cx),
-                &core_user_text(error),
-                "",
-            )
-            .into(),
+            Err(error) if message_kind == StatusKind::Attention => {
+                people_failure(Key::PeopleStateCleanupPending, error, cx).into()
+            }
             Err(e) => failure_text(
                 &i18n::fmt(Key::PeopleStateForgetFailed, &[("name", name)], cx),
-                &core_user_text(e),
+                &core_user_text_in(i18n::locale(cx), e),
                 "",
             )
             .into(),
@@ -3736,7 +3810,7 @@ impl PeopleView {
                             }
                             Err(e) => Err(failure_text(
                                 i18n::t(Key::PeopleStateImportFailed, cx),
-                                &e.user_text(),
+                                &e.user_text_in(i18n::locale(cx)),
                                 "",
                             )),
                         });
@@ -4168,6 +4242,64 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn people_failures_localize_headings_and_causes_without_paths(cx: &mut gpui::TestAppContext) {
+        let private = "/synthetic/private/profile.json";
+        let save = SaveRefusal::Failed(CliError::answered("schema", private));
+        let check = Error::Decode(private.into());
+        let problem = parse_photo(&serde_json::json!({
+            "errors": [{"integration":"google","code":"schema","message":private}]
+        }));
+        let playback = SamplePlayback {
+            active: Some("current".into()),
+            status: Some(SampleStatus::Loading),
+            ..Default::default()
+        };
+        for locale in [i18n::Locale::EnUs, i18n::Locale::PtBr, i18n::Locale::FrFr] {
+            cx.update(|cx| {
+                i18n::apply_locale(locale, cx);
+                let cause = i18n::t(Key::FeedbackCauseLibrary, cx);
+                assert_eq!(
+                    save.message(cx),
+                    failure_text(i18n::t(Key::PeopleEditSaveFailed, cx), cause, "")
+                );
+                assert_eq!(
+                    people_failure(Key::PeopleSectionChecksFailed, &check, cx),
+                    failure_text(i18n::t(Key::PeopleSectionChecksFailed, cx), cause, "")
+                );
+                let photo = photo_message(&problem, locale);
+                assert!(photo.starts_with(i18n::t(Key::PeopleStatePhotoFailed, cx)));
+                assert!(photo.ends_with(cause));
+                assert!(!photo.contains(private));
+                let failed = SampleStatus::Failed(
+                    Key::PeopleStateSampleFailed,
+                    Box::new(Error::InvalidInput(
+                        "file URL for /synthetic/private/meeting with spaces.m4a".into(),
+                    )),
+                );
+                for (status, cause) in [
+                    (failed, Key::MeetingFailurePlayerFile),
+                    (SampleStatus::PlayerFailed, Key::MeetingFailurePlayerStopped),
+                ] {
+                    assert_eq!(
+                        status.text(cx),
+                        failure_text(
+                            i18n::t(Key::PeopleStateSampleFailed, cx),
+                            i18n::t(cause, cx),
+                            ""
+                        )
+                    );
+                }
+                assert!(playback.is_pending("current"));
+                assert!(!playback.is_pending("other"));
+                assert_eq!(
+                    playback.status_of("current").unwrap().text(cx),
+                    i18n::t(Key::PeopleStateLoadingSample, cx)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn photo_control_requires_an_explicit_account_and_keeps_errors_scoped_to_it(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -4546,7 +4678,7 @@ mod tests {
         assert_eq!(
             plan_clip(ClipFiles::Unavailable("gone".into()), &clip, |p| player
                 .can_play_natively(p)),
-            ClipPlan::Unavailable("gone".into())
+            ClipPlan::Unavailable(Key::PeopleStatePlaybackUnavailable)
         );
     }
 
@@ -4560,10 +4692,19 @@ mod tests {
             sha256: "ef".repeat(32),
         };
         let cache_dir = dir.path().join("cache");
-        assert!(matches!(
-            locate_clip(&lib, &cache_dir, &source).unwrap(),
-            ClipFiles::Unavailable(_)
-        ));
+        let clip = Clip {
+            source: source.clone(),
+            start_s: 0.0,
+            end_s: 1.0,
+        };
+        assert_eq!(
+            plan_clip(
+                locate_clip(&lib, &cache_dir, &source).unwrap(),
+                &clip,
+                |_| true
+            ),
+            ClipPlan::Unavailable(Key::PeopleStateReadingDeleted)
+        );
         let wav = lib
             .person_dir(&id)
             .join(ENROLLMENT_DIR)
@@ -4772,7 +4913,11 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(search.errors, ["microsoft-graph: network error: synthetic"]);
+        assert_eq!(search.errors.len(), 1);
+        assert_eq!(
+            search.errors[0].text_in(i18n::Locale::EnUs),
+            "microsoft-graph: Couldn't reach the directory. Try again later."
+        );
     }
 
     #[test]
@@ -4832,9 +4977,13 @@ mod tests {
         );
         assert_eq!(search.results[0].generation, 8);
         assert_eq!(search.errors.len(), 1);
-        assert!(search.errors[0].contains(&format!("microsoft-graph/{failed}")));
-        assert!(search.errors[0].contains("Synthetic unavailable account"));
-        assert!(!search.errors[0].contains(successful));
+        for locale in [i18n::Locale::EnUs, i18n::Locale::PtBr, i18n::Locale::FrFr] {
+            let message = search.errors[0].text_in(locale);
+            assert!(message.contains(&format!("microsoft-graph/{failed}")));
+            assert!(message.contains("Synthetic unavailable account"));
+            assert!(!message.contains(successful));
+            assert!(message.ends_with(i18n::t_in(locale, Key::PeopleStateDirectoryForbidden)));
+        }
     }
 
     #[test]
@@ -5002,7 +5151,7 @@ mod tests {
         assert_eq!(outcome.photo, Some(PathBuf::from("/synthetic/p.img")));
         assert_eq!(
             photo_message(&outcome, i18n::Locale::EnUs),
-            "Photo updated. microsoft-graph: access denied"
+            "Photo updated. microsoft-graph: Access denied."
         );
         assert!(
             photo_message(&PhotoOutcome::default(), i18n::Locale::EnUs)
@@ -5137,7 +5286,10 @@ mod tests {
                     &a.id,
                     a_editor,
                     &a.name,
-                    Err(SaveRefusal::Failed("synthetic failure".into())),
+                    Err(SaveRefusal::Failed(CliError::new(
+                        "exit",
+                        "synthetic failure",
+                    ))),
                     cx,
                 );
                 assert_eq!(view.editor.as_ref().unwrap().error, None);
@@ -5444,7 +5596,7 @@ mod tests {
         vcx.run_until_parked();
         view.read_with(&vcx, |view, _| {
             assert_eq!(view.list_generation, before + 1, "Try again reloads");
-            assert_eq!(view.list_error, None);
+            assert!(view.list_error.is_none());
         });
     }
 
@@ -5986,7 +6138,10 @@ mod tests {
             };
             start_prepared(view, &state, generation, pending, prepared, cx, samples_of);
             assert_eq!(view.playback.active(), None);
-            assert_eq!(view.playback.status_of("old"), None, "superseded is silent");
+            assert!(
+                view.playback.status_of("old").is_none(),
+                "superseded is silent"
+            );
         });
         state.update(cx, |state, _| {
             assert!(!state.player_mut().unwrap().is_playing())
@@ -6060,12 +6215,13 @@ mod tests {
             });
             cx.run_until_parked();
             assert_eq!(std::fs::read(&cache).unwrap(), replacement);
-            view.read_with(cx, |view, _| {
+            view.read_with(cx, |view, cx| {
                 assert!(!view.playback.is_playing("sample"), "fallback={fallback}");
                 assert!(
                     view.playback
                         .status_of("sample")
                         .unwrap()
+                        .text(cx)
                         .contains("Play the sample again")
                 );
             });
@@ -6119,7 +6275,7 @@ mod tests {
             let (owner, prepared) = prepared(&state, &original, cx);
             assert_eq!(prepared.as_ref().unwrap_err().code(), PLAYBACK_NEEDS_CACHE);
             view.playback.active = Some("k".into());
-            view.playback.status = Some(LOADING.into());
+            view.playback.status = Some(SampleStatus::Loading);
             view.playback.owner = Some(owner);
             let generation = view.playback.generation;
             let pending = PendingStart {
@@ -6140,13 +6296,16 @@ mod tests {
         }));
         view.update(cx, |view, cx| {
             start(view, with_cache, cx);
-            assert_eq!(view.playback.status_of("k"), Some(LOADING), "not a failure");
+            assert!(matches!(
+                view.playback.status_of("k"),
+                Some(SampleStatus::Loading)
+            ));
             assert!(!view.playback.is_playing("k"));
         });
         cx.run_until_parked();
         view.update(cx, |view, _| {
             assert!(view.playback.is_playing("k"));
-            assert_eq!(view.playback.status_of("k"), None);
+            assert!(view.playback.status_of("k").is_none());
         });
         state.update(cx, |state, _| {
             assert_eq!(
@@ -6158,10 +6317,10 @@ mod tests {
         view.update(cx, |view, cx| {
             view.playback.stop(&state, cx);
             start(view, files(None), cx);
-            assert_eq!(
+            assert!(matches!(
                 view.playback.status_of("k"),
-                Some("Playback is not supported for this format.")
-            );
+                Some(SampleStatus::Unavailable(Key::PeopleStateUnsupported))
+            ));
         });
     }
 }

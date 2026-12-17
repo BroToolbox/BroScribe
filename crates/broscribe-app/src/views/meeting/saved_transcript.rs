@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
 use broscribe_core::names::fold_search_text;
 use gpui::assets::IconName;
@@ -106,7 +107,7 @@ pub(super) enum Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Marker {
     pub(super) at: f64,
-    kind: &'static str,
+    kind: Key,
     icon: &'static str,
     text: Option<String>,
 }
@@ -117,13 +118,13 @@ pub(super) fn markers(meeting: &Meeting) -> Vec<Marker> {
         .iter()
         .map(|mark| Marker {
             at: mark.at_s,
-            kind: "Bookmark",
+            kind: Key::MeetingLineBookmark,
             icon: "icons/bookmark.svg",
             text: mark.label.clone(),
         })
         .chain(meeting.notes.iter().map(|note| Marker {
             at: note.at_s,
-            kind: "Note",
+            kind: Key::MeetingLineNote,
             icon: "icons/sticky-note.svg",
             text: Some(note.text.clone()),
         }))
@@ -134,11 +135,11 @@ pub(super) fn markers(meeting: &Meeting) -> Vec<Marker> {
 
 impl Marker {
     pub(super) fn is_note(&self) -> bool {
-        self.kind == "Note"
+        self.kind == Key::MeetingLineNote
     }
 
-    fn label(&self, time: String) -> String {
-        let mut words = format!("{} · {time}", self.kind);
+    fn label(&self, locale: Locale, time: String) -> String {
+        let mut words = format!("{} · {time}", i18n::t_in(locale, self.kind));
         if let Some(text) = self.text.as_deref().filter(|text| !text.is_empty()) {
             words.push_str(" · ");
             words.push_str(text);
@@ -147,6 +148,7 @@ impl Marker {
     }
 
     fn content(&self, id: (&'static str, usize), cx: &Context<MeetingView>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
         div()
             .flex()
             .items_center()
@@ -155,9 +157,12 @@ impl Marker {
             .child(
                 div()
                     .id(id)
-                    .spoken(Role::Note, self.label(spoken_position(self.at)))
+                    .spoken(
+                        Role::Note,
+                        self.label(locale, spoken_position_in(locale, self.at)),
+                    )
                     .text_role(TextRole::Caption)
-                    .child(self.label(format_clock(self.at))),
+                    .child(self.label(locale, format_clock(self.at))),
             )
     }
 }
@@ -184,6 +189,40 @@ fn line_disc(line: &TranscriptLine, data: &MeetingData) -> kit::Disc {
 fn unnamed_voice(line: &TranscriptLine) -> Option<SpeakerId> {
     line.speaker
         .filter(|_| line.person_id.is_none() && !line.overlapping_speech)
+}
+
+/// Translate only labels synthesized for unnamed voices. A person may
+/// legitimately have a display name such as "Voice 2".
+fn unnamed_voice_in(locale: Locale, meeting: &Meeting, id: SpeakerId) -> String {
+    let voice = voice_label_in(locale, id);
+    if broscribe_core::render::is_unnamed_microphone(meeting, id) {
+        i18n::fmt_in(locale, Key::MeetingVoiceMic, &[("voice", &voice)])
+    } else {
+        voice
+    }
+}
+
+fn line_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> String {
+    if line.overlapping_speech && line.line_person.is_none() {
+        return i18n::t_in(locale, Key::MeetingVoiceOverlap).to_owned();
+    }
+    if let Some(name) = line
+        .person_id
+        .as_ref()
+        .and_then(|id| person_name_in(locale, &data.people, id))
+    {
+        return NameStyle::Plain.apply(name);
+    }
+    if line.overlapping_speech {
+        return i18n::t_in(locale, Key::MeetingVoiceOverlap).to_owned();
+    }
+    if data.meeting.import_kind.is_meeting() && line.person_id.is_none() {
+        return line.speaker.map_or_else(
+            || i18n::t_in(locale, Key::MeetingVoiceUnknown).to_owned(),
+            |id| unnamed_voice_in(locale, &data.meeting, id),
+        );
+    }
+    line.speaker_display_name(NameStyle::Plain)
 }
 
 fn line_speaker_key(line: &TranscriptLine) -> String {
@@ -464,7 +503,7 @@ impl MeetingView {
         let initial = line.text.clone();
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Transcript text")
+                .placeholder(i18n::t(Key::MeetingLineText, cx))
                 .default_value(initial)
         });
         textarea.update(cx, |state, cx| state.focus(window, cx));
@@ -552,7 +591,7 @@ impl MeetingView {
         let history_target = target.clone();
         self.run_write_then(
             target,
-            "Wait until the transcript edit is saved.",
+            i18n::t(Key::MeetingLineWaitEdit, cx),
             window,
             cx,
             move |lib| {
@@ -601,24 +640,23 @@ impl MeetingView {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
                     view.remember_identity(
-                        history_target.clone(),
+                        history_target,
                         MeetingEditKind::EditTranscript,
                         edit_receipt,
                     );
                     if outcome.changed {
                         view.finish_vector_refresh(
-                            history_target,
                             vector_err,
-                            "Transcript text saved.",
+                            SavedEdit::Message(Key::MeetingEditTextSaved),
                             cx,
                         )
                     } else {
-                        Notice::Info("No transcript text changed.".to_owned())
+                        Notice::Info(i18n::t(Key::MeetingLineUnchanged, cx).to_owned())
                     }
                 }
                 Err(e) => Notice::Error(failure_text(
-                    "Couldn't save the transcript edit.",
-                    &meeting_user_text(&e),
+                    i18n::t(Key::MeetingFailureSaveText, cx),
+                    &meeting_user_text_in(i18n::locale(cx), &e),
                     "",
                 )),
             },
@@ -666,7 +704,7 @@ impl MeetingView {
             .map(|e| e.generation);
         self.run_write_then(
             target,
-            "Wait until the original text is restored.",
+            i18n::t(Key::MeetingLineWaitRestore, cx),
             window,
             cx,
             move |lib| {
@@ -716,24 +754,23 @@ impl MeetingView {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
                     view.remember_identity(
-                        history_target.clone(),
+                        history_target,
                         MeetingEditKind::RestoreOriginalText,
                         edit_receipt,
                     );
                     if outcome.changed {
                         view.finish_vector_refresh(
-                            history_target,
                             vector_err,
-                            "Original transcript text restored.",
+                            SavedEdit::Message(Key::MeetingEditTextRestored),
                             cx,
                         )
                     } else {
-                        Notice::Info("Original text was already shown.".to_owned())
+                        Notice::Info(i18n::t(Key::MeetingLineAlreadyOriginal, cx).to_owned())
                     }
                 }
                 Err(e) => Notice::Error(failure_text(
-                    "Couldn't restore the original text.",
-                    &meeting_user_text(&e),
+                    i18n::t(Key::MeetingFailureRestoreText, cx),
+                    &meeting_user_text_in(i18n::locale(cx), &e),
                     "",
                 )),
             },
@@ -742,27 +779,30 @@ impl MeetingView {
 
     pub(super) fn finish_vector_refresh(
         &mut self,
-        target: EditTarget,
         vector_err: Option<Error>,
-        saved_message: &str,
+        edit: SavedEdit,
         cx: &mut Context<Self>,
     ) -> Notice {
         self.state.update(cx, |s, cx| s.kick_jobs(cx));
-        match vector_err {
-            None => {
-                self.vector_refresh_failed = None;
-                self.vector_refresh_notice = None;
-                Notice::Info(saved_message.to_owned())
-            }
-            Some(err) => {
-                let detail = meeting_user_text(&err);
-                let notice_text = format!(
-                    "{saved_message} Couldn't queue the search index refresh ({detail}). Retry from the transcript bar."
-                );
-                self.vector_refresh_failed = Some(detail);
-                self.vector_refresh_notice =
-                    Some((target, saved_message.to_owned(), notice_text.clone()));
-                Notice::Error(notice_text)
+        let refresh_failed = vector_err.is_some();
+        if refresh_failed {
+            self.vector_refresh_failed = vector_err;
+        } else {
+            self.clear_refresh_failure();
+        }
+        Notice::Saved {
+            edit,
+            refresh_failed,
+        }
+    }
+
+    fn clear_refresh_failure(&mut self) {
+        // A refresh covers the whole meeting. Restore only saved notices
+        // still displayed, leaving any subsequent messages untouched.
+        self.vector_refresh_failed = None;
+        for notice in self.edit_status.values_mut() {
+            if let Notice::Saved { refresh_failed, .. } = notice {
+                *refresh_failed = false;
             }
         }
     }
@@ -784,28 +824,21 @@ impl MeetingView {
                 view.vector_refresh_retrying = false;
                 match result {
                     Ok(_) => {
-                        view.vector_refresh_failed = None;
-                        if let Some((target, saved_msg, err_text)) =
-                            view.vector_refresh_notice.take()
-                            && matches!(
-                                view.edit_status.get(&target),
-                                Some(Notice::Error(current)) if *current == err_text
-                            )
-                        {
-                            view.edit_status.insert(target, Notice::Info(saved_msg));
-                        }
+                        view.clear_refresh_failure();
                         view.state.update(cx, |s, cx| s.kick_jobs(cx));
-                        Self::emit_write_result(
-                            &Notice::Info("Search index refresh queued.".to_owned()),
+                        view.emit_write_result(
+                            &Notice::Info(i18n::t(Key::MeetingEditIndexQueued, cx).to_owned()),
                             cx,
                         );
                     }
                     Err(err) => {
-                        let detail = meeting_user_text(&err);
-                        view.vector_refresh_failed = Some(detail.clone());
-                        Self::emit_write_result(
-                            &Notice::Error(format!(
-                                "Couldn't queue the search index refresh: {detail}"
+                        let detail = meeting_user_text_in(i18n::locale(cx), &err);
+                        view.vector_refresh_failed = Some(err);
+                        view.emit_write_result(
+                            &Notice::Error(i18n::fmt(
+                                Key::MeetingFailureRefreshRetry,
+                                &[("detail", &detail)],
+                                cx,
                             )),
                             cx,
                         );
@@ -1041,7 +1074,7 @@ impl MeetingView {
         let history_target = target.clone();
         self.run_write_then(
             target,
-            "Wait until the line is split.",
+            i18n::t(Key::MeetingLineWaitSplit, cx),
             window,
             cx,
             move |lib| {
@@ -1102,40 +1135,38 @@ impl MeetingView {
                             .map(|seg_id| (seg_id, should_focus));
                     }
                     view.remember_identity(
-                        history_target.clone(),
+                        history_target,
                         MeetingEditKind::SplitLine,
                         edit_receipt,
                     );
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
-                    let voice = view
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.speakers.iter().find(|r| r.id == outcome.new_speaker))
-                        .map(|r| r.label.clone())
-                        .unwrap_or_else(|| voice_label(outcome.new_speaker));
                     let suffix = if outcome
                         .followup_warnings
                         .contains(&"meeting_save_incomplete")
                     {
-                        " Check the library before closing. The save did not finish."
+                        Some(Key::MeetingVoiceIncomplete)
                     } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
-                        " The library index could not be refreshed."
+                        Some(Key::MeetingVoiceIndexFailed)
                     } else if outcome.followup_warnings.contains(&"voice_refresh_pending") {
-                        " Voice updates will retry during recording maintenance."
+                        Some(Key::MeetingVoiceRetry)
                     } else if outcome.reembed_queued {
-                        " Updating voice data in the background."
+                        Some(Key::MeetingVoiceUpdating)
                     } else {
-                        ""
+                        None
                     };
-                    let msg = format!(
-                        "Split line at {} into {voice}.{suffix}",
-                        format_clock(outcome.split_at_s)
-                    );
-                    view.finish_vector_refresh(history_target, vector_err, &msg, cx)
+                    view.finish_vector_refresh(
+                        vector_err,
+                        SavedEdit::Split {
+                            time: format_clock(outcome.split_at_s),
+                            speaker: outcome.new_speaker,
+                            suffix,
+                        },
+                        cx,
+                    )
                 }
                 Err(e) => Notice::Error(failure_text(
-                    "Couldn't split the line.",
-                    &meeting_user_text(&e),
+                    i18n::t(Key::MeetingFailureSplit, cx),
+                    &meeting_user_text_in(i18n::locale(cx), &e),
                     "",
                 )),
             },
@@ -1159,9 +1190,9 @@ impl MeetingView {
             !trimmed.is_empty() && trimmed != edit.current_text.trim() && self.busy.is_none();
         let playing = self.samples.is_playing(EDIT_PREVIEW_KEY);
         let note = if edit.was_edited {
-            "Edited text. Restore original to revert to the speech model’s words."
+            i18n::t(Key::MeetingLineEditedNote, cx)
         } else {
-            "Original text is kept so you can restore it any time."
+            i18n::t(Key::MeetingLineOriginalNote, cx)
         };
         div()
             .id(("line-text-editor", ix))
@@ -1181,7 +1212,7 @@ impl MeetingView {
             .child(
                 Textarea::new(&edit.textarea)
                     .h(rems(4.5))
-                    .aria_label("Edit transcript text")
+                    .aria_label(i18n::t(Key::MeetingLineEditText, cx))
                     .disabled(saving),
             )
             .child(
@@ -1198,7 +1229,7 @@ impl MeetingView {
                     .child(
                         button(
                             ("line-text-save", ix),
-                            "Save",
+                            i18n::t(Key::ActionsSave, cx),
                             can_save,
                             cx,
                             |this, window, cx| this.submit_transcript_text_edit(window, cx),
@@ -1209,7 +1240,7 @@ impl MeetingView {
                     .child(
                         button(
                             ("line-text-cancel", ix),
-                            "Cancel",
+                            i18n::t(Key::CommonCancel, cx),
                             true,
                             cx,
                             |this, window, cx| this.cancel_transcript_text_edit(window, cx),
@@ -1221,7 +1252,11 @@ impl MeetingView {
                         bar.child(
                             button(
                                 ("line-text-play", ix),
-                                if playing { "Stop" } else { "Play line" },
+                                if playing {
+                                    i18n::t(Key::ReviewStop, cx)
+                                } else {
+                                    i18n::t(Key::MeetingLinePlay, cx)
+                                },
                                 true,
                                 cx,
                                 |this, _, cx| this.toggle_edit_preview(cx),
@@ -1239,7 +1274,7 @@ impl MeetingView {
                         bar.child(
                             button(
                                 ("line-text-restore", ix),
-                                "Restore original",
+                                i18n::t(Key::MeetingLineRestore, cx),
                                 self.busy.is_none(),
                                 cx,
                                 move |this, window, cx| {
@@ -1286,7 +1321,14 @@ impl MeetingView {
             .unwrap_or("");
         let mut speaker_options = vec![OptionItem::new(
             "",
-            format!("New voice (Voice {next_speaker_num})"),
+            i18n::fmt(
+                Key::MeetingVoiceNew,
+                &[(
+                    "voice",
+                    &crate::ui::format::voice_number_in(i18n::locale(cx), next_speaker_num),
+                )],
+                cx,
+            ),
         )];
         for row in &data.speakers {
             let same_track = data
@@ -1294,7 +1336,10 @@ impl MeetingView {
                 .speaker(row.id)
                 .is_some_and(|s| s.track == line_track);
             if same_track && Some(row.id) != line.speaker {
-                speaker_options.push(OptionItem::new(row.id.to_string(), row.label.clone()));
+                speaker_options.push(OptionItem::new(
+                    row.id.to_string(),
+                    row.label_in(i18n::locale(cx)),
+                ));
             }
         }
         let selected_target = edit
@@ -1333,7 +1378,11 @@ impl MeetingView {
                         )
                         .child(kit::badge(
                             kit::BadgeTone::Suggested,
-                            format!("Split · {}", format_clock(slot.start)),
+                            i18n::fmt(
+                                Key::MeetingLineSplitMarker,
+                                &[("time", &format_clock(slot.start))],
+                                cx,
+                            ),
                             cx,
                         )),
                 );
@@ -1351,10 +1400,10 @@ impl MeetingView {
                 let in_second = w_ix >= edit.split_index;
                 let word_btn = Button::new(("split-word", w_ix))
                     .label(slot.text.clone())
-                    .accessibility_label(format!(
-                        "Split before {} at {}",
-                        slot.text,
-                        format_clock(slot.start)
+                    .accessibility_label(i18n::fmt(
+                        Key::MeetingLineSplitBefore,
+                        &[("word", &slot.text), ("time", &format_clock(slot.start))],
+                        cx,
                     ))
                     .small()
                     .when_else(in_second, |b| b.outline().toggled(true), |b| b.ghost())
@@ -1403,13 +1452,17 @@ impl MeetingView {
             }))
             .child(crate::ui::heading(
                 ("line-split-heading", ix),
-                format!("Split line at {}", format_clock(split_at)),
+                i18n::fmt(
+                    Key::MeetingLineSplitAt,
+                    &[("time", &format_clock(split_at))],
+                    cx,
+                ),
             ))
             .child(
                 text_line(
                     ("line-split-caption", ix),
                     Role::Note,
-                    "Choose the first word spoken by the second voice. Separates voices so naming and voice recognition stay accurate.",
+                    i18n::t(Key::MeetingLineSplitHelp, cx),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground),
@@ -1426,9 +1479,9 @@ impl MeetingView {
                             button(
                                 ("split-play-first", ix),
                                 if playing_first {
-                                    "Stop first part"
+                                    i18n::t(Key::MeetingLineStopFirst, cx)
                                 } else {
-                                    "Play first part"
+                                    i18n::t(Key::MeetingLinePlayFirst, cx)
                                 },
                                 true,
                                 cx,
@@ -1446,9 +1499,9 @@ impl MeetingView {
                             button(
                                 ("split-play-second", ix),
                                 if playing_second {
-                                    "Stop second part"
+                                    i18n::t(Key::MeetingLineStopSecond, cx)
                                 } else {
-                                    "Play second part"
+                                    i18n::t(Key::MeetingLinePlaySecond, cx)
                                 },
                                 true,
                                 cx,
@@ -1471,15 +1524,19 @@ impl MeetingView {
                     .items_center()
                     .gap(kit::SPACE_2)
                     .child(
-                        text_line(("split-target-label", ix), Role::Label, "Second voice")
-                            .text_role(TextRole::Caption)
-                            .text_color(cx.theme().muted_foreground),
+                        text_line(
+                            ("split-target-label", ix),
+                            Role::Label,
+                            i18n::t(Key::MeetingVoiceSecond, cx),
+                        )
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground),
                     )
                     .child(
                         div().w(rems(13.)).min_w_0().child(
                             Picker::new(
                                 ("split-target-picker", ix),
-                                "Second voice",
+                                i18n::t(Key::MeetingVoiceSecond, cx),
                                 speaker_options,
                                 &selected_target,
                                 cx,
@@ -1498,7 +1555,7 @@ impl MeetingView {
                     .child(
                         button(
                             ("split-confirm", ix),
-                            "Split line",
+                            i18n::t(Key::MeetingLineSplitLine, cx),
                             self.busy.is_none(),
                             cx,
                             |this, window, cx| this.submit_transcript_split_edit(window, cx),
@@ -1509,7 +1566,7 @@ impl MeetingView {
                     .child(
                         button(
                             ("split-cancel", ix),
-                            "Cancel",
+                            i18n::t(Key::CommonCancel, cx),
                             true,
                             cx,
                             |this, window, cx| this.cancel_transcript_split_edit(window, cx),
@@ -1651,8 +1708,11 @@ impl MeetingView {
                     .zip(&self.transcript_line_rows)
                     .enumerate()
                     .filter_map(|(ix, (line, row))| {
-                        (row.is_some() && transcript::line_matches(line, &self.find_query))
-                            .then_some(ix)
+                        (row.is_some()
+                            && (fold_search_text(&line.text).contains(&self.find_query)
+                                || fold_search_text(&line_label_in(i18n::locale(cx), data, line))
+                                    .contains(&self.find_query)))
+                        .then_some(ix)
                     }),
             );
         }
@@ -1716,8 +1776,10 @@ impl MeetingView {
     }
 
     fn copy_line(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(line) = self.data.as_ref().and_then(|data| data.lines.get(ix)) {
-            let name = line.speaker_display_name(NameStyle::Plain);
+        if let Some(data) = self.data.as_ref()
+            && let Some(line) = data.lines.get(ix)
+        {
+            let name = line_label_in(i18n::locale(cx), data, line);
             let text = if name.is_empty() {
                 format!("{} {}", format_clock(line.start), line.text)
             } else {
@@ -1731,13 +1793,56 @@ impl MeetingView {
 
     pub(crate) fn copy_transcript(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref().filter(|data| !data.lines.is_empty()) {
-            let text = broscribe_core::export::transcript_lines(
-                &data.meeting,
-                &data.people,
-                true,
-                NameStyle::Plain,
-            )
-            .join("\n");
+            // Keep the plain export's turn boundaries, including overlap and line corrections.
+            let locale = i18n::locale(cx);
+            let attribution = ops::effective_attribution(&data.meeting);
+            let text =
+                broscribe_core::render::transcript_turns(&data.meeting, &attribution, &data.people)
+                    .into_iter()
+                    .map(|turn| {
+                        let label = if !data.meeting.import_kind.is_meeting() {
+                            String::new()
+                        } else if let Some(id) = turn
+                            .speaker
+                            .filter(|_| turn.person_id.is_none() && !turn.overlapping_speech)
+                        {
+                            unnamed_voice_in(locale, &data.meeting, id)
+                        } else if turn.speaker.is_none()
+                            && turn.person_id.is_none()
+                            && !turn.overlapping_speech
+                        {
+                            i18n::t_in(locale, Key::MeetingVoiceUnknown).to_owned()
+                        } else {
+                            // The core can still supply a speaker's person ID on an
+                            // uncorrected overlap. Only its explicit name is safe.
+                            let name = if turn.overlapping_speech
+                                && turn.name == transcript::OVERLAP_LABEL
+                            {
+                                None
+                            } else {
+                                turn.person_id
+                                    .as_ref()
+                                    .and_then(|id| person_name_in(locale, &data.people, id))
+                            };
+                            // Just like the plain export, sanitize the name before
+                            // appending the overlap marker, never the line's words.
+                            let plain = NameStyle::Plain.apply(name.unwrap_or(&turn.name));
+                            if !turn.overlapping_speech {
+                                plain
+                            } else if plain == transcript::OVERLAP_LABEL {
+                                i18n::t_in(locale, Key::MeetingVoiceOverlap).to_owned()
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    plain,
+                                    i18n::t_in(locale, Key::MeetingVoiceOverlap)
+                                )
+                            }
+                        };
+                        transcript::format_line(turn.start, &label, &turn.text, NameStyle::Raw)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.transcript_copy_status = Some(CopyStatus::Transcript);
             cx.notify();
@@ -1750,24 +1855,31 @@ impl MeetingView {
             .as_ref()
             .filter(|d| d.meeting.import_kind.is_meeting());
         let lines = meeting.map_or(&[][..], |data| data.lines.as_slice());
-        let mut options = vec![OptionItem::new("", "Everyone")];
+        let locale = i18n::locale(cx);
+        let speaker = i18n::t_in(locale, Key::MeetingTranscriptSpeaker);
+        let mut options = vec![OptionItem::new(
+            "",
+            i18n::t_in(locale, Key::ActionsEveryone),
+        )];
         let mut seen = std::collections::HashSet::new();
         let mut selected_label = None;
-        for line in lines {
-            let key = line_speaker_key(line);
-            if seen.insert(key.clone()) {
-                let label = line.speaker_display_name(NameStyle::Plain);
-                if key == self.transcript_speaker {
-                    selected_label = Some(label.clone());
+        if let Some(data) = meeting {
+            for line in lines {
+                let key = line_speaker_key(line);
+                if seen.insert(key.clone()) {
+                    let label = line_label_in(locale, data, line);
+                    if key == self.transcript_speaker {
+                        selected_label = Some(label.clone());
+                    }
+                    options.push(OptionItem::new(key, label));
                 }
-                options.push(OptionItem::new(key, label));
             }
         }
         div()
             .id("transcript-tools")
             .debug_selector(|| "transcript-tools".into())
             .role(Role::Toolbar)
-            .aria_label("Transcript tools")
+            .aria_label(i18n::t_in(locale, Key::MeetingTranscriptTools))
             .key_context("FindBar MeetingControls")
             .flex_none()
             .flex()
@@ -1780,7 +1892,7 @@ impl MeetingView {
             .when(!self.find_open, |el| {
                 el.child(kit::design_button(
                     "find-transcript-open",
-                    "Find…",
+                    i18n::t_in(locale, Key::MeetingTranscriptFind),
                     kit::ActionStyle {
                         size: kit::ActionSize::Small,
                         before: Some(crate::ui::icons::SEARCH),
@@ -1798,7 +1910,7 @@ impl MeetingView {
                         .gap(kit::SPACE_1)
                         .max_w_full()
                         .child(
-                            text_line("transcript-speaker-label", Role::Label, "Speaker")
+                            text_line("transcript-speaker-label", Role::Label, speaker)
                                 .text_role(TextRole::Caption)
                                 .text_color(cx.theme().muted_foreground),
                         )
@@ -1806,7 +1918,7 @@ impl MeetingView {
                             div().w(rems(11.)).min_w_0().child(
                                 Picker::new(
                                     "transcript-speaker-filter",
-                                    "Speaker",
+                                    speaker,
                                     options,
                                     &self.transcript_speaker,
                                     cx,
@@ -1827,13 +1939,18 @@ impl MeetingView {
                     .child(kit::status_line(
                         "transcript-speaker-status",
                         StatusKind::Info,
-                        format!("Showing {count} of {} lines · {label}", lines.len()),
+                        i18n::fmt_plural_in(
+                            locale,
+                            i18n::PluralKey::MeetingTranscriptShown,
+                            lines.len() as u64,
+                            &[("shown", &integer_in(locale, count)), ("speaker", label)],
+                        ),
                         cx,
                     ))
                     .child(
                         button(
                             "transcript-show-all",
-                            "Show all",
+                            i18n::t_in(locale, Key::MeetingTranscriptShowAll),
                             true,
                             cx,
                             |this, window, cx| {
@@ -1848,7 +1965,7 @@ impl MeetingView {
                 tools.child(
                     button(
                         "show-meeting-about",
-                        self.about_label(),
+                        self.about_label(cx),
                         true,
                         cx,
                         |this, window, cx| {
@@ -1862,20 +1979,40 @@ impl MeetingView {
             .when(self.find_open, |el| {
                 let status = self
                     .find_index
-                    .map(|ix| format!("{} of {}", ix + 1, self.find_hits.len()))
-                    .or_else(|| (!self.find_query.is_empty()).then(|| "No matches".to_owned()));
+                    .map(|ix| {
+                        i18n::fmt_in(
+                            locale,
+                            Key::ReviewSampleAt,
+                            &[
+                                ("i", &integer_in(locale, ix + 1)),
+                                ("total", &integer_in(locale, self.find_hits.len())),
+                            ],
+                        )
+                    })
+                    .or_else(|| {
+                        (!self.find_query.is_empty())
+                            .then(|| i18n::t_in(locale, Key::SelectNoMatches).to_owned())
+                    });
                 el.child(
                     div().w(rems(15.)).max_w_full().child(
                         Input::new(&self.find_input)
                             .prefix(crate::ui::icons::icon(crate::ui::icons::SEARCH))
                             .cleanable(true)
-                            .aria_label("Find in transcript"),
+                            .aria_label(i18n::t_in(locale, Key::MeetingTranscriptFindInTranscript)),
                     ),
                 )
                 .children(
                     [
-                        (false, "Previous", IconName::ChevronUp),
-                        (true, "Next", IconName::ChevronDown),
+                        (
+                            false,
+                            i18n::t_in(locale, Key::MeetingTranscriptPrevious),
+                            IconName::ChevronUp,
+                        ),
+                        (
+                            true,
+                            i18n::t_in(locale, Key::MeetingTranscriptNext),
+                            IconName::ChevronDown,
+                        ),
                     ]
                     .map(|(next, label, icon)| {
                         Button::new(("find-transcript-step", usize::from(next)))
@@ -1887,7 +2024,7 @@ impl MeetingView {
                                 kit::disable_with_reason(
                                     button,
                                     self.find_hits.is_empty(),
-                                    "There are no matching transcript lines.",
+                                    i18n::t_in(locale, Key::MeetingTranscriptNoMatchesReason),
                                     cx,
                                 )
                             })
@@ -1897,7 +2034,7 @@ impl MeetingView {
                 .child(
                     Button::new("find-transcript-close")
                         .icon(crate::ui::icons::DISMISS)
-                        .accessibility_label(crate::i18n::t(crate::i18n::Key::MeetingFindClose, cx))
+                        .accessibility_label(i18n::t_in(locale, Key::MeetingFindClose))
                         .ghost()
                         .small()
                         .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
@@ -1909,12 +2046,15 @@ impl MeetingView {
             .when(
                 !self.find_open && selected_label.is_none() && !lines.is_empty(),
                 |tools| {
-                    let noun = if lines.len() == 1 { "line" } else { "lines" };
                     tools.child(
                         text_line(
                             "transcript-line-count",
                             Role::Label,
-                            format!("{} {noun}", lines.len()),
+                            i18n::plural_in(
+                                locale,
+                                i18n::PluralKey::MeetingTranscriptLines,
+                                lines.len() as u64,
+                            ),
                         )
                         .ml_auto()
                         .text_role(TextRole::Caption)
@@ -2006,17 +2146,17 @@ impl MeetingView {
                 row.id == speaker
                     && !matches!(row.assignment, Assignment::None | Assignment::Suggested)
             }) {
-                "Change person…"
+                i18n::t(Key::MeetingVoiceChange, cx)
             } else {
-                "Name speaker…"
+                i18n::t(Key::MeetingLineNameSpeaker, cx)
             }
         });
-        let speaker_label = line.speaker_display_name(NameStyle::Plain);
-        let speaker_filter = format!("Show only lines by {speaker_label}");
+        let speaker_label = line_label_in(i18n::locale(cx), data, line);
+        let speaker_filter = i18n::fmt(Key::MeetingVoiceFilter, &[("speaker", &speaker_label)], cx);
         let shown_line = std::rc::Rc::new(line.clone());
         let fence = SpeakerFence::of(&data.meeting);
         let start = line.start;
-        let clear = line_restore_label(line);
+        let clear = line_restore_label(line, cx);
         self.select_transcript_row(ix, window, cx);
         self.following_transcript = false;
         let Some(row) = self.transcript_row(ix) else {
@@ -2057,7 +2197,8 @@ impl MeetingView {
         let focus = self.transcript_rows[row].clone();
         let _ = keyboard;
         // Named for its line, as the design's line menu is.
-        let name = format!("Line at {}", format_clock(start));
+        let locale = i18n::locale(cx);
+        let name = i18n::fmt(Key::MeetingLineMenu, &[("time", &format_clock(start))], cx);
         self.transcript_menu = Some(kit::RowPopup::open(
             position,
             &focus,
@@ -2068,9 +2209,12 @@ impl MeetingView {
                 menu.width(gpui::rems(17.))
                     .when(can_play, |menu| {
                         menu.item(
-                            command("Play from here".into(), Self::play_transcript_row)
-                                .icon(IconName::Play)
-                                .shortcut_for(PlayTranscriptLine),
+                            command(
+                                i18n::t_in(locale, Key::MeetingLinePlayHere).into(),
+                                Self::play_transcript_row,
+                            )
+                            .icon(IconName::Play)
+                            .shortcut_for(PlayTranscriptLine),
                         )
                     })
                     .when_some(name_label, |menu, label| {
@@ -2090,15 +2234,18 @@ impl MeetingView {
                     })
                     .when(has_speakers, |menu| {
                         menu.item(
-                            command("Name this line only…".into(), |this, ix, window, cx| {
-                                this.open_line_naming(
-                                    ix,
-                                    Some(NamingScope::ThisLine),
-                                    false,
-                                    window,
-                                    cx,
-                                )
-                            })
+                            command(
+                                i18n::t_in(locale, Key::MeetingLineNameOnly).into(),
+                                |this, ix, window, cx| {
+                                    this.open_line_naming(
+                                        ix,
+                                        Some(NamingScope::ThisLine),
+                                        false,
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            )
                             .icon(IconName::Pencil),
                         )
                     })
@@ -2108,14 +2255,17 @@ impl MeetingView {
                     .when(can_edit_meeting, |menu| {
                         menu.separator()
                             .item(
-                                command("Edit text…".into(), Self::open_transcript_text_edit)
-                                    .icon(IconName::Pencil)
-                                    .shortcut_for(EditTranscriptLine),
+                                command(
+                                    i18n::t_in(locale, Key::MeetingLineMenuEdit).into(),
+                                    Self::open_transcript_text_edit,
+                                )
+                                .icon(IconName::Pencil)
+                                .shortcut_for(EditTranscriptLine),
                             )
                             .when(line_edited, |menu| {
                                 menu.item(
                                     command(
-                                        "Restore original text".into(),
+                                        i18n::t_in(locale, Key::MeetingLineMenuRestore).into(),
                                         Self::restore_transcript_line_text,
                                     )
                                     .icon(IconName::Undo),
@@ -2123,9 +2273,12 @@ impl MeetingView {
                             })
                             .when(can_split, |menu| {
                                 menu.item(
-                                    command("Split line…".into(), Self::open_transcript_split_edit)
-                                        .icon(IconName::Users)
-                                        .shortcut_for(SplitTranscriptLine),
+                                    command(
+                                        i18n::t_in(locale, Key::MeetingLineMenuSplit).into(),
+                                        Self::open_transcript_split_edit,
+                                    )
+                                    .icon(IconName::Users)
+                                    .shortcut_for(SplitTranscriptLine),
                                 )
                             })
                     })
@@ -2140,9 +2293,12 @@ impl MeetingView {
                         )
                     })
                     .item(
-                        command("Copy line".into(), |this, ix, _, cx| this.copy_line(ix, cx))
-                            .icon(IconName::Copy)
-                            .shortcut_for(gpui::component::input::Copy),
+                        command(
+                            i18n::t_in(locale, Key::MeetingLineCopy).into(),
+                            |this, ix, _, cx| this.copy_line(ix, cx),
+                        )
+                        .icon(IconName::Copy)
+                        .shortcut_for(gpui::component::input::Copy),
                     )
             },
             |this, _, cx| {
@@ -2193,13 +2349,19 @@ impl MeetingView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        use crate::ui::naming_popover::{ONE_LINE, all_lines};
-
+        let locale = i18n::locale(cx);
         let scope = self.naming_scope();
-        let mut group =
-            kit::ChoiceGroup::new(kit::choice_row(), ("line-scope", ix), "Name which lines");
+        let mut group = kit::ChoiceGroup::new(
+            kit::choice_row(),
+            ("line-scope", ix),
+            i18n::t(Key::MeetingVoiceScope, cx),
+        );
         if let Some(speaker) = session.speaker() {
-            let label = all_lines(&voice_label(speaker));
+            let label = i18n::fmt_in(
+                locale,
+                Key::ReviewAllLines,
+                &[("voice", &voice_label_in(locale, speaker))],
+            );
             group = group.option(kit::radio_option(
                 ("scope-speaker", ix),
                 label,
@@ -2211,7 +2373,7 @@ impl MeetingView {
         }
         group = group.option(kit::radio_option(
             ("scope-line", ix),
-            ONE_LINE,
+            i18n::t_in(locale, Key::MeetingVoiceThisLine),
             scope == Some(NamingScope::ThisLine),
             true,
             cx,
@@ -2226,18 +2388,26 @@ impl MeetingView {
             .gap_2()
             .child(crate::ui::heading(
                 ("line-naming-heading", ix),
-                format!("Who is speaking at {}?", format_clock(line.start)),
+                i18n::fmt(
+                    Key::MeetingVoiceWhoAt,
+                    &[("time", &format_clock(line.start))],
+                    cx,
+                ),
             ))
             .child(group)
             .children(session.speaker().map(|speaker| {
                 text_line(
                     ("line-voice-note", ix),
                     Role::Note,
-                    format!("Closest voices use {}'s voice.", voice_label(speaker)),
+                    i18n::fmt_in(
+                        locale,
+                        Key::MeetingVoiceClosest,
+                        &[("voice", &voice_label_in(locale, speaker))],
+                    ),
                 )
                 .text_role(TextRole::Caption)
             }))
-            .children(line_restore_label(line).map(|label| {
+            .children(line_restore_label(line, cx).map(|label| {
                 button(
                     ("line-clear", ix),
                     label,
@@ -2249,9 +2419,10 @@ impl MeetingView {
             }))
             .child(session.picker.clone())
             .children(self.line_refusal(ix, line, cx));
-        let voice = session
-            .speaker()
-            .map_or_else(|| "Name this line".to_owned(), voice_label);
+        let voice = session.speaker().map_or_else(
+            || i18n::t_in(locale, Key::MeetingVoiceNameLine).to_owned(),
+            |id| voice_label_in(locale, id),
+        );
         session
             .popover
             .render(("line-naming", ix), trigger, voice, body, window, cx)
@@ -2278,9 +2449,12 @@ impl MeetingView {
                 .flex_col()
                 .gap_2()
                 .role(Role::List)
-                .aria_label("Bookmarks and notes")
+                .aria_label(i18n::t(Key::MeetingAboutTimeline, cx))
                 .children(self.timeline.iter().enumerate().map(|(index, marker)| {
                     let at = marker.at;
+                    let locale = i18n::locale(cx);
+                    let kind = i18n::t_in(locale, marker.kind);
+                    let spoken = spoken_position_in(locale, at);
                     let stamp = format_clock(at);
                     let time = if matches!(self.playable(), Playable::Nothing) {
                         div()
@@ -2296,16 +2470,27 @@ impl MeetingView {
                                 this.play_from(at, window, cx);
                             },
                         )
-                        .accessibility_label(format!(
-                            "Play from {stamp} — {}{}",
-                            marker.kind,
-                            marker
-                                .text
-                                .as_deref()
-                                .filter(|text| !text.is_empty())
-                                .map_or_else(String::new, |text| format!(" · {text}")),
+                        .accessibility_label(i18n::fmt(
+                            Key::MeetingLinePlayMarker,
+                            &[
+                                ("time", &stamp),
+                                ("kind", kind),
+                                (
+                                    "text",
+                                    &marker
+                                        .text
+                                        .as_deref()
+                                        .filter(|text| !text.is_empty())
+                                        .map_or_else(String::new, |text| format!(" · {text}")),
+                                ),
+                            ],
+                            cx,
                         ))
-                        .tooltip(format!("Play from {}", spoken_position(at)))
+                        .tooltip(i18n::fmt(
+                            Key::MeetingLinePlayFrom,
+                            &[("time", &spoken)],
+                            cx,
+                        ))
                         .into_any_element()
                     };
                     div()
@@ -2320,7 +2505,7 @@ impl MeetingView {
                             div()
                                 .id(("about-marker", index))
                                 .debug_selector(move || format!("about-marker-{index}"))
-                                .spoken(Role::Note, marker.label(spoken_position(at)))
+                                .spoken(Role::Note, marker.label(locale, spoken))
                                 .flex()
                                 .flex_wrap()
                                 .items_baseline()
@@ -2332,7 +2517,7 @@ impl MeetingView {
                                     div()
                                         .text_role(TextRole::Caption)
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(marker.kind),
+                                        .child(kind),
                                 )
                                 .children(marker.text.as_ref().map(|text| {
                                     div().text_role(TextRole::Body).child(text.clone())
@@ -2363,15 +2548,15 @@ impl MeetingView {
                 let name = item
                     .person_id
                     .as_ref()
-                    .and_then(|person| data.people.display_name(person));
+                    .and_then(|person| person_name_in(i18n::locale(cx), &data.people, person));
                 let caption = name.map_or_else(
-                    || "Named while recording · not applied".to_owned(),
-                    |name| format!("Named {name} while recording · not applied"),
+                    || i18n::t(Key::MeetingLineLiveUnapplied, cx).to_owned(),
+                    |name| i18n::fmt(Key::MeetingLineLiveNameUnapplied, &[("name", name)], cx),
                 );
                 let name_action = name.map(|name| {
                     button(
                         ("line-apply-live-name", decision),
-                        format!("Name as {name}"),
+                        i18n::fmt(Key::MeetingVoiceNameAs, &[("name", name)], cx),
                         true,
                         cx,
                         move |this, window, cx| {
@@ -2402,7 +2587,7 @@ impl MeetingView {
                         .child(
                             button(
                                 ("line-leave-live-name", decision),
-                                "Leave as transcribed",
+                                i18n::t(Key::MeetingLineLeave, cx),
                                 true,
                                 cx,
                                 move |this, window, cx| {
@@ -2444,14 +2629,18 @@ impl MeetingView {
             cx,
         )
         .role(Role::ListItem)
-        .aria_label(format!("Recording marker {}", index + 1))
+        .aria_label(i18n::fmt(
+            Key::MeetingLineMarker,
+            &[("index", &integer_in(i18n::locale(cx), index + 1))],
+            cx,
+        ))
         .aria_selected(selected)
         .in_set(row, self.transcript_entries.len())
         .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
         .min_h(rems(1.75))
         .child(marker.content(("marker", index), cx))
         .when(can_play, |el| {
-            el.aria_description("Plays from this position")
+            el.aria_description(i18n::t(Key::MeetingLinePlayFromPosition, cx))
                 .aria_keyshortcuts("Enter")
         })
         .on_click(
@@ -2512,30 +2701,47 @@ impl MeetingView {
             && !line.overlapping_speech
             && line.text.split_whitespace().nth(1).is_some();
         let unknown = unnamed_voice(line).is_some();
-        let label = line.speaker_display_name(NameStyle::Plain);
-        let spoken_time = spoken_position(line.start);
+        let label = line_label_in(i18n::locale(cx), data, line);
+        let spoken_time = spoken_position_in(i18n::locale(cx), line.start);
         let correction = match (line.line_person.is_some(), line.overlapping_speech) {
-            (true, true) => ", corrected, overlapping speech",
-            (true, false) => ", corrected",
+            (true, true) => i18n::t(Key::MeetingVoiceCorrectedOverlap, cx),
+            (true, false) => i18n::t(Key::MeetingVoiceCorrected, cx),
             (false, _) => "",
         };
         let found_word = if current_hit || library_match.is_some() {
-            "Found. "
+            format!("{} ", i18n::t(Key::MeetingVoiceFound, cx))
         } else {
-            ""
+            String::new()
         };
         let playing = if current && self.playback.playing {
-            "Playing. "
+            format!("{} ", i18n::t(Key::MeetingVoicePlaying, cx))
         } else {
-            ""
+            String::new()
         };
         let described = if has_speakers {
-            format!(
-                "{found_word}{playing}{label} at {spoken_time}{correction}: {}",
-                line.text
+            i18n::fmt(
+                Key::MeetingVoiceLine,
+                &[
+                    ("found", &found_word),
+                    ("playing", &playing),
+                    ("label", &label),
+                    ("time", &spoken_time),
+                    ("correction", correction),
+                    ("text", &line.text),
+                ],
+                cx,
             )
         } else {
-            format!("{found_word}{playing}{spoken_time}: {}", line.text)
+            i18n::fmt(
+                Key::MeetingLineRecording,
+                &[
+                    ("found", &found_word),
+                    ("playing", &playing),
+                    ("time", &spoken_time),
+                    ("text", &line.text),
+                ],
+                cx,
+            )
         };
         let muted = kit::row_metadata_colour(current || selected, cx);
         let ring = cx.theme().ring;
@@ -2564,7 +2770,7 @@ impl MeetingView {
         let badge = if line.overlapping_speech && line.line_person.is_none() {
             Some((
                 kit::BadgeTone::Unresolved,
-                broscribe_core::transcript::OVERLAP_LABEL.to_owned(),
+                i18n::t(Key::MeetingVoiceOverlap, cx).to_owned(),
             ))
         } else if unknown {
             suggested.map_or_else(
@@ -2572,7 +2778,11 @@ impl MeetingView {
                 |proposal| {
                     Some((
                         kit::BadgeTone::Suggested,
-                        format!("Suggested · {}", proposal.name),
+                        format!(
+                            "{} · {}",
+                            i18n::t(Key::ReviewSuggested, cx),
+                            proposal.name_in(i18n::locale(cx))
+                        ),
                     ))
                 },
             )
@@ -2585,9 +2795,9 @@ impl MeetingView {
         let show_name =
             unnamed || session.is_some() || (focused && window.last_input_was_keyboard());
         let name_label = if unnamed && suggested.is_none() {
-            "Who’s this?"
+            i18n::t(Key::MeetingVoiceWho, cx)
         } else {
-            "Name…"
+            i18n::t(Key::ReviewName, cx)
         };
         let name = kit::design_button(
             ("line-name", ix),
@@ -2605,7 +2815,11 @@ impl MeetingView {
         .tab_index(-1)
         .tab_stop(false)
         .accessibility_label(format!("{name_label} {}", format_clock(line.start)))
-        .tooltip(format!("Name the line at {spoken_time}"));
+        .tooltip(i18n::fmt(
+            Key::MeetingVoiceNameAt,
+            &[("time", &spoken_time)],
+            cx,
+        ));
         let actions = div()
             .id(("line-actions", ix))
             .debug_selector(move || format!("line-actions-{ix}"))
@@ -2631,7 +2845,7 @@ impl MeetingView {
             let show_edit = focused && window.last_input_was_keyboard();
             let edit_btn = kit::design_button(
                 ("line-edit", ix),
-                "Edit",
+                i18n::t(Key::PeopleStateEdit, cx),
                 kit::ActionStyle {
                     variant: kit::ActionVariant::Link,
                     size: kit::ActionSize::Small,
@@ -2645,12 +2859,20 @@ impl MeetingView {
             )
             .tab_index(-1)
             .tab_stop(false)
-            .accessibility_label(format!("Edit text {}", format_clock(line.start)))
-            .tooltip(format!("Edit text at {spoken_time}"));
+            .accessibility_label(i18n::fmt(
+                Key::MeetingLineEditLabel,
+                &[("time", &format_clock(line.start))],
+                cx,
+            ))
+            .tooltip(i18n::fmt(
+                Key::MeetingLineEditAt,
+                &[("time", &spoken_time)],
+                cx,
+            ));
             let split_btn = can_split.then(|| {
                 kit::design_button(
                     ("line-split", ix),
-                    "Split",
+                    i18n::t(Key::MeetingLineSplit, cx),
                     kit::ActionStyle {
                         variant: kit::ActionVariant::Link,
                         size: kit::ActionSize::Small,
@@ -2664,8 +2886,16 @@ impl MeetingView {
                 )
                 .tab_index(-1)
                 .tab_stop(false)
-                .accessibility_label(format!("Split line {}", format_clock(line.start)))
-                .tooltip(format!("Split line at {spoken_time}"))
+                .accessibility_label(i18n::fmt(
+                    Key::MeetingLineSplitLabel,
+                    &[("time", &format_clock(line.start))],
+                    cx,
+                ))
+                .tooltip(i18n::fmt(
+                    Key::MeetingLineSplitAt,
+                    &[("time", &spoken_time)],
+                    cx,
+                ))
             });
             div()
                 .id(("line-edit-actions", ix))
@@ -2763,7 +2993,7 @@ impl MeetingView {
         .aria_selected(selected)
         .in_set(row_ix, self.transcript_entries.len())
         .when(can_play, |row| {
-            row.aria_description("Plays from this line")
+            row.aria_description(i18n::t(Key::MeetingTranscriptPlayFromLine, cx))
                 .aria_keyshortcuts("Enter")
         })
         .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
@@ -2866,27 +3096,38 @@ impl MeetingView {
                             )
                         })
                         .when(current && self.playback.playing, |header| {
-                            header.child(kit::badge(kit::BadgeTone::Quiet, "Playing", cx))
+                            header.child(kit::badge(
+                                kit::BadgeTone::Quiet,
+                                i18n::t(Key::MeetingLinePlaying, cx),
+                                cx,
+                            ))
                         })
                         .when(current_hit || library_match.is_some(), |header| {
-                            header.child(kit::badge(kit::BadgeTone::Quiet, "Found", cx))
+                            header.child(kit::badge(
+                                kit::BadgeTone::Quiet,
+                                i18n::t(Key::MeetingLineFound, cx),
+                                cx,
+                            ))
                         })
                         .when(line.line_person.is_some(), |el| {
                             let tip: SharedString = match line.speaker {
-                                Some(speaker) => {
-                                    format!(
-                                        "Named for this line only. The speaker is {}.",
-                                        voice_label(speaker)
-                                    )
-                                }
-                                None => "Named for this line only.".to_owned(),
+                                Some(speaker) => i18n::fmt(
+                                    Key::MeetingVoiceCorrection,
+                                    &[("voice", &voice_label_in(i18n::locale(cx), speaker))],
+                                    cx,
+                                ),
+                                None => i18n::t(Key::MeetingVoiceOnlyLine, cx).to_owned(),
                             }
                             .into();
                             el.child(
                                 div()
                                     .id(("line-corrected", ix))
-                                    .spoken(Role::Label, "corrected")
-                                    .child(kit::badge(kit::BadgeTone::Neutral, "corrected", cx))
+                                    .spoken(Role::Label, i18n::t(Key::MeetingLineCorrected, cx))
+                                    .child(kit::badge(
+                                        kit::BadgeTone::Neutral,
+                                        i18n::t(Key::MeetingLineCorrected, cx),
+                                        cx,
+                                    ))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     }),
@@ -2896,10 +3137,15 @@ impl MeetingView {
                             el.child(
                                 div()
                                     .id(("line-edited", ix))
-                                    .spoken(Role::Label, "edited")
-                                    .child(kit::badge(kit::BadgeTone::Neutral, "edited", cx))
+                                    .spoken(Role::Label, i18n::t(Key::MeetingLineEdited, cx))
+                                    .child(kit::badge(
+                                        kit::BadgeTone::Neutral,
+                                        i18n::t(Key::MeetingLineEdited, cx),
+                                        cx,
+                                    ))
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("Text edited by you.").build(window, cx)
+                                        Tooltip::new(i18n::t(Key::MeetingLineEditedTip, cx))
+                                            .build(window, cx)
                                     }),
                             )
                         })
@@ -2910,7 +3156,7 @@ impl MeetingView {
                                     text_line(
                                         ("line-overlap", ix),
                                         Role::Label,
-                                        broscribe_core::transcript::OVERLAP_LABEL,
+                                        i18n::t(Key::MeetingVoiceOverlap, cx),
                                     )
                                     .text_role(TextRole::Caption)
                                     .text_color(muted),
@@ -2961,18 +3207,18 @@ impl MeetingView {
         row.into_any_element()
     }
 
-    pub(super) fn empty_transcript(&self, data: &MeetingData) -> Option<AnyElement> {
+    pub(super) fn empty_transcript(&self, data: &MeetingData, cx: &App) -> Option<AnyElement> {
         self.transcript_entries.is_empty().then(|| {
-            let text = if data.meeting.processing.status == ProcessingStatus::Done {
+            let key = if data.meeting.processing.status == ProcessingStatus::Done {
                 if data.meeting.import_kind.is_meeting() {
-                    "No speech was transcribed in this meeting."
+                    Key::MeetingTranscriptEmptyMeeting
                 } else {
-                    "No speech was transcribed in this recording."
+                    Key::MeetingTranscriptEmptyRecording
                 }
             } else {
-                "The transcript appears when processing finishes."
+                Key::MeetingTranscriptProcessing
             };
-            text_line("transcript-empty", Role::Status, text)
+            text_line("transcript-empty", Role::Status, i18n::t(key, cx))
                 .p(kit::SPACE_4)
                 .text_role(TextRole::Caption)
                 .into_any_element()
@@ -3004,13 +3250,16 @@ impl MeetingView {
             } else {
                 Role::List
             })
-            .aria_label(if !self.stacked {
-                "Transcript lines"
-            } else if has_speakers {
-                "Meeting content"
-            } else {
-                "Recording content"
-            })
+            .aria_label(i18n::t(
+                if !self.stacked {
+                    Key::MeetingTranscriptList
+                } else if has_speakers {
+                    Key::MeetingTranscriptMeetingContent
+                } else {
+                    Key::MeetingTranscriptRecordingContent
+                },
+                cx,
+            ))
             .set_size(self.transcript_entries.len())
             .aria_keyshortcuts(if has_speakers {
                 "ArrowUp ArrowDown Home End PageUp PageDown Enter N E S"
@@ -3143,7 +3392,7 @@ impl MeetingView {
                         .occlude()
                         .child(
                             Button::new("transcript-back-current")
-                                .label("Back to current line")
+                                .label(i18n::t(Key::MeetingTranscriptBackToCurrent, cx))
                                 .icon(crate::ui::icons::DISCLOSURE_OPEN)
                                 .outline()
                                 .small()
@@ -3162,11 +3411,16 @@ impl MeetingView {
     }
 }
 
-fn line_restore_label(line: &TranscriptLine) -> Option<SharedString> {
+fn line_restore_label(line: &TranscriptLine, cx: &App) -> Option<SharedString> {
     line.line_person.as_ref()?;
     Some(match line.speaker {
-        Some(speaker) => format!("Use {}'s name again", voice_label(speaker)).into(),
-        None => "Use the speaker's name again".into(),
+        Some(speaker) => i18n::fmt(
+            Key::MeetingVoiceUseAgain,
+            &[("voice", &voice_label_in(i18n::locale(cx), speaker))],
+            cx,
+        )
+        .into(),
+        None => i18n::t(Key::MeetingVoiceUseSpeaker, cx).into(),
     })
 }
 

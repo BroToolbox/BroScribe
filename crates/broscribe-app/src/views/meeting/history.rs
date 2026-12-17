@@ -253,6 +253,43 @@ impl FieldEdit {
     }
 }
 
+fn replay_status(redo: bool) -> Key {
+    if redo {
+        Key::MeetingEditRedone
+    } else {
+        Key::MeetingEditUndone
+    }
+}
+
+fn replay_stale(redo: bool, cx: &App) -> Notice {
+    Notice::Error(
+        i18n::t(
+            if redo {
+                Key::MeetingFailureRedoStale
+            } else {
+                Key::MeetingFailureUndoStale
+            },
+            cx,
+        )
+        .to_owned(),
+    )
+}
+
+fn replay_failed(redo: bool, error: &Error, cx: &App) -> Notice {
+    Notice::Error(failure_text(
+        i18n::t(
+            if redo {
+                Key::MeetingFailureRedo
+            } else {
+                Key::MeetingFailureUndo
+            },
+            cx,
+        ),
+        &meeting_user_text_in(i18n::locale(cx), error),
+        "",
+    ))
+}
+
 impl MeetingView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_reversible_write<T: Send + 'static>(
@@ -275,15 +312,15 @@ impl MeetingView {
             move |lib| work(lib, scope),
             move |view, result, window, cx| match result {
                 Ok((result, edit)) => {
-                    let notice = finish(view, Ok(result), window, cx);
-                    if matches!(notice, Notice::Info(_))
+                    let mut notice = finish(view, Ok(result), window, cx);
+                    if notice.succeeded()
                         && let Some(edit) = edit
                     {
-                        view.undo_edits.push(Step::new(
-                            history_target,
-                            kind,
-                            Operation::Fields(edit),
-                        ));
+                        let step = Step::new(history_target, kind, Operation::Fields(edit));
+                        if let Notice::LineNamed { step: receipt, .. } = &mut notice {
+                            *receipt = Some(step.menu_step());
+                        }
+                        view.undo_edits.push(step);
                         view.redo_edits.clear();
                     }
                     notice
@@ -298,12 +335,12 @@ impl MeetingView {
         target: EditTarget,
         kind: MeetingEditKind,
         edit: Option<ops::ReviewEdit>,
-    ) {
-        if let Some(edit) = edit {
-            self.undo_edits
-                .push(Step::new(target, kind, Operation::Identity(Box::new(edit))));
-            self.redo_edits.clear();
-        }
+    ) -> Option<MeetingEditMenuStep> {
+        let step = Step::new(target, kind, Operation::Identity(Box::new(edit?)));
+        let receipt = step.menu_step();
+        self.undo_edits.push(step);
+        self.redo_edits.clear();
+        Some(receipt)
     }
 
     pub(super) fn remember_recording_keep(&mut self, kind: MeetingEditKind, recording: Recording) {
@@ -326,7 +363,7 @@ impl MeetingView {
                 let id = self.meeting_id.clone();
                 self.run_write_then(
                     EditTarget::Speaker(naming.speaker_id),
-                    "Wait until the edit is saved.",
+                    i18n::t(Key::MeetingWaitSave, cx),
                     window,
                     cx,
                     move |lib| {
@@ -340,9 +377,9 @@ impl MeetingView {
                                 state.kick_jobs(cx);
                                 state.refresh_recheck(cx);
                             });
-                            Notice::Info("Undid the name given while recording.".into())
+                            Notice::Info(i18n::t(Key::ReviewUndidLive, cx).into())
                         }
-                        Err(error) => Notice::Error(meeting_user_text(&error)),
+                        Err(error) => Notice::Error(meeting_user_text_in(i18n::locale(cx), &error)),
                     },
                 );
                 return;
@@ -361,10 +398,9 @@ impl MeetingView {
             &step.target,
             EditTarget::Speaker(speaker) if self.voice_review_owns_status(*speaker)
         );
-        let notice_target = step.target.clone();
         self.run_write_then(
             step.target.clone(),
-            "Wait until the edit is saved.",
+            i18n::t(Key::MeetingWaitSave, cx),
             window,
             cx,
             move |lib| {
@@ -389,7 +425,9 @@ impl MeetingView {
                 };
                 let (mut step, result) = match result {
                     Ok(result) => result,
-                    Err(error) => return Notice::Error(meeting_user_text(&error)),
+                    Err(error) => {
+                        return Notice::Error(meeting_user_text_in(i18n::locale(cx), &error));
+                    }
                 };
                 from.pop();
                 match result {
@@ -420,11 +458,11 @@ impl MeetingView {
                         if recheck {
                             view.state.update(cx, |state, cx| state.refresh_recheck(cx));
                         }
-                        let base = if redo { "Redone." } else { "Undone." };
+                        let base = replay_status(redo);
                         if vector_err.is_some() || recheck {
-                            view.finish_vector_refresh(notice_target, vector_err, base, cx)
+                            view.finish_vector_refresh(vector_err, SavedEdit::Message(base), cx)
                         } else {
-                            Notice::Info(base.to_owned())
+                            Notice::Info(i18n::t(base, cx).to_owned())
                         }
                     }
                     Err(error)
@@ -433,29 +471,14 @@ impl MeetingView {
                             "meeting_edit_changed" | "identity_edit_changed"
                         ) =>
                     {
-                        Notice::Error(
-                            if redo {
-                                "This changed since. Nothing was redone."
-                            } else {
-                                "This changed since. Nothing was undone."
-                            }
-                            .to_owned(),
-                        )
+                        replay_stale(redo, cx)
                     }
                     Err(error) => {
                         if let Some(notice) = Notice::published_action_warning(&error, cx) {
                             return notice;
                         }
                         from.push(step);
-                        Notice::Error(failure_text(
-                            if redo {
-                                "Couldn't redo the edit."
-                            } else {
-                                "Couldn't undo the edit."
-                            },
-                            &meeting_user_text(&error),
-                            "",
-                        ))
+                        replay_failed(redo, &error, cx)
                     }
                 }
             },
@@ -466,6 +489,7 @@ impl MeetingView {
         &mut self,
         redo: bool,
         result: Result<Recording>,
+        cx: &App,
     ) -> Notice {
         let (from, to) = if redo {
             (&mut self.redo_edits, &mut self.undo_edits)
@@ -477,28 +501,13 @@ impl MeetingView {
                 let mut step = from.pop().expect("recording edit being replayed");
                 step.operation = Operation::RecordingKeep(Box::new(recording));
                 to.push(step);
-                Notice::Info(if redo { "Redone." } else { "Undone." }.into())
+                Notice::Info(i18n::t(replay_status(redo), cx).into())
             }
             Err(error) if error.code() == "meeting_edit_changed" => {
                 from.pop();
-                Notice::Error(
-                    if redo {
-                        "This changed since. Nothing was redone."
-                    } else {
-                        "This changed since. Nothing was undone."
-                    }
-                    .into(),
-                )
+                replay_stale(redo, cx)
             }
-            Err(error) => Notice::Error(failure_text(
-                if redo {
-                    "Couldn't redo the edit."
-                } else {
-                    "Couldn't undo the edit."
-                },
-                &meeting_user_text(&error),
-                "",
-            )),
+            Err(error) => replay_failed(redo, &error, cx),
         }
     }
 
@@ -509,23 +518,33 @@ impl MeetingView {
     }
 
     pub(super) fn speaker_history_buttons(&self, cx: &Context<Self>) -> gpui::Div {
-        let locale = crate::i18n::Locale::EnUs;
+        let locale = i18n::locale(cx);
         let render = |redo: bool, id, label: &'static str, step: Option<&Step>| {
             let live = !redo && step.is_none() && self.latest_live_naming().is_some();
             let action = if live {
-                "Undo name given while recording".to_owned()
+                i18n::t(Key::ReviewUndoLive, cx).to_owned()
             } else {
                 step.map_or_else(
                     || label.to_owned(),
-                    |step| format!("{label} {}", step.kind.label_in(locale)),
+                    |step| {
+                        i18n::fmt_in(
+                            locale,
+                            if redo {
+                                Key::MenuEditRedoNamed
+                            } else {
+                                Key::MenuEditUndoNamed
+                            },
+                            &[("step", step.kind.label_in(locale))],
+                        )
+                    },
                 )
             };
             let hint = if step.is_some() || live {
                 action.clone()
             } else if redo {
-                "No edits to redo".to_owned()
+                i18n::t(Key::MenuReasonNothingToRedo, cx).to_owned()
             } else {
-                "No edits to undo".to_owned()
+                i18n::t(Key::MenuReasonNothingToUndo, cx).to_owned()
             };
             button(
                 id,
@@ -551,13 +570,13 @@ impl MeetingView {
             .child(render(
                 false,
                 "speakers-undo",
-                "Undo",
+                i18n::t(Key::MenuEditUndo, cx),
                 self.undo_edits.last(),
             ))
             .child(render(
                 true,
                 "speakers-redo",
-                "Redo",
+                i18n::t(Key::MenuEditRedo, cx),
                 self.redo_edits.last(),
             ))
     }

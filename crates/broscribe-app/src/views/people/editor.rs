@@ -237,8 +237,8 @@ pub enum SaveRefusal {
     Conflict(Vec<PersonField>),
     /// The person was forgotten or deleted meanwhile; nothing is re-created.
     Gone,
-    /// Why, in words ([`CliError::user_text`]).
-    Failed(String),
+    /// Keep the cause until the editor displays it in the active locale.
+    Failed(CliError),
 }
 
 impl SaveRefusal {
@@ -246,9 +246,11 @@ impl SaveRefusal {
         match self {
             SaveRefusal::Conflict(fields) => conflict_message(fields, i18n::locale(cx)),
             SaveRefusal::Gone => i18n::t(Key::PeopleEditGone, cx).to_owned(),
-            SaveRefusal::Failed(cause) => {
-                failure_text(i18n::t(Key::PeopleEditSaveFailed, cx), cause, "")
-            }
+            SaveRefusal::Failed(error) => failure_text(
+                i18n::t(Key::PeopleEditSaveFailed, cx),
+                &error.user_text_in(i18n::locale(cx)),
+                "",
+            ),
         }
     }
 }
@@ -285,7 +287,7 @@ fn save_person_edit(
                     SaveRefusal::Conflict(fields)
                 }
             },
-            _ => SaveRefusal::Failed(e.user_text()),
+            _ => SaveRefusal::Failed(e),
         }),
     }
 }
@@ -299,7 +301,7 @@ pub fn undo_refusal(error: &CliError, cx: &App) -> String {
         _ => {
             return failure_text(
                 i18n::t(Key::PeopleEditUndoFailed, cx),
-                &error.user_text(),
+                &error.user_text_in(i18n::locale(cx)),
                 "",
             );
         }
@@ -665,7 +667,7 @@ impl PeopleView {
                             editor.saving = false;
                             editor.error = Some(failure_text(
                                 i18n::t(Key::PeopleEditAddFailed, cx),
-                                &error.user_text(),
+                                &error.user_text_in(i18n::locale(cx)),
                                 "",
                             ));
                         }

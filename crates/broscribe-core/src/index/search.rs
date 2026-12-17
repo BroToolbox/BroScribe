@@ -2427,6 +2427,21 @@ impl Index {
         usize::try_from(count).map_err(|e| bad_row("live Review meeting count", e))
     }
 
+    /// Identify the self fallback without treating a saved name such as "Me"
+    /// as a placeholder or reading every profile from disk.
+    pub fn unnamed_self_id(&self) -> Result<Option<PersonId>> {
+        let profile: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name FROM people WHERE is_self = 1 ORDER BY id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        person_id(profile.and_then(|(id, name)| name.trim().is_empty().then_some(id)))
+    }
+
     pub(crate) fn duplicate_person_ids(&self) -> Result<Vec<PersonId>> {
         let mut stmt = self
             .conn

@@ -45,10 +45,58 @@ const REFERENCE_PREFIX: &str = "identify-reference/";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub key: RowKey,
-    /// "Voice 2 · Weekly sync".
-    pub voice: String,
-    /// "Named Ana Example", "Can't tell", "No longer in Review".
-    pub outcome: String,
+    /// Keep the source title so the voice and untitled fallback follow the UI language.
+    pub meeting_title: Option<String>,
+    pub outcome: Outcome,
+}
+
+/// A decision can outlive both the displayed row and the current language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Named(PersonLabel),
+    CantTell,
+    NoLonger,
+    Linked {
+        person: PersonLabel,
+        meetings: usize,
+        skipped: usize,
+    },
+}
+
+impl Outcome {
+    pub(super) fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Named(person) => i18n::fmt_in(
+                locale,
+                Key::ReviewNamed,
+                &[("person", person.text_in(locale))],
+            ),
+            Self::CantTell => i18n::t_in(locale, Key::ReviewCantOutcome).into(),
+            Self::NoLonger => i18n::t_in(locale, Key::ReviewNoLonger).into(),
+            Self::Linked {
+                person,
+                meetings,
+                skipped,
+            } => {
+                let meetings = i18n::plural_in(locale, PluralKey::ReviewMeetings, *meetings as u64);
+                let mut message = i18n::fmt_in(
+                    locale,
+                    Key::ReviewLinked,
+                    &[("name", person.text_in(locale)), ("meetings", &meetings)],
+                );
+                if *skipped > 0 {
+                    let skipped = i18n::plural_in(locale, PluralKey::ReviewVoices, *skipped as u64);
+                    message.push(' ');
+                    message.push_str(&i18n::fmt_in(
+                        locale,
+                        Key::ReviewSkippedNames,
+                        &[("skipped", &skipped)],
+                    ));
+                }
+                message
+            }
+        }
+    }
 }
 
 /// What the mode shows.
@@ -70,10 +118,10 @@ pub struct FocusMode {
     pub scope: Option<MeetingId>,
     /// Every voice in scope seen while the mode was open, first seen first.
     seen: Vec<RowKey>,
-    labels: HashMap<RowKey, String>,
+    titles: HashMap<RowKey, Option<String>>,
     skipped: HashSet<RowKey>,
     /// What the last decision asked for each voice ("Named Ana Example").
-    intents: HashMap<RowKey, String>,
+    intents: HashMap<RowKey, Outcome>,
     answers: Vec<Answer>,
     selection: Option<(RowKey, Arc<identity::Group>, HashSet<MeetingId>)>,
     changed_meetings: HashMap<RowKey, HashSet<MeetingId>>,
@@ -98,29 +146,26 @@ impl FocusMode {
     }
 
     /// Follows a read of the queue: `rows` are the voices in scope (key and
-    /// label), in queue order. A voice seen before that is gone was
+    /// meeting title), in queue order. A voice seen before that is gone was
     /// answered (with its intent, or by a recheck); one that is back (an
     /// undo) is no longer.
-    pub fn observe(&mut self, rows: &[(RowKey, String)], locale: Locale) {
+    pub fn observe(&mut self, rows: &[(RowKey, Option<String>)]) {
         let present: HashSet<&RowKey> = rows.iter().map(|(k, _)| k).collect();
         self.answers.retain(|answer| !present.contains(&answer.key));
-        for (key, label) in rows {
-            if !self.labels.contains_key(key) {
+        for (key, title) in rows {
+            if !self.titles.contains_key(key) {
                 self.seen.push(key.clone());
             }
-            self.labels.insert(key.clone(), label.clone());
+            self.titles.insert(key.clone(), title.clone());
         }
         for key in &self.seen {
             if present.contains(key) || self.answers.iter().any(|a| &a.key == key) {
                 continue;
             }
-            let outcome = self
-                .intents
-                .remove(key)
-                .unwrap_or_else(|| i18n::t_in(locale, Key::ReviewNoLonger).to_owned());
+            let outcome = self.intents.remove(key).unwrap_or(Outcome::NoLonger);
             self.answers.push(Answer {
                 key: key.clone(),
-                voice: self.labels.get(key).cloned().unwrap_or_default(),
+                meeting_title: self.titles.get(key).cloned().flatten(),
                 outcome,
             });
             self.skipped.remove(key);
@@ -128,8 +173,8 @@ impl FocusMode {
     }
 
     /// The decision just asked for `key` ("Named Ana Example").
-    pub fn intend(&mut self, key: &RowKey, outcome: impl Into<String>) {
-        self.intents.insert(key.clone(), outcome.into());
+    pub fn intend(&mut self, key: &RowKey, outcome: Outcome) {
+        self.intents.insert(key.clone(), outcome);
     }
 
     pub fn skip(&mut self, key: &RowKey) {
@@ -150,7 +195,7 @@ impl FocusMode {
     }
 
     /// Voices in scope still waiting that were skipped.
-    pub fn skipped_count(&self, rows: &[(RowKey, String)]) -> usize {
+    pub fn skipped_count(&self, rows: &[(RowKey, Option<String>)]) -> usize {
         rows.iter()
             .filter(|(k, _)| self.skipped.contains(k))
             .count()
@@ -158,7 +203,7 @@ impl FocusMode {
 
     /// The position of `rows[current]` among the voices seen ("2 of 7"):
     /// the answered and skipped voices come before it.
-    pub fn progress(&self, rows: &[(RowKey, String)]) -> (usize, usize) {
+    pub fn progress(&self, rows: &[(RowKey, Option<String>)]) -> (usize, usize) {
         let total = self.seen.len().max(self.answers.len() + rows.len());
         let done = self.answers.len() + self.skipped_count(rows);
         ((done + 1).min(total.max(1)), total)
@@ -194,7 +239,7 @@ impl FocusMode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FocusOption {
     pub person: PersonId,
-    pub name: String,
+    name: ChoiceLabel,
     pub why: String,
     pub score: Option<f32>,
     /// The suggestion (or automatic name): choosing it accepts it.
@@ -208,7 +253,8 @@ pub(super) fn proposed_person(item: &ReviewItem) -> Option<&PersonId> {
 
 /// The one-key choices: the row's suggestion first, then the closest voices
 /// (`closest`, best first), nobody twice, at most [`OPTION_KEYS`].
-pub fn options(
+fn options(
+    names: &ReviewNames,
     item: &ReviewItem,
     live_suggestion_lines: Option<usize>,
     closest: &[(PersonId, String, f32)],
@@ -221,7 +267,7 @@ pub fn options(
         let score = score.filter(|_| origin.is_none());
         out.push(FocusOption {
             person: person.clone(),
-            name: name.to_owned(),
+            name: ChoiceLabel::Person(names.label(person, name)),
             why: origin.unwrap_or_else(|| i18n::t_in(locale, kind).to_owned()),
             score,
             suggested: true,
@@ -236,7 +282,7 @@ pub fn options(
         }
         out.push(FocusOption {
             person: person.clone(),
-            name: name.clone(),
+            name: ChoiceLabel::Person(names.label(person, name)),
             why: i18n::t_in(locale, Key::ReviewClose).into(),
             score: Some(*score),
             suggested: false,
@@ -246,8 +292,9 @@ pub fn options(
 }
 
 /// "Who is Voice 2?", or "Is this Ana Example?" with a suggestion.
-pub fn question(item: &ReviewItem, locale: Locale) -> String {
+fn question(names: &ReviewNames, item: &ReviewItem, locale: Locale) -> String {
     match proposal(item) {
+        Some(_) if names.suggests_self(item) => i18n::t_in(locale, Key::ReviewIsSelf).to_owned(),
         Some((_, name, _)) if accept_target(item).is_some() => {
             i18n::fmt_in(locale, Key::ReviewIsName, &[("name", name)])
         }
@@ -301,7 +348,7 @@ pub fn focus_key(keystroke: &Keystroke) -> Option<FocusKey> {
 pub(super) struct StagedName {
     key: RowKey,
     action: Action,
-    name: String,
+    name: ChoiceLabel,
     fence: Arc<SpeakerFence>,
     revision: String,
 }
@@ -383,8 +430,8 @@ impl ReviewView {
         self.focus.as_ref()
     }
 
-    /// The voices in scope: (index in the queue, key, label).
-    fn scoped_rows(&self, locale: Locale) -> Vec<(usize, RowKey, String)> {
+    /// The voices in scope: (index in the queue, key, meeting title).
+    fn scoped_rows(&self) -> Vec<(usize, RowKey, Option<String>)> {
         let Some(focus) = &self.focus else {
             return Vec::new();
         };
@@ -403,18 +450,7 @@ impl ReviewView {
                             .is_some_and(|g| g.has_meeting(scope))
                 })
             })
-            .map(|(ix, row)| {
-                let item = &row.entry.item;
-                let label = format!(
-                    "{} · {}",
-                    voice_name_in(item.speaker_id, locale),
-                    item.meeting_title
-                        .as_deref()
-                        .filter(|title| !title.trim().is_empty())
-                        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
-                );
-                (ix, row.key(), label)
-            })
+            .map(|(ix, row)| (ix, row.key(), row.entry.item.meeting_title.clone()))
             .collect()
     }
 
@@ -423,7 +459,7 @@ impl ReviewView {
             return Phase::Finished;
         };
         let rows: Vec<_> = self
-            .scoped_rows(Locale::EnUs)
+            .scoped_rows()
             .into_iter()
             .map(|(ix, key, _)| (ix, key))
             .collect();
@@ -437,12 +473,12 @@ impl ReviewView {
             return;
         }
         let rows: Vec<_> = self
-            .scoped_rows(i18n::locale(cx))
+            .scoped_rows()
             .into_iter()
-            .map(|(_, key, label)| (key, label))
+            .map(|(_, key, title)| (key, title))
             .collect();
         if let Some(focus) = self.focus.as_mut() {
-            focus.observe(&rows, i18n::locale(cx));
+            focus.observe(&rows);
         }
         let current = self.focus_row().map(ReviewRow::key);
         let stale = (self.identity.identify.is_some()
@@ -476,7 +512,7 @@ impl ReviewView {
     }
 
     /// Records what a decision on `key` asked for, for the finish list.
-    pub(super) fn focus_intend(&mut self, key: &RowKey, outcome: impl Into<String>) {
+    pub(super) fn focus_intend(&mut self, key: &RowKey, outcome: Outcome) {
         if let Some(focus) = self.focus.as_mut() {
             focus.intend(key, outcome);
         }
@@ -503,24 +539,32 @@ impl ReviewView {
             })
             .unwrap_or_default();
         let mut options = options(
+            &self.names,
             &row.entry.item,
             row.entry.live_suggestion_lines,
             &closest,
             i18n::locale(cx),
         );
-        let names: Vec<_> = options.iter().map(|option| option.name.clone()).collect();
-        for (option, name) in options.iter_mut().zip(&names) {
-            if names.iter().filter(|other| *other == name).count() > 1 {
-                option.name = naming
-                    .and_then(|n| n.reference_labels.get(&option.person))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        i18n::fmt(
-                            Key::ReviewProfile,
-                            &[("name", name), ("id", option.person.short_hex())],
-                            cx,
-                        )
-                    });
+        // A batch preview outlives the picker. Keep just the displayed
+        // candidates and their hints so the preview can resolve a new locale.
+        if options.len() > 1 {
+            let peers = Arc::new(
+                options
+                    .iter()
+                    .map(|option| {
+                        let id = &option.person;
+                        let label =
+                            self.names
+                                .candidate(id, option.name.text_in(i18n::locale(cx)), naming);
+                        (id.clone(), label)
+                    })
+                    .collect(),
+            );
+            for option in &mut options {
+                option.name = ChoiceLabel::Profile {
+                    id: option.person.clone(),
+                    peers: Arc::clone(&peers),
+                };
             }
         }
         options
@@ -630,7 +674,7 @@ impl ReviewView {
                     .iter()
                     .filter_map(|person| lib.load_person(person).ok()),
             );
-            let labels = ops::identity_conflict_labels(&people, &profiles);
+            let labels = ops::conflict_names(&people, &profiles);
             let voices: HashMap<_, _> = people
                 .into_iter()
                 .filter_map(|person| {
@@ -758,7 +802,7 @@ impl ReviewView {
         &mut self,
         key: RowKey,
         action: Action,
-        name: String,
+        name: ChoiceLabel,
         revision: String,
         cx: &mut Context<Self>,
     ) {
@@ -811,10 +855,9 @@ impl ReviewView {
                     && row.fence.as_ref() == Some(&staged.fence)
                     && row.speaker_revision().as_deref() == Some(staged.revision.as_str())
             }) {
-                let label = voice_label(&row.entry.item, cx);
                 self.run_with(
                     staged.key,
-                    label,
+                    row.entry.item.meeting_title.clone(),
                     Some(staged.fence),
                     staged.action,
                     Some(staged.revision),
@@ -1002,8 +1045,8 @@ mod tests {
         (MEETING.with(Clone::clone), SpeakerId::new(n).unwrap())
     }
 
-    fn rows(ns: &[u32]) -> Vec<(RowKey, String)> {
-        ns.iter().map(|&n| (key(n), format!("Voice {n}"))).collect()
+    fn rows(ns: &[u32]) -> Vec<(RowKey, Option<String>)> {
+        ns.iter().map(|&n| (key(n), None)).collect()
     }
 
     fn indexed(ns: &[u32]) -> Vec<(usize, RowKey)> {
@@ -1013,26 +1056,52 @@ mod tests {
     #[test]
     fn answered_voices_are_recorded_with_their_intent_and_undo_brings_them_back() {
         let mut focus = FocusMode::new(None);
-        focus.observe(&rows(&[1, 2, 3]), Locale::EnUs);
+        focus.observe(&rows(&[1, 2, 3]));
         assert_eq!(focus.progress(&rows(&[1, 2, 3])), (1, 3));
-        focus.intend(&key(1), "Named Ana Example");
-        focus.observe(&rows(&[2, 3]), Locale::EnUs);
+        focus.intend(
+            &key(1),
+            Outcome::Named(PersonLabel::Name("Ana Example".into())),
+        );
+        focus.observe(&rows(&[2, 3]));
         assert_eq!(focus.answers().len(), 1);
-        assert_eq!(focus.answers()[0].outcome, "Named Ana Example");
+        assert_eq!(
+            focus.answers()[0].outcome.text_in(Locale::PtBr),
+            "Identificada como Ana Example"
+        );
         assert_eq!(focus.progress(&rows(&[2, 3])), (2, 3));
         // A recheck named speaker 3 on its own.
-        focus.observe(&rows(&[2]), Locale::EnUs);
-        assert_eq!(focus.answers()[1].outcome, "No longer in Review");
+        focus.observe(&rows(&[2]));
+        assert_eq!(
+            focus.answers()[1].outcome.text_in(Locale::FrFr),
+            "Retirée de la révision"
+        );
         // Undo: speaker 1 waits again.
-        focus.observe(&rows(&[1, 2]), Locale::EnUs);
+        focus.observe(&rows(&[1, 2]));
         assert_eq!(focus.answers().len(), 1);
         assert_eq!(focus.progress(&rows(&[1, 2])), (2, 3));
     }
 
     #[test]
+    fn identify_batch_answer_keeps_the_person_and_localizes_both_counts() {
+        let outcome = Outcome::Linked {
+            person: PersonLabel::Name("Ana Example".into()),
+            meetings: 2,
+            skipped: 1,
+        };
+        assert_eq!(
+            outcome.text_in(Locale::PtBr),
+            "Vínculo com Ana Example em 2 reuniões. Verificando outros falantes. Ignoradas por conflito de nomes · 1 voz."
+        );
+        assert_eq!(
+            outcome.text_in(Locale::FrFr),
+            "Association avec Ana Example dans 2 réunions. Vérification des autres intervenants. Voix ignorées pour conflit de noms · 1 voix."
+        );
+    }
+
+    #[test]
     fn skipping_moves_to_the_next_voice_then_the_finish_and_can_be_revisited() {
         let mut focus = FocusMode::new(None);
-        focus.observe(&rows(&[1, 2]), Locale::EnUs);
+        focus.observe(&rows(&[1, 2]));
         assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(0));
         focus.skip(&key(1));
         assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(1));
@@ -1066,22 +1135,39 @@ mod tests {
     fn the_suggestion_leads_the_options_and_nobody_appears_twice() {
         let ana = PersonId::random();
         let suggested = item(Assignment::Suggested, Some((&ana, "Ana Example")));
-        assert_eq!(question(&suggested, Locale::EnUs), "Is this Ana Example?");
+        assert_eq!(
+            question(&ReviewNames::default(), &suggested, Locale::EnUs),
+            "Is this Ana Example?"
+        );
         let closest = vec![
             (ana.clone(), "Ana Example".to_owned(), 0.81),
             (PersonId::random(), "Ben Sample".to_owned(), 0.6),
             (PersonId::random(), "Cleo Test".to_owned(), 0.5),
             (PersonId::random(), "Dan Mock".to_owned(), 0.4),
         ];
-        let options = options(&suggested, None, &closest, Locale::EnUs);
-        let names: Vec<_> = options.iter().map(|o| o.name.as_str()).collect();
+        let options = options(
+            &ReviewNames::default(),
+            &suggested,
+            None,
+            &closest,
+            Locale::EnUs,
+        );
+        let names: Vec<_> = options
+            .iter()
+            .map(|o| o.name.text_in(Locale::EnUs))
+            .collect();
         assert_eq!(names, ["Ana Example", "Ben Sample", "Cleo Test"]);
         assert!(options[0].suggested && !options[1].suggested);
         assert_eq!(options[0].why, "Suggested");
 
         let unnamed = item(Assignment::None, None);
-        assert_eq!(question(&unnamed, Locale::EnUs), "Who is Voice 2?");
-        assert!(super::options(&unnamed, None, &[], Locale::EnUs).is_empty());
+        assert_eq!(
+            question(&ReviewNames::default(), &unnamed, Locale::EnUs),
+            "Who is Voice 2?"
+        );
+        assert!(
+            super::options(&ReviewNames::default(), &unnamed, None, &[], Locale::EnUs).is_empty()
+        );
     }
 
     #[test]
@@ -1090,6 +1176,7 @@ mod tests {
         let mut suggested = item(Assignment::Suggested, Some((&ana, "Ana Example")));
         suggested.suggested_score = Some(0.0);
         let options = options(
+            &ReviewNames::default(),
             &suggested,
             Some(1),
             &[(ana, "Ana Example".into(), 0.91)],
@@ -1228,7 +1315,7 @@ mod tests {
                         .unwrap()
                         .answers()
                         .iter()
-                        .map(|a| a.outcome.clone())
+                        .map(|a| a.outcome.text_in(Locale::EnUs))
                         .collect::<Vec<_>>()
                 })
                 .unwrap();
@@ -1248,6 +1335,56 @@ mod tests {
                     .update(cx, |view, _, _| view.focused_mode().is_none())
                     .unwrap()
             );
+        }
+
+        #[gpui::test]
+        fn identify_translates_only_the_unnamed_self_across_locale_changes(
+            cx: &mut TestAppContext,
+        ) {
+            use super::super::super::tests::open_review_with;
+
+            let (window, _app, _lib, s, _dir) = open_review_with(cx, |lib, s| {
+                ops::with_index(lib, |tx, index| {
+                    let mut meeting = tx.library().load_meeting(&s.meeting)?;
+                    meeting.speakers[1].suggestion.as_mut().unwrap().person_id = s.me.clone();
+                    tx.save_meeting(&meeting)?;
+                    index.upsert_meeting(tx, &meeting)
+                })
+                .unwrap();
+            });
+            window
+                .update(cx, |view, _, cx| {
+                    let row = view
+                        .rows()
+                        .iter()
+                        .find(|row| row.entry.item.speaker_id == sid(2))
+                        .unwrap();
+                    let option = &view.focus_options(row, cx)[0];
+                    assert_eq!(option.person, s.me);
+                    let pair = ops::PersonPair(s.me.clone(), s.ana.clone());
+                    let names = ["Me".to_owned(), "Me".to_owned()];
+                    for (locale, expected) in [
+                        (Locale::FrFr, "Moi"),
+                        (Locale::PtBr, "Eu"),
+                        (Locale::EnUs, "Me"),
+                    ] {
+                        i18n::apply_locale(locale, cx);
+                        let locale = i18n::locale(cx);
+                        assert_eq!(option.name.text_in(locale), expected);
+                        assert_eq!(
+                            question(&view.names, &row.entry.item, locale),
+                            i18n::t_in(locale, Key::ReviewIsSelf)
+                        );
+                        assert_eq!(
+                            view.names.action_name(&row.entry.item, locale).unwrap(),
+                            option
+                                .name
+                                .action_text_in(locale, &view.names, Some(&option.person))
+                        );
+                        assert_eq!(view.names.pair(&pair, &names, locale), [expected, "Me"]);
+                    }
+                })
+                .unwrap();
         }
 
         #[gpui::test]
@@ -1516,6 +1653,28 @@ mod tests {
                     .contains("Ana Silva (ana@example.com)")
             );
 
+            // Search and the numbered options identify the same profiles.
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.picker().unwrap().clone().update(cx, |picker, cx| {
+                        picker.set_query("Silva", window, cx);
+                        let ix = picker
+                            .candidates()
+                            .position(|p| p.id == s.ana_other)
+                            .unwrap();
+                        picker.pick(ix, cx);
+                    });
+                });
+            });
+            visual.run_until_parked();
+            let tree = visual.update(draw_and_read);
+            let confirm = tree.read(tree.find("identify-confirm-single")).1;
+            assert!(
+                confirm.contains("Ana Silva (ana.silva@other.example)"),
+                "{confirm}"
+            );
+
             // A meeting refresh keeps same-name labels while loading, and an
             // unrelated profile change does not stop a playing reference voice.
             use broscribe_platform::{PlayerState, fakes::FakeAudioPlayer};
@@ -1558,6 +1717,126 @@ mod tests {
                 app.update(visual, |state, _| state.player_mut().unwrap().poll()),
                 PlayerState::Playing { position_s: 1.0 }
             );
+
+            // Without a unique email, the short profile identifier disambiguates the name.
+            let mut other = lib.load_person(&s.ana_other).unwrap();
+            other.emails.clear();
+            lib.write(|tx| tx.save_person(&other)).unwrap();
+            let changed = crate::watch::LibraryPaths::new(lib.root())
+                .classify(&[lib.person_dir(&s.ana_other).join("person.md")]);
+            app.update(visual, |state, cx| state.library_changed(&changed, cx));
+            visual.run_until_parked();
+            click(visual, "identify-option-1", Role::Button);
+            for (locale, profile) in [(Locale::PtBr, "perfil"), (Locale::FrFr, "profil")] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = draw_and_read(window, cx);
+                    let label = format!("Ana Silva ({profile} {})", s.ana_other.short_hex());
+                    let play = format!("identify-reference/{}", s.ana_other);
+                    for id in ["identify-option-1", "identify-confirm-single", &play] {
+                        assert!(tree.read(tree.find(id)).1.contains(&label), "{id}: {label}");
+                    }
+                });
+            }
+        }
+
+        #[gpui::test]
+        fn identify_disambiguates_profiles_that_collide_only_after_translation(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::ui::{a11y_tree::draw_and_read, kit::dialog_gate::click};
+
+            let dir = tempfile::tempdir().unwrap();
+            let (app, lib, s) = fixtures::state(cx, dir.path());
+            with_audio(&lib, &s);
+            ops::with_index(&lib, |tx, index| {
+                let mut other = tx.library().load_person(&s.ana)?;
+                other.name = "Moi".into();
+                tx.save_person(&other)?;
+                index.upsert_person(tx, &other)?;
+                let mut from_search = tx.library().load_person(&s.jose)?;
+                from_search.name = "Eu".into();
+                tx.save_person(&from_search)?;
+                index.upsert_person(tx, &from_search)?;
+                let mut meeting = tx.library().load_meeting(&s.meeting)?;
+                fixtures::set_voice(&mut meeting, 1, &fixtures::voice(1.0));
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+            fixtures::enroll_replayable(&lib, &s.me, &fixtures::voice(1.0));
+            fixtures::enroll_replayable(&lib, &s.ana, &fixtures::voice(0.6));
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            let (view, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+                cx.new(|cx| ReviewView::new(app.clone(), window, cx))
+            });
+            visual.run_until_parked();
+            click(visual, "identify-option-1", Role::Button);
+            visual.update(|window, cx| {
+                i18n::apply_locale(Locale::FrFr, cx);
+                let tree = draw_and_read(window, cx);
+                for (ix, person) in [&s.me, &s.ana].into_iter().enumerate() {
+                    let label = format!("Moi (profil {})", person.short_hex());
+                    for id in [
+                        format!("identify-option-{ix}"),
+                        format!("identify-reference/{person}"),
+                    ] {
+                        assert!(
+                            tree.read(tree.find(&id)).1.contains(&label),
+                            "{id}: {label}"
+                        );
+                    }
+                }
+                let confirm = tree.read(tree.find("identify-confirm-single")).1;
+                assert!(
+                    confirm.contains(&format!("Moi (profil {})", s.ana.short_hex())),
+                    "{confirm}"
+                );
+            });
+
+            // Keep the choices made in French, then resolve their action
+            // labels after the collision goes away in English.
+            view.update(visual, |view, cx| {
+                let options = view.focus_options(view.focus_row().unwrap(), cx);
+                i18n::apply_locale(Locale::EnUs, cx);
+                assert_eq!(options.len(), 2);
+                for (option, expected) in options.iter().zip(["my profile", "Moi"]) {
+                    assert_eq!(
+                        option.name.action_text_in(
+                            i18n::locale(cx),
+                            &view.names,
+                            Some(&option.person)
+                        ),
+                        expected
+                    );
+                }
+            });
+            // This saved name is available only through search, outside the voice options.
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.picker().unwrap().clone().update(cx, |picker, cx| {
+                        picker.set_query("Eu", window, cx);
+                        let ix = picker
+                            .candidates()
+                            .position(|person| person.id == s.jose)
+                            .unwrap();
+                        picker.pick(ix, cx);
+                    });
+                });
+            });
+            visual.run_until_parked();
+            for (locale, expected) in [
+                (Locale::PtBr, format!("Eu (perfil {})", s.jose.short_hex())),
+                (Locale::EnUs, "Link Eu in".to_string()),
+            ] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = draw_and_read(window, cx);
+                    let confirm = tree.read(tree.find("identify-confirm-single")).1;
+                    assert!(confirm.contains(&expected), "{confirm}");
+                });
+            }
         }
 
         #[gpui::test]
@@ -2113,6 +2392,10 @@ mod tests {
                 second.speakers[0].rejected_person_ids.push(s.ana.clone());
                 second.segments = vec![first.segments[0].clone()];
                 ops::with_index(lib, |tx, index| {
+                    let mut person = tx.library().load_person(&s.ana)?;
+                    person.name = "Moi".into();
+                    tx.save_person(&person)?;
+                    index.upsert_person(tx, &person)?;
                     tx.save_meeting(&first)?;
                     index.upsert_meeting(tx, &first)?;
                     tx.create_meeting_dir(&second)?;
@@ -2131,7 +2414,7 @@ mod tests {
                         key.clone(),
                         view.identity.snapshot.groups[&key].clone(),
                         PersonChoice::Existing(s.ana.clone()),
-                        Some("Ana".into()),
+                        Some(ChoiceLabel::Person(PersonLabel::Name("Moi".into()))),
                         cx,
                     );
                     let group = &view.identification_for(&key).unwrap().group;
@@ -2169,8 +2452,19 @@ mod tests {
                 );
                 assert_eq!(
                     tree.read(tree.find("identify-confirm")).1,
-                    "Link Ana in 1 meeting"
+                    "Link Moi in 1 meeting"
                 );
+            });
+            // The picker is already closed. Keep the saved "Moi" distinct
+            // from the unnamed self when the batch preview changes language.
+            visual.update(|window, cx| {
+                i18n::apply_locale(Locale::FrFr, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("identify-confirm")).1,
+                    format!("Associer Moi (profil {}) dans 1 réunion", s.ana.short_hex())
+                );
+                i18n::apply_locale(Locale::EnUs, cx);
             });
             let mixed_control = format!("identify-heard-include-{mixed}");
             crate::ui::kit::dialog_gate::click(&mut visual, &mixed_control, Role::CheckBox);
@@ -2178,7 +2472,7 @@ mod tests {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
                     tree.read(tree.find("identify-confirm")).1,
-                    "Link Ana in 0 meetings"
+                    "Link Moi in 0 meetings"
                 );
             });
             crate::ui::kit::dialog_gate::click(&mut visual, &mixed_control, Role::CheckBox);
@@ -2296,19 +2590,26 @@ mod tests {
                     focus.answers = (0..COUNT)
                         .map(|ix| Answer {
                             key: (MeetingId::random(), sid(1)),
-                            voice: format!("Voice from meeting {}", ix + 1),
-                            outcome: "Can’t tell".into(),
+                            meeting_title: Some(format!("Meeting {}", ix + 1)),
+                            outcome: Outcome::CantTell,
                         })
                         .collect();
                     cx.notify();
                 })
                 .unwrap();
             let last_answer = format!("identify-result-{}", COUNT - 1);
-            visual.update(|window, cx| {
-                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                tree.find("identify-result-0");
-                assert!(tree.all(&last_answer).is_empty());
-            });
+            for (locale, full) in [
+                (Locale::EnUs, "Voice 1 · Meeting 1: Can’t tell"),
+                (Locale::PtBr, "Voz 1 · Meeting 1: Não sei dizer"),
+                (Locale::FrFr, "Voix 1 · Meeting 1\u{a0}: Je ne sais pas"),
+            ] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(tree.read(tree.find("identify-result-0")).1, full);
+                    assert!(tree.all(&last_answer).is_empty());
+                });
+            }
             window
                 .update(&mut visual, |view, window, cx| {
                     view.finish_list.focus.focus(window, cx)

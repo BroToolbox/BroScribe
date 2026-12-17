@@ -31,7 +31,9 @@ impl ReviewView {
             )
         } else if decision == Decision::Accept
             && !saving
-            && let Some((_, name, _)) = proposal(&self.rows[id.1].entry.item)
+            && let Some(name) = self
+                .names
+                .action_name(&self.rows[id.1].entry.item, i18n::locale(cx))
         {
             i18n::fmt(Key::ReviewAcceptName, &[("name", name)], cx)
         } else {
@@ -121,8 +123,10 @@ impl ReviewView {
         };
         let mut decisions = div().flex().flex_wrap().items_center().gap_2();
         if let Some(person) = accept_target(item) {
-            let name =
-                proposal(item).map_or(i18n::t(Key::ReviewSuggestion, cx), |(_, name, _)| name);
+            let name = self
+                .names
+                .action_name(item, i18n::locale(cx))
+                .unwrap_or(i18n::t(Key::ReviewSuggestion, cx));
             let accept = self
                 .decision_button(
                     ("review-accept", ix),
@@ -299,9 +303,12 @@ impl ReviewView {
             .entry
             .live_suggestion_lines
             .map(|n| i18n::plural(PluralKey::ReviewNamedLive, n as u64, cx));
-        let proposal = proposal(item).map(|(kind, name, score)| {
-            (i18n::t(kind, cx), name, score.filter(|_| origin.is_none()))
-        });
+        let proposal = self
+            .names
+            .proposal(item, i18n::locale(cx))
+            .map(|(kind, name, score)| {
+                (i18n::t(kind, cx), name, score.filter(|_| origin.is_none()))
+            });
         let mut summary = proposal.map_or_else(
             || i18n::t(Key::ReviewNoSuggestion, cx).to_owned(),
             |(kind, name, score)| {
@@ -605,9 +612,10 @@ impl ReviewView {
             },
             |name| kit::AvatarIdentity::Suggested { name },
         );
-        let speaker = row
-            .proposed
-            .map_or_else(|| voice_name(key.1, cx), |name| format!("{name}?"));
+        let speaker = row.proposed.map_or_else(
+            || voice_name(key.1, cx),
+            |name| i18n::fmt(Key::IdentitySuggestedName, &[("name", name)], cx),
+        );
         let saving = self.saving.as_ref().is_some_and(|(owner, _)| *owner == key);
         let row_id = if dismissed {
             DISMISSED_ROW

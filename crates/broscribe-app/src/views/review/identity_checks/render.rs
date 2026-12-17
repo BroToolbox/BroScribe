@@ -61,7 +61,7 @@ impl ReviewView {
             Err(error) => {
                 return Some(div().px_3().child(kit::retry_line(
                     "identity-checks-error",
-                    failure_text(i18n::t(Key::ReviewCheckError, cx), error, ""),
+                    review_failure_in(i18n::locale(cx), Key::ReviewCheckError, error),
                     cx,
                     |this: &mut Self, _, cx| this.reload(cx),
                 )));
@@ -201,6 +201,9 @@ impl ReviewView {
         cx: &Context<Self>,
     ) -> impl gpui::IntoElement {
         let person = group.person_id.clone();
+        let person_name = self
+            .names
+            .display(&person, &group.person_name, i18n::locale(cx));
         let open = self.open_identity_check.as_ref() == Some(&person);
         let action = if open {
             i18n::t(Key::ReviewHideChecks, cx)
@@ -223,7 +226,7 @@ impl ReviewView {
                     .gap_2()
                     .child(subheading(
                         id("person"),
-                        format!("{} · {summary}", group.person_name),
+                        format!("{person_name} · {summary}"),
                     ))
                     .child(
                         kit::disclosure(
@@ -242,7 +245,7 @@ impl ReviewView {
                         )
                         .accessibility_label(i18n::fmt(
                             Key::ReviewChecksAction,
-                            &[("action", action), ("person", &group.person_name)],
+                            &[("action", action), ("person", person_name)],
                             cx,
                         )),
                     ),
@@ -273,14 +276,15 @@ impl ReviewView {
         let meeting = decision.meeting_id.clone();
         let person = &decision.person_id;
         let person_id = decision.person_id.clone();
-        let person_name = check.person_name.clone();
+        let profile = self.names.label(person, &check.person_name);
+        let person_name = profile.text_in(i18n::locale(cx));
         let fence = check.speaker_fence.clone();
         let prefix = check_prefix(kept, false);
         let key = format!("{prefix}/{meeting}/{}", decision.speaker_id);
         let id = |part: &str| SharedString::from(format!("{key}/{part}"));
         let label = voice_in(decision.speaker_id, check.meeting_title.as_deref(), cx);
         let heading_label = if kept {
-            format!("{} · {label}", check.person_name)
+            format!("{person_name} · {label}")
         } else {
             label.clone()
         };
@@ -313,7 +317,15 @@ impl ReviewView {
                 text_line(
                     id("closer"),
                     Role::Label,
-                    closer_reason(&closer.person_name, closer.score, cx),
+                    closer_reason(
+                        self.names.display(
+                            &closer.person_id,
+                            &closer.person_name,
+                            i18n::locale(cx),
+                        ),
+                        closer.score,
+                        cx,
+                    ),
                 )
             }))
             .child(
@@ -355,7 +367,10 @@ impl ReviewView {
                         let fence = fence.clone();
                         let label = label.clone();
                         let target_id = closer.person_id.as_str().to_owned();
-                        let target_name = closer.person_name.clone();
+                        let target_name = self
+                            .names
+                            .display(&closer.person_id, &closer.person_name, i18n::locale(cx))
+                            .to_owned();
                         let aria = i18n::fmt(
                             Key::ReviewChangeVoice,
                             &[("target_name", &target_name), ("label", &label)],
@@ -385,23 +400,23 @@ impl ReviewView {
                     .child({
                         let decision = decision.clone();
                         let fence = fence.clone();
-                        let person_name = person_name.clone();
+                        let profile = profile.clone();
                         let label = label.clone();
                         let aria = i18n::fmt(
                             Key::ReviewRemoveConfirmation,
-                            &[("person_name", &person_name), ("label", &label)],
+                            &[("person_name", person_name), ("label", &label)],
                             cx,
                         );
                         button(
                             id("not-person"),
-                            i18n::fmt(Key::ReviewNotPerson, &[("person_name", &person_name)], cx),
+                            i18n::fmt(Key::ReviewNotPerson, &[("person_name", person_name)], cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
                                 this.unconfirm_identity_check(
                                     decision.clone(),
                                     fence.clone(),
-                                    person_name.clone(),
+                                    profile.clone(),
                                     label.clone(),
                                     window,
                                     cx,
@@ -493,7 +508,8 @@ impl ReviewView {
         let enabled = self.saving.is_none() && !self.identity.saving;
         let person = &outlier.person_id;
         let person_id = outlier.person_id.clone();
-        let person_name = outlier.person_name.clone();
+        let profile = self.names.label(person, &outlier.person_name);
+        let person_name = profile.text_in(i18n::locale(cx));
         let sample_id = outlier.sample_id.clone();
         let prefix = check_prefix(kept, true);
         let key = format!("{prefix}/{person}/{sample_id}");
@@ -526,7 +542,15 @@ impl ReviewView {
                 text_line(
                     id("closer"),
                     Role::Label,
-                    closer_reason(&closer.person_name, closer.score, cx),
+                    closer_reason(
+                        self.names.display(
+                            &closer.person_id,
+                            &closer.person_name,
+                            i18n::locale(cx),
+                        ),
+                        closer.score,
+                        cx,
+                    ),
                 )
             }))
             .child(
@@ -569,7 +593,7 @@ impl ReviewView {
                         let reopen_label = label.clone();
                         let aria = i18n::fmt(
                             Key::ReviewReopenSample,
-                            &[("label", &label), ("person_name", &person_name)],
+                            &[("label", &label), ("person_name", person_name)],
                             cx,
                         );
                         button(
@@ -593,7 +617,7 @@ impl ReviewView {
                         let keep_label = label.clone();
                         let aria = i18n::fmt(
                             Key::ReviewKeepSampleFor,
-                            &[("label", &label), ("person_name", &person_name)],
+                            &[("label", &label), ("person_name", person_name)],
                             cx,
                         );
                         button(
@@ -616,10 +640,10 @@ impl ReviewView {
                     .child({
                         let person_id = person_id.clone();
                         let sample_id = sample_id.clone();
-                        let person_name = person_name.clone();
+                        let profile = profile.clone();
                         let aria = i18n::fmt(
                             Key::ReviewRemoveSampleFor,
-                            &[("label", &label), ("person_name", &person_name)],
+                            &[("label", &label), ("person_name", person_name)],
                             cx,
                         );
                         button(
@@ -631,7 +655,7 @@ impl ReviewView {
                                 this.remove_outlier_sample(
                                     person_id.clone(),
                                     sample_id.clone(),
-                                    person_name.clone(),
+                                    profile.clone(),
                                     window,
                                     cx,
                                 );
@@ -661,7 +685,7 @@ impl ReviewView {
                         .link()
                         .accessibility_label(i18n::fmt(
                             Key::ReviewOpenPersonFor,
-                            &[("person_name", &person_name)],
+                            &[("person_name", person_name)],
                             cx,
                         )),
                     )

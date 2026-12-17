@@ -18,8 +18,8 @@ pub(super) struct Snapshot {
     pub groups: HashMap<RowKey, Arc<Group>>,
     pub duplicates: Vec<PersonDuplicate>,
     pub pending: Option<MergePeople>,
-    pub group_error: Option<String>,
-    pub duplicate_error: Option<String>,
+    pub group_error: Option<broscribe_core::Error>,
+    pub duplicate_error: Option<broscribe_core::Error>,
 }
 
 #[derive(Debug)]
@@ -100,7 +100,7 @@ impl Snapshot {
         let groups = match groups {
             Ok(groups) => groups,
             Err(e) => {
-                self.group_error = Some(core_user_text(&e));
+                self.group_error = Some(e);
                 return;
             }
         };
@@ -147,7 +147,7 @@ impl Snapshot {
 pub(super) struct Identification {
     pub(super) key: RowKey,
     choice: PersonChoice,
-    label: String,
+    label: ChoiceLabel,
     pub(super) group: Arc<Group>,
     chosen: Vec<bool>,
 }
@@ -321,10 +321,10 @@ impl ReviewView {
                         view.identity.manual_merge = Some(preview);
                     }
                     Err(error) => {
-                        view.message = Some(failure_text(
-                            i18n::t(Key::ReviewCannotCompare, cx),
-                            &core_user_text(&error),
-                            "",
+                        view.message = Some(review_failure_in(
+                            i18n::locale(cx),
+                            Key::ReviewCannotCompare,
+                            &error,
                         ));
                         view.message_kind = StatusKind::Failed;
                     }
@@ -348,11 +348,11 @@ impl ReviewView {
         key: RowKey,
         group: Arc<Group>,
         choice: PersonChoice,
-        name: Option<String>,
+        name: Option<ChoiceLabel>,
         cx: &mut Context<Self>,
     ) {
         let (label, person) = match &choice {
-            PersonChoice::Typed(name) => (name.clone(), None),
+            PersonChoice::Typed(name) => (PersonLabel::Name(name.clone()), None),
             PersonChoice::Existing(id) => {
                 let label = self
                     .rows
@@ -360,8 +360,8 @@ impl ReviewView {
                     .find(|row| row.key() == key)
                     .filter(|row| accept_target(&row.entry.item) == Some(id))
                     .and_then(|row| proposal(&row.entry.item))
-                    .map(|(_, name, _)| name.to_owned());
-                (label.unwrap_or_default(), Some(id))
+                    .map(|(_, name, _)| name);
+                (self.names.label(id, label.unwrap_or_default()), Some(id))
             }
         };
         let chosen = group
@@ -373,7 +373,7 @@ impl ReviewView {
             Some(Identification {
                 key,
                 choice,
-                label: name.unwrap_or(label),
+                label: name.unwrap_or(ChoiceLabel::Person(label)),
                 group,
                 chosen,
             }),
@@ -509,49 +509,43 @@ impl ReviewView {
                 if let Write::ResumeMerge(spec) = &write
                     && ops::pending_person_merge(tx.library())?.as_ref() != Some(spec)
                 {
-                    return Err(broscribe_core::Error::InvalidInput(
-                        i18n::t_in(locale, Key::ReviewPendingChanged).into(),
-                    ));
+                    return Err(broscribe_core::Error::Service {
+                        code: "review_pending_merge_changed",
+                        message: i18n::t_in(locale, Key::ReviewPendingChanged).into(),
+                    });
                 }
                 ops::record_review_edit(tx, index, &model, |tx, index| match write {
                     Write::Identify(batch, group) => {
                         group.validate(tx.library(), &config, locale)?;
                         ops::identify_batch(tx, index, &batch, &model, thresholds).map(|result| {
-                            let meetings = i18n::plural_in(
-                                locale,
-                                PluralKey::ReviewMeetings,
-                                result.meeting_count as u64,
-                            );
                             let learning = result.named.last().map(|named| named.learning.clone());
                             let named_meetings: Vec<_> = result
                                 .named
                                 .iter()
                                 .filter_map(|named| named.learning.source_meeting.clone())
                                 .collect();
-                            let mut message = i18n::fmt_in(
-                                locale,
-                                Key::ReviewLinked,
-                                &[("name", &result.person_name), ("meetings", &meetings)],
-                            );
-                            if !result.skipped_conflicts.is_empty() {
-                                let skipped = i18n::plural_in(
-                                    locale,
-                                    PluralKey::ReviewVoices,
-                                    result.skipped_conflicts.len() as u64,
-                                );
-                                message.push(' ');
-                                message.push_str(&i18n::fmt_in(
-                                    locale,
-                                    Key::ReviewSkippedNames,
-                                    &[("skipped", &skipped)],
-                                ));
-                            }
+                            // The CLI's display name alone cannot distinguish an
+                            // unnamed self profile from someone literally named "Me".
+                            let person = if tx
+                                .library()
+                                .load_person(&result.person_id)
+                                .is_ok_and(|person| person.is_self && person.name.trim().is_empty())
+                            {
+                                PersonLabel::Me
+                            } else {
+                                PersonLabel::Name(result.person_name)
+                            };
+                            let outcome = focus::Outcome::Linked {
+                                person,
+                                meetings: result.meeting_count,
+                                skipped: result.skipped_conflicts.len(),
+                            };
                             (
                                 Key::ReviewIdentification,
-                                message,
+                                outcome.text_in(locale),
                                 learning,
                                 true,
-                                named_meetings,
+                                Some((outcome, named_meetings)),
                             )
                         })
                     }
@@ -577,7 +571,7 @@ impl ReviewView {
                                     &[("files", &files)],
                                 ));
                             }
-                            (Key::ReviewMergeLabel, message, None, true, Vec::new())
+                            (Key::ReviewMergeLabel, message, None, true, None)
                         })
                     }
                     Write::Separate(pair, revision) => {
@@ -587,9 +581,10 @@ impl ReviewView {
                                 candidate.pair == pair && candidate.revision == revision
                             })
                         {
-                            return Err(broscribe_core::Error::InvalidInput(
-                                i18n::t_in(locale, Key::ReviewDuplicateChanged).into(),
-                            ));
+                            return Err(broscribe_core::Error::Service {
+                                code: "review_duplicate_changed",
+                                message: i18n::t_in(locale, Key::ReviewDuplicateChanged).into(),
+                            });
                         }
                         ops::dismiss_person_duplicate(tx, &pair).map(|()| {
                             (
@@ -597,7 +592,7 @@ impl ReviewView {
                                 i18n::t_in(locale, Key::ReviewSeparated).into(),
                                 None,
                                 false,
-                                Vec::new(),
+                                None,
                             )
                         })
                     }
@@ -611,9 +606,10 @@ impl ReviewView {
                 match result {
                     Ok(((label, message, learning, changed, named), edit)) => {
                         if let Some(key) = &selected
+                            && let Some((outcome, named)) = named
                             && !named.is_empty()
                         {
-                            view.focus_intend(key, message.clone());
+                            view.focus_intend(key, outcome);
                             view.focus_named(key, named);
                         }
                         view.identity.remember(label, message.clone(), edit);
@@ -641,10 +637,10 @@ impl ReviewView {
                             view.clear_identity_preview(cx);
                         }
                         view.message_kind = StatusKind::Failed;
-                        view.message = Some(failure_text(
-                            i18n::t(Key::ReviewDecisionError, cx),
-                            &core_user_text(&e),
-                            "",
+                        view.message = Some(review_failure_in(
+                            i18n::locale(cx),
+                            Key::ReviewDecisionError,
+                            &e,
                         ));
                     }
                 }
@@ -760,14 +756,14 @@ impl ReviewView {
                             from.push(entry);
                         }
                         view.message_kind = StatusKind::Failed;
-                        view.message = Some(failure_text(
+                        view.message = Some(review_failure_in(
+                            i18n::locale(cx),
                             if redo {
-                                i18n::t(Key::ReviewRedoError, cx)
+                                Key::ReviewRedoError
                             } else {
-                                i18n::t(Key::ReviewUndoError, cx)
+                                Key::ReviewUndoError
                             },
-                            &core_user_text(&e),
-                            "",
+                            &e,
                         ));
                     }
                 }
@@ -833,14 +829,14 @@ impl ReviewView {
                     }
                     Err(error) => {
                         view.message_kind = StatusKind::Failed;
-                        view.message = Some(failure_text(
+                        view.message = Some(review_failure_in(
+                            i18n::locale(cx),
                             if redo {
-                                i18n::t(Key::ReviewRedoDismissError, cx)
+                                Key::ReviewRedoDismissError
                             } else {
-                                i18n::t(Key::ReviewUndoDismissError, cx)
+                                Key::ReviewUndoDismissError
                             },
-                            &core_user_text(&error),
-                            "",
+                            &error,
                         ));
                         view.reload(cx);
                     }
@@ -877,11 +873,7 @@ impl ReviewView {
                     }
                     Err(error) => (
                         StatusKind::Failed,
-                        failure_text(
-                            i18n::t(Key::ReviewUndoError, cx),
-                            &core_user_text(&error),
-                            "",
-                        ),
+                        review_failure_in(i18n::locale(cx), Key::ReviewUndoError, &error),
                     ),
                 };
                 view.message_kind = kind;
@@ -1323,7 +1315,9 @@ mod tests {
                     key.clone(),
                     view.identity.snapshot.groups[&key].clone(),
                     PersonChoice::Existing(fixture.ana.clone()),
-                    Some("Ana Silva".to_owned()),
+                    Some(ChoiceLabel::Person(PersonLabel::Name(
+                        "Ana Silva".to_owned(),
+                    ))),
                     cx,
                 );
             })

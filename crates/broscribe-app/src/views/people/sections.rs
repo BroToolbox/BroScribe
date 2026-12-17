@@ -5,11 +5,7 @@ use crate::ui::kit::{InSet as _, SetSize as _};
 use gpui::{Div, Stateful};
 
 pub(super) fn voice_label(id: broscribe_core::SpeakerId, cx: &App) -> String {
-    i18n::fmt(
-        Key::PeopleSectionVoiceNumber,
-        &[("number", &id.number().to_string())],
-        cx,
-    )
+    format::voice_label_in(i18n::locale(cx), id)
 }
 
 fn sample_kind(kind: VoiceprintKind, cx: &App) -> &'static str {
@@ -390,9 +386,7 @@ impl PeopleView {
                 i18n::t(Key::PeopleSectionChecked, cx).into()
             }
             Some(Ok(_)) => i18n::t(Key::PeopleSectionNotEnough, cx).into(),
-            Some(Err(error)) => {
-                failure_text(i18n::t(Key::PeopleSectionChecksFailed, cx), error, "")
-            }
+            Some(Err(error)) => people_failure(Key::PeopleSectionChecksFailed, error, cx),
             None => String::new(),
         };
         let can_mutate =
@@ -634,7 +628,7 @@ impl PeopleView {
                     } else {
                         StatusKind::Failed
                     },
-                    SamplePlayback::status_text(words, cx).to_owned(),
+                    words.text(cx),
                     cx,
                 )
             }))
@@ -913,7 +907,8 @@ impl PeopleView {
             .filter(|status| status.job_id == request.job_id);
         let since = Some(request.generation);
         let failure = state
-            .recheck_error()
+            .recheck_error_in(locale)
+            .as_deref()
             .map(|error| learning::recheck_failure_in(locale, error, current.is_some()));
         let text = if let Some(status) = current {
             RecheckText {
@@ -1281,7 +1276,7 @@ impl PeopleView {
                                     kit::status_line(
                                         ("sample-status", ix),
                                         StatusKind::Pending,
-                                        SamplePlayback::status_text(words, cx).to_owned(),
+                                        words.text(cx),
                                         cx,
                                     )
                                     .into_any_element()
@@ -1291,7 +1286,7 @@ impl PeopleView {
                                     kit::retry_line_with_id(
                                         ("sample-status", ix),
                                         ("sample-retry", ix),
-                                        SamplePlayback::status_text(words, cx).to_owned(),
+                                        words.text(cx),
                                         cx,
                                         move |this: &mut Self, _, cx| {
                                             if let Some(clip) = &clip {
@@ -1668,7 +1663,7 @@ impl PeopleView {
                 kit::status_line(
                     ("person-directory-error", ix),
                     StatusKind::Failed,
-                    error.clone(),
+                    error.text_in(i18n::locale(cx)),
                     cx,
                 )
             }))
