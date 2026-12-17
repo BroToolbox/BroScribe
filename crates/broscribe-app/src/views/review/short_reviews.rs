@@ -8,7 +8,6 @@ use gpui::component::WindowExt as _;
 use gpui::{Bounds, Pixels};
 
 use super::*;
-use crate::ui::format::count;
 
 const SHORT_PAGE: usize = 50;
 
@@ -53,10 +52,10 @@ impl ReviewView {
     pub(super) fn row_layout_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
         if let Some((list, local)) = self.virtual_waiting_list(index) {
             list.bounds_for_item(local)
-        } else if !self.show_dismissed && index >= self.primary_len {
+        } else if self.tab != ReviewTab::Dismissed && index >= self.primary_len {
             self.short_row_bounds
                 .bounds_for_item(index - self.primary_len)
-        } else if self.show_dismissed {
+        } else if self.tab == ReviewTab::Dismissed {
             self.dismissed_row_bounds.bounds_for_item(index)
         } else {
             self.row_bounds.bounds_for_item(index)
@@ -68,7 +67,13 @@ impl ReviewView {
     }
 
     pub(super) fn selected_list_focus(&self) -> &FocusHandle {
-        if self.show_dismissed {
+        if self.focus.is_some() {
+            return &self.focus_handle;
+        }
+        if self.tab == ReviewTab::Duplicates {
+            return &self.duplicates_focus;
+        }
+        if self.tab == ReviewTab::Dismissed {
             &self.dismissed_focus
         } else if self.selected >= self.primary_len
             && self.short_limit > 0
@@ -89,9 +94,9 @@ impl ReviewView {
             Err(error) => {
                 self.message_kind = StatusKind::Failed;
                 self.message = Some(failure_text(
-                    "Couldn't preview the short voices.",
+                    i18n::t(Key::ReviewShortPreviewError, cx),
                     &core_user_text(error),
-                    "Reload and try again.",
+                    i18n::t(Key::ReviewReload, cx),
                 ));
                 cx.notify();
                 return;
@@ -108,12 +113,12 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) {
         let approval = preview.confirmation();
-        let mut spec = short_confirmation(&approval.label, self.focus_handle.clone());
+        let mut spec = short_confirmation(&approval.label, self.focus_handle.clone(), cx);
         if changed {
             spec.status = Some((
                 kit::confirm_line(
                     "review-short-retention-changed",
-                    "The preview changed. Review it before confirming again.",
+                    i18n::t(Key::ReviewShortChanged, cx),
                 ),
                 StatusKind::Attention,
             ));
@@ -144,11 +149,10 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        self.identity.saving = true;
+        self.begin_identity_edit(cx);
         self.end_naming(cx);
-        self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
-        self.message = Some("Checking the short voices…".into());
+        self.message = Some(i18n::t(Key::ReviewShortChecking, cx).into());
         let state = self.state.read(cx);
         let library = state.library().clone();
         let data_dir = state.paths().data_dir.clone();
@@ -188,14 +192,13 @@ impl ReviewView {
                         cx.notify();
                     }
                     Ok(ShortDismissal::Applied(outcome, receipt)) => {
-                        view.undo = None;
-                        view.identity.remember_short(receipt);
-                        view.finish_short_decision("Dismissed", &outcome, cx);
+                        view.identity.remember_short(receipt, cx);
+                        view.finish_short_decision(true, &outcome, cx);
                     }
                     Err(error) => {
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(failure_text(
-                            "Couldn't dismiss short voices.",
+                            i18n::t(Key::ReviewShortError, cx),
                             &core_user_text(&error),
                             "",
                         ));
@@ -210,41 +213,57 @@ impl ReviewView {
 
     pub(super) fn finish_short_decision(
         &mut self,
-        verb: &str,
+        dismiss: bool,
         outcome: &ops::ShortReviewOutcome,
         cx: &mut Context<Self>,
     ) {
-        let mut words = format!(
-            "{verb} {}.",
-            count(
-                outcome.changed.len() as u64,
-                "voice occurrence",
-                "voice occurrences"
-            )
+        let mut words = i18n::plural(
+            if dismiss {
+                PluralKey::ReviewDismissOccurrences
+            } else {
+                PluralKey::ReviewRestoreOccurrences
+            },
+            outcome.changed.len() as u64,
+            cx,
         );
         let mut reasons = BTreeMap::new();
         for skip in &outcome.skipped {
             let reason = match skip.reason {
-                "new_suggestion" => "a suggestion appeared",
-                "library_busy" => "the meeting was busy",
-                "recording_hold_changed" => "another recording could become eligible for deletion",
-                _ => "the voice or meeting changed",
+                "new_suggestion" => i18n::t(Key::ReviewNewSuggestion, cx),
+                "library_busy" => i18n::t(Key::ReviewBusy, cx),
+                "recording_hold_changed" => i18n::t(Key::ReviewHoldChanged, cx),
+                _ => i18n::t(Key::ReviewVoiceChanged, cx),
             };
             *reasons.entry(reason).or_insert(0u64) += 1;
         }
         for (reason, n) in reasons {
-            words.push_str(&format!(
-                " Skipped {} because {reason}.",
-                count(n, "occurrence", "occurrences")
+            words.push(' ');
+            words.push_str(&i18n::fmt(
+                Key::ReviewShortSkipped,
+                &[
+                    ("count", &i18n::plural(PluralKey::ReviewOccurrences, n, cx)),
+                    ("reason", reason),
+                ],
+                cx,
             ));
         }
         if outcome.skipped.iter().any(|skip| skip.retryable) {
-            words.push_str(" You can retry busy meetings when processing finishes.");
+            words.push(' ');
+            words.push_str(i18n::t(Key::ReviewRetryBusy, cx));
         }
         if outcome.error.is_some() {
-            words.push_str(&format!(
-                " An error stopped the operation. BroScribe could not verify {} as applied.",
-                count(outcome.incomplete.len() as u64, "occurrence", "occurrences")
+            words.push(' ');
+            words.push_str(&i18n::fmt(
+                Key::ReviewShortUnverified,
+                &[(
+                    "count",
+                    &i18n::plural(
+                        PluralKey::ReviewOccurrences,
+                        outcome.incomplete.len() as u64,
+                        cx,
+                    ),
+                )],
+                cx,
             ));
         }
         self.message_kind = if outcome.error.is_some() || !outcome.skipped.is_empty() {
@@ -332,6 +351,7 @@ mod tests {
         app.update(cx, |state, cx| state.refresh_review_count(cx));
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
         visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
         for rem in [gpui::Pixels::from(32.), gpui::Pixels::from(16.)] {
             visual.update(|window, _| window.set_rem_size(rem));
@@ -350,9 +370,8 @@ mod tests {
                         .bounds()
                 };
                 let short = bounds("review-short-toggle");
-                let dismissed = bounds("review-dismissed-toggle");
-                assert_eq!(short.left(), dismissed.left(), "{short:?}, {dismissed:?}");
-                assert!(short.bottom() <= dismissed.top());
+                assert!(short.left() >= px(0.) && short.right() <= window.viewport_size().width);
+                assert!(short.bottom() > short.top());
             });
         }
         visual.update(|window, cx| {
@@ -377,6 +396,12 @@ mod tests {
             assert_eq!(view.read(cx).visible_waiting_len(), 51);
             assert_eq!(tree.read(tree.find("review-short-more")).1, "Show 50 more");
         });
+        // The two lists share a selection. Shortcuts belong to the list
+        // reached by Tab, even before the first arrow key.
+        assert!(kit::tab_to(&mut visual, "Short voices"));
+        assert_eq!(view.read_with(&visual, |v, _| v.selected), 1);
+        assert!(kit::tab_to(&mut visual, "Speakers waiting for review"));
+        assert_eq!(view.read_with(&visual, |v, _| v.selected), 0);
         click(&mut visual, "review-short-dismiss-all", Role::Button);
         draw(&mut visual);
         visual.update(|window, cx| {

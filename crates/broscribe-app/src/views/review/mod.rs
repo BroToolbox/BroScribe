@@ -12,7 +12,7 @@
 //! follows in the message area), the navigation keys move between rows,
 //! and `Space` plays or stops the sample. A choice names the speaker the picker was opened for, never the
 //! row selected meanwhile; leaving the review queue cancels the picker.
-//! The Dismissed section lists every dismissed speaker with Restore.
+//! The Dismissed tab lists every dismissed speaker with Restore.
 //!
 //! Accepting and naming apply the speaker's centroid immediately and queue a
 //! `confirm-samples` job for the queue worker (plan §8 item 18) through the
@@ -40,14 +40,7 @@ mod live_conflicts;
 mod render;
 mod short_reviews;
 
-pub(crate) fn render(view: Option<&Entity<ReviewView>>) -> gpui::AnyElement {
-    div().size_full().children(view.cloned()).into_any_element()
-}
-
-/// The focused mode currently shares Review's entity and identity session.
-pub(crate) fn render_identify(view: Option<&Entity<ReviewView>>) -> AnyElement {
-    render(view)
-}
+pub(crate) use render::{render, render_identify};
 
 #[cfg(test)]
 use gpui::AppContext as _;
@@ -78,14 +71,13 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::{core_user_text, failure_text};
 use crate::learning::{self, Focus, RecheckText};
 use crate::state::{AppState, Route};
-use crate::ui::format::{local_date, local_date_time, spoken_date_time};
 use crate::ui::title;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::meeting::speakers::speech_length;
-use crate::views::meeting::{Naming, name_with_history, regrouped_refusal};
+use crate::views::meeting::{Naming, name_with_history};
 use crate::views::people::{ClipSource, SamplePlayback};
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent, VoiceTarget};
 use crate::views::speaker_review::{
@@ -194,6 +186,91 @@ pub struct ReviewRow {
 }
 
 impl ReviewRow {
+    fn conflict_text(&self, cx: &App) -> Option<String> {
+        use ops::ConflictHint;
+
+        let speaker = self.entry.item.speaker_id;
+        let conflict = self
+            .voice_meeting
+            .as_ref()?
+            .speaker(speaker)?
+            .identity_conflict
+            .as_ref()?;
+        let person = |id: &PersonId| {
+            let Some(label) = self.entry.conflict_names.get(id) else {
+                return i18n::t(Key::ReviewConflictUnknown, cx).to_owned();
+            };
+            let name = label.name.as_deref().unwrap_or_else(|| {
+                i18n::t(
+                    if label.is_self {
+                        Key::PeopleListMe
+                    } else {
+                        Key::ReviewConflictUnknown
+                    },
+                    cx,
+                )
+            });
+            match &label.hint {
+                None => name.to_owned(),
+                Some(ConflictHint::Detail(detail)) => format!("{name} ({detail})"),
+                Some(ConflictHint::You) => {
+                    format!("{name} ({})", i18n::t(Key::ReviewPickerYouDetail, cx))
+                }
+                Some(ConflictHint::Caption) => {
+                    i18n::fmt(Key::ReviewConflictCaptionName, &[("name", name)], cx)
+                }
+                Some(ConflictHint::Profile) => i18n::fmt(
+                    Key::ReviewProfile,
+                    &[("name", name), ("id", id.short_hex())],
+                    cx,
+                ),
+            }
+        };
+        let lines = conflict
+            .lines
+            .iter()
+            .map(|line| {
+                i18n::fmt(
+                    Key::ReviewConflictLine,
+                    &[
+                        ("name", &person(&line.person_id)),
+                        ("time", &broscribe_core::render::format_hms(line.start)),
+                    ],
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let voice = voice_name(speaker, cx);
+        let with_lines = |key, name: &str| {
+            i18n::fmt(
+                key,
+                &[("voice", &voice), ("name", name), ("lines", &lines)],
+                cx,
+            )
+        };
+        Some(if let Some(caption) = &conflict.unlinked_caption {
+            with_lines(Key::ReviewConflictCaption, caption)
+        } else if let Some(id) = &conflict.candidate {
+            let name = person(id);
+            match (conflict.rejected, lines.is_empty()) {
+                (true, true) => i18n::fmt(
+                    Key::ReviewConflictRejected,
+                    &[("voice", &voice), ("name", &name)],
+                    cx,
+                ),
+                (true, false) => with_lines(Key::ReviewConflictRejectedLines, &name),
+                (false, _) => with_lines(Key::ReviewConflictMatch, &name),
+            }
+        } else {
+            i18n::fmt(
+                Key::ReviewConflictLines,
+                &[("voice", &voice), ("lines", &lines)],
+                cx,
+            )
+        })
+    }
+
     fn speaker_revision(&self) -> Option<String> {
         let meeting = self.voice_meeting.as_ref()?;
         let speaker = meeting.speaker(self.entry.item.speaker_id)?;
@@ -217,6 +294,9 @@ impl ReviewRow {
 
 /// A row's identity across reloads.
 pub type RowKey = (MeetingId, SpeakerId);
+
+const WAITING_ROW: &str = "review-row";
+const DISMISSED_ROW: &str = "review-dismissed";
 
 /// Primary naming work, separately reachable unresolved transcription
 /// quality, the speakers dismissed with "Can't tell", and the meetings with
@@ -254,64 +334,43 @@ impl DismissedEntry {
     }
 }
 
-/// How many names a meeting's live review holds ("2 names you gave during
-/// the recording were not applied").
-pub fn live_review_count(n: usize) -> String {
-    crate::ui::format::count(
-        n as u64,
-        "name you gave while recording needs review",
-        "names you gave while recording need review",
-    )
-}
-
 #[derive(Clone, Copy)]
-pub(crate) enum ReviewCountLabel {
+enum ReviewCountLabel {
     Speakers,
     Decisions,
 }
 
-impl ReviewCountLabel {
-    pub(crate) fn text(self, count: usize) -> String {
-        let (empty, one, many) = match self {
-            Self::Speakers => (
-                "No speakers to review",
-                "speaker to review",
-                "speakers to review",
-            ),
-            Self::Decisions => (
-                "No decisions to review",
-                "decision to review",
-                "decisions to review",
-            ),
-        };
-        if count == 0 {
-            empty.to_owned()
-        } else {
-            crate::ui::format::count(count as u64, one, many)
-        }
-    }
-}
-
-/// What waits for review, along with any unplayable and dismissed voices.
-fn review_summary(
+fn review_summary_in(
+    locale: Locale,
     rows: usize,
     without_transcript: usize,
     dismissed: usize,
     label: ReviewCountLabel,
 ) -> String {
-    let mut summary = label.text(rows);
+    let (empty, counted) = match label {
+        ReviewCountLabel::Speakers => (Key::ReviewNoneWaiting, PluralKey::ReviewSpeakers),
+        ReviewCountLabel::Decisions => (Key::ReviewNoDecisions, PluralKey::NavReviewDecisions),
+    };
+    let mut parts = vec![if rows == 0 {
+        i18n::t_in(locale, empty).to_owned()
+    } else {
+        i18n::plural_in(locale, counted, rows as u64)
+    }];
     if rows == 0 && without_transcript > 0 {
-        summary.push_str(" · ");
-        summary.push_str(&crate::ui::format::count(
+        parts.push(i18n::plural_in(
+            locale,
+            PluralKey::ReviewWithoutCount,
             without_transcript as u64,
-            "voice without a transcript",
-            "voices without a transcript",
         ));
     }
     if dismissed > 0 {
-        summary.push_str(&format!(" · {dismissed} dismissed"));
+        parts.push(i18n::plural_in(
+            locale,
+            PluralKey::ReviewDismissedCount,
+            dismissed as u64,
+        ));
     }
-    summary
+    parts.join(" · ")
 }
 
 /// The review queue with sample clips, and the dismissed speakers (reads the
@@ -468,14 +527,66 @@ fn read_meeting<'a>(
     Some((meeting, Arc::clone(fence)))
 }
 
+fn voice_name(speaker: SpeakerId, cx: &App) -> String {
+    voice_name_in(speaker, i18n::locale(cx))
+}
+
+fn voice_name_in(speaker: SpeakerId, locale: Locale) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::ReviewVoice,
+        &[("number", &speaker.number().to_string())],
+    )
+}
+
+fn voice_in(speaker: SpeakerId, title: Option<&str>, cx: &App) -> String {
+    let name = voice_name(speaker, cx);
+    match title.filter(|title| !title.trim().is_empty()) {
+        Some(title) => i18n::fmt(Key::ReviewVoiceIn, &[("name", &name), ("title", title)], cx),
+        None => i18n::fmt(Key::ReviewVoiceUntitled, &[("name", &name)], cx),
+    }
+}
+
+fn voice_label(item: &ReviewItem, cx: &App) -> String {
+    voice_in(item.speaker_id, item.meeting_title.as_deref(), cx)
+}
+
+fn title_or_untitled<'a>(title: Option<&'a str>, cx: &App) -> &'a str {
+    title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| i18n::t(Key::CommonUntitledMeeting, cx))
+}
+
+fn duration(seconds: f64, spoken: bool, cx: &App) -> String {
+    let locale = i18n::locale(cx);
+    if seconds > 0. && seconds < 1. {
+        if spoken {
+            i18n::t(Key::ReviewSubsecond, cx).to_owned()
+        } else {
+            format!("<{}", crate::ui::format::length_in(locale, 1.))
+        }
+    } else if spoken {
+        crate::ui::format::spoken_length_in(locale, seconds)
+    } else {
+        crate::ui::format::length_in(locale, seconds)
+    }
+}
+
+fn voice_score(score: f32, cx: &App) -> String {
+    crate::ui::format::voice_score_number_in(i18n::locale(cx), score)
+}
+
+#[cfg(test)]
 fn speaker_label(item: &ReviewItem) -> String {
     label_of(item.speaker_id, item.meeting_title.as_deref())
 }
 
+#[cfg(test)]
 fn speaker_name(speaker: SpeakerId) -> String {
     crate::ui::format::voice_label(speaker)
 }
 
+#[cfg(test)]
 fn label_of(speaker: SpeakerId, meeting_title: Option<&str>) -> String {
     let name = speaker_name(speaker);
     match meeting_title.filter(|title| !title.trim().is_empty()) {
@@ -484,21 +595,15 @@ fn label_of(speaker: SpeakerId, meeting_title: Option<&str>) -> String {
     }
 }
 
-fn meeting_title(title: Option<&str>) -> &str {
-    title
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or("Untitled meeting")
-}
-
-fn proposal(item: &ReviewItem) -> Option<(&str, &str, Option<f32>)> {
+fn proposal(item: &ReviewItem) -> Option<(Key, &str, Option<f32>)> {
     match item.assignment {
         Assignment::Auto => Some((
-            "Named automatically",
+            Key::ReviewAutomatic,
             item.person_name.as_deref()?,
             item.score,
         )),
         Assignment::Suggested => Some((
-            "Suggested",
+            Key::ReviewSuggested,
             item.suggested_name.as_deref()?,
             item.suggested_score,
         )),
@@ -543,19 +648,19 @@ enum Decision {
 }
 
 impl Decision {
-    fn label(self, saving: bool) -> &'static str {
+    fn label(self, saving: bool, cx: &App) -> &'static str {
         match (self, saving) {
-            (Self::Accept, false) => "Accept",
-            (Self::Reject, false) => "Reject",
-            (Self::Name, false) => "Name…",
-            (Self::Dismiss, false) => "Can't tell",
-            (Self::Restore, false) => "Restore",
-            (Self::Undo, false) => "Undo",
-            (Self::Accept, true) => "Confirming…",
-            (Self::Reject, true) => "Rejecting…",
-            (Self::Name, true) => "Naming…",
-            (Self::Dismiss, true) => "Dismissing…",
-            (Self::Restore | Self::Undo, true) => "Restoring…",
+            (Self::Accept, false) => i18n::t(Key::ReviewAccept, cx),
+            (Self::Reject, false) => i18n::t(Key::ReviewReject, cx),
+            (Self::Name, false) => i18n::t(Key::ReviewName, cx),
+            (Self::Dismiss, false) => i18n::t(Key::ReviewCantTell, cx),
+            (Self::Restore, false) => i18n::t(Key::ReviewRestore, cx),
+            (Self::Undo, false) => i18n::t(Key::MenuEditUndo, cx),
+            (Self::Accept, true) => i18n::t(Key::ReviewConfirming, cx),
+            (Self::Reject, true) => i18n::t(Key::ReviewRejecting, cx),
+            (Self::Name, true) => i18n::t(Key::ReviewNaming, cx),
+            (Self::Dismiss, true) => i18n::t(Key::ReviewDismissing, cx),
+            (Self::Restore | Self::Undo, true) => i18n::t(Key::ReviewRestoring, cx),
         }
     }
 }
@@ -613,15 +718,23 @@ struct NamingSession {
     _voice_observer: Option<Subscription>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReviewTab {
+    #[default]
+    Identify,
+    Dismissed,
+    Duplicates,
+}
+
 pub struct ReviewView {
     state: Entity<AppState>,
     embedded: bool,
     focus_handle: FocusHandle,
     selected_row_focus: FocusHandle,
+    preview_focus: FocusHandle,
     scroll: ScrollHandle,
-    duplicates_anchor: gpui::ScrollAnchor,
+    tab: ReviewTab,
     duplicates_focus: FocusHandle,
-    reveal_duplicates: bool,
     identify_scroll: ScrollHandle,
     heard_list: focus::IdentifyList,
     heard_list_key: Option<RowKey>,
@@ -637,8 +750,6 @@ pub struct ReviewView {
     coverage_list: gpui::ListState,
     dismissed_row_bounds: ScrollHandle,
     dismissed_focus: FocusHandle,
-    dismissed_toggle_focus: FocusHandle,
-    dismissed_open: bool,
     short_row_bounds: ScrollHandle,
     short_focus: FocusHandle,
     short_action_focus: FocusHandle,
@@ -662,6 +773,8 @@ pub struct ReviewView {
     /// it reloads once when the queue is shown again.
     stale: bool,
     selected: usize,
+    /// Last voice in the other waiting list, if still available on Tab.
+    other_list_selection: Option<usize>,
     naming: Option<NamingSession>,
     /// Bumped by every naming start and end; a picker's choice only counts
     /// while its session is current.
@@ -688,7 +801,6 @@ pub struct ReviewView {
     reselect: Option<RowKey>,
     /// Speakers dismissed with "Can't tell" (`ops::dismissed_speakers`).
     dismissed: Vec<DismissedEntry>,
-    show_dismissed: bool,
     identity: identity::ReviewIdentity,
     identity_checks: identity_checks::Snapshot,
     open_identity_check: Option<PersonId>,
@@ -721,6 +833,8 @@ fn revisions(state: &Entity<AppState>, cx: &App) -> (u64, u64, u64) {
     )
 }
 
+const PREVIEW_SAMPLE_PREFIX: &str = "identify/";
+
 fn playback_key(key: &RowKey) -> SharedString {
     format!("{}/{}", key.0, key.1).into()
 }
@@ -734,59 +848,63 @@ impl ReviewView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let seen_revisions = revisions(&state, cx);
         let mut last_route = state.read(cx).route().clone();
-        let subscriptions = vec![cx.observe(&state, move |this: &mut Self, state, cx| {
-            // The view outlives its route: leaving it cancels naming, and a
-            // change while hidden only marks it stale (reloaded once shown).
-            let shown = state.read(cx).route().is_review();
-            if !shown && this.shown {
-                this.end_naming(cx);
-                this.stop_identity_check_sample(cx);
-                this.clear_identity_preview();
-                this.undo = None;
-                this.row_popup = None;
-                this.focus = None;
-                this.route_generation += 1;
-                cx.notify();
-            }
-            this.shown = shown;
-            let route = state.read(cx).route();
-            if *route != Route::Review {
-                this.reveal_duplicates = false;
-            }
-            if *route != last_route {
-                last_route = route.clone();
-                match route {
-                    Route::Identify { meeting } => this.enter_focus(meeting.clone(), cx),
-                    Route::Review => this.clear_focus(cx),
-                    _ => {}
-                }
-            }
-            if state.read(cx).take_review_duplicates_request() {
-                this.reveal_duplicates = true;
-                cx.notify();
-            }
-            let now = revisions(&state, cx);
-            let count_request = state.read(cx).review_read_request();
-            if now != this.seen_revisions || count_request != this.seen_review_request {
-                this.seen_revisions = now;
-                this.seen_review_request = count_request;
-                this.stale = true;
-            }
-            if this.stale && shown {
-                this.reload(cx);
-            }
-        })];
+        let subscriptions =
+            vec![
+                cx.observe_in(&state, window, move |this: &mut Self, state, window, cx| {
+                    // The view outlives its route: leaving it cancels naming, and a
+                    // change while hidden only marks it stale (reloaded once shown).
+                    let was_shown = this.shown;
+                    let shown = state.read(cx).route().is_review();
+                    if !shown && this.shown {
+                        this.end_naming(cx);
+                        this.playback.stop(&this.state, cx);
+                        this.clear_identity_preview(cx);
+                        this.undo = None;
+                        this.row_popup = None;
+                        this.focus = None;
+                        this.route_generation += 1;
+                        cx.notify();
+                    }
+                    this.shown = shown;
+                    let route = state.read(cx).route();
+                    if *route != last_route {
+                        last_route = route.clone();
+                        match route {
+                            Route::Identify { meeting } => {
+                                this.enter_focus(meeting.clone(), cx);
+                                // The outgoing tab may have owned a different focus handle.
+                                this.focus_handle.focus(window, cx);
+                            }
+                            Route::Review => this.clear_focus(cx),
+                            _ => {}
+                        }
+                    }
+                    if this.apply_requested_tab(cx) && (was_shown || !this.embedded) {
+                        this.focus_selected_list(window, cx);
+                    }
+                    let now = revisions(&state, cx);
+                    let count_request = state.read(cx).review_read_request();
+                    if now != this.seen_revisions || count_request != this.seen_review_request {
+                        this.seen_revisions = now;
+                        this.seen_review_request = count_request;
+                        this.stale = true;
+                    }
+                    if this.stale && shown {
+                        this.reload(cx);
+                    }
+                }),
+            ];
         let shown = state.read(cx).route().is_review();
-        let reveal_duplicates = state.read(cx).take_review_duplicates_request();
+        let tab = state.read(cx).take_review_tab().unwrap_or_default();
         let scroll = ScrollHandle::new();
         let mut view = Self {
             state,
             embedded: false,
             focus_handle: cx.focus_handle(),
             selected_row_focus: cx.focus_handle(),
-            duplicates_anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
+            preview_focus: cx.focus_handle(),
+            tab,
             duplicates_focus: cx.focus_handle(),
-            reveal_duplicates,
             scroll,
             identify_scroll: ScrollHandle::new(),
             heard_list: focus::IdentifyList::new(cx),
@@ -803,8 +921,6 @@ impl ReviewView {
             coverage_list: kit::list_state(gpui::ListAlignment::Top, kit::LIST_OVERDRAW),
             dismissed_row_bounds: ScrollHandle::new(),
             dismissed_focus: cx.focus_handle(),
-            dismissed_toggle_focus: cx.focus_handle(),
-            dismissed_open: false,
             short_row_bounds: ScrollHandle::new(),
             short_focus: cx.focus_handle(),
             short_action_focus: cx.focus_handle(),
@@ -826,6 +942,7 @@ impl ReviewView {
             seen_review_request: 0,
             stale: false,
             selected: 0,
+            other_list_selection: None,
             naming: None,
             naming_generation: 0,
             saving: None,
@@ -840,7 +957,6 @@ impl ReviewView {
             shown,
             reselect: None,
             dismissed: Vec::new(),
-            show_dismissed: false,
             identity: identity::ReviewIdentity::default(),
             identity_checks: None,
             open_identity_check: None,
@@ -864,16 +980,23 @@ impl ReviewView {
             render::QueueSection::Dismissed,
         ] {
             let focus = view.list_box_focus(kind).clone();
-            let shown = crate::ui::kit::on_keyboard_focus(
-                &focus,
-                window,
-                cx,
-                move |this: &mut Self, _, cx| {
+            // Shift+Tab can enter on a row control before the list box.
+            let shown = cx.on_focus_in(&focus, window, move |this, window, cx| {
+                if window.last_input_was_keyboard() {
                     this.show_selection_in(kind, cx);
-                },
-            );
+                }
+            });
             view._subscriptions.push(shown);
         }
+        // A group preview stays open while the selection moves. Tabbing
+        // back into its controls targets that group again, including D and R.
+        view._subscriptions
+            .push(cx.on_focus_in(&view.preview_focus, window, |this, _, cx| {
+                if let Some(preview) = &this.identity.identify {
+                    let key = preview.key.clone();
+                    this.select_key(&key, cx);
+                }
+            }));
         view.reload(cx);
         if let Route::Identify { meeting } = view.state.read(cx).route() {
             view.enter_focus(meeting.clone(), cx);
@@ -1055,10 +1178,20 @@ impl ReviewView {
             Ok(snapshot) => {
                 self.loaded = true;
                 self.snapshot_generation += 1;
-                let restored = self
-                    .reselect
-                    .take()
-                    .filter(|key| snapshot.rows.iter().any(|row| row.key() == *key));
+                let restored = self.reselect.take().and_then(|key| {
+                    if snapshot.rows.iter().any(|row| row.key() == key) {
+                        return Some(key);
+                    }
+                    // A restored occurrence can fold into a different row, for
+                    // example if only some meetings were dismissed.
+                    snapshot.identity.groups.iter().find_map(|(row, group)| {
+                        group
+                            .members
+                            .iter()
+                            .any(|(o, _)| o.key() == (&key.0, key.1))
+                            .then(|| row.clone())
+                    })
+                });
                 let reveal_restored = restored.is_some();
                 let old_waiting_index = self.selected;
                 let old_dismissed_index = self.dismissed_selection;
@@ -1068,6 +1201,13 @@ impl ReviewView {
                     .dismissed
                     .get(self.dismissed_selection)
                     .map(DismissedEntry::key);
+                self.other_list_selection = self
+                    .other_list_selection
+                    .and_then(|i| self.rows.get(i))
+                    .and_then(|old| {
+                        let key = old.key();
+                        snapshot.rows.iter().position(|row| row.key() == key)
+                    });
                 self.rows = snapshot.rows;
                 self.primary_len = self.rows.partition_point(|row| !row.entry.too_short);
                 self.decision_count = snapshot.decision_count;
@@ -1120,7 +1260,7 @@ impl ReviewView {
                     .and_then(|k| self.rows.iter().position(|r| r.key() == k))
                     .unwrap_or(self.selected)
                     .min(self.visible_waiting_len().saturating_sub(1));
-                self.reveal_selection |= if self.show_dismissed {
+                self.reveal_selection |= if self.tab == ReviewTab::Dismissed {
                     old_dismissed_index != self.dismissed_selection
                 } else {
                     reveal_restored || old_waiting_index != self.selected
@@ -1177,6 +1317,9 @@ impl ReviewView {
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.visible_waiting_len() && ix != self.selected {
+            if (ix < self.primary_len) != (self.selected < self.primary_len) {
+                self.other_list_selection = Some(self.selected);
+            }
             self.selected = ix;
             self.reveal_selection = true;
             cx.notify();
@@ -1196,15 +1339,27 @@ impl ReviewView {
         }
     }
 
-    /// Handles a key on the focused list (see the module docs).
-    fn clear_identification(&mut self) {
-        if self.identity.identify.take().is_some() {
-            self.snapshot_generation += 1;
+    fn set_identification(
+        &mut self,
+        next: Option<identity::Identification>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.identity.identify.is_none() && next.is_none() {
+            return;
         }
+        if self
+            .playback
+            .active()
+            .is_some_and(|key| key.starts_with(PREVIEW_SAMPLE_PREFIX))
+        {
+            self.playback.stop(&self.state, cx);
+        }
+        self.identity.identify = next;
+        self.snapshot_generation += 1;
     }
 
     fn cancel_identification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_identification();
+        self.set_identification(None, cx);
         self.clear_focus_selection();
         self.playback.stop(&self.state, cx);
         if self.focus.is_some() {
@@ -1213,8 +1368,8 @@ impl ReviewView {
         cx.notify();
     }
 
-    fn clear_identity_preview(&mut self) {
-        self.clear_identification();
+    fn clear_identity_preview(&mut self, cx: &mut Context<Self>) {
+        self.set_identification(None, cx);
         self.identity.clear_preview();
     }
 
@@ -1232,8 +1387,7 @@ impl ReviewView {
 
     fn report_stale_selection(&mut self, cx: &mut Context<Self>) {
         self.message_kind = StatusKind::Attention;
-        self.message =
-            Some("The review selection changed. Review the latest selection and try again.".into());
+        self.message = Some(i18n::t(Key::ReviewStale, cx).into());
         cx.notify();
     }
 
@@ -1265,7 +1419,11 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.naming.is_some() || self.check_naming.is_some() || self.row_popup.is_some() {
+        if self.tab == ReviewTab::Duplicates
+            || self.naming.is_some()
+            || self.check_naming.is_some()
+            || self.row_popup.is_some()
+        {
             cx.propagate();
             return;
         }
@@ -1283,10 +1441,10 @@ impl ReviewView {
         {
             return;
         }
-        if !self.show_dismissed && self.visible_waiting_len() == 0 {
+        if self.tab != ReviewTab::Dismissed && self.visible_waiting_len() == 0 {
             return;
         }
-        let (selected, len) = if self.show_dismissed {
+        let (selected, len) = if self.tab == ReviewTab::Dismissed {
             (self.dismissed_selection, self.dismissed.len())
         } else {
             (self.selected, self.visible_waiting_len())
@@ -1311,7 +1469,7 @@ impl ReviewView {
             _ => None,
         };
         if let Some(next) = next {
-            if self.show_dismissed {
+            if self.tab == ReviewTab::Dismissed {
                 self.dismissed_selection = next;
                 self.reveal_selection = true;
                 cx.notify();
@@ -1322,6 +1480,12 @@ impl ReviewView {
             self.focus_selected_list(window, cx);
             return;
         }
+        // A refresh can move the selection into the other list while this
+        // one still owns the keyboard. Reveal the target before acting.
+        if !self.selected_list_focus().contains_focused(window, cx) {
+            self.focus_selected_list(window, cx);
+            return;
+        }
         if self.saving.is_some() || self.identity.saving {
             self.wait_for_write(cx);
             return;
@@ -1329,7 +1493,7 @@ impl ReviewView {
         match key {
             ReviewKey::Play => self.play_selected(cx),
             ReviewKey::Previous | ReviewKey::Next => self.step_selected(key == ReviewKey::Next, cx),
-            ReviewKey::Accept if self.show_dismissed => {
+            ReviewKey::Accept if self.tab == ReviewTab::Dismissed => {
                 if let Some(key) = self
                     .dismissed
                     .get(self.dismissed_selection)
@@ -1338,7 +1502,7 @@ impl ReviewView {
                     self.restore(key, cx);
                 }
             }
-            _ if self.show_dismissed => {}
+            _ if self.tab == ReviewTab::Dismissed => {}
             ReviewKey::Accept => self.accept_selected(window, cx),
             ReviewKey::Reject => self.reject_selected(cx),
             ReviewKey::Name => self.start_naming(window, cx),
@@ -1349,8 +1513,16 @@ impl ReviewView {
 
     fn wait_for_write(&mut self, cx: &mut Context<Self>) {
         self.message_kind = StatusKind::Info;
-        self.message = Some("Wait for the current change to finish.".into());
+        self.message = Some(i18n::t(Key::ReviewWait, cx).into());
         cx.notify();
+    }
+
+    // A new decision or history replay supersedes the dismissal shown in
+    // the activity line. Restoring that dismissal keeps its own retry state.
+    fn begin_identity_edit(&mut self, cx: &mut Context<Self>) {
+        self.identity.saving = true;
+        self.undo = None;
+        self.playback.stop(&self.state, cx);
     }
 
     fn accept_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1371,13 +1543,13 @@ impl ReviewView {
             self.run(row.key(), Action::Reject(person), cx);
         } else {
             self.message_kind = StatusKind::Info;
-            self.message = Some("This speaker has no suggestion to reject.".into());
+            self.message = Some(i18n::t(Key::ReviewNothingToReject, cx).into());
             cx.notify();
         }
     }
 
     fn selected_samples(&self) -> Option<(RowKey, Option<ClipSource>, Vec<SampleClip>)> {
-        if self.show_dismissed {
+        if self.tab == ReviewTab::Dismissed {
             let row = self.dismissed.get(self.dismissed_selection)?;
             Some((row.key(), row.source.clone(), row.samples.clone()))
         } else {
@@ -1399,13 +1571,13 @@ impl ReviewView {
         }
         let Some(source) = source else {
             self.message_kind = StatusKind::Info;
-            self.message = Some("No voice sample is available for this speaker.".into());
+            self.message = Some(i18n::t(Key::ReviewMissingSample, cx).into());
             cx.notify();
             return;
         };
         let Some(ix) = self.cursor.select(&key, &samples) else {
             self.message_kind = StatusKind::Info;
-            self.message = Some("No voice sample is available for this speaker.".into());
+            self.message = Some(i18n::t(Key::ReviewMissingSample, cx).into());
             cx.notify();
             return;
         };
@@ -1428,7 +1600,7 @@ impl ReviewView {
         self.playback.play(key, clip, &state, cx, playback_of);
     }
 
-    /// "Can't tell": dismisses the selected speaker from review.
+    /// Dismisses the selected speaker without naming them.
     pub fn dismiss_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(key) = self.rows.get(self.selected).map(ReviewRow::key) {
             self.run(key, Action::Dismiss(true), cx);
@@ -1452,7 +1624,7 @@ impl ReviewView {
         }
     }
 
-    /// Undoes the last "Can't tell" while it is offered.
+    /// Undoes the last dismissal while the offer is visible.
     pub fn undo_dismiss(&mut self, cx: &mut Context<Self>) {
         if self.saving.is_some() || self.identity.saving {
             self.wait_for_write(cx);
@@ -1463,12 +1635,12 @@ impl ReviewView {
             .as_ref()
             .and_then(|undo| Some((undo.generation, undo.group.clone()?)))
         {
-            self.set_dismissed_tab(false, cx);
+            self.select_tab(ReviewTab::Identify, cx);
             self.restore_group(generation, receipts, cx);
         } else if let Some(undo) = self.undo.take()
             && let Some(dismissal) = undo.dismissal
         {
-            self.set_dismissed_tab(false, cx);
+            self.select_tab(ReviewTab::Identify, cx);
             self.run_with(
                 undo.key,
                 undo.label,
@@ -1488,31 +1660,61 @@ impl ReviewView {
         self.saving.is_none()
             && !self.identity.saving
             && self.naming.is_none()
+            && self.check_naming.is_none()
             && (self.focus_handle.contains_focused(window, cx)
-                || self.short_focus.contains_focused(window, cx))
+                || self.short_focus.contains_focused(window, cx)
+                || self.dismissed_focus.contains_focused(window, cx)
+                || self.duplicates_focus.contains_focused(window, cx))
     }
 
-    fn set_dismissed_tab(&mut self, dismissed: bool, cx: &mut Context<Self>) {
-        self.dismissed_open = dismissed;
-        self.activate_queue(dismissed, cx);
-        self.reveal_selection = true;
-        cx.notify();
+    pub(crate) fn active_tab(&self) -> ReviewTab {
+        self.tab
     }
 
-    fn activate_queue(&mut self, dismissed: bool, cx: &mut Context<Self>) {
-        if self.show_dismissed != dismissed {
-            self.clear_identity_preview();
+    pub(crate) fn apply_requested_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.state.read(cx).take_review_tab() else {
+            return false;
+        };
+        // Back can restore a tab before our route observer runs. The shell
+        // needs the restored list's focus handle as soon as this returns.
+        self.clear_focus(cx);
+        self.select_tab(tab, cx);
+        true
+    }
+
+    fn open_tab(&mut self, tab: ReviewTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab(tab, cx);
+        self.focus_selected_list(window, cx);
+    }
+
+    fn select_tab(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            // Callbacks from a discarded row must not act on the next tab.
+            self.snapshot_generation += 1;
+            self.clear_identity_preview(cx);
             self.playback.stop(&self.state, cx);
             self.end_naming(cx);
             self.row_popup = None;
-            self.show_dismissed = dismissed;
+            self.tab = tab;
+            self.scroll.set_offset(gpui::Point::default());
+            self.reveal_selection = tab != ReviewTab::Duplicates;
             cx.notify();
         }
     }
 
-    #[cfg(test)]
-    fn toggle_dismissed(&mut self, cx: &mut Context<Self>) {
-        self.set_dismissed_tab(!self.show_dismissed, cx);
+    // Match ReviewWork::decision_count: a pending merge replaces all
+    // suggestions. Dismissals and manual comparisons are outside the badge.
+    fn tab_count(&self, tab: ReviewTab) -> usize {
+        let duplicates = if self.identity.snapshot.pending.is_some() {
+            1
+        } else {
+            self.identity.snapshot.duplicates.len()
+        };
+        match tab {
+            ReviewTab::Identify => self.decision_count.saturating_sub(duplicates),
+            ReviewTab::Dismissed => self.dismissed.len(),
+            ReviewTab::Duplicates => duplicates,
+        }
     }
 
     #[cfg(test)]
@@ -1521,13 +1723,18 @@ impl ReviewView {
     }
 
     /// The status line ("No speakers to review · 3 dismissed").
+    #[cfg(test)]
     pub fn summary(&self) -> String {
+        self.summary_in(Locale::EnUs)
+    }
+
+    fn summary_in(&self, locale: Locale) -> String {
         if let Some(cause) = &self.error {
-            failure_text("Couldn't read the review queue.", cause, "")
+            failure_text(i18n::t_in(locale, Key::ReviewLoadError), cause, "")
         } else if self.loading && !self.loaded {
-            "Reading the review queue…".to_owned()
+            i18n::t_in(locale, Key::ReviewLoading).to_owned()
         } else if let Some(cause) = &self.identity.snapshot.group_error {
-            failure_text("Couldn't compare voices across meetings.", cause, "")
+            failure_text(i18n::t_in(locale, Key::ReviewGroupError), cause, "")
         } else {
             let has_other_decisions = self.identity.snapshot.pending.is_some()
                 || !self.identity.snapshot.duplicates.is_empty()
@@ -1542,7 +1749,8 @@ impl ReviewView {
             } else {
                 ReviewCountLabel::Speakers
             };
-            review_summary(
+            review_summary_in(
+                locale,
                 self.decision_count,
                 self.without_transcript.len(),
                 self.dismissed.len(),
@@ -1567,17 +1775,20 @@ impl ReviewView {
             return;
         };
         let key = row.key();
-        let label = format!("Name for {}", speaker_label(&row.entry.item));
+        let label = i18n::fmt(
+            Key::ReviewNameFor,
+            &[("voice", &voice_label(&row.entry.item, cx))],
+            cx,
+        );
         let voice = row.voice_target();
         let proposed = focus::proposed_person(&row.entry.item).cloned();
         let revision = row.speaker_revision();
         let fence = row.fence.clone();
-        self.clear_identification();
+        self.set_identification(None, cx);
         let Some(fence) = fence else {
             self.end_naming(cx);
             self.message_kind = StatusKind::Attention;
-            self.message =
-                Some("Couldn't read this meeting. Reload it before naming its speakers.".into());
+            self.message = Some(i18n::t(Key::ReviewUnreadableHint, cx).into());
             cx.notify();
             return;
         };
@@ -1784,7 +1995,7 @@ impl ReviewView {
                 .find(|row| row.key() == key)
                 .map(|row| {
                     (
-                        label_of(row.row.speaker_id, row.row.meeting_title.as_deref()),
+                        voice_in(row.row.speaker_id, row.row.meeting_title.as_deref(), cx),
                         row.fence.clone(),
                         row.revision.clone(),
                     )
@@ -1792,7 +2003,7 @@ impl ReviewView {
         } else {
             self.rows.iter().find(|row| row.key() == key).map(|row| {
                 (
-                    speaker_label(&row.entry.item),
+                    voice_label(&row.entry.item, cx),
                     row.fence.clone(),
                     row.speaker_revision(),
                 )
@@ -1814,7 +2025,7 @@ impl ReviewView {
                 }
                 return;
             }
-            self.clear_identification();
+            self.set_identification(None, cx);
             let revision = match &action {
                 Action::Name { revision, .. } => revision.clone(),
                 _ => revision,
@@ -1841,8 +2052,7 @@ impl ReviewView {
         // Decisions act on the speakers as they were shown.
         let (Some(shown), Some(revision)) = (fence, revision) else {
             self.message_kind = StatusKind::Attention;
-            self.message =
-                Some("Couldn't read this meeting. Reload it before naming its speakers.".into());
+            self.message = Some(i18n::t(Key::ReviewUnreadableHint, cx).into());
             cx.notify();
             return;
         };
@@ -1861,15 +2071,14 @@ impl ReviewView {
         cx.notify();
         let (meeting_id, speaker_id) = key;
         // The meeting named in comes first in the recheck's result.
-        let focus = (
-            meeting_id.clone(),
-            self.rows
-                .iter()
-                .find(|r| r.entry.item.meeting_id == meeting_id)
-                .and_then(|r| r.entry.item.meeting_title.clone())
-                .unwrap_or_else(|| "Untitled meeting".to_owned()),
-        );
+        let title = self
+            .rows
+            .iter()
+            .find(|r| r.entry.item.meeting_id == meeting_id)
+            .and_then(|r| r.entry.item.meeting_title.as_deref());
+        let focus = (meeting_id.clone(), title_or_untitled(title, cx).to_owned());
         let undo_fence = Arc::clone(&shown);
+        let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move {
             match action {
                 Action::Accept(person) => name_with_history(
@@ -1901,53 +2110,69 @@ impl ReviewView {
                         let meeting = tx.load_meeting(&meeting_id)?;
                         ops::check_speaker_fence(&meeting, &shown)?;
                         ops::check_speaker_revision(&meeting, speaker_id, &revision)?;
-                        let proposed = meeting.speaker(speaker_id).and_then(|speaker| {
-                            match speaker.assignment {
-                                Assignment::Auto => speaker.person_id.as_ref(),
-                                Assignment::Suggested => speaker.suggestion.as_ref().map(|suggestion| &suggestion.person_id),
-                                _ => None,
-                            }
-                        });
+                        let proposed =
+                            meeting.speaker(speaker_id).and_then(|speaker| {
+                                match speaker.assignment {
+                                    Assignment::Auto => speaker.person_id.as_ref(),
+                                    Assignment::Suggested => speaker
+                                        .suggestion
+                                        .as_ref()
+                                        .map(|suggestion| &suggestion.person_id),
+                                    _ => None,
+                                }
+                            });
                         if proposed != Some(&person) {
                             return Err(broscribe_core::Error::InvalidInput(
-                                "The suggestion changed. Review the latest selection and try again.".into(),
+                                i18n::t_in(locale, Key::ReviewSuggestionChanged).into(),
                             ));
                         }
-                        focus::reject_occurrence(tx, index, &meeting_id, speaker_id, &person, &model, thresholds.as_ref())?;
+                        focus::reject_occurrence(
+                            tx,
+                            index,
+                            &meeting_id,
+                            speaker_id,
+                            &person,
+                            &model,
+                            thresholds.as_ref(),
+                        )?;
                         super::TranscriptRevision::capture(&tx.load_meeting(&meeting_id)?)
                     })?;
                     super::apply_retention_after_edit(&cli, [&publication]);
                     Ok(Done::Rejected)
                 }
-                Action::Dismiss(_) | Action::UndoDismiss(_) => ops::with_index(&lib, |tx, index| {
-                    let op = match &action {
-                        Action::UndoDismiss(previous) => ReviewDismissal::Replay(previous),
-                        Action::Dismiss(true) => ReviewDismissal::Dismiss,
-                        _ => ReviewDismissal::Restore,
-                    };
-                    let (before, outcome) = apply_review_dismissal(
-                        tx,
-                        index,
-                        &meeting_id,
-                        speaker_id,
-                        &shown,
-                        Some(&revision),
-                        op,
-                    )?;
-                    let dismissal = if outcome.dismissed && outcome.changed {
-                        let after = tx.load_meeting(&meeting_id)?;
-                        let saved = after.speaker(speaker_id).ok_or_else(|| {
-                            broscribe_core::Error::NotFound("The selected voice could not be read.".into())
-                        })?;
-                        Some(DismissalSnapshot {
-                            revision: ops::speaker_revision(&after, saved),
-                            previous: group_dismissal_times(&before, outcome.speaker_id),
-                        })
-                    } else {
-                        None
-                    };
-                    Ok(Done::Dismissed(outcome, dismissal))
-                }),
+                Action::Dismiss(_) | Action::UndoDismiss(_) => {
+                    ops::with_index(&lib, |tx, index| {
+                        let op = match &action {
+                            Action::UndoDismiss(previous) => ReviewDismissal::Replay(previous),
+                            Action::Dismiss(true) => ReviewDismissal::Dismiss,
+                            _ => ReviewDismissal::Restore,
+                        };
+                        let (before, outcome) = apply_review_dismissal(
+                            tx,
+                            index,
+                            &meeting_id,
+                            speaker_id,
+                            &shown,
+                            Some(&revision),
+                            op,
+                        )?;
+                        let dismissal = if outcome.dismissed && outcome.changed {
+                            let after = tx.load_meeting(&meeting_id)?;
+                            let saved = after.speaker(speaker_id).ok_or_else(|| {
+                                broscribe_core::Error::NotFound(
+                                    i18n::t_in(locale, Key::ReviewCannotRead).into(),
+                                )
+                            })?;
+                            Some(DismissalSnapshot {
+                                revision: ops::speaker_revision(&after, saved),
+                                previous: group_dismissal_times(&before, outcome.speaker_id),
+                            })
+                        } else {
+                            None
+                        };
+                        Ok(Done::Dismissed(outcome, dismissal))
+                    })
+                }
             }
         });
         cx.spawn(async move |this, cx| {
@@ -1961,21 +2186,40 @@ impl ReviewView {
                 };
                 view.message = Some(match &result {
                     // Saved now; the others are only being checked.
-                    Ok(Done::Named(naming, _)) => naming.message(&label),
-                    Ok(Done::Rejected) => format!("{label}: suggestion rejected."),
-                    Ok(Done::Dismissed(outcome, _)) if outcome.dismissed => {
-                        format!("{label}: dismissed.")
-                    }
-                    Ok(Done::Dismissed(..)) => format!("{label} is back in the review queue."),
-                    Err(e) => match e.code() {
-                        code @ ("speakers_regrouped" | "speakers_reanalysed") => {
-                            format!("{label}: {}", regrouped_refusal(code))
+                    Ok(Done::Named(naming, _)) => {
+                        let mut words = vec![i18n::fmt(
+                            Key::ReviewNameSaved,
+                            &[("label", &label), ("person", &naming.person_name)],
+                            cx,
+                        )];
+                        words.extend(naming.separated.iter().map(|message| format!("{message}.")));
+                        if !naming.voiceprint_added {
+                            words.push(i18n::t(Key::ReviewNoVoice, cx).into());
                         }
-                        "speaker_changed" if !matches!(action_decision, Decision::Name | Decision::Accept) => {
-                            format!("{label}: the speaker changed. Review the latest selection and try again.")
+                        words.push(i18n::t(Key::ReviewChecking, cx).into());
+                        words.join(" ")
+                    }
+                    Ok(Done::Rejected) => i18n::fmt(Key::ReviewRejected, &[("label", &label)], cx),
+                    Ok(Done::Dismissed(outcome, _)) if outcome.dismissed => {
+                        i18n::fmt(Key::ReviewWasDismissed, &[("label", &label)], cx)
+                    }
+                    Ok(Done::Dismissed(..)) => {
+                        i18n::fmt(Key::ReviewRestored, &[("label", &label)], cx)
+                    }
+                    Err(e) => match e.code() {
+                        "speakers_regrouped" => {
+                            i18n::fmt(Key::ReviewRegrouped, &[("label", &label)], cx)
+                        }
+                        "speakers_reanalysed" => {
+                            i18n::fmt(Key::ReviewReanalysed, &[("label", &label)], cx)
+                        }
+                        "speaker_changed"
+                            if !matches!(action_decision, Decision::Name | Decision::Accept) =>
+                        {
+                            i18n::fmt(Key::ReviewStaleVoice, &[("label", &label)], cx)
                         }
                         _ => failure_text(
-                            &format!("Couldn't update {label}."),
+                            &i18n::fmt(Key::ReviewUpdateFailed, &[("label", &label)], cx),
                             &core_user_text(e),
                             "",
                         ),
@@ -1987,7 +2231,7 @@ impl ReviewView {
                     {
                         view.focus_intend(
                             &(outcome.meeting_id.clone(), outcome.speaker_id),
-                            "Can’t tell",
+                            i18n::t(Key::ReviewCantOutcome, cx),
                         );
                         view.offer_undo(
                             (outcome.meeting_id.clone(), outcome.speaker_id),
@@ -2008,11 +2252,18 @@ impl ReviewView {
                     // the recheck it requested, and follow the recheck.
                     Ok(Done::Named(naming, edit)) => {
                         let key = (focus.0.clone(), speaker_id);
-                        view.focus_intend(&key, format!("Named {}", naming.person_name));
+                        view.focus_intend(
+                            &key,
+                            i18n::fmt(Key::ReviewNamed, &[("person", &naming.person_name)], cx),
+                        );
                         view.focus_named(&key, [focus.0.clone()]);
                         view.identity.remember(
-                            "identification",
-                            format!("{label}: named {}.", naming.person_name),
+                            Key::ReviewIdentification,
+                            i18n::fmt(
+                                Key::ReviewNamedHistory,
+                                &[("label", &label), ("person", &naming.person_name)],
+                                cx,
+                            ),
                             edit.map(|edit| *edit),
                         );
                         view.recheck_focus = Some(focus);
@@ -2074,7 +2325,10 @@ impl ReviewView {
     // ---- rendering ----
 
     fn select_in_tab(&mut self, key: &RowKey, cx: &mut Context<Self>) -> bool {
-        if !self.show_dismissed {
+        if self.tab == ReviewTab::Duplicates {
+            return false;
+        }
+        if self.tab != ReviewTab::Dismissed {
             return self.select_key(key, cx);
         }
         let Some(ix) = self.dismissed.iter().position(|row| row.key() == *key) else {
@@ -2103,7 +2357,7 @@ impl ReviewView {
     }
 
     fn open_selected_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (ix, key) = if self.show_dismissed {
+        let (ix, key) = if self.tab == ReviewTab::Dismissed {
             (
                 self.dismissed_selection,
                 self.dismissed
@@ -2136,11 +2390,16 @@ impl ReviewView {
         if self.naming.is_some() || !self.select_in_tab(&key, cx) {
             return;
         }
-        let (fence, revision, commands) = if self.show_dismissed {
+        let (fence, revision, commands) = if self.tab == ReviewTab::Dismissed {
             let row = &self.dismissed[self.dismissed_selection];
             let fence = row.fence.clone();
             let commands = (fence.is_some() && self.saving.is_none())
-                .then(|| ("Restore".into(), RowCommand::Decide(Action::Dismiss(false))))
+                .then(|| {
+                    (
+                        i18n::t(Key::ReviewRestore, cx).into(),
+                        RowCommand::Decide(Action::Dismiss(false)),
+                    )
+                })
                 .into_iter()
                 .collect::<Vec<_>>();
             (fence, row.revision.clone(), commands)
@@ -2152,43 +2411,44 @@ impl ReviewView {
                 .identification_for(&key)
                 .map(|preview| preview.selected().count());
             let decision_label = |label: String| match selected {
-                Some(count) => format!(
-                    "{label} · {} selected",
-                    crate::ui::format::count(count as u64, "voice", "voices"),
+                Some(count) => i18n::fmt_plural(
+                    PluralKey::ReviewSelected,
+                    count as u64,
+                    &[("action", &label)],
+                    cx,
                 ),
                 None => label,
             };
             if fence.is_some() && self.saving.is_none() {
                 if let Some(person) = accept_target(&row.entry.item).cloned() {
-                    let name = proposal(&row.entry.item).map_or("suggestion", |(_, name, _)| name);
+                    let name = proposal(&row.entry.item)
+                        .map_or(i18n::t(Key::ReviewSuggestion, cx), |(_, name, _)| name);
                     commands.push((
-                        format!("Accept {name}"),
+                        i18n::fmt(Key::ReviewAcceptName, &[("name", name)], cx),
                         RowCommand::Decide(Action::Accept(person.clone())),
                     ));
                     if selected != Some(0) {
                         commands.push((
-                            decision_label(format!("Reject {name}")),
+                            decision_label(i18n::fmt(Key::ReviewRejectName, &[("name", name)], cx)),
                             RowCommand::Decide(Action::Reject(person)),
                         ));
                     }
                 }
-                commands.push(("Name…".into(), RowCommand::Name));
+                commands.push((i18n::t(Key::ReviewName, cx).into(), RowCommand::Name));
                 if selected != Some(0) {
                     commands.push((
-                        decision_label("Can't tell".into()),
+                        decision_label(i18n::t(Key::ReviewCantTell, cx).into()),
                         RowCommand::Decide(Action::Dismiss(true)),
                     ));
                 }
             }
             (fence, row.speaker_revision(), commands)
         };
-        let can_play = !self.show_dismissed
-            && self
-                .rows
-                .get(self.selected)
-                .is_some_and(|row| row.source.is_some() && !row.samples.is_empty());
+        let can_play = self
+            .selected_samples()
+            .is_some_and(|(_, source, clips)| source.is_some() && !clips.is_empty());
         let view = cx.weak_entity();
-        let dismissed = self.show_dismissed;
+        let dismissed = self.tab == ReviewTab::Dismissed;
         let snapshot = self.displayed_snapshot();
         let item = |label, command: RowCommand| {
             let view = view.clone();
@@ -2210,7 +2470,10 @@ impl ReviewView {
             item.on_click(move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.close_row_menu(window, cx);
-                    if dismissed != this.show_dismissed || !this.select_in_tab(&key, cx) {
+                    if this.tab == ReviewTab::Duplicates
+                        || dismissed != (this.tab == ReviewTab::Dismissed)
+                        || !this.select_in_tab(&key, cx)
+                    {
                         if matches!(command, RowCommand::Name | RowCommand::Decide(_)) {
                             this.report_stale_selection(cx);
                         }
@@ -2218,9 +2481,9 @@ impl ReviewView {
                     }
                     match &command {
                         RowCommand::Open => this.open_meeting(&key, cx),
-                        RowCommand::Identify => this.state.update(cx, |state, cx| {
-                            state.open_identify(Some(key.0.clone()), cx)
-                        }),
+                        RowCommand::Identify => this
+                            .state
+                            .update(cx, |state, cx| state.open_identify(Some(key.0.clone()), cx)),
                         RowCommand::Play => this.play_selected(cx),
                         RowCommand::Name | RowCommand::Decide(_) => {
                             let (current_fence, current_revision) = if dismissed {
@@ -2232,7 +2495,7 @@ impl ReviewView {
                             };
                             if current_fence != &fence || current_revision != revision {
                                 this.message_kind = StatusKind::Attention;
-                                this.message = Some("The speaker changed. Review the latest selection and try again.".into());
+                                this.message = Some(i18n::t(Key::ReviewSpeakerChanged, cx).into());
                                 cx.notify();
                                 return;
                             }
@@ -2252,7 +2515,14 @@ impl ReviewView {
             })
         };
         // Named as the row's More button is.
-        let name = format!("More for {}", speaker_name(key.1));
+        let name = i18n::fmt(
+            Key::ReviewMoreFor,
+            &[("speaker", &voice_name(key.1, cx))],
+            cx,
+        );
+        let play_sample = i18n::t(Key::ReviewPlay, cx);
+        let open_meeting = i18n::t(Key::ReviewOpenMeeting, cx);
+        let full_view = i18n::t(Key::ReviewFullView, cx);
         self.row_popup = Some(RowPopup::open(
             origin,
             self.selected_list_focus(),
@@ -2267,12 +2537,12 @@ impl ReviewView {
                 menu.width(gpui::rems(17.))
                     .when(has_decisions && !dismissed, kit::MenuItems::separator)
                     .when(can_play, |menu| {
-                        menu.item(item("Play sample".into(), RowCommand::Play))
+                        menu.item(item(play_sample.into(), RowCommand::Play))
                     })
-                    .item(item("Open meeting".into(), RowCommand::Open))
+                    .item(item(open_meeting.into(), RowCommand::Open))
                     .when(!dismissed, |menu| {
                         menu.separator()
-                            .item(item("Identify in full view".into(), RowCommand::Identify))
+                            .item(item(full_view.into(), RowCommand::Identify))
                     })
             },
             Self::close_row_menu,
@@ -2288,38 +2558,55 @@ impl ReviewView {
         }
     }
 
-    /// Bring a long list's selected row into the list's view, as its list
-    /// box takes focus. The selection itself stays.
-    fn show_selection_in(&mut self, kind: render::QueueSection, cx: &mut Context<Self>) {
-        let (list, local) = match kind {
-            render::QueueSection::Waiting => (
-                &self.queue_list,
-                (self.selected < self.primary_len).then_some(self.selected),
-            ),
-            render::QueueSection::Short => (
-                &self.short_list,
-                self.selected
-                    .checked_sub(self.primary_len)
-                    .filter(|_| self.selected < self.visible_waiting_len()),
-            ),
-            render::QueueSection::Dismissed => (
-                &self.dismissed_list,
-                (self.dismissed_selection < self.dismissed.len())
-                    .then_some(self.dismissed_selection),
-            ),
+    /// Arrow navigation spans both lists. Keep a stable Tab stop in each
+    /// direction, including when Shift+Tab lands on the last row control.
+    fn waiting_tab_row(&self, short: bool) -> Option<usize> {
+        let range = if short {
+            self.primary_len..self.visible_waiting_len()
+        } else {
+            0..self.primary_len
         };
-        if local.is_some_and(|local| kit::show_list_item(list, local)) {
+        [
+            Some(self.selected),
+            self.other_list_selection,
+            Some(range.start),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|i| range.contains(i))
+    }
+
+    fn show_selection_in(&mut self, kind: render::QueueSection, cx: &mut Context<Self>) {
+        if self.focus.is_some() {
+            return;
+        }
+        let index = if matches!(kind, render::QueueSection::Dismissed) {
+            self.dismissed_selection
+        } else {
+            let Some(index) = self.waiting_tab_row(matches!(kind, render::QueueSection::Short))
+            else {
+                return;
+            };
+            self.select(index, cx);
+            index
+        };
+        if let Some((list, local)) = self.virtual_waiting_list(index)
+            && kit::show_list_item(list, local)
+        {
             cx.notify();
         }
     }
 
     fn reveal_laid_out_selection(&mut self, cx: &mut Context<Self>) {
-        let index = if self.show_dismissed {
+        if self.tab == ReviewTab::Duplicates {
+            return;
+        }
+        let index = if self.tab == ReviewTab::Dismissed {
             self.dismissed_selection
         } else {
             self.selected
         };
-        let empty = if self.show_dismissed {
+        let empty = if self.tab == ReviewTab::Dismissed {
             self.dismissed.is_empty()
         } else {
             self.visible_waiting_len() == 0
@@ -2449,42 +2736,42 @@ mod tests {
         assert_eq!(accept_target(&item(Assignment::None)), None);
         assert_eq!(
             proposal(&suggested).map(|(kind, _, _)| kind),
-            Some("Suggested")
+            Some(Key::ReviewSuggested)
         );
         assert_eq!(
             proposal(&auto).map(|(kind, _, _)| kind),
-            Some("Named automatically")
+            Some(Key::ReviewAutomatic)
         );
     }
 
     #[test]
     fn the_status_line_counts_dismissed_speakers() {
         assert_eq!(
-            review_summary(0, 0, 0, ReviewCountLabel::Speakers),
+            review_summary_in(Locale::EnUs, 0, 0, 0, ReviewCountLabel::Speakers),
             "No speakers to review"
         );
         assert_eq!(
-            review_summary(0, 0, 3, ReviewCountLabel::Speakers),
+            review_summary_in(Locale::EnUs, 0, 0, 3, ReviewCountLabel::Speakers),
             "No speakers to review · 3 dismissed"
         );
         assert_eq!(
-            review_summary(1, 0, 1, ReviewCountLabel::Speakers),
+            review_summary_in(Locale::EnUs, 1, 0, 1, ReviewCountLabel::Speakers),
             "1 speaker to review · 1 dismissed"
         );
         assert_eq!(
-            review_summary(2, 1, 0, ReviewCountLabel::Speakers),
+            review_summary_in(Locale::EnUs, 2, 1, 0, ReviewCountLabel::Speakers),
             "2 speakers to review"
         );
         assert_eq!(
-            review_summary(0, 2, 1, ReviewCountLabel::Speakers),
+            review_summary_in(Locale::EnUs, 0, 2, 1, ReviewCountLabel::Speakers),
             "No speakers to review · 2 voices without a transcript · 1 dismissed"
         );
         assert_eq!(
-            review_summary(1, 0, 0, ReviewCountLabel::Decisions),
+            review_summary_in(Locale::EnUs, 1, 0, 0, ReviewCountLabel::Decisions),
             "1 decision to review"
         );
         assert_eq!(
-            review_summary(3, 1, 2, ReviewCountLabel::Decisions),
+            review_summary_in(Locale::EnUs, 3, 1, 2, ReviewCountLabel::Decisions),
             "3 decisions to review · 2 dismissed"
         );
     }
@@ -2545,15 +2832,25 @@ mod tests {
             window.draw(cx).clear(cx);
             window.focus_next(cx);
             window.draw(cx).clear(cx);
-            let bounds = gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::Button)
-                        && node.label() == Some("Start identifying")
-                        && node.focused() == Some(true)
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|node| node.role() == Some(Role::Tab) && node.focused() == Some(true))
+            );
+            let bounds = (0..5)
+                .find_map(|_| {
+                    window.focus_next(cx);
+                    window.draw(cx).clear(cx);
+                    gpui::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|node| {
+                            node.role() == Some(Role::Button)
+                                && node.label() == Some("Start identifying")
+                                && node.focused() == Some(true)
+                        })
+                        .map(|node| node.bounds())
                 })
-                .expect("Start identifying is the first Review control")
-                .bounds();
+                .expect("Start identifying follows the tabs and decision history controls");
             assert!(bounds.size.height >= window.rem_size());
             assert!(bounds.left() >= px(0.) && bounds.right() <= window.viewport_size().width);
         });
@@ -2769,7 +3066,13 @@ mod tests {
                 let first = read(&row);
                 row.entry.item.started_at = other;
                 assert_eq!(read(&row), first);
-                assert!(first.contains(&spoken_date_time(&at)), "{first}");
+                assert!(
+                    first.contains(&crate::ui::format::spoken_date_time_in(
+                        i18n::locale(cx),
+                        &at
+                    )),
+                    "{first}"
+                );
 
                 let mut dismissed = DismissedEntry {
                     row: DismissedRow {
@@ -2799,7 +3102,13 @@ mod tests {
                 let first = read(&dismissed);
                 dismissed.row.started_at = other;
                 assert_eq!(read(&dismissed), first);
-                assert!(first.contains(&spoken_date_time(&at)), "{first}");
+                assert!(
+                    first.contains(&crate::ui::format::spoken_date_time_in(
+                        i18n::locale(cx),
+                        &at
+                    )),
+                    "{first}"
+                );
             })
             .unwrap();
     }
@@ -2868,7 +3177,7 @@ mod tests {
             tab_stop: ix == view.selected,
             keyboard: None,
         }
-        .current_line(&view.cursor)
+        .current_line(&view.cursor, Locale::EnUs)
         .map(|(text, _)| text)
     }
 
@@ -3275,12 +3584,12 @@ mod tests {
         assert!((1..=3).all(|n| dismissed_at(&lib, &s, n)));
         assert_eq!(badge(&app, cx), Some(0));
         let restored = window
-            .update(cx, |view, _, cx| {
+            .update(cx, |view, win, cx| {
                 assert!(view.rows().is_empty());
                 assert_eq!(view.summary(), "No speakers to review · 3 dismissed");
-                assert!(!view.show_dismissed);
-                view.toggle_dismissed(cx);
-                assert!(view.show_dismissed);
+                assert_eq!(view.tab, ReviewTab::Identify);
+                view.open_tab(ReviewTab::Dismissed, win, cx);
+                assert_eq!(view.tab, ReviewTab::Dismissed);
                 let listed: Vec<SpeakerId> =
                     view.dismissed().iter().map(|d| d.row.speaker_id).collect();
                 assert_eq!(listed, [sid(1), sid(2), sid(3)]);
@@ -3431,9 +3740,9 @@ mod tests {
         });
         cx.run_until_parked();
         window
-            .update(cx, |view, _, cx| {
+            .update(cx, |view, win, cx| {
                 assert_eq!(view.dismissed().len(), EXTRA as usize);
-                view.toggle_dismissed(cx);
+                view.open_tab(ReviewTab::Dismissed, win, cx);
             })
             .unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);

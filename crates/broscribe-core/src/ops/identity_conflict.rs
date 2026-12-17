@@ -88,12 +88,59 @@ impl IdentityConflict {
     }
 }
 
+/// Parts of a conflict label. Keep profile details separate from the
+/// words added by a renderer, so the app can follow a language change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictName {
+    pub name: Option<String>,
+    pub is_self: bool,
+    pub hint: Option<ConflictHint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictHint {
+    Detail(String),
+    You,
+    Caption,
+    Profile,
+}
+
+impl ConflictName {
+    fn label(&self, id: &PersonId) -> String {
+        let name = self
+            .name
+            .as_deref()
+            .unwrap_or(if self.is_self { "Me" } else { "someone" });
+        match &self.hint {
+            None => name.to_owned(),
+            Some(ConflictHint::Detail(hint)) => format!("{name} ({hint})"),
+            Some(ConflictHint::You) => format!("{name} (you)"),
+            Some(ConflictHint::Caption) => format!("{name} (from captions)"),
+            Some(ConflictHint::Profile) => format!("{name} (profile {})", id.short_hex()),
+        }
+    }
+}
+
 /// Labels the distinct people named in one conflict using recognizable
 /// profile details when they share a display name.
 pub fn identity_conflict_labels<'a>(
     ids: impl IntoIterator<Item = &'a PersonId>,
     people: &PeopleLookup,
 ) -> BTreeMap<PersonId, String> {
+    labels(&conflict_names(ids, people))
+}
+
+pub(super) fn labels(names: &BTreeMap<PersonId, ConflictName>) -> BTreeMap<PersonId, String> {
+    names
+        .iter()
+        .map(|(id, name)| (id.clone(), name.label(id)))
+        .collect()
+}
+
+pub(super) fn conflict_names<'a>(
+    ids: impl IntoIterator<Item = &'a PersonId>,
+    people: &PeopleLookup,
+) -> BTreeMap<PersonId, ConflictName> {
     let names: BTreeMap<_, _> = ids
         .into_iter()
         .map(|id| (id, people.display_name(id).unwrap_or("someone")))
@@ -105,11 +152,19 @@ pub fn identity_conflict_labels<'a>(
                 .iter()
                 .filter(|&(&other, &other_name)| other != id && other_name == name)
                 .map(|(&other, _)| other);
+            let person = people.get(id);
+            let mut label = ConflictName {
+                name: person
+                    .filter(|p| !p.name.trim().is_empty())
+                    .map(|p| p.name.clone()),
+                is_self: person.is_some_and(|p| p.is_self),
+                hint: None,
+            };
             if peers.clone().next().is_none() {
-                return (id.clone(), name.to_owned());
+                return (id.clone(), label);
             }
             let peers = peers.filter_map(|other| people.get(other));
-            let hint = people.get(id).and_then(|person| {
+            let hint = person.and_then(|person| {
                 let unshared = |details: fn(&Person) -> &[String]| {
                     details(person)
                         .iter()
@@ -126,18 +181,17 @@ pub fn identity_conflict_labels<'a>(
                 };
                 unshared(|p| &p.emails)
                     .or_else(|| unshared(|p| &p.aliases))
+                    .map(|detail| ConflictHint::Detail(detail.to_owned()))
                     .or_else(|| {
-                        (person.is_self && !peers.clone().any(|p| p.is_self)).then_some("you")
+                        (person.is_self && !peers.clone().any(|p| p.is_self))
+                            .then_some(ConflictHint::You)
                     })
                     .or_else(|| {
                         (person.needs_review && !peers.clone().any(|p| p.needs_review))
-                            .then_some("from captions")
+                            .then_some(ConflictHint::Caption)
                     })
             });
-            let label = match hint {
-                Some(hint) => format!("{name} ({hint})"),
-                None => format!("{name} (profile {})", id.short_hex()),
-            };
+            label.hint = Some(hint.unwrap_or(ConflictHint::Profile));
             (id.clone(), label)
         })
         .collect()

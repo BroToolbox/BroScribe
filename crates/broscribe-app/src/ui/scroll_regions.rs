@@ -102,7 +102,7 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/people/render.rs", "render_list", "people-rows", Owned("r13_people_panes_and_popovers_tab_reveal_their_controls", "People")),
     ("views/person_picker.rs", "render", "person-picker-list", Owned("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls", "Name for")),
     ("views/review/focus/render.rs", "render_focus", "identify-card", Tab("review_and_identify_tab_reveal_scroll_controls")),
-    ("views/review/render.rs", "list_rows", "review-rows", Tab("r13_long_review_queue_tab_reveals_row_controls")),
+    ("views/review/render/list.rs", "list_rows", "review-rows", Tab("r13_long_review_queue_tab_reveals_row_controls")),
     ("views/review/render.rs", "render", "review-scroll", Tab("review_and_identify_tab_reveal_scroll_controls")),
     ("views/search/render.rs", "render", "search-view", Tab("r13_search_results_keep_tab_focus_visible")),
     ("views/search/render.rs", "render", "search-rows", Owned("r13_search_results_keep_tab_focus_visible", "Search results")),

@@ -12,85 +12,142 @@ impl ReviewView {
         let open = self.short_limit > 0;
         let toggle = kit::section_disclosure(
             "review-short-toggle",
-            "Too short to tell",
+            i18n::t(Key::ReviewTooShort, cx),
             Some(self.short_count()),
             open,
             cx,
             |this, _, cx| this.toggle_short(cx),
         );
 
-        Some(div()
-            .id("review-short")
-            .role(Role::Group)
-            .aria_label("Too short to tell")
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_2)
-            .child(div().flex().p(kit::SPACE_3).child(toggle))
-            .when(open, |section| {
-                let end = self.visible_waiting_len();
-                let focused = self.short_focus.contains_focused(window, cx);
-                let stops = super::super::render::RowStops::Selected(
-                    self.selected.checked_sub(self.primary_len).filter(|_| self.selected < end));
-                let rows = self.list_rows(&self.short_list, (end - self.primary_len, stops), window, cx,
-                    move |this, offset, window, cx| {
-                        let ix = this.primary_len + offset;
-                        this.render_waiting(ix, &this.rows[ix], focused, window, cx).into_any_element()
-                    });
-                let enabled = !self.loading && self.saving.is_none() && !self.identity.saving;
-                section
-                    .child(div().px_3().flex().flex_col().gap_2()
-                        .child(crate::ui::text_line(
-                            "review-short-explanation",
-                            Role::Label,
-                            "These unnamed voices have too little speech to identify reliably.",
-                        ).text_role(TextRole::Body))
-                        .child(div().child(button(
-                            "review-short-dismiss-all",
-                            "Can't tell for all",
-                            enabled,
+        Some(
+            div()
+                .id("review-short")
+                .role(Role::Group)
+                .aria_label(i18n::t(Key::ReviewTooShort, cx))
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .child(div().flex().p(kit::SPACE_3).child(toggle))
+                .when(open, |section| {
+                    let end = self.visible_waiting_len();
+                    let focused = self.short_focus.contains_focused(window, cx);
+                    let stops = super::super::render::RowStops::Selected(
+                        self.waiting_tab_row(true).map(|ix| ix - self.primary_len),
+                    );
+                    let rows = self.list_rows(
+                        &self.short_list,
+                        (end - self.primary_len, stops),
+                        window,
+                        cx,
+                        move |this, offset, window, cx| {
+                            let ix = this.primary_len + offset;
+                            this.render_waiting(ix, &this.rows[ix], focused, window, cx)
+                                .into_any_element()
+                        },
+                    );
+                    let enabled = !self.loading && self.saving.is_none() && !self.identity.saving;
+                    section
+                        .child(
+                            div()
+                                .px_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    crate::ui::text_line(
+                                        "review-short-explanation",
+                                        Role::Label,
+                                        i18n::t(Key::ReviewShortHelp, cx),
+                                    )
+                                    .text_role(TextRole::Body),
+                                )
+                                .child(
+                                    div().child(
+                                        button(
+                                            "review-short-dismiss-all",
+                                            i18n::t(Key::ReviewDismissAll, cx),
+                                            enabled,
+                                            cx,
+                                            Self::offer_short_dismissal,
+                                        )
+                                        .outline()
+                                        .track_focus(&self.short_action_focus),
+                                    ),
+                                ),
+                        )
+                        .child(self.review_list(
+                            rows,
+                            end > self.primary_len,
+                            super::super::render::QueueSection::Short,
+                            false,
                             cx,
-                            Self::offer_short_dismissal,
-                        ).outline().track_focus(&self.short_action_focus))))
-                    .child(self.review_list(rows, end > self.primary_len, super::super::render::QueueSection::Short, false, cx))
-                    .when(end < self.rows.len(), |section| section.child(
-                        div().px_3().child(kit::focus_target(button("review-short-more", "Show 50 more", true, cx, |this: &mut Self, window, cx| {
-                            let first_new = this.visible_waiting_len();
-                            this.short_limit += SHORT_PAGE;
-                            this.select(first_new, cx);
-                            this.focus_selected_list(window, cx);
-                        }).outline()))
-                    ))
-            })
-            .into_any_element())
+                        ))
+                        .when(end < self.rows.len(), |section| {
+                            section.child(
+                                div().px_3().child(kit::focus_target(
+                                    button(
+                                        "review-short-more",
+                                        i18n::t(Key::ReviewShortMore, cx),
+                                        true,
+                                        cx,
+                                        |this: &mut Self, window, cx| {
+                                            let first_new = this.visible_waiting_len();
+                                            this.short_limit += SHORT_PAGE;
+                                            this.select(first_new, cx);
+                                            this.focus_selected_list(window, cx);
+                                        },
+                                    )
+                                    .outline(),
+                                )),
+                            )
+                        })
+                })
+                .into_any_element(),
+        )
     }
 }
 
 pub(super) fn short_confirmation(
     preview: &ops::ShortReviewPreview,
     success_focus: FocusHandle,
+    cx: &App,
 ) -> kit::ConfirmSpec {
     let mut spec = kit::ConfirmSpec::new(
-        kit::confirm_line("review-short-confirm-title", "Can't tell for all?"),
+        kit::confirm_line(
+            "review-short-confirm-title",
+            i18n::t(Key::ReviewShortTitle, cx),
+        ),
         "review-short-confirm-body",
         "review-short-confirm-footer",
         "review-short-cancel",
-        kit::confirm_line("review-short-confirm-action", "Can't tell for all"),
+        kit::confirm_line(
+            "review-short-confirm-action",
+            i18n::t(Key::ReviewDismissAll, cx),
+        ),
     );
     spec.irreversible = false;
     spec.success_focus = Some(success_focus);
     spec.changes.push(kit::confirm_line(
         "review-short-confirm-count",
-        format!(
-            "Move {} in {} to Dismissed. One Undo restores the decision.",
-            count(preview.voices as u64, "voice", "voices"),
-            count(preview.meetings as u64, "meeting", "meetings")
+        i18n::fmt(
+            Key::ReviewShortCount,
+            &[
+                (
+                    "voices",
+                    &i18n::plural(PluralKey::ReviewVoices, preview.voices as u64, cx),
+                ),
+                (
+                    "meetings",
+                    &i18n::plural(PluralKey::ReviewMeetings, preview.meetings as u64, cx),
+                ),
+            ],
+            cx,
         ),
     ));
     if preview.recordings.is_empty() {
         spec.changes.push(kit::confirm_line(
             "review-short-confirm-holds",
-            "0 recordings would become eligible for deletion.",
+            i18n::t(Key::ReviewShortZero, cx),
         ));
     } else {
         let recordings = preview.recordings.len() as u64;
@@ -100,28 +157,22 @@ pub(super) fn short_confirmation(
         }
         spec.changes.push(kit::confirm_line(
             "review-short-confirm-holds",
-            format!(
-                "{} would lose their last hold for speaker naming.",
-                count(recordings, "recording", "recordings")
-            ),
+            i18n::plural(PluralKey::ReviewHolds, recordings, cx),
         ));
         for (ix, (seconds, n)) in times.into_iter().enumerate() {
             let delay = if seconds % 60 == 0 {
-                count((seconds / 60) as u64, "minute", "minutes")
+                i18n::plural(PluralKey::FormatMinutes, (seconds / 60) as u64, cx)
             } else {
-                count(seconds as u64, "second", "seconds")
+                crate::ui::format::spoken_seconds_in(i18n::locale(cx), seconds as u64)
             };
             spec.changes.push(kit::confirm_line(
                 ("review-short-confirm-grace", ix),
-                format!(
-                    "{} could be deleted after {delay} from dismissal.",
-                    count(n, "recording", "recordings")
-                ),
+                i18n::fmt_plural(PluralKey::ReviewGrace, n, &[("delay", &delay)], cx),
             ));
         }
         spec.caveat = Some(kit::confirm_line(
             "review-short-confirm-audio",
-            "Restoring a voice cannot bring deleted audio back.",
+            i18n::t(Key::ReviewShortCaveat, cx),
         ));
     }
     spec

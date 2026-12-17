@@ -1801,21 +1801,33 @@ pub fn review_notice(meeting: &Meeting) -> Option<&[ReviewNote]> {
 /// who was named (`name`: `None` for a person since forgotten), where, and
 /// why it was not applied; then its accessible name.
 pub fn live_review_text(item: &LiveReviewItem, name: Option<&str>) -> (String, String) {
-    let who = name.unwrap_or("someone no longer in your people");
+    live_review_text_in(item, name, crate::i18n::Locale::EnUs)
+}
+
+pub(crate) fn live_review_text_in(
+    item: &LiveReviewItem,
+    name: Option<&str>,
+    locale: crate::i18n::Locale,
+) -> (String, String) {
+    use crate::i18n::{self, Key, PluralKey};
+    let who = name.unwrap_or(i18n::t_in(locale, Key::ReviewLiveUnknown));
     let span = format!("{}–{}", format_clock(item.from_s), format_clock(item.to_s));
     let why = match item.outcome {
-        LiveOutcome::Partial => "It covers only part of these lines.",
-        LiveOutcome::Conflicting => "You gave another name to the same lines.",
-        _ if !item.mapped => "The final transcript has no speech there.",
-        _ => "The final transcript has no matching line.",
+        LiveOutcome::Partial => i18n::t_in(locale, Key::ReviewPartial),
+        LiveOutcome::Conflicting => i18n::t_in(locale, Key::ReviewConflicting),
+        _ if !item.mapped => i18n::t_in(locale, Key::ReviewNoSpeech),
+        _ => i18n::t_in(locale, Key::ReviewNoLine),
     };
     let lines = match item.lines.len() {
         0 => String::new(),
-        n => format!(" · {}", crate::ui::format::count(n as u64, "line", "lines")),
+        n => format!(
+            " · {}",
+            i18n::plural_in(locale, PluralKey::ReviewLineCount, n as u64)
+        ),
     };
     (
         format!("{who} · {span}{lines}"),
-        format!("Check this name. {why}"),
+        i18n::fmt_in(locale, Key::ReviewLiveWhy, &[("why", why)]),
     )
 }
 
@@ -8619,7 +8631,10 @@ mod tests {
                         view.sample_playing(sid(1)),
                         view.sample_cursor.is_current(&key).then(|| {
                             let label = crate::views::speaker_review::sample_label;
-                            (label(ix, clips.len()), clips[ix].start)
+                            (
+                                label(ix, clips.len(), crate::i18n::Locale::EnUs),
+                                clips[ix].start,
+                            )
                         }),
                     )
                 })

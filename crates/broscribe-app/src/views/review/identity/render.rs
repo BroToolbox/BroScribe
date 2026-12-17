@@ -2,34 +2,46 @@ use super::*;
 
 impl ReviewView {
     pub(in crate::views::review) fn render_history_controls(&self, cx: &Context<Self>) -> Div {
-        let button_for = |redo: bool, id, label: &'static str, entry: Option<&HistoryEntry>| {
+        let button_for = |id, redo: bool, label: &'static str, entry: Option<&HistoryEntry>| {
             let target = self.replay_target(redo);
             let live = !redo && entry.is_none() && self.latest_live_naming.is_some();
             let enabled = self.saving.is_none()
                 && !self.identity.saving
                 && (self.identity.can_replay(redo) || live);
             let action = if live {
-                "Undo name given while recording".to_owned()
+                i18n::t(Key::ReviewUndoLive, cx).to_owned()
             } else {
                 entry.map_or_else(
                     || label.to_owned(),
-                    |entry| format!("{label} {}", entry.label),
+                    |entry| {
+                        let key = if redo {
+                            Key::MenuEditRedoNamed
+                        } else {
+                            Key::MenuEditUndoNamed
+                        };
+                        i18n::fmt(key, &[("step", i18n::t(entry.label, cx))], cx)
+                    },
                 )
             };
             let hint = if entry.is_some() || live {
                 action.clone()
             } else if redo {
-                "No decisions to redo".to_owned()
+                i18n::t(Key::ReviewNoRedo, cx).to_owned()
             } else {
-                "No decisions to undo".to_owned()
+                i18n::t(Key::ReviewNoUndo, cx).to_owned()
             };
-            button(id, label, enabled, cx, move |this: &mut Self, _, cx| {
+            button(id, "", enabled, cx, move |this: &mut Self, _, cx| {
                 if let Some(target) = &target {
                     this.replay_shown(redo, target, cx);
                 }
             })
             .small()
             .ghost()
+            .icon(if redo {
+                gpui::assets::IconName::Redo
+            } else {
+                gpui::assets::IconName::Undo
+            })
             .accessibility_label(action)
             .tooltip(hint)
         };
@@ -39,15 +51,15 @@ impl ReviewView {
             .items_center()
             .gap(kit::SPACE_2)
             .child(button_for(
-                false,
                 "review-identity-undo",
-                "Undo",
+                false,
+                i18n::t(Key::MenuEditUndo, cx),
                 self.identity.undo_edits.last(),
             ))
             .child(button_for(
-                true,
                 "review-identity-redo",
-                "Redo",
+                true,
+                i18n::t(Key::MenuEditRedo, cx),
                 self.identity.redo_edits.last(),
             ))
     }
@@ -67,7 +79,7 @@ impl ReviewView {
             .p(kit::SPACE_3)
             .child(kit::card_header(
                 "review-history-heading",
-                "Recent decisions",
+                i18n::t(Key::ReviewHistory, cx),
                 None,
                 [],
                 cx,
@@ -76,7 +88,7 @@ impl ReviewView {
                 crate::ui::text_line(
                     "review-history-note",
                     Role::Label,
-                    "This list clears when BroScribe quits.",
+                    i18n::t(Key::ReviewHistoryNote, cx),
                 )
                 .text_role(TextRole::Caption),
             )
@@ -84,11 +96,11 @@ impl ReviewView {
                 div()
                     .id("review-history-list")
                     .role(Role::List)
-                    .aria_label("Recent decisions")
+                    .aria_label(i18n::t(Key::ReviewHistory, cx))
                     .children(undone.chain(done).take(20).enumerate().map(
                         |(ix, (entry, undone))| {
                             let label = if undone {
-                                format!("Undone · {}", entry.outcome)
+                                i18n::fmt(Key::ReviewUndone, &[("outcome", &entry.outcome)], cx)
                             } else {
                                 entry.outcome.clone()
                             };
@@ -113,11 +125,15 @@ impl ReviewView {
         let snapshot = self.displayed_snapshot();
         let enabled = self.saving.is_none() && !self.identity.saving;
         let meetings = preview.selected_meeting_count();
-        let count = crate::ui::format::count(meetings as u64, "meeting", "meetings");
+        let count = i18n::plural(PluralKey::ReviewMeetings, meetings as u64, cx);
         let confirm = if preview.label.is_empty() {
-            format!("Link in {count}")
+            i18n::fmt(Key::ReviewLink, &[("count", &count)], cx)
         } else {
-            format!("Link {} in {count}", preview.label)
+            i18n::fmt(
+                Key::ReviewLinkName,
+                &[("name", &preview.label), ("count", &count)],
+                cx,
+            )
         };
         Some(
             crate::ui::kit::as_inset(div(), cx)
@@ -129,7 +145,7 @@ impl ReviewView {
                 .child(crate::ui::text_line(
                     "identify-preview-heading",
                     Role::Heading,
-                    "Confirm matching voices",
+                    i18n::t(Key::ReviewConfirmMatches, cx),
                 ))
                 .children(
                     preview
@@ -141,9 +157,9 @@ impl ReviewView {
                         .filter(|_| self.focus.is_none())
                         .map(|(ix, ((o, clip), chosen))| {
                             let allowed = preview.eligible(ix);
-                            let title = meeting_title(o.meeting_title.as_deref());
+                            let title = title_or_untitled(o.meeting_title.as_deref(), cx);
                             let meeting = o.meeting_id.clone();
-                            let label = format!("{} · {title}", speaker_name(o.speaker_id));
+                            let label = format!("{} · {title}", voice_name(o.speaker_id, cx));
                             div()
                                 .flex()
                                 .flex_wrap()
@@ -172,13 +188,13 @@ impl ReviewView {
                                     crate::ui::text_line(
                                         ("identify-rejected", ix),
                                         Role::Label,
-                                        "Person was rejected for this speaker",
+                                        i18n::t(Key::ReviewPersonRejected, cx),
                                     )
                                 }))
                                 .child(
                                     button(
                                         ("identify-meeting", ix),
-                                        "Open meeting",
+                                        i18n::t(Key::ReviewOpenMeeting, cx),
                                         enabled,
                                         cx,
                                         move |this: &mut Self, _, cx| {
@@ -193,8 +209,11 @@ impl ReviewView {
                                 .children(clip.clone().map(|clip| {
                                     self.identity_play(
                                         ("identify-sample", ix),
-                                        format!("identify/{}/{}", o.meeting_id, o.speaker_id)
-                                            .into(),
+                                        format!(
+                                            "{PREVIEW_SAMPLE_PREFIX}{}/{}",
+                                            o.meeting_id, o.speaker_id
+                                        )
+                                        .into(),
                                         clip,
                                         cx,
                                     )
@@ -224,7 +243,7 @@ impl ReviewView {
                         .child(
                             button(
                                 "identify-cancel",
-                                "Cancel",
+                                i18n::t(Key::CommonCancel, cx),
                                 enabled,
                                 cx,
                                 Self::cancel_identification,
@@ -240,27 +259,27 @@ impl ReviewView {
     pub(in crate::views::review) fn render_pending_merge(&self, cx: &Context<Self>) -> Option<Div> {
         let enabled = !self.identity.saving && self.saving.is_none();
         self.identity.snapshot.pending.clone().map(|pending| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(crate::ui::text_line(
-                        "resume-profile-merge-status",
-                        Role::Status,
-                        "A profile merge was interrupted. Finish it to continue naming voices and editing profiles.",
-                    ))
-                    .child(
-                        button(
-                            "resume-profile-merge",
-                            "Resume merge",
-                            enabled,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.write_identity(Write::ResumeMerge(pending.clone()), cx)
-                            },
-                        )
-                        .outline(),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(crate::ui::text_line(
+                    "resume-profile-merge-status",
+                    Role::Status,
+                    i18n::t(Key::ReviewInterrupted, cx),
+                ))
+                .child(
+                    button(
+                        "resume-profile-merge",
+                        i18n::t(Key::ReviewResumeMerge, cx),
+                        enabled,
+                        cx,
+                        move |this: &mut Self, _, cx| {
+                            this.write_identity(Write::ResumeMerge(pending.clone()), cx)
+                        },
                     )
+                    .outline(),
+                )
         })
     }
 
@@ -288,8 +307,8 @@ impl ReviewView {
             .py(kit::SPACE_2)
             .child(kit::card_header(
                 "review-duplicates-heading",
-                "Possible duplicates",
-                Some(self.identity.snapshot.duplicates.len()),
+                i18n::t(Key::ReviewDuplicates, cx),
+                Some(self.tab_count(ReviewTab::Duplicates)),
                 [],
                 cx,
             ))
@@ -301,12 +320,20 @@ impl ReviewView {
                     .map(|error| {
                         kit::retry_line(
                             "review-duplicates-error",
-                            failure_text("Couldn't compare people.", error, ""),
+                            failure_text(i18n::t(Key::ReviewCompareError, cx), error, ""),
                             cx,
                             |this: &mut Self, _, cx| this.reload(cx),
                         )
                     }),
             )
+            .when(self.identity.comparing, |card| {
+                card.child(kit::status_line(
+                    "review-comparing",
+                    StatusKind::Pending,
+                    i18n::t(Key::ReviewComparing, cx),
+                    cx,
+                ))
+            })
             .children(manual.map(|preview| self.render_profile_pair(0, preview, None, enabled, cx)))
             .on_key_down(cx.listener(|this, event, _, cx| {
                 let list = this.duplicate_list.clone();
@@ -371,7 +398,14 @@ impl ReviewView {
         let separate = pair.clone();
         let separate_revision = duplicate.revision.clone();
         let comparison = duplicate.clone();
-        let names = format!("{} and {}", duplicate.names[0], duplicate.names[1]);
+        let names = i18n::fmt(
+            Key::ReviewPair,
+            &[
+                ("first", &duplicate.names[0]),
+                ("second", &duplicate.names[1]),
+            ],
+            cx,
+        );
         let profile_name = |side: usize, person: &PersonId| {
             if duplicate.names[0].eq_ignore_ascii_case(&duplicate.names[1]) {
                 format!("{} · {person}", duplicate.names[side])
@@ -393,11 +427,18 @@ impl ReviewView {
                 names,
             ))
             .children(similarity.map(|(score, count)| {
-                let meetings = crate::ui::format::count(count as u64, "meeting", "meetings");
+                let meetings = i18n::plural(PluralKey::ReviewMeetings, count as u64, cx);
                 crate::ui::text_line(
                     ("duplicate-voice", ix),
                     Role::Label,
-                    format!("Voice similarity {score:.2} · {meetings}"),
+                    format!(
+                        "{} · {meetings}",
+                        i18n::fmt(
+                            Key::ReviewSimilarity,
+                            &[("score", &voice_score(score, cx))],
+                            cx
+                        )
+                    ),
                 )
                 .text_role(TextRole::Caption)
             }))
@@ -415,7 +456,7 @@ impl ReviewView {
                         });
                         let about = person.clone();
                         let select = person.clone();
-                        let playback = format!("duplicate/{}/{}/{}", pair.0, pair.1, side);
+
                         crate::ui::kit::as_inset(div(), cx)
                             .flex()
                             .flex_wrap()
@@ -441,12 +482,14 @@ impl ReviewView {
                                     },
                                 )
                                 .link()
+                                .tooltip(name.clone())
+                                .max_w_full()
                                 .small(),
                             )
                             .children(clip.map(|clip| {
                                 self.identity_play(
                                     ("duplicate-sample", at),
-                                    playback.into(),
+                                    format!("duplicate/{}/{}/{}", pair.0, pair.1, side).into(),
                                     clip,
                                     cx,
                                 )
@@ -454,9 +497,9 @@ impl ReviewView {
                             .children(chosen.map(|chosen| {
                                 let preview = duplicate.clone();
                                 let label = if chosen == person {
-                                    "Keep this profile ✓".into()
+                                    i18n::t(Key::ReviewKeepThis, cx).into()
                                 } else {
-                                    format!("Keep {name}")
+                                    i18n::fmt(Key::ReviewKeepName, &[("name", &name)], cx)
                                 };
                                 button(
                                     ("duplicate-keep", at),
@@ -472,6 +515,7 @@ impl ReviewView {
                                     },
                                 )
                                 .small()
+                                .max_w_full()
                                 .outline()
                             }))
                     }),
@@ -494,7 +538,7 @@ impl ReviewView {
                     el.child(
                         button(
                             ("duplicate-confirm", ix),
-                            "Merge profiles",
+                            i18n::t(Key::ReviewMerge, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
@@ -507,12 +551,13 @@ impl ReviewView {
                     .child(
                         button(
                             ("duplicate-cancel", ix),
-                            "Cancel review",
+                            i18n::t(Key::ReviewCancelMerge, cx),
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
+                                this.focus_selected_list(window, cx);
                                 if similarity.is_none() {
-                                    this.clear_identity_preview();
+                                    this.clear_identity_preview(cx);
                                 } else {
                                     this.identity.merge = None;
                                 }
@@ -526,7 +571,7 @@ impl ReviewView {
                     el.child(
                         button(
                             ("duplicate-review", ix),
-                            "Review merge…",
+                            i18n::t(Key::ReviewReviewMerge, cx),
                             enabled,
                             cx,
                             move |this: &mut Self, _, cx| {
@@ -542,10 +587,11 @@ impl ReviewView {
                     .children(similarity.map(|_| {
                         button(
                             ("duplicate-separate", ix),
-                            "Different people",
+                            i18n::t(Key::ReviewDifferent, cx),
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
+                                this.focus_selected_list(window, cx);
                                 this.write_identity(
                                     Write::Separate(separate.clone(), separate_revision.clone()),
                                     cx,
@@ -567,10 +613,10 @@ impl ReviewView {
         clip: Clip,
         cx: &Context<Self>,
     ) -> Div {
-        let label = if self.playback.is_playing(&key) {
-            "Stop sample"
+        let label = if self.playback.is_playing(&key) || self.playback.is_pending(&key) {
+            i18n::t(Key::ReviewStopSample, cx)
         } else {
-            "Play sample"
+            i18n::t(Key::ReviewPlay, cx)
         };
         let playing_key = key.clone();
         div()
@@ -596,10 +642,11 @@ impl ReviewView {
                 .small()
                 .outline(),
             )
-            .children(
-                self.playback
-                    .status_of(&key)
-                    .map(|status| div().child(status.to_owned())),
-            )
+            .children(crate::views::speaker_review::playback_status_line(
+                ("review-playback-status", id.1),
+                &key,
+                &self.playback,
+                cx,
+            ))
     }
 }

@@ -38,6 +38,165 @@ fn r21_neon_review_paints_one_primary_action(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn duplicate_review_and_undo_redo_work_across_tabs(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+    let (window, app, lib, seed, _dir) = open_review_with(cx, |lib, seed| {
+        for person in [&seed.ana, &seed.jose] {
+            fixtures::enroll(lib, person, &fixtures::voice(1.));
+        }
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(880.), px(800.)));
+    let check = |visual: &mut gpui::VisualTestContext, expected: ReviewTab, pairs: usize| {
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(tree.read(tree.find("tab-0")), ("Tab", "Identify (3)"));
+        assert_eq!(tree.read(tree.find("tab-1")), ("Tab", "Dismissed (0)"));
+        assert_eq!(
+            tree.read(tree.find("tab-2")).1,
+            format!("Possible duplicates ({pairs})")
+        );
+        assert_eq!(
+            tree.all("review-list").is_empty(),
+            expected != ReviewTab::Identify
+        );
+        assert_eq!(
+            tree.all("review-dismissed-list").is_empty(),
+            expected != ReviewTab::Dismissed
+        );
+        assert_eq!(
+            tree.all("review-duplicates-heading").is_empty(),
+            expected != ReviewTab::Duplicates
+        );
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(view.tab, expected);
+                assert_eq!(view.decision_count, 3 + pairs);
+            })
+            .unwrap();
+    };
+    check(&mut visual, ReviewTab::Identify, 1);
+    click(&mut visual, "tab-2", Role::Tab);
+    check(&mut visual, ReviewTab::Duplicates, 1);
+    click(&mut visual, "duplicate-review-1", Role::Button);
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.find("duplicate-confirm-1");
+    });
+    click(&mut visual, "duplicate-cancel-1", Role::Button);
+    click(&mut visual, "duplicate-separate-1", Role::Button);
+    check(&mut visual, ReviewTab::Duplicates, 0);
+    visual.update(|window, cx| {
+        crate::ui::a11y_tree::draw_and_read(window, cx).find("review-no-duplicates");
+    });
+    click(&mut visual, "tab-1", Role::Tab);
+    click(&mut visual, "review-identity-undo", Role::Button);
+    check(&mut visual, ReviewTab::Dismissed, 1);
+    click(&mut visual, "review-identity-redo", Role::Button);
+    check(&mut visual, ReviewTab::Dismissed, 0);
+    app.update(&mut visual, |state, cx| state.open_review(cx));
+    visual.run_until_parked();
+    check(&mut visual, ReviewTab::Identify, 0);
+
+    // The visible dismissal offer takes priority over the earlier separation.
+    for tab in ["tab-1", "tab-2"] {
+        visual.simulate_keystrokes("d");
+        visual.run_until_parked();
+        assert!(dismissed_at(&lib, &seed, 1));
+        click(&mut visual, tab, Role::Tab);
+        visual.simulate_keystrokes("secondary-z");
+        visual.run_until_parked();
+        assert!(!dismissed_at(&lib, &seed, 1));
+        check(&mut visual, ReviewTab::Identify, 0);
+    }
+
+    // The header explicitly replays identity history. Its status must not
+    // offer to undo the unrelated dismissal.
+    visual.simulate_keystrokes("d");
+    visual.run_until_parked();
+    click(&mut visual, "review-identity-undo", Role::Button);
+    assert!(dismissed_at(&lib, &seed, 1));
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert_eq!(tree.read(tree.find("tab-2")).1, "Possible duplicates (1)");
+    assert!(tree.all("review-undo").is_empty());
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn localized_review_keeps_the_same_tabs_and_score_at_both_widths(cx: &mut TestAppContext) {
+    let (window, _, _lib, seed, _dir) = open_review_with(cx, with_audio);
+    let key = playback_key(&(seed.meeting, sid(1)));
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    for (locale, title, score, spoken_score) in [
+        (
+            Locale::EnUs,
+            "Identify",
+            "voice 0.70",
+            "Voice similarity 0.70",
+        ),
+        (
+            Locale::PtBr,
+            "Identificar",
+            "voz 0,70",
+            "Semelhança de voz 0,70",
+        ),
+        (
+            Locale::FrFr,
+            "Identifier",
+            "voix 0,70",
+            "Similarité vocale 0,70",
+        ),
+    ] {
+        for width in [880., 1280.] {
+            visual.simulate_resize(gpui::size(px(width), px(800.)));
+            for size in [
+                broscribe_core::config::ReadingSize::Standard,
+                broscribe_core::config::ReadingSize::Largest,
+            ] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    crate::ui::apply_reading_size(size, cx);
+                    window.set_rem_size(cx.theme().font_size);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(tree.read(tree.find("tab-0")).1, format!("{title} (3)"));
+                    let spoken = tree.read(tree.find("review-voice-score-1")).1;
+                    assert_eq!(spoken, spoken_score);
+                    let previous = review_control_bounds(window, &format!("sample-previous-{key}"));
+                    let next = review_control_bounds(window, &format!("sample-next-{key}"));
+                    assert_eq!(previous.top(), next.top(), "{locale:?} {size:?} {width}");
+                    assert!(previous.right() < next.left() && next.right() <= px(width));
+                    let nodes = gpui::base::test_support::snapshots(window);
+                    let controls: Vec<_> = nodes
+                        .iter()
+                        .filter(|n| {
+                            n.role() == Some(Role::Tab)
+                                || n.label() == Some(i18n::t(Key::ReviewStart, cx))
+                        })
+                        .collect();
+                    assert_eq!(controls.len(), 4);
+                    for node in controls {
+                        assert!(
+                            node.bounds().left() >= px(0.) && node.bounds().right() <= px(width),
+                            "{locale:?} {size:?} {width}"
+                        );
+                    }
+                    assert!(
+                        gpui::base::test_support::texts(window)
+                            .iter()
+                            .any(|text| text.text().starts_with(score)),
+                        "{locale:?} {size:?}"
+                    );
+                });
+                let excerpt = visual.debug_bounds("review-excerpt-0").unwrap();
+                assert!(
+                    excerpt.size.width >= px(120.) && excerpt.right() <= px(width),
+                    "{locale:?} {size:?} {width} {excerpt:?}"
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn today_duplicate_request_reveals_the_section_after_loading(cx: &mut TestAppContext) {
     let (window, app, _lib, _synthetic, _dir) = open_review(cx);
     window
@@ -50,7 +209,7 @@ fn today_duplicate_request_reveals_the_section_after_loading(cx: &mut TestAppCon
     rendered(window, cx);
     window
         .update(cx, |view, _, cx| {
-            assert!(view.reveal_duplicates);
+            assert_eq!(view.tab, ReviewTab::Duplicates);
             let example = view.rows[0].clone();
             view.rows.extend((4..=12).map(|number| {
                 let mut row = example.clone();
@@ -84,17 +243,15 @@ fn today_duplicate_request_reveals_the_section_after_loading(cx: &mut TestAppCon
         .update(cx, |view, window, cx| {
             window.simulate_next_frame(cx);
             assert!(view.duplicates_focus.is_focused(window));
-            assert!(view.scroll.offset().y < px(0.));
-            assert!(!view.reveal_duplicates);
+            assert_eq!(view.tab, ReviewTab::Duplicates);
+            assert_eq!(view.scroll.offset().y, px(0.));
         })
         .unwrap();
 }
 
 #[cfg(test)]
 #[gpui::test]
-fn waiting_rows_keep_shortcuts_in_the_action_help_and_leave_start_as_primary(
-    cx: &mut TestAppContext,
-) {
+fn waiting_rows_keep_shortcuts_and_promote_the_selected_suggestion(cx: &mut TestAppContext) {
     use gpui::base::test_support::{snapshots, texts};
     let (window, _app, _lib, _synthetic, _dir) = open_review_with(cx, with_audio);
     window
@@ -110,18 +267,18 @@ fn waiting_rows_keep_shortcuts_in_the_action_help_and_leave_start_as_primary(
     cx.simulate_keystrokes(window.into(), "down");
     cx.update_window(window.into(), |_, window, cx| {
         let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-        assert!(tree.all("review-keyboard-help").is_empty());
+        tree.find("review-keyboard-help");
         assert_eq!(
             tree.read(tree.find("review-speaker-1")),
-            ("Label", "Voice 2")
+            ("Label", "José Pereira?")
         );
         assert_eq!(
             tree.read(tree.find("review-voice-disc-1")),
             ("Image", "Voice 2")
         );
         let open = tree.find("review-open-1");
-        assert_eq!(tree.read(open), ("Link", "Synthetic sync"));
-        assert_eq!(tree.nodes[open].description, "Open meeting");
+        assert_eq!(tree.read(open), ("Link", "Open meeting · Synthetic sync"));
+        assert_eq!(tree.nodes[open].description, "Synthetic sync");
         let row = &tree.nodes[tree.find("review-row-1")];
         assert!(
             row.name.starts_with("Voice 2 in “Synthetic sync”,"),
@@ -141,12 +298,12 @@ fn waiting_rows_keep_shortcuts_in_the_action_help_and_leave_start_as_primary(
             tree.read(tree.find("review-no-suggestion-0")),
             ("Label", "No suggestion")
         );
-        let confirm = tree.assert_button_label("review-accept-1", "Confirm");
+        let confirm = tree.assert_button_label("review-accept-1", "Accept José Pereira");
         assert_eq!(
             confirm.description,
             "Accept José Pereira as Voice 2 in “Synthetic sync”. BroScribe learns this voice from the speaker’s samples."
         );
-        tree.assert_button_label("review-reject-1", "Not this person");
+        tree.assert_button_label("review-reject-1", "Reject");
         assert_eq!(
             tree.assert_button_label("review-name-0", "Name…").name,
             "Name… Voice 1 in “Synthetic sync”"
@@ -184,7 +341,7 @@ fn waiting_rows_keep_shortcuts_in_the_action_help_and_leave_start_as_primary(
         ];
         let actions = ids.map(bounds);
         assert!(bounds("review-proposal-1").bottom() <= actions[0].top());
-        assert!(play_id.left() < actions[0].left());
+        assert!(play_id.bottom() <= actions[0].top());
         assert!(
             actions
                 .windows(2)
@@ -210,14 +367,14 @@ fn waiting_rows_keep_shortcuts_in_the_action_help_and_leave_start_as_primary(
         assert!(
             window.painted_quads().iter().any(|quad| {
                 quad.border_widths.bottom == px(1.).scale(scale)
-                    && quad.border_widths.top == px(0.).scale(scale)
+                    && quad.border_widths.top == px(1.).scale(scale)
                     && quad.bounds.size.width > (row_bounds.size.width * 2.).scale(scale)
             }),
-            "expected a hairline row separator"
+            "expected a bordered voice card"
         );
         assert_eq!(
             kit::painted_primary_actions(window, cx),
-            ["review-start-identifying"]
+            ["review-accept-1"]
         );
     })
     .unwrap();
@@ -779,7 +936,6 @@ fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
             samples: Vec::new(),
         })
         .collect();
-    view.dismissed_open = true;
     view.dismissed_selection = 5;
     view.live = (0..n)
         .map(|i| LiveReviewMeeting {
@@ -838,43 +994,48 @@ fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(cx: &mut Te
         cx.notify();
         required
     });
-    let required: Vec<&str> = required.iter().map(String::as_str).collect();
-    let (page, lists) = view.read_with(visual, |view, _| {
-        (
-            view.scroll.clone(),
-            [
-                view.short_list.clone(),
-                view.dismissed_list.clone(),
-                view.live_list.clone(),
-                view.coverage_list.clone(),
-            ],
-        )
-    });
-    for size in [ReadingSize::Standard, ReadingSize::Largest] {
-        crate::ui::kit::use_text_size(visual, size);
-        let mut forward = true;
-        let (page, lists) = (page.clone(), lists.clone());
-        crate::ui::kit::assert_tab_region_after(
-            visual,
-            &format!("Review lists at {size:?}"),
-            "review-rows",
-            &required,
-            move |visual| {
-                // The short and dismissed selections (row 5) out of view
-                // past the list's end; the live and coverage lists at the
-                // start for Tab and at the end for Shift+Tab.
-                for (ix, list) in lists.iter().enumerate() {
-                    assert!(list.item_count() >= 10, "list {ix} is virtual");
-                    show_list(visual, &page, list);
-                    let to_end = ix < 2 || !forward;
-                    crate::ui::kit::wheel_to_edge(visual, list, to_end);
-                    if ix < 2 {
-                        assert_eq!(list.item_is_above_viewport(5), Some(true));
+    for tab in [ReviewTab::Identify, ReviewTab::Dismissed] {
+        let (page, lists) = view.update(visual, |view, cx| {
+            view.select_tab(tab, cx);
+            let lists = if tab == ReviewTab::Dismissed {
+                vec![view.dismissed_list.clone()]
+            } else {
+                vec![
+                    view.short_list.clone(),
+                    view.live_list.clone(),
+                    view.coverage_list.clone(),
+                ]
+            };
+            (view.scroll.clone(), lists)
+        });
+        let required: Vec<_> = required
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| (*ix == 1) == (tab == ReviewTab::Dismissed))
+            .map(|(_, label)| label.as_str())
+            .collect();
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            kit::use_text_size(visual, size);
+            let mut forward = true;
+            let (page, lists) = (page.clone(), lists.clone());
+            kit::assert_tab_region_after(
+                visual,
+                &format!("Review {tab:?} at {size:?}"),
+                "review-rows",
+                &required,
+                move |visual| {
+                    for (ix, list) in lists.iter().enumerate() {
+                        assert!(list.item_count() >= 10, "list {ix} is virtual");
+                        show_list(visual, &page, list);
+                        kit::wheel_to_edge(visual, list, ix == 0 || !forward);
+                        if ix == 0 {
+                            assert_eq!(list.item_is_above_viewport(5), Some(true));
+                        }
                     }
-                }
-                forward = false;
-            },
-        );
+                    forward = false;
+                },
+            );
+        }
     }
 }
 
@@ -1028,6 +1189,7 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
     window
         .update(cx, |view, _, cx| {
             view.loading = false;
+            view.loaded = true;
             cx.notify();
         })
         .unwrap();
@@ -1085,7 +1247,7 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
                 .position(|node| *node == closed.find("review-activity"))
     );
     assert!(closed.parent(closed.find("review-list")).is_some());
-    assert!(closed.find("review-inbox-heading") < closed.find("review-conflicts-heading"));
+    assert!(closed.find("review-list") < closed.find("review-conflicts-heading"));
     assert!(closed.find("review-conflicts-heading") < closed.find("review-quality-heading"));
     assert_eq!(
         closed.read(closed.find("review-live-heading")),
@@ -1171,6 +1333,11 @@ fn waiting_keyboard_moves_active_descendant_by_pages_and_enters_name(cx: &mut Te
     }
     cx.simulate_keystrokes(window.into(), "enter");
     cx.run_until_parked();
+    let tree = rendered(window, cx);
+    assert_eq!(
+        tree.read(tree.find("review-naming-scope-0")).1,
+        crate::ui::naming_popover::all_lines("Voice 1")
+    );
     window
         .update(cx, |view, _, _| {
             assert_eq!(view.naming.as_ref().unwrap().key.1, sid(1));
@@ -1274,20 +1441,15 @@ fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestApp
     cx.simulate_keystrokes(window.into(), "d");
     cx.run_until_parked();
     let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-    window
-        .update(&mut visual, |view, window, cx| {
-            view.dismissed_toggle_focus.focus(window, cx);
-            view.scroll.scroll_to_bottom();
-            cx.notify();
-        })
-        .unwrap();
     crate::ui::kit::dialog_gate::draw(&mut visual);
     visual.update(|window, cx| {
+        window.blur(cx);
+        window.focus_next(cx);
+        window.draw(cx).clear(cx);
+    });
+    visual.simulate_keystrokes("right");
+    visual.update(|window, cx| {
         let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-        assert_eq!(
-            tree.read(tree.find("review-dismissed-toggle")),
-            ("Button", "Dismissed (1)")
-        );
         assert!(tree.all("review-dismissed-list").is_empty());
     });
     visual.simulate_keystrokes("enter");
@@ -1304,7 +1466,7 @@ fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestApp
     assert!(
         dismissed_nodes
             .iter()
-            .any(|ix| dismissed.read(*ix) == ("Link", "Synthetic sync"))
+            .any(|ix| dismissed.read(*ix) == ("Link", "Open meeting · Synthetic sync"))
     );
     assert!(
         dismissed
@@ -1323,6 +1485,22 @@ fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestApp
         app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
         PlayerState::Playing { .. }
     ));
+    click(&mut visual, "review-start-identifying", Role::Button);
+    assert!(!matches!(
+        app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
+        PlayerState::Playing { .. }
+    ));
+    // The first keystroke must play the new voice without another click.
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(
+        app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
+        PlayerState::Playing { position_s: 10.0 }
+    );
+    app.update(&mut visual, |state, cx| {
+        state.open_review_tab(ReviewTab::Dismissed, cx)
+    });
+    visual.run_until_parked();
     click(&mut visual, "review-restore-0", Role::Button);
     assert!(!dismissed_at(&lib, &synthetic, 1));
     visual.update(|window, cx| {
@@ -1408,7 +1586,7 @@ fn review_menus_share_visible_commands_and_keep_restore_fenced(cx: &mut TestAppC
     assert!(dismissed_at(&lib, &synthetic, 2));
     window
         .update(cx, |view, window, cx| {
-            view.set_dismissed_tab(true, cx);
+            view.select_tab(ReviewTab::Dismissed, cx);
             view.dismissed_focus.focus(window, cx);
         })
         .unwrap();
@@ -1427,7 +1605,8 @@ fn review_menus_share_visible_commands_and_keep_restore_fenced(cx: &mut TestAppC
         gpui::Modifiers::none(),
     );
     let names = items(&rendered(window, cx));
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.iter().any(|name| name == "Play sample"));
     assert!(names.iter().any(|name| name == "Restore"));
     assert!(names.iter().any(|name| name == "Open meeting"));
     // A menu surviving a refresh must keep the original fingerprint.
@@ -1535,6 +1714,27 @@ fn shell_review_link_and_edit_undo_keep_the_row_and_history(cx: &mut TestAppCont
         );
         assert_eq!(tree.read(tree.find("review-open-1")).0, "Link");
     });
+
+    // Back from the source meeting must restore the Dismissed list and
+    // selected speaker, even though the sidebar opens Identify by default.
+    visual.simulate_keystrokes("d");
+    visual.run_until_parked();
+    click(&mut visual, "tab-1", Role::Tab);
+    click(&mut visual, "review-open-0", Role::Link);
+    assert!(state.read_with(&visual, |state, _| state.route()
+        == &Route::meeting(synthetic.meeting.clone())));
+    visual.update(|window, cx| window.dispatch_action(Box::new(crate::menu::NavigateBack), cx));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.find("review-dismissed-list");
+        assert!(
+            tree.read(tree.find("review-dismissed-0"))
+                .1
+                .starts_with("Voice 2 ")
+        );
+        assert!(tree.all("review-list").is_empty());
+    });
 }
 
 #[gpui::test]
@@ -1641,6 +1841,10 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     visual.simulate_resize(gpui::size(1280.0.into(), 1200.0.into()));
     visual.run_until_parked();
 
+    click(&mut visual, "review-dismiss-0", Role::Button);
+    visual
+        .update(crate::ui::a11y_tree::draw_and_read)
+        .find("review-undo");
     let toggle_id = format!("identity-check-toggle/{}", s.ana);
     click(&mut visual, &toggle_id, Role::Button);
     visual.run_until_parked();
@@ -1660,6 +1864,8 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     let change_id = format!("identity-check/{m_outlier_1}/S1/change-closer");
     click(&mut visual, &change_id, Role::Button);
     visual.run_until_parked();
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert!(tree.all("review-undo").is_empty());
     assert_eq!(
         lib.load_meeting(&m_outlier_1)
             .unwrap()

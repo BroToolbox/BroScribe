@@ -15,10 +15,11 @@
 //! which check the meeting is done and idle and the speaker fence under the
 //! library lock. The view offers Undo for [`UNDO_WINDOW`] afterwards.
 
+use crate::i18n::{self, Key, Locale};
 use crate::ui::kit::{self, StatusKind, button};
 use std::time::Duration;
 
-use crate::ui::format::{format_clock, spoken_position};
+use crate::ui::format::{format_clock, spoken_position_in};
 use crate::ui::kit::Button;
 use broscribe_core::index::Index;
 use broscribe_core::ops::{self, DismissOutcome, SampleClip, SpeakerFence};
@@ -147,27 +148,37 @@ impl SampleCursor {
 }
 
 /// "Sample 2 of 5" (no position for a single clip).
-pub fn sample_position(ix: usize, len: usize) -> String {
+pub fn sample_position(ix: usize, len: usize, locale: Locale) -> String {
     if len <= 1 {
-        "Sample".to_owned()
+        i18n::t_in(locale, Key::ReviewSampleSingle).to_owned()
     } else {
-        format!("Sample {} of {len}", ix + 1)
+        sample_number_in(ix, len, locale)
     }
 }
 
 /// [`sample_position`] with "· longest" on the first clip of several.
-pub fn sample_label(ix: usize, len: usize) -> String {
+pub fn sample_label(ix: usize, len: usize, locale: Locale) -> String {
     if ix == 0 && len > 1 {
-        format!("{} · longest", sample_position(ix, len))
+        format!(
+            "{} · {}",
+            sample_position(ix, len, locale),
+            i18n::t_in(locale, Key::ReviewSampleLongest)
+        )
     } else {
-        sample_position(ix, len)
+        sample_position(ix, len, locale)
     }
 }
 
 /// The line shown under the row while `clip` is current:
 /// `Sample 2 of 5 · 1:05 Voice 3: text`.
-pub fn sample_line_text(ix: usize, len: usize, speaker: &str, clip: &SampleClip) -> String {
-    let position = sample_label(ix, len);
+pub fn sample_line_text(
+    ix: usize,
+    len: usize,
+    speaker: &str,
+    clip: &SampleClip,
+    locale: Locale,
+) -> String {
+    let position = sample_label(ix, len, locale);
     let time = format_clock(clip.start);
     match clip.text.trim() {
         "" => format!("{position} · {time} {speaker}"),
@@ -176,12 +187,23 @@ pub fn sample_line_text(ix: usize, len: usize, speaker: &str, clip: &SampleClip)
 }
 
 /// "Sample 2 of 5 of Voice 3: text", for assistive technology.
-pub fn sample_aria(ix: usize, len: usize, speaker: &str, clip: &SampleClip) -> String {
-    let position = sample_position(ix, len);
-    let time = spoken_position(clip.start);
+pub fn sample_aria(
+    ix: usize,
+    len: usize,
+    speaker: &str,
+    clip: &SampleClip,
+    locale: Locale,
+) -> String {
+    let position = sample_position(ix, len, locale);
+    let time = spoken_position_in(locale, clip.start);
+    let spoken = i18n::fmt_in(
+        locale,
+        Key::ReviewSampleDescription,
+        &[("sample", &position), ("speaker", speaker), ("time", &time)],
+    );
     match clip.text.trim() {
-        "" => format!("{position} of {speaker} at {time}"),
-        text => format!("{position} of {speaker} at {time}: {text}"),
+        "" => spoken,
+        text => format!("{spoken}: {text}"),
     }
 }
 
@@ -225,6 +247,20 @@ pub(crate) enum SamplePresentation {
     Player(gpui::Rems),
 }
 
+pub(crate) fn sample_number(index: usize, total: usize, cx: &gpui::App) -> String {
+    sample_number_in(index, total, i18n::locale(cx))
+}
+fn sample_number_in(index: usize, total: usize, locale: Locale) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::ReviewSample,
+        &[
+            ("i", &(index + 1).to_string()),
+            ("total", &total.to_string()),
+        ],
+    )
+}
+
 impl SampleControls<'_> {
     /// Play/Stop and stable Previous/Next buttons for speakers with multiple clips.
     pub fn buttons<V: 'static>(
@@ -244,7 +280,7 @@ impl SampleControls<'_> {
         div()
             .id(id)
             .role(Role::Group)
-            .aria_label(format!("Voice samples of {speaker}"))
+            .aria_label(i18n::fmt(Key::ReviewSamples, &[("label", speaker)], cx))
             .flex()
             .flex_wrap()
             .min_w_0()
@@ -258,7 +294,11 @@ impl SampleControls<'_> {
                     crate::ui::text_line(
                         format!("sample-position-{}", self.key),
                         Role::Status,
-                        format!("{} of {len}", ix + 1),
+                        i18n::fmt(
+                            Key::ReviewSampleAt,
+                            &[("i", &(ix + 1).to_string()), ("total", &len.to_string())],
+                            cx,
+                        ),
                     )
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground),
@@ -269,7 +309,7 @@ impl SampleControls<'_> {
                     crate::ui::text_line(
                         format!("sample-unavailable-{}", self.key),
                         Role::Label,
-                        "No recording to play",
+                        i18n::t(Key::ReviewNoAudio, cx),
                     )
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground),
@@ -293,9 +333,28 @@ impl SampleControls<'_> {
         let len = self.clips.len();
         let playing = playback.is_playing(self.key) || playback.is_pending(self.key);
         let reason = if self.playable {
-            format!("No clear stretch of speech to play for {speaker}")
+            i18n::fmt(Key::ReviewNoStretch, &[("speaker", speaker)], cx)
         } else {
-            "No recording to play".to_owned()
+            i18n::t(Key::ReviewNoAudio, cx).to_owned()
+        };
+        let play_description = |to: usize| {
+            let clip = &self.clips[to];
+            let label = i18n::fmt(
+                Key::ReviewPlayClip,
+                &[
+                    ("sample", &sample_number(to, len, cx)),
+                    ("speaker", speaker),
+                    (
+                        "time",
+                        &crate::ui::format::spoken_position_in(i18n::locale(cx), clip.start),
+                    ),
+                ],
+                cx,
+            );
+            match clip.text.trim() {
+                "" => label,
+                text => format!("{label}: {text}"),
+            }
         };
         let enabled = playing || (self.playable && len > 0);
         let ix = cursor.index(self.key, len);
@@ -320,18 +379,20 @@ impl SampleControls<'_> {
         let play = if enabled {
             let (text, description, icon) = if playing {
                 (
-                    "Stop",
-                    format!("Stop the voice sample of {speaker}"),
+                    i18n::t(Key::ReviewStop, cx),
+                    i18n::fmt(Key::ReviewStopHelp, &[("speaker", speaker)], cx),
                     crate::ui::icons::STOP,
                 )
             } else {
                 let description = match self.clips.get(ix) {
-                    Some(clip) if len > 1 => {
-                        format!("Play {}", sample_aria(ix, len, speaker, clip))
-                    }
-                    _ => format!("Play a voice sample of {speaker}"),
+                    Some(_) if len > 1 => play_description(ix),
+                    _ => i18n::fmt(Key::ReviewPlayHelp, &[("speaker", speaker)], cx),
                 };
-                ("Play sample", description, crate::ui::icons::PLAY)
+                (
+                    i18n::t(Key::ReviewPlay, cx),
+                    description,
+                    crate::ui::icons::PLAY,
+                )
             };
             decorate(
                 play_text(button(play_id, "", true, cx, on_play), text)
@@ -341,9 +402,9 @@ impl SampleControls<'_> {
                 description,
             )
         } else {
-            play_text(Button::new(play_id), "Play sample")
+            play_text(Button::new(play_id), i18n::t(Key::ReviewPlay, cx))
                 .icon(crate::ui::icons::PLAY)
-                .accessibility_label(format!("Play sample · {speaker}"))
+                .accessibility_label(format!("{} · {speaker}", i18n::t(Key::ReviewPlay, cx)))
                 .tooltip(reason.clone())
                 .small()
                 .ghost()
@@ -365,7 +426,7 @@ impl SampleControls<'_> {
         if len > 1 {
             let step_description = |to: usize| {
                 if enabled {
-                    format!("Play {}", sample_aria(to, len, speaker, &self.clips[to]))
+                    play_description(to)
                 } else {
                     reason.clone()
                 }
@@ -376,26 +437,32 @@ impl SampleControls<'_> {
                 decorate(
                     button(
                         format!("sample-previous-{}", self.key),
-                        nav_text("Previous"),
+                        nav_text(i18n::t(Key::ReviewSamplePrevious, cx)),
                         enabled,
                         cx,
                         move |this: &mut V, window, cx| back(this, false, window, cx),
                     )
                     .icon(gpui::assets::IconName::ChevronLeft)
-                    .accessibility_label(format!("Previous sample · {speaker}")),
+                    .accessibility_label(format!(
+                        "{} · {speaker}",
+                        i18n::t(Key::ShortcutsLabelPreviousSample, cx)
+                    )),
                     1,
                     step_description((ix + len - 1) % len),
                 ),
                 decorate(
                     button(
                         format!("sample-next-{}", self.key),
-                        nav_text("Next"),
+                        nav_text(i18n::t(Key::ReviewSampleNext, cx)),
                         enabled,
                         cx,
                         move |this: &mut V, window, cx| on_step(this, true, window, cx),
                     )
                     .icon(gpui::assets::IconName::ChevronRight)
-                    .accessibility_label(format!("Next sample · {speaker}")),
+                    .accessibility_label(format!(
+                        "{} · {speaker}",
+                        i18n::t(Key::ShortcutsLabelNextSample, cx)
+                    )),
                     2,
                     step_description((ix + 1) % len),
                 ),
@@ -407,15 +474,18 @@ impl SampleControls<'_> {
     /// Compact caption for the visible clip, including before the first play.
     /// The longer transcript excerpt from `line` can stay with the sample
     /// after playback begins.
-    pub(crate) fn clip_caption(&self, cursor: &SampleCursor) -> Option<String> {
+    pub(crate) fn clip_caption(&self, cursor: &SampleCursor, cx: &gpui::App) -> Option<String> {
         let len = self.clips.len();
         let ix = cursor.index(self.key, len);
         let clip = self.clips.get(ix)?;
-        Some(format!(
-            "Sample {} of {len} · {} · at {}",
-            ix + 1,
-            format_clock(clip.end - clip.start),
-            format_clock(clip.start),
+        Some(i18n::fmt(
+            Key::ReviewClipCaption,
+            &[
+                ("sample", &sample_number(ix, len, cx)),
+                ("duration", &format_clock(clip.end - clip.start)),
+                ("time", &format_clock(clip.start)),
+            ],
+            cx,
         ))
     }
 
@@ -426,13 +496,7 @@ impl SampleControls<'_> {
         playback: &SamplePlayback,
         cx: &gpui::App,
     ) -> Option<Stateful<Div>> {
-        let text = playback.status_of(self.key)?;
-        let (kind, words) = if text == LOADING {
-            (StatusKind::Pending, "Loading…")
-        } else {
-            (StatusKind::Failed, text)
-        };
-        Some(kit::status_line(id, kind, words.to_owned(), cx))
+        playback_status_line(id, self.key, playback, cx)
     }
 
     /// The text of the current clip, muted under the row, once this speaker's
@@ -443,7 +507,7 @@ impl SampleControls<'_> {
         cursor: &SampleCursor,
         cx: &Context<V>,
     ) -> Option<AnyElement> {
-        let (text, aria) = self.current_line(cursor)?;
+        let (text, aria) = self.current_line(cursor, i18n::locale(cx))?;
         Some(
             div()
                 .id(id)
@@ -457,7 +521,7 @@ impl SampleControls<'_> {
 
     /// The text [`Self::line`] shows and its accessible label, once this
     /// speaker's samples are current.
-    pub fn current_line(&self, cursor: &SampleCursor) -> Option<(String, String)> {
+    pub fn current_line(&self, cursor: &SampleCursor, locale: Locale) -> Option<(String, String)> {
         if !cursor.is_current(self.key) {
             return None;
         }
@@ -465,8 +529,8 @@ impl SampleControls<'_> {
         let ix = cursor.index(self.key, len);
         let clip = self.clips.get(ix)?;
         Some((
-            sample_line_text(ix, len, self.speaker, clip),
-            sample_aria(ix, len, self.speaker, clip),
+            sample_line_text(ix, len, self.speaker, clip, locale),
+            sample_aria(ix, len, self.speaker, clip, locale),
         ))
     }
 }
@@ -484,11 +548,11 @@ pub fn reference_voice_button<V: 'static>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> Button {
     let active = playback.is_playing(key) || playback.is_pending(key);
-    let label = format!("Play {name}'s voice");
+    let label = i18n::fmt(Key::ReviewReference, &[("name", name)], cx);
     kit::design_button(
         id,
         if active {
-            "Stop".to_owned()
+            i18n::t(Key::ReviewStop, cx).to_owned()
         } else {
             label.clone()
         },
@@ -501,9 +565,9 @@ pub fn reference_voice_button<V: 'static>(
         on_click,
     )
     .accessibility_label(if active {
-        format!("Stop {name}'s voice")
+        i18n::fmt(Key::ReviewStopReference, &[("name", name)], cx)
     } else {
-        format!("{label}, a saved sample of their known voice")
+        i18n::fmt(Key::ReviewReferenceDescription, &[("label", &label)], cx)
     })
 }
 
@@ -520,7 +584,12 @@ pub fn playback_status_line(
     } else {
         StatusKind::Failed
     };
-    Some(kit::status_line(id, kind, status.to_owned(), cx))
+    let words = if status == LOADING {
+        i18n::t(Key::ReviewSampleLoading, cx)
+    } else {
+        SamplePlayback::status_text(status, cx)
+    };
+    Some(kit::status_line(id, kind, words.to_owned(), cx))
 }
 
 // ---- "Can't tell" ----
@@ -719,16 +788,16 @@ mod tests {
 
     #[test]
     fn labels_name_the_position_and_the_line() {
-        assert_eq!(sample_label(0, 5), "Sample 1 of 5 · longest");
-        assert_eq!(sample_label(1, 5), "Sample 2 of 5");
-        assert_eq!(sample_label(0, 1), "Sample");
+        assert_eq!(sample_label(0, 5, Locale::EnUs), "Sample 1 of 5 · longest");
+        assert_eq!(sample_label(1, 5, Locale::EnUs), "Sample 2 of 5");
+        assert_eq!(sample_label(0, 1, Locale::EnUs), "Sample");
         let c = clip(65.0, " Shall we start? ");
         assert_eq!(
-            sample_line_text(1, 5, "Voice 3", &c),
+            sample_line_text(1, 5, "Voice 3", &c, Locale::EnUs),
             "Sample 2 of 5 · 1:05 Voice 3: Shall we start?"
         );
         assert_eq!(
-            sample_aria(1, 5, "Voice 3", &c),
+            sample_aria(1, 5, "Voice 3", &c, Locale::EnUs),
             "Sample 2 of 5 of Voice 3 at 1 minute 5 seconds: Shall we start?"
         );
     }

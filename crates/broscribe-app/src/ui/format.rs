@@ -117,28 +117,22 @@ pub(crate) fn voice_label(id: broscribe_core::SpeakerId) -> String {
     broscribe_core::render::voice_label(id.number())
 }
 
-pub(crate) fn identity_similarity_reason(below: usize, total: usize) -> String {
-    format!(
-        "Voice similarity was low against {below} of {}.",
-        count(total as u64, "reference recording", "reference recordings")
-    )
+/// Numeric part only. Callers supply the localized voice similarity label.
+pub(crate) fn voice_score_number_in(locale: Locale, score: f32) -> String {
+    let score = format!("{score:.2}");
+    match locale {
+        Locale::EnUs => score,
+        Locale::PtBr | Locale::FrFr => score.replace('.', ","),
+    }
 }
 
 pub(crate) fn closer_person_reason_in(name: &str, score: f32, cx: &gpui::App) -> String {
-    let score = format!("{score:.2}");
-    let score = match i18n::locale(cx) {
-        i18n::Locale::EnUs => score,
-        i18n::Locale::PtBr | i18n::Locale::FrFr => score.replace('.', ","),
-    };
+    let score = voice_score_number_in(i18n::locale(cx), score);
     i18n::fmt(
         Key::PeopleSectionCloser,
         &[("name", name), ("score", &score)],
         cx,
     )
-}
-
-pub(crate) fn closer_person_reason(name: &str, score: f32) -> String {
-    format!("Sounds closer to {name} · voice {score:.2}.")
 }
 
 /// Clock position: `m:ss` under one hour, `h:mm:ss` from one hour on (MTG-17).

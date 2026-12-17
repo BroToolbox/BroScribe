@@ -4390,7 +4390,7 @@ mod tests {
 
     #[test]
     fn review_rows_have_no_outer_bordered_frame() {
-        let source = include_str!("../views/review/render.rs");
+        let source = include_str!("../views/review/render/list.rs");
         let list = source
             .split_once("let list = div()")
             .unwrap()
@@ -4399,7 +4399,7 @@ mod tests {
             .unwrap()
             .0;
         assert!(!list.contains(".border_"));
-        assert!(source.contains("kit::selected_row("));
+        assert!(include_str!("../views/review/render/row.rs").contains("kit::selected_row("));
     }
 
     /// SYS-40: one `Label` node named "label: value" (its parts write none),

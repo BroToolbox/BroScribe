@@ -101,7 +101,7 @@ impl FocusMode {
     /// label), in queue order. A voice seen before that is gone was
     /// answered (with its intent, or by a recheck); one that is back (an
     /// undo) is no longer.
-    pub fn observe(&mut self, rows: &[(RowKey, String)]) {
+    pub fn observe(&mut self, rows: &[(RowKey, String)], locale: Locale) {
         let present: HashSet<&RowKey> = rows.iter().map(|(k, _)| k).collect();
         self.answers.retain(|answer| !present.contains(&answer.key));
         for (key, label) in rows {
@@ -117,7 +117,7 @@ impl FocusMode {
             let outcome = self
                 .intents
                 .remove(key)
-                .unwrap_or_else(|| "No longer in Review".to_owned());
+                .unwrap_or_else(|| i18n::t_in(locale, Key::ReviewNoLonger).to_owned());
             self.answers.push(Answer {
                 key: key.clone(),
                 voice: self.labels.get(key).cloned().unwrap_or_default(),
@@ -212,15 +212,17 @@ pub fn options(
     item: &ReviewItem,
     live_suggestion_lines: Option<usize>,
     closest: &[(PersonId, String, f32)],
+    locale: Locale,
 ) -> Vec<FocusOption> {
     let mut out = Vec::new();
     if let (Some(person), Some((kind, name, score))) = (accept_target(item), proposal(item)) {
-        let origin = live_suggestion_lines.map(crate::views::meeting::live_name_source);
+        let origin = live_suggestion_lines
+            .map(|n| i18n::plural_in(locale, PluralKey::ReviewNamedLive, n as u64));
         let score = score.filter(|_| origin.is_none());
         out.push(FocusOption {
             person: person.clone(),
             name: name.to_owned(),
-            why: origin.unwrap_or_else(|| kind.to_owned()),
+            why: origin.unwrap_or_else(|| i18n::t_in(locale, kind).to_owned()),
             score,
             suggested: true,
         });
@@ -235,7 +237,7 @@ pub fn options(
         out.push(FocusOption {
             person: person.clone(),
             name: name.clone(),
-            why: "Close voice".into(),
+            why: i18n::t_in(locale, Key::ReviewClose).into(),
             score: Some(*score),
             suggested: false,
         });
@@ -244,10 +246,16 @@ pub fn options(
 }
 
 /// "Who is Voice 2?", or "Is this Ana Example?" with a suggestion.
-pub fn question(item: &ReviewItem) -> String {
+pub fn question(item: &ReviewItem, locale: Locale) -> String {
     match proposal(item) {
-        Some((_, name, _)) if accept_target(item).is_some() => format!("Is this {name}?"),
-        _ => format!("Who is {}?", speaker_name(item.speaker_id)),
+        Some((_, name, _)) if accept_target(item).is_some() => {
+            i18n::fmt_in(locale, Key::ReviewIsName, &[("name", name)])
+        }
+        _ => i18n::fmt_in(
+            locale,
+            Key::ReviewWho,
+            &[("voice", &voice_name_in(item.speaker_id, locale))],
+        ),
     }
 }
 
@@ -325,11 +333,14 @@ impl ReviewView {
     /// Opens the focused mode on every waiting voice, or (`Some`) on the
     /// voices heard in one meeting.
     pub(crate) fn enter_focus(&mut self, scope: Option<MeetingId>, cx: &mut Context<Self>) {
+        // A dismissed or duplicate sample can be playing even when the
+        // first waiting row has the same index as the previous selection.
+        self.playback.stop(&self.state, cx);
         self.snapshot_generation += 1;
         self.end_naming(cx);
         self.staged_name = None;
-        self.clear_identity_preview();
-        self.show_dismissed = false;
+        self.clear_identity_preview(cx);
+        self.tab = ReviewTab::Identify;
         self.row_popup = None;
         self.message = None;
         self.focus = Some(FocusMode::new(scope));
@@ -359,7 +370,7 @@ impl ReviewView {
             self.waveform = Waveform::default();
             self.staged_name = None;
             self.end_naming(cx);
-            self.clear_identity_preview();
+            self.clear_identity_preview(cx);
             self.playback.stop(&self.state, cx);
             self.reveal_selection = true;
             cx.notify();
@@ -373,7 +384,7 @@ impl ReviewView {
     }
 
     /// The voices in scope: (index in the queue, key, label).
-    fn scoped_rows(&self) -> Vec<(usize, RowKey, String)> {
+    fn scoped_rows(&self, locale: Locale) -> Vec<(usize, RowKey, String)> {
         let Some(focus) = &self.focus else {
             return Vec::new();
         };
@@ -396,8 +407,11 @@ impl ReviewView {
                 let item = &row.entry.item;
                 let label = format!(
                     "{} · {}",
-                    speaker_name(item.speaker_id),
-                    meeting_title(item.meeting_title.as_deref())
+                    voice_name_in(item.speaker_id, locale),
+                    item.meeting_title
+                        .as_deref()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
                 );
                 (ix, row.key(), label)
             })
@@ -409,7 +423,7 @@ impl ReviewView {
             return Phase::Finished;
         };
         let rows: Vec<_> = self
-            .scoped_rows()
+            .scoped_rows(Locale::EnUs)
             .into_iter()
             .map(|(ix, key, _)| (ix, key))
             .collect();
@@ -423,12 +437,12 @@ impl ReviewView {
             return;
         }
         let rows: Vec<_> = self
-            .scoped_rows()
+            .scoped_rows(i18n::locale(cx))
             .into_iter()
             .map(|(_, key, label)| (key, label))
             .collect();
         if let Some(focus) = self.focus.as_mut() {
-            focus.observe(&rows);
+            focus.observe(&rows, i18n::locale(cx));
         }
         let current = self.focus_row().map(ReviewRow::key);
         let stale = (self.identity.identify.is_some()
@@ -446,7 +460,7 @@ impl ReviewView {
                 .is_some_and(|(key, _, _)| Some(key) != current.as_ref());
         if stale {
             self.staged_name = None;
-            self.clear_identity_preview();
+            self.clear_identity_preview(cx);
             self.clear_focus_selection();
             self.report_stale_selection(cx);
         }
@@ -488,14 +502,25 @@ impl ReviewView {
                     .collect()
             })
             .unwrap_or_default();
-        let mut options = options(&row.entry.item, row.entry.live_suggestion_lines, &closest);
+        let mut options = options(
+            &row.entry.item,
+            row.entry.live_suggestion_lines,
+            &closest,
+            i18n::locale(cx),
+        );
         let names: Vec<_> = options.iter().map(|option| option.name.clone()).collect();
         for (option, name) in options.iter_mut().zip(&names) {
             if names.iter().filter(|other| *other == name).count() > 1 {
                 option.name = naming
                     .and_then(|n| n.reference_labels.get(&option.person))
                     .cloned()
-                    .unwrap_or_else(|| format!("{name} (profile {})", option.person.short_hex()));
+                    .unwrap_or_else(|| {
+                        i18n::fmt(
+                            Key::ReviewProfile,
+                            &[("name", name), ("id", option.person.short_hex())],
+                            cx,
+                        )
+                    });
             }
         }
         options
@@ -715,13 +740,6 @@ impl ReviewView {
         }
     }
 
-    fn focus_link_label(&self, name: &str, row: &ReviewRow) -> String {
-        format!(
-            "Link {name} in {}",
-            meeting_title(row.entry.item.meeting_title.as_deref())
-        )
-    }
-
     pub(super) fn focus_named(
         &mut self,
         key: &RowKey,
@@ -771,8 +789,7 @@ impl ReviewView {
 
     fn report_stale_name(&mut self, cx: &mut Context<Self>) {
         self.message_kind = StatusKind::Attention;
-        self.message =
-            Some("This speaker changed. Review the latest voice before naming it.".into());
+        self.message = Some(i18n::t(Key::ReviewStaleName, cx).into());
         cx.notify();
     }
 
@@ -794,7 +811,7 @@ impl ReviewView {
                     && row.fence.as_ref() == Some(&staged.fence)
                     && row.speaker_revision().as_deref() == Some(staged.revision.as_str())
             }) {
-                let label = speaker_label(&row.entry.item);
+                let label = voice_label(&row.entry.item, cx);
                 self.run_with(
                     staged.key,
                     label,
@@ -848,11 +865,11 @@ impl ReviewView {
     }
 
     fn focus_skip(&mut self, cx: &mut Context<Self>) {
-        self.stop_focus_reference(cx);
+        self.playback.stop(&self.state, cx);
         self.snapshot_generation += 1;
         self.staged_name = None;
         self.clear_focus_selection();
-        self.clear_identity_preview();
+        self.clear_identity_preview(cx);
         self.identify_scroll.set_offset(gpui::Point::default());
         match self.focus_phase() {
             Phase::Voice(ix) => {
@@ -996,18 +1013,18 @@ mod tests {
     #[test]
     fn answered_voices_are_recorded_with_their_intent_and_undo_brings_them_back() {
         let mut focus = FocusMode::new(None);
-        focus.observe(&rows(&[1, 2, 3]));
+        focus.observe(&rows(&[1, 2, 3]), Locale::EnUs);
         assert_eq!(focus.progress(&rows(&[1, 2, 3])), (1, 3));
         focus.intend(&key(1), "Named Ana Example");
-        focus.observe(&rows(&[2, 3]));
+        focus.observe(&rows(&[2, 3]), Locale::EnUs);
         assert_eq!(focus.answers().len(), 1);
         assert_eq!(focus.answers()[0].outcome, "Named Ana Example");
         assert_eq!(focus.progress(&rows(&[2, 3])), (2, 3));
         // A recheck named speaker 3 on its own.
-        focus.observe(&rows(&[2]));
+        focus.observe(&rows(&[2]), Locale::EnUs);
         assert_eq!(focus.answers()[1].outcome, "No longer in Review");
         // Undo: speaker 1 waits again.
-        focus.observe(&rows(&[1, 2]));
+        focus.observe(&rows(&[1, 2]), Locale::EnUs);
         assert_eq!(focus.answers().len(), 1);
         assert_eq!(focus.progress(&rows(&[1, 2])), (2, 3));
     }
@@ -1015,7 +1032,7 @@ mod tests {
     #[test]
     fn skipping_moves_to_the_next_voice_then_the_finish_and_can_be_revisited() {
         let mut focus = FocusMode::new(None);
-        focus.observe(&rows(&[1, 2]));
+        focus.observe(&rows(&[1, 2]), Locale::EnUs);
         assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(0));
         focus.skip(&key(1));
         assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(1));
@@ -1049,22 +1066,22 @@ mod tests {
     fn the_suggestion_leads_the_options_and_nobody_appears_twice() {
         let ana = PersonId::random();
         let suggested = item(Assignment::Suggested, Some((&ana, "Ana Example")));
-        assert_eq!(question(&suggested), "Is this Ana Example?");
+        assert_eq!(question(&suggested, Locale::EnUs), "Is this Ana Example?");
         let closest = vec![
             (ana.clone(), "Ana Example".to_owned(), 0.81),
             (PersonId::random(), "Ben Sample".to_owned(), 0.6),
             (PersonId::random(), "Cleo Test".to_owned(), 0.5),
             (PersonId::random(), "Dan Mock".to_owned(), 0.4),
         ];
-        let options = options(&suggested, None, &closest);
+        let options = options(&suggested, None, &closest, Locale::EnUs);
         let names: Vec<_> = options.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Ana Example", "Ben Sample", "Cleo Test"]);
         assert!(options[0].suggested && !options[1].suggested);
         assert_eq!(options[0].why, "Suggested");
 
         let unnamed = item(Assignment::None, None);
-        assert_eq!(question(&unnamed), "Who is Voice 2?");
-        assert!(super::options(&unnamed, None, &[]).is_empty());
+        assert_eq!(question(&unnamed, Locale::EnUs), "Who is Voice 2?");
+        assert!(super::options(&unnamed, None, &[], Locale::EnUs).is_empty());
     }
 
     #[test]
@@ -1072,7 +1089,12 @@ mod tests {
         let ana = PersonId::random();
         let mut suggested = item(Assignment::Suggested, Some((&ana, "Ana Example")));
         suggested.suggested_score = Some(0.0);
-        let options = options(&suggested, Some(1), &[(ana, "Ana Example".into(), 0.91)]);
+        let options = options(
+            &suggested,
+            Some(1),
+            &[(ana, "Ana Example".into(), 0.91)],
+            Locale::EnUs,
+        );
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].why, crate::views::meeting::live_name_source(1));
         assert_eq!(options[0].score, None);
