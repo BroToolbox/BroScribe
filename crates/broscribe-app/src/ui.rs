@@ -150,7 +150,7 @@ struct ShellSnapshot {
     route: Route,
     meetings_count: Option<usize>,
     review_count: Option<usize>,
-    review_count_error: Option<String>,
+    review_count_error: Option<crate::state::ReviewFailure>,
     index_upgrade_progress: Option<Key>,
     worker_notice: Option<WorkerNotice>,
     setup_incomplete: bool,
@@ -163,7 +163,7 @@ impl ShellSnapshot {
             route: state.route().clone(),
             meetings_count: state.meetings_count(),
             review_count: state.review_count(),
-            review_count_error: state.review_count_error().map(str::to_owned),
+            review_count_error: state.review_count_error().cloned(),
             index_upgrade_progress: state.index_upgrade().progress_key(),
             worker_notice: WorkerNotice::from_worker_state(&state.jobs().worker),
             setup_progress: state
@@ -1454,7 +1454,7 @@ impl MainWindow {
                         window.set_window_title(&windows::title_for_in(
                             i18n::locale(cx),
                             self.host,
-                            &view.read(cx).window_title(),
+                            &view.read(cx).window_title(cx),
                         ));
                     }
                     self.meeting_subscriptions = Some([
@@ -1471,7 +1471,7 @@ impl MainWindow {
                             // its inline recording result before the next opens.
                             if !this.retry_confirmations.is_empty() {
                                 this.recording_confirmation_results
-                                    .push_back((view.window_title(), result.clone()));
+                                    .push_back((view.window_title(cx), result.clone()));
                                 cx.notify();
                             }
                         }),
@@ -1776,7 +1776,7 @@ impl MainWindow {
         }
         let route = self.last_route.as_ref().unwrap_or(&self.shown.route);
         let location = match &self.meeting {
-            Some((_, view)) => view.read(cx).window_title(),
+            Some((_, view)) => view.read(cx).window_title(cx),
             None => history_destination_in(route, locale).to_owned(),
         };
         windows::title_for_in(locale, self.host, &location)
@@ -2367,6 +2367,11 @@ impl MainWindow {
             };
             return render_settings_sidebar(props, window, cx).into_any_element();
         }
+        let review_error = self
+            .shown
+            .review_count_error
+            .as_ref()
+            .map(|error| error.words_in(i18n::locale(cx)));
         let props = SidebarProps {
             mode,
             overlay,
@@ -2375,7 +2380,7 @@ impl MainWindow {
             cursor: self.sidebar_cursor,
             meetings_count: self.shown.meetings_count,
             review_count: self.shown.review_count,
-            review_count_error: self.shown.review_count_error.as_deref(),
+            review_count_error: review_error.as_deref(),
             index_upgrade_progress: self.shown.index_upgrade_progress,
             setup_progress: self.shown.setup_progress,
             in_capture: self.recording_control.read(cx).in_capture(),
@@ -8462,7 +8467,9 @@ mod tests {
         visual.update(|_, cx| {
             main.update(cx, |main, cx| {
                 main.shown.index_upgrade_progress = None;
-                main.shown.review_count_error = Some("The index is unavailable".into());
+                main.shown.review_count_error = Some(crate::state::ReviewFailure::read(
+                    &broscribe_core::Error::Schema("The index is unavailable".into()),
+                ));
                 cx.notify();
             })
         });
@@ -13892,7 +13899,10 @@ mod tests {
         let job_file = finish_recheck(&lib, &request.job_id, Vec::new());
         // The Activity's line goes without a word; the tab says the end once.
         progress("done", Some("synthetic summary"), cx);
-        let finished = crate::learning::FINISHED;
+        let finished = crate::i18n::t_in(
+            crate::i18n::Locale::EnUs,
+            crate::i18n::Key::PeopleRecheckFinished,
+        );
         assert_eq!(
             draw(cx),
             [(finished.to_owned(), AnnouncementPriority::Medium)]
@@ -14237,7 +14247,11 @@ mod tests {
         assert_eq!(
             draw(cx),
             [(
-                crate::learning::FINISHED.to_owned(),
+                crate::i18n::t_in(
+                    crate::i18n::Locale::EnUs,
+                    crate::i18n::Key::PeopleRecheckFinished
+                )
+                .to_owned(),
                 AnnouncementPriority::Medium
             )]
         );

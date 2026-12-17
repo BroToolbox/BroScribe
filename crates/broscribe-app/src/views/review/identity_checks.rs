@@ -37,15 +37,20 @@ use gpui::{
 };
 
 use super::{
-    Context, Key, Locale, PersonChoice, PersonPicker, PersonPickerEvent, ReviewView, Route,
-    SharedString, VoiceTarget, button, core_user_text, div, failure_text, i18n, kit, playback_of,
+    Context, Key, Locale, PersonChoice, PersonLabel, PersonPicker, PersonPickerEvent, ReviewView,
+    Route, SharedString, VoiceTarget, button, div, i18n, kit, playback_of, review_failure_in,
     voice_in,
 };
 use crate::ui::{kit::StatusKind, subheading, text_line};
 use crate::views::meeting::{rename_confirmed_with_history, unconfirm_with_history};
 use crate::views::people::{Clip, clip_of};
 
-pub(super) type Snapshot = Option<std::result::Result<IdentityChecks, String>>;
+pub(super) type Snapshot = Option<Result<IdentityChecks>>;
+
+/// Only successfully loaded checks can own a playing comparison sample.
+pub(super) fn playable(snapshot: &Snapshot) -> Option<&IdentityChecks> {
+    snapshot.as_ref()?.as_ref().ok()
+}
 
 pub(super) struct CheckNamingSession {
     pub(super) decision: IdentityCheckDecision,
@@ -224,7 +229,10 @@ impl ReviewView {
                 .read(cx)
                 .candidates()
                 .find(|p| p.id == *id)
-                .map_or_else(|| id.to_string(), |p| p.name.clone()),
+                .map_or_else(
+                    || id.to_string(),
+                    |p| self.names.display(id, &p.name, i18n::locale(cx)).to_owned(),
+                ),
         };
         session.popover.dismiss(window, cx);
         self.check_naming = None;
@@ -316,7 +324,7 @@ impl ReviewView {
     fn run_identity_write(
         &mut self,
         pending_message: impl Into<String>,
-        fail_prefix: &'static str,
+        fail_prefix: Key,
         window: &mut Window,
         cx: &mut Context<Self>,
         work: impl FnOnce(Locale) -> Result<IdentityWriteOutcome> + Send + 'static,
@@ -354,7 +362,7 @@ impl ReviewView {
                         });
                     }
                     Err(e) => {
-                        this.message = Some(failure_text(fail_prefix, &core_user_text(&e), ""));
+                        this.message = Some(review_failure_in(i18n::locale(cx), fail_prefix, &e));
                         this.message_kind = StatusKind::Failed;
                     }
                 }
@@ -379,7 +387,7 @@ impl ReviewView {
         let model = config.profile.speaker_embedding.clone();
         self.run_identity_write(
             i18n::t(Key::ReviewSaveId, cx),
-            i18n::t(Key::ReviewCannotKeep, cx),
+            Key::ReviewCannotKeep,
             window,
             cx,
             move |locale| {
@@ -413,7 +421,7 @@ impl ReviewView {
         let model = config.profile.speaker_embedding.clone();
         self.run_identity_write(
             i18n::t(Key::ReviewSavingSample, cx),
-            i18n::t(Key::ReviewCannotKeepSample, cx),
+            Key::ReviewCannotKeepSample,
             window,
             cx,
             move |locale| {
@@ -448,7 +456,7 @@ impl ReviewView {
         let model = app.config().profile.speaker_embedding.clone();
         self.run_identity_write(
             i18n::t(Key::ReviewReopening, cx),
-            i18n::t(Key::ReviewCannotReopen, cx),
+            Key::ReviewCannotReopen,
             window,
             cx,
             move |locale| {
@@ -493,7 +501,7 @@ impl ReviewView {
         let model = app.config().profile.speaker_embedding.clone();
         self.run_identity_write(
             i18n::t(Key::ReviewReopening, cx),
-            i18n::t(Key::ReviewCannotReopen, cx),
+            Key::ReviewCannotReopen,
             window,
             cx,
             move |locale| {
@@ -525,7 +533,7 @@ impl ReviewView {
         &mut self,
         decision: IdentityCheckDecision,
         fence: SpeakerFence,
-        person_name: String,
+        person_name: PersonLabel,
         label: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -537,7 +545,7 @@ impl ReviewView {
         let cli = app.cli().clone();
         self.run_identity_write(
             i18n::t(Key::ReviewRemoving, cx),
-            i18n::t(Key::ReviewCannotRemove, cx),
+            Key::ReviewCannotRemove,
             window,
             cx,
             move |locale| {
@@ -557,8 +565,8 @@ impl ReviewView {
                         Key::ReviewNowSuggested,
                         &[
                             ("label", &label),
-                            ("person_name", &person_name),
-                            ("other", &other),
+                            ("person_name", person_name.text_in(locale)),
+                            ("other", other.text_in(locale)),
                         ],
                     ),
                     (Assignment::Auto, Some(other)) => i18n::fmt_in(
@@ -566,14 +574,17 @@ impl ReviewView {
                         Key::ReviewNowAuto,
                         &[
                             ("label", &label),
-                            ("person_name", &person_name),
-                            ("other", &other),
+                            ("person_name", person_name.text_in(locale)),
+                            ("other", other.text_in(locale)),
                         ],
                     ),
                     _ => i18n::fmt_in(
                         locale,
                         Key::ReviewToIdentify,
-                        &[("label", &label), ("person_name", &person_name)],
+                        &[
+                            ("label", &label),
+                            ("person_name", person_name.text_in(locale)),
+                        ],
                     ),
                 };
                 Ok(IdentityWriteOutcome {
@@ -605,7 +616,7 @@ impl ReviewView {
         let meeting_id = decision.meeting_id.clone();
         self.run_identity_write(
             i18n::fmt(Key::ReviewNamingAs, &[("picked_name", &picked_name)], cx),
-            i18n::t(Key::ReviewCannotChange, cx),
+            Key::ReviewCannotChange,
             window,
             cx,
             move |locale| {
@@ -621,7 +632,10 @@ impl ReviewView {
                 let status = i18n::fmt_in(
                     locale,
                     Key::ReviewNewName,
-                    &[("label", &label), ("person", &naming.person_name)],
+                    &[
+                        ("label", &label),
+                        ("person", naming.person_name.text_in(locale)),
+                    ],
                 );
                 Ok(IdentityWriteOutcome {
                     history_label: Key::ReviewIdentification,
@@ -639,7 +653,7 @@ impl ReviewView {
         &mut self,
         person_id: PersonId,
         sample_id: String,
-        person_name: String,
+        person_name: PersonLabel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -648,7 +662,7 @@ impl ReviewView {
         let model = app.config().profile.speaker_embedding.clone();
         self.run_identity_write(
             i18n::t(Key::ReviewRemovingSample, cx),
-            i18n::t(Key::ReviewCannotRemoveSample, cx),
+            Key::ReviewCannotRemoveSample,
             window,
             cx,
             move |locale| {
@@ -660,7 +674,7 @@ impl ReviewView {
                 let status = i18n::fmt_in(
                     locale,
                     Key::ReviewRemovedSample,
-                    &[("person_name", &person_name)],
+                    &[("person_name", person_name.text_in(locale))],
                 );
                 Ok(IdentityWriteOutcome {
                     history_label: Key::ReviewRemovedSampleLabel,

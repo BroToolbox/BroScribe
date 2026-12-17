@@ -12,12 +12,6 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::views::person_picker::{PersonPicker, VoiceTarget};
 use std::sync::Arc;
 
-pub(crate) fn all_lines(voice: &str) -> String {
-    format!("All of {voice}'s lines · BroScribe learns this voice")
-}
-
-pub(crate) const ONE_LINE: &str = "Only this line";
-
 pub(crate) const LIVE_SCOPE: &str = "Names this line now. After the meeting, BroScribe names this speaker and learns their voice when your names agree.";
 
 pub(crate) fn picker(

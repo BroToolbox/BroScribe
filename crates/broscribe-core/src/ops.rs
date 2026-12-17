@@ -83,8 +83,8 @@ pub use grouping::{
     mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
-    ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, identity_conflict_labels,
-    visible_identity_conflict, visible_review_notes,
+    ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, conflict_names,
+    identity_conflict_labels, visible_identity_conflict, visible_review_notes,
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,

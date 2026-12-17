@@ -270,7 +270,7 @@ impl TodayView {
             kit::status_line(
                 "today-review-status",
                 StatusKind::Failed,
-                message.clone(),
+                message.words_in(crate::i18n::locale(cx)),
                 cx,
             )
         })))

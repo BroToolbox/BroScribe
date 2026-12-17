@@ -52,14 +52,13 @@ impl ReviewView {
         at: usize,
         cx: &Context<Self>,
     ) -> Div {
-        let name = item
-            .person_id
-            .as_ref()
-            .and_then(|id| self.live_evidence.names.get(id))
-            .map(|name| {
-                name.as_deref()
-                    .unwrap_or_else(|| i18n::t(Key::ReviewLiveUnreadable, cx))
-            });
+        let name = item.person_id.as_ref().and_then(|id| {
+            let name = self.live_evidence.names.get(id)?;
+            Some(name.as_deref().map_or_else(
+                || i18n::t(Key::ReviewLiveUnreadable, cx),
+                |name| self.names.display(id, name, i18n::locale(cx)),
+            ))
+        });
         let (when, reason) =
             crate::views::meeting::live_review_text_in(item, name, i18n::locale(cx));
         let key: SharedString =

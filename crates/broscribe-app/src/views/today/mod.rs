@@ -396,7 +396,7 @@ pub(crate) struct TodayView {
     local_worker_job_running: bool,
     update: UpdateMenu,
     review_count: Option<usize>,
-    review_error: Option<String>,
+    review_error: Option<crate::state::ReviewFailure>,
     rows: Option<LibraryRows>,
     action_write: Option<Task<()>>,
     action_undo: Option<super::actions::data::Edit>,
@@ -701,7 +701,7 @@ impl TodayView {
         }
         let state = self.state.read(cx);
         let count = state.review_count();
-        let error = state.review_count_error().map(str::to_owned);
+        let error = state.review_count_error().cloned();
         let version = LibraryVersion {
             root: state.library().root().to_path_buf(),
             day: chrono::Local::now().date_naive(),

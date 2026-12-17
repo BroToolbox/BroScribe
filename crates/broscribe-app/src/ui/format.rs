@@ -104,8 +104,14 @@ pub(crate) fn spoken_length(seconds: f64) -> String {
     ))
 }
 
-pub(crate) fn voice_label(id: broscribe_core::SpeakerId) -> String {
-    broscribe_core::render::voice_label(id.number())
+/// Voice numbers identify a speaker within a meeting. Keep the digits stable
+/// across languages, just like the markers on the transcript and avatars.
+pub(crate) fn voice_number_in(locale: Locale, number: u32) -> String {
+    i18n::fmt_in(locale, Key::ReviewVoice, &[("number", &number.to_string())])
+}
+
+pub(crate) fn voice_label_in(locale: Locale, id: broscribe_core::SpeakerId) -> String {
+    voice_number_in(locale, id.number())
 }
 
 /// Numeric part only. Callers supply the localized voice similarity label.

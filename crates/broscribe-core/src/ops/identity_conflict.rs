@@ -137,7 +137,8 @@ pub(super) fn labels(names: &BTreeMap<PersonId, ConflictName>) -> BTreeMap<Perso
         .collect()
 }
 
-pub(super) fn conflict_names<'a>(
+/// The same disambiguators as [`identity_conflict_labels`], kept separate for localized displays.
+pub fn conflict_names<'a>(
     ids: impl IntoIterator<Item = &'a PersonId>,
     people: &PeopleLookup,
 ) -> BTreeMap<PersonId, ConflictName> {

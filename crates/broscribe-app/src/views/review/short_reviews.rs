@@ -95,7 +95,7 @@ impl ReviewView {
                 self.message_kind = StatusKind::Failed;
                 self.message = Some(failure_text(
                     i18n::t(Key::ReviewShortPreviewError, cx),
-                    &core_user_text(error),
+                    &review_cause_in(i18n::locale(cx), error),
                     i18n::t(Key::ReviewReload, cx),
                 ));
                 cx.notify();
@@ -197,10 +197,10 @@ impl ReviewView {
                     }
                     Err(error) => {
                         view.message_kind = StatusKind::Failed;
-                        view.message = Some(failure_text(
-                            i18n::t(Key::ReviewShortError, cx),
-                            &core_user_text(&error),
-                            "",
+                        view.message = Some(review_failure_in(
+                            i18n::locale(cx),
+                            Key::ReviewShortError,
+                            &error,
                         ));
                         view.reload(cx);
                     }

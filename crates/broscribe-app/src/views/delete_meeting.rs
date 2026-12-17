@@ -448,8 +448,7 @@ impl DeleteMeetingPrompt {
         let task = cx.background_executor().spawn(async move {
             let title = title_source
                 .and_then(|(library, id)| library.load_meeting(&id).ok())
-                .as_ref()
-                .map(super::meeting::shown_title);
+                .map(|meeting| meeting.title);
             (title, cli.run_blocking(&args, ChildKind::Command))
         });
         cx.spawn(async move |this, cx| {
@@ -478,7 +477,10 @@ impl DeleteMeetingPrompt {
                         .update(cx, |state, cx| state.refresh_activity(cx));
                 }
                 if let Some(title) = title {
-                    this.title = Some(title);
+                    this.title = Some(super::meeting::shown_title_in(
+                        i18n::locale(cx),
+                        title.as_deref(),
+                    ));
                 }
                 this.interrupted |= result.as_ref().is_ok_and(deletion_started);
                 let save_warning = save_failed.then(|| i18n::t(Key::DeleteManualSaveFailed, cx));
@@ -550,7 +552,9 @@ impl DeleteMeetingPrompt {
                         this.state.update(cx, |state, cx| {
                             state.meeting_deleted(
                                 this.meeting_id.clone(),
-                                this.title.as_deref().unwrap_or("Untitled meeting"),
+                                this.title
+                                    .as_deref()
+                                    .unwrap_or_else(|| i18n::t(Key::CommonUntitledMeeting, cx)),
                                 cleanup,
                                 left,
                                 save_warning,

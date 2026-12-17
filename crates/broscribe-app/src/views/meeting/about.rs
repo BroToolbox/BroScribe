@@ -1,6 +1,7 @@
 //! The saved meeting's About sections and their disclosure state.
 
 use super::*;
+use crate::i18n::PluralKey;
 use gpui::{Rems, SharedString, base::ElementExt as _, relative};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,16 +28,16 @@ impl Section {
         Self::Details,
     ];
 
-    pub(super) fn labels(self) -> (&'static str, &'static str) {
+    fn labels(self) -> (&'static str, Key) {
         match self {
-            Self::Summary => ("about-summary", "Summary"),
-            Self::Decisions => ("about-decisions", "Decisions"),
-            Self::Actions => ("about-actions", "Action items"),
-            Self::Topics => ("about-topics", "Topics"),
-            Self::Templates => ("about-templates", "Templates"),
-            Self::Speakers => ("about-speakers", "Who spoke"),
-            Self::Timeline => ("about-timeline", "Bookmarks and notes"),
-            Self::Details => ("about-details", "Details"),
+            Self::Summary => ("about-summary", Key::MeetingAboutSummary),
+            Self::Decisions => ("about-decisions", Key::ActionsDecisions),
+            Self::Actions => ("about-actions", Key::MeetingAboutActions),
+            Self::Topics => ("about-topics", Key::MeetingAboutTopics),
+            Self::Templates => ("about-templates", Key::SettingsTemplatesHeading),
+            Self::Speakers => ("about-speakers", Key::MeetingAboutSpeakers),
+            Self::Timeline => ("about-timeline", Key::MeetingAboutTimeline),
+            Self::Details => ("about-details", Key::FeedbackImportDetails),
         }
     }
 }
@@ -69,15 +70,15 @@ impl Expansion {
 }
 
 impl MeetingView {
-    pub(super) fn about_label(&self) -> &'static str {
+    pub(super) fn about_label(&self, cx: &App) -> &'static str {
         if self
             .data
             .as_ref()
             .is_some_and(|data| !data.meeting.import_kind.is_meeting())
         {
-            "About this audio"
+            i18n::t(Key::MeetingAboutAudio, cx)
         } else {
-            "About this meeting"
+            i18n::t(Key::MeetingAboutMeeting, cx)
         }
     }
 
@@ -168,7 +169,8 @@ impl MeetingView {
         };
         let view = cx.weak_entity();
         let sections = Section::ALL.into_iter().map(|section| {
-            let (id, title) = section.labels();
+            let (id, key) = section.labels();
+            let title = i18n::t(key, cx);
             let label: SharedString = if section == Section::Timeline && !self.timeline.is_empty() {
                 let notes = self
                     .timeline
@@ -177,12 +179,12 @@ impl MeetingView {
                     .count();
                 let bookmarks = self.timeline.len() - notes;
                 let counts = [
-                    (bookmarks, "bookmark", "bookmarks"),
-                    (notes, "note", "notes"),
+                    (bookmarks, PluralKey::MeetingAboutBookmarks),
+                    (notes, PluralKey::MeetingAboutNotes),
                 ]
                 .into_iter()
-                .filter(|(total, _, _)| *total > 0)
-                .map(|(total, one, many)| crate::ui::format::count(total as u64, one, many))
+                .filter(|(total, _)| *total > 0)
+                .map(|(total, key)| i18n::plural(key, total as u64, cx))
                 .collect::<Vec<_>>()
                 .join(" · ");
                 format!("{title} · {counts}").into()
@@ -229,10 +231,10 @@ impl MeetingView {
                         format!("{id}-empty"),
                         Role::Label,
                         match section {
-                            Section::Decisions => "No decisions saved.",
-                            Section::Actions => "No action items saved.",
-                            Section::Topics => "No topics saved.",
-                            Section::Timeline => "No bookmarks or notes saved.",
+                            Section::Decisions => i18n::t(Key::MeetingAboutNoDecisions, cx),
+                            Section::Actions => i18n::t(Key::MeetingAboutNoActions, cx),
+                            Section::Topics => i18n::t(Key::MeetingAboutNoTopics, cx),
+                            Section::Timeline => i18n::t(Key::MeetingAboutNoMarkers, cx),
                             _ => "",
                         },
                     )
@@ -298,7 +300,7 @@ impl MeetingView {
             .track_focus(&self.about_focus)
             .when(self.stacked, |card| card.w_full())
             .role(Role::Region)
-            .aria_label(self.about_label())
+            .aria_label(self.about_label(cx))
             .debug_selector(|| "meeting-about".into())
             .min_w_0()
             .when(!self.stacked, |card| {

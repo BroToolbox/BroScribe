@@ -55,18 +55,16 @@ impl ReviewView {
                 )
                 .small()
                 .outline()
-                .accessibility_label(undo.group.as_ref().map_or_else(
-                    || i18n::fmt(Key::ReviewUndoReturn, &[("voice", &undo.label)], cx),
-                    |group| {
-                        i18n::fmt(
-                            Key::ReviewUndoReturn,
-                            &[(
-                                "voice",
-                                &i18n::plural(PluralKey::ReviewVoices, group.len() as u64, cx),
-                            )],
-                            cx,
-                        )
-                    },
+                .accessibility_label(i18n::fmt(
+                    Key::ReviewUndoReturn,
+                    &[(
+                        "voice",
+                        &undo.group.as_ref().map_or_else(
+                            || voice_in(undo.key.1, undo.meeting_title.as_deref(), cx),
+                            |group| i18n::plural(PluralKey::ReviewVoices, group.len() as u64, cx),
+                        ),
+                    )],
+                    cx,
                 ))
                 .children(Kbd::binding_for_action_in(
                     &Undo,
@@ -406,15 +404,15 @@ impl Focusable for ReviewView {
 impl Render for ReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let upgrade = self.state.read(cx).index_upgrade();
-        let upgrade_status = match upgrade {
-            crate::state::IndexUpgrade::Failed(error) => Some(
-                kit::retry_line("review-index-upgrade", error.clone(), cx, |this, _, cx| {
+        let upgrade_status = match upgrade.failure_in(i18n::locale(cx)) {
+            Some(error) => Some(
+                kit::retry_line("review-index-upgrade", error, cx, |this, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.check_index_upgrade(cx));
                 })
                 .into_any_element(),
             ),
-            _ => upgrade.progress_key().map(|key| {
+            None => upgrade.progress_key().map(|key| {
                 let words = i18n::t(key, cx);
                 kit::status_line("review-index-upgrade", StatusKind::Pending, words, cx)
                     .into_any_element()

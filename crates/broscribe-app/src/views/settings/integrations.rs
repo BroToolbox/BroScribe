@@ -592,8 +592,16 @@ fn microsoft_account_name(account: &MicrosoftAccount) -> Option<String> {
 }
 
 /// The numbered label lets the existing People chooser distinguish accounts with identical names.
-pub(crate) fn microsoft_account_label(account: &MicrosoftAccount, index: usize) -> String {
-    let label = format!("Microsoft account {}", index + 1);
+pub(crate) fn microsoft_account_label(
+    account: &MicrosoftAccount,
+    index: usize,
+    locale: Locale,
+) -> String {
+    let label = i18n::fmt_in(
+        locale,
+        Key::PeopleStateMicrosoftAccount,
+        &[("number", &(index + 1).to_string())],
+    );
     match microsoft_account_name(account) {
         Some(name) => format!("{label} · {name}"),
         None => label,

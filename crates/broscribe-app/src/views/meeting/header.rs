@@ -165,11 +165,26 @@ impl MeetingView {
         }
     }
 
+    pub(super) fn load_error_in(&self, locale: Locale) -> Option<String> {
+        self.load_error.as_ref().map(|error| match error {
+            Error::NotFound(_) => i18n::t_in(locale, Key::MeetingFailureGone).to_owned(),
+            _ => failure_text(
+                i18n::t_in(locale, Key::MeetingFailureOpen),
+                &meeting_user_text_in(locale, error),
+                "",
+            ),
+        })
+    }
+
     pub(super) fn load_status(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (kind, role, text) = match &self.load_error {
-            Some(text) if self.meeting_not_found => (StatusKind::Info, Role::Status, text.as_str()),
-            Some(text) => (StatusKind::Failed, Role::Alert, text.as_str()),
-            None => (StatusKind::Pending, Role::Status, "Loading the meeting…"),
+        let (kind, role, text) = match self.load_error_in(i18n::locale(cx)) {
+            Some(text) if self.meeting_not_found => (StatusKind::Info, Role::Status, text),
+            Some(text) => (StatusKind::Failed, Role::Alert, text),
+            None => (
+                StatusKind::Pending,
+                Role::Status,
+                i18n::t(Key::MeetingHeaderLoading, cx).to_owned(),
+            ),
         };
         div()
             .p_4()
@@ -177,17 +192,14 @@ impl MeetingView {
             .flex_col()
             .gap_2()
             .child(
-                crate::ui::title("meeting-title", "Meeting").aria_level(if self.embedded {
-                    2
-                } else {
-                    1
-                }),
+                crate::ui::title("meeting-title", i18n::t(Key::NavMeeting, cx))
+                    .aria_level(if self.embedded { 2 } else { 1 }),
             )
             .child(kit::status_line_role(
                 "meeting-status",
                 kind,
                 role,
-                text.to_owned(),
+                text,
                 cx,
             ))
             .when(self.load_error.is_some(), |body| {
@@ -200,7 +212,7 @@ impl MeetingView {
                             row.child(
                                 button(
                                     "meeting-load-retry",
-                                    "Try again",
+                                    i18n::t(Key::CommonTryAgain, cx),
                                     true,
                                     cx,
                                     |this, window, cx| {
@@ -215,7 +227,7 @@ impl MeetingView {
                         .child(
                             button(
                                 "meeting-load-back",
-                                "Open meetings",
+                                i18n::t(Key::MeetingHeaderOpenMeetings, cx),
                                 true,
                                 cx,
                                 |this, _, cx| {
@@ -265,12 +277,12 @@ impl MeetingView {
                     .as_deref()
                     .and_then(crate::jobs::stored_error)
                     .map_or_else(
-                        || "The background job couldn't finish.".to_owned(),
-                        |error| meeting_user_text(&error),
+                        || i18n::t(Key::MeetingFailureJob, cx).to_owned(),
+                        |error| meeting_user_text_in(i18n::locale(cx), &error),
                     );
                 (
                     StatusKind::Failed,
-                    failure_text("Couldn't transcribe this meeting.", &cause, ""),
+                    failure_text(i18n::t(Key::MeetingFailureTranscribe, cx), &cause, ""),
                 )
             }
             (ProcessingStatus::Done, _, _) => return None,
@@ -303,7 +315,7 @@ impl MeetingView {
                     body.child(
                         button(
                             "processing-retry",
-                            "Try again",
+                            i18n::t(Key::CommonTryAgain, cx),
                             true,
                             cx,
                             Self::retry_transcription,
@@ -370,13 +382,13 @@ impl MeetingView {
                     Notice::Info("Transcription queued.".to_owned())
                 }
                 Ok(Err(error)) => Notice::Error(failure_text(
-                    "Couldn't queue transcription.",
-                    &error.user_text(),
+                    i18n::t(Key::MeetingFailureQueue, cx),
+                    &error.user_text_in(i18n::locale(cx)),
                     "",
                 )),
                 Err(error) => Notice::Error(failure_text(
-                    "Couldn't queue transcription.",
-                    &meeting_user_text(&error),
+                    i18n::t(Key::MeetingFailureQueue, cx),
+                    &meeting_user_text_in(i18n::locale(cx), &error),
                     "",
                 )),
             },
@@ -583,7 +595,7 @@ impl MeetingView {
         div()
             .id("meeting-header")
             .role(Role::Group)
-            .aria_label("Meeting details")
+            .aria_label(i18n::t(Key::MeetingHeaderDetails, cx))
             .flex()
             .flex_none()
             .flex_col()
@@ -623,61 +635,74 @@ impl MeetingView {
                                 div().flex_1().min_w_0().flex_basis(rems(12.)).child(
                                     Input::new(input)
                                         .text_role(TextRole::Title)
-                                        .aria_label("Meeting title"),
+                                        .aria_label(i18n::t(Key::MeetingHeaderTitle, cx)),
                                 ),
                             )
                             .child(
-                                button("rename-save", "Save", can_save, cx, Self::submit_rename)
-                                    .when_some(self.busy.as_ref(), |button, (_, reason)| {
-                                        button.tooltip(*reason)
-                                    })
-                                    .track_focus(&self.rename_save_focus)
-                                    .map(|button| kit::primary(button, !can_save, cx))
-                                    .small(),
+                                button(
+                                    "rename-save",
+                                    i18n::t(Key::ActionsSave, cx),
+                                    can_save,
+                                    cx,
+                                    Self::submit_rename,
+                                )
+                                .when_some(self.busy.as_ref(), |button, (_, reason)| {
+                                    button.tooltip(*reason)
+                                })
+                                .track_focus(&self.rename_save_focus)
+                                .map(|button| kit::primary(button, !can_save, cx))
+                                .small(),
                             )
                             .child(
-                                button("rename-cancel", "Cancel", true, cx, Self::cancel_rename)
-                                    .outline()
-                                    .small(),
+                                button(
+                                    "rename-cancel",
+                                    i18n::t(Key::CommonCancel, cx),
+                                    true,
+                                    cx,
+                                    Self::cancel_rename,
+                                )
+                                .outline()
+                                .small(),
                             ),
                         // A focusable title: a reveal target like any control,
                         // ringed (never filled) while it holds keyboard focus.
                         None => {
                             row.child(crate::ui::kit::focus_target(crate::ui::kit::focus_ring(
                                 &self.title_focus,
-                                crate::ui::title("meeting-title", shown_title(meeting))
-                                    .aria_level(if self.embedded { 2 } else { 1 })
-                                    // Enter or F2 on the focused title renames
-                                    // the meeting; the handle makes it a stop.
-                                    .track_focus(&self.title_focus.clone().tab_stop(true))
-                                    .aria_description("Press Enter to rename this meeting.")
-                                    .on_key_down(cx.listener(
-                                        |this, event: &KeyDownEvent, window, cx| {
-                                            if matches!(
-                                                event.keystroke.key.as_str(),
-                                                "enter" | "f2"
-                                            ) && !event.keystroke.modifiers.modified()
-                                            {
-                                                this.start_rename(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
+                                crate::ui::title(
+                                    "meeting-title",
+                                    shown_title_in(locale, meeting.title.as_deref()),
+                                )
+                                .aria_level(if self.embedded { 2 } else { 1 })
+                                // Enter or F2 on the focused title renames
+                                // the meeting; the handle makes it a stop.
+                                .track_focus(&self.title_focus.clone().tab_stop(true))
+                                .aria_description(i18n::t(Key::MeetingHeaderRenameHelp, cx))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "f2")
+                                            && !event.keystroke.modifiers.modified()
+                                        {
                                             this.start_rename(window, cx);
                                             cx.stop_propagation();
-                                        }),
-                                    )
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex_basis(rems(12.))
-                                    .map(|title| {
-                                        #[cfg(test)]
-                                        let title = gpui::base::TestSupportExt::test_support(title);
-                                        title
+                                        }
+                                    },
+                                ))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.start_rename(window, cx);
+                                        cx.stop_propagation();
                                     }),
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .flex_basis(rems(12.))
+                                .map(|title| {
+                                    #[cfg(test)]
+                                    let title = gpui::base::TestSupportExt::test_support(title);
+                                    title
+                                }),
                             )))
                         }
                     })
@@ -685,12 +710,22 @@ impl MeetingView {
                     .child(self.new_action(meeting, cx))
                     .when(!narrow, |row| {
                         row.child(
-                            button("export-open", "Export…", true, cx, Self::present_export)
-                                .outline()
-                                .small()
-                                .icon(IconName::Download)
-                                .track_focus(&self.export_focus)
-                                .tooltip_with_action("Export meeting", &ExportMeeting, None),
+                            button(
+                                "export-open",
+                                i18n::t(Key::ImportExport, cx),
+                                true,
+                                cx,
+                                Self::present_export,
+                            )
+                            .outline()
+                            .small()
+                            .icon(IconName::Download)
+                            .track_focus(&self.export_focus)
+                            .tooltip_with_action(
+                                i18n::t(Key::ShortcutsLabelExportMeeting, cx),
+                                &ExportMeeting,
+                                None,
+                            ),
                         )
                     })
                     .child(self.recording_retention_on_more(
@@ -733,7 +768,7 @@ impl MeetingView {
                     header.child(kit::status_line(
                         "meeting-copy-status",
                         StatusKind::Done,
-                        "Transcript copied.",
+                        i18n::t(Key::MeetingHeaderCopied, cx),
                         cx,
                     ))
                 },
@@ -760,19 +795,22 @@ impl MeetingView {
                         div().flex().flex_wrap().gap(kit::SPACE_2).children(
                             [
                                 (
-                                    "Previous",
+                                    Key::MeetingHeaderPrevious,
+                                    Key::ShortcutsLabelPreviousMeeting,
                                     "previous-meeting",
                                     IconName::ChevronLeft,
                                     &data.neighbours[0],
                                 ),
                                 (
-                                    "Next",
+                                    Key::MeetingHeaderNext,
+                                    Key::ShortcutsLabelNextMeeting,
                                     "next-meeting",
                                     IconName::ChevronRight,
                                     &data.neighbours[1],
                                 ),
                             ]
-                            .map(|(label, id, icon, target)| {
+                            .map(|(key, spoken, id, icon, target)| {
+                                let label = i18n::t(key, cx);
                                 let target = target.clone();
                                 button(id, label, target.is_some(), cx, move |this, _, cx| {
                                     if let Some(id) = target.clone() {
@@ -783,7 +821,7 @@ impl MeetingView {
                                 .small()
                                 .ghost()
                                 .icon(icon)
-                                .accessibility_label(format!("{label} meeting"))
+                                .accessibility_label(i18n::t(spoken, cx))
                             }),
                         ),
                     ),
@@ -819,7 +857,7 @@ impl MeetingView {
                     text_line(
                         "audio-deleted-note",
                         Role::Note,
-                        "The transcript and speakers remain.",
+                        i18n::t(Key::MeetingHeaderRemaining, cx),
                     )
                     .text_role(TextRole::Caption)
                     .text_color(theme.muted_foreground),
@@ -858,7 +896,7 @@ impl MeetingView {
                     let opener = self.voice_chip_focus.get(&speaker)?;
                     let identity = match &row.proposal {
                         Some(proposal) => kit::AvatarIdentity::Suggested {
-                            name: &proposal.name,
+                            name: proposal.name_in(i18n::locale(cx)),
                         },
                         None => kit::AvatarIdentity::Voice {
                             number: speaker.number(),
@@ -894,7 +932,7 @@ impl MeetingView {
         div()
             .id("participants")
             .role(Role::List)
-            .aria_label("Meeting participants")
+            .aria_label(i18n::t(Key::MeetingHeaderParticipants, cx))
             .set_size(count)
             .flex()
             .flex_wrap()
@@ -913,16 +951,42 @@ impl MeetingView {
                         div()
                             .id(("participant-row", ix))
                             .role(Role::ListItem)
-                            .aria_label(format!("Participant {}", ix + 1))
+                            .aria_label(i18n::fmt(
+                                Key::MeetingHeaderParticipant,
+                                &[(
+                                    "number",
+                                    &crate::ui::format::integer_in(i18n::locale(cx), ix + 1),
+                                )],
+                                cx,
+                            ))
                             .in_set(ix, count)
                             .child(if let Some(person) = &participant.person {
                                 let target = person.clone();
                                 let focus = &self.participant_focus[person];
-                                if let Some(person) = data.people.get(person) {
+                                let profile = data.people.get(person);
+                                let unnamed_self =
+                                    profile.is_some_and(|p| p.is_self && p.name.trim().is_empty());
+                                let name = if unnamed_self {
+                                    person_name_in(i18n::locale(cx), &data.people, person)
+                                        .unwrap_or(&participant.name)
+                                } else {
+                                    &participant.name
+                                };
+                                let open =
+                                    i18n::fmt(Key::MeetingHeaderOpenPerson, &[("name", name)], cx);
+                                if let Some(person) = profile {
+                                    let identity = if unnamed_self {
+                                        kit::AvatarIdentity::Me
+                                    } else {
+                                        kit::AvatarIdentity::Person {
+                                            name,
+                                            hue: person.hue(),
+                                        }
+                                    };
                                     kit::person_chip_button(
                                         ("participant", ix),
-                                        kit::AvatarIdentity::from(person),
-                                        format!("Open {} in People", participant.name),
+                                        identity,
+                                        open,
                                         focus,
                                         cx,
                                         move |this, _, cx| {
@@ -935,7 +999,7 @@ impl MeetingView {
                                 } else {
                                     button(
                                         ("participant", ix),
-                                        participant.name.clone(),
+                                        name.to_owned(),
                                         true,
                                         cx,
                                         move |this, _, cx| {
@@ -947,10 +1011,7 @@ impl MeetingView {
                                     .ghost()
                                     .xsmall()
                                     .track_focus(focus)
-                                    .accessibility_label(format!(
-                                        "Open {} in People",
-                                        participant.name
-                                    ))
+                                    .accessibility_label(open)
                                     .into_any_element()
                                 }
                             } else {
@@ -966,13 +1027,24 @@ impl MeetingView {
                 let remaining = count - cap;
                 let (label, spoken) = if self.participants_expanded {
                     (
-                        "Show fewer".to_owned(),
-                        "Show fewer participants".to_owned(),
+                        i18n::t(Key::MeetingHeaderFewer, cx).to_owned(),
+                        i18n::t(Key::MeetingHeaderFewerParticipants, cx).to_owned(),
                     )
                 } else {
                     (
-                        format!("+{remaining} more"),
-                        format!("Show {remaining} more participants"),
+                        i18n::fmt(
+                            Key::MeetingHeaderMore,
+                            &[(
+                                "count",
+                                &crate::ui::format::integer_in(i18n::locale(cx), remaining),
+                            )],
+                            cx,
+                        ),
+                        i18n::plural(
+                            i18n::PluralKey::MeetingHeaderMoreParticipants,
+                            remaining as u64,
+                            cx,
+                        ),
                     )
                 };
                 row.child(
@@ -991,7 +1063,7 @@ impl MeetingView {
         div()
             .id("tags")
             .role(Role::Group)
-            .aria_label("Meeting tags")
+            .aria_label(i18n::t(Key::ShortcutsGroupMeetingTags, cx))
             .flex()
             .flex_wrap()
             .items_center()
@@ -1009,8 +1081,12 @@ impl MeetingView {
                             .ghost()
                             .xsmall()
                             .icon(crate::ui::icons::DISMISS)
-                            .accessibility_label(format!("Remove tag {tag}"))
-                            .tooltip("Remove tag")
+                            .accessibility_label(i18n::fmt(
+                                Key::MeetingHeaderRemoveNamedTag,
+                                &[("tag", &tag)],
+                                cx,
+                            ))
+                            .tooltip(i18n::t(Key::MeetingHeaderRemoveTag, cx))
                             .track_focus(&self.tag_focus[&tag])
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_tag(click_tag.clone(), window, cx)
@@ -1023,10 +1099,14 @@ impl MeetingView {
                             ));
                         kit::tag_chip(tag.clone(), cx)
                             .id(("tag", ix))
-                            .spoken(Role::Label, format!("Tag: {tag}"))
+                            .spoken(
+                                Role::Label,
+                                i18n::fmt(Key::MeetingHeaderTagLabel, &[("tag", &tag)], cx),
+                            )
                             .when(suggestion, |chip| {
                                 chip.tooltip(|window, cx| {
-                                    Tooltip::new("Suggested by the summary").build(window, cx)
+                                    Tooltip::new(i18n::t(Key::MeetingHeaderSuggested, cx))
+                                        .build(window, cx)
                                 })
                             })
                             .child(remove)
@@ -1063,7 +1143,7 @@ impl MeetingView {
                         kit::focus_target(
                             gpui::base::Select::new("meeting-tag-combobox")
                                 .open(!suggestions.is_empty())
-                                .accessibility_label("Add tag")
+                                .accessibility_label(i18n::t(Key::MeetingHeaderAddTag, cx))
                                 .content_focus_handle(&self.tag_input.read(cx).focus_handle(cx))
                                 .on_dismiss({
                                     let view = cx.weak_entity();
@@ -1074,13 +1154,19 @@ impl MeetingView {
                                 })
                                 .flex()
                                 .flex_col()
-                                .child(Input::new(&self.tag_input).aria_label("Tag"))
+                                .child(
+                                    Input::new(&self.tag_input)
+                                        .aria_label(i18n::t(Key::MeetingHeaderTag, cx)),
+                                )
                                 .when(!suggestions.is_empty(), |field| {
                                     field.child(
                                         div()
                                             .id("meeting-tag-suggestions")
                                             .role(Role::ListBox)
-                                            .aria_label("Suggested tags")
+                                            .aria_label(i18n::t(
+                                                Key::MeetingHeaderSuggestedTags,
+                                                cx,
+                                            ))
                                             .set_size(count)
                                             .flex()
                                             .flex_col()
@@ -1111,12 +1197,18 @@ impl MeetingView {
                     )
                     .into_any_element()
             } else {
-                button("meeting-add-tag", "Add tag", true, cx, Self::open_tag)
-                    .ghost()
-                    .xsmall()
-                    .track_focus(&self.add_tag_focus)
-                    .icon(IconName::TagPlus)
-                    .into_any_element()
+                button(
+                    "meeting-add-tag",
+                    i18n::t(Key::MeetingHeaderAddTag, cx),
+                    true,
+                    cx,
+                    Self::open_tag,
+                )
+                .ghost()
+                .xsmall()
+                .track_focus(&self.add_tag_focus)
+                .icon(IconName::TagPlus)
+                .into_any_element()
             })
             .children(self.edit_line(&EditTarget::Tags, "meeting-tags-status", cx))
     }
@@ -1128,11 +1220,12 @@ impl MeetingView {
     ) -> Option<AnyElement> {
         if let AudioSource::Missing { path } = &data.audio {
             let text = path.as_ref().map_or_else(
-                || "Recording missing.".to_owned(),
+                || i18n::t(Key::MeetingVoiceAudioMissing, cx).to_owned(),
                 |path| {
-                    format!(
-                        "Recording missing. BroScribe expects it at {}.",
-                        display_path(path)
+                    i18n::fmt(
+                        Key::MeetingFailureMissingAt,
+                        &[("path", &display_path(path))],
+                        cx,
                     )
                 },
             );
@@ -1166,7 +1259,7 @@ impl MeetingView {
                     .child(
                         button(
                             "recording-check-again",
-                            "Check again",
+                            i18n::t(Key::MeetingFailureCheckAgain, cx),
                             true,
                             cx,
                             |this, window, cx| this.reload(window, cx),
@@ -1179,10 +1272,11 @@ impl MeetingView {
         if !matches!(data.audio, AudioSource::Available { .. }) {
             return None;
         }
+        let locale = i18n::locale(cx);
         if let Some(cause) = &self.playback.cache_failed {
             let text = failure_text(
-                "Couldn't prepare this recording for playback.",
-                &sentence(cause),
+                i18n::t(Key::MeetingFailurePrepare, cx),
+                &cause.text_in(locale),
                 "",
             );
             return Some(
@@ -1200,7 +1294,7 @@ impl MeetingView {
                     .child(
                         button(
                             "audio-cache-retry",
-                            "Try again",
+                            i18n::t(Key::CommonTryAgain, cx),
                             true,
                             cx,
                             |this, window, cx| {
@@ -1221,13 +1315,13 @@ impl MeetingView {
                 .child(kit::status_line(
                     "audio-error",
                     StatusKind::Failed,
-                    playback_failure(&sentence(cause)),
+                    playback_failure_in(locale, &cause.text_in(locale)),
                     cx,
                 ))
                 .child(
                     button(
                         "audio-playback-retry",
-                        "Try again",
+                        i18n::t(Key::CommonTryAgain, cx),
                         true,
                         cx,
                         |this, window, cx| {

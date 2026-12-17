@@ -72,12 +72,12 @@ use gpui::{
 };
 
 use crate::i18n::{self, Key, Locale, PluralKey};
-use crate::jobs::{core_user_text, failure_text};
+use crate::jobs::{self, failure_text};
 use crate::learning::{self, Focus, RecheckText};
 use crate::state::{AppState, Route};
 use crate::ui::title;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::meeting::{Naming, name_with_history};
+use crate::views::meeting::{Naming, PersonLabel, name_with_history};
 use crate::views::people::{ClipSource, SamplePlayback};
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent, VoiceTarget};
 use crate::views::speaker_review::{
@@ -187,8 +187,6 @@ pub struct ReviewRow {
 
 impl ReviewRow {
     fn conflict_text(&self, cx: &App) -> Option<String> {
-        use ops::ConflictHint;
-
         let speaker = self.entry.item.speaker_id;
         let conflict = self
             .voice_meeting
@@ -196,79 +194,9 @@ impl ReviewRow {
             .speaker(speaker)?
             .identity_conflict
             .as_ref()?;
-        let person = |id: &PersonId| {
-            let Some(label) = self.entry.conflict_names.get(id) else {
-                return i18n::t(Key::ReviewConflictUnknown, cx).to_owned();
-            };
-            let name = label.name.as_deref().unwrap_or_else(|| {
-                i18n::t(
-                    if label.is_self {
-                        Key::PeopleListMe
-                    } else {
-                        Key::ReviewConflictUnknown
-                    },
-                    cx,
-                )
-            });
-            match &label.hint {
-                None => name.to_owned(),
-                Some(ConflictHint::Detail(detail)) => format!("{name} ({detail})"),
-                Some(ConflictHint::You) => {
-                    format!("{name} ({})", i18n::t(Key::ReviewPickerYouDetail, cx))
-                }
-                Some(ConflictHint::Caption) => {
-                    i18n::fmt(Key::ReviewConflictCaptionName, &[("name", name)], cx)
-                }
-                Some(ConflictHint::Profile) => i18n::fmt(
-                    Key::ReviewProfile,
-                    &[("name", name), ("id", id.short_hex())],
-                    cx,
-                ),
-            }
-        };
-        let lines = conflict
-            .lines
-            .iter()
-            .map(|line| {
-                i18n::fmt(
-                    Key::ReviewConflictLine,
-                    &[
-                        ("name", &person(&line.person_id)),
-                        ("time", &broscribe_core::render::format_hms(line.start)),
-                    ],
-                    cx,
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let voice = voice_name(speaker, cx);
-        let with_lines = |key, name: &str| {
-            i18n::fmt(
-                key,
-                &[("voice", &voice), ("name", name), ("lines", &lines)],
-                cx,
-            )
-        };
-        Some(if let Some(caption) = &conflict.unlinked_caption {
-            with_lines(Key::ReviewConflictCaption, caption)
-        } else if let Some(id) = &conflict.candidate {
-            let name = person(id);
-            match (conflict.rejected, lines.is_empty()) {
-                (true, true) => i18n::fmt(
-                    Key::ReviewConflictRejected,
-                    &[("voice", &voice), ("name", &name)],
-                    cx,
-                ),
-                (true, false) => with_lines(Key::ReviewConflictRejectedLines, &name),
-                (false, _) => with_lines(Key::ReviewConflictMatch, &name),
-            }
-        } else {
-            i18n::fmt(
-                Key::ReviewConflictLines,
-                &[("voice", &voice), ("lines", &lines)],
-                cx,
-            )
-        })
+        let person =
+            |id: &PersonId| conflict_name_in(i18n::locale(cx), id, &self.entry.conflict_names);
+        Some(conflict_message(speaker, conflict, person, cx))
     }
 
     fn speaker_revision(&self) -> Option<String> {
@@ -292,17 +220,213 @@ impl ReviewRow {
     }
 }
 
+fn conflict_base_in(locale: Locale, label: &ops::ConflictName) -> &str {
+    label.name.as_deref().unwrap_or_else(|| {
+        i18n::t_in(
+            locale,
+            if label.is_self {
+                Key::PeopleListMe
+            } else {
+                Key::ReviewConflictUnknown
+            },
+        )
+    })
+}
+
+/// Core disambiguates English display names. An unnamed self and a profile
+/// named "Moi" or "Eu" can first become indistinguishable after translation.
+pub(crate) fn conflict_name_in(
+    locale: Locale,
+    id: &PersonId,
+    labels: &std::collections::BTreeMap<PersonId, ops::ConflictName>,
+) -> String {
+    let Some(label) = labels.get(id) else {
+        return i18n::t_in(locale, Key::ReviewConflictUnknown).to_owned();
+    };
+    let name = conflict_base_in(locale, label);
+    if !labels
+        .iter()
+        .any(|(other, peer)| other != id && conflict_base_in(locale, peer) == name)
+    {
+        return name.to_owned();
+    }
+    use ops::ConflictHint;
+    match &label.hint {
+        Some(ConflictHint::Detail(detail)) => format!("{name} ({detail})"),
+        Some(ConflictHint::You) => {
+            format!(
+                "{name} ({})",
+                i18n::t_in(locale, Key::ReviewPickerYouDetail)
+            )
+        }
+        Some(ConflictHint::Caption) => {
+            i18n::fmt_in(locale, Key::ReviewConflictCaptionName, &[("name", name)])
+        }
+        Some(ConflictHint::Profile) | None => profile_name_in(locale, id, name),
+    }
+}
+
+fn profile_name_in(locale: Locale, id: &PersonId, name: &str) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::ReviewProfile,
+        &[("name", name), ("id", id.short_hex())],
+    )
+}
+
+/// Review and Meeting use the same voice label and conflict explanation.
+pub(crate) fn conflict_message(
+    speaker: SpeakerId,
+    conflict: &ops::IdentityConflict,
+    person: impl Fn(&PersonId) -> String,
+    cx: &App,
+) -> String {
+    let lines = conflict
+        .lines
+        .iter()
+        .map(|line| {
+            i18n::fmt(
+                Key::ReviewConflictLine,
+                &[
+                    ("name", &person(&line.person_id)),
+                    ("time", &broscribe_core::render::format_hms(line.start)),
+                ],
+                cx,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let voice = voice_name(speaker, cx);
+    let with_lines = |key, name: &str| {
+        i18n::fmt(
+            key,
+            &[("voice", &voice), ("name", name), ("lines", &lines)],
+            cx,
+        )
+    };
+    if let Some(caption) = &conflict.unlinked_caption {
+        with_lines(Key::ReviewConflictCaption, caption)
+    } else if let Some(id) = &conflict.candidate {
+        let name = person(id);
+        match (conflict.rejected, lines.is_empty()) {
+            (true, true) => i18n::fmt(
+                Key::ReviewConflictRejected,
+                &[("voice", &voice), ("name", &name)],
+                cx,
+            ),
+            (true, false) => with_lines(Key::ReviewConflictRejectedLines, &name),
+            (false, _) => with_lines(Key::ReviewConflictMatch, &name),
+        }
+    } else {
+        i18n::fmt(
+            Key::ReviewConflictLines,
+            &[("voice", &voice), ("lines", &lines)],
+            cx,
+        )
+    }
+}
+
 /// A row's identity across reloads.
 pub type RowKey = (MeetingId, SpeakerId);
 
 const WAITING_ROW: &str = "review-row";
 const DISMISSED_ROW: &str = "review-dismissed";
 
+/// The queue, checks and merge previews carry display strings. Only the
+/// unnamed self profile should be relabeled when the app language changes.
+#[derive(Default)]
+struct ReviewNames {
+    unnamed_self: Option<PersonId>,
+}
+
+impl ReviewNames {
+    fn load(lib: &Library) -> Result<Self> {
+        use broscribe_core::index::Index;
+        let unnamed_self = match Index::open_readonly(lib.root()) {
+            Ok(index) => index.unnamed_self_id()?,
+            Err(broscribe_core::Error::NotFound(_)) if !Index::path(lib.root()).exists() => lib
+                .self_person()?
+                .filter(|person| person.name.trim().is_empty())
+                .map(|person| person.id),
+            Err(error) => return Err(error),
+        };
+        Ok(Self { unnamed_self })
+    }
+
+    fn label(&self, id: &PersonId, name: &str) -> PersonLabel {
+        if self.unnamed_self.as_ref() == Some(id) {
+            PersonLabel::Me
+        } else {
+            PersonLabel::Name(name.to_owned())
+        }
+    }
+
+    fn candidate(
+        &self,
+        id: &PersonId,
+        name: String,
+        naming: Option<&NamingSession>,
+    ) -> ops::ConflictName {
+        let is_self = self.unnamed_self.as_ref() == Some(id);
+        ops::ConflictName {
+            name: (!is_self).then_some(name),
+            is_self,
+            hint: naming
+                .and_then(|n| n.reference_labels.get(id))
+                .and_then(|label| label.hint.clone()),
+        }
+    }
+
+    fn display<'a>(&self, id: &PersonId, name: &'a str, locale: Locale) -> &'a str {
+        if self.unnamed_self.as_ref() == Some(id) {
+            i18n::t_in(locale, Key::PeopleListMe)
+        } else {
+            name
+        }
+    }
+
+    fn proposal<'a>(
+        &self,
+        item: &'a ReviewItem,
+        locale: Locale,
+    ) -> Option<(Key, &'a str, Option<f32>)> {
+        let (kind, name, score) = proposal(item)?;
+        let name = accept_target(item).map_or(name, |id| self.display(id, name, locale));
+        Some((kind, name, score))
+    }
+
+    fn suggests_self(&self, item: &ReviewItem) -> bool {
+        self.unnamed_self.is_some() && self.unnamed_self.as_ref() == accept_target(item)
+    }
+
+    fn action_name<'a>(&self, item: &'a ReviewItem, locale: Locale) -> Option<&'a str> {
+        let (_, name, _) = proposal(item)?;
+        Some(if self.suggests_self(item) {
+            i18n::t_in(locale, Key::ReviewMyProfile)
+        } else {
+            name
+        })
+    }
+
+    fn pair<'a>(
+        &self,
+        pair: &ops::PersonPair,
+        names: &'a [String; 2],
+        locale: Locale,
+    ) -> [&'a str; 2] {
+        [
+            self.display(&pair.0, &names[0], locale),
+            self.display(&pair.1, &names[1], locale),
+        ]
+    }
+}
+
 /// Primary naming work, separately reachable unresolved transcription
 /// quality, the speakers dismissed with "Can't tell", and the meetings with
 /// names given during the recording that were not applied.
 #[derive(Default)]
 pub struct ReviewSnapshot {
+    names: ReviewNames,
     pub rows: Vec<ReviewRow>,
     decision_count: usize,
     short_preview: Option<Result<ops::ShortReviewPreview>>,
@@ -392,9 +516,9 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
     };
     match work.duplicates {
         Ok(duplicates) => identity.duplicates = duplicates,
-        Err(error) => identity.duplicate_error = Some(core_user_text(&error)),
+        Err(error) => identity.duplicate_error = Some(error),
     }
-    let identity_checks = Some(work.identity_checks.map_err(|error| core_user_text(&error)));
+    let identity_checks = Some(work.identity_checks);
     let short_preview = queue
         .entries
         .iter()
@@ -457,6 +581,7 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
     identity.apply_groups(queue.groups, &mut rows);
     rows.sort_by_key(|row| (row.entry.too_short, row.entry.identity_conflict.is_some()));
     Ok(ReviewSnapshot {
+        names: ReviewNames::load(lib)?,
         rows,
         decision_count,
         short_preview,
@@ -532,10 +657,30 @@ fn voice_name(speaker: SpeakerId, cx: &App) -> String {
 }
 
 fn voice_name_in(speaker: SpeakerId, locale: Locale) -> String {
-    i18n::fmt_in(
-        locale,
-        Key::ReviewVoice,
-        &[("number", &speaker.number().to_string())],
+    crate::ui::format::voice_label_in(locale, speaker)
+}
+
+fn review_cause_in(locale: Locale, error: &broscribe_core::Error) -> String {
+    let broscribe_core::Error::Service { code, message } = error else {
+        return jobs::core_user_text_in(locale, error);
+    };
+    // The local selection checks can finish after a language switch.
+    let key = match *code {
+        "review_selection_changed" => Key::ReviewMatchesChanged,
+        "review_pending_merge_changed" => Key::ReviewPendingChanged,
+        "review_duplicate_changed" => Key::ReviewDuplicateChanged,
+        "review_suggestion_changed" => Key::ReviewSuggestionChanged,
+        // Short-review previews wrap file errors as a service code and message.
+        _ => return jobs::answer_in(locale, code, message),
+    };
+    i18n::t_in(locale, key).into()
+}
+
+fn review_failure_in(locale: Locale, heading: Key, error: &broscribe_core::Error) -> String {
+    failure_text(
+        i18n::t_in(locale, heading),
+        &review_cause_in(locale, error),
+        "",
     )
 }
 
@@ -583,7 +728,7 @@ fn speaker_label(item: &ReviewItem) -> String {
 
 #[cfg(test)]
 fn speaker_name(speaker: SpeakerId) -> String {
-    crate::ui::format::voice_label(speaker)
+    voice_name_in(speaker, Locale::EnUs)
 }
 
 #[cfg(test)]
@@ -613,13 +758,52 @@ fn proposal(item: &ReviewItem) -> Option<(Key, &str, Option<f32>)> {
 
 // ---- view ----
 
+/// A choice can remain staged while the interface language changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChoiceLabel {
+    Person(PersonLabel),
+    Profile {
+        id: PersonId,
+        peers: Arc<std::collections::BTreeMap<PersonId, ops::ConflictName>>,
+    },
+}
+
+impl ChoiceLabel {
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Person(name) => name.text_in(locale).to_owned(),
+            Self::Profile { id, peers } => conflict_name_in(locale, id, peers),
+        }
+    }
+
+    fn action_text_in(
+        &self,
+        locale: Locale,
+        names: &ReviewNames,
+        person: Option<&PersonId>,
+    ) -> String {
+        let name = self.text_in(locale);
+        // A search result can sit outside the voice options. Its saved name
+        // can still match the translated self label after the picker closes.
+        if let (Some(id), Some(own)) = (person, &names.unnamed_self)
+            && name == i18n::t_in(locale, Key::PeopleListMe)
+        {
+            if id == own {
+                return i18n::t_in(locale, Key::ReviewMyProfile).to_owned();
+            }
+            return profile_name_in(locale, id, &name);
+        }
+        name
+    }
+}
+
 #[derive(Clone)]
 enum Action {
     Accept(PersonId),
     Reject(PersonId),
     Name {
         choice: PersonChoice,
-        label: Option<String>,
+        label: Option<ChoiceLabel>,
         /// The meeting's speakers when the picker opened.
         fence: Arc<SpeakerFence>,
         revision: Option<String>,
@@ -693,7 +877,7 @@ struct DismissalSnapshot {
 /// "Dismissed — Undo" after "Can't tell": restores the previous dismissals.
 struct UndoDismiss {
     key: RowKey,
-    label: String,
+    meeting_title: Option<String>,
     fence: Arc<SpeakerFence>,
     group: Option<Vec<focus::RestoreOccurrence>>,
     dismissal: Option<DismissalSnapshot>,
@@ -712,7 +896,7 @@ struct NamingSession {
     popover: Option<crate::ui::naming_popover::NamingPopover>,
     reference_request: (u64, u64, Vec<PersonId>, Vec<MeetingId>),
     reference_voices: HashMap<PersonId, ops::Clip>,
-    reference_labels: std::collections::BTreeMap<PersonId, String>,
+    reference_labels: std::collections::BTreeMap<PersonId, ops::ConflictName>,
     reference_load: Option<gpui::Task<()>>,
     _subscription: Subscription,
     _voice_observer: Option<Subscription>,
@@ -727,6 +911,7 @@ pub(crate) enum ReviewTab {
 }
 
 pub struct ReviewView {
+    names: ReviewNames,
     state: Entity<AppState>,
     embedded: bool,
     focus_handle: FocusHandle,
@@ -765,7 +950,7 @@ pub struct ReviewView {
     show_without_transcript: bool,
     loading: bool,
     loaded: bool,
-    error: Option<String>,
+    error: Option<broscribe_core::Error>,
     generation: u64,
     seen_revisions: (u64, u64, u64),
     seen_review_request: u64,
@@ -898,6 +1083,7 @@ impl ReviewView {
         let tab = state.read(cx).take_review_tab().unwrap_or_default();
         let scroll = ScrollHandle::new();
         let mut view = Self {
+            names: ReviewNames::default(),
             state,
             embedded: false,
             focus_handle: cx.focus_handle(),
@@ -1032,7 +1218,8 @@ impl ReviewView {
         let locale = crate::i18n::locale(cx);
         let shown = self.recheck_status(state, locale);
         let failure = state
-            .recheck_error()
+            .recheck_error_in(locale)
+            .as_deref()
             .map(|cause| learning::recheck_failure_in(locale, cause, shown.is_some()));
         let RecheckText {
             outcome,
@@ -1208,6 +1395,7 @@ impl ReviewView {
                         let key = old.key();
                         snapshot.rows.iter().position(|row| row.key() == key)
                     });
+                self.names = snapshot.names;
                 self.rows = snapshot.rows;
                 self.primary_len = self.rows.partition_point(|row| !row.entry.too_short);
                 self.decision_count = snapshot.decision_count;
@@ -1233,7 +1421,9 @@ impl ReviewView {
                 self.live_evidence = snapshot.live_evidence;
                 self.latest_live_naming = snapshot.latest_live_naming;
                 self.identity.snapshot = snapshot.identity;
-                if self.identity_checks != snapshot.identity_checks {
+                if identity_checks::playable(&self.identity_checks)
+                    != identity_checks::playable(&snapshot.identity_checks)
+                {
                     self.stop_identity_check_sample(cx);
                 }
                 self.identity_checks = snapshot.identity_checks;
@@ -1302,7 +1492,7 @@ impl ReviewView {
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading the review queue");
-                self.error = Some(core_user_text(&e));
+                self.error = Some(e);
                 // The speaker was not re-read: keep its voices current.
                 if let Some(naming) = &self.naming {
                     naming
@@ -1643,7 +1833,7 @@ impl ReviewView {
             self.select_tab(ReviewTab::Identify, cx);
             self.run_with(
                 undo.key,
-                undo.label,
+                undo.meeting_title,
                 Some(undo.fence),
                 Action::UndoDismiss(dismissal.previous),
                 Some(dismissal.revision),
@@ -1730,11 +1920,11 @@ impl ReviewView {
 
     fn summary_in(&self, locale: Locale) -> String {
         if let Some(cause) = &self.error {
-            failure_text(i18n::t_in(locale, Key::ReviewLoadError), cause, "")
+            review_failure_in(locale, Key::ReviewLoadError, cause)
         } else if self.loading && !self.loaded {
             i18n::t_in(locale, Key::ReviewLoading).to_owned()
         } else if let Some(cause) = &self.identity.snapshot.group_error {
-            failure_text(i18n::t_in(locale, Key::ReviewGroupError), cause, "")
+            review_failure_in(locale, Key::ReviewGroupError, cause)
         } else {
             let has_other_decisions = self.identity.snapshot.pending.is_some()
                 || !self.identity.snapshot.duplicates.is_empty()
@@ -1914,13 +2104,22 @@ impl ReviewView {
         let revision = naming.revision.clone();
         let group = naming.group.clone();
         let label = match &choice {
-            PersonChoice::Typed(name) => Some(name.clone()),
-            PersonChoice::Existing(id) => naming
-                .picker
-                .read(cx)
-                .candidates()
-                .find(|p| p.id == *id)
-                .map(|p| p.name.clone()),
+            PersonChoice::Typed(name) => Some(ChoiceLabel::Person(PersonLabel::Name(name.clone()))),
+            PersonChoice::Existing(id) => {
+                // A search can narrow the picker down to one of the voice
+                // options, or show names that aren't among those options.
+                let mut peers = naming.reference_labels.clone();
+                for person in naming.picker.read(cx).candidates() {
+                    let label = self
+                        .names
+                        .candidate(&person.id, person.name.clone(), Some(naming));
+                    peers.insert(person.id.clone(), label);
+                }
+                peers.contains_key(id).then(|| ChoiceLabel::Profile {
+                    id: id.clone(),
+                    peers: Arc::new(peers),
+                })
+            }
         };
         if let Some(popover) = &naming.popover {
             popover.dismiss_to(self.selected_list_focus(), window, cx);
@@ -1943,7 +2142,15 @@ impl ReviewView {
             };
             if self.focus.is_some() {
                 if let Some(revision) = revision {
-                    self.stage_focus_name(key, action, label.unwrap_or_default(), revision, cx);
+                    self.stage_focus_name(
+                        key,
+                        action,
+                        label.unwrap_or_else(|| {
+                            ChoiceLabel::Person(PersonLabel::Name(String::new()))
+                        }),
+                        revision,
+                        cx,
+                    );
                 }
             } else {
                 self.run(key, action, cx);
@@ -1995,7 +2202,7 @@ impl ReviewView {
                 .find(|row| row.key() == key)
                 .map(|row| {
                     (
-                        voice_in(row.row.speaker_id, row.row.meeting_title.as_deref(), cx),
+                        row.row.meeting_title.clone(),
                         row.fence.clone(),
                         row.revision.clone(),
                     )
@@ -2003,13 +2210,13 @@ impl ReviewView {
         } else {
             self.rows.iter().find(|row| row.key() == key).map(|row| {
                 (
-                    voice_label(&row.entry.item, cx),
+                    row.entry.item.meeting_title.clone(),
                     row.fence.clone(),
                     row.speaker_revision(),
                 )
             })
         };
-        if let Some((label, fence, revision)) = found {
+        if let Some((meeting_title, fence, revision)) = found {
             let choice = match &action {
                 Action::Accept(person) => Some((PersonChoice::Existing(person.clone()), None)),
                 Action::Name { choice, label, .. } => Some((choice.clone(), label.clone())),
@@ -2030,16 +2237,16 @@ impl ReviewView {
                 Action::Name { revision, .. } => revision.clone(),
                 _ => revision,
             };
-            self.run_with(key, label, fence, action, revision, cx);
+            self.run_with(key, meeting_title, fence, action, revision, cx);
         }
     }
 
-    /// [`Self::run`] for the speaker `key` named `label`, as read with
+    /// [`Self::run`] for the speaker `key` and meeting title as read with
     /// `fence` (`None`: the meeting could not be read).
     fn run_with(
         &mut self,
         key: RowKey,
-        label: String,
+        meeting_title: Option<String>,
         fence: Option<Arc<SpeakerFence>>,
         action: Action,
         revision: Option<String>,
@@ -2071,12 +2278,7 @@ impl ReviewView {
         cx.notify();
         let (meeting_id, speaker_id) = key;
         // The meeting named in comes first in the recheck's result.
-        let title = self
-            .rows
-            .iter()
-            .find(|r| r.entry.item.meeting_id == meeting_id)
-            .and_then(|r| r.entry.item.meeting_title.as_deref());
-        let focus = (meeting_id.clone(), title_or_untitled(title, cx).to_owned());
+        let focus_id = meeting_id.clone();
         let undo_fence = Arc::clone(&shown);
         let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move {
@@ -2122,9 +2324,10 @@ impl ReviewView {
                                 }
                             });
                         if proposed != Some(&person) {
-                            return Err(broscribe_core::Error::InvalidInput(
-                                i18n::t_in(locale, Key::ReviewSuggestionChanged).into(),
-                            ));
+                            return Err(broscribe_core::Error::Service {
+                                code: "review_suggestion_changed",
+                                message: i18n::t_in(locale, Key::ReviewSuggestionChanged).into(),
+                            });
                         }
                         focus::reject_occurrence(
                             tx,
@@ -2179,6 +2382,7 @@ impl ReviewView {
             let result = task.await;
             this.update(cx, |view, cx| {
                 view.saving = None;
+                let label = voice_in(speaker_id, meeting_title.as_deref(), cx);
                 view.message_kind = if result.is_ok() {
                     StatusKind::Done
                 } else {
@@ -2186,19 +2390,7 @@ impl ReviewView {
                 };
                 view.message = Some(match &result {
                     // Saved now; the others are only being checked.
-                    Ok(Done::Named(naming, _)) => {
-                        let mut words = vec![i18n::fmt(
-                            Key::ReviewNameSaved,
-                            &[("label", &label), ("person", &naming.person_name)],
-                            cx,
-                        )];
-                        words.extend(naming.separated.iter().map(|message| format!("{message}.")));
-                        if !naming.voiceprint_added {
-                            words.push(i18n::t(Key::ReviewNoVoice, cx).into());
-                        }
-                        words.push(i18n::t(Key::ReviewChecking, cx).into());
-                        words.join(" ")
-                    }
+                    Ok(Done::Named(naming, _)) => naming.message_in(i18n::locale(cx), &label),
                     Ok(Done::Rejected) => i18n::fmt(Key::ReviewRejected, &[("label", &label)], cx),
                     Ok(Done::Dismissed(outcome, _)) if outcome.dismissed => {
                         i18n::fmt(Key::ReviewWasDismissed, &[("label", &label)], cx)
@@ -2220,7 +2412,7 @@ impl ReviewView {
                         }
                         _ => failure_text(
                             &i18n::fmt(Key::ReviewUpdateFailed, &[("label", &label)], cx),
-                            &core_user_text(e),
+                            &review_cause_in(i18n::locale(cx), e),
                             "",
                         ),
                     },
@@ -2231,11 +2423,11 @@ impl ReviewView {
                     {
                         view.focus_intend(
                             &(outcome.meeting_id.clone(), outcome.speaker_id),
-                            i18n::t(Key::ReviewCantOutcome, cx),
+                            focus::Outcome::CantTell,
                         );
                         view.offer_undo(
                             (outcome.meeting_id.clone(), outcome.speaker_id),
-                            label.clone(),
+                            meeting_title.clone(),
                             undo_fence,
                             Some(dismissal.clone()),
                             cx,
@@ -2251,22 +2443,25 @@ impl ReviewView {
                     // The name is saved: run its confirm-samples job and
                     // the recheck it requested, and follow the recheck.
                     Ok(Done::Named(naming, edit)) => {
-                        let key = (focus.0.clone(), speaker_id);
-                        view.focus_intend(
-                            &key,
-                            i18n::fmt(Key::ReviewNamed, &[("person", &naming.person_name)], cx),
-                        );
-                        view.focus_named(&key, [focus.0.clone()]);
+                        let key = (focus_id.clone(), speaker_id);
+                        view.focus_intend(&key, focus::Outcome::Named(naming.person_name.clone()));
+                        view.focus_named(&key, [focus_id.clone()]);
                         view.identity.remember(
                             Key::ReviewIdentification,
                             i18n::fmt(
                                 Key::ReviewNamedHistory,
-                                &[("label", &label), ("person", &naming.person_name)],
+                                &[
+                                    ("label", &label),
+                                    ("person", naming.person_name.text_in(i18n::locale(cx))),
+                                ],
                                 cx,
                             ),
                             edit.map(|edit| *edit),
                         );
-                        view.recheck_focus = Some(focus);
+                        view.recheck_focus = Some((
+                            focus_id,
+                            title_or_untitled(meeting_title.as_deref(), cx).to_owned(),
+                        ));
                         view.recheck_hidden = None;
                         let request = naming.learning.clone();
                         view.state
@@ -2290,7 +2485,7 @@ impl ReviewView {
     fn offer_undo(
         &mut self,
         key: RowKey,
-        label: String,
+        meeting_title: Option<String>,
         fence: Arc<SpeakerFence>,
         dismissal: Option<DismissalSnapshot>,
         cx: &mut Context<Self>,
@@ -2299,7 +2494,7 @@ impl ReviewView {
         let generation = self.undo_generation;
         self.undo = Some(UndoDismiss {
             key,
-            label,
+            meeting_title,
             fence,
             group: None,
             dismissal,
@@ -2421,8 +2616,10 @@ impl ReviewView {
             };
             if fence.is_some() && self.saving.is_none() {
                 if let Some(person) = accept_target(&row.entry.item).cloned() {
-                    let name = proposal(&row.entry.item)
-                        .map_or(i18n::t(Key::ReviewSuggestion, cx), |(_, name, _)| name);
+                    let name = self
+                        .names
+                        .action_name(&row.entry.item, i18n::locale(cx))
+                        .unwrap_or(i18n::t(Key::ReviewSuggestion, cx));
                     commands.push((
                         i18n::fmt(Key::ReviewAcceptName, &[("name", name)], cx),
                         RowCommand::Decide(Action::Accept(person.clone())),
@@ -2641,7 +2838,7 @@ impl ReviewView {
 /// The speaker recheck as the review queue shows it ([`ReviewView::recheck`]).
 pub struct ShownRecheck {
     /// How a recheck requested here ended ([`learning::recheck_outcome`]).
-    pub outcome: Option<&'static str>,
+    pub outcome: Option<Key>,
     /// The last status read: still checking, then committed counts. Empty
     /// when none could be read.
     pub lines: Vec<String>,
@@ -2742,6 +2939,28 @@ mod tests {
             proposal(&auto).map(|(kind, _, _)| kind),
             Some(Key::ReviewAutomatic)
         );
+    }
+
+    #[test]
+    fn review_causes_keep_preflight_advice_and_hide_short_preview_paths() {
+        let changed = broscribe_core::Error::Service {
+            code: "review_duplicate_changed",
+            message: i18n::t_in(Locale::PtBr, Key::ReviewDuplicateChanged).into(),
+        };
+        let failed = broscribe_core::Error::Service {
+            code: "io",
+            message: "/private/synthetic/meeting.json: read failed".into(),
+        };
+        for locale in Locale::ALL {
+            assert_eq!(
+                review_cause_in(locale, &changed),
+                i18n::t_in(locale, Key::ReviewDuplicateChanged)
+            );
+            assert_eq!(
+                review_cause_in(locale, &failed),
+                i18n::t_in(locale, Key::FeedbackCauseFile)
+            );
+        }
     }
 
     #[test]
@@ -4407,7 +4626,7 @@ mod tests {
             links,
             failure,
         } = shown(&window, cx);
-        assert_eq!(outcome, Some(learning::FINISHED));
+        assert_eq!(outcome, Some(Key::PeopleRecheckFinished));
         assert_eq!(failure, None);
         assert!(
             lines[0].starts_with("Synthetic sync: 1 named automatically"),
@@ -4441,7 +4660,10 @@ mod tests {
         let again = shown(&fresh, cx).lines;
         // Assistive technology hears every line, not only the section's
         // name: how the recheck ended as a Status, then each line as a label.
-        let finished = (Role::Status, learning::FINISHED.to_owned());
+        let finished = (
+            Role::Status,
+            i18n::t_in(Locale::EnUs, Key::PeopleRecheckFinished).to_owned(),
+        );
         assert_eq!(
             spoken_recheck(&fresh, cx),
             std::iter::once(finished.clone())

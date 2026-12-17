@@ -38,7 +38,7 @@ use gpui::{
 
 use crate::ui::Spoken as _;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::people::{Clip, ClipSource, LOADING, SamplePlayback};
+use crate::views::people::{Clip, ClipSource, SamplePlayback, SampleStatus};
 
 /// How long "Dismissed — Undo" stays offered after "Can't tell" (well under
 /// the retention grace, `retention::DISMISS_GRACE`).
@@ -584,12 +584,11 @@ pub fn playback_status_line(
     } else {
         StatusKind::Failed
     };
-    let words = if status == LOADING {
-        i18n::t(Key::ReviewSampleLoading, cx)
-    } else {
-        SamplePlayback::status_text(status, cx)
+    let words = match status {
+        SampleStatus::Loading => i18n::t(Key::ReviewSampleLoading, cx).to_owned(),
+        _ => status.text(cx),
     };
-    Some(kit::status_line(id, kind, words.to_owned(), cx))
+    Some(kit::status_line(id, kind, words, cx))
 }
 
 // ---- "Can't tell" ----

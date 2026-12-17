@@ -98,19 +98,13 @@ pub struct Focus<'a> {
 /// turns into buttons.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecheckText {
-    pub outcome: Option<&'static str>,
+    pub outcome: Option<Key>,
     pub lines: Vec<String>,
     pub links: Vec<(MeetingId, String)>,
 }
 
-/// What a recheck that finished says, once.
-pub const FINISHED: &str = "Speaker recheck finished.";
-/// What a recheck says, once, when its pass is over but meetings other jobs
-/// still hold wait for a retry.
-pub const WAITING: &str = "Speaker recheck waiting for other jobs.";
-
 /// How the recheck this app asked for (`request`, its newest request)
-/// ended: [`FINISHED`], or [`WAITING`] while meetings other jobs hold are
+/// ended. A completed pass can still wait for meetings held by other jobs to be
 /// retried later. `None` while it still checks (the jobs footer names it
 /// live then), after a failure (the footer's Alert says it), and unless the
 /// last complete pass covered exactly the generation asked here: every
@@ -119,7 +113,7 @@ pub const WAITING: &str = "Speaker recheck waiting for other jobs.";
 /// show as non-live lines. Fixed words, never counts, so a view can show it
 /// as a live Status that speaks once when the recheck ends and never on a
 /// redraw.
-pub fn recheck_outcome(status: &LearningStatus, request: &LearningRequest) -> Option<&'static str> {
+pub fn recheck_outcome(status: &LearningStatus, request: &LearningRequest) -> Option<Key> {
     if status.job_id != request.job_id
         || status.processed != request.generation
         || status.state == JobState::Failed
@@ -128,9 +122,9 @@ pub fn recheck_outcome(status: &LearningStatus, request: &LearningRequest) -> Op
         return None;
     }
     Some(if status.deferred.is_empty() {
-        FINISHED
+        Key::PeopleRecheckFinished
     } else {
-        WAITING
+        Key::PeopleRecheckWaiting
     })
 }
 
@@ -143,18 +137,14 @@ pub fn recheck_outcome(status: &LearningStatus, request: &LearningRequest) -> Op
 /// meeting's Speakers tab and the review queue both show it.
 pub(crate) fn recheck_nodes(
     prefix: &'static str,
-    outcome: Option<&'static str>,
+    outcome: Option<Key>,
     lines: Vec<String>,
     failure: Option<String>,
     cx: &App,
 ) -> Vec<Stateful<Div>> {
     let id = |part: &str| SharedString::from(format!("{prefix}-{part}"));
     let outcome = outcome.map(|outcome| {
-        let outcome = match outcome {
-            FINISHED => i18n::t(Key::PeopleRecheckFinished, cx),
-            WAITING => i18n::t(Key::PeopleRecheckWaiting, cx),
-            other => other,
-        };
+        let outcome = i18n::t(outcome, cx);
         text_line(id("outcome"), Role::Status, outcome).text_role(TextRole::Caption)
     });
     let lines = lines
@@ -731,7 +721,10 @@ mod tests {
             source_meeting: None,
         };
         let done = status(2, 2, Some((2, Vec::new())));
-        assert_eq!(recheck_outcome(&done, &asked(2)), Some(FINISHED));
+        assert_eq!(
+            recheck_outcome(&done, &asked(2)),
+            Some(Key::PeopleRecheckFinished)
+        );
         // A newer request made here, not read back yet: still checking.
         assert_eq!(recheck_outcome(&done, &asked(3)), None);
         assert_eq!(recheck_outcome(&status(3, 2, None), &asked(3)), None);
@@ -746,7 +739,10 @@ mod tests {
         assert_eq!(recheck_outcome(&done, &other), None);
         let mut waiting = done.clone();
         waiting.deferred = vec![id(4)];
-        assert_eq!(recheck_outcome(&waiting, &asked(2)), Some(WAITING));
+        assert_eq!(
+            recheck_outcome(&waiting, &asked(2)),
+            Some(Key::PeopleRecheckWaiting)
+        );
         let mut failed = done;
         failed.state = JobState::Failed;
         assert_eq!(recheck_outcome(&failed, &asked(2)), None);

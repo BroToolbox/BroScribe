@@ -1376,18 +1376,21 @@ fn sample_control_plays_the_pending_cache_once_and_stop_cancels(cx: &mut TestApp
         assert!(tree.read(tree.find("sample-row-0")).1.contains("2 seconds"));
     });
     click(&mut visual, "sample-play-0", Role::Button);
-    visual.update(|window, cx| {
-        let tree = draw_and_read(window, cx);
-        assert_eq!(
-            tree.read(tree.find("sample-status-0")),
-            ("Status", PREPARING_CACHE)
-        );
-        assert!(
-            tree.read(tree.find("sample-play-0"))
-                .1
-                .starts_with("Stop sample:")
-        );
-    });
+    for (locale, stop) in [
+        (i18n::Locale::EnUs, "Stop sample:"),
+        (i18n::Locale::PtBr, "Parar amostra"),
+        (i18n::Locale::FrFr, "Arrêter l’échantillon"),
+    ] {
+        visual.update(|window, cx| {
+            i18n::apply_locale(locale, cx);
+            let tree = draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sample-status-0")),
+                ("Status", i18n::t_in(locale, Key::PeopleStatePreparingCache))
+            );
+            assert!(tree.read(tree.find("sample-play-0")).1.starts_with(stop));
+        });
+    }
     click(&mut visual, "sample-play-0", Role::Button);
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::write(&cache, b"synthetic wav").unwrap();
@@ -1410,16 +1413,21 @@ fn sample_control_plays_the_pending_cache_once_and_stop_cancels(cx: &mut TestApp
         .unwrap();
     visual.executor().advance_clock(PLAYBACK_TICK);
     visual.run_until_parked();
-    visual.update(|window, cx| {
-        let tree = draw_and_read(window, cx);
-        assert_eq!(
-            tree.read(tree.find("sample-status-0")),
-            (
-                "Alert",
-                "Couldn't prepare the recording for playback. BroScribe couldn't read its library data."
-            )
-        );
-    });
+    for locale in [i18n::Locale::FrFr, i18n::Locale::EnUs, i18n::Locale::PtBr] {
+        visual.update(|window, cx| {
+            i18n::apply_locale(locale, cx);
+            let tree = draw_and_read(window, cx);
+            let expected = failure_text(
+                i18n::t_in(locale, Key::PeopleStatePrepareFailed),
+                i18n::t_in(locale, Key::FeedbackCauseLibrary),
+                "",
+            );
+            assert_eq!(
+                tree.read(tree.find("sample-status-0")),
+                ("Alert", expected.as_str())
+            );
+        });
+    }
     click(&mut visual, "sample-retry-0", Role::Button);
     std::fs::write(&cache, b"synthetic wav").unwrap();
     use broscribe_core::ledger::{Kind, Owner, Store};

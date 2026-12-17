@@ -126,22 +126,25 @@ fn localized_review_keeps_the_same_tabs_and_score_at_both_widths(cx: &mut TestAp
     let (window, _, _lib, seed, _dir) = open_review_with(cx, with_audio);
     let key = playback_key(&(seed.meeting, sid(1)));
     let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-    for (locale, title, score, spoken_score) in [
+    for (locale, title, voice, score, spoken_score) in [
         (
             Locale::EnUs,
             "Identify",
+            "Voice 2",
             "voice 0.70",
             "Voice similarity 0.70",
         ),
         (
             Locale::PtBr,
             "Identificar",
+            "Voz 2",
             "voz 0,70",
             "Semelhança de voz 0,70",
         ),
         (
             Locale::FrFr,
             "Identifier",
+            "Voix 2",
             "voix 0,70",
             "Similarité vocale 0,70",
         ),
@@ -158,6 +161,11 @@ fn localized_review_keeps_the_same_tabs_and_score_at_both_widths(cx: &mut TestAp
                     window.set_rem_size(cx.theme().font_size);
                     let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                     assert_eq!(tree.read(tree.find("tab-0")).1, format!("{title} (3)"));
+                    assert_eq!(
+                        tree.read(tree.find("review-voice-disc-1")),
+                        ("Image", voice)
+                    );
+                    assert!(tree.read(tree.find("review-row-1")).1.starts_with(voice));
                     let spoken = tree.read(tree.find("review-voice-score-1")).1;
                     assert_eq!(spoken, spoken_score);
                     let previous = review_control_bounds(window, &format!("sample-previous-{key}"));
@@ -193,6 +201,36 @@ fn localized_review_keeps_the_same_tabs_and_score_at_both_widths(cx: &mut TestAp
                 );
             }
         }
+    }
+}
+
+#[gpui::test]
+fn review_failure_and_retry_follow_locale_without_rereading_the_queue(cx: &mut TestAppContext) {
+    let (window, _app, _lib, _fixture, _dir) = open_review(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.identity.snapshot.apply_groups(
+                Err(broscribe_core::Error::io(
+                    "/private/synthetic/meeting.json",
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+                &mut view.rows,
+            );
+            cx.notify();
+        })
+        .unwrap();
+    for locale in Locale::ALL {
+        cx.update(|cx| i18n::apply_locale(locale, cx));
+        let tree = rendered(window, cx);
+        let message = format!(
+            "{} {}",
+            i18n::t_in(locale, Key::ReviewGroupError),
+            i18n::t_in(locale, Key::FeedbackCausePermission),
+        );
+        assert_eq!(tree.read(tree.find("review-status")).1, message);
+        let (role, retry) = tree.read(tree.find("review-status-retry"));
+        assert_eq!(role, "Button");
+        assert!(retry.contains(&message), "{retry}");
     }
 }
 
@@ -1336,7 +1374,7 @@ fn waiting_keyboard_moves_active_descendant_by_pages_and_enters_name(cx: &mut Te
     let tree = rendered(window, cx);
     assert_eq!(
         tree.read(tree.find("review-naming-scope-0")).1,
-        crate::ui::naming_popover::all_lines("Voice 1")
+        "All of Voice 1's lines · BroScribe learns this voice"
     );
     window
         .update(cx, |view, _, _| {
@@ -1530,6 +1568,9 @@ fn review_keyboard_undo_survives_ten_seconds_and_clears_on_leaving(cx: &mut Test
     assert!(dismissed_at(&lib, &synthetic, 2));
     let tree = rendered(window, cx);
     assert!(tree.read(tree.find("review-undo")).1.contains("Voice 2"));
+    cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+    let tree = rendered(window, cx);
+    assert!(tree.read(tree.find("review-undo")).1.contains("Voix 2"));
     cx.simulate_keystrokes(window.into(), "secondary-z");
     cx.run_until_parked();
     assert!(!dismissed_at(&lib, &synthetic, 2));

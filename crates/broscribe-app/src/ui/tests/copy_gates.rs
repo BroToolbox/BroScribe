@@ -771,6 +771,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/people/editor.rs",
         &[
+            "SaveRefusal::message",
+            "undo_refusal",
             "Editor::saving_name",
             "field_label",
             "field_list",
@@ -781,6 +783,12 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/people/mod.rs",
         &[
+            "SampleStatus::text",
+            "SampleStatus::is_pending",
+            "SamplePlayback::is_pending",
+            "people_failure",
+            "localized_load_failure",
+            "AccountProblem::text_in",
             "contact_name",
             "display_name",
             "photo_message",
@@ -1140,6 +1148,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/speaker_review.rs",
         &[
+            "playback_status_line",
             "sample_position",
             "sample_label",
             "sample_line_text",
@@ -1160,6 +1169,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/review/mod.rs",
         &[
+            "conflict_message",
+            "conflict_name_in",
             "ReviewRow::conflict_text",
             "ReviewView::summary_in",
             "review_summary_in",
@@ -1489,6 +1500,10 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                     "up" | "down" | "home" | "end" | "enter" | "space" => {}
                     _ => {}
                 }
+                let _cause = match error.code.as_str() {
+                    "not_found" => Key::PeopleEditUndoGone,
+                    _ => Key::PeopleEditUndoFailed,
+                };
                 let _icon = gpui::svg().path("icons/settings.svg");
                 Err(()).inspect_err(|error| tracing::warn!(%error, "shortcut warn"))?;
                 Ok(())
@@ -1515,6 +1530,10 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 out
             }
             fn render_bad(&self, cx: &mut App) {
+                let _cause = match error.code.as_str() {
+                    "not_found" => "Missing person",
+                    _ => "Undo failed",
+                };
                 let _bad_btn = button("ok-id", "Hardcoded button");
                 let _bad_fmt = format!("Hardcoded {} message", 1);
                 let mut buf = String::new();
@@ -1620,6 +1639,7 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
         bad.iter().any(|f| f.contains("Hardcoded button")),
         "missing button label finding: {bad:?}"
     );
+    assert!(bad.iter().any(|f| f.contains("Missing person")));
     assert!(
         bad.iter()
             .any(|f| f.contains("hardcoded format template") && f.contains("Hardcoded")),
@@ -2271,6 +2291,23 @@ fn expr_is_keystroke_key(expr: &Expr) -> bool {
     }
 }
 
+// Core errors expose code(), while CLI errors have a code field.
+fn expr_is_error_code(expr: &Expr) -> bool {
+    let Expr::MethodCall(call) = expr else {
+        return false;
+    };
+    if !call.args.is_empty() {
+        return false;
+    }
+    match (call.method.to_string().as_str(), call.receiver.as_ref()) {
+        ("code", _) => true,
+        ("as_str", Expr::Field(field)) => {
+            matches!(&field.member, syn::Member::Named(id) if id == "code")
+        }
+        _ => false,
+    }
+}
+
 fn is_str_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)))
 }
@@ -2493,10 +2530,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
-        if self.app_wide
-            || expr_is_keystroke_key(&expr.expr)
-            || matches!(expr.expr.as_ref(), Expr::MethodCall(call) if call.method == "code" && call.args.is_empty())
-        {
+        // Only the patterns are protocol values. Check guards and bodies.
+        if self.app_wide || expr_is_keystroke_key(&expr.expr) || expr_is_error_code(&expr.expr) {
             self.visit_expr(&expr.expr);
             for arm in &expr.arms {
                 if self.app_wide && test_only(&arm.attrs) {

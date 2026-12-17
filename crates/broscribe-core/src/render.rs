@@ -125,7 +125,8 @@ pub fn unnamed_speaker_label(meeting: &Meeting, id: SpeakerId) -> String {
     }
 }
 
-fn is_unnamed_microphone(meeting: &Meeting, id: SpeakerId) -> bool {
+/// Whether to include the microphone qualifier when displaying an unnamed voice.
+pub fn is_unnamed_microphone(meeting: &Meeting, id: SpeakerId) -> bool {
     meeting.speaker(id).is_some_and(|s| s.track == "mic")
         && !matches!(meeting.setup.as_deref(), Some("hybrid_room" | "in_person"))
 }

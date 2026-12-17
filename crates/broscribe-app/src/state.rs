@@ -341,13 +341,58 @@ pub enum AppEvent {
     DaemonAttached,
 }
 
+/// A review read can feed several windows. Keep the safe cause (never
+/// the library path) and translate it when each window draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewFailure {
+    heading: Option<crate::i18n::Key>,
+    cause: ReviewCause,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReviewCause {
+    File(crate::i18n::Key),
+    Read(CliError),
+}
+
+impl ReviewFailure {
+    pub(crate) fn read(error: &Error) -> Self {
+        let cause = match error {
+            Error::Io { source, .. } => ReviewCause::File(jobs::io_cause_key(source)),
+            _ => ReviewCause::Read(CliError::from_core(error)),
+        };
+        Self {
+            heading: None,
+            cause,
+        }
+    }
+
+    fn index(error: &Error) -> Self {
+        Self {
+            heading: Some(crate::i18n::Key::IdentityIndexFailed),
+            ..Self::read(error)
+        }
+    }
+
+    pub(crate) fn words_in(&self, locale: crate::i18n::Locale) -> String {
+        let cause = match &self.cause {
+            ReviewCause::File(key) => crate::i18n::t_in(locale, *key).to_owned(),
+            ReviewCause::Read(error) => error.user_text_in(locale),
+        };
+        match self.heading {
+            Some(key) => jobs::failure_text(crate::i18n::t_in(locale, key), &cause, ""),
+            None => cause,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ReviewCount {
     generation: u64,
     request: u64,
     badge_only: bool,
     count: Option<usize>,
-    error: Option<String>,
+    error: Option<ReviewFailure>,
     view: Option<WeakEntity<crate::views::review::ReviewView>>,
     reader: Arc<ReviewReader>,
     requested_tab: std::cell::Cell<Option<crate::views::review::ReviewTab>>,
@@ -367,10 +412,17 @@ pub(crate) enum IndexUpgrade {
     Checking,
     Updating,
     Ready,
-    Failed(String),
+    Failed(ReviewFailure),
 }
 
 impl IndexUpgrade {
+    pub(crate) fn failure_in(&self, locale: crate::i18n::Locale) -> Option<String> {
+        match self {
+            Self::Failed(error) => Some(error.words_in(locale)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn progress_key(&self) -> Option<crate::i18n::Key> {
         match self {
             Self::Checking => Some(crate::i18n::Key::ShellIndexChecking),
@@ -379,13 +431,8 @@ impl IndexUpgrade {
         }
     }
 
-    pub(crate) fn progress(&self) -> Option<&'static str> {
-        self.progress_key()
-            .map(|key| crate::i18n::t_in(crate::i18n::Locale::EnUs, key))
-    }
-
     pub(crate) fn blocks_review(&self) -> bool {
-        self.progress().is_some() || matches!(self, Self::Failed(_))
+        self.progress_key().is_some() || matches!(self, Self::Failed(_))
     }
 }
 
@@ -409,7 +456,7 @@ impl ReviewReader {
 struct RecheckRead {
     generation: u64,
     value: Recheck,
-    error: Option<String>,
+    error: Option<ReviewFailure>,
     /// The last agent progress event of the recheck job applied.
     seen_event: Option<(String, String, Option<String>, Option<u64>)>,
 }
@@ -1050,10 +1097,10 @@ impl AppState {
         }
     }
 
-    pub fn review_count_error(&self) -> Option<&str> {
+    pub(crate) fn review_count_error(&self) -> Option<&ReviewFailure> {
         match &self.index_upgrade {
             IndexUpgrade::Failed(error) => Some(error),
-            _ => self.review.error.as_deref(),
+            _ => self.review.error.as_ref(),
         }
     }
 
@@ -1637,8 +1684,11 @@ impl AppState {
         &self.recheck.value
     }
 
-    pub fn recheck_error(&self) -> Option<&str> {
-        self.recheck.error.as_deref()
+    pub fn recheck_error_in(&self, locale: crate::i18n::Locale) -> Option<String> {
+        self.recheck
+            .error
+            .as_ref()
+            .map(|error| error.words_in(locale))
     }
 
     /// The newest recheck requested from this app (its generation and the
@@ -1716,8 +1766,7 @@ impl AppState {
                     }
                     Err(e) => {
                         tracing::warn!("reading the speaker recheck: {}", e.code());
-                        state.recheck.error =
-                            Some(crate::jobs::core_user_text_in(crate::i18n::locale(cx), &e));
+                        state.recheck.error = Some(ReviewFailure::read(&e));
                     }
                 }
                 cx.notify();
@@ -2500,7 +2549,7 @@ impl AppState {
 
     fn run_search(&mut self, job: PageJob, cx: &mut Context<Self>) {
         cx.notify();
-        if self.index_upgrade.progress().is_some() {
+        if self.index_upgrade.progress_key().is_some() {
             return;
         }
         let generation = job.generation();
@@ -2560,11 +2609,7 @@ impl AppState {
                     Ok(()) => IndexUpgrade::Ready,
                     Err(error) => {
                         tracing::warn!(code = error.code(), "updating the library index");
-                        IndexUpgrade::Failed(jobs::failure_text(
-                            "Couldn't update the library index.",
-                            &jobs::core_user_text(&error),
-                            "",
-                        ))
+                        IndexUpgrade::Failed(ReviewFailure::index(&error))
                     }
                 };
                 state.rerun_search(cx);
@@ -2669,7 +2714,7 @@ impl AppState {
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading the review count");
-                self.review.error = Some(jobs::core_user_text(e));
+                self.review.error = Some(ReviewFailure::read(e));
             }
         }
         cx.notify();
@@ -3421,9 +3466,17 @@ mod tests {
                 cx,
             ));
             assert_eq!(
-                s.review_count_error(),
-                Some("BroScribe couldn't read its library data.")
+                s.review_count_error()
+                    .unwrap()
+                    .words_in(crate::i18n::Locale::EnUs),
+                "BroScribe couldn't read its library data."
             );
+            for locale in [crate::i18n::Locale::FrFr, crate::i18n::Locale::PtBr] {
+                assert_eq!(
+                    s.review_count_error().unwrap().words_in(locale),
+                    crate::i18n::t_in(locale, crate::i18n::Key::FeedbackCauseLibrary)
+                );
+            }
         });
     }
 
