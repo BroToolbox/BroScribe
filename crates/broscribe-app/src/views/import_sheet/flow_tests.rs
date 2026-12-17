@@ -442,9 +442,10 @@ fn import_finishing_after_reset_updates_the_list_without_replacing_the_draft(
     let (sheet, visual) = kit::root_window(cx, 880., 800., |w, cx| {
         cx.new(|cx| ImportSheet::page(state, w, cx))
     });
-    let first = dir.path().join("first.wav");
+    let first = dir.path().join("batch");
     let next = dir.path().join("next.wav");
-    std::fs::write(&first, []).unwrap();
+    std::fs::create_dir(&first).unwrap();
+    std::fs::write(first.join("broken.wav"), []).unwrap();
     std::fs::write(&next, []).unwrap();
     sheet.update_in(visual, |s, w, cx| s.append_paths(vec![first], w, cx));
     visual.run_until_parked();
@@ -470,8 +471,14 @@ fn import_finishing_after_reset_updates_the_list_without_replacing_the_draft(
         })
         .unwrap();
     runs.update(visual, |runs, cx| {
-        let outcome = ImportOutcome(json!({"meeting_id": meeting.id}));
+        // The folder failed, but the same command recovered an earlier Move.
+        let outcome = ImportOutcome(json!({
+            "imported": [],
+            "failed": [{"path":"broken.wav", "code":"decode"}],
+            "completed_moves": [{"meeting_id": meeting.id}]
+        }));
         runs.finish(id, ImportRunStatus::Done(outcome), cx);
+        assert_eq!(runs.runs()[0].activity_state(), ActivityState::Failed);
     });
     visual.run_until_parked();
     sheet.read_with(visual, |s, _| {

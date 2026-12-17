@@ -1036,9 +1036,9 @@ struct GlobalImportRuns(Entity<ImportRuns>);
 
 impl Global for GlobalImportRuns {}
 
-struct ImportPublished;
+struct ImportFinished;
 
-impl gpui::EventEmitter<ImportPublished> for ImportRuns {}
+impl gpui::EventEmitter<ImportFinished> for ImportRuns {}
 
 impl ActivityProvider for ImportRuns {
     fn activity_items(&self) -> Vec<ActivityItem> {
@@ -1256,9 +1256,8 @@ impl ImportRuns {
         if let Some(run) = self.runs.iter_mut().find(|r| r.id == id) {
             run.status = status;
             run.finished_at = Some(broscribe_core::schema::now());
-            if matches!(&run.status, ImportRunStatus::Done(outcome) if outcome.has_successes()) {
-                cx.emit(ImportPublished);
-            }
+            // Even a failed import may have completed an interrupted Move.
+            cx.emit(ImportFinished);
             cx.notify();
         }
     }

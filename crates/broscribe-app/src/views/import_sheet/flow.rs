@@ -47,7 +47,7 @@ impl ImportSheet {
         sheet.page = true;
         // The list belongs to the page. A saved import can finish after
         // “Transcribe another file” has replaced the draft.
-        cx.subscribe(&sheet.runs, |this, _, _: &ImportPublished, cx| {
+        cx.subscribe(&sheet.runs, |this, _, _: &ImportFinished, cx| {
             this.load_recent(cx);
         })
         .detach();
