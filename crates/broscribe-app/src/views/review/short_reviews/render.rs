@@ -32,9 +32,7 @@ impl ReviewView {
                     let end = self.visible_waiting_len();
                     let focused = self.short_focus.contains_focused(window, cx);
                     let stops = super::super::render::RowStops::Selected(
-                        self.selected
-                            .checked_sub(self.primary_len)
-                            .filter(|_| self.selected < end),
+                        self.waiting_tab_row(true).map(|ix| ix - self.primary_len),
                     );
                     let rows = self.list_rows(
                         &self.short_list,

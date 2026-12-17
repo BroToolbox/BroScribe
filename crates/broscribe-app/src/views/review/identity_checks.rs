@@ -58,7 +58,7 @@ pub(super) struct CheckNamingSession {
 }
 
 struct IdentityWriteOutcome {
-    history_label: &'static str,
+    history_label: Key,
     status: String,
     message: String,
     edit: Option<ReviewEdit>,
@@ -389,7 +389,7 @@ impl ReviewView {
                     })
                 })?;
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewIdLabel),
+                    history_label: Key::ReviewIdLabel,
                     status: i18n::fmt_in(locale, Key::ReviewIdKept, &[("label", &label)]),
                     message: i18n::t_in(locale, Key::ReviewIdSaved).into(),
                     edit,
@@ -423,7 +423,7 @@ impl ReviewView {
                     })
                 })?;
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewSampleLabel),
+                    history_label: Key::ReviewSampleLabel,
                     status: i18n::fmt_in(locale, Key::ReviewSampleKept, &[("label", &label)]),
                     message: i18n::t_in(locale, Key::ReviewSampleSaved).into(),
                     edit,
@@ -469,7 +469,7 @@ impl ReviewView {
                     i18n::fmt_in(locale, Key::ReviewReopened, &[("label", &label)])
                 };
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewReopenedLabel),
+                    history_label: Key::ReviewReopenedLabel,
                     status: outcome.clone(),
                     message: outcome,
                     edit,
@@ -510,7 +510,7 @@ impl ReviewView {
                     i18n::fmt_in(locale, Key::ReviewReopened, &[("label", &label)])
                 };
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewReopenedLabel),
+                    history_label: Key::ReviewReopenedLabel,
                     status: outcome.clone(),
                     message: outcome,
                     edit,
@@ -577,7 +577,7 @@ impl ReviewView {
                     ),
                 };
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewRemovedLabel),
+                    history_label: Key::ReviewRemovedLabel,
                     status: status.clone(),
                     message: status,
                     edit,
@@ -624,7 +624,7 @@ impl ReviewView {
                     &[("label", &label), ("person", &naming.person_name)],
                 );
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewIdentification),
+                    history_label: Key::ReviewIdentification,
                     status: status.clone(),
                     message: status,
                     edit,
@@ -663,7 +663,7 @@ impl ReviewView {
                     &[("person_name", &person_name)],
                 );
                 Ok(IdentityWriteOutcome {
-                    history_label: i18n::t_in(locale, Key::ReviewRemovedSampleLabel),
+                    history_label: Key::ReviewRemovedSampleLabel,
                     status: status.clone(),
                     message: status,
                     edit,

@@ -19,7 +19,7 @@ impl ReviewView {
                         } else {
                             Key::MenuEditUndoNamed
                         };
-                        i18n::fmt(key, &[("step", entry.label)], cx)
+                        i18n::fmt(key, &[("step", i18n::t(entry.label, cx))], cx)
                     },
                 )
             };

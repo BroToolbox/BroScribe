@@ -119,11 +119,11 @@ impl ReviewView {
             &self.queue_list
         };
         let selected = if dismissed {
-            self.dismissed_selection
+            (self.dismissed_selection < count).then_some(self.dismissed_selection)
         } else {
-            self.selected
+            self.waiting_tab_row(false)
         };
-        let stops = RowStops::Selected((selected < count).then_some(selected));
+        let stops = RowStops::Selected(selected);
         self.list_rows(
             list,
             (count, stops),

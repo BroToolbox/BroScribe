@@ -149,9 +149,8 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        self.identity.saving = true;
+        self.begin_identity_edit(cx);
         self.end_naming(cx);
-        self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(i18n::t(Key::ReviewShortChecking, cx).into());
         let state = self.state.read(cx);
@@ -193,7 +192,6 @@ impl ReviewView {
                         cx.notify();
                     }
                     Ok(ShortDismissal::Applied(outcome, receipt)) => {
-                        view.undo = None;
                         view.identity.remember_short(receipt, cx);
                         view.finish_short_decision(true, &outcome, cx);
                     }
@@ -353,6 +351,7 @@ mod tests {
         app.update(cx, |state, cx| state.refresh_review_count(cx));
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
         visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
         for rem in [gpui::Pixels::from(32.), gpui::Pixels::from(16.)] {
             visual.update(|window, _| window.set_rem_size(rem));
@@ -397,6 +396,12 @@ mod tests {
             assert_eq!(view.read(cx).visible_waiting_len(), 51);
             assert_eq!(tree.read(tree.find("review-short-more")).1, "Show 50 more");
         });
+        // The two lists share a selection. Shortcuts belong to the list
+        // reached by Tab, even before the first arrow key.
+        assert!(kit::tab_to(&mut visual, "Short voices"));
+        assert_eq!(view.read_with(&visual, |v, _| v.selected), 1);
+        assert!(kit::tab_to(&mut visual, "Speakers waiting for review"));
+        assert_eq!(view.read_with(&visual, |v, _| v.selected), 0);
         click(&mut visual, "review-short-dismiss-all", Role::Button);
         draw(&mut visual);
         visual.update(|window, cx| {

@@ -102,6 +102,7 @@ impl ReviewView {
         let key = row.key();
         let target = voice_label(item, cx);
         let selected = ix == self.selected;
+        let tab_stop = self.waiting_tab_row(ix >= self.primary_len) == Some(ix);
         let readable = row.fence.is_some();
         let previewing = self.identification_for(&key).is_some();
         let decorate = |button: Button, tooltip: &str, action: &dyn gpui::Action| {
@@ -116,7 +117,7 @@ impl ReviewView {
                     action,
                     Some("ReviewQueue"),
                 )
-                .tab_stop(selected)
+                .tab_stop(tab_stop)
         };
         let mut decisions = div().flex().flex_wrap().items_center().gap_2();
         if let Some(person) = accept_target(item) {
@@ -253,7 +254,7 @@ impl ReviewView {
                     .icon(gpui::assets::IconName::Ellipsis)
                     .ghost()
                     .small()
-                    .tab_stop(selected)
+                    .tab_stop(tab_stop)
                     .accessibility_label(i18n::fmt(
                         Key::ReviewMoreFor,
                         &[("speaker", &speaker)],
@@ -485,6 +486,11 @@ impl ReviewView {
         let focused = row.focused;
         let key = row.key.clone();
         let dismissed = row.dismissed;
+        let tab_stop = if dismissed {
+            selected
+        } else {
+            self.waiting_tab_row(ix >= self.primary_len) == Some(ix)
+        };
         let locale = i18n::locale(cx);
         let label = voice_in(key.1, row.title, cx);
         let title = title_or_untitled(row.title, cx);
@@ -523,7 +529,7 @@ impl ReviewView {
             speaker: &label,
             clips: row.samples,
             playable: row.source,
-            tab_stop: selected,
+            tab_stop,
             keyboard: Some(SampleKeyboard {
                 actions: [&PlaySample, &PreviousSample, &NextSample],
                 context: "ReviewQueue",
@@ -574,7 +580,7 @@ impl ReviewView {
         .role(Role::Link)
         .ghost()
         .small()
-        .tab_stop(selected)
+        .tab_stop(tab_stop)
         .accessibility_label(format!("{} · {title}", i18n::t(Key::ReviewOpenMeeting, cx)))
         .tooltip(title.to_owned());
         let index = self.cursor.index(&pkey, row.samples.len());

@@ -216,7 +216,7 @@ impl ReviewIdentity {
 #[derive(Clone)]
 struct HistoryEntry {
     generation: u64,
-    label: &'static str,
+    label: Key,
     outcome: String,
     edit: HistoryEdit,
 }
@@ -237,12 +237,7 @@ impl ReviewIdentity {
             }
     }
 
-    pub(super) fn remember(
-        &mut self,
-        label: &'static str,
-        outcome: String,
-        edit: Option<ops::ReviewEdit>,
-    ) {
+    pub(super) fn remember(&mut self, label: Key, outcome: String, edit: Option<ops::ReviewEdit>) {
         self.redo_edits.clear();
         if let Some(edit) = edit {
             self.push(HistoryEntry {
@@ -259,7 +254,7 @@ impl ReviewIdentity {
             self.redo_edits.clear();
             self.push(HistoryEntry {
                 generation: 0,
-                label: i18n::t(Key::ReviewShortHistory, cx),
+                label: Key::ReviewShortHistory,
                 outcome: i18n::t(Key::ReviewShortDone, cx).into(),
                 edit: HistoryEdit::Short(receipt),
             });
@@ -550,7 +545,7 @@ impl ReviewView {
                                 ));
                             }
                             (
-                                i18n::t_in(locale, Key::ReviewIdentification),
+                                Key::ReviewIdentification,
                                 message,
                                 learning,
                                 true,
@@ -580,13 +575,7 @@ impl ReviewView {
                                     &[("files", &files)],
                                 ));
                             }
-                            (
-                                i18n::t_in(locale, Key::ReviewMergeLabel),
-                                message,
-                                None,
-                                true,
-                                Vec::new(),
-                            )
+                            (Key::ReviewMergeLabel, message, None, true, Vec::new())
                         })
                     }
                     Write::Separate(pair, revision) => {
@@ -602,7 +591,7 @@ impl ReviewView {
                         }
                         ops::dismiss_person_duplicate(tx, &pair).map(|()| {
                             (
-                                i18n::t_in(locale, Key::ReviewDifferentLabel),
+                                Key::ReviewDifferentLabel,
                                 i18n::t_in(locale, Key::ReviewSeparated).into(),
                                 None,
                                 false,
@@ -738,7 +727,7 @@ impl ReviewView {
             let (entry, result) = task.await;
             view.update(cx, |view, cx| {
                 view.identity.saving = false;
-                let label = entry.label;
+                let label = i18n::t(entry.label, cx);
                 match result {
                     Ok(()) => {
                         let to = if redo {
@@ -791,7 +780,7 @@ impl ReviewView {
     fn replay_short(
         &mut self,
         mut receipt: ops::BulkDismiss,
-        label: &'static str,
+        label: Key,
         redo: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1168,11 +1157,17 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 assert!(first.is_some() && second.is_some());
-                view.identity
-                    .remember("first separation", "First separation.".into(), first);
+                view.identity.remember(
+                    Key::ReviewDifferentLabel,
+                    "First separation.".into(),
+                    first,
+                );
                 let shown = view.replay_target(false).unwrap();
-                view.identity
-                    .remember("next separation", "Next separation.".into(), second);
+                view.identity.remember(
+                    Key::ReviewDifferentLabel,
+                    "Next separation.".into(),
+                    second,
+                );
                 view.replay_shown(false, &shown, cx);
                 assert!(!view.identity.saving);
                 assert_eq!(view.identity.undo_edits.len(), 2);

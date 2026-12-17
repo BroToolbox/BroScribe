@@ -687,6 +687,8 @@ pub struct ReviewView {
     /// it reloads once when the queue is shown again.
     stale: bool,
     selected: usize,
+    /// Last voice in the other waiting list, if still available on Tab.
+    other_list_selection: Option<usize>,
     naming: Option<NamingSession>,
     /// Bumped by every naming start and end; a picker's choice only counts
     /// while its session is current.
@@ -851,6 +853,7 @@ impl ReviewView {
             seen_review_request: 0,
             stale: false,
             selected: 0,
+            other_list_selection: None,
             naming: None,
             naming_generation: 0,
             saving: None,
@@ -888,14 +891,12 @@ impl ReviewView {
             render::QueueSection::Dismissed,
         ] {
             let focus = view.list_box_focus(kind).clone();
-            let shown = crate::ui::kit::on_keyboard_focus(
-                &focus,
-                window,
-                cx,
-                move |this: &mut Self, _, cx| {
+            // Shift+Tab can enter on a row control before the list box.
+            let shown = cx.on_focus_in(&focus, window, move |this, window, cx| {
+                if window.last_input_was_keyboard() {
                     this.show_selection_in(kind, cx);
-                },
-            );
+                }
+            });
             view._subscriptions.push(shown);
         }
         view.reload(cx);
@@ -1092,6 +1093,13 @@ impl ReviewView {
                     .dismissed
                     .get(self.dismissed_selection)
                     .map(DismissedEntry::key);
+                self.other_list_selection = self
+                    .other_list_selection
+                    .and_then(|i| self.rows.get(i))
+                    .and_then(|old| {
+                        let key = old.key();
+                        snapshot.rows.iter().position(|row| row.key() == key)
+                    });
                 self.rows = snapshot.rows;
                 self.primary_len = self.rows.partition_point(|row| !row.entry.too_short);
                 self.decision_count = snapshot.decision_count;
@@ -1201,6 +1209,9 @@ impl ReviewView {
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.visible_waiting_len() && ix != self.selected {
+            if (ix < self.primary_len) != (self.selected < self.primary_len) {
+                self.other_list_selection = Some(self.selected);
+            }
             self.selected = ix;
             self.reveal_selection = true;
             cx.notify();
@@ -1345,6 +1356,12 @@ impl ReviewView {
                 self.select(next, cx);
             }
             self.reveal_laid_out_selection(cx);
+            self.focus_selected_list(window, cx);
+            return;
+        }
+        // A refresh can move the selection into the other list while this
+        // one still owns the keyboard. Reveal the target before acting.
+        if !self.selected_list_focus().contains_focused(window, cx) {
             self.focus_selected_list(window, cx);
             return;
         }
@@ -1537,6 +1554,9 @@ impl ReviewView {
         let Some(tab) = self.state.read(cx).take_review_tab() else {
             return false;
         };
+        // Back can restore a tab before our route observer runs. The shell
+        // needs the restored list's focus handle as soon as this returns.
+        self.clear_focus(cx);
         self.select_tab(tab, cx);
         true
     }
@@ -2117,7 +2137,7 @@ impl ReviewView {
                         );
                         view.focus_named(&key, [focus.0.clone()]);
                         view.identity.remember(
-                            i18n::t(Key::ReviewIdentification, cx),
+                            Key::ReviewIdentification,
                             i18n::fmt(
                                 Key::ReviewNamedHistory,
                                 &[("label", &label), ("person", &naming.person_name)],
@@ -2417,27 +2437,41 @@ impl ReviewView {
         }
     }
 
-    /// Bring a long list's selected row into the list's view, as its list
-    /// box takes focus. The selection itself stays.
-    fn show_selection_in(&mut self, kind: render::QueueSection, cx: &mut Context<Self>) {
-        let (list, local) = match kind {
-            render::QueueSection::Waiting => (
-                &self.queue_list,
-                (self.selected < self.primary_len).then_some(self.selected),
-            ),
-            render::QueueSection::Short => (
-                &self.short_list,
-                self.selected
-                    .checked_sub(self.primary_len)
-                    .filter(|_| self.selected < self.visible_waiting_len()),
-            ),
-            render::QueueSection::Dismissed => (
-                &self.dismissed_list,
-                (self.dismissed_selection < self.dismissed.len())
-                    .then_some(self.dismissed_selection),
-            ),
+    /// Arrow navigation spans both lists. Keep a stable Tab stop in each
+    /// direction, including when Shift+Tab lands on the last row control.
+    fn waiting_tab_row(&self, short: bool) -> Option<usize> {
+        let range = if short {
+            self.primary_len..self.visible_waiting_len()
+        } else {
+            0..self.primary_len
         };
-        if local.is_some_and(|local| kit::show_list_item(list, local)) {
+        [
+            Some(self.selected),
+            self.other_list_selection,
+            Some(range.start),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|i| range.contains(i))
+    }
+
+    fn show_selection_in(&mut self, kind: render::QueueSection, cx: &mut Context<Self>) {
+        if self.focus.is_some() {
+            return;
+        }
+        let index = if matches!(kind, render::QueueSection::Dismissed) {
+            self.dismissed_selection
+        } else {
+            let Some(index) = self.waiting_tab_row(matches!(kind, render::QueueSection::Short))
+            else {
+                return;
+            };
+            self.select(index, cx);
+            index
+        };
+        if let Some((list, local)) = self.virtual_waiting_list(index)
+            && kit::show_list_item(list, local)
+        {
             cx.notify();
         }
     }

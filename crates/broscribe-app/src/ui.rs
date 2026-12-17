@@ -8306,7 +8306,9 @@ mod tests {
                     .is_some_and(|review| review.read(cx).focused_mode().is_some())
             })
         };
-        state.update(visual, |state, cx| state.open_review(cx));
+        state.update(visual, |state, cx| {
+            state.open_review_tab(ReviewTab::Dismissed, cx)
+        });
         state.update(visual, |state, cx| {
             state.open_identify(Some(id.clone()), cx)
         });
@@ -8315,6 +8317,11 @@ mod tests {
         visual.dispatch_action(crate::menu::NavigateBack);
         visual.run_until_parked();
         assert!(!focused(visual));
+        visual.update(|window, cx| {
+            let review = main.read(cx).review_view().unwrap();
+            assert_eq!(review.read(cx).active_tab(), ReviewTab::Dismissed);
+            assert!(review.focus_handle(cx).is_focused(window));
+        });
         assert_eq!(
             state.read_with(visual, |state, _| state.route().clone()),
             Route::Review
