@@ -2287,7 +2287,7 @@
     "other": "Nomeado durante a gravação em {n} trechos"
   },
   "review.name_for": "Nome para {voice}",
-  "review.all_lines": "Todas as falas de {voice}",
+  "review.all_lines": "Todas as falas de {voice} · O BroScribe aprende esta voz",
   "review.stale": "A seleção mudou. Revise a seleção atual e tente novamente.",
   "review.speaker_changed": "O falante mudou. Revise a seleção atual e tente novamente.",
   "review.nothing_to_reject": "Este falante não tem sugestão para rejeitar.",

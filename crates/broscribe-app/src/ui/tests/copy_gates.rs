@@ -1156,6 +1156,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/review/mod.rs",
         &[
+            "ReviewRow::conflict_text",
             "ReviewView::summary_in",
             "review_summary_in",
             "ReviewView::open_row_menu",

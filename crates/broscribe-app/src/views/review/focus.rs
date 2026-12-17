@@ -339,7 +339,7 @@ impl ReviewView {
         self.snapshot_generation += 1;
         self.end_naming(cx);
         self.staged_name = None;
-        self.clear_identity_preview();
+        self.clear_identity_preview(cx);
         self.tab = ReviewTab::Identify;
         self.row_popup = None;
         self.message = None;
@@ -370,7 +370,7 @@ impl ReviewView {
             self.waveform = Waveform::default();
             self.staged_name = None;
             self.end_naming(cx);
-            self.clear_identity_preview();
+            self.clear_identity_preview(cx);
             self.playback.stop(&self.state, cx);
             self.reveal_selection = true;
             cx.notify();
@@ -460,7 +460,7 @@ impl ReviewView {
                 .is_some_and(|(key, _, _)| Some(key) != current.as_ref());
         if stale {
             self.staged_name = None;
-            self.clear_identity_preview();
+            self.clear_identity_preview(cx);
             self.clear_focus_selection();
             self.report_stale_selection(cx);
         }
@@ -869,7 +869,7 @@ impl ReviewView {
         self.snapshot_generation += 1;
         self.staged_name = None;
         self.clear_focus_selection();
-        self.clear_identity_preview();
+        self.clear_identity_preview(cx);
         self.identify_scroll.set_offset(gpui::Point::default());
         match self.focus_phase() {
             Phase::Voice(ix) => {

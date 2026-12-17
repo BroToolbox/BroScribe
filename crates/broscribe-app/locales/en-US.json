@@ -2440,7 +2440,7 @@
     "other": "Named while recording on {n} lines"
   },
   "review.name_for": "Name for {voice}",
-  "review.all_lines": "All lines of {voice}",
+  "review.all_lines": "All of {voice}'s lines · BroScribe learns this voice",
   "review.stale": "The review selection changed. Review the latest selection and try again.",
   "review.speaker_changed": "The speaker changed. Review the latest selection and try again.",
   "review.nothing_to_reject": "This speaker has no suggestion to reject.",

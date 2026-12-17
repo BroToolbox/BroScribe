@@ -292,7 +292,7 @@ impl ReviewView {
         }
         self.select_tab(ReviewTab::Duplicates, cx);
         self.scroll.set_offset(gpui::Point::default());
-        self.clear_identity_preview();
+        self.clear_identity_preview(cx);
         self.playback.stop(&self.state, cx);
         self.end_naming(cx);
         self.row_popup = None;
@@ -369,14 +369,16 @@ impl ReviewView {
             .iter()
             .map(|(o, _)| o.allows(person) && self.focus_includes(&key, &o.meeting_id))
             .collect();
-        self.snapshot_generation += 1;
-        self.identity.identify = Some(Identification {
-            key,
-            choice,
-            label: name.unwrap_or(label),
-            group,
-            chosen,
-        });
+        self.set_identification(
+            Some(Identification {
+                key,
+                choice,
+                label: name.unwrap_or(label),
+                group,
+                chosen,
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -615,7 +617,7 @@ impl ReviewView {
                             view.focus_named(key, named);
                         }
                         view.identity.remember(label, message.clone(), edit);
-                        view.clear_identity_preview();
+                        view.clear_identity_preview(cx);
                         view.message = Some(message);
                         view.message_kind = StatusKind::Done;
                         if let Some(focus) = focus {
@@ -634,9 +636,9 @@ impl ReviewView {
                     Err(e) => {
                         if e.code() == "review_selection_changed" {
                             view.clear_focus_selection();
-                            view.clear_identity_preview();
+                            view.clear_identity_preview(cx);
                         } else if merging && e.code() == "invalid_input" {
-                            view.clear_identity_preview();
+                            view.clear_identity_preview(cx);
                         }
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(failure_text(
@@ -704,7 +706,7 @@ impl ReviewView {
             return;
         }
         self.begin_identity_edit(cx);
-        self.clear_identity_preview();
+        self.clear_identity_preview(cx);
         self.end_naming(cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(

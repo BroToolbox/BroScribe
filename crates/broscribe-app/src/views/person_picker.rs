@@ -277,10 +277,14 @@ fn build_index(mut people: Vec<PickerPerson>) -> PeopleIndex {
 /// Every registered person, ready to search (reads the disk: background
 /// executor). Empty without an index.
 pub fn load_people(lib: &Library) -> Result<PeopleIndex> {
-    load_people_excluding(lib, None)
+    load_people_excluding(lib, None, Locale::EnUs)
 }
 
-fn load_people_excluding(lib: &Library, excluded: Option<&PersonId>) -> Result<PeopleIndex> {
+fn load_people_excluding(
+    lib: &Library,
+    excluded: Option<&PersonId>,
+    locale: Locale,
+) -> Result<PeopleIndex> {
     let root = lib.root();
     let mut summaries = match Index::open_readonly(root) {
         Ok(index) => index.list_people()?,
@@ -289,6 +293,13 @@ fn load_people_excluding(lib: &Library, excluded: Option<&PersonId>) -> Result<P
     };
     if let Some(excluded) = excluded {
         summaries.retain(|person| &person.id != excluded);
+    }
+    // Index the same fallback the picker displays, including for duplicate
+    // names and the check before offering to create a new person.
+    for person in &mut summaries {
+        if person.is_self && person.name.trim().is_empty() {
+            person.name = i18n::t_in(locale, Key::PeopleListMe).to_owned();
+        }
     }
     Ok(index_people(summaries))
 }
@@ -594,6 +605,12 @@ impl PersonPicker {
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ReviewPickerInput, cx)));
         let subscriptions = vec![
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this: &mut Self, window, cx| {
+                this.input.update(cx, |input, cx| {
+                    input.set_placeholder(i18n::t(Key::ReviewPickerInput, cx), window, cx)
+                });
+                this.reload(cx);
+            }),
             cx.subscribe(
                 &input,
                 |this: &mut Self, input, ev: &InputEvent, cx| match ev {
@@ -665,9 +682,10 @@ impl PersonPicker {
         self.error = None;
         let lib = self.state.read(cx).library().clone();
         let excluded = self.excluded_person.clone();
+        let locale = i18n::locale(cx);
         let task = cx
             .background_executor()
-            .spawn(async move { load_people_excluding(&lib, excluded.as_ref()) });
+            .spawn(async move { load_people_excluding(&lib, excluded.as_ref(), locale) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |picker, cx| picker.apply_people(generation, result, cx))

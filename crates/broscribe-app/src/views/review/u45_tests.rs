@@ -1333,6 +1333,11 @@ fn waiting_keyboard_moves_active_descendant_by_pages_and_enters_name(cx: &mut Te
     }
     cx.simulate_keystrokes(window.into(), "enter");
     cx.run_until_parked();
+    let tree = rendered(window, cx);
+    assert_eq!(
+        tree.read(tree.find("review-naming-scope-0")).1,
+        crate::ui::naming_popover::all_lines("Voice 1")
+    );
     window
         .update(cx, |view, _, _| {
             assert_eq!(view.naming.as_ref().unwrap().key.1, sid(1));

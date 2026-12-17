@@ -22,6 +22,7 @@ struct BatchResult {
 #[derive(Default)]
 struct RestoreResult {
     restored: usize,
+    first_restored: Option<RowKey>,
     conflicts: usize,
     retry: Vec<RestoreOccurrence>,
     retry_cause: Option<String>,
@@ -111,7 +112,7 @@ impl ReviewView {
         let cli = app.cli().clone();
         let label = voice_label(&row.entry.item, cx);
         let route = self.route_generation;
-        self.clear_identity_preview();
+        self.clear_identity_preview(cx);
         self.end_naming(cx);
         self.begin_identity_edit(cx);
         self.message = None;
@@ -170,8 +171,8 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) {
         let lib = self.state.read(cx).library().clone();
-        // Keep the offer until we know which occurrences need a retry.
         self.playback.stop(&self.state, cx);
+        // Keep the offer until we know which occurrences need a retry.
         self.identity.saving = true;
         self.message = None;
         cx.notify();
@@ -191,7 +192,14 @@ impl ReviewView {
                     )
                     .map(|(_, outcome)| outcome);
                     match result {
-                        Ok(outcome) => batch.restored += usize::from(outcome.changed),
+                        Ok(outcome) => {
+                            if outcome.changed {
+                                batch.restored += 1;
+                                if !outcome.dismissed {
+                                    batch.first_restored.get_or_insert(receipt.key);
+                                }
+                            }
+                        }
                         Err(error)
                             if matches!(
                                 error.code(),
@@ -253,6 +261,7 @@ impl ReviewView {
                             .as_ref()
                             .is_some_and(|undo| undo.generation == generation)
                         {
+                            view.reselect = batch.first_restored;
                             if batch.retry.is_empty() {
                                 view.undo = None;
                             } else if let Some(undo) = &mut view.undo {

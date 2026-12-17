@@ -209,8 +209,11 @@ impl ReviewView {
                                 .children(clip.clone().map(|clip| {
                                     self.identity_play(
                                         ("identify-sample", ix),
-                                        format!("identify/{}/{}", o.meeting_id, o.speaker_id)
-                                            .into(),
+                                        format!(
+                                            "{PREVIEW_SAMPLE_PREFIX}{}/{}",
+                                            o.meeting_id, o.speaker_id
+                                        )
+                                        .into(),
                                         clip,
                                         cx,
                                     )
@@ -554,7 +557,7 @@ impl ReviewView {
                             move |this: &mut Self, window, cx| {
                                 this.focus_selected_list(window, cx);
                                 if similarity.is_none() {
-                                    this.clear_identity_preview();
+                                    this.clear_identity_preview(cx);
                                 } else {
                                     this.identity.merge = None;
                                 }

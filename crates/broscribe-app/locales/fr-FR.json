@@ -2172,7 +2172,7 @@
   "review.conflicts": "Conflits",
   "review.conflict_unknown": "quelqu’un",
   "review.conflict_caption_name": "{name} (sous-titres)",
-  "review.conflict_line": "{name} à {time}",
+  "review.conflict_line": "{name} ({time})",
   "review.conflict_caption": "Vérifiez {voice}. L’application de réunion affichait {name}. Vous avez attribué ces répliques à {lines}.",
   "review.conflict_rejected": "Vérifiez {voice}. Vous avez écarté {name} pour cette voix.",
   "review.conflict_rejected_lines": "Vérifiez {voice}. Vous avez écarté {name} et attribué ces répliques à {lines}.",
@@ -2287,7 +2287,7 @@
     "other": "Nommé pendant l’enregistrement dans {n} répliques"
   },
   "review.name_for": "Nom pour {voice}",
-  "review.all_lines": "Toutes les répliques de {voice}",
+  "review.all_lines": "Toutes les répliques de {voice} · BroScribe apprend cette voix",
   "review.stale": "La sélection a changé. Vérifiez la sélection actuelle et réessayez.",
   "review.speaker_changed": "L’intervenant a changé. Vérifiez la sélection actuelle et réessayez.",
   "review.nothing_to_reject": "Aucune suggestion à rejeter pour cet intervenant.",

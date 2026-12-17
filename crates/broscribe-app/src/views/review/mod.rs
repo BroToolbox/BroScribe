@@ -833,6 +833,8 @@ fn revisions(state: &Entity<AppState>, cx: &App) -> (u64, u64, u64) {
     )
 }
 
+const PREVIEW_SAMPLE_PREFIX: &str = "identify/";
+
 fn playback_key(key: &RowKey) -> SharedString {
     format!("{}/{}", key.0, key.1).into()
 }
@@ -856,7 +858,7 @@ impl ReviewView {
                     if !shown && this.shown {
                         this.end_naming(cx);
                         this.playback.stop(&this.state, cx);
-                        this.clear_identity_preview();
+                        this.clear_identity_preview(cx);
                         this.undo = None;
                         this.row_popup = None;
                         this.focus = None;
@@ -1176,10 +1178,20 @@ impl ReviewView {
             Ok(snapshot) => {
                 self.loaded = true;
                 self.snapshot_generation += 1;
-                let restored = self
-                    .reselect
-                    .take()
-                    .filter(|key| snapshot.rows.iter().any(|row| row.key() == *key));
+                let restored = self.reselect.take().and_then(|key| {
+                    if snapshot.rows.iter().any(|row| row.key() == key) {
+                        return Some(key);
+                    }
+                    // A restored occurrence can fold into a different row, for
+                    // example if only some meetings were dismissed.
+                    snapshot.identity.groups.iter().find_map(|(row, group)| {
+                        group
+                            .members
+                            .iter()
+                            .any(|(o, _)| o.key() == (&key.0, key.1))
+                            .then(|| row.clone())
+                    })
+                });
                 let reveal_restored = restored.is_some();
                 let old_waiting_index = self.selected;
                 let old_dismissed_index = self.dismissed_selection;
@@ -1327,14 +1339,27 @@ impl ReviewView {
         }
     }
 
-    fn clear_identification(&mut self) {
-        if self.identity.identify.take().is_some() {
-            self.snapshot_generation += 1;
+    fn set_identification(
+        &mut self,
+        next: Option<identity::Identification>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.identity.identify.is_none() && next.is_none() {
+            return;
         }
+        if self
+            .playback
+            .active()
+            .is_some_and(|key| key.starts_with(PREVIEW_SAMPLE_PREFIX))
+        {
+            self.playback.stop(&self.state, cx);
+        }
+        self.identity.identify = next;
+        self.snapshot_generation += 1;
     }
 
     fn cancel_identification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_identification();
+        self.set_identification(None, cx);
         self.clear_focus_selection();
         self.playback.stop(&self.state, cx);
         if self.focus.is_some() {
@@ -1343,8 +1368,8 @@ impl ReviewView {
         cx.notify();
     }
 
-    fn clear_identity_preview(&mut self) {
-        self.clear_identification();
+    fn clear_identity_preview(&mut self, cx: &mut Context<Self>) {
+        self.set_identification(None, cx);
         self.identity.clear_preview();
     }
 
@@ -1666,7 +1691,7 @@ impl ReviewView {
         if self.tab != tab {
             // Callbacks from a discarded row must not act on the next tab.
             self.snapshot_generation += 1;
-            self.clear_identity_preview();
+            self.clear_identity_preview(cx);
             self.playback.stop(&self.state, cx);
             self.end_naming(cx);
             self.row_popup = None;
@@ -1759,7 +1784,7 @@ impl ReviewView {
         let proposed = focus::proposed_person(&row.entry.item).cloned();
         let revision = row.speaker_revision();
         let fence = row.fence.clone();
-        self.clear_identification();
+        self.set_identification(None, cx);
         let Some(fence) = fence else {
             self.end_naming(cx);
             self.message_kind = StatusKind::Attention;
@@ -2000,7 +2025,7 @@ impl ReviewView {
                 }
                 return;
             }
-            self.clear_identification();
+            self.set_identification(None, cx);
             let revision = match &action {
                 Action::Name { revision, .. } => revision.clone(),
                 _ => revision,
