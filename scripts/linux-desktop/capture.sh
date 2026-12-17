@@ -342,10 +342,11 @@ capture review.png "$main_window"
 click "$main_window" Today "list item"
 a11y find "All action items" --role button --timeout 20 > /dev/null
 click "$main_window" "All action items" button
-a11y find "Action items (" --role heading --timeout 20 > /dev/null
-a11y find "Decisions (" --role heading --timeout 20 > /dev/null
-a11y find "Split the sign-up form into two workshop time slots" --contains --timeout 20 > /dev/null
-a11y find "Run three telescope stations" --contains --timeout 20 > /dev/null
+# Decisions has its own tab. Wait for the first due action in the open group.
+a11y find Actions --role "page tab" --timeout 20 > /dev/null
+a11y find Decisions --role "page tab" --timeout 20 > /dev/null
+a11y find Open --role heading --timeout 20 > /dev/null
+a11y find "Split the sign-up form into two workshop time slots" --role "list item" --contains --timeout 20 > /dev/null
 absent_indicators
 capture actions.png "$main_window"
 
