@@ -455,7 +455,9 @@ impl ActionsView {
         let library = self.state.read(cx).library().clone();
         let filters = self.filters.clone();
         let revision = self.revisions;
-        let catalog = if refresh || self.results_revision != Some(revision) {
+        let pending = Some((kit::StatusKind::Attention, CopyKey::ActionsSavedPending));
+        let check_repair = *self.last_write_notice() == pending;
+        let catalog = if refresh || check_repair || self.results_revision != Some(revision) {
             None
         } else {
             self.results.as_ref().map(|results| results.catalog.clone())
@@ -466,17 +468,28 @@ impl ActionsView {
             if debounce {
                 executor.timer(DEBOUNCE).await;
             }
-            let results = executor
-                .spawn(async move { data::read_in(&library, &filters, catalog, locale) })
+            let (results, repaired) = executor
+                .spawn(async move {
+                    let results = data::read_in(&library, &filters, catalog, locale);
+                    // A read can repair manual actions but still return stale meeting rows.
+                    let repaired = check_repair
+                        && results.is_ok()
+                        && broscribe_core::index::Index::health_for(&library)
+                            .is_ok_and(|health| health.is_current());
+                    (results, repaired)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.read = None;
                 match results {
                     Ok(results) => {
-                        if revision == Self::revisions(this.state.read(cx))
-                            && let Some(editor) = this.editor.as_mut()
-                        {
-                            editor.initial_owner(&results.catalog);
+                        if revision == Self::revisions(this.state.read(cx)) {
+                            if repaired && *this.last_write_notice() == pending {
+                                *this.last_write_notice() = None;
+                            }
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.initial_owner(&results.catalog);
+                            }
                         }
                         this.results = Some(results);
                         this.results_revision = Some(revision);

@@ -326,12 +326,12 @@ impl TodayView {
             return Some(
                 column(kit::SPACE_2)
                     .children(feedback)
-                    .child(kit::status_line(
+                    .child(kit::focus_target(kit::retry_line(
                         "today-action-read-error",
-                        StatusKind::Failed,
                         t(Key::ActionsTodayFailed),
                         cx,
-                    )),
+                        |view, _, cx| view.sync_library(true, cx),
+                    ))),
             );
         }
         let actions = &rows.actions;

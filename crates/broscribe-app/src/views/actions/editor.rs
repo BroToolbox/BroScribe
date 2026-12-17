@@ -102,6 +102,13 @@ fn presets(today: NaiveDate) -> [(Key, Option<NaiveDate>); 5] {
 }
 
 impl ActionsView {
+    // Cancel restores the last write notice, even if a refresh finished while editing.
+    pub(super) fn last_write_notice(&mut self) -> &mut Option<(kit::StatusKind, Key)> {
+        self.editor
+            .as_mut()
+            .map_or(&mut self.outcome, |editor| &mut editor.previous_outcome)
+    }
+
     // On entry from a meeting the retained page may still have the people
     // from an earlier visit. Wait for the current catalog before choosing Me.
     fn editor_catalog(&self, cx: &App) -> Option<&data::Catalog> {

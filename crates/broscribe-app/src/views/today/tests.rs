@@ -503,7 +503,7 @@ mod cases {
         );
         view.update(visual, |view, cx| {
             view.library_version.as_mut().unwrap().day = now.date_naive().pred_opt().unwrap();
-            view.sync_library(cx);
+            view.sync_library(false, cx);
         });
         visual.run_until_parked();
         view.read_with(visual, |view, _| {
@@ -574,7 +574,6 @@ mod cases {
             })
         });
         visual.run_until_parked();
-        db.execute_batch("DROP TRIGGER reject_update").unwrap();
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
                 assert_eq!(
@@ -583,6 +582,19 @@ mod cases {
                 );
                 view.set_active(true, window, cx);
             })
+        });
+        visual.run_until_parked();
+        // The first return still hits the fault. The next visit must retry
+        // even though no meeting or person changed in between.
+        visual
+            .update(a11y_tree::draw_and_read)
+            .find("today-action-read-error-retry");
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| view.set_active(false, window, cx));
+        });
+        db.execute_batch("DROP TRIGGER reject_update").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| view.set_active(true, window, cx));
         });
         visual.run_until_parked();
         view.read_with(visual, |view, _| {

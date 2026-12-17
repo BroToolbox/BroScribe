@@ -440,7 +440,7 @@ impl TodayView {
             cx.observe(&state, |view: &mut Self, _, cx| {
                 view.sync_local_worker(cx);
                 view.sync_activity(cx);
-                view.sync_library(cx);
+                view.sync_library(false, cx);
             }),
             cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
         ];
@@ -529,7 +529,7 @@ impl TodayView {
         }
         self.sync_local_worker(cx);
         self.sync_activity(cx);
-        self.sync_library(cx);
+        self.sync_library(true, cx);
         self.sync_capture(cx);
         self.sync_grace(cx);
         self.refresh_calendar(cx);
@@ -544,7 +544,7 @@ impl TodayView {
                             .as_ref()
                             .is_some_and(|v| v.day != chrono::Local::now().date_naive())
                         {
-                            view.sync_library(cx);
+                            view.sync_library(false, cx);
                         }
                         view.refresh_calendar(cx);
                     })
@@ -695,7 +695,7 @@ impl TodayView {
         }
     }
 
-    fn sync_library(&mut self, cx: &mut Context<Self>) {
+    fn sync_library(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
         if !self.active {
             return;
         }
@@ -730,7 +730,13 @@ impl TodayView {
             cx.notify();
         }
         if self.library_version.as_ref() == Some(&version) {
-            return;
+            // A temporary fault can clear without a library revision. Retry
+            // on an explicit request or a return visit, never on every notification.
+            let failed = self.index_problem.is_some()
+                || self.rows.as_ref().is_some_and(|rows| rows.action_error);
+            if !retry_failed || !failed || self.library_read.is_some() {
+                return;
+            }
         }
         self.library_version = Some(version.clone());
         let read = cx
@@ -786,7 +792,7 @@ impl TodayView {
         if shown != self.library_version.as_ref()
             || shown.is_none_or(|v| v.root != root || v.day != day)
         {
-            self.sync_library(cx);
+            self.sync_library(false, cx);
             if !self.has_action_warning() {
                 self.action_feedback = Some((StatusKind::Attention, Key::ActionsListRefreshed));
             }
