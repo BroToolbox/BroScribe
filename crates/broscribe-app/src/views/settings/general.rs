@@ -13,14 +13,14 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LoginError {
     UnexpectedAnswer,
-    Cli(String),
+    Cli(CliError),
 }
 
 impl LoginError {
-    pub(super) fn message_in(&self, locale: Locale) -> &str {
+    pub(super) fn message_in(&self, locale: Locale) -> String {
         match self {
-            Self::UnexpectedAnswer => i18n::t_in(locale, Key::CommonUnexpectedAnswer),
-            Self::Cli(detail) => detail.as_str(),
+            Self::UnexpectedAnswer => i18n::t_in(locale, Key::CommonUnexpectedAnswer).to_owned(),
+            Self::Cli(error) => error.user_text_in(locale),
         }
     }
 }
@@ -465,7 +465,7 @@ impl SettingsView {
                 StatusKind::Failed,
                 failure_text(
                     i18n::t_in(locale, Key::SettingsChangeFailed),
-                    e.message_in(locale),
+                    &e.message_in(locale),
                     "",
                 ),
                 cx,

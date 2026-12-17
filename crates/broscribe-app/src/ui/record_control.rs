@@ -12,7 +12,7 @@ use gpui::{
     Window, div,
 };
 
-use crate::daemon::{DaemonClient, agent_error_text};
+use crate::daemon::{DaemonClient, agent_error_text_in};
 use crate::i18n::{self, Key, Locale};
 use crate::jobs::failure_text;
 use crate::launch::{AgentRecovery, AgentStartStatus, AgentStarter};
@@ -876,7 +876,7 @@ impl RecordControl {
                     } else {
                         this.failure = Some(RecordControlFailure::Command {
                             kind: command_kind,
-                            cause: agent_error_text(&error),
+                            cause: agent_error_text_in(crate::i18n::locale(cx), &error),
                         });
                     }
                 }

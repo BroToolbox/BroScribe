@@ -418,7 +418,7 @@ fn run_template(
             .is_ok_and(|(_, actual)| actual == expected)
     {
         return Err(Error::ConsentRequired(
-            "template provider consent or destination changed; start a new request".into(),
+            broscribe_core::publication::TEMPLATE_PROVIDER_CHANGED.into(),
         ));
     }
     let (_, confirmation) = selection?;

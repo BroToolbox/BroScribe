@@ -41,7 +41,8 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, sentence};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, refusal_text_in};
 use crate::state::AppState;
 use crate::ui::format::{plural, spoken_date_time};
 use crate::ui::kit::{self, ConfirmSpec, OpensMenu as _, StatusKind, confirm_line};
@@ -80,9 +81,12 @@ impl HelperError {
     /// [`crate::daemon::agent_error_text`] reads the agent's refusals, so a
     /// code whose message names a file is a fixed sentence and no path
     /// stays in the words.
-    pub fn user_text(&self) -> String {
-        crate::jobs::answered_cause(&self.code)
-            .map_or_else(|| crate::jobs::refusal_text(&self.message), str::to_owned)
+    pub fn user_text_in(&self, locale: Locale) -> String {
+        if locale == Locale::EnUs {
+            return crate::jobs::answered_cause_in(locale, &self.code)
+                .map_or_else(|| refusal_text_in(locale, &self.message), str::to_owned);
+        }
+        crate::jobs::answer_in(locale, &self.code, &self.message)
     }
 }
 
@@ -124,9 +128,9 @@ pub enum SecretControl {
 }
 
 impl IntegrationStatus {
-    pub fn label(&self) -> &'static str {
+    pub fn label_in(&self, locale: Locale) -> &'static str {
         if let Some(provider) = self.integration.calendar_provider() {
-            return self.native_state().label(provider);
+            return self.native_state().label_in(locale, provider);
         }
         if !self.microsoft_accounts.is_empty() {
             return "Verified corporate accounts";
@@ -161,13 +165,11 @@ impl IntegrationStatus {
             return match error.code.as_str() {
                 "helper_required" => NativeState::AgentMissing,
                 "helper_outdated" => NativeState::AgentOutdated,
-                _ => NativeState::AgentError(error.user_text()),
+                _ => NativeState::AgentError(Some(error.clone())),
             };
         }
         let Some(native) = self.native() else {
-            return NativeState::AgentError(
-                "BroScribe Agent didn't report calendar status.".into(),
-            );
+            return NativeState::AgentError(None);
         };
         let Some(authorization) = native.authorization else {
             return NativeState::AgentMissing;
@@ -218,7 +220,7 @@ pub enum NativeState {
     AgentMissing,
     /// The running agent predates this calendar source.
     AgentOutdated,
-    AgentError(String),
+    AgentError(Option<HelperError>),
     Denied,
     Restricted,
     WriteOnly,
@@ -237,42 +239,46 @@ pub enum NativeState {
     },
 }
 impl NativeState {
-    pub fn label(&self, _provider: CalendarProvider) -> &'static str {
-        match self {
-            Self::Unsupported => "Unavailable: system calendars need macOS",
-            Self::AgentMissing => "BroScribe Agent isn't running. Calendar access is unknown.",
-            Self::AgentOutdated => "Update BroScribe Agent",
-            Self::AgentError(_) => "Status unavailable",
-            Self::Denied => "Calendar access denied in macOS",
-            Self::Restricted => "Calendar access restricted on this Mac",
-            Self::WriteOnly => "Add-only access: events cannot be read",
-            Self::NotConnected { .. } => "Not connected",
-            Self::Pending => "Waiting for macOS",
-            Self::Connected => "Connected",
-            Self::ListFailed { .. } => "Connected, but its calendars could not be listed",
-        }
+    pub fn label_in(&self, locale: Locale, _provider: CalendarProvider) -> &'static str {
+        i18n::t_in(
+            locale,
+            match self {
+                Self::Unsupported => Key::FeedbackSettingsCalendarUnsupportedState,
+                Self::AgentMissing => Key::FeedbackSettingsCalendarAgentState,
+                Self::AgentOutdated => Key::FeedbackSettingsCalendarUpdate,
+                Self::AgentError(_) => Key::FeedbackSettingsCalendarUnavailable,
+                Self::Denied => Key::FeedbackSettingsCalendarDeniedState,
+                Self::Restricted => Key::FeedbackSettingsCalendarRestrictedState,
+                Self::WriteOnly => Key::FeedbackSettingsCalendarWriteState,
+                Self::NotConnected { .. } => Key::FeedbackSettingsCalendarNotConnected,
+                Self::Pending => Key::FeedbackSettingsCalendarWaiting,
+                Self::Connected => Key::FeedbackSettingsCalendarConnected,
+                Self::ListFailed { .. } => Key::FeedbackSettingsCalendarListState,
+            },
+        )
     }
-    pub fn guidance(&self, provider: CalendarProvider) -> Option<String> {
+    pub fn guidance_in(&self, locale: Locale, provider: CalendarProvider) -> Option<String> {
         Some(match self {
-            Self::Unsupported => "System calendars are read through macOS. On this computer, use a direct provider under Advanced.".into(),
-            Self::AgentMissing => "BroScribe Agent reads system calendars and is not running, so calendar access is unknown. Start BroScribe Agent, then refresh.".into(),
-            Self::AgentOutdated => "BroScribe Agent is older than this app and cannot read system calendars. Restart BroScribe after updating it.".into(),
-            Self::AgentError(message) => message.clone(),
-            Self::ListFailed { code, message } => native_error(
+            Self::Unsupported => i18n::t_in(locale, Key::FeedbackSettingsCalendarUnsupported).into(),
+            Self::AgentMissing => i18n::t_in(locale, Key::FeedbackSettingsCalendarMissing).into(),
+            Self::AgentOutdated => i18n::t_in(locale, Key::FeedbackSettingsCalendarOutdated).into(),
+            Self::AgentError(Some(error)) => error.user_text_in(locale),
+            Self::AgentError(None) => i18n::t_in(locale, Key::FeedbackSettingsCalendarNoReport).into(),
+            Self::ListFailed { code, message } => native_error_in(locale,
                 provider,
-                "Couldn't list the calendars.",
+                i18n::t_in(locale, Key::FeedbackSettingsCalendarList),
                 code,
-                &list_cause(&CalendarListError {
+                &list_cause_in(locale, &CalendarListError {
                     code: code.clone(),
                     message: message.clone(),
                 }),
             ),
-            Self::Denied => "Calendar access for BroScribe Agent is off. You can turn it on in System Settings › Privacy & Security › Calendars, then choose Connect.".into(),
-            Self::Restricted => "Calendar access is restricted on this Mac (for example by device management). BroScribe cannot change that.".into(),
-            Self::WriteOnly => "BroScribe Agent may only add events, not read them. Choose Full Access for it in System Settings › Privacy & Security › Calendars, then choose Connect.".into(),
+            Self::Denied => i18n::t_in(locale, Key::FeedbackSettingsCalendarDenied).into(),
+            Self::Restricted => i18n::t_in(locale, Key::FeedbackSettingsCalendarRestricted).into(),
+            Self::WriteOnly => i18n::t_in(locale, Key::FeedbackSettingsCalendarWriteOnly).into(),
             Self::NotConnected { granted: true } => "macOS already allows calendar access. Connect, then choose calendars; nothing is read before you select them.".into(),
             Self::NotConnected { granted: false } => "Connect asks macOS for calendar access. Nothing is read before you select calendars.".into(),
-            Self::Pending => "macOS has not recorded your answer. Answer its calendar prompt, then choose Connect again.".into(),
+            Self::Pending => i18n::t_in(locale, Key::FeedbackSettingsCalendarPending).into(),
             Self::Connected => return None,
         })
     }
@@ -301,16 +307,22 @@ fn spec_body(value: &Value) -> Result<Vec<u8>, String> {
 
 /// Why a calendar list failed, in words without its code: read like the
 /// CLI's own answer ([`CliError::user_text`]).
-fn list_cause(failed: &CalendarListError) -> String {
+fn list_cause_in(locale: Locale, failed: &CalendarListError) -> String {
     let CalendarListError { code, message } = failed;
-    CliError::answered(code, message.clone()).user_text()
+    CliError::answered(code, message.clone()).user_text_in(locale)
 }
 
 /// The guidance for a failed native-calendar action's stable error code;
 /// for another code, "`what` `cause`" ("Couldn't list the calendars.
 /// <Cause>."): the failure in words, never the code and never empty
 /// (WRT-04).
-pub fn native_error(provider: CalendarProvider, what: &str, code: &str, cause: &str) -> String {
+pub fn native_error_in(
+    locale: Locale,
+    provider: CalendarProvider,
+    what: &str,
+    code: &str,
+    cause: &str,
+) -> String {
     let state = match code {
         "calendar_denied" => NativeState::Denied,
         "calendar_restricted" => NativeState::Restricted,
@@ -319,11 +331,11 @@ pub fn native_error(provider: CalendarProvider, what: &str, code: &str, cause: &
         "helper_required" => NativeState::AgentMissing,
         "helper_outdated" => NativeState::AgentOutdated,
         "busy" => {
-            return "A macOS permission prompt is already open. Answer it, then refresh.".into();
+            return i18n::t_in(locale, Key::FeedbackSettingsCalendarBusy).into();
         }
         _ => return failure_text(what, cause, ""),
     };
-    state.guidance(provider).unwrap_or_default()
+    state.guidance_in(locale, provider).unwrap_or_default()
 }
 
 /// The calendars the user is choosing for one native source. It starts from the saved
@@ -364,13 +376,16 @@ impl Action {
         )
     }
     /// "Couldn't <do X>." of a failed native-calendar action.
-    fn native_failure(self) -> &'static str {
-        match self {
-            Self::Connect => "Couldn't connect the system calendars.",
-            Self::Configure => "Couldn't save the calendar choice.",
-            Self::Disconnect => "Couldn't disconnect the system calendars.",
-            _ => "Couldn't read the system calendars.",
-        }
+    fn native_failure_in(self, locale: Locale) -> &'static str {
+        i18n::t_in(
+            locale,
+            match self {
+                Self::Connect => Key::FeedbackSettingsCalendarConnect,
+                Self::Configure => Key::FeedbackSettingsCalendarSave,
+                Self::Disconnect => Key::FeedbackSettingsCalendarDisconnect,
+                _ => Key::FeedbackSettingsCalendarRead,
+            },
+        )
     }
     fn notice(self) -> &'static str {
         match self {
@@ -451,19 +466,24 @@ pub fn card_status_id(card: &Card) -> String {
 
 /// The page's Failed line when calendar status can't be read; `cause` is
 /// [`CliError::user_text`]'s words (WRT-04).
-pub fn status_error_text(cause: &str) -> String {
-    failure_text("Couldn't read the calendar status.", cause, "")
+fn status_error_text_in(locale: Locale, error: &CliError) -> String {
+    failure_text(
+        i18n::t_in(locale, Key::FeedbackSettingsCalendarStatus),
+        &error.user_text_in(locale),
+        "",
+    )
 }
 
 /// The Failed line of an integration whose settings did not parse.
-pub fn config_error_text(id: IntegrationId, error: &str) -> String {
+fn config_error_text_in(locale: Locale, id: IntegrationId, error: &str) -> String {
     failure_text(
-        &format!(
-            "{} is off because its saved settings are invalid.",
-            id.display_name()
+        &i18n::fmt_in(
+            locale,
+            Key::FeedbackSettingsCalendarConfig,
+            &[("integration", id.display_name())],
         ),
-        &sentence(error),
-        "Other calendars keep working.",
+        &refusal_text_in(locale, error),
+        i18n::t_in(locale, Key::FeedbackSettingsCalendarOthers),
     )
 }
 
@@ -640,7 +660,7 @@ pub struct IntegrationsModel {
     /// account's outcome, though the provider runs one action at a time.
     pub messages: BTreeMap<Card, CardMessage>,
     /// Reading status failed.
-    pub status_error: Option<String>,
+    pub status_error: Option<CliError>,
     status_loading: bool,
     status_loaded: bool,
     pub instructions: BTreeMap<IntegrationId, String>,
@@ -758,14 +778,14 @@ impl IntegrationsModel {
             "--clear-client-secret".into(),
         ]
     }
-    pub fn apply_statuses(&mut self, value: Value) -> Result<(), String> {
+    pub fn apply_statuses(&mut self, value: Value) -> Result<(), CliError> {
         #[derive(Deserialize)]
         struct Response {
             integrations: Vec<IntegrationStatus>,
         }
         let response: Response = serde_json::from_value(value).map_err(|error| {
             tracing::warn!(category = ?error.classify(), "reading the integrations status");
-            CliError::new("bad_output", "the calendar status couldn't be read").user_text()
+            CliError::new("bad_output", "the calendar status couldn't be read")
         })?;
         self.statuses = response
             .integrations
@@ -839,7 +859,7 @@ impl IntegrationsModel {
         self.generation
     }
     /// Applies a status read unless a newer one started; `false` when stale.
-    pub fn finish_reload(&mut self, generation: u64, result: Result<Value, String>) -> bool {
+    pub fn finish_reload(&mut self, generation: u64, result: Result<Value, CliError>) -> bool {
         if generation != self.generation {
             return false;
         }
@@ -905,8 +925,9 @@ impl IntegrationsModel {
     }
     /// A failed cancellation is reported on the sign-in's own card, which may cancel
     /// again; a successful one is followed by the sign-in's own terminal result.
-    pub fn apply_cancel_result(
+    pub fn apply_cancel_result_in(
         &mut self,
+        locale: Locale,
         id: IntegrationId,
         ticket: u64,
         result: Result<Value, CliError>,
@@ -925,13 +946,18 @@ impl IntegrationsModel {
         let card = operation.card.clone();
         self.tell(
             card,
-            failure_text("Couldn't cancel the sign-in.", &error.user_text(), ""),
+            failure_text(
+                i18n::t_in(locale, Key::FeedbackSettingsCalendarCancel),
+                &error.user_text_in(locale),
+                "",
+            ),
             true,
         );
     }
     /// Applies a finished action's result to its own card and to what it changed.
-    pub fn apply_result(
+    pub fn apply_result_in(
         &mut self,
+        locale: Locale,
         operation: &Operation,
         result: Result<Value, CliError>,
     ) -> Followup {
@@ -941,15 +967,20 @@ impl IntegrationsModel {
                 let mut text = match self.apply_success(operation, &value) {
                     // The route is removed and the selection saved; only the other
                     // routes' cached events were lost until their next read.
-                    Some(PublicError { message, .. }) => failure_text(
-                        "Stopped reading that calendar. The other selected calendars stay selected, but their cached events couldn't be kept.",
-                        &sentence(&message),
-                        "They are read again at the next sync.",
+                    Some(PublicError { code, message }) => failure_text(
+                        i18n::t_in(locale, Key::FeedbackSettingsCalendarCopy),
+                        &if code == "io" {
+                            i18n::t_in(locale, Key::FeedbackSettingsCalendarData).to_owned()
+                        } else {
+                            CliError::answered(&code, message).user_text_in(locale)
+                        },
+                        i18n::t_in(locale, Key::FeedbackSettingsCalendarNextSync),
                     ),
-                    None => Self::notice_for(operation.action, &value),
+                    None => Self::notice_for_in(locale, operation.action, &value),
                 };
                 if value["agent_notified"] == json!(false) {
-                    text.push_str(" BroScribe Agent was not notified; it uses this change when it next starts.");
+                    text.push(' ');
+                    text.push_str(i18n::t_in(locale, Key::FeedbackSettingsCalendarNotify));
                 }
                 let failed = Self::revocation_failed(operation.action, &value);
                 self.tell(operation.card.clone(), text, failed);
@@ -964,11 +995,12 @@ impl IntegrationsModel {
                 let provider = id.calendar_provider().unwrap_or(CalendarProvider::EventKit);
                 self.tell(
                     operation.card.clone(),
-                    native_error(
+                    native_error_in(
+                        locale,
                         provider,
-                        operation.action.native_failure(),
+                        operation.action.native_failure_in(locale),
                         &error.code,
-                        &error.user_text(),
+                        &error.user_text_in(locale),
                     ),
                     true,
                 );
@@ -980,8 +1012,13 @@ impl IntegrationsModel {
             }
             Err(error) => {
                 let text = match error.code.as_str() {
-                    "login_cancelled" => "Sign-in cancelled. Nothing from it was saved; the existing account, its calendars and its data are unchanged.".to_owned(),
-                    _ => error.user_text(),
+                    "login_cancelled" => {
+                        i18n::t_in(locale, Key::FeedbackSettingsCalendarCanceled).to_owned()
+                    }
+                    "conditional_access_blocked" => {
+                        i18n::t_in(locale, Key::FeedbackSettingsCalendarBlocked).to_owned()
+                    }
+                    _ => error.user_text_in(locale),
                 };
                 self.tell(operation.card.clone(), text, true);
                 Followup {
@@ -1335,7 +1372,7 @@ impl IntegrationsModel {
     }
     /// What a finished action tells the user; a changed client ID says the old sign-in is
     /// gone, and a revoking sign-out says what Google was asked and answered.
-    pub fn notice_for(action: Action, result: &Value) -> String {
+    pub fn notice_for_in(locale: Locale, action: Action, result: &Value) -> String {
         if result["client_change"]["sign_in_retired"].as_bool() == Some(true) {
             return "Client ID changed: the previous sign-in and its cached calendar were removed. Choose Sign in when you want to continue.".into();
         }
@@ -1344,10 +1381,7 @@ impl IntegrationsModel {
             return match revocation["outcome"].as_str() {
                 Some("revocation_requested") => "Signed out. Google accepted the revocation request for your OAuth project; it may take a while to take full effect.".into(),
                 Some("no_stored_grant") => format!("Signed out. No stored Google sign-in was found, so nothing was sent to Google. To remove an older grant, remove your OAuth app (the name on your consent screen) at {GOOGLE_PERMISSIONS}."),
-                _ => format!(
-                    "Signed out on this computer, but revoking at Google failed ({}), so access may still be granted. Remove your OAuth app (the name on your consent screen) at {GOOGLE_PERMISSIONS}.",
-                    revocation["code"].as_str().unwrap_or("unknown")
-                ),
+                _ => i18n::fmt_in(locale, Key::FeedbackSettingsCalendarRevoke, &[("permissions", GOOGLE_PERMISSIONS)]),
             };
         }
         if action == Action::RemoveSecret && result["client_secret_removed"] == json!(false) {
@@ -1586,7 +1620,7 @@ impl IntegrationsView {
             cx,
         );
         cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(|error| error.user_text());
+            let result = task.await;
             this.update(cx, |this, cx| {
                 if this.model.finish_reload(generation, result) {
                     cx.notify();
@@ -1624,7 +1658,9 @@ impl IntegrationsView {
                 let Some(operation) = this.model.finish(id, ticket) else {
                     return;
                 };
-                let followup = this.model.apply_result(&operation, result);
+                let followup = this
+                    .model
+                    .apply_result_in(i18n::locale(cx), &operation, result);
                 if followup.reload {
                     this.reload(cx);
                 }
@@ -1679,7 +1715,8 @@ impl IntegrationsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.model.apply_cancel_result(id, ticket, result);
+                this.model
+                    .apply_cancel_result_in(i18n::locale(cx), id, ticket, result);
                 cx.notify();
             })
             .ok();
@@ -1722,8 +1759,8 @@ impl IntegrationsView {
                     Err(error) => this.model.tell(
                         Card::provider(id),
                         failure_text(
-                            "Couldn't load the setup instructions.",
-                            &error.user_text(),
+                            i18n::t(Key::FeedbackSettingsCalendarInstructions, cx),
+                            &error.user_text_in(i18n::locale(cx)),
                             "",
                         ),
                         true,
@@ -1987,9 +2024,12 @@ impl IntegrationsView {
                 Role::Status,
                 state
                     .as_ref()
-                    .map_or("Status unavailable", |state| state.label(provider)),
+                    .map_or(i18n::t(Key::FeedbackSettingsCalendarUnavailable, cx), |state| state.label_in(i18n::locale(cx), provider)),
             ));
-        if let Some(guidance) = state.as_ref().and_then(|state| state.guidance(provider)) {
+        if let Some(guidance) = state
+            .as_ref()
+            .and_then(|state| state.guidance_in(i18n::locale(cx), provider))
+        {
             card = card.child(text_line(
                 node_id(source, "guidance"),
                 Role::Label,
@@ -2272,17 +2312,18 @@ impl IntegrationsView {
             row = row.child(kit::status_line(
                 node("access"),
                 StatusKind::Failed,
-                "Microsoft Conditional Access blocked this account. Ask your organisation's \
-                 administrator to inspect sign-in logs. Device-registration status alone does \
-                 not establish the cause. No automatic retry or alternative client will be \
-                 attempted; reconnect only after administrator approval.",
+                i18n::t(Key::FeedbackSettingsCalendarBlocked, cx),
                 cx,
             ));
         } else if let Some(error) = &account.access_error {
             row = row.child(kit::status_line(
                 node("access"),
                 StatusKind::Failed,
-                failure_text("Account unavailable.", &sentence(error), ""),
+                failure_text(
+                    i18n::t(Key::FeedbackSettingsCalendarAccount, cx),
+                    &refusal_text_in(i18n::locale(cx), error),
+                    "",
+                ),
                 cx,
             ));
         }
@@ -2550,7 +2591,11 @@ impl IntegrationsView {
                 row = row.child(kit::status_line(
                     node("groups-error"),
                     StatusKind::Failed,
-                    failure_text("Couldn't list the group calendars.", &list_cause(error), ""),
+                    failure_text(
+                        i18n::t(Key::FeedbackSettingsCalendarGroups, cx),
+                        &list_cause_in(i18n::locale(cx), error),
+                        "",
+                    ),
                     cx,
                 ));
             }
@@ -3234,7 +3279,10 @@ impl IntegrationsView {
                 .child(text_line(
                     node_id(id, "state"),
                     Role::Status,
-                    status.map_or("Status unavailable", IntegrationStatus::label),
+                    status.map_or(
+                        i18n::t(Key::FeedbackSettingsCalendarUnavailable, cx),
+                        |status| status.label_in(i18n::locale(cx)),
+                    ),
                 ));
             if let Some(status) = status {
                 // Google's verified address is the primary calendar's ID, read with the
@@ -3273,7 +3321,7 @@ impl IntegrationsView {
                     row = row.child(kit::status_line(
                         node_id(id, "config-error"),
                         StatusKind::Failed,
-                        config_error_text(id, error),
+                        config_error_text_in(i18n::locale(cx), id, error),
                         cx,
                     ));
                 }
@@ -3578,10 +3626,10 @@ impl Render for IntegrationsView {
                 cx,
             ))
         })
-        .when_some(self.model.status_error.as_deref(), |el, error| {
+        .when_some(self.model.status_error.as_ref(), |el, error| {
             el.child(kit::retry_line(
                 "calendars-status-error",
-                status_error_text(error),
+                status_error_text_in(i18n::locale(cx), error),
                 cx,
                 |this, _, cx| this.reload(cx),
             ))
@@ -3998,9 +4046,12 @@ mod tests {
             {"integration":"google","configured":false,"state":{"status":"signed_out"}},
             {"integration":"microsoft-graph","configured":true,"state":{"status":"reauth_required"}}
         ]})).unwrap();
-        assert_eq!(model.statuses[&IntegrationId::Google].label(), "Not set up");
         assert_eq!(
-            model.statuses[&IntegrationId::MicrosoftGraph].label(),
+            model.statuses[&IntegrationId::Google].label_in(Locale::EnUs),
+            "Not set up"
+        );
+        assert_eq!(
+            model.statuses[&IntegrationId::MicrosoftGraph].label_in(Locale::EnUs),
             "Sign in required"
         );
     }
@@ -4064,13 +4115,15 @@ mod tests {
                 .contains("registered")
         );
         // A retired sign-in is announced; an unchanged client keeps the plain notice.
-        let retired = IntegrationsModel::notice_for(
+        let retired = IntegrationsModel::notice_for_in(
+            Locale::EnUs,
             Action::SaveClient,
             &serde_json::json!({"client_change":{"effective_changed":true,"sign_in_retired":true}}),
         );
         assert!(retired.contains("Sign in"), "{retired}");
         assert_eq!(
-            IntegrationsModel::notice_for(
+            IntegrationsModel::notice_for_in(
+                Locale::EnUs,
                 Action::SaveClient,
                 &serde_json::json!({"client_change":{"effective_changed":false,"sign_in_retired":false}}),
             ),
@@ -4306,26 +4359,55 @@ mod tests {
         assert!(model.native_selection(NATIVE).is_err());
         // WRT-04: the guidance says what failed and why in words.
         assert_eq!(
-            state.guidance(CalendarProvider::EventKit).as_deref(),
+            state
+                .guidance_in(Locale::EnUs, CalendarProvider::EventKit)
+                .as_deref(),
             Some("Couldn't list the calendars. Synthetic.")
         );
+    }
+
+    #[test]
+    fn native_calendar_failure_uses_the_render_locale_and_hides_private_paths() {
+        let state = NativeState::AgentError(Some(HelperError {
+            code: "io".into(),
+            message: "/synthetic/private/calendar".into(),
+        }));
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let text = state
+                .guidance_in(locale, CalendarProvider::EventKit)
+                .unwrap();
+            assert_eq!(text, i18n::t_in(locale, Key::FeedbackCauseFile));
+            assert!(!text.contains("private"));
+            let busy = HelperError {
+                code: "busy".into(),
+                message: "agent busy".into(),
+            };
+            assert_eq!(
+                busy.user_text_in(locale),
+                i18n::t_in(locale, Key::FeedbackCauseBusy)
+            );
+        }
     }
 
     /// WRT-04: an unknown code with nothing known about it is still a line
     /// that says what failed, never an empty Alert or the code.
     #[test]
     fn a_native_failure_without_a_cause_still_says_what_failed() {
-        let line = native_error(
+        let line = native_error_in(
+            Locale::EnUs,
             CalendarProvider::EventKit,
             "Couldn't connect the system calendars.",
             "zz_synthetic_code",
             "",
         );
         assert_eq!(line, "Couldn't connect the system calendars.");
-        let listed = list_cause(&CalendarListError {
-            code: "internal".into(),
-            message: "internal error: /synthetic/private/Calendars.sqlite".into(),
-        });
+        let listed = list_cause_in(
+            Locale::EnUs,
+            &CalendarListError {
+                code: "internal".into(),
+                message: "internal error: /synthetic/private/Calendars.sqlite".into(),
+            },
+        );
         assert_eq!(listed, "Something went wrong inside BroScribe.");
     }
 
@@ -4581,18 +4663,18 @@ mod tests {
         assert!(model.cancel_all_requests().is_empty());
         assert!(model.cancel_request(GRAPH).is_none());
         // A failed cancellation is reported on that card and may be retried.
-        model.apply_cancel_result(GRAPH, ticket, refused("busy"));
+        model.apply_cancel_result_in(Locale::EnUs, GRAPH, ticket, refused("busy"));
         assert!(model.message(&card).is_some_and(|m| m.error));
         assert!(model.cancel_request(GRAPH).is_some());
         // The sign-in itself then ends as cancelled, on its own card only.
         let operation = model.finish(GRAPH, ticket).unwrap();
-        let followup = model.apply_result(&operation, refused("login_cancelled"));
+        let followup = model.apply_result_in(Locale::EnUs, &operation, refused("login_cancelled"));
         assert!(!followup.reload);
         let message = model.message(&card).unwrap();
         assert!(message.error && message.text.contains("Nothing from it was saved"));
         assert!(model.message(&Card::provider(GRAPH)).is_none());
         // A late result of a finished action changes nothing.
-        model.apply_cancel_result(GRAPH, ticket, refused("busy"));
+        model.apply_cancel_result_in(Locale::EnUs, GRAPH, ticket, refused("busy"));
         assert!(
             model
                 .message(&card)
@@ -4636,7 +4718,7 @@ mod tests {
             .begin(Operation::new(first.clone(), Action::Sync))
             .unwrap();
         let operation = model.finish(GRAPH, ticket).unwrap();
-        model.apply_result(&operation, refused("forbidden"));
+        model.apply_result_in(Locale::EnUs, &operation, refused("forbidden"));
         let alert = model.message(&first).unwrap().clone();
         assert!(alert.error);
 
@@ -4657,7 +4739,7 @@ mod tests {
         );
         assert_eq!(model.message(&first), Some(&alert));
         let operation = model.finish(GRAPH, ticket).unwrap();
-        model.apply_result(&operation, Ok(json!({})));
+        model.apply_result_in(Locale::EnUs, &operation, Ok(json!({})));
         assert_eq!(model.message(&first), Some(&alert));
         let done = model.message(&second).unwrap();
         assert!(!done.error && done.text == "Calendars refreshed.");
@@ -4728,7 +4810,8 @@ mod tests {
                 ))
                 .unwrap();
             let operation = this.model.finish(GRAPH, ticket).unwrap();
-            this.model.apply_result(&operation, refused("forbidden"));
+            this.model
+                .apply_result_in(Locale::EnUs, &operation, refused("forbidden"));
             this.model
                 .begin(Operation::new(
                     Card::account(GRAPH, second_ref()),
@@ -4755,7 +4838,8 @@ mod tests {
 
         view.update(cx, |this, cx| {
             let operation = this.model.operations.remove(&GRAPH).unwrap();
-            this.model.apply_result(&operation, Ok(json!({})));
+            this.model
+                .apply_result_in(Locale::EnUs, &operation, Ok(json!({})));
             cx.notify();
         });
         let done = named(cx);
@@ -4778,7 +4862,7 @@ mod tests {
                 "access":"available"}],
             "groups_error":null
         });
-        model.apply_result(&operation, Ok(catalog));
+        model.apply_result_in(Locale::EnUs, &operation, Ok(catalog));
         assert!(model.catalogs.contains_key(&account_ref()));
         // Our own selection advances only the selection generation.
         let mut selected = graph_account(4, 8);
@@ -4786,7 +4870,7 @@ mod tests {
             {"kind":"own","calendar_id":"cal-a"},{"kind":"own","calendar_id":"cal-b"}
         ]);
         let operation = Operation::new(Card::account(GRAPH, account_ref()), Action::Configure);
-        model.apply_result(&operation, Ok(selected.clone()));
+        model.apply_result_in(Locale::EnUs, &operation, Ok(selected.clone()));
         let current = &model.statuses[&GRAPH].microsoft_accounts[0];
         assert_eq!(current.selection_generation, 8);
         assert_eq!(model.catalogs[&account_ref()].selection_generation, 8);
@@ -4843,7 +4927,7 @@ mod tests {
             .unwrap();
         assert!(model.google_selection("work", true).is_err());
         let card = Card::provider(IntegrationId::Google);
-        model.apply_result(
+        model.apply_result_in(Locale::EnUs,
             &Operation::new(card.clone(), Action::Catalog),
             Ok(serde_json::json!({"generation":3,"selection_generation":1,"selected":[],"calendars":[
                 {"id":"primary-id","name":"Synthetic primary","primary":true,"access_role":"owner"},
@@ -4876,7 +4960,8 @@ mod tests {
         assert!(model.google_selection("elsewhere", true).is_err());
         // The saved selection advanced only the selection generation; the catalog
         // follows it and the account generation stays.
-        model.apply_result(
+        model.apply_result_in(
+            Locale::EnUs,
             &Operation::new(card.clone(), Action::Configure).expecting(stamp(3, 1)),
             Ok(google_status(3, 2, &["work"])),
         );
@@ -4896,7 +4981,8 @@ mod tests {
         );
         // A result of a selection made from another catalog view leaves this one as it
         // is; the next status read brings the newer saved selection instead.
-        model.apply_result(
+        model.apply_result_in(
+            Locale::EnUs,
             &Operation::new(card.clone(), Action::Configure).expecting(stamp(3, 1)),
             Ok(google_status(3, 3, &["primary-id"])),
         );
@@ -4935,7 +5021,7 @@ mod tests {
     fn a_saved_change_the_agent_did_not_hear_of_is_still_reported_saved() {
         let mut model = IntegrationsModel::default();
         let card = Card::provider(IntegrationId::Google);
-        let followup = model.apply_result(
+        let followup = model.apply_result_in(Locale::EnUs,
             &Operation::new(card.clone(), Action::SignOut),
             Ok(serde_json::json!({"integration":"google","signed_out":true,"agent_notified":false})),
         );
@@ -5000,7 +5086,7 @@ mod tests {
                 serde_json::json!({"integrations":[google_status(3, 1, &["work", "gone"])]}),
             )
             .unwrap();
-        model.apply_result(
+        model.apply_result_in(Locale::EnUs,
             &Operation::new(Card::provider(IntegrationId::Google), Action::Catalog),
             Ok(
                 serde_json::json!({"generation":3,"selection_generation":1,"selected":["work","gone"],"calendars":[
@@ -5035,7 +5121,8 @@ mod tests {
             "code":"io","message":"BroScribe could not read or write its private integration data"
         });
         let card = Card::account(GRAPH, account_ref());
-        let followup = model.apply_result(
+        let followup = model.apply_result_in(
+            Locale::EnUs,
             &Operation::new(card.clone(), Action::RemoveRoute),
             Ok(removed),
         );
@@ -5055,7 +5142,8 @@ mod tests {
         );
         assert!(!message.text.contains("(io)"), "{}", message.text);
         // Without a carry-over failure the ordinary notice stands.
-        model.apply_result(
+        model.apply_result_in(
+            Locale::EnUs,
             &Operation::new(card.clone(), Action::RemoveRoute),
             Ok(graph_account(4, 9)),
         );
@@ -5244,11 +5332,12 @@ mod tests {
             (
                 json!({"outcome":"failed","code":"transient"}),
                 true,
-                "failed (transient)",
+                "revoking at Google failed",
             ),
         ] {
             let mut model = IntegrationsModel::default();
-            model.apply_result(
+            model.apply_result_in(
+                Locale::EnUs,
                 &operation,
                 Ok(json!({"integration":"google","signed_out":true,"remote_revocation":outcome})),
             );
@@ -5261,12 +5350,20 @@ mod tests {
         }
         let removed = Operation::new(Card::provider(IntegrationId::Google), Action::RemoveSecret);
         assert!(
-            IntegrationsModel::notice_for(removed.action, &json!({"client_secret_removed":true}))
-                .starts_with("Client secret removed")
+            IntegrationsModel::notice_for_in(
+                Locale::EnUs,
+                removed.action,
+                &json!({"client_secret_removed":true})
+            )
+            .starts_with("Client secret removed")
         );
         assert!(
-            IntegrationsModel::notice_for(removed.action, &json!({"client_secret_removed":false}))
-                .contains("nothing changed")
+            IntegrationsModel::notice_for_in(
+                Locale::EnUs,
+                removed.action,
+                &json!({"client_secret_removed":false})
+            )
+            .contains("nothing changed")
         );
     }
 
@@ -5374,7 +5471,7 @@ mod tests {
                 .model
                 .message(&Card::provider(IntegrationId::Google))
                 .unwrap();
-            assert!(message.error && message.text.contains("failed (transient)"));
+            assert!(message.error && message.text.contains("revoking at Google failed"));
             assert_eq!(
                 this.model.statuses[&IntegrationId::Google].secret_control(),
                 Some(SecretControl::Remove)
@@ -5596,8 +5693,12 @@ mod tests {
         // A cancel that failed is told beside the wait it could not end.
         view.update(cx, |this, cx| {
             let (_, ticket) = this.model.cancel_request(IntegrationId::Google).unwrap();
-            this.model
-                .apply_cancel_result(IntegrationId::Google, ticket, refused("cancel_failed"));
+            this.model.apply_cancel_result_in(
+                Locale::EnUs,
+                IntegrationId::Google,
+                ticket,
+                refused("cancel_failed"),
+            );
             cx.notify();
         });
         let cancel_failed = named(cx);
@@ -5620,7 +5721,8 @@ mod tests {
                     IntegrationId::MicrosoftGraph => Ok(json!({})),
                     IntegrationId::SystemCalendar => refused("calendar_denied"),
                 };
-                this.model.apply_result(&operation, result);
+                this.model
+                    .apply_result_in(i18n::locale(cx), &operation, result);
             }
             cx.notify();
         });

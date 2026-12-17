@@ -7,7 +7,7 @@ use broscribe_core::config::{Config, SpeakerGrouping, SpeakerGroupingPreset};
 use gpui::component::input::{InputEvent, InputState};
 
 use super::{
-    ChoiceGroup, SPEAKER_GROUPING_CONTROL as CONTROL, SettingsView, core_user_text, kit, muted,
+    ChoiceGroup, SPEAKER_GROUPING_CONTROL as CONTROL, SettingsView, core_user_text_in, kit, muted,
     try_update_config_cause,
 };
 use gpui::component::ActiveTheme as _;
@@ -207,7 +207,7 @@ impl SpeakerGroupingEditor {
         {
             return Err(i18n::t_in(locale, Key::SettingsSpeechGroupingOrderError).to_owned());
         }
-        SpeakerGrouping::custom(suggest, automatic).map_err(|err| core_user_text(&err))
+        SpeakerGrouping::custom(suggest, automatic).map_err(|err| core_user_text_in(locale, &err))
     }
 }
 

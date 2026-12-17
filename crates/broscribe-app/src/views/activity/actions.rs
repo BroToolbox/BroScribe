@@ -16,7 +16,7 @@ use broscribe_platform_native::NativePlatform;
 use chrono::{DateTime, FixedOffset};
 
 use crate::i18n::{self, Key, Locale};
-use crate::jobs::{ChildKind, CliError, core_user_text, failure_text};
+use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text};
 use crate::state::{AppEvent, Route, SettingsPage};
 use crate::ui::kit;
 use crate::views::setup::ModelDownloads;
@@ -617,7 +617,11 @@ fn run_cli(
                     };
                     (
                         kit::StatusKind::Failed,
-                        crate::jobs::failure_text(i18n::t_in(locale, what), &error.user_text(), ""),
+                        crate::jobs::failure_text(
+                            i18n::t_in(locale, what),
+                            &error.user_text_in(locale),
+                            "",
+                        ),
                     )
                 }
             });
@@ -707,7 +711,7 @@ fn dismiss_queue_job(
                         kit::StatusKind::Failed,
                         failure_text(
                             i18n::t(Key::ActivityFeedbackDismissFailed, cx),
-                            &core_user_text(error),
+                            &core_user_text_in(i18n::locale(cx), error),
                             "",
                         ),
                     ));

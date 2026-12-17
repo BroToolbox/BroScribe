@@ -49,13 +49,16 @@ impl RepairScope {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Index => "Search index",
-            Self::Temps => "Leftover temporary files",
-            Self::Deletions => "Unfinished deletions",
-            Self::Identity => "Unreadable voice samples",
-        }
+    pub(super) fn label_in(self, locale: Locale) -> &'static str {
+        i18n::t_in(
+            locale,
+            match self {
+                Self::Index => Key::SettingsSpeechSearchIndexHeading,
+                Self::Temps => Key::FeedbackSettingsRepairTemps,
+                Self::Deletions => Key::FeedbackSettingsRepairDeletions,
+                Self::Identity => Key::FeedbackSettingsRepairIdentity,
+            },
+        )
     }
 }
 
@@ -174,7 +177,11 @@ enum MaintenanceOutcome {
     Failed,
 }
 
-fn activity_outcome(operation: Operation, report: &Value) -> Option<MaintenanceOutcome> {
+fn activity_outcome_in(
+    locale: Locale,
+    operation: Operation,
+    report: &Value,
+) -> Option<MaintenanceOutcome> {
     use MaintenanceOutcome::{Complete, Failed, Partial};
 
     match operation {
@@ -200,13 +207,14 @@ fn activity_outcome(operation: Operation, report: &Value) -> Option<MaintenanceO
                 (_, 0) => Complete,
                 (0, _) => Failed,
                 _ => {
-                    let result = format!(
-                        "{} could not be summarised.",
-                        crate::ui::format::count(failed as u64, "meeting", "meetings")
+                    let result = i18n::fmt_in(
+                        locale,
+                        Key::FeedbackSettingsSummaryFailed,
+                        &[("count", &crate::ui::format::integer_in(locale, failed))],
                     );
                     let cause = report["failed"][0]["message"]
                         .as_str()
-                        .map(crate::generation::generation_cause)
+                        .map(|error| crate::generation::generation_cause_in(locale, error))
                         .unwrap_or_default();
                     Partial(
                         "Bulk summary finished · some meetings failed",
@@ -226,12 +234,16 @@ fn activity_outcome(operation: Operation, report: &Value) -> Option<MaintenanceO
                         Some(broscribe_core::Error::Io { source, .. })
                             if source.kind() == std::io::ErrorKind::PermissionDenied =>
                         {
-                            "BroScribe doesn't have permission to read the file.".into()
+                            i18n::t_in(locale, Key::FeedbackSettingsFileDenied).to_owned()
                         }
-                        Some(error) => crate::jobs::core_user_text(&error),
-                        None => crate::jobs::refusal_text(cause),
+                        Some(error) => core_user_text_in(locale, &error),
+                        None => crate::jobs::refusal_text_in(locale, cause),
                     };
-                    failure_text("A library file could not be indexed.", &cause, "")
+                    failure_text(
+                        i18n::t_in(locale, Key::FeedbackSettingsFileIndex),
+                        &cause,
+                        "",
+                    )
                 })
                 .or_else(|| {
                     feedback
@@ -316,16 +328,16 @@ impl AgentStatusSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AgentFailureCause {
     UnexpectedAnswer,
-    Detail(String),
+    Detail(CliError),
 }
 
 impl AgentFailureCause {
-    pub(super) fn text_in(&self, locale: crate::i18n::Locale) -> &str {
+    pub(super) fn text_in(&self, locale: crate::i18n::Locale) -> String {
         match self {
             Self::UnexpectedAnswer => {
-                crate::i18n::t_in(locale, crate::i18n::Key::CommonCommandUnexpectedAnswer)
+                i18n::t_in(locale, Key::CommonCommandUnexpectedAnswer).to_owned()
             }
-            Self::Detail(detail) => detail.as_str(),
+            Self::Detail(error) => error.user_text_in(locale),
         }
     }
 }
@@ -358,7 +370,7 @@ impl AgentFeedback {
                 StatusKind::Failed,
                 failure_text(
                     t_in(locale, operation.agent_failed_key()),
-                    cause.text_in(locale),
+                    &cause.text_in(locale),
                     "",
                 ),
             ),
@@ -427,21 +439,21 @@ impl Operation {
         }
     }
 
-    fn failed(self) -> &'static str {
-        match self {
-            AgentStatus => "Couldn't read BroScribe Agent status.",
-            AgentStart => "Couldn't start BroScribe Agent.",
-            AgentRestart => "Couldn't restart BroScribe Agent.",
-            AgentStop => "Couldn't stop BroScribe Agent.",
-            Recheck => "Couldn't check unnamed voices.",
-            Summarise => "Couldn't finish summarising meetings.",
-            Retention => "Couldn't finish applying retention.",
-            Doctor => "Couldn't check this installation.",
-            LibraryCheck => "Couldn't check the library.",
-            Repair => "Couldn't finish repairing the library.",
-            Rebuild => "Couldn't finish rebuilding the search index.",
-            Diagnostics => "Couldn't copy diagnostics.",
-        }
+    fn failed_in(self, locale: Locale) -> &'static str {
+        i18n::t_in(
+            locale,
+            match self {
+                AgentStatus | AgentStart | AgentRestart | AgentStop => self.agent_failed_key(),
+                Recheck => Key::FeedbackSettingsRecheck,
+                Summarise => Key::FeedbackSettingsSummarize,
+                Retention => Key::FeedbackSettingsApplyRetention,
+                Doctor => Key::FeedbackSettingsDoctor,
+                LibraryCheck => Key::FeedbackSettingsCheckLibrary,
+                Repair => Key::FeedbackSettingsRepair,
+                Rebuild => Key::FeedbackSettingsRebuild,
+                Diagnostics => Key::FeedbackSettingsDiagnostics,
+            },
+        )
     }
 }
 
@@ -849,7 +861,7 @@ fn preview_spec_in(
             spec
         }
         Request::Retention(policy) => {
-            let preview = parse_retention_dry_run(answer, *policy)?;
+            let preview = parse_retention_dry_run_in(locale, answer, *policy)?;
             let n = |key: &str| answer[key].as_u64().ok_or_else(missing_answer);
             let mut spec = confirmation("Apply the retention rule now?", "Apply retention", true);
             if preview.recordings > 0 {
@@ -1204,10 +1216,12 @@ impl SettingsView {
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
         let cli = state.cli().clone();
+        let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move {
             let (request, preview) = if matches!(request, Request::Retention(_)) {
-                let config = Config::load(&data_dir)
-                    .map_err(|_| "Couldn't read the saved retention rule.".to_owned())?;
+                let config = Config::load(&data_dir).map_err(|_| {
+                    i18n::t_in(locale, Key::FeedbackSettingsReadRetention).to_owned()
+                })?;
                 let request = Request::Retention(config.retention);
                 let preview = request.preview_args().ok_or_else(missing_answer)?;
                 (request, preview)
@@ -1216,7 +1230,7 @@ impl SettingsView {
             };
             cli.run_blocking(&preview, ChildKind::Command)
                 .map(|answer| (request, answer))
-                .map_err(|error| error.user_text())
+                .map_err(|error| error.user_text_in(locale))
         });
         self.maintenance.busy.insert(operation);
         self.maintenance.feedback.insert(
@@ -1447,7 +1461,7 @@ impl SettingsView {
                     let outcome = answer
                         .as_ref()
                         .ok()
-                        .and_then(|report| activity_outcome(operation, report))
+                        .and_then(|report| activity_outcome_in(i18n::locale(cx), operation, report))
                         .unwrap_or(MaintenanceOutcome::Failed);
                     let (mut state, mut words) = match outcome {
                         MaintenanceOutcome::Complete => {
@@ -1509,7 +1523,7 @@ impl SettingsView {
                     this.apply_agent_maintenance_outcome(&request, answer);
                 } else {
                     let result = answer
-                        .map_err(maintenance_error)
+                        .map_err(|error| maintenance_error_in(i18n::locale(cx), &error))
                         .and_then(|value| this.maintenance_result(&request, &value, cx));
                     match result {
                         Ok(feedback) => {
@@ -1560,10 +1574,7 @@ impl SettingsView {
         let value = match answer {
             Ok(value) => value,
             Err(error) => {
-                self.agent_maintenance_failed(
-                    operation,
-                    AgentFailureCause::Detail(maintenance_error(error)),
-                );
+                self.agent_maintenance_failed(operation, AgentFailureCause::Detail(error));
                 return;
             }
         };
@@ -1620,7 +1631,7 @@ impl SettingsView {
             operation,
             vec![(
                 StatusKind::Failed,
-                failure_text(operation.failed(), &reason, ""),
+                failure_text(operation.failed_in(i18n::locale(cx)), &reason, ""),
             )],
         );
         cx.notify();
@@ -1632,6 +1643,8 @@ impl SettingsView {
         value: &Value,
         cx: &mut Context<Self>,
     ) -> Result<Feedback, String> {
+        let locale = i18n::locale(cx);
+        let missing_answer = || i18n::t_in(locale, Key::CommonCommandUnexpectedAnswer).to_owned();
         let (kind, words) = match request {
             Request::Doctor => return doctor_feedback(value).ok_or_else(missing_answer),
             Request::LibraryCheck => {
@@ -1650,7 +1663,7 @@ impl SettingsView {
             }
             Request::Retention(_) => retention_feedback(value).ok_or_else(missing_answer)?,
             Request::Repair(scopes) => {
-                return repair_result_feedback(scopes, value).ok_or_else(missing_answer);
+                return repair_result_feedback_in(locale, scopes, value).ok_or_else(missing_answer);
             }
             Request::Rebuild => return rebuild_feedback(value).ok_or_else(missing_answer),
             Request::Diagnostics => {
@@ -1850,11 +1863,11 @@ fn rebuild_feedback(value: &Value) -> Option<Feedback> {
     Some(feedback)
 }
 
-fn maintenance_error(error: CliError) -> String {
+fn maintenance_error_in(locale: Locale, error: &CliError) -> String {
     if error.code == "retention_policy_changed" {
-        "The retention rule changed. Preview the current rule before applying it.".into()
+        i18n::t_in(locale, Key::FeedbackSettingsRetentionChanged).into()
     } else {
-        error.user_text()
+        error.user_text_in(locale)
     }
 }
 
@@ -1970,13 +1983,20 @@ fn library_feedback(value: &Value, locale: crate::i18n::Locale) -> Option<Feedba
     Some(lines)
 }
 
-fn repair_result_feedback(scopes: &[RepairScope], value: &Value) -> Option<Feedback> {
+fn repair_result_feedback_in(
+    locale: Locale,
+    scopes: &[RepairScope],
+    value: &Value,
+) -> Option<Feedback> {
     let mut feedback = Vec::new();
     if value["status"] == "partly_done" && scopes != [RepairScope::Deletions] {
-        feedback.push((StatusKind::Attention, "Library repair partly done.".into()));
+        feedback.push((
+            StatusKind::Attention,
+            i18n::t_in(locale, Key::FeedbackSettingsRepairPartial).into(),
+        ));
     }
     for &scope in scopes {
-        feedback.push(repair_feedback(scope, value)?);
+        feedback.push(repair_feedback_in(locale, scope, value)?);
     }
     Some(feedback)
 }
@@ -2032,24 +2052,83 @@ fn repaired_index_counts(
     }
 }
 
-fn repair_feedback(scope: RepairScope, value: &Value) -> Option<(StatusKind, String)> {
+/// The CLI uses the same preview_changed code for independent repair
+/// scopes. Interpret only its fixed index messages and never echo file data.
+fn repair_preview_change_in(
+    locale: Locale,
+    scope: RepairScope,
+    result: &Value,
+    message: &str,
+) -> String {
+    let key = match (scope, message) {
+        (RepairScope::Identity, _) if result["person_id"].is_string() => {
+            let name = result["person_name"]
+                .as_str()
+                .unwrap_or_else(|| i18n::t_in(locale, Key::FeedbackSettingsSomeone));
+            let name = broscribe_core::render::NameStyle::Plain.apply(name);
+            return i18n::fmt_in(
+                locale,
+                Key::FeedbackSettingsVoiceChanged,
+                &[("name", &name)],
+            );
+        }
+        (
+            RepairScope::Identity,
+            "The Search destination for speaker rechecks changed since the preview.",
+        ) => Key::FeedbackSettingsRepairSearch,
+        (RepairScope::Index, "The search index now needs a full rebuild.") => {
+            Key::FeedbackSettingsRepairFull
+        }
+        (RepairScope::Index, "The search index now needs an upgrade backfill.") => {
+            Key::FeedbackSettingsRepairUpgrade
+        }
+        (RepairScope::Index, "Imported recordings now need index repair.") => {
+            Key::FeedbackSettingsRepairImports
+        }
+        (RepairScope::Index, "Manual actions now need index repair.") => {
+            Key::FeedbackSettingsRepairActions
+        }
+        (RepairScope::Index, "More meetings or people need index repair since the preview.") => {
+            Key::FeedbackSettingsRepairMore
+        }
+        (RepairScope::Index, "A meeting the preview would skip can now be read.") => {
+            Key::FeedbackSettingsRepairReadable
+        }
+        (RepairScope::Index, "Manual actions changed since the preview.") => {
+            Key::FeedbackSettingsRepairActionsChanged
+        }
+        (RepairScope::Index, "Meeting and person files changed since the preview.") => {
+            Key::FeedbackSettingsRepairBothChanged
+        }
+        (RepairScope::Index, "Meeting files changed since the preview.") => {
+            Key::FeedbackSettingsRepairMeetingsChanged
+        }
+        (RepairScope::Index, "Person files changed since the preview.") => {
+            Key::FeedbackSettingsRepairPeopleChanged
+        }
+        _ => {
+            return CliError::answered(broscribe_core::confirmation::CHANGED_CODE, message)
+                .user_text_in(locale);
+        }
+    };
+    i18n::t_in(locale, key).to_owned()
+}
+
+fn repair_feedback_in(
+    locale: Locale,
+    scope: RepairScope,
+    value: &Value,
+) -> Option<(StatusKind, String)> {
     let result = &value["scopes"][scope.key()];
     if let Some(status @ ("preview_changed" | "failed")) = result["status"].as_str() {
-        let reason = CliError::answered(
-            result["code"].as_str().unwrap_or(status),
-            result["message"].as_str()?,
-        );
-        let cause = if scope == RepairScope::Identity
-            && status == "preview_changed"
-            && result["person_id"].is_string()
-        {
-            let name = result["person_name"].as_str().unwrap_or("a person");
-            let name = broscribe_core::render::NameStyle::Plain.apply(name);
-            format!("Voice samples for {name} changed or are unavailable since the preview.")
+        let message = result["message"].as_str()?;
+        let cause = if status == broscribe_core::confirmation::CHANGED_CODE {
+            repair_preview_change_in(locale, scope, result, message)
         } else {
-            reason.user_text()
+            CliError::answered(result["code"].as_str().unwrap_or(status), message)
+                .user_text_in(locale)
         };
-        let mut words = format!("{} · {cause}", scope.label());
+        let mut words = format!("{} · {cause}", scope.label_in(locale));
         let completed = match scope {
             RepairScope::Index => {
                 let (report, _, fields) = repaired_index_counts(result);
@@ -2202,7 +2281,7 @@ mod tests {
             "meetings": 2, "people": 1, "vectors_pruned": 0, "skipped": ["synthetic-file"]
         });
         assert!(matches!(
-            activity_outcome(Rebuild, &report),
+            activity_outcome_in(Locale::EnUs, Rebuild, &report),
             Some(MaintenanceOutcome::Partial(
                 "Index rebuilt · some updates skipped",
                 _
@@ -2213,7 +2292,7 @@ mod tests {
             "failed": [{"meeting_id": "synthetic"}], "skipped_existing": 0
         });
         assert!(matches!(
-            activity_outcome(Summarise, &report),
+            activity_outcome_in(Locale::EnUs, Summarise, &report),
             Some(MaintenanceOutcome::Partial(
                 "Bulk summary finished · some meetings failed",
                 _
@@ -2224,14 +2303,14 @@ mod tests {
             "failed": [{"meeting_id": "synthetic"}], "skipped_existing": 0
         });
         assert!(matches!(
-            activity_outcome(Summarise, &report),
+            activity_outcome_in(Locale::EnUs, Summarise, &report),
             Some(MaintenanceOutcome::Failed)
         ));
         let report = json!({"total": {
             "auto_named": 2, "suggested": 0, "demoted": 0, "cleared": 0, "skipped_busy": 1
         }});
         assert!(matches!(
-            activity_outcome(Recheck, &report),
+            activity_outcome_in(Locale::EnUs, Recheck, &report),
             Some(MaintenanceOutcome::Partial(
                 "Voice recheck finished · some meetings skipped",
                 _
@@ -2245,7 +2324,8 @@ mod tests {
             "status": "done",
             "scopes": { "deletions": {"status": "done", "finished": 0, "pending": 2} },
         });
-        let feedback = repair_result_feedback(&[RepairScope::Deletions], &report).unwrap();
+        let feedback =
+            repair_result_feedback_in(Locale::EnUs, &[RepairScope::Deletions], &report).unwrap();
         assert_eq!(
             feedback,
             [(StatusKind::Done, "Checked for unfinished deletions.".into())]
@@ -2263,7 +2343,7 @@ mod tests {
                 "index": {"status": "preview_changed", "message": "Meeting files changed since the preview."},
             },
         });
-        let feedback = repair_result_feedback(&RepairScope::ALL, &report).unwrap();
+        let feedback = repair_result_feedback_in(Locale::EnUs, &RepairScope::ALL, &report).unwrap();
         assert_eq!(
             feedback[0],
             (StatusKind::Attention, "Library repair partly done.".into())
@@ -2274,6 +2354,16 @@ mod tests {
                 .1
                 .contains("Meeting files changed since the preview")
         );
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let (kind, words) = repair_feedback_in(locale, RepairScope::Index, &report).unwrap();
+            assert_eq!(kind, StatusKind::Attention);
+            assert!(words.starts_with(RepairScope::Index.label_in(locale)));
+            assert!(words.contains(i18n::t_in(
+                locale,
+                Key::FeedbackSettingsRepairMeetingsChanged
+            )));
+            assert!(!words.contains(i18n::t_in(locale, Key::FeedbackCauseVoiceChanged)));
+        }
         assert_eq!(feedback[2].0, StatusKind::Done);
         assert!(feedback[2].1.contains("Temporary files removed · 1"));
         assert_eq!(feedback[3].0, StatusKind::Done);
@@ -2371,14 +2461,14 @@ mod tests {
             "person_id": "p-0000a1",
             "person_name": "Avery Example",
         }}});
-        let (_, words) = repair_feedback(RepairScope::Identity, &report).unwrap();
+        let (_, words) = repair_feedback_in(Locale::EnUs, RepairScope::Identity, &report).unwrap();
         assert!(
             words.contains("Voice samples for Avery Example changed"),
             "{words}"
         );
         assert!(!words.contains("p-0000a1"), "{words}");
         report["scopes"]["identity"]["person_name"] = Value::Null;
-        let (_, words) = repair_feedback(RepairScope::Identity, &report).unwrap();
+        let (_, words) = repair_feedback_in(Locale::EnUs, RepairScope::Identity, &report).unwrap();
         assert!(
             words.contains("Voice samples for a person changed"),
             "{words}"
@@ -2397,8 +2487,12 @@ mod tests {
                                        "rebuilt": {"meetings": 4, "people": 2, "skipped": 1}}},
             },
         });
-        let feedback =
-            repair_result_feedback(&[RepairScope::Temps, RepairScope::Index], &report).unwrap();
+        let feedback = repair_result_feedback_in(
+            Locale::EnUs,
+            &[RepairScope::Temps, RepairScope::Index],
+            &report,
+        )
+        .unwrap();
         assert_eq!(feedback[0].0, StatusKind::Attention);
         for (kind, words) in &feedback[1..] {
             assert_eq!(*kind, StatusKind::Failed);
@@ -2423,7 +2517,8 @@ mod tests {
             "rebuilt": { "meetings": 1, "people": 2, "skipped": 1 },
             "meetings": 0, "people": 0, "removed": 0, "skipped": 0,
         } } } });
-        let (status, words) = repair_feedback(RepairScope::Index, &rebuilt).unwrap();
+        let (status, words) =
+            repair_feedback_in(Locale::EnUs, RepairScope::Index, &rebuilt).unwrap();
         assert!(matches!(status, StatusKind::Attention));
         assert!(words.contains("Meetings indexed · 1"));
         assert!(words.contains("People indexed · 2"));
@@ -2533,17 +2628,19 @@ mod tests {
             "identity": { "samples_removed": 3, "rechecks_requested": 2 }
         }});
         assert_eq!(
-            repair_feedback(RepairScope::Deletions, &result).unwrap().0,
+            repair_feedback_in(Locale::EnUs, RepairScope::Deletions, &result)
+                .unwrap()
+                .0,
             StatusKind::Done
         );
         for scope in [RepairScope::Temps, RepairScope::Identity] {
             assert_eq!(
-                repair_feedback(scope, &result).unwrap().0,
+                repair_feedback_in(Locale::EnUs, scope, &result).unwrap().0,
                 StatusKind::Attention
             );
         }
         assert!(
-            repair_feedback(RepairScope::Identity, &result)
+            repair_feedback_in(Locale::EnUs, RepairScope::Identity, &result)
                 .unwrap()
                 .1
                 .contains("Rechecks requested · 2")

@@ -1289,12 +1289,16 @@ fn available(lib: &Library, meeting: &Meeting, path: PathBuf, cache_dir: &Path) 
 
 /// Why the playback-cache job `job` failed, if it did: reported by the
 /// worker, or found crashed out of attempts by the app's queue check.
-pub fn cache_job_failure(jobs: &crate::jobs::JobsStatus, job: &JobId) -> Option<String> {
+pub fn cache_job_failure(
+    locale: crate::i18n::Locale,
+    jobs: &crate::jobs::JobsStatus,
+    job: &JobId,
+) -> Option<String> {
     jobs.recent_failures
         .iter()
         .rev()
         .find(|f| f.job_id == job.as_str())
-        .map(|f| crate::jobs::playback_cache_failure(f.message.as_deref()))
+        .map(|f| crate::jobs::playback_cache_failure_in(locale, f.message.as_deref()))
 }
 
 /// Result of naming a speaker from the view.
@@ -3590,7 +3594,7 @@ impl MeetingView {
                 .playback
                 .cache_job
                 .as_ref()
-                .and_then(|job| cache_job_failure(s.jobs(), job));
+                .and_then(|job| cache_job_failure(crate::i18n::locale(cx), s.jobs(), job));
             (
                 s.meetings_revision(),
                 s.people_revision(),
@@ -6690,7 +6694,10 @@ mod tests {
             );
         }
         let mut jobs = crate::jobs::JobsStatus::default();
-        assert_eq!(cache_job_failure(&jobs, &job), None);
+        assert_eq!(
+            cache_job_failure(crate::i18n::Locale::EnUs, &jobs, &job),
+            None
+        );
         let check = crate::jobs::has_pending_jobs(
             &lib,
             &FakeProcessProbe::new(900),
@@ -6702,7 +6709,7 @@ mod tests {
         }
         // The view explains the failure instead of waiting forever.
         assert_eq!(
-            cache_job_failure(&jobs, &job).as_deref(),
+            cache_job_failure(crate::i18n::Locale::EnUs, &jobs, &job).as_deref(),
             Some("The background worker stopped unexpectedly.")
         );
     }
@@ -6731,7 +6738,10 @@ mod tests {
                 seq: 0,
                 untokened: true,
             });
-            assert_eq!(cache_job_failure(&jobs, &job).as_deref(), Some(words));
+            assert_eq!(
+                cache_job_failure(crate::i18n::Locale::EnUs, &jobs, &job).as_deref(),
+                Some(words)
+            );
         }
     }
 

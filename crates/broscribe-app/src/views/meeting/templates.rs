@@ -1872,7 +1872,7 @@ impl Render for TemplatesTab {
             Some(Err(error)) => {
                 el = el.child(kit::retry_line(
                     "templates-provider-error",
-                    error.clone(),
+                    crate::views::generate::provider_failure_in(crate::i18n::locale(cx), error),
                     cx,
                     |this, _, cx| {
                         this.state

@@ -19,6 +19,7 @@ use gpui::{
 };
 use serde_json::Value;
 
+use crate::i18n::{self, Key, Locale};
 use crate::readers::AppReaders;
 use crate::views::panel::PanelModel;
 
@@ -66,12 +67,11 @@ pub(crate) enum StartRefusalKind {
     ShuttingDown,
     MicrophonePrivacy,
     DeviceFailed,
-    Fallback(String),
+    Fallback(IpcError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StartRefusal {
-    pub words: String,
     pub kind: StartRefusalKind,
     pub recovery: Option<broscribe_ipc::recording_words::StartRecovery>,
     pub code: String,
@@ -114,7 +114,7 @@ impl StartRefusal {
             StartRefusalKind::DeviceFailed => {
                 crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalDeviceFailed).to_owned()
             }
-            StartRefusalKind::Fallback(cause) => cause.clone(),
+            StartRefusalKind::Fallback(error) => agent_error_text_in(locale, error),
         }
     }
 
@@ -143,16 +143,13 @@ pub(crate) fn start_refusal(error: &IpcError, setup_capturing: bool) -> StartRef
         | "platform"
         | "capture_failed"
         | "capture_device_unavailable" => StartRefusalKind::DeviceFailed,
-        _ => StartRefusalKind::Fallback(agent_error_text(error)),
+        _ => StartRefusalKind::Fallback(error.clone()),
     };
-    let mut refusal = StartRefusal {
-        words: String::new(),
+    StartRefusal {
         kind,
         recovery,
         code: error.code.clone(),
-    };
-    refusal.words = refusal.words_in(crate::i18n::Locale::EnUs);
-    refusal
+    }
 }
 
 /// A failed agent call as `{code, message}`; its text stays the message the
@@ -175,64 +172,56 @@ pub(crate) fn agent_call_error(error: CallError) -> IpcError {
     }
 }
 
-/// What a failed agent request tells the user, never its code (design §4.2
-/// Plain failures; the log gets the code). A request that never reached the
-/// agent, one whose outcome is unknown and the agent's protocol refusals
-/// (shutting down, the same request still running, another version, a
-/// request it couldn't read) are said in words: their messages are the
-/// system's or the protocol's ("Daemon not reached: Connection refused (os
-/// error 61)"). The agent builds its other refusals from library errors
-/// (`IpcError::from_core`), so `io`, `schema`, `decode`, `internal`,
-/// `lease_lost` and `inference` get the CLI's fixed sentences
-/// ([`crate::jobs::answered_cause`]: their messages name files and hold the
-/// system's words); any other refusal is the agent's words without a path
-/// ([`crate::jobs::refusal_text`]).
+/// Protocol and transport errors have stable codes. For agent refusals, share
+/// the CLI's safe causes. Never translate or parse the wire message in place.
+pub fn agent_error_text_in(locale: Locale, error: &IpcError) -> String {
+    let key = match error.code.as_str() {
+        AGENT_UNREACHABLE => Key::AgentStatusStopped,
+        AGENT_UNCERTAIN => Key::FeedbackAgentUncertain,
+        AGENT_NOT_OPERATIONAL => Key::FeedbackAgentNotReady,
+        IpcError::SHUTTING_DOWN => Key::FeedbackAgentShuttingDown,
+        IpcError::IN_PROGRESS => Key::FeedbackAgentInProgress,
+        IpcError::UNSUPPORTED_VERSION => Key::FeedbackAgentVersionMismatch,
+        IpcError::PROTOCOL | IpcError::INVALID_REQUEST => Key::FeedbackAgentInvalidRequest,
+        CAPTURE_FAILED => Key::FeedbackAgentCaptureFailed,
+        code if locale != Locale::EnUs => {
+            return crate::jobs::answer_in(locale, code, &error.message);
+        }
+        code => {
+            return crate::jobs::answered_cause_in(locale, code).map_or_else(
+                || crate::jobs::refusal_text_in(locale, &error.message),
+                str::to_owned,
+            );
+        }
+    };
+    i18n::t_in(locale, key).to_owned()
+}
+
+/// English variant of [`agent_error_text_in`].
 pub fn agent_error_text(error: &IpcError) -> String {
-    match error.code.as_str() {
-        AGENT_UNREACHABLE => "BroScribe Agent isn't running.".to_owned(),
-        AGENT_UNCERTAIN => {
-            "BroScribe Agent didn't confirm whether it happened. Check before trying again."
-                .to_owned()
-        }
-        AGENT_NOT_OPERATIONAL => "BroScribe Agent isn't ready to record yet.".to_owned(),
-        IpcError::SHUTTING_DOWN => "BroScribe Agent is shutting down.".to_owned(),
-        IpcError::IN_PROGRESS => "BroScribe Agent is still doing this.".to_owned(),
-        IpcError::UNSUPPORTED_VERSION => {
-            "BroScribe Agent is a different version. Restart BroScribe.".to_owned()
-        }
-        IpcError::PROTOCOL | IpcError::INVALID_REQUEST => {
-            "BroScribe Agent didn't understand the request.".to_owned()
-        }
-        // "recording did not start: <the capture's stop code>": the code
-        // stays in the log; why in words is WRT-101's start refusal (U31).
-        CAPTURE_FAILED => "The recording didn't start. Try again.".to_owned(),
-        code => crate::jobs::answered_cause(code)
-            .map_or_else(|| crate::jobs::refusal_text(&error.message), str::to_owned),
-    }
+    agent_error_text_in(Locale::EnUs, error)
 }
 
-/// [`agent_error_text`] of a connection to the agent, for the request
-/// `method`, that failed before the request was sent (the socket couldn't
-/// be opened): logged once, by method and the error's kind only.
-pub(crate) fn connect_error_text(method: &str, error: &std::io::Error) -> String {
+/// A connection failed before the request was sent. Log only the method and
+/// error kind, since the system message may name a private file.
+pub(crate) fn connect_error_text_in(
+    locale: Locale,
+    method: &str,
+    error: &std::io::Error,
+) -> String {
     tracing::warn!(method, kind = ?error.kind(), "connecting to the agent failed");
-    agent_error_text(&IpcError::new(AGENT_UNREACHABLE, error.to_string()))
+    i18n::t_in(locale, Key::AgentStatusStopped).to_owned()
 }
 
-/// [`agent_error_text`] of a failed call made without [`Transport`] (the
-/// setup assistant's helper calls): logged once, by method and code, as
-/// [`DaemonClient`] logs its requests.
-pub(crate) fn call_error_text(method: &str, error: CallError) -> String {
-    let error = agent_call_error(error);
-    agent_failure_text(method, &error)
+/// A failed call made without [`Transport`] in the setup assistant.
+pub(crate) fn call_error_text_in(locale: Locale, method: &str, error: CallError) -> String {
+    agent_failure_text_in(locale, method, &agent_call_error(error))
 }
 
-/// [`agent_error_text`] of the request `method` that failed with `error`,
-/// logged once by method and code: never the agent's words, which may echo
-/// what the user typed or name a file.
-pub(crate) fn agent_failure_text(method: &str, error: &IpcError) -> String {
+/// Log the method and code once, without the agent's message or payload.
+pub(crate) fn agent_failure_text_in(locale: Locale, method: &str, error: &IpcError) -> String {
     tracing::warn!(method, code = %error.code, "agent request failed");
-    agent_error_text(error)
+    agent_error_text_in(locale, error)
 }
 
 /// Maximum idle read-only IPC connections retained by [`SocketTransport`].
@@ -528,12 +517,13 @@ impl Tickets {
     }
 }
 
-/// What [`DaemonClient::error`] is about.
+/// Keep the failure with the ticket that owns it so a language change
+/// never changes which command clears it.
 #[derive(Debug)]
 struct Shown {
     origin: Origin,
     number: u64,
-    text: String,
+    error: IpcError,
 }
 
 /// Every failure of the request becomes the agent-level error.
@@ -624,8 +614,6 @@ pub struct DaemonClient {
     /// success, meters, preview lines and state snapshots never do. A newer
     /// failure replaces it, an answer to an older request never does, and a
     /// reconnection clears it.
-    pub error: Option<String>,
-    /// The origin of [`Self::error`] while it holds what this client set.
     shown: Option<Shown>,
     tickets: Tickets,
     meters: Entity<LiveMeters>,
@@ -718,7 +706,6 @@ impl DaemonClient {
             reported_library: None,
             open_library: None,
             agent_library: AgentLibraryFlag::default(),
-            error: None,
             shown: None,
             tickets: Tickets::default(),
             meters: cx.new(|_| LiveMeters {
@@ -978,7 +965,7 @@ impl DaemonClient {
         if let Some(error) = error {
             tracing::warn!(code = %error.code, "agent event stream failed");
             let ticket = self.tickets.issue(Origin::Connection);
-            self.show(ticket, agent_error_text(&error), cx);
+            self.show(ticket, error, cx);
         }
     }
 
@@ -1198,7 +1185,7 @@ impl DaemonClient {
                 if starting {
                     self.menu_start_refusal = None;
                 }
-                if self.shown().is_some_and(|shown| {
+                if self.shown.as_ref().is_some_and(|shown| {
                     shown.origin == ticket.origin && shown.number < ticket.number
                 }) {
                     self.clear_error(cx);
@@ -1212,32 +1199,41 @@ impl DaemonClient {
                     ));
                 }
             }
-            Err(error) if report(error) => self.show(ticket, agent_error_text(error), cx),
+            Err(error) if report(error) => self.show(ticket, error.clone(), cx),
             Err(_) => {}
         }
     }
 
-    /// What [`Self::error`] is about, unless something else wrote it.
-    fn shown(&self) -> Option<&Shown> {
+    /// The current failure, translated when displayed.
+    pub fn error_in(&self, locale: Locale) -> Option<String> {
         self.shown
             .as_ref()
-            .filter(|shown| self.error.as_deref() == Some(shown.text.as_str()))
+            .map(|shown| agent_error_text_in(locale, &shown.error))
+    }
+
+    /// The disconnected panel already shows a stopped-agent notice. Never
+    /// hide another failure just because its text happens to match.
+    pub(crate) fn panel_error_in(&self, locale: Locale) -> Option<String> {
+        if !self.connected && self.shown.as_ref()?.error.code == AGENT_UNREACHABLE {
+            return None;
+        }
+        self.error_in(locale)
     }
 
     /// Shows a failure unless a newer one is shown already.
-    fn show(&mut self, ticket: Ticket, text: String, cx: &mut Context<Self>) {
+    fn show(&mut self, ticket: Ticket, error: IpcError, cx: &mut Context<Self>) {
         if self
-            .shown()
+            .shown
+            .as_ref()
             .is_some_and(|shown| shown.number > ticket.number)
         {
             return;
         }
-        let changed = self.error.as_ref() != Some(&text);
-        self.error = Some(text.clone());
+        let changed = self.shown.as_ref().is_none_or(|shown| shown.error != error);
         self.shown = Some(Shown {
             origin: ticket.origin,
             number: ticket.number,
-            text,
+            error,
         });
         if changed {
             cx.notify();
@@ -1245,8 +1241,7 @@ impl DaemonClient {
     }
 
     fn clear_error(&mut self, cx: &mut Context<Self>) {
-        self.shown = None;
-        if self.error.take().is_some() {
+        if self.shown.take().is_some() {
             cx.notify();
         }
     }
@@ -1510,13 +1505,16 @@ mod tests {
             "io",
             "/Users/synthetic-private/journal/s-zq3: No space left on device (os error 28)",
         ));
-        let text = call_error_text(Call::KickQueue.method(), refused);
+        let text = call_error_text_in(Locale::EnUs, Call::KickQueue.method(), refused);
         assert_eq!(text, "BroScribe couldn't read or write a file.");
         let gone = std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "/Users/synthetic-private/agent.sock: Permission denied (os error 13)",
         );
-        assert_eq!(connect_error_text(Call::Ping.method(), &gone), UNREACHABLE);
+        assert_eq!(
+            connect_error_text_in(Locale::EnUs, Call::Ping.method(), &gone),
+            UNREACHABLE
+        );
         let logged = log.text();
         assert_eq!(logged.lines().count(), 2, "{logged}");
         let method = Call::KickQueue.method();
@@ -1599,6 +1597,64 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn disconnected_notice_deduplicates_only_unreachable_by_code(cx: &mut gpui::TestAppContext) {
+        let daemon = cx.update(|cx| DaemonClient::detached(scripted(all_ok), cx));
+        daemon.update(cx, |d, cx| {
+            d.lost(Some(IpcError::new(AGENT_UNREACHABLE, "opaque")), cx);
+            for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+                assert_eq!(
+                    d.error_in(locale).as_deref(),
+                    Some(i18n::t_in(locale, Key::AgentStatusStopped))
+                );
+                assert_eq!(d.panel_error_in(locale), None);
+            }
+
+            // Same English sentence but a separate refusal, not a connection failure.
+            d.lost(Some(refused(UNREACHABLE)), cx);
+            assert_eq!(d.panel_error_in(Locale::EnUs).as_deref(), Some(UNREACHABLE));
+            assert!(d.panel_error_in(Locale::FrFr).is_some());
+        });
+    }
+
+    #[test]
+    fn localized_agent_failures_preserve_uncertainty_and_hide_diagnostics() {
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let canceled = IpcError::new("cancelled", "setup capture discarded");
+            assert_eq!(
+                agent_error_text_in(locale, &canceled),
+                i18n::t_in(locale, Key::FeedbackCauseCanceled)
+            );
+            for code in [
+                AGENT_UNCERTAIN,
+                AGENT_NOT_OPERATIONAL,
+                IpcError::UNSUPPORTED_VERSION,
+                IpcError::PROTOCOL,
+                IpcError::IN_PROGRESS,
+                IpcError::SHUTTING_DOWN,
+                CAPTURE_FAILED,
+                "io",
+                "unknown_refusal",
+            ] {
+                let error = IpcError::new(code, "opaque /synthetic/private/filename.ext");
+                let text = agent_error_text_in(locale, &error);
+                assert!(!text.is_empty());
+                assert_ne!(text, agent_error_text(&error));
+                assert!(
+                    !text.contains("opaque")
+                        && !text.contains("filename")
+                        && !text.contains("private")
+                );
+            }
+            let refusal = start_refusal(&IpcError::new(AGENT_UNCERTAIN, ""), false);
+            assert_eq!(refusal.recovery, None);
+            assert_eq!(
+                refusal.cause_in(locale),
+                i18n::t_in(locale, Key::FeedbackAgentUncertain)
+            );
+        }
+    }
+
     /// WRT-04: every failed request is logged by method and code, also one
     /// whose failure a panel control shows itself (`request`); never with
     /// the agent's words or the call's payload.
@@ -1673,7 +1729,7 @@ mod tests {
         }
     }
     fn error(daemon: &Entity<DaemonClient>, cx: &mut gpui::TestAppContext) -> Option<String> {
-        daemon.read_with(cx, |d, _| d.error.clone())
+        daemon.read_with(cx, |d, _| d.error_in(Locale::EnUs))
     }
 
     /// UI10: the queue kick sent whenever jobs change, another recording's
@@ -1724,19 +1780,22 @@ mod tests {
                 cx,
             );
             d.settle(first, Err(&refused("stop failed")), every_failure, cx);
-            assert_eq!(d.error.as_deref(), Some("Stop failed again."));
+            assert_eq!(
+                d.error_in(Locale::EnUs).as_deref(),
+                Some("Stop failed again.")
+            );
             // The newest stop succeeded; an earlier one refused late.
             let third = d.tickets.issue(stop_origin());
             let fourth = d.tickets.issue(stop_origin());
             d.settle(fourth, Ok(()), every_failure, cx);
-            assert_eq!(d.error, None);
+            assert_eq!(d.error_in(Locale::EnUs), None);
             d.settle(
                 third,
                 Err(&IpcError::new("stale_session", "stale")),
                 every_failure,
                 cx,
             );
-            assert_eq!(d.error, None);
+            assert_eq!(d.error_in(Locale::EnUs), None);
             // Another command's older failure.
             let pause = d.tickets.issue(Origin::of(&Call::RecordPause {
                 session_id: "synthetic-1".into(),
@@ -1744,7 +1803,7 @@ mod tests {
             let fifth = d.tickets.issue(stop_origin());
             d.settle(fifth, Err(&refused("stop failed")), every_failure, cx);
             d.settle(pause, Err(&refused("pause failed")), every_failure, cx);
-            assert_eq!(d.error.as_deref(), Some("Stop failed."));
+            assert_eq!(d.error_in(Locale::EnUs).as_deref(), Some("Stop failed."));
         });
     }
 
@@ -1764,7 +1823,7 @@ mod tests {
                 cx,
             );
             d.settle(before, Err(&refused("stop failed")), every_failure, cx);
-            assert_eq!(d.error.as_deref(), Some(UNREACHABLE));
+            assert_eq!(d.error_in(Locale::EnUs).as_deref(), Some(UNREACHABLE));
             d.send(Call::KickQueue, cx);
         });
         cx.run_until_parked();
@@ -1930,7 +1989,6 @@ mod tests {
                 })
                 .unwrap();
             let refusal = start_refusal(&err, setup_capturing);
-            assert_eq!(refusal.words, expected_en, "{code}");
             assert_eq!(refusal.words_in(Locale::EnUs), expected_en, "{code}");
         }
 
@@ -1973,8 +2031,13 @@ mod tests {
         );
         assert_eq!(unknown.recovery, None);
         assert_eq!(
-            unknown.words_in(Locale::FrFr),
-            "Impossible de démarrer l’enregistrement. Driver X returned unexpected status 42."
+            unknown.words_in(Locale::EnUs),
+            "Couldn't start recording. Driver X returned unexpected status 42."
         );
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let text = unknown.words_in(locale);
+            assert!(text.starts_with(i18n::t_in(locale, Key::RecordErrorStart)));
+            assert!(!text.contains("Driver X") && !text.contains("custom_backend"));
+        }
     }
 }

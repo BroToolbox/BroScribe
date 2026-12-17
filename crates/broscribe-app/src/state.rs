@@ -33,7 +33,7 @@ use gpui::{
 
 use crate::generation::{
     GenerationSubmission, GenerationWatcher, JobRead, NotificationSink, Outcome, WatchedJob,
-    finished_outcome, generation_cause, notification, read_job,
+    finished_outcome_in, generation_recovery_in, notification_in, read_job,
 };
 use crate::jobs::activity::{ActivityFeed, ActivityProvider};
 use crate::jobs::{
@@ -607,7 +607,13 @@ impl AppState {
         let weak_state = cx.weak_entity();
         activity.update(cx, |feed, _| feed.attach_state(weak_state.clone()));
         let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
-        let model_catalog = cx.new(|_| {
+        let model_catalog = cx.new(|cx| {
+            cx.observe_global::<crate::i18n::ActiveLocale>(
+                |catalog: &mut crate::model_catalog::ModelCatalog, cx| {
+                    catalog.dismiss_model_notices(cx);
+                },
+            )
+            .detach();
             crate::model_catalog::ModelCatalog::new(
                 init.cli.clone(),
                 model_downloads.clone(),
@@ -1710,7 +1716,8 @@ impl AppState {
                     }
                     Err(e) => {
                         tracing::warn!("reading the speaker recheck: {}", e.code());
-                        state.recheck.error = Some(crate::jobs::core_user_text(&e));
+                        state.recheck.error =
+                            Some(crate::jobs::core_user_text_in(crate::i18n::locale(cx), &e));
                     }
                 }
                 cx.notify();
@@ -1742,6 +1749,11 @@ impl AppState {
         let list = list_providers(self, cx);
         self.generation_providers = Some((fingerprint, list.clone()));
         list
+    }
+
+    /// A rejected confirmation invalidates even a successful provider lookup.
+    pub(crate) fn invalidate_generation_providers(&mut self) {
+        self.generation_providers = None;
     }
 
     pub(crate) fn retry_generation_providers(&mut self) {
@@ -2228,6 +2240,7 @@ impl AppState {
     /// unless the user is looking at that meeting (checked now, at delivery).
     fn apply_generation_reads(&mut self, reads: Vec<GenerationRead>, cx: &mut Context<Self>) {
         self.generation.checking = false;
+        let locale = crate::i18n::locale(cx);
         for (job, run, read, title) in reads {
             let Some(watched) = self.generation.get(&job, run) else {
                 continue;
@@ -2241,9 +2254,11 @@ impl AppState {
                     continue;
                 }
                 // The stored error in words, never as stored (WRT-04).
-                Ok(JobRead::Failed(error)) => {
-                    Outcome::Failed(generation_cause(error.as_deref().unwrap_or_default()))
-                }
+                Ok(JobRead::Failed(error)) => Outcome::Failed(generation_recovery_in(
+                    locale,
+                    error.as_deref().unwrap_or_default(),
+                    watched.target.kind(),
+                )),
                 Ok(JobRead::Finished(created)) => {
                     let failures: Vec<_> = self
                         .jobs
@@ -2254,8 +2269,14 @@ impl AppState {
                     let failure = failures
                         .last()
                         .filter(|_| failures.len() > watched.failures_before)
-                        .map(|f| generation_cause(f.message.as_deref().unwrap_or_default()));
-                    finished_outcome(&watched.target, watched.baseline, created, failure)
+                        .map(|f| {
+                            generation_recovery_in(
+                                locale,
+                                f.message.as_deref().unwrap_or_default(),
+                                watched.target.kind(),
+                            )
+                        });
+                    finished_outcome_in(locale, &watched.target, watched.baseline, created, failure)
                 }
                 Err(e) => {
                     tracing::warn!(code = e.code(), "reading a generation job");
@@ -2276,7 +2297,7 @@ impl AppState {
             if let Some(sink) = self.generation.sink() {
                 let show_title = settings.show_meeting_title;
                 sink(
-                    notification(&watched, title.as_deref(), &outcome, show_title),
+                    notification_in(locale, &watched, title.as_deref(), &outcome, show_title),
                     &settings,
                     cx,
                 );

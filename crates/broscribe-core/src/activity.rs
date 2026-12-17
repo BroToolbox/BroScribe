@@ -249,6 +249,12 @@ pub struct ActivityCopyMeta {
     pub job_kind: Option<String>,
     /// Concise plain-English cause sentence when present.
     pub cause: Option<String>,
+    /// Fixed local recovery prefix and instruction, never the stored error.
+    pub final_save: Option<(&'static str, &'static str)>,
+    /// A local recording has no remaining capture to retry.
+    pub missing_capture: bool,
+    /// The app merged a complete import-sheet error into this queue row.
+    pub import_failure_run: Option<u64>,
     /// Kept when the app adds a more specific cause from a worker event.
     pub profile_explanation: Option<&'static str>,
     /// Underlying queue job `updated_at` timestamp (for daemon completion fences).
@@ -343,6 +349,9 @@ pub const FINAL_SAVE_AUDIO_MISSING: &str = "The published audio is missing or co
 const PREVIOUS_FINAL_SAVE_AUDIO_MISSING: &str = "The published audio is missing or could not be verified. Move any replacement file aside first. Restore the saved audio and try again, or choose Delete recording in the meeting while the recording is still missing to keep only the transcript.";
 
 pub const FINAL_SAVE_FAILED: &str = "Recording save needs attention";
+
+/// Queue progress when the failed state itself is the only information.
+pub const FAILED_PLACEHOLDER: &str = "Failed";
 
 /// Expose only fixed recovery instructions, including in system notifications.
 pub fn final_save_recovery(error: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -1638,6 +1647,7 @@ fn queue_activity<'a>(
         let final_save = (job.kind == RECORD_FINAL_KIND)
             .then(|| final_save_recovery(job.error.as_deref()))
             .flatten();
+        let mut missing_capture = false;
         let words = match state {
             ActivityState::Running => fraction.map_or_else(
                 || "In progress".to_owned(),
@@ -1654,14 +1664,14 @@ fn queue_activity<'a>(
             },
             ActivityState::Failed => {
                 if final_save.is_some() {
-                    "Failed".into()
+                    FAILED_PLACEHOLDER.into()
                 } else if holds_only_copy {
                     "BroScribe kept the moved file in the library folder so nothing was lost. Move it out of the library folder before dismissing this item.".into()
                 } else if let Some(issue) = session_info.as_ref().and_then(journal_issue_cause) {
                     issue.to_owned()
                 } else {
                     let base = failed_job_cause(&job.kind, job.error.as_deref());
-                    let missing_capture = local && job.kind == RECORD_FINAL_KIND && session_gone;
+                    missing_capture = local && job.kind == RECORD_FINAL_KIND && session_gone;
                     match (base, missing_capture) {
                         (Some(cause), true) => format!(
                             "{cause} The original recording capture is no longer available to retry."
@@ -1670,7 +1680,7 @@ fn queue_activity<'a>(
                             "The original recording capture is no longer available to retry.".into()
                         }
                         (Some(cause), false) => cause.to_owned(),
-                        (None, false) => "Failed".into(),
+                        (None, false) => FAILED_PLACEHOLDER.into(),
                     }
                 }
             }
@@ -1827,6 +1837,9 @@ fn queue_activity<'a>(
             copy_meta: Some(ActivityCopyMeta {
                 job_kind: Some(job.kind),
                 cause,
+                final_save: if local { final_save } else { None },
+                missing_capture,
+                import_failure_run: None,
                 profile_explanation,
                 updated_at: Some(job.updated_at),
                 local_runnable_rank,

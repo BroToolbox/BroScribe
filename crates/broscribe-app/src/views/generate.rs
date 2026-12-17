@@ -90,17 +90,18 @@ use gpui::{
 use serde_json::Value;
 
 use crate::generation::{
-    GenerationTarget, JobRead, Outcome, PendingJob, WatchedJob, finished_outcome, generation_cause,
+    GenerationTarget, JobRead, PendingJob, WatchedJob, generation_recovery_in, missing_result_in,
     read_job,
 };
-use crate::jobs::{ChildKind, CliError, core_user_text, failure_text, sentence};
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::jobs::{ChildKind, CliError, failure_text, sentence};
 use crate::state::AppState;
 #[cfg(test)]
 use crate::state::Route;
 use crate::ui::kit::{self, StatusKind, button, status_line};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::ui::{heading, spoken_duration, text_line, timer_line};
+use crate::ui::{heading, text_line, timer_line};
 use crate::views::providers::{ProviderLocation, ProviderRow, parse_providers};
 use crate::views::settings::{args, reload_config};
 
@@ -191,17 +192,29 @@ pub fn elapsed_text(seconds: i64) -> String {
 
 /// "Queued · N jobs ahead".
 pub fn queued_text(ahead: usize) -> String {
-    match ahead {
-        0 => "Queued · next to run".to_owned(),
-        1 => "Queued · 1 job ahead".to_owned(),
-        n => format!("Queued · {n} jobs ahead"),
+    queued_text_in(Locale::EnUs, ahead)
+}
+
+fn queued_text_in(locale: Locale, ahead: usize) -> String {
+    if ahead == 0 {
+        i18n::t_in(locale, Key::FeedbackGenerationNext).to_owned()
+    } else {
+        i18n::plural_in(locale, PluralKey::FeedbackGenerationAhead, ahead as u64)
     }
 }
 
 /// "Generating with <provider> · <model>" (live status, without the 1 Hz
 /// elapsed timer so screen readers are not interrupted every second).
 pub fn running_status_text(provider: &str, model: &str) -> String {
-    format!("Generating with {provider} · {model}")
+    running_status_text_in(Locale::EnUs, provider, model)
+}
+
+fn running_status_text_in(locale: Locale, provider: &str, model: &str) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::FeedbackGenerationRunningWith,
+        &[("provider", provider), ("model", model)],
+    )
 }
 
 /// "Generating with <provider> · <model> · m:ss".
@@ -296,9 +309,9 @@ fn text_field(v: &Value) -> Option<String> {
 
 /// Parses a model list; entries without an `id` are skipped.
 pub fn parse_model_list(v: &Value) -> std::result::Result<ModelList, String> {
-    let models = v["models"]
-        .as_array()
-        .ok_or_else(|| "The provider's model list was not understood.".to_owned())?;
+    let models = v["models"].as_array().ok_or_else(|| {
+        i18n::t_in(Locale::EnUs, Key::FeedbackGenerationModelsUnreadable).to_owned()
+    })?;
     Ok(ModelList {
         source: v["source"].as_str().unwrap_or("none").to_owned(),
         models: models
@@ -417,7 +430,36 @@ pub enum Phase {
     Done,
     Cancelled,
     Restored,
-    Failed(String),
+    Failed(GenerationFailure),
+}
+
+/// A job can finish with the panel hidden. Keep the inputs to its feedback
+/// until render time so changing the app language updates existing failures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GenerationFailure {
+    Refused { error: CliError, provider: String },
+    Stored(String),
+    NoResult,
+    LostAnswer,
+}
+
+impl GenerationFailure {
+    fn text_in(&self, locale: Locale, target: &GenerationTarget) -> String {
+        match self {
+            Self::Refused { error, provider } => {
+                refusal_text_in(locale, error, target, Some(provider))
+            }
+            Self::Stored(stored) => generation_failure_in(
+                locale,
+                target,
+                &generation_recovery_in(locale, stored, target.kind()),
+            ),
+            Self::NoResult => {
+                generation_failure_in(locale, target, &missing_result_in(locale, target))
+            }
+            Self::LostAnswer => i18n::t_in(locale, Key::FeedbackGenerationLostAnswer).to_owned(),
+        }
+    }
 }
 
 impl Phase {
@@ -435,40 +477,72 @@ impl Phase {
 
 /// What a refusal of the queueing command means to the user.
 pub fn refusal_text(e: &CliError, target: &GenerationTarget) -> String {
+    refusal_text_in(Locale::EnUs, e, target, None)
+}
+
+// Enrich uses the shared preview token. Template runs report a consent
+// refusal instead. Only interpret preview_changed in the submit context.
+fn approval_changed(error: &CliError, target: &GenerationTarget) -> bool {
+    error.provider_approval_changed()
+        || (matches!(target, GenerationTarget::Summary)
+            && error.code == broscribe_core::confirmation::CHANGED_CODE)
+}
+
+fn refusal_text_in(
+    locale: Locale,
+    e: &CliError,
+    target: &GenerationTarget,
+    provider: Option<&str>,
+) -> String {
     match e.code.as_str() {
         "library_busy" => match target {
             GenerationTarget::Summary => {
-                "A summary is already being generated for this meeting; wait for it to finish."
-                    .to_owned()
+                i18n::t_in(locale, Key::FeedbackGenerationSummaryBusy).to_owned()
             }
-            GenerationTarget::Template { name, .. } => format!(
-                "{name} is already being generated for this meeting; wait for it to finish."
+            GenerationTarget::Template { name, .. } => i18n::fmt_in(
+                locale,
+                Key::FeedbackGenerationTemplateBusy,
+                &[("name", name)],
             ),
         },
-        "consent_required"
-            if e.user_text() == broscribe_core::publication::PROVIDER_APPROVAL_CHANGED =>
-        {
-            e.user_text()
+        _ if approval_changed(e, target) => {
+            i18n::t_in(locale, Key::FeedbackCauseProviderChanged).to_owned()
         }
-        "consent_required" => {
-            "Turn on this provider and agree to its terms before using it.".to_owned()
-        }
-        _ => generation_failure(target, &e.user_text()),
+        "consent_required" => match provider {
+            Some(provider) => generation_failure_in(
+                locale,
+                target,
+                &i18n::fmt_in(
+                    locale,
+                    Key::FeedbackGenerationProviderOff,
+                    &[("provider", provider)],
+                ),
+            ),
+            None => i18n::t_in(locale, Key::FeedbackGenerationConsent).to_owned(),
+        },
+        _ => generation_failure_in(locale, target, &e.user_text_in(locale)),
     }
 }
 
-/// “Couldn't generate the summary. {Cause}.” or “Couldn't run Meeting
-/// notes. {Cause}.”: the run's failure, its cause as a sentence (left
-/// out when unknown).
+/// English compatibility helper for callers that already have a safe cause.
 pub fn generation_failure(target: &GenerationTarget, cause: &str) -> String {
-    let kind = match target {
-        GenerationTarget::Summary => broscribe_core::activity::ActivityKind::Summary,
-        GenerationTarget::Template { .. } => broscribe_core::activity::ActivityKind::Template,
-    };
-    let cause = crate::generation::generation_recovery(cause, kind);
+    generation_failure_in(
+        Locale::EnUs,
+        target,
+        crate::generation::generation_recovery(cause, target.kind()),
+    )
+}
+
+fn generation_failure_in(locale: Locale, target: &GenerationTarget, cause: &str) -> String {
     let what = match target {
-        GenerationTarget::Summary => "Couldn't generate the summary.".to_owned(),
-        GenerationTarget::Template { name, .. } => format!("Couldn't run {name}."),
+        GenerationTarget::Summary => {
+            i18n::t_in(locale, Key::FeedbackGenerationSummaryFailed).to_owned()
+        }
+        GenerationTarget::Template { name, .. } => i18n::fmt_in(
+            locale,
+            Key::FeedbackGenerationTemplateFailed,
+            &[("name", name)],
+        ),
     };
     failure_text(&what, &sentence(cause), "")
 }
@@ -488,11 +562,33 @@ pub enum GenerateEvent {
 struct ModelFetch {
     key: Option<ModelCacheKey>,
     loading: bool,
-    error: Option<String>,
+    error: Option<ModelListFailure>,
     generation: u64,
     /// The list shown while a re-fetch after a generation is in flight (its
     /// cache entry is gone), so the options do not disappear meanwhile.
     previous: Option<ModelList>,
+}
+
+#[derive(Clone, Debug)]
+enum ModelListFailure {
+    Cli(CliError),
+    Unreadable,
+}
+
+impl ModelListFailure {
+    fn text_in(&self, locale: Locale) -> String {
+        let cause = match self {
+            Self::Cli(error) => error.user_text_in(locale),
+            Self::Unreadable => {
+                i18n::t_in(locale, Key::FeedbackGenerationModelsUnreadable).to_owned()
+            }
+        };
+        failure_text(
+            i18n::t_in(locale, Key::FeedbackGenerationModelsFailed),
+            &cause,
+            i18n::t_in(locale, Key::FeedbackGenerationModelsHint),
+        )
+    }
 }
 
 impl ModelFetch {
@@ -523,16 +619,20 @@ enum Fetch {
 type JobsSignature = (u64, usize, Option<String>, bool);
 
 /// One catalog lookup shared by every generation panel with this provider configuration.
-pub(crate) type ProviderLookup = Shared<Task<Result<Vec<ProviderRow>, String>>>;
+pub(crate) type ProviderLookup = Shared<Task<Result<Vec<ProviderRow>, CliError>>>;
+
+pub(crate) fn provider_failure_in(locale: Locale, error: &CliError) -> String {
+    failure_text(
+        i18n::t_in(locale, Key::FeedbackGenerationProvidersFailed),
+        &error.user_text_in(locale),
+        "",
+    )
+}
 
 pub(crate) fn list_providers(state: &AppState, cx: &App) -> ProviderLookup {
     let task = state.run_cli(args(["providers", "list"]), ChildKind::Command, cx);
     cx.background_executor()
-        .spawn(async move {
-            task.await
-                .map(|v| parse_providers(&v))
-                .map_err(|e| failure_text("Couldn't list the AI providers.", &e.user_text(), ""))
-        })
+        .spawn(async move { task.await.map(|v| parse_providers(&v)) })
         .shared()
 }
 
@@ -587,14 +687,6 @@ struct Request {
     lost_answer: bool,
 }
 
-/// The phase a finished job of `target` leaves.
-fn finished_phase(target: &GenerationTarget, outcome: Outcome) -> Phase {
-    match outcome {
-        Outcome::Ready => Phase::Done,
-        Outcome::Failed(cause) => Phase::Failed(generation_failure(target, &cause)),
-    }
-}
-
 /// While a run is shown, the queue and the meeting are read again every this
 /// many repaints, whether or not job events arrived.
 const RECONCILE_TICKS: u32 = 5;
@@ -607,7 +699,7 @@ struct Instructions {
     /// disclosure first opens (the field holds no draft yet).
     seeded: Option<String>,
     /// The result of "Save as default".
-    notice: Option<(String, bool)>,
+    notice: Option<Result<(), CliError>>,
     saving: bool,
 }
 
@@ -616,7 +708,7 @@ pub struct GeneratePanel {
     meeting_id: MeetingId,
     target: GenerationTarget,
     /// `None` until listed.
-    providers: Option<std::result::Result<Vec<ProviderRow>, String>>,
+    providers: Option<std::result::Result<Vec<ProviderRow>, CliError>>,
     providers_loading: bool,
     providers_generation: u64,
     seen_providers: String,
@@ -638,7 +730,7 @@ pub struct GeneratePanel {
     options_focus_out: Option<Subscription>,
     copied: bool,
     other: Entity<InputState>,
-    other_error: Option<String>,
+    other_error: Option<Key>,
     preselected_other: Option<String>,
     models: ModelFetch,
     seen_model_revision: Option<(String, u64, u64)>,
@@ -651,7 +743,7 @@ pub struct GeneratePanel {
     result_created: Option<DateTime<FixedOffset>>,
     can_restore: bool,
     editing_generation: bool,
-    edit_error: Option<String>,
+    edit_error: Option<CliError>,
     /// The run this panel follows: what the meeting held when it began.
     request: Option<Request>,
     /// Bumped whenever a new run is submitted or followed; answers and
@@ -942,7 +1034,7 @@ impl GeneratePanel {
         &self.phase
     }
 
-    pub fn providers(&self) -> Option<&std::result::Result<Vec<ProviderRow>, String>> {
+    pub fn providers(&self) -> Option<&std::result::Result<Vec<ProviderRow>, CliError>> {
         self.providers.as_ref()
     }
 
@@ -956,13 +1048,16 @@ impl GeneratePanel {
     }
 
     #[cfg(test)]
-    pub(crate) fn other_error(&self) -> Option<&str> {
-        self.other_error.as_deref()
+    pub(crate) fn other_error(&self) -> Option<Key> {
+        self.other_error
     }
 
     #[cfg(test)]
-    pub(crate) fn model_error(&self) -> Option<&str> {
-        self.models.error.as_deref()
+    pub(crate) fn model_error(&self) -> Option<String> {
+        self.models
+            .error
+            .as_ref()
+            .map(|error| error.text_in(Locale::EnUs))
     }
 
     #[cfg(test)]
@@ -1359,8 +1454,8 @@ impl GeneratePanel {
                 }
                 this.models.loading = false;
                 match result
-                    .map_err(|e| e.user_text())
-                    .and_then(|v| parse_model_list(&v))
+                    .map_err(ModelListFailure::Cli)
+                    .and_then(|v| parse_model_list(&v).map_err(|_| ModelListFailure::Unreadable))
                 {
                     Ok(list) => {
                         this.models.previous = None;
@@ -1378,11 +1473,7 @@ impl GeneratePanel {
                             this.choice = None;
                             this.refreshed_choice = true;
                         }
-                        this.models.error = Some(failure_text(
-                            "Couldn't get the model list.",
-                            &cause,
-                            "The configured model and Other… still work.",
-                        ));
+                        this.models.error = Some(cause);
                     }
                 }
                 cx.notify();
@@ -1394,7 +1485,7 @@ impl GeneratePanel {
 
     /// The `--model` value for the current choice; `Err` explains an invalid
     /// "Other…" entry.
-    fn model_arg(&self, cx: &gpui::App) -> std::result::Result<Option<String>, String> {
+    fn model_arg(&self, cx: &gpui::App) -> std::result::Result<Option<String>, Key> {
         match &self.choice {
             None | Some(ModelChoice::Default) => Ok(None),
             Some(ModelChoice::Listed(id)) => Ok(Some(id.clone())),
@@ -1408,10 +1499,7 @@ impl GeneratePanel {
                     .to_owned();
                 validate_model_name(&text)
                     .map(|()| Some(text))
-                    .map_err(|e| match e {
-                        Error::InvalidInput(m) => format!("Model name {m}."),
-                        e => core_user_text(&e),
-                    })
+                    .map_err(|_| Key::SettingsProvidersModelInvalid)
             }
         }
     }
@@ -1449,7 +1537,7 @@ impl GeneratePanel {
             .row(&provider)
             .and_then(|row| row.provider_confirmation.clone())
         else {
-            self.other_error = Some("The provider destination is unavailable. Reopen generation options to refresh the providers.".into());
+            self.other_error = Some(Key::FeedbackGenerationProviderUnavailable);
             cx.notify();
             return;
         };
@@ -1555,19 +1643,19 @@ impl GeneratePanel {
                         cx,
                     ),
                     Ok(Err(e)) => {
-                        this.consent_refusal = e.code == "consent_required";
-                        let text = if this.consent_refusal {
-                            generation_failure(
-                                &this.target,
-                                &format!(
-                                    "{} is turned off or its terms aren’t accepted.",
-                                    this.name(&provider, cx)
-                                ),
-                            )
-                        } else {
-                            refusal_text(&e, &this.target)
+                        let changed = approval_changed(&e, &this.target);
+                        this.consent_refusal = changed || e.code == "consent_required";
+                        if changed {
+                            this.last_submission = None;
+                            this.state
+                                .update(cx, |state, _| state.invalidate_generation_providers());
+                            this.load_providers(cx);
+                        }
+                        let failure = GenerationFailure::Refused {
+                            error: e,
+                            provider: this.name(&provider, cx),
                         };
-                        this.set_phase(Phase::Failed(text), cx);
+                        this.set_phase(Phase::Failed(failure), cx);
                     }
                     // The answer never came: the queue and the meeting say
                     // whether the run was queued and how it ended.
@@ -1764,20 +1852,16 @@ impl GeneratePanel {
             }
             // The stored error is the job's record: said in words here,
             // never shown as stored (WRT-04).
-            Ok((JobRead::Failed(error), _)) => Phase::Failed(generation_failure(
-                &self.target,
-                &generation_cause(error.as_deref().unwrap_or_default()),
-            )),
-            Ok((JobRead::Finished(created), _)) => {
-                let failure = last
-                    .filter(|_| count > failures_before)
-                    .map(|stored| generation_cause(&stored));
-                match finished_outcome(&self.target, baseline, created, failure) {
-                    Outcome::Failed(_) if lost_answer && count <= failures_before => Phase::Failed(
-                        "The request got no answer, and nothing new was generated.".to_owned(),
-                    ),
-                    outcome => finished_phase(&self.target, outcome),
-                }
+            Ok((JobRead::Failed(error), _)) => {
+                Phase::Failed(GenerationFailure::Stored(error.unwrap_or_default()))
+            }
+            // The newer-result branch above has already handled success.
+            Ok((JobRead::Finished(_), _)) => {
+                Phase::Failed(match last.filter(|_| count > failures_before) {
+                    Some(stored) => GenerationFailure::Stored(stored),
+                    None if lost_answer => GenerationFailure::LostAnswer,
+                    None => GenerationFailure::NoResult,
+                })
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading the generation job");
@@ -1823,10 +1907,24 @@ impl GeneratePanel {
         &self.instructions.input
     }
 
-    /// "Save as default" result: text and whether it is an error.
-    #[cfg(test)]
-    pub(crate) fn instructions_notice(&self) -> Option<&(String, bool)> {
-        self.instructions.notice.as_ref()
+    fn instructions_notice(&self, locale: Locale) -> Option<(String, bool)> {
+        self.instructions
+            .notice
+            .as_ref()
+            .map(|result| match result {
+                Ok(()) => (
+                    i18n::t_in(locale, Key::FeedbackGenerationInstructionsSaved).to_owned(),
+                    false,
+                ),
+                Err(error) => (
+                    failure_text(
+                        i18n::t_in(locale, Key::SettingsSummariesInstructionsSaveFailed),
+                        &error.user_text_in(locale),
+                        i18n::t_in(locale, Key::SettingsSummariesInstructionsTextKept),
+                    ),
+                    true,
+                ),
+            })
     }
 
     /// Opens or closes the disclosure. The summary's is filled with the
@@ -1900,24 +1998,13 @@ impl GeneratePanel {
             let reload = this
                 .update(cx, |this, cx| {
                     this.instructions.saving = false;
-                    this.instructions.notice = Some(match &result {
-                        Ok(_) => {
-                            // The saved text is now what the field was
-                            // filled from.
-                            this.instructions.seeded = Some(text.trim().to_owned());
-                            ("Saved as your default instructions.".to_owned(), false)
-                        }
-                        Err(e) => (
-                            failure_text(
-                                "Couldn't save the instructions.",
-                                &e.user_text(),
-                                "Your text is kept.",
-                            ),
-                            true,
-                        ),
-                    });
+                    let saved = result.is_ok();
+                    if saved {
+                        this.instructions.seeded = Some(text.trim().to_owned());
+                    }
+                    this.instructions.notice = Some(result.map(|_| ()));
                     cx.notify();
-                    result.is_ok().then(|| reload_config(&this.state, cx))
+                    saved.then(|| reload_config(&this.state, cx))
                 })
                 .ok()
                 .flatten();
@@ -1933,22 +2020,26 @@ impl GeneratePanel {
     /// The status line: queue position or provider, model and elapsed time
     /// while the job is followed; the outcome after.
     pub fn status(&self, cx: &gpui::App) -> Option<(String, bool)> {
+        let locale = i18n::locale(cx);
         match &self.phase {
             Phase::Idle => None,
-            Phase::Submitting => Some(("Queuing the generation…".into(), false)),
+            Phase::Submitting => Some((
+                i18n::t_in(locale, Key::FeedbackGenerationSubmitting).into(),
+                false,
+            )),
             Phase::Queued(_) => {
-                let position = self
-                    .pending
-                    .as_ref()
-                    .map_or_else(|| "Queued".to_owned(), |p| queued_text(p.ahead));
+                let position = self.pending.as_ref().map_or_else(
+                    || i18n::t_in(locale, Key::ActivityBadgeQueued).to_owned(),
+                    |p| queued_text_in(locale, p.ahead),
+                );
                 Some((
                     match &self.retrying {
                         // The attempt's stored error, in words.
                         Some(stored) => [
                             failure_text(
-                                "An attempt failed.",
-                                &generation_cause(stored),
-                                "It will be tried again.",
+                                i18n::t_in(locale, Key::FeedbackGenerationRetryFailed),
+                                &generation_recovery_in(locale, stored, self.target.kind()),
+                                i18n::t_in(locale, Key::FeedbackGenerationRetryAgain),
                             ),
                             position,
                         ]
@@ -1960,43 +2051,64 @@ impl GeneratePanel {
             }
             Phase::Running(_) => {
                 let Some(pending) = &self.pending else {
-                    return Some(("Generating…".into(), false));
+                    return Some((
+                        i18n::t_in(locale, Key::FeedbackGenerationRunning).into(),
+                        false,
+                    ));
                 };
                 let provider = pending
                     .provider
                     .clone()
                     .or_else(|| self.request.as_ref().and_then(|r| r.provider.clone()));
                 let Some(provider) = provider else {
-                    return Some(("Generating…".into(), false));
+                    return Some((
+                        i18n::t_in(locale, Key::FeedbackGenerationRunning).into(),
+                        false,
+                    ));
                 };
                 let model = pending
                     .model
                     .clone()
                     .or_else(|| self.request.as_ref().and_then(|r| r.model.clone()));
-                let label =
-                    run_model_label(self.state.read(cx).config(), &provider, model.as_deref());
+                let label = model
+                    .as_deref()
+                    .or_else(|| configured_model(self.state.read(cx).config(), &provider))
+                    .unwrap_or_else(|| i18n::t_in(locale, Key::FeedbackGenerationDefault));
                 Some((
-                    running_status_text(&self.name(&provider, cx), &label),
+                    running_status_text_in(locale, &self.name(&provider, cx), label),
                     false,
                 ))
             }
             Phase::Done => Some((
                 match &self.target {
-                    GenerationTarget::Summary => "Summary updated.".into(),
-                    GenerationTarget::Template { name, .. } => format!("{name} updated."),
+                    GenerationTarget::Summary => {
+                        i18n::t_in(locale, Key::FeedbackGenerationSummaryDone).into()
+                    }
+                    GenerationTarget::Template { name, .. } => i18n::fmt_in(
+                        locale,
+                        Key::FeedbackGenerationTemplateDone,
+                        &[("name", name)],
+                    ),
                 },
                 false,
             )),
             Phase::Cancelled => Some((
                 match self.target {
-                    GenerationTarget::Summary => "Cancelled. The summary was not changed.",
-                    GenerationTarget::Template { .. } => "Cancelled. The result was not changed.",
+                    GenerationTarget::Summary => {
+                        i18n::t_in(locale, Key::FeedbackGenerationSummaryCanceled)
+                    }
+                    GenerationTarget::Template { .. } => {
+                        i18n::t_in(locale, Key::FeedbackGenerationTemplateCanceled)
+                    }
                 }
                 .into(),
                 false,
             )),
-            Phase::Restored => Some(("Previous result restored.".into(), false)),
-            Phase::Failed(message) => Some((message.clone(), true)),
+            Phase::Restored => Some((
+                i18n::t_in(locale, Key::FeedbackGenerationRestored).into(),
+                false,
+            )),
+            Phase::Failed(failure) => Some((failure.text_in(locale, &self.target), true)),
         }
     }
 
@@ -2077,32 +2189,36 @@ impl GeneratePanel {
         self.provider.as_deref().and_then(|id| self.row(id))
     }
 
-    fn disabled_reason(&self) -> Option<String> {
+    fn disabled_reason(&self, cx: &App) -> Option<String> {
         if self.can_generate() {
             return None;
         }
         Some(if self.phase.in_flight() {
-            "A generation is queued or running.".into()
+            i18n::t(Key::FeedbackGenerationPending, cx).into()
         } else if self.meeting_busy {
-            "A generation for this meeting is already queued or running.".into()
+            i18n::t(Key::FeedbackGenerationMeetingPending, cx).into()
         } else if self.definition_missing {
-            "This template was deleted. Its result is kept.".into()
+            i18n::t(Key::FeedbackGenerationTemplateDeleted, cx).into()
         } else if self.providers.is_none() {
-            "Listing AI providers…".into()
+            i18n::t(Key::FeedbackGenerationLookupProviders, cx).into()
         } else if let Some(row) = self.selected_row() {
             if self.pending_choice.is_some()
                 || (self.models.loading
                     && self.models.previous.is_none()
                     && matches!(self.choice, Some(ModelChoice::Listed(_))))
             {
-                "Listing models…".into()
+                i18n::t(Key::SettingsProvidersListingModels, cx).into()
             } else if self.refreshed_choice {
-                "Choose a model again: the model list was refreshed.".into()
+                i18n::t(Key::FeedbackGenerationChooseAgain, cx).into()
             } else {
-                format!("Choose a model: {} has no configured model.", row.name)
+                i18n::fmt(
+                    Key::FeedbackGenerationChooseModel,
+                    &[("provider", &row.name)],
+                    cx,
+                )
             }
         } else {
-            "Choose a provider to generate.".into()
+            i18n::t(Key::FeedbackGenerationChooseProvider, cx).into()
         })
     }
 
@@ -2203,7 +2319,7 @@ impl GeneratePanel {
                 },
             )
             .placeholder(if listing {
-                "Listing models…"
+                i18n::t(Key::SettingsProvidersListingModels, cx)
             } else {
                 "Choose model"
             })
@@ -2241,7 +2357,7 @@ impl GeneratePanel {
                 form = form.child(status_line(
                     self.live_id("models-loading"),
                     StatusKind::Pending,
-                    "Listing models…",
+                    i18n::t(Key::SettingsProvidersListingModels, cx),
                     cx,
                 ));
             } else if list.as_ref().is_some_and(|list| list.models.is_empty()) {
@@ -2249,9 +2365,10 @@ impl GeneratePanel {
                     text_line(
                         "models-unlisted",
                         Role::Label,
-                        format!(
-                            "{} doesn't list its models. Choose Other… to type one.",
-                            row.name
+                        i18n::fmt(
+                            Key::FeedbackGenerationModelsNone,
+                            &[("provider", &row.name)],
+                            cx,
                         ),
                     )
                     .text_role(TextRole::Caption)
@@ -2262,7 +2379,7 @@ impl GeneratePanel {
                 form = form.child(kit::retry_line_with_id(
                     self.live_id("models-error"),
                     self.live_id("models-retry"),
-                    error.clone(),
+                    error.text_in(i18n::locale(cx)),
                     cx,
                     |this, _, cx| this.refresh_models(cx),
                 ));
@@ -2279,14 +2396,14 @@ impl GeneratePanel {
                     form = form.child(status_line(
                         self.live_id("model-other-error"),
                         StatusKind::Failed,
-                        error.clone(),
+                        i18n::t(*error, cx),
                         cx,
                     ));
                 }
             }
         }
         if let Some(reason) = self
-            .disabled_reason()
+            .disabled_reason(cx)
             .filter(|_| !self.models.loading || self.pending_choice.is_none())
         {
             form = form.child(status_line(
@@ -2496,7 +2613,7 @@ impl GeneratePanel {
                         !can_submit,
                         cx,
                     )
-                    .when_some(self.disabled_reason(), |button, reason| {
+                    .when_some(self.disabled_reason(cx), |button, reason| {
                         kit::disable_with_reason(button, true, reason, cx)
                     }),
                 )
@@ -2520,7 +2637,7 @@ impl GeneratePanel {
                 status_line(
                     self.live_id("providers-loading"),
                     StatusKind::Pending,
-                    "Listing AI providers…",
+                    i18n::t(Key::FeedbackGenerationLookupProviders, cx),
                     cx,
                 )
                 .into_any_element(),
@@ -2529,7 +2646,7 @@ impl GeneratePanel {
                 kit::retry_line_with_id(
                     self.live_id("providers-error"),
                     "providers-retry",
-                    error.clone(),
+                    provider_failure_in(i18n::locale(cx), error),
                     cx,
                     |this, _, cx| this.retry_providers(cx),
                 )
@@ -2643,7 +2760,7 @@ impl GeneratePanel {
         let enabled = !self.phase.in_flight()
             && matches!(&self.providers, Some(Ok(rows)) if !rows.is_empty());
         let label = if self.phase.in_flight() {
-            "Generating…"
+            i18n::t(Key::FeedbackGenerationRunning, cx)
         } else if has_result {
             "Regenerate…"
         } else {
@@ -2729,7 +2846,7 @@ impl GeneratePanel {
                 cx,
                 |this, window, cx| this.generate(window, cx),
             );
-            if let Some(reason) = self.disabled_reason() {
+            if let Some(reason) = self.disabled_reason(cx) {
                 primary = primary.tooltip(reason.clone());
                 panel = panel.child(status_line(
                     self.live_id("disabled"),
@@ -2938,7 +3055,7 @@ impl GeneratePanel {
                             cx.emit(GenerateEvent::Finished);
                         }
                         Err(error) => {
-                            this.edit_error = Some(error.user_text());
+                            this.edit_error = Some(error);
                             this.check_job(cx);
                         }
                     }
@@ -2952,12 +3069,13 @@ impl GeneratePanel {
 
     /// The status line and, while a job is followed, the elapsed timer and hint.
     pub(crate) fn render_status(&self, cx: &Context<Self>) -> Option<Div> {
+        let locale = i18n::locale(cx);
         let Some((mut text, error)) = self.status(cx) else {
             return self.edit_error.as_ref().map(|error| {
                 div().child(status_line(
                     self.live_id("edit-error"),
                     StatusKind::Failed,
-                    error.clone(),
+                    error.user_text_in(locale),
                     cx,
                 ))
             });
@@ -2967,10 +3085,10 @@ impl GeneratePanel {
             .as_ref()
             .filter(|_| matches!(self.phase, Phase::Queued(_)));
         if failed_attempt.is_some() {
-            text = self
-                .pending
-                .as_ref()
-                .map_or_else(|| "Queued".to_owned(), |p| queued_text(p.ahead));
+            text = self.pending.as_ref().map_or_else(
+                || i18n::t_in(locale, Key::ActivityBadgeQueued).to_owned(),
+                |p| queued_text_in(locale, p.ahead),
+            );
         }
         let elapsed = self.running_elapsed();
         let theme = cx.theme();
@@ -2983,7 +3101,7 @@ impl GeneratePanel {
                     status_line(
                         self.live_id("edit-error"),
                         StatusKind::Failed,
-                        error.clone(),
+                        error.user_text_in(locale),
                         cx,
                     )
                 }))
@@ -2991,7 +3109,11 @@ impl GeneratePanel {
                     status_line(
                         self.live_id("retrying"),
                         StatusKind::Attention,
-                        generation_failure(&self.target, &generation_cause(error)),
+                        generation_failure_in(
+                            locale,
+                            &self.target,
+                            &generation_recovery_in(locale, error, self.target.kind()),
+                        ),
                         cx,
                     )
                 }))
@@ -3025,8 +3147,11 @@ impl GeneratePanel {
                             el.child(
                                 timer_line(
                                     "generate-elapsed",
-                                    "Elapsed time",
-                                    spoken_duration(seconds.max(0) as u64),
+                                    i18n::t_in(locale, Key::FeedbackGenerationElapsed),
+                                    crate::ui::format::spoken_duration_in(
+                                        locale,
+                                        seconds.max(0) as u64,
+                                    ),
                                     elapsed_text(seconds),
                                 )
                                 .text_role(TextRole::Caption)
@@ -3042,7 +3167,7 @@ impl GeneratePanel {
                                 row.child(
                                     button(
                                         "generation-retry",
-                                        "Try again",
+                                        i18n::t_in(locale, Key::CommonTryAgain),
                                         true,
                                         cx,
                                         |this, window, cx| this.retry_generation(window, cx),
@@ -3054,7 +3179,7 @@ impl GeneratePanel {
                             .child(
                                 button(
                                     "generation-failure-options",
-                                    "Options…",
+                                    i18n::t_in(locale, Key::FeedbackGenerationOptions),
                                     true,
                                     cx,
                                     |this, window, cx| {
@@ -3070,9 +3195,13 @@ impl GeneratePanel {
                         }),
                 )
                 .children(self.phase.in_flight().then(|| {
-                    text_line("generate-hint", Role::Label, GENERATION_HINT)
-                        .text_role(TextRole::Caption)
-                        .text_color(theme.muted_foreground)
+                    text_line(
+                        "generate-hint",
+                        Role::Label,
+                        i18n::t_in(locale, Key::FeedbackGenerationHint),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(theme.muted_foreground)
                 })),
         )
     }
@@ -3189,15 +3318,15 @@ impl GeneratePanel {
                 |this, _, cx| this.save_instructions_default(cx),
             ));
         }
-        if let Some((text, error)) = &self.instructions.notice {
+        if let Some((text, error)) = self.instructions_notice(i18n::locale(cx)) {
             el = el.child(status_line(
                 self.live_id("instructions-notice"),
-                if *error {
+                if error {
                     StatusKind::Failed
                 } else {
                     StatusKind::Done
                 },
-                text.clone(),
+                text,
                 cx,
             ));
         }
@@ -3378,6 +3507,52 @@ mod tests {
     }
 
     #[test]
+    fn generation_feedback_preserves_typed_refusals_and_localized_queue_counts() {
+        let template = GenerationTarget::Template {
+            id: "synthetic".into(),
+            name: "Synthetic {title}".into(),
+        };
+        let approved = CliError::answered(
+            "consent_required",
+            broscribe_core::publication::PROVIDER_APPROVAL_CHANGED,
+        );
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            assert_eq!(
+                refusal_text_in(locale, &approved, &template, Some("Synthetic")),
+                i18n::t_in(locale, Key::FeedbackCauseProviderChanged)
+            );
+            let changed = broscribe_core::Error::ConsentRequired(
+                broscribe_core::publication::TEMPLATE_PROVIDER_CHANGED.into(),
+            );
+            let changed = CliError::answered(changed.code(), changed.to_string());
+            assert_eq!(
+                refusal_text_in(locale, &changed, &template, Some("Synthetic")),
+                i18n::t_in(locale, Key::FeedbackCauseProviderChanged)
+            );
+            let stored = GenerationFailure::Stored(format!(
+                "{} (stale_transcript)",
+                broscribe_core::publication::TRANSCRIPT_CHANGED
+            ));
+            let message = stored.text_in(locale, &template);
+            assert!(message.contains("Synthetic {title}"));
+            assert!(message.ends_with(i18n::t_in(locale, Key::FeedbackGenerationTemplateChanged)));
+            assert!(!message.contains("stale_transcript"));
+            let provider =
+                provider_failure_in(locale, &CliError::answered("io", "/private/synthetic.xml"));
+            assert!(provider.ends_with(i18n::t_in(locale, Key::FeedbackCauseFile)));
+            assert!(!provider.contains("synthetic.xml"));
+        }
+        assert_eq!(
+            queued_text_in(Locale::PtBr, 1),
+            "Na fila · 1 tarefa à frente"
+        );
+        assert_eq!(
+            queued_text_in(Locale::FrFr, 2),
+            "En attente · 2 tâches avant celle-ci"
+        );
+    }
+
+    #[test]
     fn feedback_texts_and_instruction_commands() {
         assert_eq!(elapsed_text(0), "0:00");
         assert_eq!(elapsed_text(83), "1:23");
@@ -3546,6 +3721,9 @@ mod tests {
                         std::fs::write(dir.join("saved-stdin"), req.stdin.unwrap_or_default())
                             .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
                         return Ok(json!({"instructions": null}));
+                    }
+                    if dir.join("changed").exists() {
+                        return Err(CliError::from_core(&broscribe_core::confirmation::changed()));
                     }
                     if dir.join("busy").exists() {
                         return Err(crate::jobs::CliError::answered("library_busy", "busy"));
@@ -3822,7 +4000,7 @@ mod tests {
         });
         cx.run_until_parked();
         f.panel.read_with(cx, |p, _| match p.phase() {
-            Phase::Failed(text) => assert!(text.contains("without a new summary"), "{text}"),
+            Phase::Failed(GenerationFailure::NoResult) => {}
             other => panic!("expected a failure, got {other:?}"),
         });
 
@@ -3849,10 +4027,13 @@ mod tests {
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
         cx.run_until_parked();
         // Words BroScribe can't classify are never shown as they are.
-        f.panel.read_with(cx, |p, _| {
+        f.panel.read_with(cx, |p, cx| {
             assert_eq!(
-                p.phase(),
-                &Phase::Failed("Couldn't generate the summary. Something went wrong.".into())
+                p.status(cx),
+                Some((
+                    "Couldn't generate the summary. Something went wrong.".into(),
+                    true
+                ))
             )
         });
         draw(&f, cx);
@@ -3944,12 +4125,42 @@ mod tests {
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
         cx.run_until_parked();
         let line = "Couldn't generate the summary. The AI provider didn't give a usable answer.";
-        f.panel.read_with(cx, |p, _| {
-            assert_eq!(p.phase(), &Phase::Failed(line.into()))
+        f.panel.read_with(cx, |p, cx| {
+            assert_eq!(p.status(cx), Some((line.to_owned(), true)))
         });
         let nodes = rendered(cx);
         assert!(nodes.iter().any(|(_, _, t)| t == line), "{nodes:?}");
         assert_clean(&nodes.into_iter().map(|(_, _, t)| t).collect::<Vec<_>>());
+        let before = enrich_calls(f.dir.path());
+        for (locale, expected) in [
+            (
+                Locale::PtBr,
+                "Não foi possível gerar o resumo. O provedor de IA não deu uma resposta útil.",
+            ),
+            (
+                Locale::FrFr,
+                "Impossible de générer le résumé. La réponse du fournisseur d’IA est inutilisable.",
+            ),
+            (Locale::EnUs, line),
+        ] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            let (status, error) = f.panel.read_with(cx, |panel, cx| panel.status(cx)).unwrap();
+            assert!(error);
+            assert_eq!(status, expected);
+            let visible = rendered(cx);
+            assert!(
+                visible
+                    .iter()
+                    .any(|(_, role, text)| *role == Role::Alert && text == expected)
+            );
+            assert_clean(
+                &visible
+                    .into_iter()
+                    .map(|(_, _, text)| text)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(enrich_calls(f.dir.path()), before);
     }
 
     /// What the worker does after a job's commit: release the lease and
@@ -4075,6 +4286,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changed_summary_destination_requires_reviewing_a_fresh_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        let f = open(cx);
+        f.panel
+            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
+        cx.run_until_parked();
+        let providers = f.dir.path().join("providers.json");
+        let list = std::fs::read_to_string(&providers).unwrap();
+        std::fs::write(
+            &providers,
+            list.replace("synthetic-agent-grant", "new-grant"),
+        )
+        .unwrap();
+        std::fs::write(f.dir.path().join("changed"), b"").unwrap();
+        generate(&f, cx);
+        cx.run_until_parked();
+        f.panel.read_with(cx, |p, _| {
+            let Phase::Failed(failure) = p.phase() else {
+                panic!("expected a refused confirmation")
+            };
+            assert_eq!(
+                failure.text_in(Locale::FrFr, &p.target),
+                i18n::t_in(Locale::FrFr, Key::FeedbackCauseProviderChanged)
+            );
+            assert!(p.last_submission.is_none());
+            assert_eq!(
+                p.selected_row().unwrap().provider_confirmation.as_deref(),
+                Some("new-grant")
+            );
+        });
+        assert_eq!(enrich_calls(f.dir.path()).len(), 1);
+    }
+
+    #[gpui::test]
     fn refusals_validation_and_busy_meetings_disable_generate(cx: &mut TestAppContext) {
         let f = open(cx);
         f.panel
@@ -4086,7 +4332,11 @@ mod tests {
         generate(&f, cx);
         cx.run_until_parked();
         f.panel.read_with(cx, |p, _| match p.phase() {
-            Phase::Failed(text) => assert!(text.contains("already being generated"), "{text}"),
+            Phase::Failed(failure) => assert!(
+                failure
+                    .text_in(Locale::EnUs, &p.target)
+                    .contains("already being generated")
+            ),
             other => panic!("expected a refusal, got {other:?}"),
         });
         assert_eq!(
@@ -4232,9 +4482,10 @@ mod tests {
             (Role::Status, "Listing AI providers…")
         );
         f.panel.update(cx, |p, _| {
-            p.providers = Some(Err(
-                "Couldn't list the AI providers. Synthetic refusal.".into()
-            ))
+            p.providers = Some(Err(CliError::answered(
+                "invalid_input",
+                "Synthetic refusal.",
+            )))
         });
         assert_eq!(
             node(&render(cx), "generate-summary-providers-error"),
@@ -4272,7 +4523,7 @@ mod tests {
             node(&fields(cx), "generate-summary-disabled"),
             (
                 Role::Status,
-                "Choose a model: Synthetic Remote has no configured model."
+                "Synthetic Remote has no configured model. Choose one."
             )
         );
         f.panel.update(cx, |p, _| p.refreshed_choice = true);
@@ -4280,7 +4531,7 @@ mod tests {
             node(&fields(cx), "generate-summary-disabled"),
             (
                 Role::Status,
-                "Choose a model again: the model list was refreshed."
+                "The model list was refreshed. Choose a model again."
             )
         );
         let providers = f.dir.path().join("providers.json");
@@ -4708,11 +4959,11 @@ mod tests {
         let fail = |panel: &Entity<GeneratePanel>, text: &str, cx: &mut TestAppContext| {
             let text = text.to_owned();
             panel.update(cx, |p, cx| {
-                p.set_phase(Phase::Failed(text), cx);
+                p.set_phase(Phase::Failed(GenerationFailure::Stored(text)), cx);
             });
         };
-        fail(&notes, "Couldn't run the template. first", cx);
-        fail(&outline, "Couldn't run the template. second", cx);
+        fail(&notes, "worker crashed", cx);
+        fail(&outline, "interrupted", cx);
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
                 window.refresh();
@@ -4730,11 +4981,14 @@ mod tests {
             "unchanged frames announce nothing"
         );
 
-        fail(&notes, "Couldn't run the template. again", cx);
+        fail(&notes, "interrupted", cx);
         draw(cx);
         draw(cx);
         let said: Vec<String> = announcer.take().into_iter().map(|(text, _)| text).collect();
-        assert_eq!(said, ["Couldn't run the template. again"]);
+        assert_eq!(
+            said,
+            ["Couldn't run Meeting notes. It was stopped before it finished."]
+        );
 
         let ids = window
             .update(cx, |two, window, cx| {
@@ -5110,7 +5364,7 @@ mod tests {
         assert!(log(f.dir.path(), "args.log").contains(" enrich instructions set --stdin\n"));
         assert_eq!(log(f.dir.path(), "saved-stdin"), custom);
         f.panel.read_with(cx, |p, _| {
-            assert!(!p.instructions_notice().unwrap().1);
+            assert!(!p.instructions_notice(Locale::EnUs).unwrap().1);
         });
     }
 

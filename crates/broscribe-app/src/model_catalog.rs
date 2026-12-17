@@ -20,6 +20,7 @@ use futures::future::Shared;
 use gpui::{App, AsyncApp, BackgroundExecutor, Context, Entity, Task, WeakEntity};
 use serde_json::Value;
 
+use crate::i18n::{self, Key, Locale};
 use crate::jobs::activity::{ActivityFeed, DownloadActivity};
 use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, sentence};
 use crate::state::AppState;
@@ -639,18 +640,35 @@ pub(crate) enum PullState {
     Done,
     /// The CLI confirmed the cancellation: nothing new was installed.
     Cancelled,
-    /// The failure line shown under the model.
-    Failed(String),
+    Failed(DownloadFailure),
+}
+
+/// A download can outlive the window or the language it started in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DownloadFailure {
+    pub(crate) name: String,
+    error: CliError,
+}
+
+impl DownloadFailure {
+    pub(crate) fn new(name: &str, error: CliError) -> Self {
+        Self {
+            name: name.into(),
+            error,
+        }
+    }
+
+    pub(crate) fn words_in(&self, locale: Locale) -> String {
+        download_failure_in(locale, &self.name, &self.error)
+    }
 }
 
 impl PullState {
-    /// The state a finished `models pull` of the model shown as `name`
-    /// ([`ModelsList::model_name`]) leaves.
     pub(crate) fn finished(name: &str, result: &std::result::Result<Value, CliError>) -> Self {
         match result {
             Ok(_) => PullState::Done,
             Err(e) if e.code == "cancelled" => PullState::Cancelled,
-            Err(e) => PullState::Failed(download_failure(name, e)),
+            Err(e) => PullState::Failed(DownloadFailure::new(name, e.clone())),
         }
     }
 
@@ -661,21 +679,30 @@ impl PullState {
 
 /// “Couldn't download {model name}. {Cause}. Check your connection, then
 /// try again.” (WRT-08).
+#[cfg(test)]
 pub(crate) fn download_failure(name: &str, error: &CliError) -> String {
+    download_failure_in(Locale::EnUs, name, error)
+}
+
+pub(crate) fn download_failure_in(locale: Locale, name: &str, error: &CliError) -> String {
     failure_text(
-        &format!("Couldn't download {name}."),
-        &error.download_text(),
+        &i18n::fmt_in(locale, Key::FeedbackModelDownload, &[("name", name)]),
+        &error.download_text_in(locale),
         if error.code == "model_cache_has_other_files" {
             ""
         } else {
-            "Check your connection, then try again."
+            i18n::t_in(locale, Key::FeedbackModelConnection)
         },
     )
 }
 
-/// "Couldn't check the models. {Cause}." (WRT-08): `models doctor` failed.
+#[cfg(test)]
 pub(crate) fn verify_failure(cause: &str) -> String {
-    failure_text("Couldn't check the models.", cause, "")
+    verify_failure_in(Locale::EnUs, cause)
+}
+
+pub(crate) fn verify_failure_in(locale: Locale, cause: &str) -> String {
+    failure_text(i18n::t_in(locale, Key::FeedbackModelVerify), cause, "")
 }
 
 /// Cancels a running [`spawn_pull`] by closing the child's stdin.
@@ -859,7 +886,7 @@ pub(crate) enum AsrTestState {
         model: String,
     },
     Cancelled,
-    Done(std::result::Result<AsrTestResult, String>),
+    Done(std::result::Result<AsrTestResult, CliError>),
 }
 
 // ---------------------------------------------------------------------------
@@ -900,7 +927,7 @@ pub(crate) struct ModelCatalog {
     list: ModelsList,
     loading: bool,
     loaded: bool,
-    error: Option<String>,
+    error: Option<CliError>,
     generation: u64,
     revision: u64,
     refresh_again: bool,
@@ -920,7 +947,7 @@ pub(crate) struct ModelCatalog {
     outcomes: BTreeMap<(String, String), (StatusKind, String)>,
     batch_owner: Option<WeakEntity<SettingsView>>,
 
-    doctor: Option<std::result::Result<Value, String>>,
+    doctor: Option<std::result::Result<Value, CliError>>,
     doctor_running: bool,
     doctor_generation: u64,
 
@@ -970,6 +997,15 @@ impl ModelCatalog {
         }
     }
 
+    /// Switch and removal notices describe a completed interaction in the
+    /// previous language. Active work and retryable list, verification and
+    /// download failures keep their state and render in the new language.
+    pub(crate) fn dismiss_model_notices(&mut self, cx: &mut Context<Self>) {
+        self.outcomes.clear();
+        self.removal = None;
+        cx.notify();
+    }
+
     // ---- read accessors ----
 
     pub(crate) fn list(&self) -> &ModelsList {
@@ -984,8 +1020,8 @@ impl ModelCatalog {
         self.loaded
     }
 
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    pub(crate) fn error(&self) -> Option<&CliError> {
+        self.error.as_ref()
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -1029,7 +1065,7 @@ impl ModelCatalog {
             .map(|(_, value)| value)
     }
 
-    pub(crate) fn doctor(&self) -> Option<&std::result::Result<Value, String>> {
+    pub(crate) fn doctor(&self) -> Option<&std::result::Result<Value, CliError>> {
         self.doctor.as_ref()
     }
 
@@ -1244,8 +1280,8 @@ impl ModelCatalog {
                             }
                         }
                         Err(e) => {
-                            let text = e.user_text();
-                            this.error = Some(text.clone());
+                            let text = e.user_text_in(i18n::locale(cx));
+                            this.error = Some(e);
                             for tx in ready {
                                 let _ = tx.send(Err(text.clone()));
                             }
@@ -1483,8 +1519,8 @@ impl ModelCatalog {
                 .find(|row| row.active_for.contains(&role))
                 .map(|row| self.list.model_name(&row.id));
             let feedback = previous.map_or_else(
-                || "The active model stayed the same.".into(),
-                |previous| format!("Still using {previous}."),
+                || i18n::t(Key::FeedbackModelUnchanged, cx).into(),
+                |previous| i18n::fmt(Key::FeedbackModelStillUsing, &[("name", &previous)], cx),
             );
             self.outcomes
                 .insert((role, id), (StatusKind::Info, feedback));
@@ -1573,7 +1609,7 @@ impl ModelCatalog {
                 .spawn(async move { cli.run_blocking(&a, ChildKind::Command) })
                 .await;
 
-            let mut reload_error: Option<String> = None;
+            let mut reload_error = None;
             let mut active_after: Option<String> = None;
             if let Ok(ref value) = result {
                 if value["refresh_queued"]
@@ -1591,7 +1627,7 @@ impl ModelCatalog {
                                 profile_role_value(&cfg.profile, &role).map(str::to_owned);
                         }
                         Err(err) => {
-                            reload_error = Some(err.user_text);
+                            reload_error = Some(err.into_cli_error());
                         }
                     }
                 }
@@ -1616,28 +1652,29 @@ impl ModelCatalog {
                     }
                 };
                 let message = match (&result, &reload_error) {
-                    (Ok(_), Some(err_text)) => Err(failure_text(
+                    (Ok(_), Some(error)) => Err(failure_text(
                         &if is_search_off {
-                            "Couldn't reload settings after turning off search by meaning."
-                                .to_owned()
+                            i18n::t(Key::FeedbackModelReloadSearch, cx).to_owned()
                         } else {
-                            format!("Couldn't reload settings after switching to {name}.")
+                            i18n::fmt(Key::FeedbackModelReload, &[("name", &name)], cx)
                         },
-                        err_text,
+                        &error.user_text_in(i18n::locale(cx)),
                         "",
                     )),
                     (Ok(v), None) => {
                         this.invalidate_doctor(cx);
-                        use crate::i18n::{self, Key};
                         let mut text = if is_search_off {
                             i18n::t(Key::SpeechModelsSearchTurnedOff, cx).to_owned()
                         } else {
+                            let label = role_label(&role, cx);
+                            let role_name = if role == "ocr" {
+                                label.to_owned()
+                            } else {
+                                label.to_lowercase()
+                            };
                             i18n::fmt(
                                 Key::SpeechModelsRoleSelected,
-                                &[
-                                    ("name", &name),
-                                    ("role", &role_label(&role, cx).to_lowercase()),
-                                ],
+                                &[("name", &name), ("role", &role_name)],
                                 cx,
                             )
                         };
@@ -1660,11 +1697,11 @@ impl ModelCatalog {
                     }
                     (Err(e), _) => Err(failure_text(
                         &if is_search_off {
-                            "Couldn't turn off search by meaning.".to_owned()
+                            i18n::t(Key::FeedbackModelDisableSearch, cx).to_owned()
                         } else {
-                            format!("Couldn't switch to {name}.")
+                            i18n::fmt(Key::FeedbackModelSwitch, &[("name", &name)], cx)
                         },
-                        &e.user_text(),
+                        &e.user_text_in(i18n::locale(cx)),
                         "",
                     )),
                 };
@@ -1687,7 +1724,7 @@ impl ModelCatalog {
                 id,
                 (
                     StatusKind::Info,
-                    "Wait for the current model action to finish.".into(),
+                    i18n::t(Key::SpeechModelsBusyWait, cx).into(),
                 ),
             ));
             cx.notify();
@@ -1730,14 +1767,14 @@ impl ModelCatalog {
                         this.outcomes.retain(|(_, saved), _| saved != &id);
                         this.invalidate_doctor(cx);
                         if value["removed"].as_bool() == Some(true) {
-                            Ok(format!("Deleted the downloaded files for {name}."))
+                            Ok(i18n::fmt(Key::FeedbackModelDeleted, &[("name", &name)], cx))
                         } else {
-                            Ok(format!("No downloaded files for {name} were found."))
+                            Ok(i18n::fmt(Key::FeedbackModelAbsent, &[("name", &name)], cx))
                         }
                     }
                     Err(error) => Err(failure_text(
-                        &format!("Couldn’t delete {name}."),
-                        &error.user_text(),
+                        &i18n::fmt(Key::FeedbackModelDelete, &[("name", &name)], cx),
+                        &error.user_text_in(i18n::locale(cx)),
                         "",
                     )),
                 };
@@ -1768,7 +1805,7 @@ impl ModelCatalog {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_doctor(doctor_gen, result.map_err(|e| e.user_text()), cx);
+                this.finish_doctor(doctor_gen, result, cx);
             });
         })
         .detach();
@@ -1778,7 +1815,7 @@ impl ModelCatalog {
     pub(crate) fn finish_doctor(
         &mut self,
         doctor_gen: u64,
-        result: std::result::Result<Value, String>,
+        result: std::result::Result<Value, CliError>,
         cx: &mut Context<Self>,
     ) {
         if self.doctor_generation == doctor_gen {
@@ -1826,13 +1863,11 @@ impl ModelCatalog {
             } else {
                 executor
                     .spawn(async move {
-                        let out = cli
-                            .run_blocking_cancellable(
-                                &cli_args(["setup", "try", "--model-example", "--asr-only"]),
-                                ChildKind::Setup,
-                                child_cancelled,
-                            )
-                            .map_err(|e: CliError| e.user_text());
+                        let out = cli.run_blocking_cancellable(
+                            &cli_args(["setup", "try", "--model-example", "--asr-only"]),
+                            ChildKind::Setup,
+                            child_cancelled,
+                        );
                         drop(over);
                         out.map(|v| AsrTestResult {
                             model: v["model"].as_str().unwrap_or("").to_owned(),
@@ -1935,7 +1970,7 @@ impl ModelCatalog {
     pub(crate) fn set_error_for_tests(&mut self, error: String, cx: &mut Context<Self>) {
         self.loaded = true;
         self.loading = false;
-        self.error = Some(error);
+        self.error = Some(CliError::answered("synthetic", error));
         cx.notify();
     }
 
@@ -1968,7 +2003,7 @@ impl ModelCatalog {
     #[cfg(test)]
     pub(crate) fn doctor_mut_for_tests(
         &mut self,
-    ) -> &mut Option<std::result::Result<Value, String>> {
+    ) -> &mut Option<std::result::Result<Value, CliError>> {
         &mut self.doctor
     }
 

@@ -317,6 +317,7 @@ impl PathRowIndex {
 
 struct DownloadRow {
     name: String,
+    failure: Option<crate::model_catalog::DownloadFailure>,
     item: ActivityItem,
 }
 
@@ -362,6 +363,9 @@ pub struct ActivityFeed {
     extra_cleanup_details: HashMap<String, String>,
     extra_cleanup_folders: HashMap<String, PathBuf>,
     job_details: HashMap<String, JobFailureDetails>,
+    // Raw queue data is never interpolated into desktop text. Retain the
+    // cause for live relabeling independently of the English diagnostic.
+    generation_failures: HashMap<String, String>,
     suppressed_failures: HashMap<String, Option<String>>,
     suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>>,
     session_meetings: HashMap<String, MeetingId>,
@@ -415,6 +419,7 @@ impl ActivityFeed {
             extra_cleanup_details: HashMap::new(),
             extra_cleanup_folders: HashMap::new(),
             job_details: HashMap::new(),
+            generation_failures: HashMap::new(),
             suppressed_failures: HashMap::new(),
             suppressed_import_paths: HashMap::new(),
             session_meetings: HashMap::new(),
@@ -533,7 +538,21 @@ impl ActivityFeed {
         self.queue_ids.contains(id)
     }
 
-    fn set_queue(&mut self, queue: Vec<ActivityItem>) {
+    pub(crate) fn generation_failure(&self, id: &str) -> Option<&str> {
+        self.generation_failures.get(id).map(String::as_str)
+    }
+
+    fn set_queue(&mut self, mut queue: Vec<ActivityItem>) {
+        // Core only has an English placeholder when no cause is known.
+        // Consume it once at this boundary. The UI uses ActivityState::Failed
+        // for its badge and leaves the detail available for a worker event.
+        for item in &mut queue {
+            if item.state == ActivityState::Failed
+                && item.progress.words == broscribe_core::activity::FAILED_PLACEHOLDER
+            {
+                item.progress.words.clear();
+            }
+        }
         self.queue_ids = queue.iter().map(|item| item.id.clone()).collect();
         self.queue = queue;
     }
@@ -1361,6 +1380,7 @@ impl ActivityFeed {
                             feed.set_queue(snapshot.items);
                             feed.cleanup_details = snapshot.cleanup_details;
                             feed.job_details = snapshot.job_details;
+                            feed.generation_failures = snapshot.generation_failures;
                             feed.queue_recording_sessions = sessions;
                             feed.lease_check = snapshot.next_lease_check.map(|at| {
                                 let lib = lib.clone();
@@ -1410,6 +1430,7 @@ impl ActivityFeed {
             id.clone(),
             DownloadRow {
                 name: name.into(),
+                failure: None,
                 item: download_item(
                     id.clone(),
                     name,
@@ -1421,6 +1442,13 @@ impl ActivityFeed {
         );
         self.publish(cx);
         id
+    }
+
+    pub(crate) fn download_failure(
+        &self,
+        id: &str,
+    ) -> Option<&crate::model_catalog::DownloadFailure> {
+        self.downloads.get(id)?.failure.as_ref()
     }
 
     pub(crate) fn update_download(
@@ -1437,6 +1465,10 @@ impl ActivityFeed {
             {
                 return;
             }
+            row.failure = match &status {
+                DownloadActivity::Failed(failure) => Some(failure.clone()),
+                _ => None,
+            };
             *item = download_item(
                 item.id.clone(),
                 &row.name,
@@ -1532,6 +1564,8 @@ impl ActivityFeed {
                         {
                             if !row.holds_only_copy && !item.progress.words.is_empty() {
                                 row.progress.words = item.progress.words.clone();
+                                row.copy_meta.get_or_insert_default().import_failure_run =
+                                    item.copy_meta.as_ref().and_then(|m| m.import_failure_run);
                             }
                             if !row.actions.iter().any(|a| a.verb == ActivityVerb::Retry)
                                 && let Some(retry) =
@@ -1666,7 +1700,7 @@ pub(crate) enum DownloadActivity {
     Cancelling,
     Done,
     Cancelled,
-    Failed(String),
+    Failed(crate::model_catalog::DownloadFailure),
 }
 
 pub(crate) fn download_item(
@@ -1702,10 +1736,10 @@ pub(crate) fn download_item(
             "Download stopped".into(),
             None,
         ),
-        DownloadActivity::Failed(words) => (
+        DownloadActivity::Failed(failure) => (
             ActivityState::Failed,
             None,
-            words,
+            failure.words_in(crate::i18n::Locale::EnUs),
             Some(ActivityVerb::Retry),
         ),
     };
@@ -1850,7 +1884,10 @@ mod tests {
                 "Downloaded · Synthetic model",
             ),
             (
-                DownloadActivity::Failed("Synthetic failure".into()),
+                DownloadActivity::Failed(crate::model_catalog::DownloadFailure::new(
+                    "Synthetic model",
+                    crate::jobs::CliError::new("io", "Synthetic failure"),
+                )),
                 ActivityState::Failed,
                 "Download failed · Synthetic model",
             ),
@@ -2151,7 +2188,12 @@ mod tests {
                 actions: Vec::new(),
                 ..sheet_failed.clone()
             };
-            feed.set_queue(vec![queue_failed]);
+            let mut sheet_failed = sheet_failed;
+            sheet_failed.copy_meta = Some(broscribe_core::activity::ActivityCopyMeta {
+                import_failure_run: Some(7),
+                ..Default::default()
+            });
+            feed.set_queue(vec![queue_failed.clone()]);
             feed.set_local_items("imports", vec![sheet_failed.clone()], cx);
             assert_eq!(feed.items().len(), 1);
             let merged = &feed.items()[0];
@@ -2160,6 +2202,14 @@ mod tests {
             assert!(merged.progress.words.contains("kept the moved file"));
             assert!(merged.actions.iter().any(|a| a.verb == ActivityVerb::Retry));
             assert!(!merged.actions.iter().any(|a| a.verb == ActivityVerb::Dismiss));
+            assert!(merged.copy_meta.as_ref().and_then(|m| m.import_failure_run).is_none());
+
+            feed.set_queue(vec![ActivityItem { holds_only_copy: false, ..queue_failed }]);
+            feed.publish(cx);
+            let merged = &feed.items()[0];
+            assert_eq!(merged.id, "j-0123456789abcdef");
+            assert_eq!(merged.progress.words, sheet_failed.progress.words);
+            assert_eq!(merged.copy_meta.as_ref().unwrap().import_failure_run, Some(7));
 
             // Once the queue job is durably dismissed and suppressed, the
             // matching import-sheet failure stays hidden too.

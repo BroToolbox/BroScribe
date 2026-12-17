@@ -304,7 +304,7 @@ impl SettingsView {
                     box_el = box_el.child(kit::status_line(
                         "settings-linux-ocr-error",
                         kit::StatusKind::Failed,
-                        err.clone(),
+                        err.words_in(i18n::locale(cx)),
                         cx,
                     ));
                 }

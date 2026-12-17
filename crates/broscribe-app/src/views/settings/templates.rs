@@ -23,7 +23,7 @@ use gpui::{
 };
 
 use crate::i18n::{self, Key, Locale};
-use crate::jobs::{ChildKind, core_user_text, failure_text};
+use crate::jobs::{ChildKind, core_user_text_in, failure_text};
 use crate::state::{AppEvent, AppState, SummarySettingsSection};
 use crate::ui::Spoken as _;
 use crate::ui::format::integer_in;
@@ -692,7 +692,7 @@ impl TemplatesSettings {
         let error = if let Err(e) = templates::validate_id(&id) {
             Some(failure_text(
                 i18n::t_in(locale, Key::SettingsTemplatesErrIdInvalid),
-                &core_user_text(&e),
+                &core_user_text_in(locale, &e),
                 "",
             ))
         } else if name.is_empty() {
@@ -796,12 +796,18 @@ impl TemplatesSettings {
                             ));
                         }
                         (SaveOutcome::Saved(Err(e)), Some(editor)) => {
-                            editor.error =
-                                Some(save_failure_in(locale, &name, &e.user_text(), true));
+                            editor.error = Some(save_failure_in(
+                                locale,
+                                &name,
+                                &e.user_text_in(locale),
+                                true,
+                            ));
                         }
                         (SaveOutcome::Saved(Err(e)), None) => {
-                            this.notice =
-                                Some((save_failure_in(locale, &name, &e.user_text(), false), true));
+                            this.notice = Some((
+                                save_failure_in(locale, &name, &e.user_text_in(locale), false),
+                                true,
+                            ));
                         }
                         (SaveOutcome::Conflict(conflict), Some(editor)) => {
                             editor.conflict = Some(conflict);
@@ -940,7 +946,7 @@ impl TemplatesSettings {
                         Ok(_) => (StatusKind::Done, done),
                         Err(e) => (
                             StatusKind::Failed,
-                            failure_text(&failed, &e.user_text(), ""),
+                            failure_text(&failed, &e.user_text_in(locale), ""),
                         ),
                     },
                 );

@@ -103,8 +103,9 @@ use gpui::{
 };
 use serde_json::Value;
 
-use crate::daemon::{DaemonClient, agent_error_text};
-use crate::jobs::{core_user_text, failure_text};
+use crate::daemon::{DaemonClient, agent_error_text_in};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::failure_text;
 use crate::launch::AgentStarter;
 use crate::notify::NotificationHost;
 use crate::state::{AppState, Route};
@@ -1106,35 +1107,23 @@ pub struct RosterPerson {
     pub emails: Vec<String>,
 }
 
-/// What a failed control request tells the user: by the agent's code, and
-/// otherwise the agent's message as a sentence, never the code (WRT-04).
+/// WRT-04. The agent's partial-outcome message contains a person ID and an
+/// inner refusal code. Give the user the recovery step without either value.
+pub fn control_error_in(locale: Locale, error: &IpcError) -> String {
+    let key = match error.code.as_str() {
+        "stale_session" => Key::FeedbackAgentStaleSession,
+        "stale_turn" | "stale_revision" | "stale_evidence" => Key::FeedbackAgentStaleTurn,
+        "partial_outcome" => Key::FeedbackAgentPartialOutcome,
+        "stale_binding" => Key::FeedbackAgentStaleBinding,
+        "not_found" => Key::FeedbackAgentPersonMissing,
+        "not_retryable" => Key::FeedbackAgentNotRetryable,
+        _ => return agent_error_text_in(locale, error),
+    };
+    i18n::t_in(locale, key).to_owned()
+}
+
 pub fn control_error(error: &IpcError) -> String {
-    match error.code.as_str() {
-        "stale_session" => {
-            "That recording has ended or was replaced; nothing was changed.".to_owned()
-        }
-        "stale_turn" | "stale_revision" | "stale_evidence" => {
-            "This line changed before your choice was saved; nothing was changed. The preview \
-             was refreshed: check the line and choose again."
-                .to_owned()
-        }
-        // The agent's message names the person's ID and the inner
-        // refusal's code: neither is shown.
-        "partial_outcome" => failure_text(
-            "A new name-only person was created, but this line's name wasn't saved.",
-            "",
-            "Choose them again to retry.",
-        ),
-        "stale_binding" => {
-            "Automatic stop changed meanwhile; nothing was changed. Check it and choose again."
-                .to_owned()
-        }
-        "not_found" => "Not found: choose a registered person or use the typed name.".into(),
-        "not_retryable" => {
-            "This recording is not waiting for a retry any more; nothing was changed.".to_owned()
-        }
-        _ => agent_error_text(error),
-    }
+    control_error_in(Locale::EnUs, error)
 }
 
 /// The speaker label of a live turn's track.
@@ -1676,19 +1665,78 @@ pub fn save_failure(
 
 pub(super) use broscribe_ipc::recording_words::conflicting_folders;
 
-/// Only the known folder conflict reveals paths in local recovery.
-fn stopped_cause(error: Option<&str>) -> Option<Cow<'static, str>> {
-    if let Some(paths) = conflicting_folders(error) {
+/// Translate the closed set of path-free causes returned by the IPC crate.
+/// Only the IPC parser sees the stored diagnostic. New causes need an
+/// explicit translation here before they appear in another language.
+pub(crate) fn stopped_cause_in(locale: Locale, error: Option<&str>) -> Option<&'static str> {
+    let cause = broscribe_ipc::recording_words::transcription_cause(error)?;
+    stopped_cause_key(cause)
+        .map(|key| i18n::t_in(locale, key))
+        .or_else(|| (locale == Locale::EnUs).then_some(cause))
+}
+
+/// The shared IPC and Activity parsers return the same fixed English causes.
+pub(crate) fn stopped_cause_key(cause: &str) -> Option<Key> {
+    use broscribe_core::{activity, publication};
+    use broscribe_ipc::recording_words;
+    Some(match cause {
+        recording_words::RECORDING_FOLDER_CONFLICT => Key::FeedbackAgentFolderConflict,
+        recording_words::RECORDING_REFERENCE_UNMATCHED => Key::FeedbackAgentRestoreReference,
+        activity::FINAL_SAVE_AUDIO_MISSING => Key::FeedbackAgentRestoreAudio,
+        activity::FINAL_SAVE_UNRECORDED => Key::FeedbackAgentRestoreRecords,
+        "The saved meeting could not be verified. Restore it and try again." => {
+            Key::FeedbackAgentRestoreMeeting
+        }
+        "The saved meeting.md could not be verified. Check the meeting folder and try again." => {
+            Key::FeedbackAgentVerifyMarkdown
+        }
+        "The search index still needs repair. Choose Repair index in Library and try again." => {
+            Key::FeedbackAgentRepairIndex
+        }
+        "The saved recording could not be verified. Check the meeting folder and try again." => {
+            Key::FeedbackAgentVerifyRecording
+        }
+        "The background worker stopped unexpectedly." => Key::FeedbackCauseWorker,
+        "Every attempt stopped unexpectedly." => Key::FeedbackGenerationExhausted,
+        "The job was interrupted before it finished." => Key::FeedbackAgentInterrupted,
+        publication::PROVIDER_APPROVAL_CHANGED => Key::FeedbackCauseProviderChanged,
+        publication::SEARCH_APPROVAL_CHANGED => Key::FeedbackCauseSearchChanged,
+        "The provider isn't turned on." => Key::FeedbackCauseConsent,
+        "A speech model it needs isn't installed." => Key::FeedbackAgentModelMissing,
+        "Its saved data couldn't be read." => Key::FeedbackAgentUnreadable,
+        "A speech model on this computer couldn't finish." => Key::FeedbackAgentInference,
+        "BroScribe is busy with the library." => Key::FeedbackAgentLibraryBusy,
+        "Another BroScribe process took over this work." => Key::FeedbackCauseLease,
+        "BroScribe Agent isn't running." => Key::AgentStatusStopped,
+        "You need to sign in again." => Key::FeedbackCauseReauth,
+        "It isn't set up yet." => Key::FeedbackCauseUnconfigured,
+        "This isn't supported here." => Key::FeedbackCauseUnsupported,
+        "The import manifest couldn't be read." => Key::FeedbackCauseManifest,
+        "Part of the recording is missing." => Key::FeedbackAgentMissingPart,
+        "BroScribe isn't allowed to open a required file." => Key::FeedbackAgentPermission,
+        "BroScribe couldn't read or write a file." => Key::FeedbackCauseFile,
+        _ => return None,
+    })
+}
+
+/// Preserve the English panel's explicit folder conflict guidance locally.
+/// Shared and translated causes never include paths from stored messages.
+fn local_stopped_cause_in(locale: Locale, error: Option<&str>) -> Cow<'static, str> {
+    if locale == Locale::EnUs
+        && let Some(paths) = conflicting_folders(error)
+    {
         let folders = paths
             .lines()
             .map(|path| format!("“{path}”"))
             .collect::<Vec<_>>()
             .join(", ");
-        return Some(Cow::Owned(format!(
-            "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
-        )));
+        return Cow::Owned(i18n::fmt_in(
+            locale,
+            Key::ActivityDaemonFolderConflict,
+            &[("folders", &folders)],
+        ));
     }
-    broscribe_ipc::recording_words::transcription_cause(error).map(Cow::Borrowed)
+    Cow::Borrowed(stopped_cause_in(locale, error).unwrap_or_default())
 }
 
 /// Localized Tier B guidance for a recording journal blocked by library
@@ -1703,49 +1751,59 @@ pub fn library_blocked_text_in(unknown: bool, locale: crate::i18n::Locale) -> &'
     crate::i18n::t_in(locale, key)
 }
 
-/// The line of a stopped recording that couldn't be saved: "Couldn't save
-/// the recording. <Cause>. <What happens next>.", the cause from
-/// [`stopped_cause`] (left out when unknown), never a code. It changes only
-/// with the attempt or the cause, never on countdown ticks (ACC-18).
-pub fn save_failure_text_in(
-    failure: SaveFailure,
-    error: Option<&str>,
-    locale: crate::i18n::Locale,
-) -> String {
-    if !matches!(
-        failure,
-        SaveFailure::Repair | SaveFailure::LibraryBlocked { .. }
-    ) && let Some((prefix, cause)) = broscribe_core::activity::final_save_recovery(error)
-    {
-        return format!("{prefix} {cause}");
-    }
-    let cause = stopped_cause(error).unwrap_or_default();
+/// Only the final-save verifier knows whether the capture was retained.
+/// Use its allowlisted instruction before considering generic I/O causes.
+pub(crate) fn final_save_text_in(locale: Locale, prefix: &str, recovery: &str) -> String {
+    use broscribe_core::activity;
+    let key = match prefix {
+        activity::FINAL_SAVE_KEPT_CAPTURE => Key::FeedbackAgentCaptureKept,
+        activity::FINAL_SAVE_MISSING_CAPTURE => Key::FeedbackAgentCaptureMissing,
+        _ => Key::FeedbackAgentCaptureUnknown,
+    };
+    let instruction = stopped_cause_key(recovery).unwrap_or(Key::FeedbackAgentVerifyRecording);
+    failure_text(i18n::t_in(locale, key), i18n::t_in(locale, instruction), "")
+}
+
+/// Keep the failure line independent of countdown ticks (ACC-18). A final
+/// save can fail after publication, so only its own recovery status can say
+/// whether the original capture was kept.
+pub fn save_failure_text_in(failure: SaveFailure, error: Option<&str>, locale: Locale) -> String {
+    use broscribe_core::activity;
+    let failed = i18n::t_in(locale, Key::ActivityDaemonFailedWords);
     match failure {
-        SaveFailure::Automatic { attempts: 0 } => failure_text(
-            "Couldn't save the recording.",
-            &cause,
-            "BroScribe tries again automatically.",
-        ),
-        SaveFailure::Automatic { attempts } => failure_text(
-            &format!("Couldn't save the recording (attempt {attempts})."),
-            &cause,
-            "BroScribe tries again automatically.",
-        ),
-        SaveFailure::Manual => failure_text(
-            "Couldn't save the recording.",
-            &cause,
-            "The recording is kept. Try again.",
-        ),
-        SaveFailure::Repair => failure_text(
-            "Couldn't save the recording.",
-            "Its files are damaged, so trying again can't help.",
-            "They're kept as they are for repair; discard them only if you don't need this \
-             recording.",
-        ),
         SaveFailure::LibraryBlocked { unknown } => {
-            library_blocked_text_in(unknown, locale).to_owned()
+            return library_blocked_text_in(unknown, locale).to_owned();
         }
+        SaveFailure::Repair => {
+            return failure_text(failed, i18n::t_in(locale, Key::FeedbackAgentRepair), "");
+        }
+        _ => {}
     }
+    if let Some((prefix, recovery)) = activity::final_save_recovery(error) {
+        return final_save_text_in(locale, prefix, recovery);
+    }
+    let cause = local_stopped_cause_in(locale, error);
+    if let SaveFailure::Automatic { attempts } = failure {
+        let prefix = if attempts == 0 {
+            Cow::Borrowed(failed)
+        } else {
+            Cow::Owned(i18n::fmt_in(
+                locale,
+                Key::FeedbackAgentSaveAttempt,
+                &[("attempts", &attempts.to_string())],
+            ))
+        };
+        return failure_text(
+            &prefix,
+            &cause,
+            i18n::t_in(locale, Key::FeedbackAgentAutoRetry),
+        );
+    }
+    failure_text(
+        failed,
+        &cause,
+        i18n::t_in(locale, Key::FeedbackAgentManualRetry),
+    )
 }
 
 /// English variant of [`save_failure_text_in`].
@@ -1799,9 +1857,9 @@ pub fn stopped_summary_in(
         StoppedRecordingState::Failed { error } => {
             let error = error.as_deref();
             if broscribe_core::activity::final_save_recovery(error).is_some() {
-                broscribe_core::activity::FINAL_SAVE_FAILED.into()
+                i18n::t_in(locale, Key::FeedbackAgentSaveAttention).into()
             } else if broscribe_ipc::recording_words::recording_save_conflict(error).is_some() {
-                broscribe_ipc::recording_words::RECORDING_SAVE_FAILED.into()
+                i18n::t_in(locale, Key::RecordSavingFailed).into()
             } else {
                 i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
             }
@@ -1921,11 +1979,16 @@ pub fn remove_tag_call(session_id: &str, tag: &str) -> Call {
 
 /// The status of an answered participant confirmation for `label`.
 pub fn participant_outcome(value: &Value, label: &str) -> ControlStatus {
+    participant_outcome_in(Locale::EnUs, value, label)
+}
+
+fn participant_outcome_in(locale: Locale, value: &Value, label: &str) -> ControlStatus {
     match value["status"].as_str() {
         // The agent's message ends in the refusal's code: never shown.
-        Some("partial") => ControlStatus::Failed(format!(
-            "{label} was added as a new person, but attendance wasn't confirmed. Choose them \
-             again to retry."
+        Some("partial") => ControlStatus::Failed(i18n::fmt_in(
+            locale,
+            Key::FeedbackAgentPartialAttendance,
+            &[("label", label)],
         )),
         Some("removed") => ControlStatus::done(format!("Removed {label} from attendance.")),
         _ if value["created"] == true => ControlStatus::done(format!(
@@ -2822,12 +2885,12 @@ pub fn show(
     if let Some(open) = window.clone() {
         let shown = open.handle.update(cx, |_, window, _| {
             match existing_presentation(open.mode, reason) {
-                ExistingPresentation::OrderFrontRegardless => {
-                    overlay.present_existing(&*window).err().map(|e| {
+                ExistingPresentation::OrderFrontRegardless => overlay
+                    .present_existing(&*window)
+                    .inspect_err(|e| {
                         tracing::warn!(code = e.code(), "presenting the recording panel");
-                        core_user_text(&e)
                     })
-                }
+                    .is_err(),
                 ExistingPresentation::Activate => {
                     focus_panel(
                         window,
@@ -2836,7 +2899,7 @@ pub fn show(
                         reason,
                         open.panel.clone(),
                     );
-                    None
+                    false
                 }
                 ExistingPresentation::Leave => {
                     if let Err(error) = overlay.present_standard(&*window) {
@@ -2845,7 +2908,7 @@ pub fn show(
                             "presenting floating recording controls"
                         );
                     }
-                    None
+                    false
                 }
             }
         });
@@ -2853,7 +2916,7 @@ pub fn show(
             Ok(failure) => {
                 // Left where it is (still the configured panel); never
                 // activated as a substitute.
-                if failure.is_some() {
+                if failure {
                     warn_in_panel(&open.panel, overlay_warning().into(), cx);
                     post_overlay_notice(notifications, cx);
                 }
@@ -3220,6 +3283,66 @@ mod tests {
                 session_id: "s1".into(),
             }
         );
+    }
+
+    #[test]
+    fn localized_agent_feedback_keeps_recovery_without_diagnostic_values() {
+        use broscribe_core::activity;
+        use broscribe_ipc::recording_words::RECORDING_FOLDER_CONFLICT;
+
+        let conflict = format!("{RECORDING_FOLDER_CONFLICT}\n/synthetic/private/folder");
+        let missing = format!(
+            "{} {}",
+            activity::FINAL_SAVE_MISSING_CAPTURE,
+            activity::FINAL_SAVE_AUDIO_MISSING
+        );
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            for (code, key) in [
+                ("stale_session", Key::FeedbackAgentStaleSession),
+                ("stale_turn", Key::FeedbackAgentStaleTurn),
+                ("partial_outcome", Key::FeedbackAgentPartialOutcome),
+                ("stale_binding", Key::FeedbackAgentStaleBinding),
+                ("not_retryable", Key::FeedbackAgentNotRetryable),
+            ] {
+                let refusal = IpcError::new(code, "opaque /synthetic/private");
+                let text = control_error_in(locale, &refusal);
+                assert_eq!(text, i18n::t_in(locale, key));
+                assert_ne!(text, control_error(&refusal));
+            }
+            let automatic = save_failure_text_in(
+                SaveFailure::Automatic { attempts: 2 },
+                Some("model missing: /synthetic/private"),
+                locale,
+            );
+            assert!(automatic.contains('2'));
+            assert!(automatic.contains(i18n::t_in(locale, Key::FeedbackAgentModelMissing)));
+            assert!(automatic.ends_with(i18n::t_in(locale, Key::FeedbackAgentAutoRetry)));
+            assert!(!automatic.contains("private"));
+
+            let manual = save_failure_text_in(SaveFailure::Manual, Some(&conflict), locale);
+            assert!(manual.contains(i18n::t_in(locale, Key::FeedbackAgentFolderConflict)));
+            assert!(manual.ends_with(i18n::t_in(locale, Key::FeedbackAgentManualRetry)));
+            assert!(!manual.contains("private"));
+            let repair = save_failure_text_in(SaveFailure::Repair, Some(&conflict), locale);
+            assert!(repair.ends_with(i18n::t_in(locale, Key::FeedbackAgentRepair)));
+            assert!(!repair.contains("private"));
+
+            let opaque = format!(
+                "{} Verify failed (os error 13)",
+                activity::FINAL_SAVE_KEPT_CAPTURE
+            );
+            let advice = save_failure_text_in(SaveFailure::Manual, Some(&opaque), locale);
+            assert!(advice.starts_with(i18n::t_in(locale, Key::FeedbackAgentCaptureKept)));
+            assert!(advice.ends_with(i18n::t_in(locale, Key::FeedbackAgentVerifyRecording)));
+            let recovery = save_failure_text_in(SaveFailure::Manual, Some(&missing), locale);
+            assert!(recovery.starts_with(i18n::t_in(locale, Key::FeedbackAgentCaptureMissing)));
+            assert!(recovery.ends_with(i18n::t_in(locale, Key::FeedbackAgentRestoreAudio)));
+            assert!(!recovery.contains(i18n::t_in(locale, Key::FeedbackAgentKept)));
+            assert_eq!(
+                stopped_cause_in(locale, Some("opaque /synthetic/private")),
+                None
+            );
+        }
     }
 
     #[test]
@@ -3607,7 +3730,7 @@ mod tests {
         }
         h.event(cx, recording("s1"));
         assert_eq!(
-            h.daemon.read_with(cx, |d, _| d.error.clone()),
+            h.daemon.read_with(cx, |d, _| d.error_in(Locale::EnUs)),
             Some("Capture device busy.".into())
         );
         assert_eq!(
@@ -3617,7 +3740,10 @@ mod tests {
         // Only a reconnection, or a later successful command, clears it.
         h.daemon.update(cx, |d, cx| d.lost(None, cx));
         h.event(cx, recording("s1"));
-        assert_eq!(h.daemon.read_with(cx, |d, _| d.error.clone()), None);
+        assert_eq!(
+            h.daemon.read_with(cx, |d, _| d.error_in(Locale::EnUs)),
+            None
+        );
         assert!(matches!(
             h.status(cx, Control::Session),
             Some(ControlStatus::Failed(_))
@@ -10044,7 +10170,7 @@ mod tests {
         assert_eq!(
             text,
             "Couldn't save the recording. Its files are damaged, so trying \
-             again can't help. They're kept as they are for repair; discard them only if you \
+             again can't help. They're kept as they are for repair. Discard them only if you \
              don't need this recording."
         );
         assert!(!retry, "a journal kept for repair offers no Retry");
@@ -11118,6 +11244,18 @@ mod tests {
         assert!(refused.nodes.iter().any(|n| n.role == "Alert"
             && n.name.contains("500 MB")
             && !n.name.contains("synthetic raw")));
+        for (locale, amount) in [(Locale::PtBr, "500 MB"), (Locale::FrFr, "500\u{00a0}Mo")] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            let localized = tree(vcx);
+            assert!(localized.nodes.iter().any(|n| {
+                n.role == "Alert"
+                    && n.name
+                        .starts_with(i18n::t_in(locale, Key::RecordErrorStart))
+                    && n.name.contains(amount)
+                    && !n.name.contains("synthetic raw")
+            }));
+        }
+        vcx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         live_agent(&h, |_| Ok(json!({})));
         let active = || {
             recording_with("s1", |recording| {

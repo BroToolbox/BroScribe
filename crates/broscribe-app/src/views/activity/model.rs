@@ -6,27 +6,24 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, FixedOffset};
 use gpui::App;
 
-use crate::generation::{generation_cause, generation_recovery};
+use crate::generation::generation_recovery_in;
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::activity::{
     ActivityFeed, DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
 };
 use crate::jobs::{
-    FailedJob, JobSource, WorkerNotice, WorkerState, core_user_text, failure_text, stored_error,
+    FailedJob, JobSource, WorkerNotice, WorkerState, core_user_text_in, failure_text, stored_error,
 };
 use crate::state::AppState;
 use crate::ui::format;
-use crate::views::import_sheet::{ImportRuns, file_label};
+use crate::views::import_sheet::{ImportRunStatus, ImportRuns, file_label};
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
     self, ActivityAction, ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting,
     ActivityProgress, ActivityState, ActivityVerb, UNREADABLE_QUEUE_ROW,
 };
 use broscribe_core::learning::REIDENTIFY_KIND;
-use broscribe_core::queue::{
-    ENRICH_KIND, JobId, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, TEMPLATE_KIND, TRANSLATE_KIND,
-    kind_label,
-};
+use broscribe_core::queue::{JobId, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, kind_label};
 use broscribe_ipc::protocol::JournalIssue;
 use broscribe_ipc::recording_words;
 
@@ -221,7 +218,8 @@ impl JobEvents {
                         }
                     },
                     meeting: job_meeting(state, failed.meeting_id.as_ref()),
-                    text: failed_job_text(state, failed),
+                    text: failure_message(state, failed),
+                    kind: failed.kind.clone(),
                     needs_model: matches!(
                         failed.message.as_deref().and_then(stored_error),
                         Some(broscribe_core::Error::ModelMissing(_))
@@ -248,6 +246,7 @@ impl JobEvents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct JobLine {
     id: String,
+    kind: ActivityKind,
     label: String,
     meeting: Option<ActivityMeeting>,
     words: String,
@@ -261,7 +260,8 @@ struct JobFailureLine {
     attempt: Option<String>,
     label: String,
     meeting: Option<ActivityMeeting>,
-    text: String,
+    text: SemanticText,
+    kind: Option<String>,
     needs_model: bool,
     missing_model_id: Option<String>,
     source: JobSource,
@@ -281,49 +281,92 @@ pub(crate) fn job_label(state: &AppState, job_id: &str, kind: Option<&str>) -> S
     kind_label(kind, &input)
 }
 
+#[cfg(test)]
 pub(crate) fn failed_job_text(state: &AppState, failed: &FailedJob) -> String {
-    let label = job_label(state, &failed.job_id, failed.kind.as_deref());
-    let title = failed
-        .meeting_id
-        .as_ref()
-        .and_then(|id| state.job_meeting_title(id));
-    let what = match title {
-        Some(title) if label != "Background job" => {
-            let subject = match failed.kind.as_deref() {
-                Some(ENRICH_KIND) => "generating the summary".into(),
-                _ => {
-                    let mut label = label;
-                    if let Some(first) = label.get_mut(..1) {
-                        first.make_ascii_lowercase();
-                    }
-                    label
-                }
-            };
-            format!("Couldn't finish {subject} for “{title}”.")
-        }
-        _ => "Couldn't finish a background job.".to_owned(),
-    };
-    let cause = match failed.kind.as_deref() {
-        Some(kind @ (ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND)) => {
-            let cause = generation_cause(failed.message.as_deref().unwrap_or_default());
-            generation_recovery(&cause, ActivityKind::for_job(kind)).to_owned()
-        }
-        _ => failed
-            .message
-            .as_deref()
-            .and_then(stored_error)
+    failure_message(state, failed).resolve(Locale::EnUs)
+}
+
+fn failure_message(state: &AppState, failed: &FailedJob) -> SemanticText {
+    SemanticText::WorkerFailure {
+        kind: failed.kind.clone().unwrap_or_default(),
+        title: failed
+            .meeting_id
             .as_ref()
-            .map(core_user_text)
-            .or_else(|| {
-                broscribe_core::activity::failed_job_cause(
-                    failed.kind.as_deref().unwrap_or_default(),
-                    failed.message.as_deref(),
-                )
-                .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "Something went wrong.".into()),
+            .and_then(|id| state.job_meeting_title(id))
+            .map(str::to_owned),
+        template: state
+            .generations()
+            .template_name(&failed.job_id)
+            .map(str::to_owned),
+        stored: failed.message.clone().unwrap_or_default(),
+    }
+}
+
+fn worker_failure_in(
+    locale: Locale,
+    kind: &str,
+    title: Option<&str>,
+    template: Option<&str>,
+    stored: &str,
+) -> String {
+    let activity = ActivityKind::for_job(kind);
+    let what = match title {
+        Some(title) if activity != ActivityKind::Other => {
+            let key = match activity {
+                ActivityKind::Summary => Key::FeedbackGenerationActivitySummary,
+                ActivityKind::Translation => Key::FeedbackGenerationActivityTranslation,
+                ActivityKind::Template if template.is_some() => {
+                    Key::FeedbackGenerationActivityTemplate
+                }
+                ActivityKind::Template => Key::FeedbackGenerationActivityTemplateUnnamed,
+                _ => Key::FeedbackGenerationActivityFailure,
+            };
+            if let (ActivityKind::Template, Some(name)) = (activity, template) {
+                i18n::fmt_in(locale, key, &[("title", title), ("name", name)])
+            } else {
+                i18n::fmt_in(locale, key, &[("title", title)])
+            }
+        }
+        _ => i18n::t_in(locale, Key::FeedbackGenerationActivityBackground).to_owned(),
+    };
+    let cause = match activity {
+        ActivityKind::Summary | ActivityKind::Template | ActivityKind::Translation => {
+            generation_recovery_in(locale, stored, activity)
+        }
+        _ => match stored_error(stored) {
+            Some(error) => core_user_text_in(locale, &error),
+            None => {
+                let key = activity::failed_job_cause(kind, Some(stored))
+                    .and_then(queue_cause_key)
+                    .unwrap_or(Key::FeedbackGenerationUnknown);
+                i18n::t_in(locale, key).to_owned()
+            }
+        },
     };
     failure_text(&what, &cause, "")
+}
+
+/// Match only the closed set of path-free causes returned by the core
+/// projector. Never interpret a localized display string as a job state.
+fn queue_cause_key(cause: &str) -> Option<Key> {
+    Some(match cause {
+        "A speaker model it needs isn't installed." => {
+            Key::FeedbackGenerationActivityMissingSpeaker
+        }
+        "A search model it needs isn't installed." => Key::FeedbackGenerationActivityMissingSearch,
+        "A required helper model isn't installed." => Key::FeedbackGenerationActivityMissingHelper,
+        "A speaker model on this computer couldn't finish." => {
+            Key::FeedbackGenerationActivityInferenceSpeaker
+        }
+        "A search model on this computer couldn't finish." => {
+            Key::FeedbackGenerationActivityInferenceSearch
+        }
+        "A helper model on this computer couldn't finish." => {
+            Key::FeedbackGenerationActivityInferenceHelper
+        }
+        "A required file or item is missing." => Key::FeedbackGenerationActivityMissingFile,
+        _ => return crate::views::panel::stopped_cause_key(cause),
+    })
 }
 
 fn job_meeting(state: &AppState, id: Option<&MeetingId>) -> Option<ActivityMeeting> {
@@ -345,6 +388,10 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
         })
         .map(|job| JobLine {
             id: job.job_id.clone(),
+            kind: job
+                .kind
+                .as_deref()
+                .map_or(ActivityKind::Other, ActivityKind::for_job),
             label: job_label(state, &job.job_id, job.kind.as_deref()),
             meeting: job_meeting(state, job.meeting_id.as_ref()),
             words: job.message.as_deref().unwrap_or_default().trim().to_owned(),
@@ -359,12 +406,55 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SemanticText {
     Static(Key),
-    Title { key: Key, title: String },
-    FolderConflict { folders: String },
+    Title {
+        key: Key,
+        title: String,
+    },
+    FolderConflict {
+        folders: String,
+    },
+    WorkerFailure {
+        kind: String,
+        title: Option<String>,
+        template: Option<String>,
+        stored: String,
+    },
+    GenerationFailure {
+        kind: ActivityKind,
+        label: String,
+        stored: String,
+    },
+    FinalSave {
+        prefix: &'static str,
+        recovery: &'static str,
+    },
+    ImportFailure {
+        name: String,
+        cause: crate::jobs::CliError,
+    },
+    DownloadFailure(crate::model_catalog::DownloadFailure),
+    WithProfile(Box<Self>),
+    WithMissingCapture(Box<Self>),
+    Label {
+        key: Key,
+        name: String,
+    },
     Raw(String),
 }
 
 impl SemanticText {
+    pub(super) fn includes_failure_heading(&self) -> bool {
+        match self {
+            Self::WorkerFailure { .. }
+            | Self::GenerationFailure { .. }
+            | Self::ImportFailure { .. }
+            | Self::DownloadFailure(_)
+            | Self::Static(Key::ActivityDaemonFailedWords) => true,
+            Self::WithProfile(detail) => detail.includes_failure_heading(),
+            _ => false,
+        }
+    }
+
     pub(super) fn resolve(&self, locale: Locale) -> String {
         match self {
             Self::Static(key) => i18n::t_in(locale, *key).to_owned(),
@@ -374,6 +464,40 @@ impl SemanticText {
                 Key::ActivityDaemonFolderConflict,
                 &[("folders", folders)],
             ),
+            Self::WorkerFailure {
+                kind,
+                title,
+                template,
+                stored,
+            } => worker_failure_in(locale, kind, title.as_deref(), template.as_deref(), stored),
+            Self::GenerationFailure {
+                kind,
+                label,
+                stored,
+            } => {
+                let heading = job_heading(*kind, ActivityState::Failed, label, None)
+                    .map_or_else(|| label.clone(), |text| text.resolve(locale));
+                let cause = generation_recovery_in(locale, stored, *kind);
+                failure_text(&format!("{heading}."), &cause, "")
+            }
+            Self::FinalSave { prefix, recovery } => {
+                crate::views::panel::final_save_text_in(locale, prefix, recovery)
+            }
+            Self::ImportFailure { name, cause } => {
+                crate::views::import_sheet::failure_words(locale, name, cause)
+            }
+            Self::DownloadFailure(failure) => failure.words_in(locale),
+            Self::WithProfile(detail) => failure_text(
+                &crate::jobs::sentence(&detail.resolve(locale)),
+                "",
+                i18n::t_in(locale, Key::FeedbackGenerationActivityForeign),
+            ),
+            Self::WithMissingCapture(detail) => failure_text(
+                &detail.resolve(locale),
+                "",
+                i18n::t_in(locale, Key::FeedbackGenerationActivityCaptureMissing),
+            ),
+            Self::Label { key, name } => format!("{} · {name}", i18n::t_in(locale, *key)),
             Self::Raw(text) => text.clone(),
         }
     }
@@ -436,25 +560,80 @@ pub(super) fn is_active_recording(item: &ActivityItem) -> bool {
     item.id.starts_with("daemon-recording:")
 }
 
-pub(super) fn is_self_contained_failure_words(label: &str, detail: &str) -> bool {
-    detail.starts_with(label)
-        || detail.starts_with("Couldn't")
-        || detail.starts_with("Não foi possível")
-        || detail.starts_with("Impossible")
+/// A label from the English queue, before any formatting. Core has no
+/// separate field for the template name or translation language yet.
+fn job_heading(
+    kind: ActivityKind,
+    state: ActivityState,
+    label: &str,
+    job_kind: Option<&str>,
+) -> Option<SemanticText> {
+    use ActivityKind::*;
+    use ActivityState::*;
+    let key = match (kind, state) {
+        (Summary, Failed) => Key::FeedbackGenerationActivitySummaryFailed,
+        (Template, Failed) => Key::FeedbackGenerationActivityTemplateFailed,
+        (Translation, Failed) => Key::FeedbackGenerationActivityTranslationFailed,
+        (Transcription, Failed) if job_kind == Some(RECORD_PROVISIONAL_KIND) => {
+            Key::FeedbackGenerationActivityDraftFailed
+        }
+        (Transcription, Failed) if label == activity::FINAL_SAVE_FAILED => {
+            Key::FeedbackAgentSaveAttention
+        }
+        (Transcription, Failed) => Key::FeedbackGenerationActivityTranscriptionFailed,
+        (Import, Failed) => Key::FeedbackGenerationActivityImportFailed,
+        (VoiceLearning, Failed) => Key::FeedbackGenerationActivityVoiceFailed,
+        (SearchRefresh, Failed) => Key::FeedbackGenerationActivitySearchFailed,
+        (SpeakerRecheck, Failed) => Key::FeedbackGenerationActivitySpeakerFailed,
+        (PlaybackPreparation, Failed) => Key::FeedbackGenerationActivityPlaybackFailed,
+        (Other, Failed) => Key::FeedbackGenerationActivityJobFailed,
+        (Summary, DoneRecently) => Key::FeedbackGenerationActivitySummaryDone,
+        (Template, DoneRecently) => Key::FeedbackGenerationActivityTemplateDone,
+        (Translation, DoneRecently) => Key::FeedbackGenerationActivityTranslationDone,
+        (Summary, Running | Queued | Stopped) => Key::FeedbackGenerationActivitySummaryRunning,
+        (Template, Running | Queued | Stopped) => {
+            if let Some(name) = label
+                .strip_prefix("Running ")
+                .filter(|name| *name != "template")
+            {
+                return Some(SemanticText::Title {
+                    key: Key::FeedbackGenerationActivityTemplateNamed,
+                    title: name.to_owned(),
+                });
+            }
+            Key::FeedbackGenerationActivityTemplateRunning
+        }
+        (Translation, Running | Queued | Stopped) => {
+            if let Some(language) = label
+                .strip_prefix("Translating to ")
+                .filter(|lang| *lang != "another language")
+            {
+                return Some(SemanticText::Title {
+                    key: Key::FeedbackGenerationActivityTranslationNamed,
+                    title: language.to_owned(),
+                });
+            }
+            Key::FeedbackGenerationActivityTranslationRunning
+        }
+        _ => return None,
+    };
+    if matches!(kind, Template | Import)
+        && let Some((_, name)) = label.split_once(" · ")
+    {
+        return Some(SemanticText::Label {
+            key,
+            name: name.to_owned(),
+        });
+    }
+    Some(SemanticText::Static(key))
 }
 
-pub(super) fn is_generic_queued_words(words: &str) -> bool {
-    matches!(
-        words,
-        "" | "Queued"
-            | "Waiting"
-            | "Waiting to save"
-            | "Aguardando para salvar"
-            | "En attente d’enregistrement"
-    ) || words.starts_with("Queued · ")
+/// Only wire copy from the core queue is interpreted here. App-generated
+/// daemon rows use their StoppedSessionPhase directly.
+fn is_generic_queued_words(words: &str) -> bool {
+    matches!(words, "" | "Queued" | "Waiting" | "Waiting to save")
+        || words.starts_with("Queued · ")
         || words.starts_with("Waiting · ")
-        || words.starts_with("Aguardando · ")
-        || words.starts_with("En attente · ")
 }
 
 /// Shared non-empty folder lookup used by both `render.rs` (button visibility)
@@ -622,14 +801,18 @@ fn apply_journal_issue_overlay(
         item.actions.retain(|a| a.verb != ActivityVerb::Retry);
         item.progress.fraction = None;
         item.progress.words = i18n::t_in(locale, Key::ActivityDaemonCorruptJournal).to_owned();
-    } else if let Some(words) = recording_words::journal_library_issue(&issue.code) {
+    } else if recording_words::journal_library_issue(&issue.code).is_some() {
         // Tier B: LibraryBlocked -> DoneWithProblems (attention, excluded from
         // failure_count), checked BEFORE automatic retrying.
         item.state = ActivityState::DoneWithProblems;
         item.actions
             .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
         item.progress.fraction = None;
-        item.progress.words = words.to_owned();
+        item.progress.words = crate::views::panel::library_blocked_text_in(
+            issue.code == recording_words::JOURNAL_LIBRARY_UNKNOWN,
+            locale,
+        )
+        .to_owned();
     } else {
         // Tier C: transient I/O issue auto-retried by sweep_orphans -> Queued.
         item.state = ActivityState::Queued;
@@ -676,7 +859,7 @@ fn daemon_discarding_item(
                 Key::ActivityDaemonDiscardAttentionTitle,
                 &[("title", &title)],
             ),
-            crate::jobs::refusal_text(err),
+            crate::jobs::refusal_text_in(locale, err),
         ),
     };
     ActivityItem {
@@ -706,6 +889,23 @@ fn daemon_discarding_item(
             ..Default::default()
         }),
     }
+}
+
+fn stopped_failure_detail(
+    stopped: &StoppedSessionSnapshot,
+    error: Option<&str>,
+) -> Option<SemanticText> {
+    if let Some(paths) = stopped.conflict_paths.as_deref() {
+        return Some(SemanticText::FolderConflict {
+            folders: format_conflict_folders(paths),
+        });
+    }
+    if let Some((prefix, recovery)) = activity::final_save_recovery(error) {
+        return Some(SemanticText::FinalSave { prefix, recovery });
+    }
+    recording_words::transcription_cause(error)
+        .and_then(crate::views::panel::stopped_cause_key)
+        .map(SemanticText::Static)
 }
 
 fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale) -> ActivityItem {
@@ -741,20 +941,8 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
                     None,
                 )
             } else {
-                let cause = stopped
-                    .conflict_paths
-                    .as_deref()
-                    .map(|paths| {
-                        let folders = format_conflict_folders(paths);
-                        i18n::fmt_in(
-                            locale,
-                            Key::ActivityDaemonFolderConflict,
-                            &[("folders", &folders)],
-                        )
-                    })
-                    .or_else(|| {
-                        recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
-                    });
+                let cause = stopped_failure_detail(stopped, error.as_deref())
+                    .map(|detail| detail.resolve(locale));
                 let attempts_str = attempts.to_string();
                 let words = match cause {
                     Some(c) => i18n::fmt_in(
@@ -781,21 +969,9 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
             }
         }
         StoppedSessionPhase::Failed { error } => {
-            let cause = stopped
-                .conflict_paths
-                .as_deref()
-                .map(|paths| {
-                    let folders = format_conflict_folders(paths);
-                    i18n::fmt_in(
-                        locale,
-                        Key::ActivityDaemonFolderConflict,
-                        &[("folders", &folders)],
-                    )
-                })
-                .or_else(|| {
-                    recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
-                })
-                .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityDaemonFailedWords).to_owned());
+            let cause = stopped_failure_detail(stopped, error.as_deref())
+                .unwrap_or(SemanticText::Static(Key::ActivityDaemonFailedWords))
+                .resolve(locale);
             (
                 ActivityState::Failed,
                 i18n::fmt_in(locale, Key::ActivityDaemonFailedTitle, &[("title", &title)]),
@@ -840,6 +1016,66 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
     }
 }
 
+fn queue_failure_detail(
+    item: &ActivityItem,
+    stored: Option<&str>,
+    event: Option<&JobFailureLine>,
+) -> Option<SemanticText> {
+    let meta = item.copy_meta.as_ref();
+    if meta.is_some_and(|meta| meta.daemon_managed_non_dismissible) {
+        return None;
+    }
+    let generation = matches!(
+        item.kind,
+        ActivityKind::Summary | ActivityKind::Template | ActivityKind::Translation
+    );
+    let mut detail = if let Some((prefix, recovery)) = meta.and_then(|m| m.final_save) {
+        SemanticText::FinalSave { prefix, recovery }
+    } else if item.holds_only_copy {
+        if item.kind != ActivityKind::Import {
+            return None;
+        }
+        SemanticText::Static(Key::FeedbackImportKeptFile)
+    } else if let Some(meta) = meta.filter(|m| m.missing_capture) {
+        match meta.cause.as_deref() {
+            Some(cause) => SemanticText::WithMissingCapture(Box::new(SemanticText::Static(
+                queue_cause_key(cause)?,
+            ))),
+            None => SemanticText::Static(Key::FeedbackGenerationActivityCaptureMissing),
+        }
+    } else if let Some(event) = event
+        && (generation || item.progress.words.is_empty())
+    {
+        event.text.clone()
+    } else if generation && let Some(stored) = stored.filter(|s| !s.trim().is_empty()) {
+        SemanticText::GenerationFailure {
+            kind: item.kind,
+            label: item.label.clone(),
+            stored: stored.to_owned(),
+        }
+    } else {
+        // Keep richer recovery instructions from the core projector intact.
+        // Match only the closed English forms from that projector.
+        let cause = meta?.cause.as_deref()?;
+        let key = queue_cause_key(cause)?;
+        let words = &item.progress.words;
+        let rest = words.strip_prefix(cause)?;
+        if rest.is_empty()
+            || meta?
+                .profile_explanation
+                .is_some_and(|text| rest.trim() == text)
+        {
+            SemanticText::Static(key)
+        } else {
+            return None;
+        }
+    };
+    if meta.is_some_and(|meta| meta.profile_explanation.is_some()) {
+        detail = SemanticText::WithProfile(Box::new(detail));
+    }
+    Some(detail)
+}
+
 fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem, locale: Locale) {
     let Some(model_id) = item.missing_model_id.as_deref() else {
         return;
@@ -847,23 +1083,58 @@ fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem, locale:
     let Some(display_name) = state.model_display_name(model_id) else {
         return;
     };
-    const GENERIC_CAUSES: [&str; 4] = [
-        "A speech model it needs isn't installed.",
-        "A speaker model it needs isn't installed.",
-        "A search model it needs isn't installed.",
-        "A required helper model isn't installed.",
-    ];
     let specific = i18n::fmt_in(
         locale,
         Key::ActivityStateModelNotInstalled,
         &[("name", display_name)],
     );
-    for generic in GENERIC_CAUSES {
+    for key in [
+        Key::FeedbackAgentModelMissing,
+        Key::FeedbackGenerationActivityMissingSpeaker,
+        Key::FeedbackGenerationActivityMissingSearch,
+        Key::FeedbackGenerationActivityMissingHelper,
+    ] {
+        let generic = i18n::t_in(locale, key);
         if item.progress.words.contains(generic) {
             item.progress.words = item.progress.words.replacen(generic, &specific, 1);
             break;
         }
     }
+}
+
+fn localize_queue_progress(item: &mut ActivityItem, locale: Locale) {
+    let words = &item.progress.words;
+    let text = match item.state {
+        ActivityState::Running
+            if words == "In progress"
+                || (item.progress.fraction.is_some() && words.ends_with("% complete")) =>
+        {
+            format_running_progress_words(
+                "",
+                item.progress
+                    .fraction
+                    .and_then(|fraction| format::progress_percent_in(locale, fraction)),
+                locale,
+            )
+        }
+        ActivityState::Queued if words == "Waiting to retry" => {
+            i18n::t_in(locale, Key::FeedbackGenerationActivityRetrying).to_owned()
+        }
+        ActivityState::Queued if words == "Waiting for the previous worker to release the job" => {
+            i18n::t_in(locale, Key::FeedbackGenerationActivityStalled).to_owned()
+        }
+        ActivityState::Queued if is_generic_queued_words(words) => {
+            i18n::t_in(locale, Key::ActivityBadgeQueued).to_owned()
+        }
+        ActivityState::Stopped if words == "Stopped" => {
+            i18n::t_in(locale, Key::ActivityBadgeStopped).to_owned()
+        }
+        ActivityState::DoneRecently if words == "Done" => {
+            i18n::t_in(locale, Key::ActivityBadgeDone).to_owned()
+        }
+        _ => return,
+    };
+    item.progress.words = text;
 }
 
 fn format_running_progress_words(words: &str, percent: Option<String>, locale: Locale) -> String {
@@ -893,8 +1164,8 @@ fn format_import_detail(
     if is_manifest {
         i18n::t_in(locale, Key::ActivityImportManifestQueued).to_owned()
     } else {
-        let position = position.to_string();
-        let total = total.to_string();
+        let position = crate::ui::format::integer_in(locale, position);
+        let total = crate::ui::format::integer_in(locale, total);
         let file = file_label(path);
         i18n::fmt_in(
             locale,
@@ -1444,8 +1715,9 @@ fn project_pending_recordings(
     items: &[ActivityItem],
     daemon: Option<&DaemonActivitySnapshot>,
     ranks: &RankContext<'_>,
+    locale: Locale,
 ) -> Vec<PendingRecordingRow> {
-    use crate::views::panel::{SaveFailure, save_failure_text};
+    use crate::views::panel::{SaveFailure, save_failure_text_in};
 
     let daemon_issues_by_session: HashMap<&str, &JournalIssue> = daemon
         .map(|d| {
@@ -1525,7 +1797,7 @@ fn project_pending_recordings(
                 PendingPhase::Failed {
                     retryable: false,
                     save_failed: true,
-                    cause: Some(save_failure_text(SaveFailure::Repair, None)),
+                    cause: Some(save_failure_text_in(SaveFailure::Repair, None, locale)),
                     missing_model_id: None,
                 }
             } else if recording_words::journal_library_issue(&issue.code).is_some() {
@@ -1534,9 +1806,10 @@ fn project_pending_recordings(
                 }
             } else {
                 PendingPhase::Retrying {
-                    cause: Some(save_failure_text(
+                    cause: Some(save_failure_text_in(
                         SaveFailure::Automatic { attempts: 0 },
                         stopped_error,
+                        locale,
                     )),
                     conflict_paths: conflict_paths.clone(),
                 }
@@ -1552,11 +1825,12 @@ fn project_pending_recordings(
                             PendingPhase::Queued { tasks_ahead: None }
                         } else {
                             PendingPhase::Retrying {
-                                cause: Some(save_failure_text(
+                                cause: Some(save_failure_text_in(
                                     SaveFailure::Automatic {
                                         attempts: *attempts,
                                     },
                                     error.as_deref(),
+                                    locale,
                                 )),
                                 conflict_paths: conflict_paths.clone(),
                             }
@@ -1582,10 +1856,16 @@ fn project_pending_recordings(
                         || conflict_paths.is_some()
                         || broscribe_core::activity::final_save_recovery(stopped_error).is_some()
                         || recording_words::recording_save_conflict(stopped_error).is_some();
-                    let cause = if !item.progress.words.is_empty() {
+                    let cause = if let Some(detail) = queue_failure_detail(item, None, None) {
+                        Some(detail.resolve(locale))
+                    } else if !item.progress.words.is_empty() {
                         Some(item.progress.words.clone())
                     } else if stopped_error.is_some() {
-                        Some(save_failure_text(SaveFailure::Manual, stopped_error))
+                        Some(save_failure_text_in(
+                            SaveFailure::Manual,
+                            stopped_error,
+                            locale,
+                        ))
                     } else {
                         None
                     };
@@ -1627,7 +1907,7 @@ pub(crate) fn pending_recordings(state: &AppState, cx: &App) -> Vec<PendingRecor
         .map(|job| (job.id.as_str(), job))
         .collect();
     let ranks = compute_rank_context(&items, daemon, &running_by_id);
-    project_pending_recordings(feed, &items, daemon, &ranks)
+    project_pending_recordings(feed, &items, daemon, &ranks, i18n::locale(cx))
 }
 
 /// Value-compared, provenance-preserving Activity snapshot for Today.
@@ -1643,7 +1923,8 @@ pub(crate) fn today_activity_snapshot(state: &AppState, cx: &App) -> TodayActivi
         .map(|job| (job.id.as_str(), job))
         .collect();
     let ranks = compute_rank_context(&items, daemon, &running_by_id);
-    let pending_recordings = project_pending_recordings(feed, &items, daemon, &ranks);
+    let pending_recordings =
+        project_pending_recordings(feed, &items, daemon, &ranks, i18n::locale(cx));
 
     let mut active_reprocess_meetings = BTreeSet::new();
     let mut failed_transcriptions = Vec::new();
@@ -1815,26 +2096,96 @@ pub(super) fn rows_from(
                     && failure.job_id == item.id
                     && item.failure_attempt == failure.attempt
             });
-            if let Some(failure) = failure
-                && !item.holds_only_copy
-                && (item.progress.words.is_empty()
-                    || item.progress.words == "Failed"
-                    || matches!(
-                        item.kind,
-                        ActivityKind::Summary | ActivityKind::Template | ActivityKind::Translation
-                    ))
+            let from_queue = feed.is_queue_item(&item.id);
+            let stopped = item
+                .session_id
+                .as_deref()
+                .and_then(|id| daemon_stopped_by_session.get(id).copied());
+            let daemon_managed = item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|meta| meta.daemon_managed_non_dismissible);
+            let rankable = if daemon_managed {
+                !from_queue
+                    && !item.id.starts_with("daemon-issue:")
+                    && stopped
+                        .is_some_and(|s| matches!(s.phase, StoppedSessionPhase::Queued { .. }))
+            } else {
+                is_generic_queued_words(&item.progress.words)
+            };
+            let running = running_by_id.get(item.id.as_str()).copied();
+            let queue_kind = item
+                .copy_meta
+                .as_ref()
+                .and_then(|meta| meta.job_kind.as_deref());
+            let download = if item.kind == ActivityKind::ModelDownload
+                && item.state == ActivityState::Failed
             {
-                crate::jobs::activity::set_failure_words(&mut item, failure.text.clone());
+                feed.download_failure(&item.id)
+                    .or_else(|| state.model_downloads().read(cx).download_failure(&item.id))
+            } else {
+                None
+            };
+            let import_failure = item
+                .copy_meta
+                .as_ref()
+                .and_then(|meta| meta.import_failure_run)
+                .and_then(|id| imports_by_id.get(&id))
+                .and_then(|run| match &run.status {
+                    ImportRunStatus::Failed(cause) => Some(SemanticText::ImportFailure {
+                        name: file_label(&run.path),
+                        cause: cause.clone(),
+                    }),
+                    _ => None,
+                });
+            let heading = if import_failure.is_some() && !from_queue {
+                Some(SemanticText::Static(
+                    Key::FeedbackGenerationActivityImportFailed,
+                ))
+            } else if let Some(download) = download {
+                Some(SemanticText::Label {
+                    key: Key::FeedbackModelDownloadFailed,
+                    name: download.name.clone(),
+                })
+            } else if from_queue && !daemon_managed && queue_kind.is_some() {
+                job_heading(item.kind, item.state, &item.label, queue_kind)
+            } else if !from_queue && let Some(failure) = failure {
+                let kind = failure
+                    .kind
+                    .as_deref()
+                    .map_or(ActivityKind::Other, ActivityKind::for_job);
+                job_heading(kind, item.state, &item.label, failure.kind.as_deref())
+            } else if !from_queue && let Some(job) = running {
+                job_heading(job.kind, item.state, &item.label, None)
+            } else {
+                None
+            };
+            let failure_detail = if import_failure.is_some() {
+                import_failure
+            } else if let Some(download) = download {
+                Some(SemanticText::DownloadFailure(download.clone()))
+            } else if item.state == ActivityState::Failed {
+                queue_failure_detail(&item, feed.generation_failure(&item.id), failure)
+            } else {
+                None
+            };
+            if let Some(text) = &heading {
+                item.label = text.resolve(locale);
+            }
+            if let Some(detail) = &failure_detail {
+                item.progress.words = detail.resolve(locale);
+            } else if from_queue && !daemon_managed && queue_kind.is_some() && running.is_none() {
+                localize_queue_progress(&mut item, locale);
             }
             // Capture pre-enrichment failure words so lazy ModelDisplayNames
             // resolution updates visible copy without re-announcing Role::Alert.
             let announcement_failure_words = item.progress.words.clone();
             enrich_missing_model_words(state, &mut item, locale);
-            let import = if let Some(id) = item
+            let import_sheet_id = item
                 .id
                 .strip_prefix("import-sheet:")
-                .and_then(|id| id.parse::<u64>().ok())
-            {
+                .and_then(|id| id.parse::<u64>().ok());
+            let import = if let Some(id) = import_sheet_id {
                 imports_by_id.get(&id).copied()
             } else {
                 item.import_path
@@ -1861,7 +2212,6 @@ pub(super) fn rows_from(
                 .get(item.id.as_str())
                 .filter(|job| !job.counting && !job.words.is_empty())
                 .map(|job| job.words.clone());
-            let from_queue = feed.is_queue_item(&item.id);
             let announcement_label = if item.id == WORKER_STARTING_ROW {
                 Some(SemanticText::Static(Key::ActivityStateWorkerStarting))
             } else if item.id.starts_with("daemon-discard:") {
@@ -1885,9 +2235,11 @@ pub(super) fn rows_from(
                 };
                 Some(SemanticText::Title { key, title })
             } else {
-                None
+                heading
             };
-            let announcement_failure_detail = if item.state == ActivityState::Failed {
+            let announcement_failure_detail = if let Some(detail) = failure_detail {
+                detail
+            } else if item.state == ActivityState::Failed {
                 if let Some(sid) = item.session_id.as_deref()
                     && daemon_issues_by_session
                         .get(sid)
@@ -1899,19 +2251,10 @@ pub(super) fn rows_from(
                     && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
                     && !item.id.starts_with("daemon-issue:")
                     && !item.id.starts_with("cleanup-session:")
-                    && matches!(stopped.phase, StoppedSessionPhase::Failed { .. })
+                    && let StoppedSessionPhase::Failed { error } = &stopped.phase
                 {
-                    if let Some(paths) = stopped.conflict_paths.as_deref() {
-                        SemanticText::FolderConflict {
-                            folders: format_conflict_folders(paths),
-                        }
-                    } else if announcement_failure_words
-                        == i18n::t_in(locale, Key::ActivityDaemonFailedWords)
-                    {
-                        SemanticText::Static(Key::ActivityDaemonFailedWords)
-                    } else {
-                        SemanticText::Raw(announcement_failure_words)
-                    }
+                    stopped_failure_detail(stopped, error.as_deref())
+                        .unwrap_or(SemanticText::Static(Key::ActivityDaemonFailedWords))
                 } else {
                     SemanticText::Raw(announcement_failure_words)
                 }
@@ -1934,10 +2277,6 @@ pub(super) fn rows_from(
                 &ranks.excluded_provisional_running_ranks,
                 ranks.any_running,
             );
-            let daemon_managed = item
-                .copy_meta
-                .as_ref()
-                .is_some_and(|meta| meta.daemon_managed_non_dismissible);
             Row {
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
@@ -1949,7 +2288,7 @@ pub(super) fn rows_from(
                 open_models: !daemon_managed && failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
                 has_durable_dismiss,
-                tasks_ahead: ahead,
+                tasks_ahead: ahead.filter(|_| rankable),
             }
         })
         .collect()
@@ -1969,6 +2308,97 @@ pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_queue_and_event_recovery_follow_locale_and_keep_profile_advice() {
+        let raw = format!(
+            "{} (stale_transcript)",
+            broscribe_core::publication::TRANSCRIPT_CHANGED
+        );
+        let mut item = transient(
+            "synthetic".into(),
+            "Template failed · Synthetic".into(),
+            ActivityState::Failed,
+            None,
+        );
+        item.kind = ActivityKind::Template;
+        item.copy_meta = Some(ActivityCopyMeta {
+            job_kind: Some(broscribe_core::queue::TEMPLATE_KIND.into()),
+            profile_explanation: Some(
+                "This job belongs to another or unconfirmed BroScribe profile.",
+            ),
+            ..Default::default()
+        });
+        let detail = queue_failure_detail(&item, Some(&raw), None).unwrap();
+        assert!(detail.includes_failure_heading());
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let text = detail.resolve(locale);
+            assert!(text.starts_with(i18n::t_in(
+                locale,
+                Key::FeedbackGenerationActivityTemplateFailed
+            )));
+            assert!(text.contains("Synthetic"));
+            assert!(text.contains(i18n::t_in(locale, Key::FeedbackGenerationTemplateChanged)));
+            assert!(text.ends_with(i18n::t_in(locale, Key::FeedbackGenerationActivityForeign)));
+            assert!(!text.contains("stale_transcript"));
+            let text = worker_failure_in(
+                locale,
+                broscribe_core::queue::TRANSLATE_KIND,
+                Some("Synthetic"),
+                None,
+                &raw,
+            );
+            assert!(text.ends_with(i18n::t_in(locale, Key::FeedbackCauseTranslationChanged)));
+        }
+        item.holds_only_copy = true;
+        assert!(queue_failure_detail(&item, Some(&raw), None).is_none());
+    }
+
+    #[test]
+    fn durable_recovery_survives_localization_even_without_a_job_cause() {
+        let mut item = transient(
+            "synthetic".into(),
+            "Failed".into(),
+            ActivityState::Failed,
+            None,
+        );
+        item.kind = ActivityKind::Transcription;
+        item.copy_meta = Some(ActivityCopyMeta {
+            missing_capture: true,
+            ..Default::default()
+        });
+        let missing = queue_failure_detail(&item, None, None).unwrap();
+        item.copy_meta = Some(ActivityCopyMeta {
+            final_save: Some((
+                activity::FINAL_SAVE_KEPT_CAPTURE,
+                activity::FINAL_SAVE_AUDIO_MISSING,
+            )),
+            ..Default::default()
+        });
+        let save = queue_failure_detail(&item, None, None).unwrap();
+        item.copy_meta = None;
+        item.holds_only_copy = true;
+        item.kind = ActivityKind::Import;
+        let kept = queue_failure_detail(&item, None, None).unwrap();
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            assert_eq!(
+                missing.resolve(locale),
+                i18n::t_in(locale, Key::FeedbackGenerationActivityCaptureMissing)
+            );
+            assert_eq!(
+                kept.resolve(locale),
+                i18n::t_in(locale, Key::FeedbackImportKeptFile)
+            );
+            assert!(
+                save.resolve(locale)
+                    .starts_with(i18n::t_in(locale, Key::FeedbackAgentCaptureKept))
+            );
+            assert!(
+                save.resolve(locale)
+                    .ends_with(i18n::t_in(locale, Key::FeedbackAgentRestoreAudio))
+            );
+        }
+    }
 
     #[test]
     fn p3b_is_generic_queued_words_keeps_informative_subtitles() {
@@ -2092,6 +2522,36 @@ mod tests {
         let projected = daemon_stopped_fallback_item(&placeholder, Locale::EnUs);
         assert_eq!(projected.state, ActivityState::Queued);
         assert!(!projected.progress.words.contains("Retrying"));
+
+        let error = Some(format!(
+            "{} Verify failed (os error 13)",
+            activity::FINAL_SAVE_KEPT_CAPTURE
+        ));
+        for phase in [
+            StoppedSessionPhase::Retrying {
+                attempts: 1,
+                error: error.clone(),
+            },
+            StoppedSessionPhase::Failed { error },
+        ] {
+            let stopped = StoppedSessionSnapshot {
+                phase,
+                ..placeholder.clone()
+            };
+            for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+                let words = daemon_stopped_fallback_item(&stopped, locale)
+                    .progress
+                    .words;
+                assert!(
+                    words.contains(i18n::t_in(locale, Key::FeedbackAgentCaptureKept)),
+                    "{words}"
+                );
+                assert!(
+                    words.contains(i18n::t_in(locale, Key::FeedbackAgentVerifyRecording)),
+                    "{words}"
+                );
+            }
+        }
 
         // ActivitySummary counts Unavailable once in needs_you_count & failure_count,
         // while Restarting is uncounted.

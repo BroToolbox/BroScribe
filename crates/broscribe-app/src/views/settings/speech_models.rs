@@ -534,7 +534,7 @@ impl SettingsView {
                 kit::status_line(
                     "settings-speech-test-result",
                     StatusKind::Failed,
-                    err.clone(),
+                    err.user_text_in(i18n::locale(cx)),
                     cx,
                 )
                 .into_any_element(),
@@ -814,7 +814,7 @@ impl SettingsView {
                                 StatusKind::Failed,
                                 i18n::fmt(
                                     Key::SpeechModelsPullFailedHidden,
-                                    &[("model", &name), ("error", msg)],
+                                    &[("model", &name), ("error", &msg.words_in(i18n::locale(cx)))],
                                     cx,
                                 ),
                                 cx,
@@ -1245,7 +1245,7 @@ impl SettingsView {
             Some(PullState::Failed(msg)) => Some(kit::status_line(
                 format!("speech-card-{key}-pull-result"),
                 StatusKind::Failed,
-                msg.clone(),
+                msg.words_in(i18n::locale(cx)),
                 cx,
             )),
             Some(PullState::Cancelled) => Some(kit::status_line(
@@ -1939,7 +1939,10 @@ mod tests {
                     .clone()
                     .update(cx, |c, cx| {
                         c.set_asr_test_for_tests(
-                            AsrTestState::Done(Err("Model could not load.".into())),
+                            AsrTestState::Done(Err(crate::jobs::CliError::answered(
+                                "synthetic",
+                                "Model could not load.",
+                            ))),
                             cx,
                         );
                     });
@@ -1948,6 +1951,13 @@ mod tests {
             let (role, text) = tree.read(tree.find("settings-speech-test-result"));
             assert_eq!(role, "Alert");
             assert!(text.contains("Model could not load."), "{text}");
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, text) = tree.read(tree.find("settings-speech-test-result"));
+            assert_eq!(
+                text,
+                crate::i18n::t(crate::i18n::Key::FeedbackCauseRefusal, cx)
+            );
         });
     }
 
@@ -2062,7 +2072,13 @@ mod tests {
                     .update(cx, |c, cx| {
                         c.pulls_mut_for_tests().insert(
                             "balanced".into(),
-                            PullState::Failed("Network unreachable.".into()),
+                            PullState::Failed(crate::model_catalog::DownloadFailure::new(
+                                "Balanced",
+                                crate::jobs::CliError::answered(
+                                    "synthetic",
+                                    "Network unreachable.",
+                                ),
+                            )),
                         );
                         cx.notify();
                     });

@@ -653,30 +653,52 @@ impl LibraryView {
             .filter(|run| run.status.is_finished())
             .count();
         let active = runs.progress();
+        let locale = i18n::locale(cx);
+        let number = |n| crate::ui::format::integer_in(locale, n);
         let (kind, words) = if let Some((position, total, run)) = active {
             (
                 kit::StatusKind::Pending,
-                format!(
-                    "Importing {position} of {total} · {}",
-                    file_label(&run.path)
+                i18n::fmt_in(
+                    locale,
+                    Key::ActivityImportProgress,
+                    &[
+                        ("position", &number(position)),
+                        ("total", &number(total)),
+                        ("file", &file_label(&run.path)),
+                    ],
                 ),
             )
         } else if waiting > 0 {
             (
                 kit::StatusKind::Pending,
-                format!("{waiting} waiting to import"),
+                i18n::plural_in(locale, PluralKey::FeedbackImportWaiting, waiting as u64),
             )
         } else if unfinished {
-            (kit::StatusKind::Attention, "Import unfinished".to_owned())
+            (
+                kit::StatusKind::Attention,
+                i18n::t_in(locale, Key::FeedbackImportUnfinished).to_owned(),
+            )
         } else if failed > 0 {
             (
                 kit::StatusKind::Failed,
-                format!("Imported {} of {total} · {failed} failed", total - failed),
+                i18n::fmt_in(
+                    locale,
+                    Key::FeedbackImportPartial,
+                    &[
+                        ("done", &number(total - failed)),
+                        ("total", &number(total)),
+                        ("failed", &number(failed)),
+                    ],
+                ),
             )
         } else {
             (
                 kit::StatusKind::Done,
-                format!("Imported {total} of {total}"),
+                i18n::fmt_in(
+                    locale,
+                    Key::FeedbackImportComplete,
+                    &[("total", &number(total))],
+                ),
             )
         };
         let row = div()
@@ -689,7 +711,11 @@ impl LibraryView {
                 row.child(
                     kit::progress(
                         "library-import-progress",
-                        format!("Imports: {finished} of {total} finished"),
+                        i18n::fmt_in(
+                            locale,
+                            Key::FeedbackImportProgress,
+                            &[("finished", &number(finished)), ("total", &number(total))],
+                        ),
                         finished as f32 / total as f32,
                     )
                     .small(),
@@ -698,7 +724,7 @@ impl LibraryView {
             .child(
                 kit::disclosure(
                     "library-import-details",
-                    "Details",
+                    i18n::t(Key::FeedbackImportDetails, cx),
                     self.import_details,
                     cx,
                     |this, _, cx| {
@@ -711,7 +737,7 @@ impl LibraryView {
             .when(waiting >= 2, |row| {
                 row.child(
                     Button::new("library-import-cancel-remaining")
-                        .label("Cancel remaining")
+                        .label(i18n::t(Key::FeedbackImportRemaining, cx))
                         .ghost()
                         .small()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -723,7 +749,7 @@ impl LibraryView {
             .when(!runs.is_busy(), |row| {
                 row.child(
                     Button::new("library-import-dismiss")
-                        .label("Dismiss")
+                        .label(i18n::t(Key::CommonDismiss, cx))
                         .ghost()
                         .small()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -733,21 +759,40 @@ impl LibraryView {
                         })),
                 )
             });
-        Some(kit::as_inset(div().id("library-imports"), cx)
-            .debug_selector(|| "library-imports".into())
-            .role(Role::Group).aria_label("Imports")
-            .track_focus(&self.import_focus).flex().flex_col()
-            .gap(kit::SPACE_2).p(kit::SPACE_3).child(row)
-            .when(active.is_some(), |list| list.child(text_line(
-                "library-import-wait", Role::Label,
-                "Long recordings can take several minutes. You can keep working. The meeting appears in the list when it’s ready.",
-            ).text_role(TextRole::Caption)))
-            .when(self.import_details, |list| list.child(
-                // Long batches scroll inside Details, with their run text wrapped.
-                kit::scroll_y("library-import-run-list").flex().flex_col().gap_1()
-                    .min_h(kit::CONTROL_LG).max_h(rems(10.))
-                    .children(summary.map(|run| self.import_run_row(run, cx))),
-            )))
+        Some(
+            kit::as_inset(div().id("library-imports"), cx)
+                .debug_selector(|| "library-imports".into())
+                .role(Role::Group)
+                .aria_label(i18n::t(Key::FeedbackImportGroup, cx))
+                .track_focus(&self.import_focus)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .p(kit::SPACE_3)
+                .child(row)
+                .when(active.is_some(), |list| {
+                    list.child(
+                        text_line(
+                            "library-import-wait",
+                            Role::Label,
+                            i18n::t(Key::FeedbackImportWait, cx),
+                        )
+                        .text_role(TextRole::Caption),
+                    )
+                })
+                .when(self.import_details, |list| {
+                    list.child(
+                        // Long batches scroll inside Details, with their run text wrapped.
+                        kit::scroll_y("library-import-run-list")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_h(kit::CONTROL_LG)
+                            .max_h(rems(10.))
+                            .children(summary.map(|run| self.import_run_row(run, cx))),
+                    )
+                }),
+        )
     }
 
     fn import_run_row(
@@ -757,6 +802,7 @@ impl LibraryView {
     ) -> Div {
         let id = run.id;
         let name = file_label(&run.path);
+        let named = |key| i18n::fmt(key, &[("name", &name)], cx);
         let kind = match &run.status {
             ImportRunStatus::Waiting | ImportRunStatus::Running => kit::StatusKind::Pending,
             ImportRunStatus::Done(_) if run.unfinished() => kit::StatusKind::Attention,
@@ -772,18 +818,26 @@ impl LibraryView {
                     [(meeting, title)] => {
                         let meeting = meeting.clone();
                         let target = if run.is_manifest() {
-                            format!("{title} from {name}")
+                            i18n::fmt(
+                                Key::FeedbackImportTarget,
+                                &[("title", title), ("name", &name)],
+                                cx,
+                            )
                         } else {
                             title.clone()
                         };
                         Some(
                             Button::new(("import-open", id))
                                 .debug_selector(|| "import-open-meeting".into())
-                                .label("Open meeting")
-                                .accessibility_label(format!("Open meeting {target}"))
+                                .label(i18n::t(Key::LibraryWaitingOpenMeeting, cx))
+                                .accessibility_label(i18n::fmt(
+                                    Key::FeedbackImportOpen,
+                                    &[("target", &target)],
+                                    cx,
+                                ))
                                 .ghost()
                                 .small()
-                                .tooltip(format!("Imported from {name}"))
+                                .tooltip(named(Key::FeedbackImportOrigin))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(LibraryEvent::SelectMeeting {
                                         id: meeting.clone(),
@@ -799,13 +853,13 @@ impl LibraryView {
                         let meetings = meetings.to_vec();
                         Some(
                             Button::new(("import-open-many", id))
-                                .label("Open meeting…")
-                                .accessibility_label(format!("Open meeting… from {name}"))
+                                .label(i18n::t(Key::FeedbackImportChoose, cx))
+                                .accessibility_label(named(Key::FeedbackImportChooseTarget))
                                 .ghost()
                                 .small()
-                                .tooltip(format!("Choose a meeting imported from {name}"))
+                                .tooltip(named(Key::FeedbackImportSelect))
                                 .opens_menu(
-                                    format!("Open meeting… from {name}"),
+                                    named(Key::FeedbackImportChooseTarget),
                                     move |menu, _, _| {
                                         meetings.iter().fold(menu, |menu, (id, title)| {
                                             let view = view.clone();
@@ -850,11 +904,11 @@ impl LibraryView {
             .when(run.status == ImportRunStatus::Waiting, |row| {
                 row.child(
                     Button::new(("import-cancel-waiting", id))
-                        .label("Cancel")
-                        .accessibility_label(format!("Cancel import of {name}"))
+                        .label(i18n::t(Key::CommonCancel, cx))
+                        .accessibility_label(named(Key::FeedbackImportCancel))
                         .ghost()
                         .small()
-                        .tooltip(format!("Cancel import of {name}"))
+                        .tooltip(named(Key::FeedbackImportCancel))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.runs
                                 .update(cx, |runs, cx| runs.cancel_waiting(Some(id), cx));
@@ -865,11 +919,11 @@ impl LibraryView {
                 row.child(
                     Button::new(("import-retry", id))
                         .debug_selector(|| "import-retry-run".into())
-                        .label("Try again")
-                        .accessibility_label(format!("Try again importing {name}"))
+                        .label(i18n::t(Key::CommonTryAgain, cx))
+                        .accessibility_label(named(Key::FeedbackImportRetry))
                         .ghost()
                         .small()
-                        .tooltip(format!("Retry importing {name}"))
+                        .tooltip(named(Key::FeedbackImportRetryHint))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.update(cx, |state, cx| {
                                 state.retry_import(id, &this.runs, cx);

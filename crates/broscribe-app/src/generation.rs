@@ -22,6 +22,8 @@ use broscribe_ipc::NotificationRequest;
 use chrono::{DateTime, FixedOffset};
 use gpui::App;
 
+use crate::i18n::{self, Key, Locale};
+
 /// What a generation produces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenerationTarget {
@@ -32,6 +34,13 @@ pub enum GenerationTarget {
 }
 
 impl GenerationTarget {
+    pub(crate) fn kind(&self) -> ActivityKind {
+        match self {
+            Self::Summary => ActivityKind::Summary,
+            Self::Template { .. } => ActivityKind::Template,
+        }
+    }
+
     /// The queue job of this target for `meeting` (one per meeting and
     /// target, derived from its key).
     pub fn job_id(&self, meeting: &MeetingId) -> JobId {
@@ -161,43 +170,57 @@ pub const SOMETHING_WRONG: &str = "Something went wrong.";
 /// Empty when nothing was recorded: the cause is left out.
 pub fn generation_cause(stored: &str) -> String {
     let stored = stored.trim();
-    if stored.is_empty() {
-        return String::new();
+    // Preserve the original spelling of this wire message for legacy callers.
+    if stored.strip_suffix(" (stale_transcript)").unwrap_or(stored)
+        == broscribe_core::publication::TRANSCRIPT_CHANGED
+    {
+        return broscribe_core::publication::TRANSCRIPT_CHANGED.to_owned();
     }
-    let queue_words = match stored.strip_suffix(" (stale_transcript)").unwrap_or(stored) {
-        broscribe_core::publication::TRANSCRIPT_CHANGED => {
-            Some(broscribe_core::publication::TRANSCRIPT_CHANGED)
-        }
+    generation_cause_in(Locale::EnUs, stored)
+}
+
+pub fn generation_cause_in(locale: Locale, stored: &str) -> String {
+    generation_recovery_in(locale, stored, ActivityKind::Summary)
+}
+
+/// Classify the original queue/worker message before translation. The same
+/// stale-transcript marker needs different advice for each kind of job.
+pub(crate) fn generation_recovery_in(locale: Locale, stored: &str, kind: ActivityKind) -> String {
+    let stored = stored.trim();
+    let key = match stored.strip_suffix(" (stale_transcript)").unwrap_or(stored) {
+        "" => return String::new(),
+        broscribe_core::publication::TRANSCRIPT_CHANGED => match kind {
+            ActivityKind::Template => Key::FeedbackGenerationTemplateChanged,
+            ActivityKind::Translation => Key::FeedbackCauseTranslationChanged,
+            _ => Key::FeedbackCauseTranscriptChanged,
+        },
         broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED => {
-            Some(broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED)
+            Key::FeedbackCauseTranslationChanged
         }
-        "interrupted" => Some("It was stopped before it finished."),
+        "interrupted" => Key::FeedbackGenerationInterrupted,
         "worker crashed" | "worker exited without completing the job" => {
-            Some("BroScribe's background worker stopped unexpectedly.")
+            Key::FeedbackGenerationWorkerCrashed
         }
-        "worker exhausted its attempts" => Some("Every attempt stopped unexpectedly."),
-        broscribe_core::queue::REVOKED => Some("Its meeting was deleted."),
-        // The run's own error when it was interrupted ("enrichment of m-…
-        // was interrupted; nothing was saved").
+        "worker exhausted its attempts" => Key::FeedbackGenerationExhausted,
+        broscribe_core::queue::REVOKED => Key::FeedbackGenerationDeleted,
         _ if stored.ends_with(" was interrupted; nothing was saved") => {
-            Some("It was stopped before it finished. Nothing was saved.")
+            Key::FeedbackGenerationNothingSaved
         }
-        _ => None,
+        _ => match crate::jobs::stored_error(stored) {
+            Some(Error::Inference(_) | Error::Schema(_) | Error::Decode(_)) => {
+                Key::FeedbackGenerationAiUnusable
+            }
+            Some(error) => return crate::jobs::core_user_text_in(locale, &error),
+            None => Key::FeedbackGenerationUnknown,
+        },
     };
-    if let Some(words) = queue_words {
-        return words.to_owned();
-    }
-    match crate::jobs::stored_error(stored) {
-        Some(Error::Inference(_) | Error::Schema(_) | Error::Decode(_)) => AI_UNUSABLE.to_owned(),
-        Some(error) => crate::jobs::core_user_text(&error),
-        None => SOMETHING_WRONG.to_owned(),
-    }
+    i18n::t_in(locale, key).to_owned()
 }
 
 pub(crate) fn generation_recovery(cause: &str, kind: ActivityKind) -> &str {
     match (cause, kind) {
         (broscribe_core::publication::TRANSCRIPT_CHANGED, ActivityKind::Template) => {
-            "The transcript changed. Run the template again."
+            i18n::t_in(Locale::EnUs, Key::FeedbackGenerationTemplateChanged)
         }
         (broscribe_core::publication::TRANSCRIPT_CHANGED, ActivityKind::Translation) => {
             broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED
@@ -223,15 +246,30 @@ pub fn finished_outcome(
     created: Option<DateTime<FixedOffset>>,
     failure: Option<String>,
 ) -> Outcome {
+    finished_outcome_in(Locale::EnUs, target, baseline, created, failure)
+}
+
+pub(crate) fn finished_outcome_in(
+    locale: Locale,
+    target: &GenerationTarget,
+    baseline: Option<DateTime<FixedOffset>>,
+    created: Option<DateTime<FixedOffset>>,
+    failure: Option<String>,
+) -> Outcome {
     match created {
         Some(created) if Some(created) != baseline => Outcome::Ready,
-        _ => Outcome::Failed(failure.unwrap_or_else(|| {
-            let what = match target {
-                GenerationTarget::Summary => "a new summary".to_owned(),
-                GenerationTarget::Template { name, .. } => format!("a new {name} result"),
-            };
-            format!("it finished without {what}; check the provider and try again")
-        })),
+        _ => Outcome::Failed(failure.unwrap_or_else(|| missing_result_in(locale, target))),
+    }
+}
+
+pub(crate) fn missing_result_in(locale: Locale, target: &GenerationTarget) -> String {
+    match target {
+        GenerationTarget::Summary => {
+            i18n::t_in(locale, Key::FeedbackGenerationNoSummary).to_owned()
+        }
+        GenerationTarget::Template { name, .. } => {
+            i18n::fmt_in(locale, Key::FeedbackGenerationNoResult, &[("name", name)])
+        }
     }
 }
 
@@ -268,39 +306,76 @@ pub fn notification(
     outcome: &Outcome,
     show_title: bool,
 ) -> NotificationRequest {
+    let translated;
+    let outcome = match outcome {
+        Outcome::Failed(cause) => {
+            translated =
+                Outcome::Failed(generation_recovery(cause, watched.target.kind()).to_owned());
+            &translated
+        }
+        Outcome::Ready => outcome,
+    };
+    notification_in(Locale::EnUs, watched, title, outcome, show_title)
+}
+
+/// The watcher supplies a sanitized cause in the current locale. Never
+/// interpolate the raw queue message or the hidden meeting title.
+pub(crate) fn notification_in(
+    locale: Locale,
+    watched: &WatchedJob,
+    title: Option<&str>,
+    outcome: &Outcome,
+    show_title: bool,
+) -> NotificationRequest {
     let meeting = title
         .map(str::trim)
         .filter(|t| show_title && !t.is_empty())
-        .unwrap_or("Untitled meeting");
+        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting));
     let cause = |message: &str| match crate::jobs::sentence(message) {
-        cause if cause.is_empty() => "Open the meeting to try again.".to_owned(),
+        cause if cause.is_empty() => {
+            i18n::t_in(locale, Key::FeedbackGenerationNotifyRetry).to_owned()
+        }
         cause => cause,
     };
     let (mac_title, title, body) = match (&watched.target, outcome) {
         (GenerationTarget::Summary, Outcome::Ready) => (
-            "Summary Ready",
-            "Summary ready",
-            format!("The summary, decisions and action items for “{meeting}” are ready."),
+            Key::FeedbackGenerationNotifySummaryReadyMac,
+            Key::FeedbackGenerationNotifySummaryReady,
+            i18n::fmt_in(
+                locale,
+                Key::FeedbackGenerationNotifySummaryReadyBody,
+                &[("meeting", meeting)],
+            ),
         ),
         (GenerationTarget::Summary, Outcome::Failed(message)) => (
-            "Summary Not Generated",
-            "Summary not generated",
-            format!(
-                "BroScribe couldn't generate the summary for “{meeting}”. {}",
-                cause(message)
+            Key::FeedbackGenerationNotifySummaryFailedMac,
+            Key::FeedbackGenerationNotifySummaryFailed,
+            i18n::fmt_in(
+                locale,
+                Key::FeedbackGenerationNotifySummaryFailedBody,
+                &[("meeting", meeting), ("cause", &cause(message))],
             ),
         ),
         (GenerationTarget::Template { name, .. }, Outcome::Ready) => (
-            "Template Result Ready",
-            "Template result ready",
-            format!("The “{name}” result for “{meeting}” is ready."),
+            Key::FeedbackGenerationNotifyTemplateReadyMac,
+            Key::FeedbackGenerationNotifyTemplateReady,
+            i18n::fmt_in(
+                locale,
+                Key::FeedbackGenerationNotifyTemplateReadyBody,
+                &[("name", name), ("meeting", meeting)],
+            ),
         ),
         (GenerationTarget::Template { name, .. }, Outcome::Failed(message)) => (
-            "Template Result Not Generated",
-            "Template result not generated",
-            format!(
-                "BroScribe couldn't run “{name}” for “{meeting}”. {}",
-                cause(generation_recovery(message, ActivityKind::Template))
+            Key::FeedbackGenerationNotifyTemplateFailedMac,
+            Key::FeedbackGenerationNotifyTemplateFailed,
+            i18n::fmt_in(
+                locale,
+                Key::FeedbackGenerationNotifyTemplateFailedBody,
+                &[
+                    ("name", name),
+                    ("meeting", meeting),
+                    ("cause", &cause(message)),
+                ],
             ),
         ),
     };
@@ -312,7 +387,10 @@ pub fn notification(
     };
     NotificationRequest {
         id,
-        title: broscribe_platform_native::NativePlatform::notification_title(mac_title, title),
+        title: broscribe_platform_native::NativePlatform::notification_title(
+            i18n::t_in(locale, mac_title),
+            i18n::t_in(locale, title),
+        ),
         body,
         actions: Vec::new(),
         meeting_id: Some(watched.meeting_id.to_string()),
@@ -860,6 +938,59 @@ mod tests {
 #[cfg(test)]
 mod stored_error_tests {
     use super::*;
+
+    #[test]
+    fn localized_generation_notices_hide_private_causes_and_titles() {
+        let watched = WatchedJob {
+            generation_run: None,
+            meeting_id: MeetingId::parse("m-000001").unwrap(),
+            target: GenerationTarget::Template {
+                id: "synthetic".into(),
+                name: "Synthetic {meeting}".into(),
+            },
+            baseline: None,
+            failures_before: 0,
+        };
+        let raw = "inference error: /private/synthetic-reply (inference)";
+        let id = notification(&watched, None, &Outcome::Ready, false).id;
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            for (cause, key) in [
+                (
+                    generation_recovery_in(locale, raw, watched.target.kind()),
+                    Key::FeedbackGenerationAiUnusable,
+                ),
+                (
+                    generation_cause_in(locale, "unrecognized /private/synthetic-reply"),
+                    Key::FeedbackGenerationUnknown,
+                ),
+                (String::new(), Key::FeedbackGenerationNotifyRetry),
+            ] {
+                let notice = notification_in(
+                    locale,
+                    &watched,
+                    Some("Private meeting"),
+                    &Outcome::Failed(cause),
+                    false,
+                );
+                assert_eq!(notice.id, id);
+                assert!(
+                    notice
+                        .body
+                        .contains(i18n::t_in(locale, Key::CommonUntitledMeeting))
+                );
+                assert!(notice.body.contains("Synthetic {meeting}"));
+                assert!(notice.body.ends_with(i18n::t_in(locale, key)));
+                for hidden in [
+                    "Private meeting",
+                    "synthetic-reply",
+                    "/private",
+                    "inference",
+                ] {
+                    assert!(!notice.body.contains(hidden));
+                }
+            }
+        }
+    }
 
     #[test]
     fn stored_errors_are_said_in_words() {

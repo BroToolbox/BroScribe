@@ -27,6 +27,7 @@
 //! Cooperative commands ([`CliRunner::run_blocking_cooperative`]) are
 //! never killed: closing their stdin asks them to stop.
 
+use crate::i18n::{self, Key, Locale};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write as _};
@@ -1374,33 +1375,26 @@ impl CliError {
     /// Why the command failed, as one plain sentence without the code: the
     /// {Cause} of "Couldn't <do X>. <Cause>. <Next step>." (WRT-04).
     ///
-    /// - The child itself failing (an error the app made) says so: "couldn't
-    ///   start", "stopped unexpectedly".
-    /// - The CLI's own `io` is a file in words (its message names the path);
-    ///   its `schema`, `decode`, `internal`, `lease_lost` and `inference`
-    ///   get fixed sentences too ([`answered_cause`]), as [`core_user_text`]
-    ///   gives them.
-    /// - Any other refusal keeps the CLI's words ([`refusal_text`]):
-    ///   capitalised, without the "invalid input: " prefix and without any
-    ///   absolute path.
-    ///
-    /// Empty when nothing is known: the caller leaves the cause out.
+    /// Keep diagnostic formatting independent of the current UI language.
     pub fn user_text(&self) -> String {
-        match (self.code.as_str(), self.from_cli) {
-            ("spawn", false) => "BroScribe's command-line tool couldn't start.".to_owned(),
+        self.user_text_in(Locale::EnUs)
+    }
+
+    pub fn user_text_in(&self, locale: Locale) -> String {
+        let key = match (self.code.as_str(), self.from_cli) {
+            ("spawn", false) => Key::FeedbackCauseToolFailed,
             ("io" | "exit" | "bad_output" | "output_too_large", false) => {
-                "BroScribe's command-line tool stopped unexpectedly.".to_owned()
+                Key::FeedbackCauseToolStopped
             }
-            ("cancelled", _) => "It was cancelled.".to_owned(),
-            ("not_found", _) => "It no longer exists.".to_owned(),
-            ("busy" | "job_running" | "library_busy", _) => {
-                "BroScribe is still working on it.".to_owned()
-            }
-            ("internal", _) if self.message.trim().is_empty() => String::new(),
-            (code, _) => {
-                answered_cause(code).map_or_else(|| refusal_text(&self.message), str::to_owned)
-            }
-        }
+            ("internal", _) if self.message.trim().is_empty() => return String::new(),
+            (code, _) => return answer_in(locale, code, &self.message),
+        };
+        i18n::t_in(locale, key).to_owned()
+    }
+
+    pub(crate) fn provider_approval_changed(&self) -> bool {
+        self.code == "consent_required"
+            && known_refusal(&self.message) == Some(Key::FeedbackCauseProviderChanged)
     }
 
     /// A library error met around a command (reading what it answered),
@@ -1414,43 +1408,107 @@ impl CliError {
     /// `io` there is the download (an HTTP error, a checksum mismatch, a
     /// full disk), so it says "The download didn't finish.".
     pub fn download_text(&self) -> String {
+        self.download_text_in(Locale::EnUs)
+    }
+
+    pub fn download_text_in(&self, locale: Locale) -> String {
         if self.from_cli && self.code == "io" {
-            "The download didn't finish.".to_owned()
+            i18n::t_in(locale, Key::FeedbackCauseDownload).to_owned()
         } else {
-            self.user_text()
+            self.user_text_in(locale)
         }
     }
 }
 
-/// The CLI's or the library's own file failure, in words (never the path).
-const FILE_FAILED: &str = "BroScribe couldn't read or write a file.";
-/// Damaged or unreadable library data (`schema`, `decode`), never its path.
-const DATA_UNREADABLE: &str = "BroScribe couldn't read its library data.";
-/// Another BroScribe process took over the work (`lease_lost`).
-const LEASE_LOST: &str = "Another BroScribe process took over this work.";
-/// A model run failed (`inference`).
-const INFERENCE_FAILED: &str = "A model on this computer couldn't finish.";
-/// Something went wrong inside BroScribe (`internal`).
-const INTERNAL: &str = "Something went wrong inside BroScribe.";
-/// `config.toml` can't be read: its parser's words quote the file's lines,
-/// and its path names the user's data folder.
+/// Config parsing errors can quote entire lines from the settings file.
 pub(crate) const SETTINGS_FILE_UNREADABLE: &str =
     "BroScribe's settings file can't be read. Fix or remove it, then try again.";
 
-/// The fixed sentence of an answer whose message can name a path or hold
-/// the system's words (`io`, `schema`, `decode`, `lease_lost`, `inference`,
-/// `internal`), whoever answered it: the CLI ([`CliError::user_text`]) or
-/// the recording agent ([`crate::daemon::agent_error_text`]). `None` for a
-/// code whose message is a refusal in words ([`refusal_text`]).
-pub fn answered_cause(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "io" => FILE_FAILED,
-        "schema" | "decode" => DATA_UNREADABLE,
-        "lease_lost" => LEASE_LOST,
-        "inference" => INFERENCE_FAILED,
-        "internal" => INTERNAL,
+/// These replies can contain file paths, system errors or internal details.
+/// The agent and CLI share this classification, including for English.
+pub fn answered_cause_in(locale: Locale, code: &str) -> Option<&'static str> {
+    let key = match code {
+        "io" => Key::FeedbackCauseFile,
+        "schema" | "decode" => Key::FeedbackCauseLibrary,
+        "lease_lost" => Key::FeedbackCauseLease,
+        "inference" => Key::FeedbackCauseInference,
+        "internal" => Key::FeedbackCauseInternal,
+        _ => return None,
+    };
+    Some(i18n::t_in(locale, key))
+}
+
+pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
+    if let Some(cause) = answered_cause_in(locale, code) {
+        return cause.to_owned();
+    }
+    let key = match code {
+        "cancelled" => Key::FeedbackCauseCanceled,
+        "not_found" => Key::FeedbackCauseMissing,
+        "busy" | "job_running" | "library_busy" => Key::FeedbackCauseBusy,
+        "already_exists" => Key::FeedbackCauseExists,
+        "model_missing" => Key::FeedbackCauseModelMissing,
+        "daemon_unavailable" => Key::AgentStatusStopped,
+        "consent_required" => {
+            if locale == Locale::EnUs && !message.is_empty() {
+                return refusal_text(message);
+            }
+            known_refusal(message).unwrap_or(Key::FeedbackCauseConsent)
+        }
+        "reauth_required" => Key::FeedbackCauseReauth,
+        "not_configured" => Key::FeedbackCauseUnconfigured,
+        "mcp_disabled" => Key::FeedbackCauseMcp,
+        "unsupported" => Key::FeedbackCauseUnsupported,
+        "invalid_manifest" => Key::FeedbackCauseManifest,
+        "account_exists" => Key::FeedbackCauseAccount,
+        "model_cache_has_other_files" if locale != Locale::EnUs => Key::FeedbackCauseCacheBusy,
+        _ => return refusal_text_in(locale, message),
+    };
+    i18n::t_in(locale, key).to_owned()
+}
+
+// The importer reports this as invalid_input. A test checks the wire value
+// against the pipeline without linking it into the shipping UI.
+const LIBRARY_SOURCE_REFUSED: &str = "it is inside the library folder, in a folder the \
+     library manages; move it out of the library folder before importing it";
+
+fn known_refusal(message: &str) -> Option<Key> {
+    use broscribe_core::publication;
+    let message = message.trim();
+    let message = message
+        .strip_prefix("invalid input: ")
+        .or_else(|| message.strip_prefix("consent required: "))
+        .unwrap_or(message)
+        .trim();
+    Some(match message {
+        publication::PROVIDER_APPROVAL_CHANGED | publication::TEMPLATE_PROVIDER_CHANGED => {
+            Key::FeedbackCauseProviderChanged
+        }
+        publication::SEARCH_APPROVAL_CHANGED => Key::FeedbackCauseSearchChanged,
+        publication::TRANSCRIPT_CHANGED => Key::FeedbackCauseTranscriptChanged,
+        publication::TRANSLATION_TRANSCRIPT_CHANGED => Key::FeedbackCauseTranslationChanged,
+        LIBRARY_SOURCE_REFUSED => Key::FeedbackCauseLibrarySource,
+        SETTINGS_FILE_UNREADABLE => Key::FeedbackCauseSettings,
+        _ if leading_path(message)
+            .is_some_and(|(file, _)| file == broscribe_core::config::CONFIG_FILE) =>
+        {
+            Key::FeedbackCauseSettings
+        }
         _ => return None,
     })
+}
+
+/// Unknown English advice remains available in the original error for
+/// diagnostics. Never interpolate a free-form refusal into translated copy.
+pub fn refusal_text_in(locale: Locale, message: &str) -> String {
+    if locale == Locale::EnUs || message.trim().is_empty() {
+        return refusal_text(message);
+    }
+    i18n::t_in(
+        locale,
+        known_refusal(message).unwrap_or(Key::FeedbackCauseRefusal),
+    )
+    .to_owned()
 }
 
 /// A refusal's own words as the {Cause} (an `invalid_input`, a service
@@ -1602,13 +1660,13 @@ pub fn stored_error(stored: &str) -> Option<Error> {
 }
 
 /// A playback-cache job's stored error, which can contain the recording path.
-pub(crate) fn playback_cache_failure(stored: Option<&str>) -> String {
+pub(crate) fn playback_cache_failure_in(locale: Locale, stored: Option<&str>) -> String {
     if matches!(stored, Some("worker crashed")) {
-        return "The background worker stopped unexpectedly.".into();
+        return i18n::t_in(locale, Key::FeedbackCauseWorker).to_owned();
     }
     stored.and_then(stored_error).map_or_else(
-        || "The preparation job failed.".into(),
-        |e| core_user_text(&e),
+        || i18n::t_in(locale, Key::FeedbackCausePrepare).to_owned(),
+        |e| core_user_text_in(locale, &e),
     )
 }
 
@@ -1628,62 +1686,57 @@ impl std::fmt::Display for CliError {
 /// [`refusal_text`]: the advice stays, an absolute path never does (an
 /// unreadable `config.toml` is a fixed sentence).
 pub fn core_user_text(error: &Error) -> String {
+    core_user_text_in(Locale::EnUs, error)
+}
+
+pub fn core_user_text_in(locale: Locale, error: &Error) -> String {
     match error {
-        Error::NotFound(_) => "It no longer exists.".to_owned(),
-        Error::LibraryBusy(_) => "BroScribe is still working on it.".to_owned(),
-        Error::InvalidInput(message) => refusal_text(message),
-        // The library names a meeting folder that is already there by its
-        // path: said in words.
-        Error::AlreadyExists(_) => "It already exists.".to_owned(),
-        Error::Service { message, .. } => refusal_text(message),
+        Error::Io { source, .. } => io_user_text_in(locale, source),
         Error::IdentityRepairPreviewChanged { .. } => {
-            "Someone's voice samples changed or are unavailable since the preview.".to_owned()
+            i18n::t_in(locale, Key::FeedbackCauseVoiceChanged).to_owned()
         }
-        Error::Io { source, .. } => io_user_text(source),
-        Error::Schema(_) | Error::Decode(_) => DATA_UNREADABLE.to_owned(),
-        Error::LeaseLost(_) => LEASE_LOST.to_owned(),
-        Error::Inference(_) => INFERENCE_FAILED.to_owned(),
-        Error::Internal(_) => INTERNAL.to_owned(),
-        Error::ModelMissing(_) => "A model it needs isn't installed.".to_owned(),
-        Error::DaemonUnavailable(_) => "BroScribe Agent isn't running.".to_owned(),
-        Error::ConsentRequired(message)
-            if matches!(
-                message.as_str(),
-                broscribe_core::publication::PROVIDER_APPROVAL_CHANGED
-                    | broscribe_core::publication::SEARCH_APPROVAL_CHANGED
-            ) =>
-        {
-            message.clone()
+        Error::InvalidInput(message) | Error::Service { message, .. } => {
+            refusal_text_in(locale, message)
         }
-        Error::ConsentRequired(_) => "The provider isn't turned on.".to_owned(),
-        Error::ReauthRequired(_) => "You need to sign in again.".to_owned(),
-        Error::NotConfigured(_) => "It isn't set up yet.".to_owned(),
-        Error::McpDisabled(_) => "MCP is turned off in BroScribe.".to_owned(),
-        Error::Unsupported(_) => "This isn't supported here.".to_owned(),
-        Error::InvalidManifest(_) => "The import manifest couldn't be read.".to_owned(),
-        Error::AccountExists { .. } => "That account is already connected.".to_owned(),
+        Error::ConsentRequired(message) => {
+            let key = match known_refusal(message) {
+                Some(
+                    key @ (Key::FeedbackCauseProviderChanged | Key::FeedbackCauseSearchChanged),
+                ) => key,
+                _ => Key::FeedbackCauseConsent,
+            };
+            i18n::t_in(locale, key).to_owned()
+        }
+        _ => answer_in(locale, error.code(), ""),
     }
 }
 
-/// [`core_user_text`] for a meeting's own files: damaged data reads "this
-/// meeting's data", never the path of its folder.
-pub fn meeting_user_text(error: &Error) -> String {
+/// Damaged meeting data is distinct from a damaged library.
+pub fn meeting_user_text_in(locale: Locale, error: &Error) -> String {
     match error {
         Error::Schema(_) | Error::Decode(_) => {
-            "BroScribe couldn't read this meeting's data.".to_owned()
+            i18n::t_in(locale, Key::FeedbackCauseMeeting).to_owned()
         }
-        _ => core_user_text(error),
+        _ => core_user_text_in(locale, error),
     }
 }
 
-/// Why a file operation of BroScribe's own failed, in words: never the path
-/// or the system's error number (they stay in the log).
+pub fn meeting_user_text(error: &Error) -> String {
+    meeting_user_text_in(Locale::EnUs, error)
+}
+
+/// Hide the path and system error number even for local file failures.
+pub fn io_user_text_in(locale: Locale, error: &std::io::Error) -> String {
+    let key = match error.kind() {
+        std::io::ErrorKind::NotFound => Key::FeedbackCauseMissing,
+        std::io::ErrorKind::PermissionDenied => Key::FeedbackCausePermission,
+        _ => Key::FeedbackCauseFile,
+    };
+    i18n::t_in(locale, key).to_owned()
+}
+
 pub fn io_user_text(error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => "It no longer exists.".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "BroScribe isn't allowed to open it.".to_owned(),
-        _ => "BroScribe couldn't read or write a file.".to_owned(),
-    }
+    io_user_text_in(Locale::EnUs, error)
 }
 
 /// `text` as a sentence of a message: trimmed, without a leading "invalid
@@ -2969,11 +3022,7 @@ mod tests {
                 "the CLI printed more than 64 MiB",
                 tool_stopped,
             ),
-            (
-                "cancelled",
-                "the command was cancelled",
-                "It was cancelled.",
-            ),
+            ("cancelled", "the command was cancelled", "It was canceled."),
             (
                 "not_found",
                 "not found: meeting m-00000a",
@@ -3023,6 +3072,49 @@ mod tests {
                 "{text}"
             );
             assert_eq!(error.to_string(), format!("{message} ({code})"));
+        }
+    }
+
+    #[test]
+    fn translated_causes_preserve_the_origin_and_keep_diagnostics_private() {
+        assert_eq!(
+            LIBRARY_SOURCE_REFUSED,
+            broscribe_pipeline::import::LIBRARY_SOURCE_REFUSED
+        );
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let private = r"C:\Users\Synthetic Name\private.wav: os error 77";
+            let file = CliError::answered("io", private);
+            let tool = CliError::new("io", private);
+            assert_eq!(
+                file.user_text_in(locale),
+                i18n::t_in(locale, Key::FeedbackCauseFile)
+            );
+            assert_eq!(
+                file.download_text_in(locale),
+                i18n::t_in(locale, Key::FeedbackCauseDownload)
+            );
+            assert_eq!(
+                tool.download_text_in(locale),
+                i18n::t_in(locale, Key::FeedbackCauseToolStopped)
+            );
+            let custom = CliError::answered("unknown_service", private);
+            assert_eq!(
+                custom.user_text_in(locale),
+                i18n::t_in(locale, Key::FeedbackCauseRefusal)
+            );
+            assert_eq!(custom.to_string(), format!("{private} (unknown_service)"));
+            for (raw, key) in [
+                (LIBRARY_SOURCE_REFUSED, Key::FeedbackCauseLibrarySource),
+                ("/synthetic/config.toml: secret", Key::FeedbackCauseSettings),
+                (
+                    broscribe_core::publication::PROVIDER_APPROVAL_CHANGED,
+                    Key::FeedbackCauseProviderChanged,
+                ),
+            ] {
+                let error = CliError::answered("invalid_input", format!("invalid input: {raw}"));
+                assert_eq!(error.user_text_in(locale), i18n::t_in(locale, key));
+                assert_ne!(error.user_text_in(locale), error.user_text());
+            }
         }
     }
 

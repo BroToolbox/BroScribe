@@ -865,16 +865,20 @@ impl RecordingPanel {
                         |percent| format!("Transcribing · {percent}"),
                     ),
             ),
-            Retrying { retry_in_s, .. } => (
-                kit::Face::Attention,
-                format!(
-                    "Retrying in {}",
-                    crate::ui::format::seconds(retry_countdown_remaining(
-                        retry_in_s,
-                        self.model(cx).since_state(Instant::now())
-                    ))
-                ),
-            ),
+            Retrying { retry_in_s, .. } => {
+                let remaining = retry_countdown_remaining(
+                    retry_in_s,
+                    self.model(cx).since_state(Instant::now()),
+                );
+                (
+                    kit::Face::Attention,
+                    i18n::fmt_in(
+                        locale,
+                        Key::FeedbackAgentRetryTime,
+                        &[("time", &crate::ui::format::seconds_in(locale, remaining))],
+                    ),
+                )
+            }
             Failed { .. } => (
                 kit::Face::Failed,
                 stopped_summary_in(&entry.state, job_running, capture_active, locale),
@@ -1593,7 +1597,14 @@ impl RecordingPanel {
             )
             .into_any_element(),
             ControlStatus::Failed(text) => {
-                kit::status_line(id, kit::StatusKind::Failed, text.clone(), cx).into_any_element()
+                let text = if key.control == Control::Start
+                    && let Some(refusal) = &self.start_refusal
+                {
+                    refusal.words_in(i18n::locale(cx))
+                } else {
+                    text.clone()
+                };
+                kit::status_line(id, kit::StatusKind::Failed, text, cx).into_any_element()
             }
             ControlStatus::MeetingDeleted {
                 text,
@@ -2867,15 +2878,19 @@ impl RecordingPanel {
                                 value = Some(
                                     timer_line(
                                         "visor-retry-countdown",
-                                        "Retrying in",
-                                        spoken_seconds(remaining),
-                                        crate::ui::format::seconds(remaining),
+                                        i18n::t_in(locale, Key::FeedbackAgentRetryIn),
+                                        crate::ui::format::spoken_seconds_in(locale, remaining),
+                                        crate::ui::format::seconds_in(locale, remaining),
                                     )
                                     .text_role(TextRole::Visor)
                                     .flex_none()
                                     .into_any_element(),
                                 );
-                                (kit::Face::Attention, "Retrying in".into(), false)
+                                (
+                                    kit::Face::Attention,
+                                    i18n::t_in(locale, Key::FeedbackAgentRetryIn).into(),
+                                    false,
+                                )
                             }
                             Failed { .. } => (
                                 kit::Face::Failed,
@@ -3119,13 +3134,16 @@ impl RecordingPanel {
                             "",
                             timer_line(
                                 "visor-retry-countdown",
-                                "Retrying in",
-                                spoken_seconds(remaining),
-                                crate::ui::format::seconds(remaining),
+                                i18n::t_in(locale, Key::FeedbackAgentRetryIn),
+                                crate::ui::format::spoken_seconds_in(locale, remaining),
+                                crate::ui::format::seconds_in(locale, remaining),
                             )
                             .into_any_element(),
                         ));
-                        (kit::Face::Attention, "Retrying in".into())
+                        (
+                            kit::Face::Attention,
+                            i18n::t_in(locale, Key::FeedbackAgentRetryIn).into(),
+                        )
                     }
                     Failed { .. } => (
                         kit::Face::Failed,
@@ -3180,7 +3198,7 @@ impl RecordingPanel {
         let selector = id.to_string();
         Button::new(id)
             .debug_selector(move || selector)
-            .label("Try again")
+            .label(i18n::t(Key::SpeechRetry, cx))
             .map(|button| {
                 kit::primary(
                     button,
@@ -3463,13 +3481,16 @@ impl RecordingPanel {
                     Some(SaveFailure::Automatic { .. }),
                 ) => {
                     let remaining = retry_countdown_remaining(*retry_in_s, since);
-                    let time = crate::ui::format::seconds(remaining);
+                    let time = crate::ui::format::seconds_in(locale, remaining);
                     let words = if *attempts == 0 {
-                        format!("Retrying in {time}")
+                        i18n::fmt_in(locale, Key::FeedbackAgentRetryTime, &[("time", &time)])
                     } else {
-                        format!("Retrying in {time} · attempt {attempts}")
+                        i18n::fmt_in(
+                            locale,
+                            Key::FeedbackAgentRetryAttempt,
+                            &[("time", &time), ("attempts", &attempts.to_string())],
+                        )
                     };
-                    let cause = stopped_cause(error.as_deref()).unwrap_or_default();
                     row = row
                         .child(kit::status_line(
                             SharedString::from(format!(
@@ -3479,22 +3500,27 @@ impl RecordingPanel {
                             if broscribe_core::activity::final_save_recovery(error.as_deref())
                                 .is_some()
                             {
-                                save_failure_text(
+                                save_failure_text_in(
                                     SaveFailure::Automatic {
                                         attempts: *attempts,
                                     },
                                     error.as_deref(),
+                                    locale,
                                 )
                             } else {
-                                failure_text("Couldn't transcribe.", &cause, "")
+                                failure_text(
+                                    i18n::t_in(locale, Key::FeedbackAgentTranscribeFailed),
+                                    &local_stopped_cause_in(locale, error.as_deref()),
+                                    "",
+                                )
                             },
                             cx,
                         ))
                         .child(
                             timer_line(
                                 SharedString::from(format!("retry-countdown-{session}")),
-                                "Retrying in",
-                                spoken_seconds(remaining),
+                                i18n::t_in(locale, Key::FeedbackAgentRetryIn),
+                                crate::ui::format::spoken_seconds_in(locale, remaining),
                                 words,
                             )
                             .text_role(TextRole::Caption),
@@ -3511,11 +3537,17 @@ impl RecordingPanel {
                         .child(text_line(
                             SharedString::from(format!("stopped-cause-{session}")),
                             Role::Label,
-                            failure_text(
-                                "",
-                                &stopped_cause(error.as_deref()).unwrap_or_default(),
-                                "The recording is kept.",
-                            ),
+                            if broscribe_core::activity::final_save_recovery(error.as_deref())
+                                .is_some()
+                            {
+                                save_failure_text_in(SaveFailure::Manual, error.as_deref(), locale)
+                            } else {
+                                failure_text(
+                                    "",
+                                    &local_stopped_cause_in(locale, error.as_deref()),
+                                    i18n::t_in(locale, Key::FeedbackAgentKept),
+                                )
+                            },
                         ));
                 }
                 (
@@ -3533,7 +3565,7 @@ impl RecordingPanel {
                     row = row.child(kit::status_line(
                         id,
                         kit::StatusKind::Failed,
-                        save_failure_text(failure, error.as_deref()),
+                        save_failure_text_in(failure, error.as_deref(), locale),
                         cx,
                     ));
                 }
@@ -3546,7 +3578,7 @@ impl RecordingPanel {
                     row = row.child(kit::status_line(
                         id,
                         kit::StatusKind::Attention,
-                        crate::jobs::refusal_text(reason),
+                        crate::jobs::refusal_text_in(locale, reason),
                         cx,
                     ));
                 }
@@ -3785,7 +3817,7 @@ impl RecordingPanel {
     ) -> Option<Stateful<gpui::Div>> {
         let start =
             AgentStartStatus::unavailable(self.daemon.read(cx), self.agent.read(cx).status())?;
-        let text = start.message()?;
+        let text = start.message_in(i18n::locale(cx))?;
         let kind = if start.is_failure() {
             kit::StatusKind::Failed
         } else if start.is_pending() {
@@ -4280,6 +4312,7 @@ impl Render for RecordingPanel {
                 informational.push(card);
             }
         }
+        let locale = i18n::locale(cx);
         let agent_status = AgentStartStatus::unavailable(daemon, self.agent.read(cx).status());
         let mut agent_attention = Vec::new();
         if let Some(status) = &agent_status {
@@ -4290,7 +4323,7 @@ impl Render for RecordingPanel {
                 .when_some(status.recovery(), |row, action| {
                     row.child(
                         Button::new("start-agent")
-                            .label(action.label(false))
+                            .label(action.label_in(locale, false))
                             .map(|button| kit::primary(button, false, cx))
                             .small()
                             .track_focus(&self.first_control)
@@ -4302,7 +4335,7 @@ impl Render for RecordingPanel {
                 .when(status.copy_details().is_some(), |row| {
                     row.child(
                         Button::new("agent-copy-details")
-                            .label("Copy details")
+                            .label(i18n::t_in(locale, Key::CommonCopyDetails))
                             .small()
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4311,14 +4344,19 @@ impl Render for RecordingPanel {
                             })),
                     )
                 });
-            agent_attention.push(kit::stack()
-                .children(self.agent_start_notice(cx))
-                .when(!connected && active, |row| row.child(text_line(
-                    "agent-capture-disconnected", Role::Label,
-                    "These controls return when BroScribe Agent reconnects. If capture is still running, it continues independently.",
-                )))
-                .child(buttons)
-                .into_any_element());
+            agent_attention.push(
+                kit::stack()
+                    .children(self.agent_start_notice(cx))
+                    .when(!connected && active, |row| {
+                        row.child(text_line(
+                            "agent-capture-disconnected",
+                            Role::Label,
+                            i18n::t_in(locale, Key::FeedbackAgentDisconnected),
+                        ))
+                    })
+                    .child(buttons)
+                    .into_any_element(),
+            );
         }
         if let Some(refusal) = &daemon.menu_start_refusal {
             agent_attention.push(
@@ -4326,7 +4364,7 @@ impl Render for RecordingPanel {
                     .child(kit::status_line(
                         "menu-start-refused",
                         kit::StatusKind::Failed,
-                        refusal.words.clone(),
+                        refusal.words_in(locale),
                         cx,
                     ))
                     .children(kit::start_recovery_button(
@@ -4338,12 +4376,11 @@ impl Render for RecordingPanel {
                     .into_any_element(),
             );
         }
-        if let Some(error) = daemon.error.clone()
+        if let Some(error) = daemon.panel_error_in(locale)
             && !matches!(
                 agent_status,
                 Some(AgentStartStatus::Stopped | AgentStartStatus::Outdated { .. })
             )
-            && (connected || error != "BroScribe Agent isn't running.")
         {
             agent_attention.push(
                 kit::status_line("agent-error", kit::StatusKind::Failed, error, cx)

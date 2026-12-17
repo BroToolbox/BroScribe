@@ -10,7 +10,7 @@ impl SetupAssistant {
             AgentRecovery::Setup | AgentRecovery::Reinstall => Some(StepAction {
                 id: "setup-install-helper",
                 label: if matches!(status, AgentStartStatus::Outdated { .. }) {
-                    "Reinstall"
+                    i18n::t(Key::AgentRecoveryReinstall, cx)
                 } else {
                     "Install and start"
                 },
@@ -27,7 +27,7 @@ impl SetupAssistant {
                 label: if matches!(status, AgentStartStatus::Stopped | AgentStartStatus::Idle) {
                     "Start"
                 } else {
-                    "Try again"
+                    i18n::t(Key::SpeechRetry, cx)
                 },
                 disabled: None,
                 run: |this, cx| {
@@ -74,9 +74,11 @@ impl SetupAssistant {
                     Attention
                 },
                 match status {
-                    AgentStartStatus::Stopped => "Stopped".into(),
-                    AgentStartStatus::NotInstalled => "Not installed".into(),
-                    _ => status.message().unwrap_or_default(),
+                    AgentStartStatus::Stopped => i18n::t(Key::ActivityBadgeStopped, cx).into(),
+                    AgentStartStatus::NotInstalled => {
+                        i18n::t(Key::SettingsRecordingAppNotInstalled, cx).into()
+                    }
+                    _ => status.message_in(i18n::locale(cx)).unwrap_or_default(),
                 },
             ),
         };
@@ -95,7 +97,11 @@ impl SetupAssistant {
             body = body.child(kit::status_line(
                 "setup-helper-install-error",
                 Failed,
-                failure_text("Couldn't install BroScribe Agent.", &sentence(error), ""),
+                failure_text(
+                    i18n::t(Key::FeedbackAgentInstallFailed, cx),
+                    &sentence(error),
+                    "",
+                ),
                 cx,
             ));
         }
@@ -117,7 +123,7 @@ impl SetupAssistant {
                 Some(AgentRecovery::LoginItems) => {
                     body = body.children(self.settings_error_line(
                         "setup-open-login-items",
-                        "Couldn't open system settings. You can open them manually.",
+                        i18n::t(Key::FeedbackAgentSettingsFailed, cx),
                         cx,
                     ));
                 }
@@ -319,9 +325,11 @@ impl SetupAssistant {
         let pinned = self.state.read(cx).config().audio.pinned_mic.as_deref();
         let words = match &self.recording_devices {
             None => "Looking for microphones…".into(),
-            Some(Err(error)) => {
-                failure_text("Couldn't list the microphones.", &sentence(error), "")
-            }
+            Some(Err(error)) => failure_text(
+                i18n::t(Key::FeedbackSettingsListMics, cx),
+                &sentence(error),
+                "",
+            ),
             Some(Ok(devices)) => active_microphone(devices, pinned),
         };
         kit::stack()
@@ -386,7 +394,7 @@ impl SetupAssistant {
                 ))
                 .children(self.settings_error_line(
                     error_id,
-                    "Couldn't open system settings. You can open them manually.",
+                    i18n::t(Key::FeedbackAgentSettingsFailed, cx),
                     cx,
                 )),
         )
@@ -404,16 +412,16 @@ impl SetupAssistant {
         }
         let detail = match pane {
             SettingsPane::Microphone => {
-                microphone_instructions(self.system_settings.host_platform())
+                microphone_instructions(i18n::locale(cx), self.system_settings.host_platform())
             }
-            _ => system_audio_instructions(self.system_settings.host_platform()),
+            _ => system_audio_instructions(i18n::locale(cx), self.system_settings.host_platform()),
         };
         Some(
             row()
                 .child(crate::ui::kit::status_line(
                     format!("setup-{key}-denied"),
                     crate::ui::kit::StatusKind::Attention,
-                    "Denied",
+                    i18n::t(Key::FeedbackAgentDenied, cx),
                     cx,
                 ))
                 .child(muted(format!("setup-{key}-denied-help"), detail, cx))

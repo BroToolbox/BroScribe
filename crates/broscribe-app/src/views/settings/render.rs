@@ -318,14 +318,19 @@ impl SettingsView {
                     cx,
                 ))
             })
-            .when_some(catalog.error().map(str::to_owned), |group, cause| {
-                group.child(kit::retry_line(
-                    "speech-model-list-error",
-                    failure_text("Couldn’t list the models.", &cause, ""),
-                    cx,
-                    |this, _, cx| this.load_models(cx),
-                ))
-            })
+            .when_some(
+                catalog
+                    .error()
+                    .map(|error| error.user_text_in(i18n::locale(cx))),
+                |group, cause| {
+                    group.child(kit::retry_line(
+                        "speech-model-list-error",
+                        failure_text(i18n::t(Key::FeedbackSettingsListModels, cx), &cause, ""),
+                        cx,
+                        |this, _, cx| this.load_models(cx),
+                    ))
+                },
+            )
             .when(catalog.loading() && !catalog.loaded(), |group| {
                 group.child(kit::status_line(
                     "speech-model-list-loading",
@@ -535,7 +540,7 @@ impl SettingsView {
                 group = group.child(kit::status_line(
                     format!("{role}-model-failure-{id}"),
                     StatusKind::Failed,
-                    error.clone(),
+                    error.words_in(i18n::locale(cx)),
                     cx,
                 ));
             }
@@ -571,7 +576,9 @@ impl SettingsView {
         let (error, loading, loaded, doctor_running, doctor, list) = {
             let catalog = self.state.read(cx).model_catalog().read(cx);
             (
-                catalog.error().map(str::to_owned),
+                catalog
+                    .error()
+                    .map(|error| error.user_text_in(i18n::locale(cx))),
                 catalog.loading(),
                 catalog.loaded(),
                 catalog.doctor_running(),
@@ -603,7 +610,7 @@ impl SettingsView {
         if let Some(e) = &error {
             el = el.child(kit::retry_line(
                 "settings-models-error",
-                failure_text("Couldn't list the models.", e, ""),
+                failure_text(i18n::t(Key::FeedbackSettingsListModels, cx), e, ""),
                 cx,
                 |this, _, cx| this.load_models(cx),
             ));
@@ -611,7 +618,7 @@ impl SettingsView {
             el = el.child(kit::status_line(
                 "settings-models-loading",
                 StatusKind::Pending,
-                "Checking models…",
+                i18n::t(Key::SpeechChecking, cx),
                 cx,
             ));
         }
@@ -721,7 +728,10 @@ impl SettingsView {
                 el = el.child(kit::status_line(
                     "settings-models-verified",
                     StatusKind::Failed,
-                    verify_failure(e),
+                    crate::model_catalog::verify_failure_in(
+                        i18n::locale(cx),
+                        &e.user_text_in(i18n::locale(cx)),
+                    ),
                     cx,
                 ))
             }
@@ -1019,10 +1029,13 @@ impl SettingsView {
             })
             .when_some(
                 match pull {
-                    Some(PullState::Failed(e)) => Some((StatusKind::Failed, e.clone())),
-                    Some(PullState::Cancelled) => {
-                        Some((StatusKind::Done, "Download cancelled.".into()))
+                    Some(PullState::Failed(e)) => {
+                        Some((StatusKind::Failed, e.words_in(i18n::locale(cx))))
                     }
+                    Some(PullState::Cancelled) => Some((
+                        StatusKind::Done,
+                        i18n::t(Key::SpeechCancelled, cx).to_owned(),
+                    )),
                     _ => None,
                 },
                 |el, (kind, words)| {
