@@ -340,7 +340,10 @@ fn summary_rows<'a>(rows: &'a [ProviderRow], config: &Config) -> Vec<&'a Provide
 }
 
 fn key_store_note(locale: Locale) -> String {
-    let store = broscribe_platform_native::NativePlatform::host_platform().secret_store_name();
+    let store = i18n::secret_store_name_in(
+        locale,
+        broscribe_platform_native::NativePlatform::host_platform(),
+    );
     i18n::fmt_in(
         locale,
         Key::SettingsProvidersKeyStoreNote,

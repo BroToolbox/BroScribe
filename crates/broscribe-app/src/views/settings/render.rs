@@ -1,6 +1,7 @@
 //! Settings pane and control rendering.
 
 use super::*;
+use crate::i18n::{self, Key};
 
 impl SettingsView {
     // ---- rendering ----
@@ -86,7 +87,7 @@ impl SettingsView {
                 .map(|profile| {
                     (
                         profile.description.clone(),
-                        crate::ui::format::language_display_name(&language),
+                        crate::ui::format::language_display_name_in(i18n::locale(cx), &language),
                     )
                 })
         };
@@ -345,18 +346,26 @@ impl SettingsView {
         model: &ModelRow,
         role: &str,
         language: Option<&str>,
+        locale: i18n::Locale,
     ) -> crate::ui::select::OptionItem {
         let mut details = Vec::new();
         if role == "text_embedding" {
-            details.push("On this computer".to_owned());
+            details.push(i18n::t_in(locale, Key::SpeechModelsLocal).to_owned());
         }
         let languages = &model.languages;
         if languages.iter().any(|language| language == "*") {
-            details.push("Multilingual".into());
+            details.push(i18n::t_in(locale, Key::SpeechModelsMultilingual).into());
         } else if let [language] = languages.as_slice() {
-            details.push(crate::ui::format::language_name(language).to_owned());
+            details.push(crate::ui::format::language_name_in(locale, language));
         } else if !languages.is_empty() {
-            details.push(format!("{} languages", languages.len()));
+            details.push(i18n::fmt_in(
+                locale,
+                Key::SpeechLanguages,
+                &[(
+                    "count",
+                    &crate::ui::format::integer_in(locale, languages.len()),
+                )],
+            ));
         }
         if let Some(language) = language.filter(|_| !languages.is_empty()) {
             let base = language.split('-').next().unwrap_or(language);
@@ -365,14 +374,18 @@ impl SettingsView {
                     || listed.eq_ignore_ascii_case(language)
                     || listed.eq_ignore_ascii_case(base)
             }) {
-                details.push(format!(
-                    "Doesn’t list {}",
-                    crate::ui::format::language_name(language)
+                details.push(i18n::fmt_in(
+                    locale,
+                    Key::SpeechModelsMissingLanguage,
+                    &[(
+                        "language",
+                        &crate::ui::format::language_name_in(locale, language),
+                    )],
                 ));
             }
         }
-        details.push(bytes(model.bytes));
-        details.push(model.state_label().into());
+        details.push(crate::ui::format::bytes_in(locale, model.bytes));
+        details.push(model.state_label(locale).into());
         let mut option = crate::ui::select::OptionItem::new(&model.id, list.model_name(&model.id))
             .detail(Some(details.join(" · ")));
         option.disabled = !model.platform_supported;
@@ -382,11 +395,12 @@ impl SettingsView {
     fn model_picker_fallback(
         catalog: &crate::model_catalog::ModelCatalog,
         active: &str,
+        cx: &App,
     ) -> crate::ui::select::OptionItem {
         let label = if catalog.loading() && !catalog.loaded() {
-            "Loading…"
+            i18n::t(Key::CommonLoading, cx)
         } else if active.is_empty() {
-            "No model selected"
+            i18n::t(Key::SpeechModelsNoneSelected, cx)
         } else {
             active
         };
@@ -414,10 +428,12 @@ impl SettingsView {
             .rows
             .iter()
             .filter(|model| model.roles.iter().any(|name| name == role))
-            .map(|model| Self::local_model_option(catalog.list(), model, role, language))
+            .map(|model| {
+                Self::local_model_option(catalog.list(), model, role, language, i18n::locale(cx))
+            })
             .collect();
         if !options.iter().any(|option| option.value == active) {
-            options.push(Self::model_picker_fallback(catalog, active));
+            options.push(Self::model_picker_fallback(catalog, active, cx));
         }
         let focus = Rc::new(RefCell::new(None));
         let capture = focus.clone();
@@ -620,7 +636,7 @@ impl SettingsView {
                     .mt_2()
                     .child(crate::ui::subheading(
                         SharedString::from(format!("settings-models-role-{role}")),
-                        role_label(&role),
+                        role_label(&role, cx),
                     ));
             if let Some(desc) = speech_models::helper_category_description(&role, cx) {
                 group = group.child(muted(format!("settings-models-role-{role}-desc"), desc, cx));
@@ -691,7 +707,10 @@ impl SettingsView {
                             format!(
                                 "{}: {}",
                                 list.model_name(r["id"].as_str().unwrap_or_default()),
-                                model_state_label(r["state"].as_str().unwrap_or_default())
+                                model_state_label(
+                                    r["state"].as_str().unwrap_or_default(),
+                                    i18n::locale(cx)
+                                )
                             ),
                             cx,
                         ));
@@ -796,18 +815,22 @@ impl SettingsView {
         } else {
             if active {
                 state = state.child(
-                    text_line(format!("{key}-active"), Role::Label, "In use")
-                        .text_role(TextRole::Caption),
+                    text_line(
+                        format!("{key}-active"),
+                        Role::Label,
+                        i18n::t(Key::SpeechModelsInUse, cx),
+                    )
+                    .text_role(TextRole::Caption),
                 );
             }
             let label = if !r.platform_supported {
-                "Unavailable on this computer"
+                i18n::t(Key::SpeechModelsUnavailablePlatform, cx)
             } else if r.is_built_in {
-                "Built in"
+                i18n::t(Key::SpeechModelsBuiltIn, cx)
             } else if r.state == "missing" && r.has_model_files {
-                "Incomplete download"
+                i18n::t(Key::SpeechModelsIncompleteDownload, cx)
             } else {
-                r.state_label()
+                r.state_label(i18n::locale(cx))
             };
             if !(active && r.installed() && r.platform_supported && !r.is_built_in) {
                 state = state.child(muted(format!("{key}-state"), label, cx));
@@ -940,7 +963,7 @@ impl SettingsView {
             .child(state.when(!r.is_built_in, |state| {
                 state.child(muted(
                     format!("model-{role}-{}-size", r.id),
-                    bytes(r.bytes),
+                    crate::ui::format::bytes_in(i18n::locale(cx), r.bytes),
                     cx,
                 ))
             }))
@@ -987,7 +1010,7 @@ impl SettingsView {
                     let languages = r
                         .languages
                         .iter()
-                        .map(|lang| crate::ui::format::language_name(lang))
+                        .map(|lang| crate::ui::format::language_name_in(i18n::locale(cx), lang))
                         .collect::<Vec<_>>()
                         .join(", ");
                     info = info.child(muted(format!("{key}-languages"), languages, cx).w_full());
@@ -1110,7 +1133,10 @@ impl SettingsView {
             el = el.child(text_line(
                 "settings-enrollment-state",
                 Role::Label,
-                format!("{reading} · {}", crate::ui::format::bytes(bytes)),
+                format!(
+                    "{reading} · {}",
+                    crate::ui::format::bytes_in(i18n::locale(cx), bytes)
+                ),
             ));
             el = el.child(
                 Button::new("enrollment-delete")
@@ -1160,7 +1186,15 @@ impl SettingsView {
             .collect();
         let mut options: Vec<_> = local
             .iter()
-            .map(|row| Self::local_model_option(catalog.list(), row, "text_embedding", None))
+            .map(|row| {
+                Self::local_model_option(
+                    catalog.list(),
+                    row,
+                    "text_embedding",
+                    None,
+                    i18n::locale(cx),
+                )
+            })
             .collect();
         let mut active_value = if is_text_embedding_off(active) {
             TEXT_EMBEDDING_OFF.to_owned()
@@ -1193,15 +1227,17 @@ impl SettingsView {
                 remote_active = true;
             }
             options.push(
-                OptionItem::new(value, label).detail(Some("Server · sends transcript text".into())),
+                OptionItem::new(value, label)
+                    .detail(Some(i18n::t(Key::SpeechModelsRemoteSearch, cx).into())),
             );
         }
         options.push(
-            OptionItem::new(TEXT_EMBEDDING_OFF, "Off").detail(Some("Keyword search only".into())),
+            OptionItem::new(TEXT_EMBEDDING_OFF, i18n::t(Key::SpeechModelsSearchOff, cx))
+                .detail(Some(i18n::t(Key::SpeechModelsSearchOffDesc, cx).into())),
         );
         let local_active = local.into_iter().find(|row| row.id == active);
         if !options.iter().any(|option| option.value == active_value) {
-            options.push(Self::model_picker_fallback(catalog, active));
+            options.push(Self::model_picker_fallback(catalog, active, cx));
         }
         let focus = Rc::new(RefCell::new(None));
         let capture = focus.clone();
@@ -1308,12 +1344,29 @@ impl SettingsView {
                         .child(kit::status_line(
                             "search-model-download-needed",
                             StatusKind::Attention,
-                            format!("Search by meaning needs {name} ({}).", bytes(row.bytes)),
+                            i18n::fmt(
+                                Key::SpeechModelsSearchNeeded,
+                                &[
+                                    ("name", &name),
+                                    (
+                                        "size",
+                                        &crate::ui::format::bytes_in(i18n::locale(cx), row.bytes),
+                                    ),
+                                ],
+                                cx,
+                            ),
                             cx,
                         ))
                         .child(
                             Button::new("search-model-download")
-                                .label(if downloading { "Cancel" } else { "Download" })
+                                .label(i18n::t(
+                                    if downloading {
+                                        Key::CommonCancel
+                                    } else {
+                                        Key::CommonDownload
+                                    },
+                                    cx,
+                                ))
                                 .map(|button| {
                                     kit::primary(
                                         button,

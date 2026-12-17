@@ -1302,16 +1302,23 @@ impl RecordingPanel {
             .recording
             .as_ref()
             .map_or(0., |recording| recording.elapsed_s);
-        let name = crate::ui::format::language_name(language);
+        let language = language.to_owned();
         self.submit(
             ControlKey::new(Control::Language, Some(session)),
             call,
             window,
             cx,
-            move |_, result, _, _, _| {
-                ControlStatus::done(format!(
-                    "Language set to {name} from {}.",
-                    spoken_position(result["at_s"].as_f64().unwrap_or(at)),
+            move |_, result, _, _, cx| {
+                let locale = crate::i18n::locale(cx);
+                let name = crate::ui::format::language_name_in(locale, &language);
+                let position = crate::ui::format::spoken_position_in(
+                    locale,
+                    result["at_s"].as_f64().unwrap_or(at),
+                );
+                ControlStatus::done(crate::i18n::fmt_in(
+                    locale,
+                    crate::i18n::Key::RecordLanguageSet,
+                    &[("name", &name), ("position", &position)],
                 ))
             },
         );

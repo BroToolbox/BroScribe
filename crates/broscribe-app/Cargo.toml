@@ -36,6 +36,8 @@ image = { version = "=0.25.10", default-features = false, features = ["png"] }
 # drops unknown inline HTML (catalog D32); MIT.
 markdown = "=1.0.0"
 rand.workspace = true
+# Extend the pinned gpui-component widget translations (already locked, MIT).
+rust-i18n = "=4.2.4"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

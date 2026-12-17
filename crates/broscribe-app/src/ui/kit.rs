@@ -2318,6 +2318,37 @@ pub(crate) fn described_dialog_heading<E: gpui::StatefulInteractiveElement>(
     })
 }
 
+/// Adds the trailing close button to the title of a dismissible dialog.
+/// Turn off the component's built-in close button when using this title.
+pub(crate) fn dialog_title_with_close(heading: impl IntoElement) -> Div {
+    h_flex()
+        .items_start()
+        .gap(CONTROL_GAP)
+        .child(div().min_w_0().flex_1().child(heading))
+        .child(div().flex_none().p(RING_OUTSET).child(DialogCloseButton))
+}
+
+#[derive(gpui::IntoElement)]
+struct DialogCloseButton;
+
+impl RenderOnce for DialogCloseButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state("dialog-close-button", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        Button::new("close")
+            .small()
+            .ghost()
+            .icon(crate::ui::icons::DISMISS)
+            .accessibility_label(crate::i18n::t(crate::i18n::Key::CommonClose, cx))
+            .track_focus(&focus)
+            // Keep the close button after the body and footer in the Tab order.
+            .tab_index(1)
+            .on_click(move |_, window, cx| focus.dispatch_action(&Cancel, window, cx))
+    }
+}
+
 fn cancel_on_secondary_dot(ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) {
     if ev.keystroke.key == "." && ev.keystroke.modifiers.secondary(cx) {
         cx.stop_propagation();

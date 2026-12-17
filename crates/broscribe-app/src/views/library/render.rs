@@ -2,7 +2,9 @@
 
 use super::*;
 
-use crate::ui::format::{length, local_date_time, local_time, spoken_date_time, spoken_length};
+use crate::ui::format::{
+    length_in, local_date_time_in, local_time_in, spoken_date_time_in, spoken_length_in,
+};
 use crate::ui::kit::Button;
 use crate::ui::kit::Checkbox;
 use crate::ui::kit::Input;
@@ -76,7 +78,9 @@ impl LibraryView {
         view: gpui::WeakEntity<Self>,
         id: MeetingId,
         retry_available: Option<bool>,
+        locale: crate::i18n::Locale,
     ) -> kit::MenuItems {
+        use crate::i18n::{self, Key, MenuKey};
         let command = |label, action| {
             let view = view.clone();
             let id = id.clone();
@@ -85,62 +89,75 @@ impl LibraryView {
             })
         };
         use gpui::assets::IconName;
-        let reveal = broscribe_platform_native::NativePlatform::host_platform().reveal_label();
+        let reveal = i18n::reveal_label_in(
+            locale,
+            broscribe_platform_native::NativePlatform::host_platform(),
+        );
         let delete = command(
-            crate::i18n::t_menu_in(
-                crate::i18n::Locale::EnUs,
-                crate::i18n::MenuKey::MenuMeetingDelete,
-                false,
-            ),
+            i18n::t_menu_in(locale, MenuKey::MenuMeetingDelete, false),
             Some(RowCommand::Delete),
         )
         .icon(IconName::Trash)
         .shortcut_for(crate::menu::DeleteMeeting);
-        menu.item(command("Open", None).icon(IconName::ExternalLink))
-            .when_some(retry_available, |menu, available| {
-                menu.item(
-                    command("Try transcribing again…", Some(RowCommand::TranscribeAgain))
-                        .icon(IconName::RefreshCw)
-                        .disabled(!available)
-                        .when(!available, |item| {
-                            item.detail("The recording is unavailable.")
-                        }),
-                )
-            })
-            .item(
+        menu.item(
+            command(i18n::t_in(locale, Key::LibraryRowOpen), None).icon(IconName::ExternalLink),
+        )
+        .when_some(retry_available, |menu, available| {
+            menu.item(
                 command(
-                    crate::i18n::t_in(
-                        crate::i18n::Locale::EnUs,
-                        crate::i18n::Key::MenuMeetingRename,
-                    ),
-                    Some(RowCommand::Rename),
+                    i18n::t_in(locale, Key::LibraryRowRetry),
+                    Some(RowCommand::TranscribeAgain),
                 )
-                .icon(IconName::Pencil)
-                .shortcut_for(crate::menu::RenameMeeting),
+                .icon(IconName::RefreshCw)
+                .disabled(!available)
+                .when(!available, |item| {
+                    item.detail(i18n::t_in(locale, Key::LibraryRowMissing))
+                }),
             )
-            .item(command("Export…", Some(RowCommand::Export)).icon(IconName::Download))
-            .item(command("Add tag…", Some(RowCommand::AddTag)).icon(IconName::Tag))
-            .item(
-                kit::MenuItem::new(reveal)
-                    .icon(IconName::Folder)
-                    .on_click(move |_, cx| {
-                        if let Some(view) = view.upgrade() {
-                            let library = view.read(cx).state.read(cx).library().clone();
-                            let id = id.clone();
-                            let task = cx
-                                .background_executor()
-                                .spawn(async move { library.meeting_dir(&id) });
-                            cx.spawn(async move |cx| {
-                                if let Ok(path) = task.await {
-                                    cx.update(|cx| cx.reveal_path(&path));
-                                }
-                            })
-                            .detach();
-                        }
-                    }),
+        })
+        .item(
+            command(
+                i18n::t_in(locale, Key::MenuMeetingRename),
+                Some(RowCommand::Rename),
             )
-            .separator()
-            .item(delete)
+            .icon(IconName::Pencil)
+            .shortcut_for(crate::menu::RenameMeeting),
+        )
+        .item(
+            command(
+                i18n::t_in(locale, Key::ImportExport),
+                Some(RowCommand::Export),
+            )
+            .icon(IconName::Download),
+        )
+        .item(
+            command(
+                i18n::t_in(locale, Key::LibraryRowAddTag),
+                Some(RowCommand::AddTag),
+            )
+            .icon(IconName::Tag),
+        )
+        .item(
+            kit::MenuItem::new(reveal)
+                .icon(IconName::Folder)
+                .on_click(move |_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        let library = view.read(cx).state.read(cx).library().clone();
+                        let id = id.clone();
+                        let task = cx
+                            .background_executor()
+                            .spawn(async move { library.meeting_dir(&id) });
+                        cx.spawn(async move |cx| {
+                            if let Ok(path) = task.await {
+                                cx.update(|cx| cx.reveal_path(&path));
+                            }
+                        })
+                        .detach();
+                    }
+                }),
+        )
+        .separator()
+        .item(delete)
     }
 
     // ---- rendering ----
@@ -221,14 +238,17 @@ impl LibraryView {
             .w_full()
             .max_w(rems(18.))
             .when(disabled, |el| {
-                el.tooltip(kit::title_tooltip("No meetings to search yet"))
+                el.tooltip(kit::title_tooltip(i18n::t(
+                    Key::LibraryListSearchDisabled,
+                    cx,
+                )))
             })
             .capture_key_down(cx.listener(Self::on_search_key))
             .child(
                 Input::new(&self.search_input)
                     .disabled(disabled)
                     .prefix(crate::ui::icons::icon(crate::ui::icons::SEARCH))
-                    .aria_label("Search within filters")
+                    .aria_label(i18n::t(Key::LibraryListSearch, cx))
                     .cleanable(true),
             )
     }
@@ -236,20 +256,31 @@ impl LibraryView {
     fn filters_button(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let library = cx.weak_entity();
         let active = self.filter_values(cx).into_iter().flatten().count();
+        let locale = i18n::locale(cx);
+        let active_count = integer_in(locale, active);
+        let args = &[("count", active_count.as_str())];
         let focus_first = std::mem::take(&mut self.focus_first_filter);
         gpui::component::popover::Popover::new("library-filters-popover")
             .trigger(
                 Button::new("library-open-filters")
                     .debug_selector(|| "library-open-filters".into())
                     .label(if active == 0 {
-                        "Filters".into()
+                        i18n::t_in(locale, Key::LibraryListFilters).into()
                     } else {
-                        format!("Filters · {active}")
+                        i18n::fmt_in(locale, Key::LibraryListFiltersActive, args)
                     })
                     .when(active > 0, |button| {
                         button
-                            .accessibility_label(format!("Filters, {active} active"))
-                            .tooltip(format!("{active} active filters"))
+                            .accessibility_label(i18n::fmt_in(
+                                locale,
+                                Key::LibraryListFiltersAria,
+                                args,
+                            ))
+                            .tooltip(i18n::plural_in(
+                                locale,
+                                PluralKey::LibraryListActiveFilterCount,
+                                active as u64,
+                            ))
                     })
                     .icon(gpui::assets::IconName::ListFilter)
                     .dropdown_caret(true)
@@ -456,10 +487,10 @@ impl LibraryView {
             .child(
                 Picker::new(
                     "filter-sort",
-                    "Sort",
+                    i18n::t(Key::LibraryListSort, cx),
                     vec![
-                        OptionItem::new("newest", "Newest first"),
-                        OptionItem::new("oldest", "Oldest first"),
+                        OptionItem::new("newest", i18n::t(Key::LibraryListNewestFirst, cx)),
+                        OptionItem::new("oldest", i18n::t(Key::LibraryListOldestFirst, cx)),
                     ],
                     match self.filters.order {
                         MeetingOrder::Newest => "newest",
@@ -1049,7 +1080,11 @@ impl LibraryView {
                             div()
                                 .text_role(TextRole::Caption)
                                 .text_color(cx.theme().muted_foreground)
-                                .child(count(group_size as u64, "meeting", "meetings")),
+                                .child(i18n::plural(
+                                    PluralKey::LibraryListMeetingCount,
+                                    group_size as u64,
+                                    cx,
+                                )),
                         )
                     })
                     .into_any_element()
@@ -1074,31 +1109,39 @@ impl LibraryView {
         let compact = compact_rows(window);
         let selected = self.selected == Some(row);
         let focused = self.focus.contains_focused(window, cx);
-        let title = broscribe_ipc::recording_words::meeting_title(hit.title.as_deref());
+        let locale = i18n::locale(cx);
+        let title = meeting_title(hit.title.as_deref(), locale);
         let age = (Local::now().date_naive() - hit.started_at.with_timezone(&Local).date_naive())
             .num_days();
-        let time = if !searching && (0..=1).contains(&age) {
-            local_time(&hit.started_at)
+        let time_only = !searching && (0..=1).contains(&age);
+        let time = if time_only {
+            local_time_in(locale, &hit.started_at)
         } else {
-            local_date_time(&hit.started_at)
+            local_date_time_in(locale, &hit.started_at)
         };
         let people_count = hit.row.people_count.max(hit.participant_count);
-        let people = (people_count > 0).then(|| count(people_count.into(), "person", "people"));
+        let people = (people_count > 0).then(|| {
+            i18n::plural_in(
+                locale,
+                PluralKey::LibraryListPeopleCount,
+                people_count.into(),
+            )
+        });
         let person = search
             .query()
             .person
             .as_deref()
             .map(|id| self.choices.person_name(id))
             .or_else(|| hit.matched_person.clone())
-            .map(|name| format!("with {name}"));
+            .map(|name| i18n::fmt_in(locale, Key::LibraryListWithPerson, &[("name", &name)]));
         let source = match hit.source {
-            Source::Import => "Imported file".to_owned(),
-            Source::Recording => hit
-                .app
-                .as_deref()
-                .map_or_else(|| "Recorded".to_owned(), |app| self.choices.app_name(app)),
+            Source::Import => i18n::t_in(locale, Key::LibraryListSourceImport).to_owned(),
+            Source::Recording => hit.app.as_deref().map_or_else(
+                || i18n::t_in(locale, Key::MeetingRecorded).to_owned(),
+                |app| self.choices.app_name(app),
+            ),
         };
-        let duration = length(hit.duration_s);
+        let duration = length_in(locale, hit.duration_s);
         let facts: Vec<_> = [
             Some(time.as_str()),
             Some(duration.as_str()),
@@ -1109,7 +1152,7 @@ impl LibraryView {
         .into_iter()
         .flatten()
         .collect();
-        let flag = row_flag(hit);
+        let flag = row_flag(hit, locale);
         let avatars: Vec<_> = hit
             .row
             .participants
@@ -1149,11 +1192,9 @@ impl LibraryView {
                 )
             })
             .or_else(|| metadata_label.clone());
-        let mut label = format!(
-            "{title}, {}, {}",
-            spoken_date_time(&hit.started_at),
-            spoken_length(hit.duration_s)
-        );
+        let spoken_time = spoken_date_time_in(locale, &hit.started_at);
+        let spoken_duration = spoken_length_in(locale, hit.duration_s);
+        let mut label = format!("{title}, {spoken_time}, {spoken_duration}");
         for fact in [
             person.as_deref(),
             people.as_deref(),
@@ -1168,14 +1209,17 @@ impl LibraryView {
             label.push_str(fact);
         }
         if !avatars.is_empty() {
-            label.push_str(", Participants: ");
-            label.push_str(
-                &avatars
-                    .iter()
-                    .map(|avatar| avatar.accessible_name().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+            let names = avatars
+                .iter()
+                .map(|avatar| avatar.accessible_name(cx).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            label.push_str(", ");
+            label.push_str(&i18n::fmt_in(
+                locale,
+                Key::LibraryListParticipants,
+                &[("names", &names)],
+            ));
         }
 
         let context_id = hit.meeting_id.clone();
@@ -1261,8 +1305,12 @@ impl LibraryView {
                 Button::new(("library-row-more", row))
                     .debug_selector(move || format!("library-row-more-{row}"))
                     .icon(gpui::assets::IconName::Ellipsis)
-                    .accessibility_label(format!("Actions for {title}"))
-                    .tooltip("Meeting actions (Shift-F10)")
+                    .accessibility_label(crate::i18n::fmt(
+                        crate::i18n::Key::LibraryRowActions,
+                        &[("title", title)],
+                        cx,
+                    ))
+                    .tooltip(crate::i18n::t(crate::i18n::Key::LibraryRowTooltip, cx))
                     .small()
                     .ghost()
                     .tab_stop(false)
@@ -1306,16 +1354,24 @@ impl LibraryView {
         let selected = self.selected == Some(row);
         let focused = self.focus.contains_focused(window, cx);
         let app = now.app.as_deref().map(|app| self.choices.app_name(app));
-        let label = [Some(now.title.as_str()), Some(now.phase), app.as_deref()]
+        let locale = i18n::locale(cx);
+        let title = meeting_title(now.title.as_deref(), locale);
+        let (phase, glyph) = match now.status {
+            broscribe_ipc::RecordingStatus::Paused => (
+                i18n::t_in(locale, Key::RecordStatusPaused),
+                crate::ui::icons::icon(crate::ui::icons::PAUSE).into_any_element(),
+            ),
+            broscribe_ipc::RecordingStatus::Recording => (
+                i18n::t_in(locale, Key::RecordStatusRecording),
+                kit::record_dot(false, false, cx).into_any_element(),
+            ),
+        };
+        let label = [Some(title), Some(phase), app.as_deref()]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join(", ");
         let color = kit::row_metadata_colour(selected, cx);
-        let glyph = match now.phase {
-            "Paused" => crate::ui::icons::icon(crate::ui::icons::PAUSE).into_any_element(),
-            _ => kit::record_dot(false, false, cx).into_any_element(),
-        };
         kit::list_row("library-now", selected, focused, cx)
             .role(Role::ListBoxOption)
             .aria_label(label)
@@ -1328,7 +1384,7 @@ impl LibraryView {
             .gap_0p5()
             .px(kit::SPACE_4)
             .child(div().min_w_0().child(kit::row_body(
-                now.title.clone(),
+                title.to_owned(),
                 None::<String>,
                 selected,
                 cx,
@@ -1341,7 +1397,7 @@ impl LibraryView {
                     .text_role(TextRole::Caption)
                     .text_color(color)
                     .child(glyph)
-                    .child(now.phase)
+                    .child(phase)
                     .children(app.map(|name| div().truncate().child(format!("· {name}")))),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1398,7 +1454,7 @@ impl LibraryView {
             .id("library-meetings")
             .debug_selector(|| "library-meetings-viewport".into())
             .role(Role::ListBox)
-            .aria_label("Meetings")
+            .aria_label(i18n::t(Key::NavMeetings, cx))
             .set_size(self.set_size)
             .track_focus(&self.focus.clone().tab_index(0).tab_stop(true))
             .key_context("LibraryList")
@@ -1489,17 +1545,18 @@ fn meeting_height(compact: bool, searching: bool) -> gpui::Rems {
     }
 }
 
-fn row_flag(hit: &MeetingHit) -> Option<(kit::FlagKind, String)> {
+fn row_flag(hit: &MeetingHit, locale: Locale) -> Option<(kit::FlagKind, String)> {
     use kit::FlagKind::{Attention, Failed, Pending};
+    let words = |key| i18n::t_in(locale, key).to_owned();
     match hit.processing_status {
-        ProcessingStatus::Queued => Some((Pending, "Queued".into())),
-        ProcessingStatus::Analyzed => Some((Pending, "Identifying speakers…".into())),
-        ProcessingStatus::Provisional => Some((Pending, "Draft transcript".into())),
-        ProcessingStatus::Failed => Some((Failed, "Couldn't transcribe".into())),
+        ProcessingStatus::Queued => Some((Pending, words(Key::RecordSavingQueued))),
+        ProcessingStatus::Analyzed => Some((Pending, words(Key::MeetingIdentifying))),
+        ProcessingStatus::Provisional => Some((Pending, words(Key::MeetingDraftTranscript))),
+        ProcessingStatus::Failed => Some((Failed, words(Key::RecordSavingCouldntTranscribe))),
         ProcessingStatus::Done => hit.row.unnamed_voice_count.filter(|n| *n > 0).map(|n| {
             (
                 Attention,
-                broscribe_core::ops::speakers_to_check(n as usize),
+                i18n::plural_in(locale, PluralKey::LibraryListSpeakersToCheck, n.into()),
             )
         }),
     }
@@ -1795,6 +1852,7 @@ impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_rows(window, cx);
         self.restore_pending_scroll(cx);
+        let locale = i18n::locale(cx);
         let (
             error,
             transcript_error,
@@ -1874,18 +1932,30 @@ impl Render for LibraryView {
             .set_size
             .saturating_sub(usize::from(self.now.is_some()));
         let summary_words = if filtering && (self.show_loading || displayed_count > 0) {
-            let mut words = summary(displayed_count, loading, more);
+            let mut words = summary_in(displayed_count, loading, more, locale);
             if searching_transcripts && loading != Some(Load::Search) {
-                words.push_str(" · searching transcripts…");
+                words = i18n::fmt_in(
+                    locale,
+                    Key::LibraryListSearchingTranscripts,
+                    &[("summary", &words)],
+                );
             }
             Some(words)
         } else if self.show_loading {
-            Some("Loading meetings…".into())
+            Some(i18n::t_in(locale, Key::LibraryListLoading).into())
         } else if displayed_count > 0 {
             Some(if more {
-                format!("{displayed_count}+ meetings")
+                i18n::fmt_in(
+                    locale,
+                    Key::LibraryListMoreMeetings,
+                    &[("count", &integer_in(locale, displayed_count))],
+                )
             } else {
-                crate::ui::format::count(displayed_count as u64, "meeting", "meetings")
+                i18n::plural_in(
+                    locale,
+                    PluralKey::LibraryListMeetingCount,
+                    displayed_count as u64,
+                )
             })
         } else {
             None
@@ -1911,7 +1981,7 @@ impl Render for LibraryView {
             div()
                 .id("library-list-header")
                 .role(Role::Group)
-                .aria_label("Meeting filters and sort")
+                .aria_label(i18n::t_in(locale, Key::LibraryListControlsAria))
                 .flex()
                 .flex_col()
                 .gap(kit::SPACE_2)
@@ -1939,7 +2009,14 @@ impl Render for LibraryView {
         // window the page scrolls instead of pushing its controls off it.
         kit::scroll_y("library")
             .role(Role::Main)
-            .aria_label(if self.embedded { "Meetings" } else { "Library" })
+            .aria_label(i18n::t_in(
+                locale,
+                if self.embedded {
+                    Key::NavMeetings
+                } else {
+                    Key::LibraryListTitle
+                },
+            ))
             .track_focus(&self.view_focus)
             // A click on blank space keeps focus where it is (the list or
             // a field) instead of moving it to the root; children that take
@@ -1963,7 +2040,10 @@ impl Render for LibraryView {
                 kit::SPACE_4
             })
             .when(!self.embedded, |el| {
-                el.child(title("library-title", "Library"))
+                el.child(title(
+                    "library-title",
+                    i18n::t_in(locale, Key::LibraryListTitle),
+                ))
             })
             .children(toolbar)
             .children(empty_header)
@@ -2080,7 +2160,7 @@ impl Render for LibraryView {
                     text_line(
                         "library-page-loading",
                         Role::Status,
-                        "Loading more meetings…",
+                        i18n::t_in(locale, Key::LibraryListLoadingMore),
                     )
                     .text_role(TextRole::Caption),
                 )

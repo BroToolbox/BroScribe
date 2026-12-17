@@ -2923,6 +2923,7 @@ impl MeetingView {
                 .p_6()
                 .entrance(gpui::component::dialog::DialogEntrance::None)
                 .overlay_closable(false)
+                .close_button(false)
                 .on_ok(|_, _, _| false)
                 .on_cancel(move |_, _, cx| {
                     if cancel.upgrade().is_some_and(|form| form.read(cx).running()) {
@@ -2935,11 +2936,11 @@ impl MeetingView {
                     true
                 })
                 .on_close(move |_, window, cx| opener.focus(window, cx))
-                .title(kit::described_dialog_heading(
+                .title(kit::dialog_title_with_close(kit::described_dialog_heading(
                     crate::ui::heading("export-heading", "Export meeting"),
                     "Export meeting",
                     Some(title.to_string()),
-                ))
+                )))
                 .scroll_body(
                     "export-dialog-body",
                     div()
@@ -6926,7 +6927,12 @@ mod tests {
         let facts = |started_at: &str| {
             let mut m = meeting();
             m.started_at = DateTime::parse_from_rfc3339(started_at).unwrap();
-            header::header_facts(&m, None, &AudioSource::NoRecording)
+            header::header_facts(
+                crate::i18n::Locale::EnUs,
+                &m,
+                None,
+                &AudioSource::NoRecording,
+            )
         };
         let utc = facts("2026-11-14T12:00:00Z");
         assert_eq!(facts("2026-11-14T09:00:00-03:00"), utc);
@@ -6947,7 +6953,12 @@ mod tests {
         // An unfinished meeting says so, visibly and in the label.
         let mut analyzed = meeting();
         analyzed.processing.status = ProcessingStatus::Analyzed;
-        let (text, label) = header::header_facts(&analyzed, None, &AudioSource::NoRecording);
+        let (text, label) = header::header_facts(
+            crate::i18n::Locale::EnUs,
+            &analyzed,
+            None,
+            &AudioSource::NoRecording,
+        );
         assert!(text.ends_with(" · Identifying speakers…"), "{text}");
         assert!(label.ends_with(", Identifying speakers…"), "{label}");
     }

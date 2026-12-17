@@ -719,6 +719,98 @@ fn open_text_dialog(visual: &mut VisualTestContext, lines: usize) {
     draw(visual);
 }
 
+#[gpui::test]
+fn localized_dialog_close_keeps_cancel_and_tab_order(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::i18n::{Locale, apply_locale};
+
+    let (view, visual) = root_window(cx, 480., 360., |_, cx| {
+        cx.new(|cx| {
+            Probe::new(cx, 1, |this, _, cx| {
+                probe_button("probe-opener", "Open", cx)
+                    .track_focus(&this.focus[0])
+                    .into_any_element()
+            })
+        })
+    });
+    let opener = view.read_with(visual, |probe, _| probe.focus[0].clone());
+    let cancel_calls = Rc::new(Cell::new(0));
+    let close_calls = Rc::new(Cell::new(0));
+    let (body, footer) = visual.update(|window, cx| {
+        let body = cx.focus_handle();
+        let footer = cx.focus_handle();
+        opener.focus(window, cx);
+        apply_locale(Locale::FrFr, cx);
+        let (body_focus, footer_focus) = (body.clone(), footer.clone());
+        let (cancel_calls, close_calls) = (cancel_calls.clone(), close_calls.clone());
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (cancel_calls, close_calls) = (cancel_calls.clone(), close_calls.clone());
+            dialog
+                .close_button(false)
+                .entrance(DialogEntrance::None)
+                .title(dialog_title_with_close(dialog_heading(
+                    "probe-title",
+                    "Test dialog",
+                )))
+                .scroll_body(
+                    "probe-body",
+                    Button::new("probe-body-action")
+                        .label("Body")
+                        .track_focus(&body_focus),
+                )
+                .footer(
+                    Button::new("probe-footer")
+                        .label("Footer")
+                        .track_focus(&footer_focus),
+                )
+                .on_cancel(move |_, _, _| cancel_calls.replace(cancel_calls.get() + 1) > 0)
+                .on_close(move |_, _, _| close_calls.set(close_calls.get() + 1))
+        });
+        (body, footer)
+    });
+    draw(visual);
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    let close = tree.find("close");
+    assert_eq!(tree.read(close), ("Button", "Fermer"));
+    assert!(
+        tree.nodes[close]
+            .actions
+            .iter()
+            .any(|action| action == "Click")
+    );
+    visual.update(|window, cx| {
+        apply_locale(Locale::PtBr, cx);
+        body.focus(window, cx);
+        window.focus_next(cx);
+        assert!(footer.is_focused(window));
+        window.focus_next(cx);
+    });
+    draw(visual);
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert_eq!(tree.read(tree.find("close")), ("Button", "Fechar"));
+    assert!(visual.update(|window, _| {
+        gpui::base::test_support::snapshots(window)
+            .iter()
+            .any(|node| node.label() == Some("Fechar") && node.focused() == Some(true))
+    }));
+
+    press(visual, "space");
+    assert_eq!(cancel_calls.get(), 1);
+    assert_eq!(close_calls.get(), 0);
+    visual.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        body.focus(window, cx);
+    });
+    dialog_gate::click(visual, "close", Role::Button);
+    assert_eq!(cancel_calls.get(), 2);
+    assert_eq!(close_calls.get(), 1);
+    visual.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(opener.is_focused(window));
+    });
+}
+
 /// Probe 10: text-only dialog bodies at Largest. A long one is one Tab stop
 /// the keys scroll; a short one adds no stop.
 #[gpui::test]

@@ -60,7 +60,10 @@ pub(super) fn model_language_summary(row: &ModelRow, cx: &App) -> Option<String>
     if row.languages.iter().any(|lang| lang == "*") {
         Some(i18n::t(Key::SpeechManyLanguages, cx).to_owned())
     } else if let [single] = row.languages.as_slice() {
-        Some(crate::ui::format::language_name(single).to_owned())
+        Some(crate::ui::format::language_name_in(
+            i18n::locale(cx),
+            single,
+        ))
     } else if !row.languages.is_empty() {
         Some(i18n::fmt(
             Key::SpeechLanguages,
@@ -633,9 +636,10 @@ impl SettingsView {
             .map(|tag| tag.to_ascii_uppercase())
             .collect::<Vec<_>>()
             .join(" · ");
+        let locale = i18n::locale(cx);
         let spoken_names = langs
             .iter()
-            .map(|tag| crate::ui::format::language_display_name(tag))
+            .map(|tag| crate::ui::format::language_display_name_in(locale, tag))
             .collect::<Vec<_>>()
             .join(", ");
         let summary_a11y = i18n::fmt(
@@ -2812,7 +2816,7 @@ mod tests {
             ),
             (
                 Locale::FrFr,
-                "Vos langues\u{00a0}: Português (Brasil) · Portuguese (Brazil), Português (Portugal) · Portuguese (Portugal), English",
+                "Vos langues\u{00a0}: Português (Brasil) · Portugais (Brésil), Português (Portugal) · Portugais (Portugal), English · Anglais",
                 "Le meilleur pour vous",
                 "Pour vos langues",
                 "0,0 sur 5",

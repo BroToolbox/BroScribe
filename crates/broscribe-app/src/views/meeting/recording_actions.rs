@@ -1,6 +1,7 @@
 //! Per-meeting recording retention and deliberate reprocessing.
 
 use super::*;
+use crate::i18n::{self, Key, MenuKey};
 use crate::state::{AppEvent, SettingsPage};
 use crate::ui::format::local_date_time;
 use broscribe_core::cleanup::PendingEntry;
@@ -87,12 +88,13 @@ pub(super) fn is_referenced(data: &MeetingData) -> bool {
         .is_some_and(|recording| recording.handling == Handling::Reference)
 }
 
-pub(super) fn keep_recording_label(kept: bool) -> &'static str {
-    if kept {
-        "Stop keeping this recording"
+pub(super) fn keep_recording_label(kept: bool, locale: i18n::Locale) -> &'static str {
+    let key = if kept {
+        MenuKey::MenuMeetingStopKeepingRecording
     } else {
-        "Keep this recording"
-    }
+        MenuKey::MenuMeetingKeepRecording
+    };
+    i18n::t_menu_in(locale, key, false)
 }
 
 pub(super) fn retention_description(
@@ -291,17 +293,17 @@ fn recording_retention_explanation(
     )
 }
 
-fn recording_file_facts(data: &MeetingData) -> Option<String> {
+fn recording_file_facts(data: &MeetingData, cx: &App) -> Option<String> {
     let AudioSource::Available { ref path, .. } = data.audio else {
         return None;
     };
     let recording = data.meeting.recording.as_ref()?;
     let name = path.file_name()?.to_string_lossy();
-    let size = broscribe_core::display_units::bytes(recording.bytes);
+    let size = crate::ui::format::bytes_in(i18n::locale(cx), recording.bytes);
     let location = if is_referenced(data) {
-        "in its own folder"
+        i18n::t(Key::MeetingFileOriginal, cx)
     } else {
-        "in the library"
+        i18n::t(Key::MeetingFileLibrary, cx)
     };
     Some(format!("{name} · {size} · {location}"))
 }
@@ -1359,10 +1361,11 @@ impl MeetingView {
         } else {
             "details-keep-recording"
         };
+        let full_label = keep_recording_label(kept, i18n::locale(cx));
         let label = if in_popover && kept {
-            "Stop keeping"
+            i18n::t(Key::MeetingStopKeeping, cx)
         } else {
-            keep_recording_label(kept)
+            full_label
         };
         kit::design_button(
             id,
@@ -1378,7 +1381,7 @@ impl MeetingView {
             cx,
             move |view, window, cx| view.set_recording_keep_choice(!kept, window, cx),
         )
-        .accessibility_label(keep_recording_label(kept))
+        .accessibility_label(full_label)
     }
 
     pub(super) fn show_recording_retention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1561,13 +1564,17 @@ impl MeetingView {
                     .justify_between()
                     .gap(kit::SPACE_2)
                     .child(
-                        text_line("meeting-recording-title", Role::Heading, "The recording")
-                            .text_role(TextRole::Subheading),
+                        text_line(
+                            "meeting-recording-title",
+                            Role::Heading,
+                            i18n::t(Key::MeetingRecordingTitle, cx),
+                        )
+                        .text_role(TextRole::Subheading),
                     )
                     .child(
                         kit::design_button(
                             "meeting-recording-close",
-                            "Close",
+                            i18n::t(Key::CommonClose, cx),
                             kit::ActionStyle {
                                 variant: kit::ActionVariant::Ghost,
                                 size: kit::ActionSize::Small,
@@ -1579,7 +1586,7 @@ impl MeetingView {
                         .track_focus(&self.recording_retention_close),
                     ),
             )
-            .when_some(recording_file_facts(data), |body, facts| {
+            .when_some(recording_file_facts(data, cx), |body, facts| {
                 body.child(
                     text_line("meeting-recording-file", Role::Label, facts)
                         .text_role(TextRole::Caption)

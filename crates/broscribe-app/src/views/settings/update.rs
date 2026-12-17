@@ -2862,17 +2862,23 @@ impl UpdateView {
                     parts.push(note(
                         "updates-offer",
                         Role::Status,
-                        format!(
-                            "BroScribe {} is available · {} · you have {}. Downloading doesn't install anything.",
-                            offer.release.version,
-                            crate::ui::format::bytes(offer.size),
-                            offer.installed.version,
+                        i18n::fmt(
+                            Key::UpdateOffer,
+                            &[
+                                ("version", &offer.release.version),
+                                (
+                                    "size",
+                                    &crate::ui::format::bytes_in(i18n::locale(cx), offer.size),
+                                ),
+                                ("installed", &offer.installed.version),
+                            ],
+                            cx,
                         ),
                     ));
                     parts.push(Self::release_notes(offer.localized_body(i18n::locale(cx))));
                     parts.push(Part::control(
                         Button::new("updates-download")
-                            .label("Download")
+                            .label(i18n::t(Key::CommonDownload, cx))
                             .map(|button| {
                                 crate::ui::kit::disable_with_reason(
                                     button,

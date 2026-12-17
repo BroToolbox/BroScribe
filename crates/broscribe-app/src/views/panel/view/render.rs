@@ -1919,7 +1919,11 @@ impl RecordingPanel {
                     cx,
                 ));
             dialog
-                .title(kit::dialog_heading("recording-about-title", "About this window"))
+                .close_button(false)
+                .title(kit::dialog_title_with_close(kit::dialog_heading(
+                    "recording-about-title",
+                    "About this window",
+                )))
                 .width(window.rem_size() * 28.)
                 .bg(cx.theme().popover)
                 .scroll_text_body(
@@ -1929,7 +1933,9 @@ impl RecordingPanel {
                     body,
                 )
                 .footer(div().flex().justify_end().child(
-                    Button::new("recording-about-close").label("Close").outline()
+                    Button::new("recording-about-close")
+                        .label(crate::i18n::t_in(locale, crate::i18n::Key::CommonClose))
+                        .outline()
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ))
         });
@@ -4501,10 +4507,13 @@ impl Render for RecordingPanel {
                         crate::ui::heading("panel-details-heading", "Details")
                             .debug_selector(|| "panel-details-heading".into()),
                     )
-                    .child(crate::ui::subheading("panel-language-heading", "Language"))
+                    .child(crate::ui::subheading(
+                        "panel-language-heading",
+                        crate::i18n::t(crate::i18n::Key::CommonLanguage, cx),
+                    ))
                     .child(kit::field(
                         "panel-language-label",
-                        "Language",
+                        crate::i18n::t(crate::i18n::Key::CommonLanguage, cx),
                         None,
                         |label| {
                             let selected = self.shown_language(cx);

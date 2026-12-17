@@ -312,7 +312,7 @@ impl SetupAssistant {
             .find(|r| r.id == LINUX_OCR_MODEL_ID);
         let installed = row.is_some_and(ModelRow::installed);
         let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
-        let bytes = crate::ui::format::bytes(size);
+        let bytes = crate::ui::format::bytes_in(crate::i18n::locale(cx), size);
         let x11_available = broscribe_platform_native::NativePlatform::window_titles_available();
         let running = downloads.running();
         let ocr_running = downloads.is_linux_ocr() && running;

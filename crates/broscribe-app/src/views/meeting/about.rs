@@ -340,19 +340,23 @@ impl MeetingView {
     }
 
     fn meeting_details(&self, data: &MeetingData, cx: &Context<Self>) -> Div {
+        use crate::i18n::{self, Key};
+        let locale = i18n::locale(cx);
         let meeting = &data.meeting;
         let mut details = kit::stack().child(kit::fact_row(
             "meeting-source",
-            "Source",
+            i18n::t_in(locale, Key::MeetingSource),
             match meeting.source {
-                broscribe_core::schema::Source::Recording => "Recorded",
-                broscribe_core::schema::Source::Import => "Imported",
+                broscribe_core::schema::Source::Recording => {
+                    i18n::t_in(locale, Key::MeetingRecorded)
+                }
+                broscribe_core::schema::Source::Import => i18n::t_in(locale, Key::MeetingImported),
             },
             cx,
         ));
         let mut languages = Vec::new();
         for span in &meeting.languages {
-            let name = crate::ui::format::language_name(&span.lang);
+            let name = crate::ui::format::language_name_in(locale, &span.lang);
             if !languages.contains(&name) {
                 languages.push(name);
             }
@@ -360,7 +364,7 @@ impl MeetingView {
         if !languages.is_empty() {
             details = details.child(kit::fact_row(
                 "meeting-detail-languages",
-                "Languages",
+                i18n::t_in(locale, Key::MeetingLanguages),
                 languages.join(", "),
                 cx,
             ));
@@ -368,8 +372,8 @@ impl MeetingView {
         if let Some(language) = meeting.language_effective.as_deref() {
             details = details.child(kit::fact_row(
                 "meeting-detail-language",
-                "Detected language",
-                crate::ui::format::language_name(language),
+                i18n::t_in(locale, Key::MeetingDetected),
+                crate::ui::format::language_name_in(locale, language),
                 cx,
             ));
         }

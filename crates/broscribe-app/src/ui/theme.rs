@@ -55,7 +55,7 @@ pub fn init(cx: &mut App) {
     // keeps a later system reading from switching motion back on.
     set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
     super::fonts::register(cx);
-    // The interface is English only; a right-to-left system language would
+    // All supported interface languages read left to right. An RTL system locale would
     // otherwise mirror gpui-component's controls beside unmirrored views.
     LayoutDirection::Ltr.set_global(cx);
     install(cx);

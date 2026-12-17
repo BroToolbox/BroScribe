@@ -256,12 +256,12 @@ impl SetupAssistant {
                         model
                             .roles
                             .iter()
-                            .map(|role| role_label(role))
+                            .map(|role| role_label(role, cx))
                             .collect::<Vec<_>>()
                             .join(", "),
                         list.model_name(&model.id),
                         bytes(model.bytes),
-                        model.state_label()
+                        model.state_label(i18n::locale(cx))
                     ),
                 )
             }));

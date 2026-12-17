@@ -1031,11 +1031,7 @@ impl ActionsView {
                     hue: person.hue,
                 }
             };
-            let name = if person.is_self {
-                i18n::t(Key::ActionsMe, cx).into()
-            } else {
-                identity.accessible_name()
-            };
+            let name = identity.accessible_name(cx);
             div()
                 .id(id)
                 .spoken(Role::Label, name.clone())

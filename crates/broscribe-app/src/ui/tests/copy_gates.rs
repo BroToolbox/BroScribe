@@ -1,7 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
 use super::{copy_shipping_literals, interface_sources, retired_words, shipping_text};
 use crate::i18n::{ALL_ENTRIES, Locale};
 use crate::ui::scroll_regions::test_only;
 use proc_macro2::TokenTree;
+use sha2::{Digest, Sha256};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Expr, Item, Lit, Macro, Pat, Stmt, Token, Type};
@@ -1196,6 +1200,204 @@ fn no_hardcoded_ui_strings_in_localized_views() {
 }
 
 #[test]
+fn no_new_hardcoded_ui_copy_in_shipping_app() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let baseline = std::fs::read_to_string(app.join("src/ui/tests/copy_baseline.txt")).unwrap();
+    let expected: BTreeMap<_, _> = baseline
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            line.split_once('\t')
+                .expect("copy baseline row needs a path and signature")
+        })
+        .collect();
+    let actual = app_copy_findings(&app.join("src"));
+    let paths: BTreeSet<_> = expected
+        .keys()
+        .copied()
+        .chain(actual.keys().map(String::as_str))
+        .collect();
+    let mut changes = Vec::new();
+    for path in paths {
+        let literals = actual.get(path);
+        let signature = literals.map(|literals| copy_signature(literals));
+        let previous = expected.get(path).copied();
+        if signature.as_deref() == previous {
+            continue;
+        }
+        if let Some(signature) = signature {
+            changes.push(format!(
+                "{path}: previous copy baseline was {}",
+                previous.unwrap_or("absent")
+            ));
+            changes.push(format!("copy baseline row: {path}\t{signature}"));
+            for (line, message) in literals.into_iter().flatten() {
+                changes.push(format!("{path}:{line}: {message}"));
+            }
+        } else {
+            changes.push(format!("remove the copy baseline row for {path}"));
+        }
+    }
+    assert!(
+        changes.is_empty(),
+        "App copy changed. Translate new copy through the catalogue. Refresh a baseline row only to record removals.\n{}",
+        changes.join("\n")
+    );
+}
+
+fn copy_signature(literals: &[(usize, String)]) -> String {
+    // Keep occurrences, including duplicates, while ignoring line numbers and source order.
+    let mut messages: Vec<_> = literals
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .collect();
+    messages.sort_unstable();
+    let hash = Sha256::digest(messages.join("\n").as_bytes());
+    let signature = u64::from_be_bytes(hash[..8].try_into().unwrap());
+    format!("{}\t{signature:016x}", messages.len())
+}
+
+fn app_copy_findings(src: &Path) -> BTreeMap<String, Vec<(usize, String)>> {
+    let src = src.canonicalize().unwrap();
+    let mut pending = vec![src.join("lib.rs"), src.join("main.rs")];
+    let mut seen = BTreeSet::new();
+    let mut findings = BTreeMap::new();
+    while let Some(file) = pending.pop() {
+        let file = file
+            .canonicalize()
+            .unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let path = file
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = std::fs::read_to_string(&file).unwrap();
+        let ast = syn::parse_file(&raw).unwrap_or_else(|err| panic!("{path}: {err}"));
+        if test_only(&ast.attrs) {
+            continue;
+        }
+        let parent = file.parent().unwrap();
+        let module_dir =
+            if matches!(path.as_str(), "lib.rs" | "main.rs") || file.ends_with("mod.rs") {
+                parent.to_path_buf()
+            } else {
+                file.with_extension("")
+            };
+        shipping_modules(&ast.items, parent, &module_dir, &mut pending);
+
+        let mut visitor = HardcodedUiVisitor::new(&path);
+        visitor.app_wide = true;
+        visitor.visit_file(&ast);
+        let literals = visitor.findings;
+        if !literals.is_empty() {
+            findings.insert(path, literals);
+        }
+    }
+    findings
+}
+
+// shortcut: follow Rust modules and plain #[path] attributes from the two app targets.
+// Extend discovery if the app gains more targets or generated source modules.
+fn shipping_modules(
+    items: &[Item],
+    path_dir: &Path,
+    module_dir: &Path,
+    pending: &mut Vec<PathBuf>,
+) {
+    for item in items {
+        let Item::Mod(module) = item else { continue };
+        if test_only(&module.attrs) {
+            continue;
+        }
+        let name = module.ident.to_string();
+        let directory = module_dir.join(&name);
+        if let Some((_, items)) = &module.content {
+            shipping_modules(items, &directory, &directory, pending);
+        } else if let Some(path) = module.attrs.iter().find_map(|attr| {
+            if attr.path().is_ident("path")
+                && let syn::Meta::NameValue(value) = &attr.meta
+                && let Expr::Lit(literal) = &value.value
+                && let Lit::Str(path) = &literal.lit
+            {
+                Some(path.value())
+            } else {
+                None
+            }
+        }) {
+            pending.push(path_dir.join(path));
+        } else {
+            let flat = module_dir.join(format!("{name}.rs"));
+            pending.push(if flat.is_file() {
+                flat
+            } else {
+                directory.join("mod.rs")
+            });
+        }
+    }
+}
+
+#[test]
+fn app_copy_signature_ignores_lines_and_flags_replacement_and_duplicates() {
+    let first = "hardcoded UI string: \"Save\"".to_owned();
+    let second = "hardcoded UI string: \"Try again\"".to_owned();
+    assert_eq!(
+        copy_signature(&[(1, first.clone()), (2, second.clone())]),
+        copy_signature(&[(8, second.clone()), (10, first.clone())])
+    );
+    assert_ne!(
+        copy_signature(&[(1, first.clone())]),
+        copy_signature(&[(1, second)])
+    );
+    assert_ne!(
+        copy_signature(&[(1, first.clone())]),
+        copy_signature(&[(1, first.clone()), (2, first)])
+    );
+}
+
+#[test]
+fn app_copy_finds_new_shipping_modules_and_skips_test_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "lib.rs",
+            "#[path = \"new-view.rs\"] mod new_view; #[cfg(test)] mod fixture;",
+        ),
+        ("main.rs", ""),
+        ("fixture.rs", "const TITLE: &str = \"Test copy\";"),
+        (
+            "new-view.rs",
+            r#"
+            #[cfg(test)] fn fixture() { label("Test label"); }
+            fn render(meeting: Meeting) {
+                button("button-id", "Save").tooltip(format!("Open {name}"));
+                button("meeting-title", format!("{title}", title = meeting.title));
+                div().id("meeting-container").child(meeting.title);
+                let protocol_id = "meeting_update";
+                if matches!(meeting.status, "in_progress") {
+                    show(i18n::t(Key::FormatToday, cx));
+                }
+                match meeting.kind {
+                    "conference" => show(meeting.title),
+                    _ => {},
+                }
+            }
+        "#,
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let findings = app_copy_findings(dir.path());
+    let literals = &findings["new-view.rs"];
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(literals.len(), 2, "{literals:?}");
+    assert!(literals[0].1.contains("Save"), "{literals:?}");
+    assert!(literals[1].1.contains("Open"), "{literals:?}");
+}
+
+#[test]
 fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
     let sources = vec![
         (
@@ -1595,8 +1797,9 @@ fn check_localized_scopes(sources: &[(String, String)], scopes: &[LocalizedScope
                 };
                 match syn::parse_file(raw) {
                     Ok(file) => {
-                        let mut visitor = HardcodedUiVisitor::new(path, &mut findings);
+                        let mut visitor = HardcodedUiVisitor::new(path);
                         visitor.visit_file(&file);
+                        append_literal_findings(path, visitor, &mut findings);
                     }
                     Err(err) => findings.push(format!("{path}: failed to parse Rust AST: {err}")),
                 }
@@ -1613,19 +1816,31 @@ fn check_localized_scopes(sources: &[(String, String)], scopes: &[LocalizedScope
                         continue;
                     }
                 };
-                let mut visitor = HardcodedUiVisitor::new(path, &mut findings);
+                let mut visitor = HardcodedUiVisitor::new(path);
                 for name in *item_names {
                     let matched = visit_named_items(&file.items, name, &mut visitor);
                     if matched == 0 {
-                        visitor
-                            .findings
-                            .push(format!("{path}: unresolved localized item {name:?}"));
+                        findings.push(format!("{path}: unresolved localized item {name:?}"));
                     }
                 }
+                append_literal_findings(path, visitor, &mut findings);
             }
         }
     }
     findings
+}
+
+fn append_literal_findings(
+    path: &str,
+    visitor: HardcodedUiVisitor<'_>,
+    findings: &mut Vec<String>,
+) {
+    findings.extend(
+        visitor
+            .findings
+            .into_iter()
+            .map(|(line, message)| format!("{path}:{line}: {message}")),
+    );
 }
 
 fn type_name(ty: &Type) -> Option<String> {
@@ -1689,22 +1904,23 @@ fn visit_named_items(items: &[Item], target: &str, visitor: &mut HardcodedUiVisi
 
 struct HardcodedUiVisitor<'a> {
     path: &'a str,
-    findings: &'a mut Vec<String>,
+    findings: Vec<(usize, String)>,
     in_shortcuts_fn: bool,
+    app_wide: bool,
 }
 
 impl<'a> HardcodedUiVisitor<'a> {
-    fn new(path: &'a str, findings: &'a mut Vec<String>) -> Self {
+    fn new(path: &'a str) -> Self {
         Self {
             path,
-            findings,
+            findings: Vec::new(),
             in_shortcuts_fn: false,
+            app_wide: false,
         }
     }
 
     fn flag_literal(&mut self, line: usize, value: &str, kind: &str) {
-        self.findings
-            .push(format!("{}:{line}: {kind}: {:?}", self.path, value));
+        self.findings.push((line, format!("{kind}: {value:?}")));
     }
 
     fn is_always_allowed_literal(value: &str) -> bool {
@@ -1714,7 +1930,19 @@ impl<'a> HardcodedUiVisitor<'a> {
     }
 
     fn check_literal_str(&mut self, line: usize, value: &str, kind: &str) {
-        if !Self::is_always_allowed_literal(value) {
+        // shortcut: skip common machine tokens in the app-wide scan. If these
+        // become display copy, use typed UI APIs or extend the strict scope.
+        let token = value.trim();
+        let machine_token = self.app_wide
+            && !token.contains(char::is_whitespace)
+            && (token.starts_with("--")
+                || token.starts_with('/')
+                || token.contains("://")
+                || (token.contains(['_', '-'])
+                    && token.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                    })));
+        if !Self::is_always_allowed_literal(value) && !machine_token {
             self.flag_literal(line, value, kind);
         }
     }
@@ -2265,11 +2493,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
-        if expr_is_keystroke_key(&expr.expr)
+        if self.app_wide
+            || expr_is_keystroke_key(&expr.expr)
             || matches!(expr.expr.as_ref(), Expr::MethodCall(call) if call.method == "code" && call.args.is_empty())
         {
             self.visit_expr(&expr.expr);
             for arm in &expr.arms {
+                if self.app_wide && test_only(&arm.attrs) {
+                    continue;
+                }
                 if let Some((_, guard)) = &arm.guard {
                     self.visit_expr(guard);
                 }

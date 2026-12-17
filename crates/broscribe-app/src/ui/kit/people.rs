@@ -11,6 +11,7 @@ use gpui::{
 
 use super::layout::*;
 use super::{Disc, disc_style};
+use crate::i18n::{self, Key, Locale};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 
 /// The five avatar sizes used in people lists, chips and headlines.
@@ -60,28 +61,28 @@ impl<'a> From<&'a Person> for AvatarIdentity<'a> {
 
 impl AvatarIdentity<'_> {
     /// The spoken name including identity status where it is still uncertain.
-    pub fn accessible_name(self) -> SharedString {
+    pub fn accessible_name(self, cx: &App) -> SharedString {
         match self {
             Self::Suggested { name } => format!("Suggested person, {name}").into(),
-            _ => self.label(),
+            _ => self.label(i18n::locale(cx)),
         }
     }
 
-    fn label(self) -> SharedString {
+    fn label(self, locale: Locale) -> SharedString {
         match self {
             Self::Person { name, .. } => name.to_owned().into(),
-            Self::Me => "Me".into(),
+            Self::Me => i18n::t_in(locale, Key::PeopleListMe).into(),
             Self::Suggested { name } => format!("{name}?").into(),
             Self::Voice { number } => broscribe_core::render::voice_label(number).into(),
         }
     }
 
-    fn avatar_mark(self, size: AvatarSize) -> SharedString {
+    fn avatar_mark(self, size: AvatarSize, locale: Locale) -> SharedString {
         match self {
             Self::Voice { number } => number.to_string().into(),
             _ if size == AvatarSize::Xs => "".into(),
             Self::Person { name, .. } | Self::Suggested { name } => initials(name).into(),
-            Self::Me => "Me".into(),
+            Self::Me => self.label(locale),
         }
     }
 
@@ -114,7 +115,7 @@ pub fn person_avatar(
     avatar_disc(person, size, cx)
         .id(id)
         .role(Role::Image)
-        .aria_label(person.accessible_name())
+        .aria_label(person.accessible_name(cx))
 }
 
 /// A decorative identity disc with an optional cached photo. The row
@@ -190,7 +191,7 @@ fn avatar_disc(person: AvatarIdentity<'_>, size: AvatarSize, cx: &App) -> Div {
         },
         cx,
     )
-    .child(person.avatar_mark(size))
+    .child(person.avatar_mark(size, i18n::locale(cx)))
 }
 
 pub(super) fn avatar_visual(
@@ -282,7 +283,7 @@ fn stack(
             if named {
                 disc.id(("person", index))
                     .role(Role::Image)
-                    .aria_label(person.accessible_name())
+                    .aria_label(person.accessible_name(cx))
                     .into_any_element()
             } else {
                 disc.into_any_element()
@@ -304,7 +305,7 @@ fn stack(
             if named {
                 let names = remaining
                     .iter()
-                    .map(|person| person.accessible_name().to_string())
+                    .map(|person| person.accessible_name(cx).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
                 stack.child(
@@ -354,7 +355,7 @@ fn chip_content(person: AvatarIdentity<'_>, name_selector: &'static str, cx: &Ap
                 .debug_selector(move || name_selector.into())
                 .min_w_0()
                 .whitespace_normal()
-                .child(person.label()),
+                .child(person.label(i18n::locale(cx))),
         )
 }
 
@@ -367,7 +368,7 @@ pub fn person_chip(
     chip_content(person, "static-person-chip-name", cx)
         .id(id)
         .role(Role::Label)
-        .aria_value(person.accessible_name())
+        .aria_value(person.accessible_name(cx))
 }
 
 /// An action on a person chip with its own focus and accessible button name.
@@ -425,7 +426,7 @@ pub fn person_chip_trigger<V: 'static>(
     on_open: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> super::focus_scroll::FocusScroll {
     focus_person_chip(
-        person_chip_control(id, person, person.accessible_name(), cx, on_open)
+        person_chip_control(id, person, person.accessible_name(cx), cx, on_open)
             .aria_expanded(expanded),
         opener,
     )
@@ -438,8 +439,11 @@ mod tests {
     #[test]
     fn suggested_avatar_uses_name_for_initials() {
         let person = AvatarIdentity::Suggested { name: "Mira " };
-        assert!(person.label().ends_with('?'));
-        assert_eq!(person.avatar_mark(AvatarSize::Sm).as_ref(), "M");
+        assert!(person.label(Locale::EnUs).ends_with('?'));
+        assert_eq!(
+            person.avatar_mark(AvatarSize::Sm, Locale::EnUs).as_ref(),
+            "M"
+        );
     }
 
     #[gpui::test]

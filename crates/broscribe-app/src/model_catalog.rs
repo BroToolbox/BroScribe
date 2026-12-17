@@ -104,8 +104,8 @@ impl ModelRow {
         self.roles.iter().any(|r| r == role)
     }
 
-    pub(crate) fn state_label(&self) -> &'static str {
-        model_state_label(&self.state)
+    pub(crate) fn state_label(&self, locale: crate::i18n::Locale) -> &'static str {
+        model_state_label(&self.state, locale)
     }
 
     /// Whether `lang` (BCP 47 tag, region-stripped) is supported by this entry.
@@ -120,13 +120,15 @@ impl ModelRow {
     }
 }
 
-pub(crate) fn model_state_label(state: &str) -> &'static str {
-    match state {
-        "installed" => "Downloaded",
-        "missing" => "Not downloaded",
-        state if state.starts_with("corrupt:") => "Damaged. Download again.",
-        _ => "Download status unavailable",
-    }
+pub(crate) fn model_state_label(state: &str, locale: crate::i18n::Locale) -> &'static str {
+    use crate::i18n::{self, Key};
+    let key = match state {
+        "installed" => Key::SpeechModelsDownloaded,
+        "missing" => Key::SpeechModelsNotDownloaded,
+        state if state.starts_with("corrupt:") => Key::SpeechModelsDamagedNote,
+        _ => Key::SpeechModelsStatusUnavailable,
+    };
+    i18n::t_in(locale, key)
 }
 
 /// An orphaned model directory reported by `broscribe models list --json`.
@@ -1626,31 +1628,33 @@ impl ModelCatalog {
                     )),
                     (Ok(v), None) => {
                         this.invalidate_doctor(cx);
+                        use crate::i18n::{self, Key};
                         let mut text = if is_search_off {
-                            "Search by meaning is turned off. Keyword search still works."
-                                .to_owned()
+                            i18n::t(Key::SpeechModelsSearchTurnedOff, cx).to_owned()
                         } else {
-                            format!(
-                                "{name} is now used for {}.",
-                                role_label(&role).to_lowercase()
+                            i18n::fmt(
+                                Key::SpeechModelsRoleSelected,
+                                &[
+                                    ("name", &name),
+                                    ("role", &role_label(&role, cx).to_lowercase()),
+                                ],
+                                cx,
                             )
                         };
+                        let mut append = |key| {
+                            text.push(' ');
+                            text.push_str(i18n::t(key, cx));
+                        };
                         if !is_search_off && v["installed"].as_bool() == Some(false) {
-                            text.push_str(" It is not downloaded yet.");
+                            append(Key::SpeechModelsDownloadStillNeeded);
                         }
                         if v["live_model"]["platform_supported"].as_bool() == Some(false) {
-                            text.push_str(
-                                " Its live transcription model is unavailable on this computer.",
-                            );
+                            append(Key::SpeechModelsLiveUnavailable);
                         } else if v["live_model"]["installed"].as_bool() == Some(false) {
-                            text.push_str(
-                                " Download the live transcription model to use live preview.",
-                            );
+                            append(Key::SpeechModelsLiveNeeded);
                         }
                         if v["thresholds_calibrated"].as_bool() == Some(false) {
-                            text.push_str(
-                                " Speakers are only suggested until this model is calibrated.",
-                            );
+                            append(Key::SpeechModelsCalibrationNeeded);
                         }
                         Ok(text)
                     }

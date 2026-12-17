@@ -162,7 +162,7 @@ pub fn meeting_row<V: 'static>(
         .flag
         .map(|(_, words)| SharedString::from(words.to_owned()))
         .into_iter()
-        .chain(row.people.iter().map(|person| person.accessible_name()))
+        .chain(row.people.iter().map(|person| person.accessible_name(cx)))
     {
         if !description.is_empty() {
             description.push_str(" · ");
@@ -340,7 +340,7 @@ pub fn meeting_card<V: 'static>(
     name.extend(
         card.people
             .iter()
-            .map(|person| person.accessible_name().to_string()),
+            .map(|person| person.accessible_name(cx).to_string()),
     );
     name.extend(card.flag.map(|(_, words)| words.to_owned()));
     let button = super::on_button_press(
