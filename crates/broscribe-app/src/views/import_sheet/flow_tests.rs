@@ -239,6 +239,13 @@ fn import_append_never_silently_changes_temporary_to_save(cx: &mut TestAppContex
 
 #[gpui::test]
 fn import_page_uses_platform_picker_and_guards_late_selections(cx: &mut TestAppContext) {
+    use broscribe_platform::HostPlatform;
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget};
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Linux,
+        target: PlatformTarget::Native,
+    });
+    cx.update(|cx| cx.bind_keys(ui::keymap::key_bindings_for(HostPlatform::Linux, cx)));
     for mixed in [true, false] {
         cx.set_can_select_mixed_files_and_dirs(mixed);
         let dir = tempfile::tempdir().unwrap();
@@ -277,8 +284,10 @@ fn import_page_uses_platform_picker_and_guards_late_selections(cx: &mut TestAppC
         sheet.update_in(visual, |s, w, cx| {
             assert_eq!(s.paths.len(), 3);
             s.pick(true, w, cx);
-            s.cancel(w, cx);
+            s.focus.focus(w, cx);
         });
+        visual.refresh().unwrap();
+        visual.simulate_keystrokes(if mixed { "ctrl-." } else { "escape" });
         let stale = dir.path().to_owned();
         visual.simulate_path_prompt_response(move |opts| {
             assert!(!opts.files && opts.directories && opts.multiple);

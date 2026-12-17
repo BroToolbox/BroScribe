@@ -1586,6 +1586,7 @@ pub struct ImportSheet {
     errors: Vec<FieldError>,
     _participants_subscription: gpui::Subscription,
     _state_subscription: gpui::Subscription,
+    _locale_subscription: gpui::Subscription,
     focus: FocusHandle,
 }
 
@@ -1617,6 +1618,27 @@ impl ImportSheet {
                 cx.notify();
             }
         });
+        let locale_subscription =
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                this.title.update(cx, |input, cx| {
+                    input.set_placeholder(i18n::t(Key::ImportTitle, cx), window, cx)
+                });
+                this.date.update(cx, |field, cx| {
+                    field.relabel(
+                        i18n::t(Key::ImportDate, cx),
+                        i18n::t(Key::ImportFileDate, cx),
+                        cx,
+                    )
+                });
+                if !this.errors.is_empty() {
+                    this.errors = this
+                        .form(cx)
+                        .validate_in(this.kind, i18n::locale(cx))
+                        .err()
+                        .unwrap_or_default();
+                }
+                cx.notify();
+            });
         let title =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ImportTitle, cx)));
         let date = cx.new(|cx| {
@@ -1650,6 +1672,7 @@ impl ImportSheet {
                 participant_state.update(cx, |picker, cx| {
                     let mut options = ParticipantList {
                         people,
+                        locale: Some(i18n::locale(cx)),
                         ..ParticipantList::default()
                     };
                     options.update_query(&picker.query(cx));
@@ -1690,6 +1713,7 @@ impl ImportSheet {
             errors: Vec::new(),
             _participants_subscription: participants_subscription,
             _state_subscription: state_subscription,
+            _locale_subscription: locale_subscription,
             focus: cx.focus_handle(),
         };
         if !sheet.paths.is_empty() {
@@ -3505,6 +3529,10 @@ mod tests {
         let (name, drawn) = read(visual);
         assert_eq!(name, "Date, Use recording or file date");
         assert_eq!(drawn, "Use recording or file date");
+        visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
+        let (name, drawn) = read(visual);
+        assert_eq!(name, "Data, Data original");
+        assert_eq!(drawn, "Data original");
         let picked = NaiveDate::from_ymd_opt(2026, 11, 13)
             .unwrap()
             .and_hms_opt(8, 5, 0)
@@ -3514,6 +3542,7 @@ mod tests {
                 picker.set_date_time(Some(picked), window, cx)
             });
         });
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         let (name, drawn) = read(visual);
         assert_eq!(name, "Date, 2026-11-13 08:05");
         assert_eq!(drawn, "2026-11-13 08:05");

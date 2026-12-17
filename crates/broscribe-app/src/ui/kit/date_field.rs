@@ -244,7 +244,18 @@ impl DateField {
         }
     }
 
-    /// Keep a live range selection and its keyboard focus across a language change.
+    /// Keep the selection and keyboard focus across a language change.
+    pub(crate) fn relabel(
+        &mut self,
+        name: &'static str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.name = name.into();
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     pub(crate) fn relabel_range(
         &mut self,
         name: &'static str,
@@ -252,10 +263,8 @@ impl DateField {
         presets: impl Fn(NaiveDate) -> Vec<(SharedString, NaiveDate, NaiveDate)> + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.name = name.into();
-        self.placeholder = placeholder.into();
         self.presets = Some(Rc::new(presets));
-        cx.notify();
+        self.relabel(name, placeholder, cx);
     }
 
     /// Ranges offered above the calendar (a range field only).
