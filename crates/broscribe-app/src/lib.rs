@@ -2,6 +2,9 @@
 //! models are testable with GPUI's `TestAppContext`; `main.rs` wires the
 //! native platform.
 
+// Only gpui-component's own keys. BroScribe uses the typed app catalog in i18n.
+rust_i18n::i18n!("locales/widgets");
+
 pub mod daemon;
 pub mod entry;
 pub mod generation;

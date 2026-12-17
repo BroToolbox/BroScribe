@@ -2480,10 +2480,11 @@ impl IntegrationsView {
                 .ok();
             dialog
                 .width(window.rem_size() * 26.)
-                .title(kit::dialog_heading(
+                .close_button(false)
+                .title(kit::dialog_title_with_close(kit::dialog_heading(
                     "calendar-chooser-title",
                     "Choose calendars",
-                ))
+                )))
                 .scroll_body("calendar-chooser-dialog-body", div().children(body))
                 .on_close({
                     let opener = opener.clone();
@@ -2803,10 +2804,11 @@ impl IntegrationsView {
             let opener = opener.clone();
             dialog
                 .width(window.rem_size() * 26.)
-                .title(kit::dialog_heading(
+                .close_button(false)
+                .title(kit::dialog_title_with_close(kit::dialog_heading(
                     "calendar-delegated-title",
                     "Add a delegated calendar",
-                ))
+                )))
                 .scroll_body(
                     "calendar-delegated-body",
                     div()

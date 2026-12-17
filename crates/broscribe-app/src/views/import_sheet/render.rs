@@ -77,7 +77,10 @@ impl ImportSheet {
                         } else {
                             Key::ImportAudio
                         },
-                        &[("size", &broscribe_core::display_units::bytes(*bytes))],
+                        &[(
+                            "size",
+                            &crate::ui::format::bytes_in(i18n::locale(cx), *bytes),
+                        )],
                         cx,
                     )
                 }

@@ -1,6 +1,7 @@
 //! The Settings confirmation uses the same plan and execution as the CLI.
 
 use super::*;
+use crate::i18n::{self, Key};
 use crate::ui::kit::Checkbox;
 use crate::ui::kit::DialogBody as _;
 use gpui::component::WindowExt as _;
@@ -171,7 +172,13 @@ impl SettingsView {
             }
             let parent_focus = entity.read(cx).uninstall_focus.clone();
             let dismiss = Button::new("uninstall-dismiss")
-                .label(if quit { "Quit BroScribe" } else if preview { "Cancel" } else { "Close" })
+                .label(i18n::t(if quit {
+                    Key::CommonQuitBroscribe
+                } else if preview {
+                    Key::CommonCancel
+                } else {
+                    Key::CommonClose
+                }, cx))
                 .outline()
                 .disabled(applying)
                 .track_focus(&cancel)

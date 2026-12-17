@@ -1897,7 +1897,7 @@ impl MeetingView {
                 .child(
                     Button::new("find-transcript-close")
                         .icon(crate::ui::icons::DISMISS)
-                        .accessibility_label("Close find")
+                        .accessibility_label(crate::i18n::t(crate::i18n::Key::MeetingFindClose, cx))
                         .ghost()
                         .small()
                         .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),

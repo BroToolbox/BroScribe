@@ -81,7 +81,10 @@ pub const fn component_tag(locale: Locale) -> &'static str {
 
 /// Synchronizes `gpui-component`'s process-wide translation locale.
 pub fn sync_component_locale(locale: Locale) {
-    gpui::component::set_locale(component_tag(locale));
+    use gpui::component;
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| rust_i18n::extend!(component));
+    component::set_locale(component_tag(locale));
 }
 
 /// Updates the per-`App` `ActiveLocale` global (returning `true` when it changed
@@ -136,7 +139,7 @@ pub fn fmt(key: Key, args: &[(&str, &str)], cx: &gpui::App) -> String {
 pub fn fmt_plural_in(locale: Locale, key: PluralKey, n: u64, args: &[(&str, &str)]) -> String {
     let form = plural_form(locale, n);
     let template = plural_template_in(locale, key, form);
-    let n_text = n.to_string();
+    let n_text = crate::ui::format::count_in(locale, n);
     fmt_template(template, args, Some(&n_text), form == PluralForm::One)
 }
 
@@ -167,6 +170,51 @@ pub fn reveal_label_in(locale: Locale, host: broscribe_platform::HostPlatform) -
 /// Localized reveal-in-file-manager action label for `host` in the active `App` locale.
 pub fn reveal_label(host: broscribe_platform::HostPlatform, cx: &gpui::App) -> &'static str {
     reveal_label_in(locale(cx), host)
+}
+
+pub(crate) fn secret_store_name_in(
+    locale: Locale,
+    host: broscribe_platform::HostPlatform,
+) -> &'static str {
+    use broscribe_platform::HostPlatform;
+    t_in(
+        locale,
+        match host {
+            HostPlatform::MacOs => Key::PlatformSecretStoreMacos,
+            HostPlatform::Windows => Key::PlatformSecretStoreWindows,
+            HostPlatform::Linux => Key::PlatformSecretStoreLinux,
+        },
+    )
+}
+
+pub(crate) fn reveal_recording_in(
+    locale: Locale,
+    host: broscribe_platform::HostPlatform,
+) -> &'static str {
+    use broscribe_platform::HostPlatform;
+    t_in(
+        locale,
+        match host {
+            HostPlatform::MacOs => Key::PlatformRevealRecordingMacos,
+            HostPlatform::Windows => Key::PlatformRevealRecordingWindows,
+            HostPlatform::Linux => Key::PlatformRevealRecordingLinux,
+        },
+    )
+}
+
+pub(crate) fn reveal_folder_in(
+    locale: Locale,
+    host: broscribe_platform::HostPlatform,
+) -> &'static str {
+    use broscribe_platform::HostPlatform;
+    t_in(
+        locale,
+        match host {
+            HostPlatform::MacOs => Key::PlatformRevealFolderMacos,
+            HostPlatform::Windows => Key::PlatformRevealFolderWindows,
+            HostPlatform::Linux => Key::PlatformRevealFolderLinux,
+        },
+    )
 }
 
 fn fmt_template(
@@ -271,6 +319,22 @@ mod tests {
         assert_eq!(plural_form(Locale::FrFr, 0), PluralForm::One);
         assert_eq!(plural_form(Locale::FrFr, 1), PluralForm::One);
         assert_eq!(plural_form(Locale::FrFr, 2), PluralForm::Other);
+    }
+
+    #[test]
+    fn plural_counts_use_locale_grouping_without_changing_the_plural_form() {
+        assert_eq!(
+            plural_in(Locale::EnUs, PluralKey::FormatSeconds, 1_000),
+            "1,000 seconds"
+        );
+        assert_eq!(
+            plural_in(Locale::PtBr, PluralKey::FormatSeconds, 1_000),
+            "1.000 segundos"
+        );
+        assert_eq!(
+            plural_in(Locale::FrFr, PluralKey::FormatSeconds, 1_000),
+            "1\u{00a0}000 secondes"
+        );
     }
 
     #[test]

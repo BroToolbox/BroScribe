@@ -10277,6 +10277,13 @@ mod tests {
             node.name.contains("Name the Speaking now line")
                 || node.description.contains("Name the Speaking now line")
         }));
+        visual.update(|_, cx| crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx));
+        let help = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(help.read(help.find("close")), ("Button", "Fermer"));
+        assert_eq!(
+            help.read(help.find("recording-about-close")),
+            ("Button", "Fermer")
+        );
         let opener = panel.read_with(visual, |panel, _| panel.more_focus.clone());
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();

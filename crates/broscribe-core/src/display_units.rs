@@ -42,24 +42,52 @@ pub fn estimate(seconds: f64) -> String {
     }
 }
 
+/// Unit selected before rounding, shared by CLI and localized desktop labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteUnit {
+    Byte,
+    Kilobyte,
+    Megabyte,
+    Gigabyte,
+    Terabyte,
+}
+
+impl ByteUnit {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Byte => "B",
+            Self::Kilobyte => "KB",
+            Self::Megabyte => "MB",
+            Self::Gigabyte => "GB",
+            Self::Terabyte => "TB",
+        }
+    }
+}
+
 /// Decimal storage units, with one decimal below 10 in the selected unit.
-pub fn bytes(bytes: u64) -> String {
+pub fn byte_parts(bytes: u64) -> (String, ByteUnit) {
     for (unit, divisor) in [
-        ("TB", 1_000_000_000_000),
-        ("GB", 1_000_000_000),
-        ("MB", 1_000_000),
-        ("KB", 1_000),
+        (ByteUnit::Terabyte, 1_000_000_000_000),
+        (ByteUnit::Gigabyte, 1_000_000_000),
+        (ByteUnit::Megabyte, 1_000_000),
+        (ByteUnit::Kilobyte, 1_000),
     ] {
         if bytes >= divisor {
             let value = bytes as f64 / divisor as f64;
-            return if value < 9.95 {
-                format!("{value:.1} {unit}")
+            let number = if value < 9.95 {
+                format!("{value:.1}")
             } else {
-                format!("{value:.0} {unit}")
+                format!("{value:.0}")
             };
+            return (number, unit);
         }
     }
-    format!("{bytes} B")
+    (bytes.to_string(), ByteUnit::Byte)
+}
+
+pub fn bytes(bytes: u64) -> String {
+    let (number, unit) = byte_parts(bytes);
+    format!("{number} {}", unit.symbol())
 }
 
 #[cfg(test)]

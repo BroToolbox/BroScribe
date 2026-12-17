@@ -26,7 +26,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::ui::format::{count, date_heading};
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::ui::format::{count, date_heading_in, full_month, integer_in};
 use crate::ui::kit::{DateField, DateFieldEvent};
 use crate::ui::select::OptionItem;
 use crate::views::activity::{PendingPhase, PendingRecordingRow, pending_recordings};
@@ -157,28 +158,30 @@ pub enum LibraryRow {
     Now,
 }
 
+fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
+    title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NowRow {
     session: String,
-    title: String,
+    title: Option<String>,
     app: Option<String>,
-    phase: &'static str,
+    status: broscribe_ipc::RecordingStatus,
 }
 
 impl NowRow {
-    /// Active live recording (`Recording` or `Paused`) ONLY. Stopped
-    /// recordings — including interrupted stops — project into `Waiting`.
+    /// Stopped recordings, including interrupted stops, project into Waiting.
     fn from_panel(panel: &crate::views::panel::PanelModel) -> Option<Self> {
-        use broscribe_ipc::{RecordingStatus, recording_words::meeting_title};
         let active = panel.recording.as_ref()?;
         Some(Self {
             session: active.session_id.clone(),
-            title: meeting_title(active.title.as_deref()).to_owned(),
+            title: active.title.clone(),
             app: active.app.clone(),
-            phase: match active.status {
-                RecordingStatus::Recording => "Recording",
-                RecordingStatus::Paused => "Paused",
-            },
+            status: active.status,
         })
     }
 }
@@ -455,18 +458,32 @@ fn non_blank(s: &str) -> Option<String> {
 }
 
 /// Groups chronologically ordered hits by local calendar period.
-pub fn group_by_day(hits: &[MeetingHit], today: NaiveDate) -> Vec<LibraryRow> {
+fn group_by_day_in(hits: &[MeetingHit], today: NaiveDate, locale: Locale) -> Vec<LibraryRow> {
     let mut rows = Vec::with_capacity(hits.len() + hits.len().min(64));
     let mut current: Option<String> = None;
     for (i, hit) in hits.iter().enumerate() {
         let day = hit.started_at.with_timezone(&Local).date_naive();
         let age = (today - day).num_days();
         let heading = match age {
-            0..=1 => date_heading(day, today),
-            2..=7 => "Previous 7 days".into(),
-            8..=30 => "Previous 30 days".into(),
-            _ if day.year() == today.year() => day.format("%B").to_string(),
-            _ => day.format("%B %Y").to_string(),
+            0..=1 => date_heading_in(locale, day, today),
+            2..=7 => i18n::t_in(locale, Key::LibraryListPreviousWeek).into(),
+            8..=30 => i18n::t_in(locale, Key::LibraryListPreviousMonth).into(),
+            _ => {
+                let mut month = full_month(locale, day.month0() as usize).to_owned();
+                // All supported month names start with an ASCII letter.
+                if let Some(first) = month.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                if day.year() == today.year() {
+                    month
+                } else {
+                    i18n::fmt_in(
+                        locale,
+                        Key::LibraryListMonthYear,
+                        &[("month", &month), ("year", &day.format("%Y").to_string())],
+                    )
+                }
+            }
         };
         if current.as_deref() != Some(&heading) {
             rows.push(LibraryRow::Day(heading.clone().into()));
@@ -532,30 +549,33 @@ fn project_rows(
     now: Option<&NowRow>,
     hidden_sessions: &std::collections::HashSet<&str>,
     day: NaiveDate,
+    locale: Locale,
 ) -> Vec<LibraryRow> {
     let results = search.results();
     let rows = if search.query().text.is_some() {
         let mut rows = Vec::new();
         let metadata = search.metadata_count();
         for (label, range) in [
-            ("Title, people or tags", 0..metadata),
-            ("In transcripts", metadata..results.len()),
+            (Key::LibraryListMetadataMatches, 0..metadata),
+            (Key::LibraryListTranscriptMatches, metadata..results.len()),
         ] {
             if !range.is_empty() {
-                rows.push(LibraryRow::Day(label.into()));
+                rows.push(LibraryRow::Day(i18n::t_in(locale, label).into()));
                 rows.extend(range.map(LibraryRow::Meeting));
             }
         }
         rows
     } else {
-        group_by_day(results, day)
+        group_by_day_in(results, day, locale)
     };
     if now.is_none() && hidden_sessions.is_empty() {
         return rows;
     }
     let mut projected = Vec::with_capacity(rows.len() + if now.is_some() { 2 } else { 0 });
     if now.is_some() {
-        projected.push(LibraryRow::Day("Now".into()));
+        projected.push(LibraryRow::Day(
+            i18n::t_in(locale, Key::LibraryListNow).into(),
+        ));
         projected.push(LibraryRow::Now);
     }
     let mut pending_day: Option<LibraryRow> = None;
@@ -613,14 +633,18 @@ pub fn search_failure(cause: &str) -> String {
 
 /// The status line above the list: how many meetings are listed, whether
 /// more match, and what is being read.
-pub fn summary(count: usize, loading: Option<Load>, more: bool) -> String {
+fn summary_in(count: usize, loading: Option<Load>, more: bool, locale: Locale) -> String {
     if loading == Some(Load::Search) {
-        return "Searching…".into();
+        return i18n::t_in(locale, Key::LibraryListSearching).into();
     }
     if more {
-        format!("{count}+ matches")
+        i18n::fmt_in(
+            locale,
+            Key::LibraryListMoreMatches,
+            &[("count", &integer_in(locale, count))],
+        )
     } else {
-        crate::ui::format::count(count as u64, "match", "matches")
+        i18n::plural_in(locale, PluralKey::LibraryListMatchCount, count as u64)
     }
 }
 
@@ -628,6 +652,7 @@ pub fn summary(count: usize, loading: Option<Load>, more: bool) -> String {
 /// change none of it (job progress) repaint nothing.
 #[derive(Debug)]
 struct Shown {
+    locale: Locale,
     revision: u64,
     filtering: bool,
     loading: Option<Load>,
@@ -816,7 +841,7 @@ impl LibraryView {
         let current = state.read(cx).search().query().clone();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search within filters")
+                .placeholder(i18n::t(Key::LibraryListSearchPlaceholder, cx))
                 .default_value(current.text.clone().unwrap_or_default())
         });
         let date_picker = cx.new(|cx| {
@@ -846,6 +871,12 @@ impl LibraryView {
         let runs = ImportRuns::global(cx);
         let activity = state.read(cx).activity().clone();
         let mut subscriptions = vec![
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                this.search_input.update(cx, |input, cx| {
+                    input.set_placeholder(i18n::t(Key::LibraryListSearchPlaceholder, cx), window, cx)
+                });
+                this.sync_with_window(Some(window), None, cx);
+            }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 let waiting_for_list = !this.has_meetings() && this.view_focus.is_focused(window);
                 this.sync_with_window(Some(window), None, cx);
@@ -1416,11 +1447,17 @@ impl LibraryView {
             search.has_more(),
         );
         let filtering = search.query().text.is_some() || self.filters.is_filtering();
+        let locale = i18n::locale(cx);
+        let locale_changed = self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.locale != locale);
         // A refresh presents the same settled UI until any result changes.
         let visible_loading = loading.filter(|load| *load != Load::Refresh);
         let unchanged = self.shown.as_ref().is_some_and(|shown| {
             !now_changed
                 && !waiting_changed
+                && !locale_changed
                 && shown.revision == revision
                 && shown.filtering == filtering
                 && shown.loading == visible_loading
@@ -1431,9 +1468,11 @@ impl LibraryView {
         });
         let rebuild = self.now != now
             || waiting_changed
+            || locale_changed
             || self.shown.as_ref().map(|shown| shown.revision) != Some(revision)
             || self.shown.as_ref().map(|shown| shown.filtering) != Some(filtering);
         let shown = (!unchanged).then(|| Shown {
+            locale,
             revision,
             filtering,
             loading: visible_loading,
@@ -1467,7 +1506,7 @@ impl LibraryView {
                     hidden_sessions.insert(row.session_id.as_str());
                 }
             }
-            self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today);
+            self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today, locale);
             self.measured = None;
             self.set_size = 0;
             // Each meeting's index among the meetings, from 0 (see
@@ -1709,10 +1748,7 @@ impl LibraryView {
             .results()
             .iter()
             .find(|hit| hit.meeting_id == id);
-        let title = hit
-            .map(|hit| broscribe_ipc::recording_words::meeting_title(hit.title.as_deref()))
-            .unwrap_or_default()
-            .to_owned();
+        let title = hit.and_then(|hit| hit.title.clone());
         let retry = hit.is_some_and(|hit| {
             hit.processing_status == broscribe_core::schema::ProcessingStatus::Failed
         });
@@ -1749,19 +1785,24 @@ impl LibraryView {
     fn show_row_menu(
         &mut self,
         origin: Point<Pixels>,
-        (id, title): (MeetingId, String),
+        (id, title): (MeetingId, Option<String>),
         retry_available: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
+        let locale = crate::i18n::locale(cx);
         self.row_menu = Some(kit::RowPopup::open(
             origin,
             &self.focus,
-            format!("Actions for {title}"),
+            crate::i18n::fmt_in(
+                locale,
+                crate::i18n::Key::LibraryRowActions,
+                &[("title", meeting_title(title.as_deref(), locale))],
+            ),
             window,
             cx,
-            |menu| Self::row_menu_items(menu, this, id, retry_available),
+            |menu| Self::row_menu_items(menu, this, id, retry_available, locale),
             Self::close_row_menu,
         ));
         cx.notify();
@@ -2096,7 +2137,7 @@ mod tests {
             hit("m-00000f", local(2026, 10, 8, 10)),
             hit("m-000007", local(2025, 11, 8, 10)),
         ];
-        let rows = group_by_day(&hits, today);
+        let rows = group_by_day_in(&hits, today, Locale::EnUs);
         assert_eq!(
             rows,
             vec![
@@ -2115,7 +2156,15 @@ mod tests {
                 LibraryRow::Meeting(6),
             ]
         );
-        assert!(group_by_day(&[], today).is_empty());
+        assert!(group_by_day_in(&[], today, Locale::EnUs).is_empty());
+        for (locale, month, previous) in [
+            (Locale::FrFr, "Octobre", "Novembre 2025"),
+            (Locale::PtBr, "Outubro", "Novembro de 2025"),
+        ] {
+            let rows = group_by_day_in(&hits[5..], today, locale);
+            assert_eq!(rows[0], LibraryRow::Day(month.into()));
+            assert_eq!(rows[2], LibraryRow::Day(previous.into()));
+        }
     }
 
     #[test]
@@ -2760,19 +2809,31 @@ mod tests {
             hit("m-00000a", local(2026, 11, 14, 9)),
             hit("m-00000b", local(2026, 11, 13, 8)),
         ];
-        let rows = group_by_day(&hits, today);
+        let rows = group_by_day_in(&hits, today, Locale::EnUs);
         let id = |s: &str| MeetingId::parse(s).unwrap();
         assert_eq!(meeting_row(&rows, &hits, &id("m-00000a")), Some(1));
         assert_eq!(meeting_row(&rows, &hits, &id("m-00000b")), Some(3));
         assert_eq!(meeting_row(&rows, &hits, &id("m-00000c")), None);
 
-        assert_eq!(summary(0, Some(Load::Search), false), "Searching…");
-        assert_eq!(summary(0, None, false), "0 matches");
-        assert_eq!(summary(1, None, false), "1 match");
-        assert_eq!(summary(100, None, true), "100+ matches");
-        assert_eq!(summary(100, Some(Load::More), true), "100+ matches");
-        assert_eq!(summary(3, Some(Load::Search), false), "Searching…");
-        assert_eq!(summary(3, Some(Load::Refresh), false), "3 matches");
+        assert_eq!(
+            summary_in(0, Some(Load::Search), false, Locale::EnUs),
+            "Searching…"
+        );
+        assert_eq!(summary_in(0, None, false, Locale::EnUs), "0 matches");
+        assert_eq!(summary_in(1, None, false, Locale::EnUs), "1 match");
+        assert_eq!(summary_in(100, None, true, Locale::EnUs), "100+ matches");
+        assert_eq!(
+            summary_in(100, Some(Load::More), true, Locale::EnUs),
+            "100+ matches"
+        );
+        assert_eq!(
+            summary_in(3, Some(Load::Search), false, Locale::EnUs),
+            "Searching…"
+        );
+        assert_eq!(
+            summary_in(3, Some(Load::Refresh), false, Locale::EnUs),
+            "3 matches"
+        );
     }
 
     /// The imports box is a plain group; each import is its own live line,
@@ -4203,6 +4264,20 @@ mod tests {
                 tree.read(tree.find("library-now")).1,
                 "Synthetic draft, Paused, Zoom"
             );
+            i18n::apply_locale(Locale::FrFr, cx);
+        });
+        daemon.update(&mut visual, |daemon, cx| {
+            daemon.panel.recording.as_mut().unwrap().title = None;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("library-now")).1,
+                "Réunion sans titre, En pause, Zoom"
+            );
+            i18n::apply_locale(Locale::EnUs, cx);
         });
         daemon.update(&mut visual, |daemon, cx| {
             daemon.panel.recording = None;
@@ -4347,6 +4422,72 @@ mod tests {
             assert!(row.ends_with("Imported file, Queued"), "{row}");
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn meetings_list_updates_copy_when_locale_changes(cx: &mut gpui::TestAppContext) {
+        let (_dir, _lib, _state, window, _view, _ids) = setup_library_test(cx, &["Synthetic sync"]);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(880.), px(720.)));
+        for (locale, search, placeholder, filters, sort, dates, summary, row_status) in [
+            (
+                Locale::EnUs,
+                "Search within filters",
+                "Search within filters",
+                "Filters",
+                "Sort",
+                ["Today", "Yesterday"],
+                "1 meeting",
+                "Imported file, Queued",
+            ),
+            (
+                Locale::FrFr,
+                "Rechercher dans les filtres",
+                "Rechercher",
+                "Filtres",
+                "Trier",
+                ["Aujourd’hui", "Hier"],
+                "1 réunion",
+                "Fichier importé, En file d’attente",
+            ),
+            (
+                Locale::PtBr,
+                "Buscar nos filtros",
+                "Buscar nos filtros",
+                "Filtros",
+                "Ordenar",
+                ["Hoje", "Ontem"],
+                "1 reunião",
+                "Arquivo importado, Na fila",
+            ),
+        ] {
+            visual.update(|_, cx| {
+                i18n::apply_locale(locale, cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    gpui::base::test_support::snapshots(window)
+                        .iter()
+                        .any(|node| node.placeholder() == Some(placeholder)),
+                    "expected search placeholder {placeholder:?}",
+                );
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.role == "TextInput" && node.name == search)
+                );
+                tree.assert_button_label("library-open-filters", filters);
+                assert_eq!(tree.read(tree.find("filter-sort")).1, sort);
+                let (_, day) = tree.read(tree.find("library-day-0"));
+                assert!(dates.contains(&day), "{day}");
+                assert_eq!(tree.read(tree.find("library-summary")).1, summary);
+                let (_, row) = tree.read(tree.find("library-meeting-1"));
+                assert!(row.starts_with("Synthetic sync, "), "{row}");
+                assert!(row.ends_with(row_status), "{row}");
+            });
+        }
     }
 
     #[gpui::test]

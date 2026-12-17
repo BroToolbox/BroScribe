@@ -9,12 +9,14 @@ use gpui::assets::IconName;
 use gpui::base::ElementExt as _;
 
 use super::*;
+use crate::i18n::{self, Key, MenuKey};
 use crate::menu::{
     BackFifteenSecondsShortcut, ExportMeeting, ForwardFifteenSecondsShortcut,
     ToggleMeetingPlaybackShortcut,
 };
 use crate::ui::format::{
-    count, language_name, length, local_date_time, progress_value, spoken_date_time,
+    count, language_name_in, length_in, local_date_time_in, progress_value, spoken_date_time_in,
+    spoken_length_in,
 };
 use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
 use crate::ui::select::{OptionItem, Picker};
@@ -70,18 +72,24 @@ impl JobDisplay {
 }
 
 pub(super) fn header_facts(
+    locale: crate::i18n::Locale,
     meeting: &Meeting,
     app: Option<&str>,
     audio: &AudioSource,
 ) -> (String, String) {
-    let mut facts = vec![local_date_time(&meeting.started_at)];
-    let mut label = vec![format!(
-        "Started {} local time",
-        spoken_date_time(&meeting.started_at)
+    let mut facts = vec![local_date_time_in(locale, &meeting.started_at)];
+    let mut label = vec![i18n::fmt_in(
+        locale,
+        Key::MeetingStartedLocal,
+        &[("time", &spoken_date_time_in(locale, &meeting.started_at))],
     )];
     if meeting.duration_s > 0. {
-        facts.push(length(meeting.duration_s));
-        label.push(format!("{} long", spoken_length(meeting.duration_s)));
+        facts.push(length_in(locale, meeting.duration_s));
+        label.push(i18n::fmt_in(
+            locale,
+            Key::MeetingDurationSpoken,
+            &[("duration", &spoken_length_in(locale, meeting.duration_s))],
+        ));
     }
     let mut add = |fact: &str| {
         facts.push(fact.to_owned());
@@ -91,18 +99,18 @@ pub(super) fn header_facts(
         add(app);
     }
     add(match meeting.source {
-        Source::Recording => "Recorded",
-        Source::Import => "Imported",
+        Source::Recording => i18n::t_in(locale, Key::MeetingRecorded),
+        Source::Import => i18n::t_in(locale, Key::MeetingImported),
     });
     match audio {
-        AudioSource::NoRecording => add("No recording"),
-        AudioSource::Deleted => add("Audio deleted"),
-        AudioSource::Missing { .. } => add("Recording missing"),
+        AudioSource::NoRecording => add(i18n::t_in(locale, Key::MeetingNoRecording)),
+        AudioSource::Deleted => add(i18n::t_in(locale, Key::MeetingAudioDeleted)),
+        AudioSource::Missing { .. } => add(i18n::t_in(locale, Key::MeetingRecordingMissing)),
         AudioSource::Available { .. } => {}
     }
     let mut languages = Vec::new();
     for span in &meeting.languages {
-        let name = language_name(&span.lang);
+        let name = language_name_in(locale, &span.lang);
         if !languages.contains(&name) {
             languages.push(name);
         }
@@ -111,10 +119,10 @@ pub(super) fn header_facts(
         add(&languages.join(", "));
     }
     match meeting.processing.status {
-        ProcessingStatus::Queued => add("Queued"),
-        ProcessingStatus::Analyzed => add("Identifying speakers…"),
-        ProcessingStatus::Provisional => add("Draft transcript"),
-        ProcessingStatus::Failed => add("Couldn't transcribe"),
+        ProcessingStatus::Queued => add(i18n::t_in(locale, Key::RecordSavingQueued)),
+        ProcessingStatus::Analyzed => add(i18n::t_in(locale, Key::MeetingIdentifying)),
+        ProcessingStatus::Provisional => add(i18n::t_in(locale, Key::MeetingDraftTranscript)),
+        ProcessingStatus::Failed => add(i18n::t_in(locale, Key::RecordSavingCouldntTranscribe)),
         ProcessingStatus::Done => {}
     }
     (facts.join(" · "), label.join(", "))
@@ -384,7 +392,8 @@ impl MeetingView {
             .as_ref()
             .is_some_and(|result| !result.summary.trim().is_empty());
         let delete = !self.dialog_open();
-        let locale = crate::i18n::Locale::EnUs;
+        let locale = i18n::locale(cx);
+        let more = i18n::t_in(locale, Key::MeetingMoreActions);
         let transcribe_block = self
             .transcribe_again_unavailable(data)
             .map(|key| crate::i18n::t_in(locale, key));
@@ -406,12 +415,12 @@ impl MeetingView {
         let referenced = recording_actions::is_referenced(data);
         let view = cx.weak_entity();
         Button::new("meeting-more")
-            .label("More")
+            .label(i18n::t_in(locale, Key::MeetingMore))
             .outline()
             .small()
             .dropdown_caret(true)
-            .accessibility_label("More meeting actions")
-            .opens_menu("More meeting actions", move |menu, _, _| {
+            .accessibility_label(more)
+            .opens_menu(more, move |menu, _, _| {
                 let action = |label, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
                     let view = view.clone();
                     kit::MenuItem::new(label).on_click(move |window, cx| {
@@ -424,7 +433,10 @@ impl MeetingView {
                 };
                 menu.width(gpui::rems(18.5))
                     .when(narrow, |menu| {
-                        menu.item(action("Export…", Self::present_export).icon(IconName::Download))
+                        menu.item(
+                            action(i18n::t_in(locale, Key::ImportExport), Self::present_export)
+                                .icon(IconName::Download),
+                        )
                     })
                     .item(
                         action(rename_label, |this, window, cx| {
@@ -434,14 +446,20 @@ impl MeetingView {
                         .shortcut_for(crate::menu::RenameMeeting),
                     )
                     .item(
-                        action("Copy transcript", |this, _, cx| this.copy_transcript(cx))
-                            .icon(IconName::Copy)
-                            .disabled(!copy),
+                        action(
+                            i18n::t_menu_in(locale, MenuKey::MenuMeetingCopyTranscript, false),
+                            |this, _, cx| this.copy_transcript(cx),
+                        )
+                        .icon(IconName::Copy)
+                        .disabled(!copy),
                     )
                     .when(copy_summary, |menu| {
                         menu.item(
-                            action("Copy summary", |this, _, cx| this.copy_summary(cx))
-                                .icon(IconName::FileText),
+                            action(
+                                i18n::t_menu_in(locale, MenuKey::MenuMeetingCopySummary, false),
+                                |this, _, cx| this.copy_summary(cx),
+                            )
+                            .icon(IconName::FileText),
                         )
                     })
                     .item(
@@ -454,27 +472,32 @@ impl MeetingView {
                     .when(allowed && !referenced, |menu| {
                         let view = view.clone();
                         menu.item(
-                            kit::MenuItem::new(recording_actions::keep_recording_label(kept))
-                                .on_click(move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.set_recording_keep_choice(!kept, window, cx)
-                                    });
-                                })
-                                .icon(IconName::Lock)
-                                .disabled(keep_reason.is_some())
-                                .when_some(keep_reason, kit::MenuItem::detail),
+                            kit::MenuItem::new(recording_actions::keep_recording_label(
+                                kept, locale,
+                            ))
+                            .on_click(move |window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.set_recording_keep_choice(!kept, window, cx)
+                                });
+                            })
+                            .icon(IconName::Lock)
+                            .disabled(keep_reason.is_some())
+                            .when_some(keep_reason, kit::MenuItem::detail),
                         )
                     })
                     .when(owned, |menu| {
                         menu.item(
-                            action("Delete recording", Self::offer_delete_recording)
-                                .icon(IconName::VolumeX)
-                                .disabled(!manage),
+                            action(
+                                i18n::t_in(locale, Key::MeetingDeleteRecording),
+                                Self::offer_delete_recording,
+                            )
+                            .icon(IconName::VolumeX)
+                            .disabled(!manage),
                         )
                     })
                     .item(
                         action(
-                            "When the recording is deleted",
+                            i18n::t_in(locale, Key::MeetingRecordingRetention),
                             Self::show_recording_retention_from_more,
                         )
                         .icon(IconName::HardDrive),
@@ -482,7 +505,7 @@ impl MeetingView {
                     .when(reveal, |menu| {
                         let view = view.clone();
                         let label =
-                            NativePlatform::host_platform().reveal_object_label("recording");
+                            i18n::reveal_recording_in(locale, NativePlatform::host_platform());
                         menu.item(kit::MenuItem::new(label).icon(IconName::Folder).on_click(
                             move |_, cx| {
                                 if let Some(view) = view.upgrade() {
@@ -496,7 +519,7 @@ impl MeetingView {
                     })
                     .separator()
                     .item(
-                        kit::MenuItem::new("Keyboard shortcuts")
+                        kit::MenuItem::new(i18n::t_in(locale, Key::ShortcutsDialogTitle))
                             .icon(IconName::Keyboard)
                             .on_click(|window, cx| {
                                 crate::menu::show_meeting_shortcuts(window.window_handle(), cx)
@@ -551,7 +574,8 @@ impl MeetingView {
         let theme = cx.theme();
         let narrow = self.header_narrow;
         let meeting = &data.meeting;
-        let (facts, spoken) = header_facts(meeting, data.app_name.as_deref(), &data.audio);
+        let locale = i18n::locale(cx);
+        let (facts, spoken) = header_facts(locale, meeting, data.app_name.as_deref(), &data.audio);
         let view = cx.weak_entity();
         let min = window.rem_size() * 40.;
         let viewport = window.viewport_size().width;
@@ -689,12 +713,12 @@ impl MeetingView {
                         .child(kit::status_line(
                             "meeting-exported",
                             StatusKind::Done,
-                            format!("Exported “{file}”."),
+                            i18n::fmt(i18n::Key::MeetingExported, &[("file", &file)], cx),
                             cx,
                         ))
                         .child(
                             Button::new("show-export")
-                                .label(NativePlatform::host_platform().reveal_label())
+                                .label(i18n::reveal_label(NativePlatform::host_platform(), cx))
                                 .ghost()
                                 .small()
                                 .on_click(move |_, _, cx| {
@@ -781,7 +805,11 @@ impl MeetingView {
                 text_line(
                     "meeting-detected-language",
                     Role::Label,
-                    format!("Detected language: {}", language_name(language)),
+                    i18n::fmt_in(
+                        locale,
+                        Key::MeetingDetectedLanguage,
+                        &[("language", &language_name_in(locale, language))],
+                    ),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground)
@@ -1125,7 +1153,10 @@ impl MeetingView {
                     .children(folder.map(|folder| {
                         button(
                             "recording-show-folder",
-                            NativePlatform::host_platform().reveal_object_label("folder"),
+                            i18n::reveal_folder_in(
+                                i18n::locale(cx),
+                                NativePlatform::host_platform(),
+                            ),
                             true,
                             cx,
                             move |_, _, cx| crate::views::export::reveal_file(&folder, cx),

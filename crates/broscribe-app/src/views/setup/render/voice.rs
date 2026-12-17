@@ -1,4 +1,6 @@
 use super::*;
+use crate::i18n::{self, Key};
+use crate::ui::format::{language_autonym, language_name_in};
 
 impl SetupAssistant {
     pub(in crate::views::setup) fn render_meter(&self, cx: &App) -> Option<AnyElement> {
@@ -165,7 +167,8 @@ impl SetupAssistant {
             .as_ref()
             .and_then(|p| p.as_ref().ok())
             .map(|p| p.lang.as_str());
-        for (lang, label) in VOICE_LANGUAGES {
+        for lang in VOICE_LANGUAGES {
+            let label = language_autonym(lang);
             languages = languages.option(
                 choice(
                     SharedString::from(format!("voice-language-{lang}")),
@@ -336,14 +339,16 @@ impl SetupAssistant {
             }
             Some(Ok(p)) => {
                 let phrase = stage.shows_phrase();
+                let language = language_name_in(i18n::locale(cx), &p.lang);
                 let (label, instruction, text, aria) = if phrase {
                     (
                         PHRASE_LABEL,
                         phrase_instruction(),
                         p.confirmation.clone(),
-                        format!(
-                            "Confirmation reading ({})",
-                            crate::ui::format::language_name(&p.lang)
+                        i18n::fmt(
+                            Key::SetupConfirmationReading,
+                            &[("language", &language)],
+                            cx,
                         ),
                     )
                 } else {
@@ -351,10 +356,7 @@ impl SetupAssistant {
                         FIRST_RECORDING_LABEL,
                         FIRST_RECORDING_INSTRUCTION.to_owned(),
                         p.text.clone(),
-                        format!(
-                            "Passage to read ({})",
-                            crate::ui::format::language_name(&p.lang)
-                        ),
+                        i18n::fmt(Key::SetupPassage, &[("language", &language)], cx),
                     )
                 };
                 el = el

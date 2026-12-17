@@ -4627,18 +4627,20 @@ impl ChoiceNodes {
     }
 }
 
-pub(crate) fn role_label(role: &str) -> String {
-    match role {
-        "vad" => "Speech detection".into(),
-        "asr" => "Transcription".into(),
-        "live" => "Live preview".into(),
-        "diarization" => "Speaker separation".into(),
-        "speaker_embedding" => "Speaker recognition".into(),
-        "text_embedding" => "Search".into(),
-        "ocr" => "Tile OCR".into(),
-        "llm" => "Language model".into(),
-        _ => "Other models".into(),
-    }
+pub(crate) fn role_label(role: &str, cx: &App) -> &'static str {
+    use crate::i18n::{self, Key};
+    let key = match role {
+        "vad" => Key::SpeechModelsRoleDetection,
+        "asr" => Key::SpeechModelsRoleTranscription,
+        "live" => Key::SpeechModelsRoleLive,
+        "diarization" => Key::SpeechModelsRoleSeparation,
+        "speaker_embedding" => Key::SpeechModelsRoleRecognition,
+        "text_embedding" => Key::SettingsSpeechSearchHeading,
+        "ocr" => Key::SpeechModelsRoleOcr,
+        "llm" => Key::SpeechModelsRoleLanguageModel,
+        _ => Key::SpeechModelsRoleOther,
+    };
+    i18n::t(key, cx)
 }
 
 /// Roles `models use` accepts in this version.
@@ -4702,7 +4704,10 @@ pub(crate) fn speech_model_choices<V: 'static>(
         if multilingual {
             facts.push(i18n::t(Key::SpeechManyLanguages, cx).to_owned());
         } else if row.languages.len() == 1 {
-            facts.push(crate::ui::format::language_name(&row.languages[0]).to_owned());
+            facts.push(crate::ui::format::language_name_in(
+                i18n::locale(cx),
+                &row.languages[0],
+            ));
         } else if !row.languages.is_empty() {
             facts.push(i18n::fmt(
                 Key::SpeechLanguages,
@@ -6358,7 +6363,7 @@ mod tests {
             Some("Transcription can’t run until 1 model is downloaded (1.0 MB).")
         );
         assert_eq!(
-            model_state_label("corrupt: checksum"),
+            model_state_label("corrupt: checksum", crate::i18n::Locale::EnUs),
             "Damaged. Download again."
         );
         assert!(transcription_block(&[]).is_none());

@@ -2378,11 +2378,7 @@ struct Passage {
     confirmation: String,
 }
 
-const VOICE_LANGUAGES: [(&str, &str); 3] = [
-    ("en", "English"),
-    ("pt-BR", "Português (Brasil)"),
-    ("pt-PT", "Português (Portugal)"),
-];
+const VOICE_LANGUAGES: [&str; 3] = ["en", "pt-BR", "pt-PT"];
 
 /// Where the Your voice step is; the step's prompt and actions follow it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4682,9 +4678,7 @@ impl SetupAssistant {
     }
 
     fn choose_passage_language(&mut self, lang: &str, cx: &mut Context<Self>) {
-        if !self.can_change_passage_language(cx)
-            || !VOICE_LANGUAGES.iter().any(|(id, _)| *id == lang)
-        {
+        if !self.can_change_passage_language(cx) || !VOICE_LANGUAGES.contains(&lang) {
             return;
         }
         self.passage_language = Some(lang.to_owned());

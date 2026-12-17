@@ -91,15 +91,6 @@ pub(crate) fn due(day: NaiveDate, today: NaiveDate, overdue: bool) -> (String, S
     (shown, format!("Due {spoken}{suffix}"))
 }
 
-/// Group headings spell out the weekday and month.
-pub(crate) fn date_heading(day: NaiveDate, today: NaiveDate) -> String {
-    if day == today || today.pred_opt() == Some(day) {
-        date(day, today)
-    } else {
-        spoken_day(day, today)
-    }
-}
-
 pub(crate) fn spoken_estimate(seconds: f64) -> String {
     match broscribe_core::display_units::estimated_seconds(seconds) {
         0 => "under 1 minute".to_owned(),
@@ -189,79 +180,98 @@ pub(crate) fn progress_value(fraction: f64) -> Option<u8> {
         .then(|| (fraction.clamp(0., 1.) * 100.).round() as u8)
 }
 
-/// Language names are display data. The registry supplies model support.
-pub(crate) const LANGUAGE_NAMES: &[(&str, &str)] = &[
-    ("en", "English"),
-    ("pt", "Português · Portuguese"),
-    ("pt-BR", "Português (Brasil) · Portuguese (Brazil)"),
-    ("pt-PT", "Português (Portugal) · Portuguese (Portugal)"),
-    ("es", "Español · Spanish"),
-    ("fr", "Français · French"),
-    ("de", "Deutsch · German"),
-    ("it", "Italiano · Italian"),
-    ("nl", "Nederlands · Dutch"),
-    ("ja", "日本語 · Japanese"),
-    ("zh", "中文 · Chinese"),
-    ("ko", "한국어 · Korean"),
-    ("ar", "العربية · Arabic"),
-    ("hi", "हिन्दी · Hindi"),
-    ("ru", "Русский · Russian"),
-    ("uk", "Українська · Ukrainian"),
-    ("pl", "Polski · Polish"),
-    ("sv", "Svenska · Swedish"),
-    ("da", "Dansk · Danish"),
-    ("nb", "Norsk bokmål · Norwegian Bokmål"),
-    ("no", "Norsk · Norwegian"),
-    ("fi", "Suomi · Finnish"),
-    ("el", "Ελληνικά · Greek"),
-    ("cs", "Čeština · Czech"),
-    ("sk", "Slovenčina · Slovak"),
-    ("sl", "Slovenščina · Slovenian"),
-    ("hr", "Hrvatski · Croatian"),
-    ("ro", "Română · Romanian"),
-    ("bg", "Български · Bulgarian"),
-    ("hu", "Magyar · Hungarian"),
-    ("et", "Eesti · Estonian"),
-    ("lv", "Latviešu · Latvian"),
-    ("lt", "Lietuvių · Lithuanian"),
-    ("mt", "Malti · Maltese"),
-    ("tr", "Türkçe · Turkish"),
-    ("vi", "Tiếng Việt · Vietnamese"),
-    ("id", "Bahasa Indonesia · Indonesian"),
-    ("th", "ไทย · Thai"),
-    ("ca", "Català · Catalan"),
+/// Stable tags and autonyms in picker order. Localized glosses come from the catalogue.
+pub(crate) const LANGUAGE_NAMES: &[(&str, (&str, Key))] = &[
+    ("en", ("English", Key::LanguageNameEn)),
+    ("pt", ("Português", Key::LanguageNamePt)),
+    ("pt-BR", ("Português (Brasil)", Key::LanguageNamePtBr)),
+    ("pt-PT", ("Português (Portugal)", Key::LanguageNamePtPt)),
+    ("es", ("Español", Key::LanguageNameEs)),
+    ("fr", ("Français", Key::LanguageNameFr)),
+    ("de", ("Deutsch", Key::LanguageNameDe)),
+    ("it", ("Italiano", Key::LanguageNameIt)),
+    ("nl", ("Nederlands", Key::LanguageNameNl)),
+    ("ja", ("日本語", Key::LanguageNameJa)),
+    ("zh", ("中文", Key::LanguageNameZh)),
+    ("ko", ("한국어", Key::LanguageNameKo)),
+    ("ar", ("العربية", Key::LanguageNameAr)),
+    ("hi", ("हिन्दी", Key::LanguageNameHi)),
+    ("ru", ("Русский", Key::LanguageNameRu)),
+    ("uk", ("Українська", Key::LanguageNameUk)),
+    ("pl", ("Polski", Key::LanguageNamePl)),
+    ("sv", ("Svenska", Key::LanguageNameSv)),
+    ("da", ("Dansk", Key::LanguageNameDa)),
+    ("nb", ("Norsk bokmål", Key::LanguageNameNb)),
+    ("no", ("Norsk", Key::LanguageNameNo)),
+    ("fi", ("Suomi", Key::LanguageNameFi)),
+    ("el", ("Ελληνικά", Key::LanguageNameEl)),
+    ("cs", ("Čeština", Key::LanguageNameCs)),
+    ("sk", ("Slovenčina", Key::LanguageNameSk)),
+    ("sl", ("Slovenščina", Key::LanguageNameSl)),
+    ("hr", ("Hrvatski", Key::LanguageNameHr)),
+    ("ro", ("Română", Key::LanguageNameRo)),
+    ("bg", ("Български", Key::LanguageNameBg)),
+    ("hu", ("Magyar", Key::LanguageNameHu)),
+    ("et", ("Eesti", Key::LanguageNameEt)),
+    ("lv", ("Latviešu", Key::LanguageNameLv)),
+    ("lt", ("Lietuvių", Key::LanguageNameLt)),
+    ("mt", ("Malti", Key::LanguageNameMt)),
+    ("tr", ("Türkçe", Key::LanguageNameTr)),
+    ("vi", ("Tiếng Việt", Key::LanguageNameVi)),
+    ("id", ("Bahasa Indonesia", Key::LanguageNameId)),
+    ("th", ("ไทย", Key::LanguageNameTh)),
+    ("ca", ("Català", Key::LanguageNameCa)),
 ];
 
-fn known_language_name(code: &str) -> Option<&'static str> {
+fn language_names(code: &str) -> Option<(&'static str, Key)> {
     LANGUAGE_NAMES
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(code))
-        .map(|(_, name)| *name)
+        .map(|(_, names)| *names)
 }
 
-pub(crate) fn language_name(tag: &str) -> &'static str {
+pub(crate) fn language_autonym(tag: &str) -> &str {
+    language_names(tag).map_or(tag, |(autonym, _)| autonym)
+}
+
+pub(crate) fn language_label_in(locale: Locale, (autonym, key): (&str, Key)) -> String {
+    let exonym = i18n::t_in(locale, key);
+    if autonym == exonym {
+        autonym.to_owned()
+    } else {
+        format!("{autonym} · {exonym}")
+    }
+}
+
+fn known_language_name_in(locale: Locale, code: &str) -> Option<String> {
+    language_names(code).map(|names| language_label_in(locale, names))
+}
+
+pub(crate) fn language_name_in(locale: Locale, tag: &str) -> String {
     if tag.is_empty() || tag.eq_ignore_ascii_case("auto") {
-        return "Detect automatically";
+        return i18n::t_in(locale, Key::FormatLanguageDetectAutomatically).to_owned();
     }
     let base = tag.split('-').next().unwrap_or(tag);
-    known_language_name(tag)
-        .or_else(|| known_language_name(base))
-        .unwrap_or("Other language")
+    known_language_name_in(locale, tag)
+        .or_else(|| known_language_name_in(locale, base))
+        .unwrap_or_else(|| i18n::t_in(locale, Key::FormatLanguageOther).to_owned())
 }
 
 /// Human-readable display name for a language tag in pickers.
 /// Known tags resolve from `LANGUAGE_NAMES`, unlisted regional variants preserve
 /// their canonical tag (e.g. `"Français · French (fr-CA)"`), and unknown BCP 47
 /// tags keep their canonical code instead of collapsing into `"Other language"`.
-pub(crate) fn language_display_name(tag: &str) -> String {
+pub(crate) fn language_display_name_in(locale: Locale, tag: &str) -> String {
     let trimmed = tag.trim();
     let canonical = broscribe_core::config::normalize_language_tag(trimmed)
         .unwrap_or_else(|| trimmed.to_owned());
-    if let Some(exact) = known_language_name(&canonical).or_else(|| known_language_name(trimmed)) {
-        return exact.to_owned();
+    if let Some(exact) = known_language_name_in(locale, &canonical)
+        .or_else(|| known_language_name_in(locale, trimmed))
+    {
+        return exact;
     }
     if let Some((base, _)) = canonical.split_once('-')
-        && let Some(base_name) = known_language_name(base)
+        && let Some(base_name) = known_language_name_in(locale, base)
     {
         return format!("{base_name} ({canonical})");
     }
@@ -359,7 +369,7 @@ pub(super) fn short_month(locale: Locale, month0: usize) -> &'static str {
     }
 }
 
-pub(super) fn full_month(locale: Locale, month0: usize) -> &'static str {
+pub(crate) fn full_month(locale: Locale, month0: usize) -> &'static str {
     const EN: [&str; 12] = [
         "January",
         "February",
@@ -599,41 +609,24 @@ pub(crate) fn due_in(
 
 /// Decimal storage units localized (`o/ko/Mo/Go/To` and `,` in `fr-FR`, `,` in `pt-BR`).
 pub fn bytes_in(locale: Locale, bytes: u64) -> String {
-    let units: [(&str, u64); 4] = match locale {
-        Locale::EnUs | Locale::PtBr => [
-            ("TB", 1_000_000_000_000),
-            ("GB", 1_000_000_000),
-            ("MB", 1_000_000),
-            ("KB", 1_000),
-        ],
-        Locale::FrFr => [
-            ("To", 1_000_000_000_000),
-            ("Go", 1_000_000_000),
-            ("Mo", 1_000_000),
-            ("ko", 1_000),
-        ],
-    };
-    let sep = match locale {
-        Locale::EnUs | Locale::PtBr => " ",
-        Locale::FrFr => "\u{00a0}",
-    };
-    for (unit, divisor) in units {
-        if bytes >= divisor {
-            let value = bytes as f64 / divisor as f64;
-            let num = if value < 9.95 {
-                format!("{value:.1}")
-            } else {
-                format!("{value:.0}")
-            };
-            let formatted = match locale {
-                Locale::EnUs => num,
-                Locale::PtBr | Locale::FrFr => num.replace('.', ","),
-            };
-            return format!("{formatted}{sep}{unit}");
-        }
+    use broscribe_core::display_units::{ByteUnit, byte_parts};
+
+    let (mut number, unit) = byte_parts(bytes);
+    if locale != Locale::EnUs {
+        number = number.replace('.', ",");
     }
-    let byte_unit = if locale == Locale::FrFr { "o" } else { "B" };
-    format!("{bytes}{sep}{byte_unit}")
+    if locale == Locale::FrFr {
+        let suffix = match unit {
+            ByteUnit::Byte => "o",
+            ByteUnit::Kilobyte => "ko",
+            ByteUnit::Megabyte => "Mo",
+            ByteUnit::Gigabyte => "Go",
+            ByteUnit::Terabyte => "To",
+        };
+        format!("{number}\u{00a0}{suffix}")
+    } else {
+        format!("{number} {}", unit.symbol())
+    }
 }
 
 /// Compact localized duration (`s`, `min`, `h`, using `U+00A0` in `fr-FR`).
@@ -743,6 +736,10 @@ pub(crate) fn seconds_in(locale: Locale, value: u64) -> String {
 /// Format a non-negative integer with locale thousands grouping (`,` in en-US,
 /// `.` in pt-BR, `U+00A0` in fr-FR).
 pub fn integer_in(locale: Locale, value: usize) -> String {
+    count_in(locale, value as u64)
+}
+
+pub(crate) fn count_in(locale: Locale, value: u64) -> String {
     let sep = match locale {
         Locale::EnUs => ',',
         Locale::PtBr => '.',
@@ -966,7 +963,7 @@ mod prop_tests {
         ) {
             let short = date(day, today);
             let spoken = spoken_day(day, today);
-            let heading = date_heading(day, today);
+            let heading = date_heading_in(Locale::EnUs, day, today);
             let (due_shown, due_spoken) = due(day, today, overdue);
 
             prop_assert!(!short.is_empty() && !spoken.is_empty() && !heading.is_empty());
@@ -1021,7 +1018,7 @@ mod prop_tests {
 
         #[test]
         fn prop_language_name_handles_arbitrary_tags(tag in "\\PC{0,40}") {
-            let name = language_name(&tag);
+            let name = language_name_in(Locale::EnUs, &tag);
             prop_assert!(!name.is_empty());
             if tag.is_empty() || tag.eq_ignore_ascii_case("auto") {
                 prop_assert_eq!(name, "Detect automatically");
@@ -1150,6 +1147,11 @@ mod localized_tests {
 
     #[test]
     fn localized_bytes_durations_percent_and_seconds_match_conventions() {
+        for size in [0, 999, 1_000, 9_949, 9_950, 999_999, u64::MAX] {
+            assert_eq!(bytes_in(Locale::EnUs, size), bytes(size));
+        }
+        assert_eq!(bytes_in(Locale::PtBr, 9_949), "9,9 KB");
+        assert_eq!(bytes_in(Locale::FrFr, 9_950), "10\u{00a0}ko");
         assert_eq!(bytes_in(Locale::EnUs, 1_500), "1.5 KB");
         assert_eq!(bytes_in(Locale::PtBr, 1_500), "1,5 KB");
         assert_eq!(bytes_in(Locale::FrFr, 1_500), "1,5\u{00a0}ko");
@@ -1213,17 +1215,59 @@ mod localized_tests {
 
     #[test]
     fn language_display_name_preserves_variants_and_custom_tags() {
-        assert_eq!(language_display_name("en"), "English");
+        let en = Locale::EnUs;
+        assert_eq!(language_display_name_in(en, "en"), "English");
         assert_eq!(
-            language_display_name("pt-BR"),
+            language_display_name_in(en, "pt-BR"),
             "Português (Brasil) · Portuguese (Brazil)"
         );
         assert_eq!(
-            language_display_name("pt-br"),
+            language_display_name_in(en, "pt-br"),
             "Português (Brasil) · Portuguese (Brazil)"
         );
-        assert_eq!(language_display_name("fr-CA"), "Français · French (fr-CA)");
-        assert_eq!(language_display_name("yue-hant"), "yue-Hant");
-        assert_eq!(language_display_name("yue-Hant"), "yue-Hant");
+        assert_eq!(
+            language_display_name_in(en, "fr-CA"),
+            "Français · French (fr-CA)"
+        );
+        assert_eq!(language_display_name_in(en, "yue-hant"), "yue-Hant");
+        assert_eq!(language_display_name_in(en, "yue-Hant"), "yue-Hant");
+    }
+
+    #[test]
+    fn speech_language_names_localize_glosses_and_keep_autonyms() {
+        let pt = Locale::PtBr;
+        let fr = Locale::FrFr;
+        assert_eq!(language_display_name_in(pt, "pt"), "Português");
+        assert_eq!(
+            language_display_name_in(pt, " pt-br "),
+            "Português (Brasil)"
+        );
+        assert_eq!(language_display_name_in(pt, "it"), "Italiano");
+        assert_eq!(language_display_name_in(pt, "ja"), "日本語 · Japonês");
+        assert_eq!(language_display_name_in(fr, "ja"), "日本語 · Japonais");
+        assert_eq!(language_display_name_in(fr, "FR-ca"), "Français (fr-CA)");
+        assert_eq!(
+            language_display_name_in(fr, "pt-BR"),
+            "Português (Brasil) · Portugais (Brésil)"
+        );
+        assert_eq!(language_display_name_in(fr, "yue-hant"), "yue-Hant");
+        assert_eq!(language_display_name_in(pt, "und"), "und");
+        assert_eq!(language_autonym("pt-BR"), "Português (Brasil)");
+    }
+
+    #[test]
+    fn speech_language_summary_localizes_base_names_and_fallbacks() {
+        assert_eq!(language_name_in(Locale::FrFr, "fr-CA"), "Français");
+        assert_eq!(language_name_in(Locale::PtBr, "ja-JP"), "日本語 · Japonês");
+        assert_eq!(
+            language_name_in(Locale::PtBr, "auto"),
+            "Detectar automaticamente"
+        );
+        assert_eq!(
+            language_name_in(Locale::FrFr, ""),
+            "Détecter automatiquement"
+        );
+        assert_eq!(language_name_in(Locale::PtBr, "und"), "Outro idioma");
+        assert_eq!(language_name_in(Locale::FrFr, "und"), "Autre langue");
     }
 }

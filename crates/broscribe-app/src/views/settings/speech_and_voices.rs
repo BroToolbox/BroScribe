@@ -156,7 +156,7 @@ impl SettingsView {
                 .map(|profile| {
                     (
                         profile.description.clone(),
-                        crate::ui::format::language_display_name(&language),
+                        crate::ui::format::language_display_name_in(locale, &language),
                     )
                 })
         };

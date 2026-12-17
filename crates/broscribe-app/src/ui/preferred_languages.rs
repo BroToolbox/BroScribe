@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use super::Spoken as _;
-use super::format::language_display_name;
+use super::format::language_display_name_in;
 use super::kit::{self, Button};
 use super::select::Picker;
 use super::type_scale::{TextRole, TextRoleExt as _};
@@ -287,7 +287,7 @@ impl RenderOnce for PreferredLanguagesEditorElement {
 
         for (index, tag) in self.languages.iter().enumerate() {
             let code = tag.to_ascii_uppercase();
-            let name = language_display_name(tag);
+            let name = language_display_name_in(locale, tag);
             let bare_code = name.eq_ignore_ascii_case(&code);
             let move_disabled = index == 0 || self.saving;
             let move_reason = if self.saving {
