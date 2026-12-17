@@ -157,6 +157,13 @@ impl SearchHit {
     }
 }
 
+/// Fields needed to choose a meeting when linking or filtering an action.
+pub struct ActionMeeting {
+    pub meeting_id: MeetingId,
+    pub title: Option<String>,
+    pub started_at: DateTime<FixedOffset>,
+}
+
 /// One matching meeting.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MeetingHit {
@@ -186,6 +193,9 @@ pub struct MeetingHit {
 /// the meeting, whether linked as a participant, speaker or line attribution.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct MeetingRowDetails {
+    /// Local display and filtering only. Ordinary recordings are meetings.
+    #[serde(skip)]
+    pub import_kind: ImportKind,
     pub participants: Vec<MeetingParticipant>,
     pub people_count: u32,
     /// Actionable unnamed voices, using Review's placement and grouping.
@@ -653,18 +663,22 @@ struct MeetingDetailStatements<'a> {
     facts: rusqlite::Statement<'a>,
     participants: rusqlite::Statement<'a>,
     voices: &'a MeetingVoices,
+    fallback: Option<&'a Library>,
+    lookup: std::cell::OnceCell<Option<crate::library::TolerantMeetingLookup<'a>>>,
 }
 
 struct MeetingDetails {
     row: MeetingRowDetails,
     status: ProcessingStatus,
     provisional_session_id: Option<String>,
-    /// Only imports can need a file lookup while their kind is being indexed.
-    import_kind: Option<ImportKind>,
 }
 
 impl<'a> MeetingDetailStatements<'a> {
-    fn new(index: &'a Index, voices: &'a MeetingVoices) -> Result<Self> {
+    fn new(
+        index: &'a Index,
+        voices: &'a MeetingVoices,
+        fallback: Option<&'a Library>,
+    ) -> Result<Self> {
         let provisional = if voices.counts.is_some() {
             "m.provisional_session_id"
         } else {
@@ -713,6 +727,8 @@ impl<'a> MeetingDetailStatements<'a> {
                 ))
                 .map_err(db)?,
             voices,
+            fallback,
+            lookup: std::cell::OnceCell::new(),
         })
     }
 
@@ -728,6 +744,19 @@ impl<'a> MeetingDetailStatements<'a> {
                 ))
             })
             .map_err(db)?;
+        // Only imported rows need a file lookup until the kind is indexed.
+        let import_kind = match (kind, self.fallback) {
+            (None, _) => ImportKind::Meeting,
+            (Some(kind), None) => parse_enum(kind)?,
+            (Some(_), Some(lib)) => {
+                let id = meeting_id(id)?;
+                self.lookup
+                    .get_or_init(|| lib.meeting_lookup_tolerant().ok())
+                    .as_ref()
+                    .and_then(|lookup| lookup.load(&id).ok())
+                    .map_or(ImportKind::Meeting, |m| m.import_kind)
+            }
+        };
         let voices = self.voices.count(id);
         let mut participants = Vec::new();
         let mut people_count = 0;
@@ -751,6 +780,7 @@ impl<'a> MeetingDetailStatements<'a> {
         }
         Ok(MeetingDetails {
             row: MeetingRowDetails {
+                import_kind,
                 participants,
                 people_count,
                 unnamed_voice_count: voices.map(|count| count.actionable),
@@ -759,7 +789,6 @@ impl<'a> MeetingDetailStatements<'a> {
             },
             status: parse_enum(status)?,
             provisional_session_id,
-            import_kind: kind.map(parse_enum).transpose()?,
         })
     }
 }
@@ -1087,6 +1116,31 @@ impl Index {
         Ok(None)
     }
 
+    /// Fetch picker labels in one pass, without building review evidence,
+    /// looking up attendees or loading summaries for every meeting.
+    pub fn action_meetings(&self) -> Result<Vec<ActionMeeting>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT id, title, started_at FROM {} WHERE processing_status != ?1
+             ORDER BY started_unix DESC, id",
+                self.dated_meetings()
+            ))
+            .map_err(db)?;
+        let mut rows = stmt
+            .query([enum_str(&ProcessingStatus::Provisional)?])
+            .map_err(db)?;
+        let mut choices = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            choices.push(ActionMeeting {
+                meeting_id: meeting_id(&row.get::<_, String>(0).map_err(db)?)?,
+                title: row.get(1).map_err(db)?,
+                started_at: timestamp(&row.get::<_, String>(2).map_err(db)?)?,
+            });
+        }
+        Ok(choices)
+    }
+
     /// Uses the Meetings filter's definition of a saved summary.
     pub fn count_meetings_without_summary(&self) -> Result<usize> {
         if let Some(lib) = self.import_kind_fallback()? {
@@ -1220,27 +1274,17 @@ impl Index {
         hits: impl Iterator<Item = &'a mut SearchHit>,
         voices: &MeetingVoices,
     ) -> Result<()> {
-        let mut details = MeetingDetailStatements::new(self, voices)?;
         let fallback = self.import_kind_fallback()?;
-        let lookup = std::cell::OnceCell::new();
+        let mut details = MeetingDetailStatements::new(self, voices, fallback.as_ref())?;
         let mut cache = HashMap::new();
         for hit in hits {
             let details = match cache.entry(hit.meeting_id.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut row = details.read(hit.meeting_id.as_str())?;
-                    if let (Some(kind), Some(lib)) = (&mut row.import_kind, &fallback)
-                        && let Some(meeting) = lookup
-                            .get_or_init(|| lib.meeting_lookup_tolerant().ok())
-                            .as_ref()
-                            .and_then(|lookup| lookup.load(&hit.meeting_id).ok())
-                    {
-                        *kind = meeting.import_kind;
-                    }
-                    entry.insert(row)
+                    entry.insert(details.read(hit.meeting_id.as_str())?)
                 }
             };
-            if details.import_kind == Some(ImportKind::OtherAudio) {
+            if !details.row.import_kind.is_meeting() {
                 hit.speaker_name.clear();
                 hit.speaker_display_name = None;
             }
@@ -1959,7 +2003,8 @@ impl Index {
                 .map_err(db)?
         };
         let mut tags = self.tags_stmt()?;
-        let mut details = MeetingDetailStatements::new(self, voices)?;
+        let fallback = self.import_kind_fallback()?;
+        let mut details = MeetingDetailStatements::new(self, voices, fallback.as_ref())?;
         rows.into_iter()
             .map(|raw| meeting_hit(&self.conn, &mut tags, &mut details, raw))
             .collect()
@@ -2008,7 +2053,8 @@ impl Index {
             return Ok(Vec::new());
         };
         let mut tags = self.tags_stmt()?;
-        let mut details = MeetingDetailStatements::new(self, voices)?;
+        let fallback = self.import_kind_fallback()?;
+        let mut details = MeetingDetailStatements::new(self, voices, fallback.as_ref())?;
         let meetings = self.dated_meetings();
         let Some(text) = text else {
             let mut sql = Sql::new(format!(

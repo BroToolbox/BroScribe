@@ -148,6 +148,7 @@
   "actions.delete_stays": "Meetings, summaries and people stay in the library.",
   "actions.deleted": "Action deleted.",
   "actions.finish_edit": "Save or cancel the current action first.",
+  "actions.wait_for_save": "Wait for the current action to finish saving, then try again.",
   "actions.no_changes": "Change a field before saving.",
   "actions.text_required": "Enter one line of up to 4096 characters.",
   "actions.options": "Options for {text}",

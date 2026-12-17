@@ -279,17 +279,18 @@ impl TodayView {
     fn due_today(&self, cx: &Context<Self>) -> Option<Div> {
         let n = self.rows.as_ref()?.actions.due_count;
         (n > 0).then(|| {
-            div().flex().flex_wrap().items_center().child(
-                kit::text_action(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .child(kit::focus_target(kit::text_action(
                     "today-actions-due",
                     i18n::plural(PluralKey::ActionsDueCount, n as u64, cx),
                     cx,
                     |view, _, cx| {
                         view.emit(AppEvent::OpenTodayActions { due_today: true }, cx);
                     },
-                )
-                .text_color(crate::ui::brand::brand(cx).success),
-            )
+                )))
         })
     }
 
@@ -302,7 +303,7 @@ impl TodayView {
                 kind,
                 t(key),
                 "",
-                self.action_undo.as_ref().map(|edit| {
+                self.action_undo.as_ref().map(|(_, edit)| {
                     let edit = edit.clone();
                     let label = i18n::fmt(Key::ActionsUndoNamed, &[("text", &edit.text)], cx);
                     kit::text_action(

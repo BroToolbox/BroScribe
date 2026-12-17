@@ -99,6 +99,8 @@ impl ActionsView {
         cx: &mut Context<Self>,
     ) {
         if self.write.is_some() {
+            self.outcome = Some((kit::StatusKind::Pending, Key::ActionsWaitForSave));
+            cx.notify();
             return;
         }
         if let Some(editor) = &self.editor {
@@ -208,6 +210,7 @@ impl ActionsView {
                 match result {
                     Ok(()) => {
                         this.editor = None;
+                        this.panes[Pane::Actions.slot()].selected = None;
                         this.undo = None;
                         this.outcome = Some((kit::StatusKind::Done, success));
                         this.library_changed(cx);
@@ -342,13 +345,20 @@ impl ActionsView {
         });
         div()
             .id("actions-editor")
+            .key_context("ActionEditor")
             .role(Role::Group)
             .aria_label(title)
             .flex()
             .flex_col()
+            .flex_none()
             .gap(kit::SPACE_2)
             .px(kit::SPACE_4)
             .py(kit::SPACE_3)
+            .on_action(
+                cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
+                    this.cancel_editor(window, cx);
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
                     this.cancel_editor(window, cx);

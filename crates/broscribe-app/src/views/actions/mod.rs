@@ -137,6 +137,7 @@ impl Surface {
         self.view.update(cx, |view, cx| {
             let active = matches!(route, Route::Actions);
             if active && let Some(words) = from_search {
+                view.resume_focus = None;
                 view.pane = Pane::Actions;
                 view.words
                     .update(cx, |input, cx| input.set_value(words, window, cx));
@@ -554,15 +555,21 @@ impl ActionsView {
                 .and_then(|index| rows[..index].iter().rposition(selectable))
                 .or(current)
                 .or_else(last),
-            "enter" | "space" => {
-                if let Some(row) = current.or_else(first).map(|index| rows[index].clone()) {
-                    if event.keystroke.key == "space" {
-                        if let Row::Action(index) = row {
-                            self.toggle(index, pane, window, cx);
-                        }
-                    } else if let Some(source) = self.row_source(&row) {
-                        self.open_source(source, pane, cx);
-                    }
+            "space" => {
+                // A refresh or deletion can remove the selection. Never
+                // substitute the first item for a missing mutation target.
+                if let Some(Row::Action(index)) = current.map(|i| &rows[i]) {
+                    self.toggle(*index, pane, window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "enter" => {
+                if let Some(source) = current
+                    .or_else(first)
+                    .and_then(|i| self.row_source(&rows[i]))
+                {
+                    self.open_source(source, pane, cx);
                 }
                 cx.stop_propagation();
                 return;

@@ -6,7 +6,7 @@ mod render;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use broscribe_core::calendar::EventRecordingPolicy;
@@ -398,7 +398,7 @@ pub(crate) struct TodayView {
     review_error: Option<String>,
     rows: Option<LibraryRows>,
     action_write: Option<Task<()>>,
-    action_undo: Option<super::actions::data::Edit>,
+    action_undo: Option<(PathBuf, super::actions::data::Edit)>,
     action_feedback: Option<(StatusKind, crate::i18n::Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
@@ -695,6 +695,17 @@ impl TodayView {
         };
         let lib = state.library().clone();
         let config = state.config().clone();
+        if self
+            .library_version
+            .is_some_and(|prior| prior.day != version.day)
+            || self
+                .action_undo
+                .as_ref()
+                .is_some_and(|(root, _)| root != lib.root())
+        {
+            self.action_undo = None;
+            self.action_feedback = None;
+        }
         if self.review_count != count || self.review_error != error {
             self.review_count = count;
             self.review_error = error;
@@ -741,16 +752,30 @@ impl TodayView {
             return;
         }
         let lib = self.state.read(cx).library().clone();
+        let root = lib.root().to_path_buf();
+        if undo
+            && self
+                .action_undo
+                .as_ref()
+                .is_none_or(|(origin, _)| *origin != root)
+        {
+            return;
+        }
+        self.action_undo = None;
         self.action_feedback = Some((StatusKind::Pending, Key::CommonSaving));
         let job = cx.background_spawn(async move { data::write(&lib, edit) });
         self.action_write = Some(cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |view, cx| {
                 view.action_write = None;
-                view.action_undo = None;
+                if view.state.read(cx).library().root() != root {
+                    view.action_feedback = None;
+                    cx.notify();
+                    return;
+                }
                 view.action_feedback = Some(match result {
                     Ok(reverse) => {
-                        view.action_undo = (!undo).then_some(reverse);
+                        view.action_undo = (!undo).then_some((root, reverse));
                         (
                             StatusKind::Done,
                             if undo {

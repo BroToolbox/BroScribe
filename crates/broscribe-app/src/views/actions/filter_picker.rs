@@ -144,7 +144,10 @@ impl RenderOnce for FilterPicker {
             }
         });
         let current = state.read(cx);
-        let options_changed = !Arc::ptr_eq(&current.options, &self.options);
+        // An unlinked owner adds a temporary choice to the people catalog.
+        // Rebuilding that slice must not reset an in-progress search.
+        let options_changed =
+            !Arc::ptr_eq(&current.options, &self.options) && current.options != self.options;
         if options_changed || current.selected != self.selected {
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {

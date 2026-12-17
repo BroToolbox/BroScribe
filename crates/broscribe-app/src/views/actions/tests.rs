@@ -1019,6 +1019,14 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
         let focus = view.read(cx).panes[Pane::Actions.slot()].focus.clone();
         focus.focus(window, cx);
     });
+    // A refreshed list can have focus without a selected action.
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert!(
+        items(&lib)
+            .iter()
+            .all(|item| item.status == ActionStatus::Open)
+    );
     visual.simulate_keystrokes("home space");
     visual.run_until_parked();
     assert_eq!(
@@ -1552,19 +1560,27 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
 
 #[gpui::test]
 fn missing_summary_footer_navigates_to_the_filtered_meeting_library(cx: &mut TestAppContext) {
+    use broscribe_core::schema::ImportKind;
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
     seed(&lib, 0);
     ops::with_index(&lib, |tx, index| {
-        let mut meeting = Meeting::new(
-            MeetingId::random(),
-            MeetingSource::Import,
-            chrono::Local::now().fixed_offset(),
-        );
-        meeting.title = Some("Workshop without notes".into());
-        tx.create_meeting_dir(&meeting)?;
-        tx.save_meeting(&meeting)?;
-        index.upsert_meeting(tx, &meeting)
+        for (title, kind) in [
+            ("Workshop without notes", ImportKind::Meeting),
+            ("Recorded lecture", ImportKind::OtherAudio),
+        ] {
+            let mut meeting = Meeting::new(
+                MeetingId::random(),
+                MeetingSource::Import,
+                chrono::Local::now().fixed_offset(),
+            );
+            meeting.import_kind = kind;
+            meeting.title = Some(title.into());
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+        }
+        Ok(())
     })
     .unwrap();
     let app = state(cx, dir.path(), lib);
@@ -1591,6 +1607,12 @@ fn missing_summary_footer_navigates_to_the_filtered_meeting_library(cx: &mut Tes
             tree.nodes
                 .iter()
                 .any(|n| n.name.contains("Workshop without notes"))
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("Recorded lecture"))
         );
         assert!(
             !tree

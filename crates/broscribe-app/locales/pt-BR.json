@@ -142,6 +142,7 @@
   "actions.delete_stays": "As reuniões, os resumos e as pessoas ficam na biblioteca.",
   "actions.deleted": "Ação excluída.",
   "actions.finish_edit": "Salve ou cancele a ação atual primeiro.",
+  "actions.wait_for_save": "Aguarde a conclusão do salvamento da ação atual e tente novamente.",
   "actions.no_changes": "Altere um campo antes de salvar.",
   "actions.text_required": "Digite uma linha de até 4096 caracteres.",
   "actions.options": "Opções de {text}",

@@ -15,7 +15,6 @@ use chrono::{DateTime, Datelike as _, Days, FixedOffset, Local, NaiveDate, TimeZ
 use crate::i18n::{self, Key as CopyKey, Locale};
 use crate::ui::select::OptionItem;
 use broscribe_core::manual_actions::{self, Create};
-use broscribe_core::schema::ProcessingStatus;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Status {
@@ -197,7 +196,7 @@ impl Catalog {
             .filter(|item| item.source == ActionSource::Manual)
             .count();
         // New actions may belong to a meeting with no summary or actions yet.
-        let hits = index.search_meetings(&Default::default())?;
+        let hits = index.action_meetings()?;
         let mut titles = HashMap::new();
         for hit in &hits {
             *titles
@@ -206,7 +205,6 @@ impl Catalog {
         }
         let meetings = hits
             .iter()
-            .filter(|hit| hit.processing_status != ProcessingStatus::Provisional)
             .map(|hit| {
                 let title = meeting_title(hit.title.as_deref(), locale);
                 let label = if titles[title] > 1 {

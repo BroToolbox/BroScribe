@@ -142,6 +142,7 @@
   "actions.delete_stays": "Les réunions, les résumés et les personnes restent dans la bibliothèque.",
   "actions.deleted": "Action supprimée.",
   "actions.finish_edit": "Enregistrez ou annulez d’abord l’action en cours.",
+  "actions.wait_for_save": "Attendez la fin de l’enregistrement de l’action en cours, puis réessayez.",
   "actions.no_changes": "Modifiez un champ avant d’enregistrer.",
   "actions.text_required": "Saisissez une ligne de 4 096 caractères maximum.",
   "actions.options": "Options de {text}",
