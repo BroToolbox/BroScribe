@@ -161,13 +161,10 @@ impl LibraryView {
                 .child(
                     Button::new("library-import-button")
                         .debug_selector(|| "library-import-button".into())
+                        .icon(crate::ui::icons::IMPORT)
                         .label(i18n::t_in(locale, Key::LibraryImportButton))
                         .ghost()
-                        .tooltip_with_action(
-                            i18n::t_in(locale, Key::LibraryImportTooltip),
-                            &ImportRecordings,
-                            None,
-                        )
+                        .tooltip(i18n::t_in(locale, Key::LibraryImportTooltip))
                         .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx)))
                         .into_native(),
                 )

@@ -188,9 +188,16 @@ pub(crate) struct ChoiceOption {
     trailing: Option<AnyElement>,
     details: Option<AnyElement>,
     footnote: Option<AnyElement>,
+    card_icon: Option<gpui::assets::IconName>,
 }
 
 impl ChoiceOption {
+    /// A whole-card radio with a leading icon and a wrapping description.
+    pub(crate) fn card_icon(mut self, icon: gpui::assets::IconName) -> Self {
+        self.card_icon = Some(icon);
+        self
+    }
+
     pub(crate) fn details(mut self, element: impl IntoElement) -> Self {
         self.details = Some(element.into_any_element());
         self
@@ -251,6 +258,7 @@ pub(crate) fn choice(
         trailing: None,
         details: None,
         footnote: None,
+        card_icon: None,
     }
 }
 
@@ -562,7 +570,21 @@ fn choice_radio(
         .rounded(RADIUS_SMALL)
         .when(fit, |radio| radio.flex_1())
         .when(!fit, |radio| radio.max_w_full())
-        .child(indicator)
+        .when(option.card_icon.is_none(), |el| el.child(indicator))
+        .when_some(option.card_icon, |el, icon| {
+            el.flex_1()
+                .min_w(rems(13.75))
+                .p(SPACE_3)
+                .rounded(RADIUS_INSET)
+                .border_1()
+                .border_color(theme.border)
+                .when(checked, |el| {
+                    el.border_2()
+                        .border_color(brand(cx).primary)
+                        .bg(brand(cx).surface_inset)
+                })
+                .child(crate::ui::icons::icon(icon).size(rems(1.125)))
+        })
         .child(
             div()
                 .flex_auto()
@@ -573,13 +595,20 @@ fn choice_radio(
                 .child(
                     div()
                         .debug_selector(move || format!("choice-label: {label}"))
+                        .when(option.card_icon.is_some(), |el| {
+                            el.font_weight(FontWeight::SEMIBOLD)
+                        })
                         .when(disabled, |label| label.text_color(theme.muted_foreground))
                         .child(option.label.clone()),
                 )
                 .children(option.details.take()),
         );
     focus_ring(focus, radio)
-        .rounded(RADIUS_SMALL)
+        .rounded(if option.card_icon.is_some() {
+            RADIUS_INSET
+        } else {
+            RADIUS_SMALL
+        })
         .into_any_element()
 }
 

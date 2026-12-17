@@ -47,6 +47,11 @@ pub const FORM_WIDTH: Rems = rems(25.);
 /// Paint the dashed perimeter shared by unconfirmed avatars, chips and
 /// badges. A square is a circle and a wider element is a capsule.
 pub(super) fn dashed_pill(colour: Hsla, stroke: Rems) -> impl IntoElement {
+    dashed_border(colour, stroke, None)
+}
+
+/// Dashed outline for a drop target or a pill, inset within its bounds.
+pub(crate) fn dashed_border(colour: Hsla, stroke: Rems, corner: Option<Rems>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
@@ -57,6 +62,7 @@ pub(super) fn dashed_pill(colour: Hsla, stroke: Rems) -> impl IntoElement {
             let top = bounds.top() + inset;
             let bottom = bounds.bottom() - inset;
             let radius = (right - left).min(bottom - top) / 2.;
+            let radius = corner.map_or(radius, |r| radius.min(r.to_pixels(window.rem_size())));
             if radius <= Pixels::ZERO {
                 return;
             }

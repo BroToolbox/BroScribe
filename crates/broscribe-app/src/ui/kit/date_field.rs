@@ -18,6 +18,8 @@
 //! (each read with its full date and state), and the calendar has no box
 //! of its own: the popover is its frame.
 
+use crate::i18n::{self, Key, t};
+use crate::ui::format::{full_month, full_weekday, short_weekday};
 use std::rc::Rc;
 
 use chrono::{Datelike as _, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime};
@@ -36,8 +38,6 @@ use gpui::{
 use super::{
     Button, CONTROL_MD, KitPopover, RADIUS_CONTROL, RADIUS_SMALL, SPACE_1, SPACE_2, SPACE_HALF,
 };
-use crate::i18n::{self, Key};
-use crate::ui::format;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 
 /// A day's square, and the gap between days.
@@ -49,14 +49,46 @@ const DAY_GAP: Rems = SPACE_HALF;
 const CALENDAR_WIDTH: Rems = rems(7. * DAY.0 + 6. * DAY_GAP.0);
 
 /// How a day is read: its weekday, day, month and year.
-fn day_name(day: NaiveDate, locale: i18n::Locale) -> String {
-    let weekday = format::full_weekday(locale, day.weekday());
-    let month = format::full_month(locale, day.month0() as usize);
+fn day_name(day: NaiveDate, cx: &App) -> String {
+    let locale = i18n::locale(cx);
+    let weekday = full_weekday(locale, day.weekday());
+    let month = full_month(locale, day.month0() as usize);
     let date = day.day();
     let year = day.year();
     match locale {
         i18n::Locale::PtBr => format!("{weekday}, {date} de {month} de {year}"),
         _ => format!("{weekday} {date} {month} {year}"),
+    }
+}
+
+fn month_name(month: u32, cx: &App) -> &'static str {
+    full_month(i18n::locale(cx), month.clamp(1, 12) as usize - 1)
+}
+
+/// Stable element IDs are shared across locales. The visible month and
+/// year labels can change without losing the control's identity.
+enum CalendarPart {
+    Step(bool),
+    Toggle(CalendarView),
+    Month(u32),
+    Year(i32),
+    Time,
+    Popover,
+}
+
+impl CalendarPart {
+    fn id(self, field: &str) -> SharedString {
+        match self {
+            Self::Step(true) => format!("{field}-next"),
+            Self::Step(false) => format!("{field}-previous"),
+            Self::Toggle(CalendarView::Month) => format!("{field}-month"),
+            Self::Toggle(_) => format!("{field}-year"),
+            Self::Month(month) => format!("{field}-month-{month}"),
+            Self::Year(year) => format!("{field}-year-{year}"),
+            Self::Time => format!("{field}-time"),
+            Self::Popover => format!("{field}-popover"),
+        }
+        .into()
     }
 }
 
@@ -466,61 +498,50 @@ impl DateField {
         let view = state.view();
         let year = state.current_year();
         let month = u32::from(state.current_month());
-        let locale = i18n::locale(cx);
-        let t = |key| i18n::t_in(locale, key);
-        let month_name = format::full_month(locale, month as usize - 1);
         let (previous, next) = match view {
             CalendarView::Day => (
-                (t(Key::CalendarPreviousMonth), true),
-                (t(Key::CalendarNextMonth), true),
+                (t(Key::CalendarPreviousMonth, cx), true),
+                (t(Key::CalendarNextMonth, cx), true),
             ),
             CalendarView::Month => (
-                (t(Key::CalendarPreviousMonth), false),
-                (t(Key::CalendarNextMonth), false),
+                (t(Key::CalendarPreviousMonth, cx), false),
+                (t(Key::CalendarNextMonth, cx), false),
             ),
             CalendarView::Year => (
-                (t(Key::CalendarEarlierYears), state.has_prev_year_page()),
-                (t(Key::CalendarLaterYears), state.has_next_year_page()),
+                (t(Key::CalendarEarlierYears, cx), state.has_prev_year_page()),
+                (t(Key::CalendarLaterYears, cx), state.has_next_year_page()),
             ),
         };
         let step = |(label, enabled): (&'static str, bool), forward: bool| {
-            Button::new(SharedString::from(format!(
-                "{id}-{}",
-                if forward { "next" } else { "previous" }
-            )))
-            .icon(if forward {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronLeft
-            })
-            .accessibility_label(label)
-            .ghost()
-            .disabled(!enabled)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.calendar.update(cx, |calendar, cx| {
-                    match (calendar.view(), forward) {
-                        (CalendarView::Year, false) => {
-                            calendar.prev_year_page();
+            Button::new(CalendarPart::Step(forward).id(&id))
+                .icon(if forward {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronLeft
+                })
+                .accessibility_label(label)
+                .ghost()
+                .disabled(!enabled)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.calendar.update(cx, |calendar, cx| {
+                        match (calendar.view(), forward) {
+                            (CalendarView::Year, false) => {
+                                calendar.prev_year_page();
+                            }
+                            (CalendarView::Year, true) => {
+                                calendar.next_year_page();
+                            }
+                            (_, false) => calendar.prev_month(),
+                            (_, true) => calendar.next_month(),
                         }
-                        (CalendarView::Year, true) => {
-                            calendar.next_year_page();
-                        }
-                        (_, false) => calendar.prev_month(),
-                        (_, true) => calendar.next_month(),
-                    }
+                        cx.notify();
+                    });
+                    this.stop = None;
                     cx.notify();
-                });
-                this.stop = None;
-                cx.notify();
-            }))
+                }))
         };
         let toggle = |kind: CalendarView, label: SharedString, spoken: String| {
-            let part = if kind == CalendarView::Month {
-                "month"
-            } else {
-                "year"
-            };
-            Button::new(SharedString::from(format!("{id}-{part}")))
+            Button::new(CalendarPart::Toggle(kind).id(&id))
                 .label(label)
                 .accessibility_label(spoken)
                 .ghost()
@@ -567,8 +588,12 @@ impl DateField {
                     .min_w_0()
                     .child(toggle(
                         CalendarView::Month,
-                        month_name.into(),
-                        i18n::fmt(Key::CalendarChooseMonth, &[("month", month_name)], cx),
+                        month_name(month, cx).into(),
+                        i18n::fmt(
+                            Key::CalendarChooseMonth,
+                            &[("month", month_name(month, cx))],
+                            cx,
+                        ),
                     ))
                     .child(toggle(
                         CalendarView::Year,
@@ -582,10 +607,10 @@ impl DateField {
             CalendarView::Month => {
                 let months = (1..=12u32).map(|choice| {
                     let shown = choice == month;
-                    let name = format::full_month(locale, choice as usize - 1);
+                    let name = month_name(choice, cx);
                     self.pick(
-                        SharedString::from(format!("{id}-month-{choice}")),
-                        format::short_month(locale, choice as usize - 1),
+                        CalendarPart::Month(choice).id(&id),
+                        &name.chars().take(3).collect::<String>(),
                         if shown {
                             i18n::fmt(Key::CalendarShown, &[("choice", name)], cx)
                         } else {
@@ -609,7 +634,7 @@ impl DateField {
                 let years = state.years_on_page().to_vec().into_iter().map(|choice| {
                     let shown = choice == year;
                     self.pick(
-                        SharedString::from(format!("{id}-year-{choice}")),
+                        CalendarPart::Year(choice).id(&id),
                         &choice.to_string(),
                         if shown {
                             i18n::fmt(Key::CalendarShown, &[("choice", &choice.to_string())], cx)
@@ -672,16 +697,15 @@ impl DateField {
         let stop = self.stop_day(cx);
         let range = matches!(date, Date::Range(..));
         let locale = i18n::locale(cx);
-        let t = |key| i18n::t_in(locale, key);
         let weekdays = div().flex().gap(DAY_GAP).children((0..7).map(|offset| {
-            let weekday: String = format::short_weekday(
+            let weekday = short_weekday(
                 locale,
-                chrono::Weekday::try_from(((offset + 6) % 7) as u8).unwrap(),
+                chrono::Weekday::try_from((offset + 6u8) % 7).unwrap(),
             )
             .chars()
             // Portuguese needs the third letter in seg/sex and qua/qui.
             .take(if locale == i18n::Locale::PtBr { 3 } else { 2 })
-            .collect();
+            .collect::<String>();
             div()
                 .w(DAY)
                 .flex()
@@ -700,16 +724,16 @@ impl DateField {
                     let disabled = state
                         .disabled_matcher_ref()
                         .is_some_and(|matcher| matcher.matched(&day));
-                    let mut words = vec![day_name(day, locale)];
+                    let mut words = vec![day_name(day, cx)];
                     if day == today {
-                        words.push(t(Key::FormatTodayLower).into());
+                        words.push(t(Key::FormatTodayLower, cx).into());
                     }
                     let place = match (range, date.start() == Some(day), date.end() == Some(day)) {
-                        (true, true, true) => Some(t(Key::CalendarStartEnd)),
-                        (true, true, false) => Some(t(Key::CalendarStart)),
-                        (true, false, true) => Some(t(Key::CalendarEnd)),
-                        (true, false, false) if between => Some(t(Key::CalendarBetween)),
-                        (false, _, _) if chosen => Some(t(Key::CalendarChosen)),
+                        (true, true, true) => Some(t(Key::CalendarStartEnd, cx)),
+                        (true, true, false) => Some(t(Key::CalendarStart, cx)),
+                        (true, false, true) => Some(t(Key::CalendarEnd, cx)),
+                        (true, false, false) if between => Some(t(Key::CalendarBetween, cx)),
+                        (false, _, _) if chosen => Some(t(Key::CalendarChosen, cx)),
                         _ => None,
                     };
                     words.extend(place.map(str::to_owned));
@@ -752,11 +776,7 @@ impl DateField {
         div()
             .id(SharedString::from(format!("{id}-days")))
             .role(Role::Group)
-            .aria_label(format!(
-                "{} {}",
-                format::full_month(locale, first.month0() as usize),
-                first.year()
-            ))
+            .aria_label(format!("{} {}", month_name(month, cx), first.year()))
             .flex()
             .flex_col()
             .gap(DAY_GAP)
@@ -766,40 +786,38 @@ impl DateField {
             .into_any_element()
     }
 
-    /// The time of day: the headless time field in the kit's field style,
-    /// named "Time" from inside (the toolkit's field took no name, so a
-    /// screen reader met an unnamed editor).
+    /// Give the headless time field its own localized accessible name.
     fn render_time(&self, time: &Entity<TimeFieldState>, window: &Window, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let focus = time.read(cx).focus_handle(cx);
         let selection = theme.selection;
-        let field =
-            gpui::base::TimeField::new(SharedString::from(format!("{}-time", self.id)), time)
-                .flex()
-                .items_center()
-                .flex_none()
-                .min_h(CONTROL_MD)
-                .px(SPACE_1)
-                .bg(theme.background)
-                .text_color(theme.foreground)
-                .border_1()
-                .border_color(if focus.is_focused(window) {
-                    theme.ring
-                } else {
-                    theme.input
-                })
-                .rounded(RADIUS_CONTROL)
-                .text_role(TextRole::Body)
-                .render_segment(move |segment, state, _, _| {
-                    segment
-                        .px(SPACE_HALF)
-                        .rounded(RADIUS_SMALL)
-                        .when(state.is_selected(), |segment| segment.bg(selection))
-                        .when(state.segment() == TimeSegment::Hour, |segment| {
-                            segment.child(super::name_enclosing(Role::TimeInput, "Time"))
-                        })
-                        .into_any_element()
-                });
+        let time_label = t(Key::CalendarTime, cx);
+        let field = gpui::base::TimeField::new(CalendarPart::Time.id(&self.id), time)
+            .flex()
+            .items_center()
+            .flex_none()
+            .min_h(CONTROL_MD)
+            .px(SPACE_1)
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .border_1()
+            .border_color(if focus.is_focused(window) {
+                theme.ring
+            } else {
+                theme.input
+            })
+            .rounded(RADIUS_CONTROL)
+            .text_role(TextRole::Body)
+            .render_segment(move |segment, state, _, _| {
+                segment
+                    .px(SPACE_HALF)
+                    .rounded(RADIUS_SMALL)
+                    .when(state.is_selected(), |segment| segment.bg(selection))
+                    .when(state.segment() == TimeSegment::Hour, |segment| {
+                        segment.child(super::name_enclosing(Role::TimeInput, time_label))
+                    })
+                    .into_any_element()
+            });
         // A reveal target in the popover's scroll area, as kit controls are.
         super::focus_target(super::focus_ring(&focus, tabular(field)).rounded(RADIUS_CONTROL))
             .into_any_element()
@@ -818,10 +836,10 @@ impl Render for DateField {
         let empty = if self.speak_placeholder {
             self.placeholder.as_ref()
         } else {
-            i18n::t(Key::CalendarEmpty, cx)
+            t(Key::CalendarEmpty, cx)
         };
         let spoken_day = match self.applied {
-            Date::Single(Some(day)) if self.time.is_none() => Some(day_name(day, i18n::locale(cx))),
+            Date::Single(Some(day)) if self.time.is_none() => Some(day_name(day, cx)),
             _ => None,
         };
         let value = spoken_day.as_deref().or(shown.as_deref()).unwrap_or(empty);
@@ -846,7 +864,8 @@ impl Render for DateField {
             .map(|time| self.render_time(time, window, cx));
         let id = self.id.clone();
         let view = cx.entity().downgrade();
-        let clear = i18n::t(Key::CalendarClear, cx);
+        let time_label = t(Key::CalendarTime, cx);
+        let clear_label = t(Key::CalendarClear, cx);
         let content = move || {
             let mut content = super::stack().gap(SPACE_2);
             if let Some(presets) = presets {
@@ -879,7 +898,7 @@ impl Render for DateField {
                         .child(crate::ui::text_line(
                             SharedString::from(format!("{id}-time-label")),
                             Role::Label,
-                            "Time",
+                            time_label,
                         ))
                         .child(time),
                 );
@@ -888,7 +907,7 @@ impl Render for DateField {
                 let view = view.clone();
                 content = content.child(
                     Button::new(SharedString::from(format!("{id}-clear")))
-                        .label(clear)
+                        .label(clear_label)
                         .outline()
                         .on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| this.clear(window, cx));
@@ -898,7 +917,7 @@ impl Render for DateField {
             content.into_any_element()
         };
         div().child(self.popover.render(
-            SharedString::from(format!("{}-popover", self.id)),
+            CalendarPart::Popover.id(&self.id),
             trigger,
             self.name.clone(),
             content,

@@ -812,6 +812,30 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "PeopleView::render_directory",
         ],
     ),
+    LocalizedScope::Items(
+        "ui/kit/date_field.rs",
+        &[
+            "DateField::render_days",
+            "DateField::render_time",
+            "DateField::render_calendar",
+            "DateField::render",
+        ],
+    ),
+    LocalizedScope::WholeFile("views/import_sheet/render.rs"),
+    LocalizedScope::WholeFile("views/import_sheet/flow.rs"),
+    LocalizedScope::Items(
+        "views/import_sheet.rs",
+        &[
+            "ImportForm::validate_in",
+            "ImportSheet::new",
+            "ImportSheet::heading",
+            "ImportSheet::pick",
+            "ImportSheet::append_paths",
+            "ImportSheet::cancel",
+            "ParticipantList::update_query",
+            "ParticipantList::render_item",
+        ],
+    ),
     LocalizedScope::WholeFile("views/settings/about_page.rs"),
     LocalizedScope::WholeFile("views/settings/calendars.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
@@ -2428,6 +2452,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "confirm_line"
                             | "choice"
                             | "radio_option"
+                            | "recording_file_choices"
                             | "scroll_y"
                             | "scroll_x"
                             | "scroll_both"
@@ -2442,6 +2467,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         "Switch::new"
                             | "Picker::new"
                             | "Picker::add_language"
+                            | "Picker::languages"
+                            | "DateField::date_time"
                             | "PreferredLanguagesEditor::new"
                             | "Button::new"
                             | "Checkbox::new"

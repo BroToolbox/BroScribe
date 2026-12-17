@@ -1,0 +1,400 @@
+//! Exercise the real controls and CLI boundary with synthetic, private files.
+use super::*;
+use crate::views::person_picker::fixtures;
+use broscribe_core::schema::{Meeting, Segment, Source, now};
+use gpui::{TestAppContext, VisualTestContext};
+use serde_json::{Value, json};
+use std::sync::Mutex;
+
+fn click(visual: &mut VisualTestContext, id: &str) {
+    let point = visual.update(|window, cx| {
+        ui::a11y_tree::draw_and_read(window, cx);
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                node.path()
+                    .last()
+                    .is_some_and(|part| part.to_string() == id)
+            })
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(point, Default::default());
+    visual.run_until_parked();
+}
+
+fn prepare(spec: &Value, kind: ImportKind) -> Value {
+    let mut m = Meeting::new(MeetingId::random(), Source::Import, now());
+    m.import_kind = kind;
+    for i in 0..28 {
+        m.segments.push(Segment {
+            id: i,
+            track: "track".into(),
+            speaker: None,
+            start: i as f64,
+            end: i as f64 + 1.,
+            text: format!("Synthetic line {i}"),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        });
+    }
+    let file = json!({"meeting":m,"sha256":"abc","bytes":42});
+    std::fs::write(spec["out"].as_str().unwrap(), file.to_string()).unwrap();
+    json!({"out":spec["out"],"sha256":"abc","bytes":42})
+}
+
+#[gpui::test]
+fn import_page_uses_one_private_result_for_copy_all_exports_and_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("private-source.wav");
+    std::fs::write(&recording, []).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+        let args = req.joined();
+        if !args.starts_with("import ") {
+            return Ok(json!({}));
+        }
+        assert!(!args.contains("private-"));
+        let spec: Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+        let mut calls = log.lock().unwrap();
+        calls.push((args.clone(), spec.clone()));
+        if args.contains("--transcribe-only") {
+            assert!(args.contains("--kind other-audio"));
+            assert!(!args.contains("--handling"));
+            assert_eq!(spec["participants"], json!([]));
+            return Ok(prepare(&spec, ImportKind::OtherAudio));
+        }
+        assert_eq!(spec["transcript"], calls[0].1["out"]);
+        assert!(Path::new(spec["transcript"].as_str().unwrap()).is_file());
+        if args.contains("save-transcript") {
+            assert!(args.contains("--handling move"));
+            assert!(
+                spec["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("private-source.wav")
+            );
+            if calls.len() == 6 {
+                return Err(CliError::answered("invalid_input", "Source changed."));
+            }
+            return Ok(json!({"meeting_id":"m-00000a"}));
+        }
+        assert!(args.contains("export-transcript"));
+        assert_eq!(spec["timestamps"], true);
+        Ok(json!({"out":spec["out"]}))
+    });
+    let (sheet, visual) = kit::root_window(cx, 1280., 1100., |window, cx| {
+        cx.new(|cx| ImportSheet::page(state, window, cx))
+    });
+    sheet.update_in(visual, |sheet, window, cx| {
+        sheet.append_paths(vec![recording], window, cx)
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("import-kind")),
+            ("RadioGroup", "What is this file?")
+        );
+        assert_eq!(
+            tree.read(tree.find("import-destination")),
+            ("RadioGroup", "After transcribing")
+        );
+        assert!(sheet.read(cx).kind.is_meeting() && !sheet.read(cx).temporary);
+    });
+    click(visual, "import-other");
+    click(visual, "import-temporary");
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert!(tree.all("import-participants-label").is_empty());
+        assert!(tree.all("import-handling").is_empty());
+    });
+    click(visual, "import-submit");
+    sheet.read_with(visual, |sheet, cx| {
+        assert!(matches!(sheet.flow, Flow::Result { .. }));
+        assert!(sheet.runs.read(cx).runs().is_empty());
+    });
+    let path = PathBuf::from(calls.lock().unwrap()[0].1["out"].as_str().unwrap());
+    assert!(path.exists());
+    assert!(kit::assert_text_region(
+        visual,
+        "Temporary transcript",
+        "import-text",
+        "Transcript"
+    ));
+    click(visual, "import-next");
+    click(visual, "import-copy");
+    let text = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert!(text.contains("Synthetic line 0") && text.contains("Synthetic line 27"));
+    assert!(!text.contains("Speaker"));
+    click(visual, "import-export");
+    for (i, ext) in ["txt", "md", "json", "srt"].into_iter().enumerate() {
+        click(visual, &format!("import-format-{i}"));
+        let output = dir.path().join(format!("private-export.{ext}"));
+        visual.simulate_new_path_selection(move |_| Some(output));
+        visual.run_until_parked();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.last().unwrap().1["format"], ext);
+    }
+    click(visual, "import-save");
+    click(visual, "handling-move");
+    click(visual, "import-save-confirm");
+    sheet.read_with(visual, |s, cx| {
+        assert!(matches!(
+            s.flow,
+            Flow::Result {
+                action: ResultAction::Handling,
+                ..
+            }
+        ));
+        assert!(matches!(s.notice, Some((kit::StatusKind::Failed, _))));
+        assert!(!s.runs.read(cx).runs()[0].can_retry());
+    });
+    assert!(path.exists());
+    click(visual, "import-save-confirm");
+    sheet.read_with(visual, |s, _| assert!(matches!(s.flow, Flow::Submitted(_))));
+    assert_eq!(calls.lock().unwrap().len(), 7);
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[gpui::test]
+fn import_cancel_late_receipt_and_dismissal_cannot_repopulate_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("draft.wav");
+    std::fs::write(&recording, []).unwrap();
+    let outputs = Arc::new(Mutex::new(Vec::new()));
+    let paths = outputs.clone();
+    let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+        if !req.joined().contains("--transcribe-only") {
+            return Ok(json!({}));
+        }
+        let spec: Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+        paths
+            .lock()
+            .unwrap()
+            .push(PathBuf::from(spec["out"].as_str().unwrap()));
+        Ok(prepare(&spec, ImportKind::Meeting))
+    });
+    let (sheet, visual) = kit::root_window(cx, 880., 800., |w, cx| {
+        cx.new(|cx| ImportSheet::page(state, w, cx))
+    });
+    sheet.update_in(visual, |s, w, cx| s.append_paths(vec![recording], w, cx));
+    visual.run_until_parked();
+    sheet.update_in(visual, |s, w, cx| {
+        s.temporary = true;
+        assert!(s.submit(cx));
+        let Flow::Transcribing(flag) = &s.flow else {
+            panic!()
+        };
+        let flag = flag.clone();
+        s.cancel(w, cx);
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(s.submit(cx));
+    });
+    visual.run_until_parked();
+    let path = outputs.lock().unwrap().last().unwrap().clone();
+    assert!(path.exists());
+    sheet.update_in(visual, |s, w, cx| {
+        assert!(matches!(s.flow, Flow::Result { .. }));
+        s.append_paths(vec![dir.path().into()], w, cx);
+        assert_eq!(s.paths.len(), 1);
+        s.result_options(ResultAction::Formats, cx);
+        s.export_result(broscribe_core::export::ExportFormat::Text, cx);
+        s.cancel(w, cx);
+        assert!(s.paths.is_empty() && matches!(s.flow, Flow::Draft));
+    });
+    visual.simulate_new_path_selection(move |_| Some(dir.path().join("late.txt")));
+    visual.run_until_parked();
+    assert!(!path.parent().unwrap().exists());
+    sheet.read_with(visual, |s, cx| {
+        assert!(s.notice.is_none());
+        assert!(s.runs.read(cx).runs.is_empty());
+    });
+}
+
+#[gpui::test]
+fn import_append_never_silently_changes_temporary_to_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("draft.wav");
+    std::fs::write(&recording, []).unwrap();
+    let (state, _, _) = fixtures::state(cx, dir.path());
+    let (sheet, visual) = kit::root_window(cx, 880., 800., |w, cx| {
+        cx.new(|cx| ImportSheet::new(state, vec![recording.clone()], w, cx))
+    });
+    visual.run_until_parked();
+    sheet.update_in(visual, |s, w, cx| {
+        s.temporary = true;
+        s.append_paths(vec![recording, dir.path().into()], w, cx);
+    });
+    visual.run_until_parked();
+    sheet.update(visual, |s, cx| {
+        assert_eq!(s.paths.len(), 2);
+        assert!(!s.submit(cx));
+        assert!(s.temporary && s.runs.read(cx).runs.is_empty());
+    });
+}
+
+#[gpui::test]
+fn import_page_uses_platform_picker_and_guards_late_selections(cx: &mut TestAppContext) {
+    for mixed in [true, false] {
+        cx.set_can_select_mixed_files_and_dirs(mixed);
+        let dir = tempfile::tempdir().unwrap();
+        let recording = dir.path().join("draft.wav");
+        let extra = dir.path().join("extra.wav");
+        for path in [&recording, &extra] {
+            std::fs::write(path, []).unwrap();
+        }
+        let (state, _, _) = fixtures::state(cx, dir.path());
+        let (sheet, visual) = kit::root_window(cx, 880., 800., |w, cx| {
+            cx.new(|cx| ImportSheet::page(state, w, cx))
+        });
+        click(visual, "import-choose-files");
+        let selected = recording.clone();
+        visual.simulate_path_prompt_response(move |opts| {
+            assert!(opts.files && opts.multiple);
+            assert_eq!(opts.directories, mixed);
+            Some(vec![selected])
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            assert!(sheet.read(cx).kind_focus[0].is_focused(w));
+        });
+        visual.simulate_keystrokes("right");
+        visual.run_until_parked();
+        sheet.read_with(visual, |s, _| assert_eq!(s.kind, ImportKind::OtherAudio));
+        click(visual, "import-add-files");
+        sheet.update_in(visual, |s, w, cx| {
+            s.append_paths(vec![dir.path().to_owned()], w, cx)
+        });
+        visual.simulate_path_prompt_response(move |opts| {
+            assert!(opts.files && !opts.directories && opts.multiple);
+            Some(vec![recording, extra])
+        });
+        visual.run_until_parked();
+        sheet.update_in(visual, |s, w, cx| {
+            assert_eq!(s.paths.len(), 3);
+            s.pick(true, w, cx);
+            s.cancel(w, cx);
+        });
+        let stale = dir.path().to_owned();
+        visual.simulate_path_prompt_response(move |opts| {
+            assert!(!opts.files && opts.directories && opts.multiple);
+            Some(vec![stale])
+        });
+        visual.run_until_parked();
+        sheet.read_with(visual, |s, _| assert!(s.paths.is_empty()));
+    }
+}
+
+#[gpui::test]
+fn import_drop_and_navigation_release_private_files_and_restore_meeting_defaults(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::Route;
+    use gpui::{FileDropEvent, point, px};
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("draft.wav");
+    std::fs::write(&recording, []).unwrap();
+    let output = Arc::new(Mutex::new(None));
+    let report = output.clone();
+    let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+        if req.joined().contains("--transcribe-only") {
+            let spec: Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+            *report.lock().unwrap() = Some(PathBuf::from(spec["out"].as_str().unwrap()));
+            return Ok(prepare(&spec, ImportKind::Meeting));
+        }
+        Ok(json!({}))
+    });
+    let (main, visual) = ui::u56_tests::root_shell(&state, cx);
+    kit::resize(visual, 1280., 800.);
+    for settings in [false, true] {
+        state.update(visual, |s, cx| s.navigate(Route::Import, cx));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let position = point(px(680.), px(205.));
+        visual.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths([recording.clone()].into_iter().collect()),
+        });
+        visual.simulate_event(FileDropEvent::Submit { position });
+        visual.run_until_parked();
+        let sheet = main.read_with(visual, |m, _| m.open_import_for_test().unwrap());
+        visual.update(|w, cx| {
+            let tree = ui::a11y_tree::draw_and_read(w, cx);
+            assert!(tree.all("drop-hint-title").is_empty());
+            assert!(!w.has_active_dialog(cx));
+        });
+        sheet.update(visual, |s, cx| {
+            assert!(s.page && !s.temporary && s.kind.is_meeting());
+            assert_eq!(s.paths.len(), 1);
+            s.temporary = true;
+            assert!(s.submit(cx));
+        });
+        visual.run_until_parked();
+        let path = output.lock().unwrap().take().unwrap();
+        assert!(path.exists());
+        drop(sheet);
+        if settings {
+            main.update_in(visual, |m, w, cx| {
+                m.open_settings_with_follow_up(
+                    None,
+                    true,
+                    crate::views::settings::SettingsPageFollowUp::None,
+                    w,
+                    cx,
+                )
+            });
+        } else {
+            state.update(visual, |s, cx| s.navigate(Route::Meetings, cx));
+        }
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(!path.exists());
+        if settings {
+            main.update_in(visual, |m, w, cx| m.complete_leave_settings(w, cx));
+            visual.run_until_parked();
+            main.read_with(visual, |m, cx| {
+                assert!(m.open_import_for_test().unwrap().read(cx).paths.is_empty())
+            });
+        }
+    }
+}
+
+#[test]
+fn import_kind_and_move_apply_only_to_raw_media_in_mixed_batches() {
+    let form = ImportForm {
+        paths: vec!["album".into(), "batch.json".into()],
+        info: Some(vec![
+            PathInfo::Folder {
+                recordings: Some(3),
+            },
+            PathInfo::Manifest { meetings: Some(2) },
+        ]),
+        title: "Ignored".into(),
+        prefilled_title: None,
+        date: "Ignored".into(),
+        language: "pt-BR".into(),
+        participants: vec!["Invalid <!!>".into()],
+        handling: Handling::Move,
+    };
+    let requests = form
+        .validate_in(ImportKind::OtherAudio, Locale::PtBr)
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].handling, Handling::Move);
+    assert_eq!(requests[0].language.as_deref(), Some("pt-BR"));
+    assert!(requests[0].args().contains(&"other-audio".into()));
+    assert_eq!(requests[1].handling, Handling::Copy);
+    assert!(
+        requests[1].manifest && requests[1].kind.is_meeting() && requests[1].language.is_none()
+    );
+    assert!(!requests[1].args().contains(&"other-audio".into()));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.title.is_none() && r.date.is_none() && r.participants.is_empty())
+    );
+}

@@ -1,5 +1,5 @@
-//! The import dialog inspects selected or dropped paths, makes optional
-//! metadata explicit, and queues the resulting CLI requests in ImportRuns.
+//! The Transcribe a file page and drop dialog share a form. Saved imports
+//! run in the app-wide queue. A temporary transcript belongs to one visit.
 //! Paths, titles and participants travel on stdin.
 
 use std::cell::RefCell;
@@ -7,7 +7,11 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
+
+use crate::i18n::{self, Key, Locale};
+use crate::ui::kit;
 
 use crate::ui::format::{count, plural};
 use crate::ui::kit::Button;
@@ -20,9 +24,15 @@ use broscribe_core::activity::{
 use broscribe_core::import_files::{MANIFEST_FORMAT, is_media};
 use broscribe_core::schema::{Handling, ImportKind};
 
+mod flow;
+#[cfg(test)]
+mod flow_tests;
+mod render;
 mod transcript;
+
 use broscribe_platform::ui::{ImportFileDrop, ImportPathPicker, ImportPathRequest};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime};
+use flow::{Flow, ResultAction};
 use gpui::component::Sizable as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::combobox::{Combobox, ComboboxState};
@@ -35,7 +45,7 @@ use gpui::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable, Global,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
     Render, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, px,
+    Window, div,
 };
 pub use transcript::TemporaryTranscript;
 
@@ -204,6 +214,7 @@ pub fn handling_arg(handling: Handling) -> &'static str {
 /// One `broscribe import` invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportRequest {
+    pub kind: ImportKind,
     pub path: PathBuf,
     pub handling: Handling,
     /// A selected language, or automatic detection for a direct import.
@@ -223,7 +234,7 @@ impl ImportRequest {
             args.extend(["--handling".into(), handling_arg(self.handling).into()]);
             return args;
         }
-        self.media_args(ImportKind::Meeting, false)
+        self.media_args(self.kind, false)
     }
 
     fn media_args(&self, kind: ImportKind, temporary: bool) -> Vec<OsString> {
@@ -311,19 +322,27 @@ impl ImportForm {
     }
 
     pub fn validate(&self) -> Result<Vec<ImportRequest>, Vec<FieldError>> {
+        self.validate_in(ImportKind::Meeting, Locale::EnUs)
+    }
+
+    fn validate_in(
+        &self,
+        import_kind: ImportKind,
+        locale: Locale,
+    ) -> Result<Vec<ImportRequest>, Vec<FieldError>> {
         let items = self.importable();
         let mut errors = Vec::new();
         if items.is_empty() {
             return Err(vec![FieldError::new(
                 Field::Paths,
-                "None of these items is a recording, a folder or an import manifest.",
+                i18n::t_in(locale, Key::ImportNoMedia),
             )]);
         }
         for (path, _) in &items {
             if path.to_str().is_none() {
                 errors.push(FieldError::new(
                     Field::Paths,
-                    unsendable_path(path, "imported"),
+                    i18n::t_in(locale, Key::ImportBadPath),
                 ));
             }
         }
@@ -334,7 +353,10 @@ impl ImportForm {
         let date = self.date.trim();
         let date = (single && !date.is_empty()).then(|| date.to_owned());
         if date.as_deref().is_some_and(|d| !is_import_date(d)) {
-            errors.push(FieldError::new(Field::Date, "Choose a date and time."));
+            errors.push(FieldError::new(
+                Field::Date,
+                i18n::t_in(locale, Key::ImportBadDate),
+            ));
         }
         let has_media = items
             .iter()
@@ -347,15 +369,23 @@ impl ImportForm {
         {
             errors.push(FieldError::new(
                 Field::Language,
-                "Use a language tag such as en or pt-BR, or leave empty for automatic",
+                i18n::t_in(locale, Key::ImportBadLanguage),
             ));
         }
         let mut participants = Vec::new();
-        for (i, row) in self.participants.iter().enumerate().filter(|_| has_media) {
+        for (i, row) in self
+            .participants
+            .iter()
+            .enumerate()
+            .filter(|_| has_media && import_kind.is_meeting())
+        {
             match parse_participant(row) {
                 Ok(Some(p)) => participants.push(p),
                 Ok(None) => {}
-                Err(message) => errors.push(FieldError::new(Field::Participant(i), message)),
+                Err(_) => errors.push(FieldError::new(
+                    Field::Participant(i),
+                    i18n::t_in(locale, Key::ImportBadParticipant),
+                )),
             }
         }
         if !errors.is_empty() {
@@ -366,6 +396,11 @@ impl ImportForm {
             .map(|(path, kind)| {
                 let manifest = matches!(kind, PathInfo::Manifest { .. });
                 ImportRequest {
+                    kind: if manifest {
+                        ImportKind::Meeting
+                    } else {
+                        import_kind
+                    },
                     path: path.clone(),
                     handling: if manifest && self.handling == Handling::Move {
                         Handling::Copy
@@ -909,11 +944,20 @@ pub struct ImportRun {
     pub path: PathBuf,
     pub status: ImportRunStatus,
     request: ImportRequest,
-    retry_consumed: bool,
+    retry: Retry,
     // Activity retains unfinished runs after Meetings hides its summary.
     summary_dismissed: bool,
     started_at: DateTime<FixedOffset>,
     finished_at: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Retry {
+    Available,
+    Consumed,
+    // Only the open result can retry this save. An ordinary retry would
+    // re-import the source and run the whole transcription again.
+    Prepared,
 }
 
 impl ImportRun {
@@ -943,7 +987,7 @@ impl ImportRun {
     }
 
     pub(crate) fn can_retry(&self) -> bool {
-        if self.retry_consumed {
+        if self.retry != Retry::Available {
             return false;
         }
         match &self.status {
@@ -962,6 +1006,7 @@ impl ImportRun {
         let name = file_label(&self.path);
         match &self.status {
             ImportRunStatus::Waiting => format!("Waiting: {name}"),
+            ImportRunStatus::Running if self.retry == Retry::Prepared => format!("Saving {name}…"),
             ImportRunStatus::Running => format!("Importing and transcribing {name}…"),
             ImportRunStatus::Done(outcome) => outcome.words(&name),
             ImportRunStatus::Failed(cause) => {
@@ -978,6 +1023,9 @@ pub struct ImportRuns {
     next_id: u64,
     draining: bool,
     dialog_request: Vec<PathBuf>,
+    // Only while a prepared save is waiting. History and Activity never own
+    // a transcript, and a retry must never turn this into an ordinary import.
+    prepared: std::collections::HashMap<u64, Arc<TemporaryTranscript>>,
 }
 
 struct GlobalImportRuns(Entity<ImportRuns>);
@@ -1111,13 +1159,15 @@ impl ImportRuns {
         self.runs
             .retain(|r| r.status != ImportRunStatus::Waiting || id.is_some_and(|id| id != r.id));
         if self.runs.len() != before {
+            self.prepared
+                .retain(|id, _| self.runs.iter().any(|r| r.id == *id));
             cx.notify();
         }
     }
 
     pub(crate) fn dismiss_summary(&mut self, cx: &mut Context<Self>) {
         self.runs.retain_mut(|run| {
-            if run.unfinished() && (run.can_retry() || run.retry_consumed) {
+            if run.unfinished() && (run.can_retry() || run.retry == Retry::Consumed) {
                 run.summary_dismissed = true;
                 true
             } else {
@@ -1136,7 +1186,7 @@ impl ImportRuns {
         if run.activity_state() == ActivityState::Failed {
             return Some(self.runs.remove(index).request);
         }
-        run.retry_consumed = true;
+        run.retry = Retry::Consumed;
         Some(run.request.clone())
     }
 
@@ -1161,7 +1211,7 @@ impl ImportRuns {
             path: request.path.clone(),
             status: ImportRunStatus::Waiting,
             request,
-            retry_consumed: false,
+            retry: Retry::Available,
             summary_dismissed: false,
             started_at: broscribe_core::schema::now(),
             finished_at: None,
@@ -1227,30 +1277,61 @@ impl AppState {
         if requests.is_empty() {
             return;
         }
-        let start_drain = runs.update(cx, |r, cx| {
+        runs.update(cx, |r, cx| {
             for request in requests {
                 r.add(request, cx);
             }
-            !std::mem::replace(&mut r.draining, true)
         });
-        if !start_drain {
+        self.drain_imports(runs, cx);
+    }
+
+    fn save_prepared(
+        &mut self,
+        runs: &Entity<ImportRuns>,
+        request: ImportRequest,
+        result: Arc<TemporaryTranscript>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = runs.update(cx, |runs, cx| {
+            runs.add(request, cx);
+            runs.runs.last_mut().unwrap().retry = Retry::Prepared;
+            runs.prepared.insert(runs.next_id, result);
+            runs.next_id
+        });
+        self.drain_imports(runs, cx);
+        id
+    }
+
+    fn drain_imports(&mut self, runs: &Entity<ImportRuns>, cx: &mut Context<Self>) {
+        if runs.update(cx, |r, _| std::mem::replace(&mut r.draining, true)) {
             return;
         }
         let runs = runs.clone();
         cx.spawn(async move |this, cx| {
             while let Some((id, request)) = runs.update(cx, |r, cx| r.start_next(cx)) {
-                let task = match request.spec() {
-                    Ok(spec) => this
-                        .update(cx, |state, cx| {
-                            state.cli().run_with_stdin(
-                                request.args(),
-                                ChildKind::Command,
-                                spec,
-                                cx.background_executor(),
-                            )
+                let prepared = runs.update(cx, |runs, _| runs.prepared.remove(&id));
+                let task = if let Some(result) = prepared {
+                    this.update(cx, |state, cx| {
+                        let cli = state.cli().clone();
+                        cx.background_executor().spawn(async move {
+                            result.save(&cli, request.handling).map(|outcome| outcome.0)
                         })
-                        .map_err(|_| "BroScribe is closing.".to_owned()),
-                    Err(message) => Err(message),
+                    })
+                    .map_err(|_| "BroScribe is closing.".to_owned())
+                } else {
+                    match request.spec() {
+                        Ok(spec) => this
+                            .update(cx, |state, cx| {
+                                state.cli().run_with_stdin(
+                                    request.args(),
+                                    ChildKind::Command,
+                                    spec,
+                                    cx.background_executor(),
+                                )
+                            })
+                            .map_err(|_| "BroScribe is closing.".to_owned()),
+                        Err(message) => Err(message),
+                    }
                 };
                 let status = match task {
                     Ok(task) => match task.await {
@@ -1321,6 +1402,7 @@ impl SearchableListItem for ParticipantOption {
 
 #[derive(Default)]
 struct ParticipantList {
+    locale: Option<Locale>,
     people: PeopleIndex,
     shown: Vec<ParticipantOption>,
 }
@@ -1350,7 +1432,12 @@ impl ParticipantList {
             let text = query.trim();
             self.shown.push(match parse_participant(text) {
                 Ok(Some(person)) => ParticipantOption {
-                    label: format!("Add “{text}”").into(),
+                    label: i18n::fmt_in(
+                        self.locale.unwrap_or(Locale::EnUs),
+                        Key::ImportAddName,
+                        &[("name", text)],
+                    )
+                    .into(),
                     value: person.to_arg(),
                     email: None,
                     invalid: false,
@@ -1388,7 +1475,8 @@ impl SearchableListDelegate for ParticipantList {
             .map(IndexPath::new)
     }
 
-    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+    fn perform_search(&mut self, query: &str, _: &mut Window, cx: &mut App) -> Task<()> {
+        self.locale = Some(i18n::locale(cx));
         self.update_query(query);
         Task::ready(())
     }
@@ -1407,7 +1495,7 @@ impl SearchableListDelegate for ParticipantList {
                 detail: item.email.clone().map(Into::into),
                 checked,
                 place: (ix.row, self.shown.len()),
-                list: "Participants".into(),
+                list: i18n::t(Key::ImportParticipants, cx).into(),
                 starred: false,
                 a11y_description: None,
             },
@@ -1449,14 +1537,41 @@ impl SearchableListDelegate for ParticipantList {
     }
 }
 
+fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["mp4", "mov", "m4v", "mkv", "webm"].contains(&ext.to_ascii_lowercase().as_str())
+        })
+}
+
+fn transcription_error_key(error: &CliError) -> Key {
+    match error.code.as_str() {
+        "decode" | "not_found" => Key::ImportUnreadable,
+        "busy" | "library_busy" => Key::ImportBusy,
+        "model_missing" | "inference" | "model_unavailable" => Key::ImportModelError,
+        _ => Key::ImportTranscribeError,
+    }
+}
+
+const DATE_INPUT: &str = "%Y-%m-%d %H:%M";
 gpui::actions!(import_dialog, [SubmitImport]);
 
 pub struct ImportSheet {
+    page: bool,
+    kind: ImportKind,
+    temporary: bool,
+    flow: Flow,
+    notice: Option<(kit::StatusKind, Key)>,
+    recent: Vec<broscribe_core::index::MeetingHit>,
+    recent_revision: u64,
+    _runs_subscription: gpui::Subscription,
     state: Entity<AppState>,
     runs: Entity<ImportRuns>,
     paths: Vec<PathBuf>,
     info: Option<Vec<PathInfo>>,
     path_revision: u64,
+    kind_focus: [FocusHandle; 2],
     title: Entity<InputState>,
     date: Entity<crate::ui::kit::DateField>,
     /// What [`Self::apply_info`] put in the title.
@@ -1464,6 +1579,7 @@ pub struct ImportSheet {
     language: Entity<InputState>,
     language_focus: Rc<RefCell<Option<FocusHandle>>>,
     body_scroll: gpui::ScrollHandle,
+    text_scroll: gpui::ScrollHandle,
     handling: Handling,
     preferred_languages: Vec<String>,
     participants: Entity<ComboboxState<ParticipantList>>,
@@ -1501,16 +1617,17 @@ impl ImportSheet {
                 cx.notify();
             }
         });
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let title =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ImportTitle, cx)));
         let date = cx.new(|cx| {
             // Empty, the import takes the recording's own date (or the
             // file's): the button says so, never a date nobody chose
             // (round 15, R15C-3: it showed a sample timestamp).
             crate::ui::kit::DateField::date_time(
                 "import-date",
-                "Date",
-                "Use recording or file date",
-                "%Y-%m-%d %H:%M",
+                i18n::t(Key::ImportDate, cx),
+                i18n::t(Key::ImportFileDate, cx),
+                DATE_INPUT,
                 window,
                 cx,
             )
@@ -1542,24 +1659,31 @@ impl ImportSheet {
             });
         })
         .detach();
-        let language = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Automatic")
-                .default_value(default_language)
-        });
+        let language = cx.new(|cx| InputState::new(window, cx).default_value(default_language));
         let runs = ImportRuns::global(cx);
+        let runs_subscription = cx.observe(&runs, |this, _, cx| this.runs_changed(cx));
         let mut sheet = Self {
+            flow: Flow::Draft,
+            notice: None,
+            page: false,
+            temporary: false,
+            kind: ImportKind::Meeting,
+            recent: Vec::new(),
+            recent_revision: 0,
+            _runs_subscription: runs_subscription,
             state,
             runs,
             paths,
             info: None,
             path_revision: 0,
+            kind_focus: [cx.focus_handle(), cx.focus_handle()],
             title,
             date,
             prefilled_title: None,
             language,
             language_focus: Rc::default(),
             body_scroll: gpui::ScrollHandle::new(),
+            text_scroll: gpui::ScrollHandle::new(),
             handling: default_handling,
             preferred_languages,
             participants,
@@ -1568,12 +1692,16 @@ impl ImportSheet {
             _state_subscription: state_subscription,
             focus: cx.focus_handle(),
         };
-        sheet.read_paths(window, cx);
+        if !sheet.paths.is_empty() {
+            sheet.read_paths(window, cx);
+        }
         sheet
     }
 
     pub(crate) fn initial_focus(&self, cx: &App) -> FocusHandle {
-        if self.form(cx).single_file() {
+        if self.page && !self.manifest_only() && !self.form_items().is_empty() {
+            self.kind_focus[usize::from(!self.kind.is_meeting())].clone()
+        } else if self.single_file() {
             self.title.focus_handle(cx)
         } else if let Some(focus) = self.language_focus.borrow().as_ref().filter(|_| {
             self.info.is_some() && !self.manifest_only() && !self.form_items().is_empty()
@@ -1584,42 +1712,28 @@ impl ImportSheet {
         }
     }
 
-    pub(crate) fn heading(&self) -> String {
+    pub(crate) fn heading(&self, cx: &App) -> String {
         match self.form_items().as_slice() {
-            [(path, PathInfo::Manifest { .. })] => {
-                format!("Import manifest “{}”", file_label(path))
-            }
-            [(path, _)] => format!("Import “{}”", file_label(path)),
-            items if !items.is_empty() => {
-                let recordings = items
-                    .iter()
-                    .filter(|(_, kind)| matches!(kind, PathInfo::File { .. }))
-                    .count();
-                let folders = items
-                    .iter()
-                    .filter(|(_, kind)| matches!(kind, PathInfo::Folder { .. }))
-                    .count();
-                let manifests = items.len() - recordings - folders;
-                let kinds = [
-                    (recordings, "recording"),
-                    (folders, "folder"),
-                    (manifests, "import manifest"),
-                ];
-                let parts = kinds
-                    .into_iter()
-                    .filter(|(count, _)| *count > 0)
-                    .map(|(count, kind)| {
-                        format!("{count} {kind}{}", if count == 1 { "" } else { "s" })
-                    })
-                    .collect::<Vec<_>>();
-                format!("Import {}", parts.join(" and "))
-            }
-            _ => "Import".to_owned(),
+            [(path, kind)] => i18n::fmt(
+                if matches!(kind, PathInfo::Manifest { .. }) {
+                    Key::ImportManifestHeading
+                } else {
+                    Key::ImportHeading
+                },
+                &[("name", &file_label(path))],
+                cx,
+            ),
+            [] => i18n::t(Key::NavImport, cx).into(),
+            items => i18n::plural(i18n::PluralKey::ImportItems, items.len() as u64, cx),
         }
     }
 
     fn form_items(&self) -> Vec<(&PathBuf, &PathInfo)> {
         importable_items(&self.paths, self.info.as_deref())
+    }
+
+    fn single_file(&self) -> bool {
+        matches!(self.form_items().as_slice(), [(_, PathInfo::File { .. })])
     }
 
     fn manifest_only(&self) -> bool {
@@ -1630,20 +1744,44 @@ impl ImportSheet {
                 .all(|(_, kind)| matches!(kind, PathInfo::Manifest { .. }))
     }
 
-    fn add_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = pick_import_paths(
-            PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: true,
-                prompt: Some("Add files".into()),
-            },
-            cx,
-        );
+    fn pick(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.flow, Flow::Draft) {
+            return;
+        }
+        let empty = self.paths.is_empty();
+        let (mut options, label) = if folder {
+            (
+                crate::views::library::import_folder_options(),
+                Key::ImportPickFolder,
+            )
+        } else if empty {
+            (
+                crate::views::library::import_main_options(cx.can_select_mixed_files_and_dirs()),
+                Key::ImportChoose,
+            )
+        } else {
+            (
+                crate::views::library::import_recordings_options(),
+                Key::ImportAdd,
+            )
+        };
+        options.prompt = Some(i18n::t(label, cx).into());
+        let picked = pick_import_paths(options, cx);
+        // A drop while the panel is open belongs to the same draft. A
+        // reset, however, replaces the form and invalidates the picker.
+        let draft = self.focus.clone();
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Some(paths)) = picked.await {
-                let _ = this.update_in(cx, |this, window, cx| this.append_paths(paths, window, cx));
-            }
+            let paths = picked.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.focus != draft || !matches!(this.flow, Flow::Draft) {
+                    return;
+                }
+                match paths {
+                    Ok(Some(paths)) => this.append_paths(paths, window, cx),
+                    Err(_) => this.message(kit::StatusKind::Failed, Key::ImportPickerError, cx),
+                    Ok(None) => {}
+                }
+            });
         })
         .detach();
     }
@@ -1654,6 +1792,13 @@ impl ImportSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.flow, Flow::Submitted(_)) {
+            self.reset(window, cx);
+        }
+        if !matches!(self.flow, Flow::Draft) {
+            self.message(kit::StatusKind::Attention, Key::ImportFinishFirst, cx);
+            return;
+        }
         let before = self.paths.len();
         for path in paths {
             if !self.paths.contains(&path) {
@@ -1661,17 +1806,28 @@ impl ImportSheet {
             }
         }
         if before != self.paths.len() {
+            if before == 0 {
+                self.focus.focus(window, cx);
+            }
             self.read_paths(window, cx);
         }
     }
 
     fn remove_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.flow, Flow::Draft) {
+            return;
+        }
         self.paths.retain(|item| item != path);
+        if self.paths.is_empty() {
+            self.reset(window, cx);
+            return;
+        }
         self.read_paths(window, cx);
     }
 
     fn read_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.info = None;
+        self.notice = None;
         self.path_revision += 1;
         let revision = self.path_revision;
         let paths = self.paths.clone();
@@ -1727,7 +1883,7 @@ impl ImportSheet {
                 .date
                 .read(cx)
                 .date_time_value(cx)
-                .map(|date| date.format("%Y-%m-%d %H:%M").to_string())
+                .map(|date| date.format(DATE_INPUT).to_string())
                 .unwrap_or_default(),
             prefilled_title: self.prefilled_title.clone(),
             language: self.language.read(cx).value().to_string(),
@@ -1737,17 +1893,29 @@ impl ImportSheet {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.root::<Root>().flatten().is_some() {
+        if let Flow::Transcribing(flag) = &self.flow {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.flow = Flow::Draft;
+            self.message(kit::StatusKind::Attention, Key::ImportCancelled, cx);
+            self.initial_focus(cx).focus(window, cx);
+        } else if self.page {
+            self.reset(window, cx);
+        } else if window.root::<Root>().flatten().is_some() {
             window.close_dialog(cx);
         }
     }
 
     fn submit_and_focus_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.info.is_none() || self.form_items().is_empty() {
+        if !self.can_start() {
             return;
         }
         if self.submit(cx) {
-            self.cancel(window, cx);
+            if !self.page && !self.temporary {
+                self.cancel(window, cx);
+            } else {
+                self.body_scroll.set_offset(Default::default());
+                self.focus.focus(window, cx);
+            }
             return;
         }
         if let Some(error) = self.errors.first() {
@@ -1767,12 +1935,23 @@ impl ImportSheet {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.form(cx).validate() {
-            Ok(requests) => {
+        if !self.can_start() {
+            return false;
+        }
+        match self.form(cx).validate_in(self.kind, i18n::locale(cx)) {
+            Ok(mut requests) => {
                 self.errors.clear();
-                let runs = self.runs.clone();
-                self.state
-                    .update(cx, |state, cx| state.start_imports(requests, &runs, cx));
+                self.notice = None;
+                if self.temporary {
+                    self.transcribe(requests.remove(0), cx);
+                } else {
+                    let runs = self.runs.clone();
+                    let first = runs.read(cx).next_id + 1;
+                    self.state
+                        .update(cx, |state, cx| state.start_imports(requests, &runs, cx));
+                    self.flow = Flow::Submitted(first..=runs.read(cx).next_id);
+                }
+                cx.notify();
                 true
             }
             Err(errors) => {
@@ -1788,358 +1967,6 @@ impl ImportSheet {
             self.handling = handling;
             cx.notify();
         }
-    }
-
-    // ---- rendering ----
-
-    fn field_error(&self, field: Field, cx: &App) -> Option<Stateful<Div>> {
-        // The sheet's own check of the field, not an error from a command.
-        let problem = self.errors.iter().find(|e| e.field == field)?;
-        Some(crate::ui::kit::status_line(
-            // raw-text-allowed: an element id, never shown.
-            SharedString::from(format!("import-error-{field:?}")),
-            crate::ui::kit::StatusKind::Failed,
-            problem.message.clone(),
-            cx,
-        ))
-    }
-
-    fn paths_list(&self, cx: &Context<Self>) -> Stateful<Div> {
-        use gpui::assets::IconName;
-        let mut list = div()
-            .id("import-paths")
-            .role(Role::List)
-            .aria_label("Items to import")
-            .flex()
-            .flex_col()
-            .gap_2();
-        for (index, path) in self.paths.iter().enumerate() {
-            let info = self.info.as_ref().and_then(|items| items.get(index));
-            let name = file_label(path);
-            let kind = match info {
-                Some(PathInfo::Folder {
-                    recordings: Some(count),
-                }) => format!(
-                    "Folder · {count} {}",
-                    if *count == 1 {
-                        "recording"
-                    } else {
-                        "recordings"
-                    }
-                ),
-                Some(PathInfo::Folder { .. }) => "Folder".to_owned(),
-                Some(PathInfo::File { bytes, .. }) => {
-                    let video = path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ["mp4", "mov", "m4v", "mkv", "webm"]
-                                .contains(&ext.to_ascii_lowercase().as_str())
-                        });
-                    let kind = if video { "Video" } else { "Audio" };
-                    format!("{kind} · {}", broscribe_core::display_units::bytes(*bytes))
-                }
-                Some(PathInfo::Manifest {
-                    meetings: Some(count),
-                }) => format!(
-                    "Import manifest · {count} {}",
-                    if *count == 1 { "meeting" } else { "meetings" }
-                ),
-                Some(PathInfo::Manifest { .. }) => "Import manifest".to_owned(),
-                Some(PathInfo::Missing) => "Not found".to_owned(),
-                Some(PathInfo::Unsupported) => "Skipped: not an audio or video file".to_owned(),
-                None => "Reading…".to_owned(),
-            };
-            let icon = if matches!(info, Some(PathInfo::Folder { .. })) {
-                IconName::FolderOpen
-            } else {
-                IconName::File
-            };
-            let target = path.clone();
-            list = list.child(
-                div()
-                    .id(("import-path", index))
-                    .role(Role::ListItem)
-                    .aria_label(format!("{name} · {kind}"))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ui::icons::icon(icon)
-                            .size(px(16.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_role(TextRole::Label)
-                                    .child(name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_role(TextRole::Caption)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(kind),
-                            ),
-                    )
-                    .child(ui::kit::focus_target(
-                        Button::new(("remove-import-path", index))
-                            .debug_selector(move || format!("remove-import-path-{index}"))
-                            .xsmall()
-                            .icon(ui::icons::icon(IconName::Close))
-                            .ghost()
-                            .accessibility_label(format!("Remove {name}"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_path(&target, window, cx)
-                            })),
-                    )),
-            );
-        }
-        list.children(self.field_error(Field::Paths, cx))
-    }
-
-    fn handling_choice(&self, cx: &mut Context<Self>) -> Div {
-        use crate::views::settings::{recording_file_choices, recording_file_consequence};
-        let manifest_only = self.manifest_only();
-        let handling = if manifest_only && self.handling == Handling::Move {
-            Handling::Copy
-        } else {
-            self.handling
-        };
-        crate::ui::kit::field(
-            "import-storage-label",
-            "Recording file",
-            Some((
-                "import-hint-storage".into(),
-                recording_file_consequence(handling).into(),
-            )),
-            |_| {
-                recording_file_choices(
-                    "import-handling",
-                    "Recording file",
-                    handling,
-                    !manifest_only,
-                    cx,
-                    |this, value, cx| this.set_handling(value, cx),
-                )
-            },
-            cx,
-        )
-    }
-
-    fn participants_section(&self, cx: &Context<Self>) -> Div {
-        let tokens = self
-            .participants
-            .read(cx)
-            .selection()
-            .iter()
-            .map(|(index, person)| {
-                let index = *index;
-                let combo = self.participants.clone();
-                let label = person.value.clone();
-                Button::new(("import-participant-token", index.row))
-                    .xsmall()
-                    .outline()
-                    .label(label.clone())
-                    .icon(ui::icons::icon(gpui::assets::IconName::Close))
-                    .accessibility_label(format!("Remove {label}"))
-                    .on_click(move |_, _, cx| {
-                        combo.update(cx, |combo, cx| {
-                            combo.remove_selected_index(index, cx);
-                        });
-                    })
-            })
-            .collect::<Vec<_>>();
-        ui::kit::field(
-            "import-participants-label",
-            "Participants",
-            Some(("import-hint-participants".into(),
-                "Who attended. Applied to every recording. It helps name speakers but never confirms a voice.".into())),
-            |_| Combobox::new(&self.participants)
-                .placeholder("Add participants")
-                .search_placeholder("Search People or type a name or email")
-                .empty(|_, cx| {
-                    crate::ui::select::empty_list(
-                        "Participants, no people yet".into(),
-                        "No people yet. Type a name to add a participant.",
-                        cx,
-                    )
-                })
-                .render_trigger(|_, _, _| {
-                    // The toolkit's combo box takes no name: name it from
-                    // inside, after its field's label.
-                    div()
-                        .child(text_line("import-add-participants", Role::Label, "Add participants"))
-                        .child(ui::kit::name_enclosing(Role::ComboBox, "Participants"))
-                }),
-            cx,
-        ).child(div().flex().flex_wrap().gap_1().children(tokens.into_iter().map(ui::kit::focus_target)))
-    }
-}
-
-impl Render for ImportSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let single = self.form(cx).single_file();
-        let loading = self.info.is_none();
-        let empty = self.form_items().is_empty();
-        let manifest_only = self.manifest_only();
-        let paths = self.paths_list(cx);
-        let title = ui::kit::field(
-            "import-title-label",
-            "Title",
-            None,
-            |label| Input::new(&self.title).aria_label(label),
-            cx,
-        )
-        .children(self.field_error(Field::Title, cx));
-        let modified = match self.form_items().as_slice() {
-            [(_, PathInfo::File { modified, .. })] => *modified,
-            _ => None,
-        };
-        let date_hint = modified.map_or_else(
-            || "Leave empty to use the recording’s own creation time, or the file’s date.".to_owned(),
-            |time| format!("Leave empty to use the recording’s own creation time, or the file’s date ({}).", default_date(time)),
-        );
-        let date = ui::kit::field(
-            "import-date-label",
-            "Date",
-            Some(("import-hint-date".into(), date_hint.into())),
-            // A named button that opens the calendar and time (the
-            // toolkit's picker could not be named).
-            |_| self.date.clone(),
-            cx,
-        )
-        .children(self.field_error(Field::Date, cx));
-        let language = ui::kit::field(
-            "import-language-label",
-            "Language",
-            None,
-            |label| {
-                ui::select::Picker::languages(
-                    "import-language-picker",
-                    label,
-                    &self.preferred_languages,
-                    &self.language.read(cx).value(),
-                    cx,
-                    |this, value, window, cx| {
-                        this.language.update(cx, |input, cx| {
-                            input.set_value(value.to_owned(), window, cx)
-                        });
-                        this.errors.retain(|error| error.field != Field::Language);
-                        cx.notify();
-                    },
-                )
-                .track_control_focus(self.language_focus.clone())
-            },
-            cx,
-        )
-        .children(self.field_error(Field::Language, cx));
-        let handling = self.handling_choice(cx);
-        let participants = self.participants_section(cx);
-        let theme = cx.theme();
-        div()
-            .id("import-sheet")
-            .role(Role::Group)
-            .aria_label(self.heading())
-            .debug_selector(|| "import-sheet".into())
-            .key_context("BroScribeImport")
-            .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let editing = this.title.focus_handle(cx).is_focused(window) || this.focus.is_focused(window);
-                if ev.keystroke.key == "enter" && editing && !ev.keystroke.modifiers.modified() {
-                    this.submit_and_focus_problem(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &SubmitImport, window, cx| {
-                this.submit_and_focus_problem(window, cx);
-                cx.stop_propagation();
-            }))
-            .on_drop(
-                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
-                    this.append_paths(dropped_paths(paths), window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .flex()
-            .flex_col()
-            .flex_1()
-            .size_full()
-            .gap_2()
-            .p_4()
-            .max_w(gpui::rems(40.))
-            .child(
-                ui::kit::scroll_y("import-sheet-body")
-                    .track_scroll(&self.body_scroll)
-                    .debug_selector(|| "import-sheet-body".into())
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_3()
-                    .child(ui::kit::focus_target(Button::new("import-add-files").label("Add files…").outline().self_start()
-                        .on_click(cx.listener(|this, _, window, cx| this.add_files(window, cx)))))
-                    .child(paths)
-                    .when(!loading && empty, |body| body.child(ui::kit::status_line(
-                        "import-empty", ui::kit::StatusKind::Failed,
-                        "None of these items is a recording, a folder or an import manifest.", cx)))
-                    .when(single, |body| body.child(title).child(date))
-                    .when(!manifest_only, |body| body.child(language))
-                    .child(handling)
-                    .when(!manifest_only, |body| body.child(participants))
-                    .when(manifest_only, |body| body.child(text_line("import-manifest-help", Role::Label,
-                        "An import manifest is a file that lists recordings to import, made by a converter.").text_role(TextRole::Caption)))
-                    .when(loading, |body| {
-                        body.child(crate::ui::kit::status_line(
-                            "import-reading",
-                            crate::ui::kit::StatusKind::Pending,
-                            "Reading items…",
-                            cx,
-                        ))
-                    })
-                    .child(
-                        text_line(
-                            "import-transcription-note",
-                            Role::Label,
-                            "Import includes transcription and can take several minutes.",
-                        )
-                        .text_role(TextRole::Caption),
-                    ),
-            )
-            .child(
-                div().id("import-footer").debug_selector(|| "import-footer".into())
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        Button::new("import-cancel")
-                            .label("Cancel")
-                            .accessibility_label("Cancel import")
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
-                    )
-                    .child(
-                        Button::new("import-submit")
-                            .label("Import")
-                            .accessibility_label("Start import")
-                            .map(|button| crate::ui::kit::primary(button, loading || empty, cx))
-                            .tooltip_with_action("Import", &SubmitImport, Some("BroScribeImport"))
-                            .disabled(loading || empty)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_and_focus_problem(window, cx);
-                            })),
-                    ),
-            )
     }
 }
 
@@ -2377,7 +2204,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
-        use gpui::{FileDropEvent, point};
+        use gpui::{FileDropEvent, point, px};
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
         let (state, _, fixture) = crate::views::person_picker::fixtures::state(cx, dir.path());
@@ -2526,7 +2353,9 @@ mod tests {
             sheet.update(cx, |sheet, cx| {
                 let date = sheet.date.focus_handle(cx);
                 date.focus(window, cx);
-                sheet.read_paths(window, cx);
+                if !sheet.paths.is_empty() {
+                    sheet.read_paths(window, cx);
+                }
                 sheet.submit_and_focus_problem(window, cx);
                 assert!(sheet.runs.read(cx).runs().is_empty());
                 assert!(date.is_focused(window));
@@ -2572,6 +2401,7 @@ mod tests {
             for name in ["one.wav", "two.wav", "three.wav", "four.wav"] {
                 runs.add(
                     ImportRequest {
+                        kind: broscribe_core::schema::ImportKind::Meeting,
                         path: name.into(),
                         handling: Handling::Copy,
                         title: None,
@@ -2623,6 +2453,7 @@ mod tests {
         runs.update(cx, |runs, cx| {
             runs.add(
                 ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: "synthetic-folder".into(),
                     handling: Handling::Copy,
                     title: None,
@@ -2673,6 +2504,7 @@ mod tests {
             ] {
                 runs.add(
                     ImportRequest {
+                        kind: broscribe_core::schema::ImportKind::Meeting,
                         path: "synthetic.json".into(),
                         handling: Handling::Copy,
                         title: None,
@@ -2736,6 +2568,7 @@ mod tests {
                 (1, 2, "1 imported. 2 meetings are still being processed."),
             ] {
                 let request = ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: "synthetic.json".into(),
                     handling: Handling::Copy,
                     title: None,
@@ -2845,6 +2678,7 @@ mod tests {
                     "reembed_meetings": if can_retry { vec!["m-0abcee"] } else { Vec::new() },
                 }))),
                 request: ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path,
                     handling: Handling::Copy,
                     title: None,
@@ -2853,7 +2687,7 @@ mod tests {
                     participants: Vec::new(),
                     manifest: true,
                 },
-                retry_consumed: false,
+                retry: Retry::Available,
                 summary_dismissed: false,
                 started_at: broscribe_core::schema::now(),
                 finished_at: Some(broscribe_core::schema::now()),
@@ -2896,6 +2730,7 @@ mod tests {
             path: path.clone(),
             status: ImportRunStatus::Done(ImportOutcome(serde_json::to_value(result).unwrap())),
             request: ImportRequest {
+                kind: broscribe_core::schema::ImportKind::Meeting,
                 path,
                 handling: Handling::Copy,
                 title: None,
@@ -2904,7 +2739,7 @@ mod tests {
                 participants: Vec::new(),
                 manifest: true,
             },
-            retry_consumed: false,
+            retry: Retry::Available,
             summary_dismissed: true,
             started_at: broscribe_core::schema::now(),
             finished_at: Some(broscribe_core::schema::now()),
@@ -2991,6 +2826,7 @@ mod tests {
         let id = runs.update(visual, |runs, cx| {
             runs.add(
                 ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: "synthetic-mixed.json".into(),
                     handling: Handling::Copy,
                     language: None,
@@ -3044,6 +2880,7 @@ mod tests {
             for name in ["success.wav", "failure.wav", "waiting.wav"] {
                 runs.add(
                     ImportRequest {
+                        kind: broscribe_core::schema::ImportKind::Meeting,
                         path: name.into(),
                         handling: Handling::Copy,
                         language: None,
@@ -3259,7 +3096,13 @@ mod tests {
                 }
                 let mut nodes = gpui::base::test_support::snapshots(window)
                     .into_iter()
-                    .filter(|node| node.role() == Some(Role::RadioButton))
+                    .filter(|node| {
+                        node.role() == Some(Role::RadioButton)
+                            && node
+                                .path()
+                                .last()
+                                .is_some_and(|id| radio_ids.contains(&id.to_string().as_str()))
+                    })
                     .collect::<Vec<_>>();
                 nodes.sort_by_key(|node| node.bounds().top());
                 assert_eq!(
@@ -3564,6 +3407,7 @@ mod tests {
         });
         let runs = cx.update(ImportRuns::global);
         let request = |p: &str| ImportRequest {
+            kind: broscribe_core::schema::ImportKind::Meeting,
             path: PathBuf::from(p),
             handling: Handling::Copy,
             language: None,

@@ -316,7 +316,6 @@ pub(super) fn short_weekday(locale: Locale, day: Weekday) -> &'static str {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn full_weekday(locale: Locale, day: Weekday) -> &'static str {
     const EN: [&str; 7] = [
         "Monday",
@@ -366,7 +365,6 @@ pub(super) fn short_month(locale: Locale, month0: usize) -> &'static str {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn full_month(locale: Locale, month0: usize) -> &'static str {
     const EN: [&str; 12] = [
         "January",
