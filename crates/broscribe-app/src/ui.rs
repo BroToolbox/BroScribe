@@ -1406,6 +1406,17 @@ impl MainWindow {
                     let deps = self.deps.clone();
                     let people = cx.new(|cx| PeopleView::new(state, window, cx).embedded(deps));
                     crate::views::people::track_open_editor(&people, window, cx);
+                    self._subscriptions.push(cx.subscribe_in(
+                        &people,
+                        window,
+                        |this, _, _: &crate::views::people::OpenedFromList, window, cx| {
+                            if !this.forward.is_empty() {
+                                this.forward.clear();
+                                this.publish_menu(window, cx);
+                                cx.notify();
+                            }
+                        },
+                    ));
                     let mut pane = None;
                     self._subscriptions.push(cx.observe_in(
                         &people,
@@ -8382,6 +8393,17 @@ mod tests {
         }));
         click(visual, "history-forward", Role::Button);
         assert_eq!(state.read_with(visual, |s, _| s.route().clone()), search);
+
+        // A fresh row visit supersedes Search even though the route stays People.
+        click(visual, "history-back", Role::Button);
+        assert!(main.read_with(visual, |m, cx| m.history_destination(true, cx).is_some()));
+        draw(visual);
+        visual.simulate_click(row, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            main.read_with(visual, |m, cx| m.people_history_target(cx) == Some(true)
+                && m.history_destination(true, cx).is_none())
+        );
     }
 
     #[gpui::test]

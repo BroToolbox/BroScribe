@@ -417,6 +417,7 @@ impl PeopleView {
         }
         // The new draft has no route ID, even when opened from a highlighted row.
         self.clear_selection(cx);
+        cx.emit(OpenedFromList);
         self.single_detail = true;
         self.open_editor(None, window, cx);
     }

@@ -1771,6 +1771,10 @@ impl From<&str> for PeopleMessage {
     }
 }
 
+/// A new visit from the list changes the window history without changing routes.
+pub(crate) struct OpenedFromList;
+impl gpui::EventEmitter<OpenedFromList> for PeopleView {}
+
 pub struct PeopleView {
     importing_contacts: bool,
     contacts_tip: Option<bool>,
@@ -2514,6 +2518,14 @@ impl PeopleView {
         }
         if self.adding_person() && !self.has_unsaved_edits(cx) {
             self.editor = None;
+        }
+        // Linked visits have their own route. Local Back and Forward go
+        // directly through show_single_detail and keep the remaining history.
+        if open_detail
+            && !self.detail_is_visible()
+            && matches!(self.state.read(cx).route(), Route::People { person: None })
+        {
+            cx.emit(OpenedFromList);
         }
         self.highlight(person, cx);
         if open_detail || self.detail_is_visible() {
@@ -3879,8 +3891,8 @@ impl PeopleView {
             .people
             .iter()
             .find(|person| person.summary.id == id)
-            .map(|person| person.summary.name.clone())
-            .unwrap_or_default();
+            .map(|person| contact_name(&person.summary.name, person.summary.is_self, &id, cx))
+            .unwrap_or_else(|| id.to_string());
         use gpui::assets::IconName;
         let merge_available = self.pending_profile_merge.is_none();
         let locale = i18n::locale(cx);
