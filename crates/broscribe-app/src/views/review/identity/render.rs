@@ -13,7 +13,14 @@ impl ReviewView {
             } else {
                 entry.map_or_else(
                     || label.to_owned(),
-                    |entry| format!("{label} {}", entry.label),
+                    |entry| {
+                        let key = if redo {
+                            Key::MenuEditRedoNamed
+                        } else {
+                            Key::MenuEditUndoNamed
+                        };
+                        i18n::fmt(key, &[("step", entry.label)], cx)
+                    },
                 )
             };
             let hint = if entry.is_some() || live {
@@ -603,7 +610,7 @@ impl ReviewView {
         clip: Clip,
         cx: &Context<Self>,
     ) -> Div {
-        let label = if self.playback.is_playing(&key) {
+        let label = if self.playback.is_playing(&key) || self.playback.is_pending(&key) {
             i18n::t(Key::ReviewStopSample, cx)
         } else {
             i18n::t(Key::ReviewPlay, cx)
@@ -632,10 +639,11 @@ impl ReviewView {
                 .small()
                 .outline(),
             )
-            .children(
-                self.playback
-                    .status_of(&key)
-                    .map(|status| div().child(status.to_owned())),
-            )
+            .children(crate::views::speaker_review::playback_status_line(
+                ("review-playback-status", id.1),
+                &key,
+                &self.playback,
+                cx,
+            ))
     }
 }

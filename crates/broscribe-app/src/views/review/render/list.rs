@@ -210,7 +210,6 @@ impl ReviewView {
             QueueSection::Dismissed => self.dismissed.len(),
         };
         let snapshot = self.displayed_snapshot();
-        let undo = self.undo.as_ref().map(|undo| undo.generation);
         let focus = focus.clone();
         let list = div()
             .id(match kind {
@@ -240,17 +239,6 @@ impl ReviewView {
                     cx.stop_propagation();
                 }))
             })
-            .on_action(cx.listener(move |this, _: &Undo, window, cx| {
-                if let Some(generation) = undo
-                    && this.undo_has_focus(window, cx)
-                {
-                    this.undo_shown(generation, cx);
-                    this.focus_selected_list(window, cx);
-                    cx.stop_propagation();
-                } else {
-                    cx.propagate();
-                }
-            }))
             .on_action(cx.listener(move |this, _: &Decide, window, cx| {
                 this.dispatch_key(snapshot, ReviewKey::Accept, window, cx)
             }))

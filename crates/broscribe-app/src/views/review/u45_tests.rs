@@ -37,11 +37,10 @@ fn r21_neon_review_paints_one_primary_action(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn duplicate_review_and_undo_redo_work_across_tabs(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;
-    let (window, app, _lib, _seed, _dir) = open_review_with(cx, |lib, seed| {
+    let (window, app, lib, seed, _dir) = open_review_with(cx, |lib, seed| {
         for person in [&seed.ana, &seed.jose] {
             fixtures::enroll(lib, person, &fixtures::voice(1.));
         }
@@ -97,6 +96,18 @@ fn duplicate_review_and_undo_redo_work_across_tabs(cx: &mut TestAppContext) {
     app.update(&mut visual, |state, cx| state.open_review(cx));
     visual.run_until_parked();
     check(&mut visual, ReviewTab::Identify, 0);
+
+    // The visible dismissal offer takes priority over the earlier separation.
+    for tab in ["tab-1", "tab-2"] {
+        visual.simulate_keystrokes("d");
+        visual.run_until_parked();
+        assert!(dismissed_at(&lib, &seed, 1));
+        click(&mut visual, tab, Role::Tab);
+        visual.simulate_keystrokes("secondary-z");
+        visual.run_until_parked();
+        assert!(!dismissed_at(&lib, &seed, 1));
+        check(&mut visual, ReviewTab::Identify, 0);
+    }
 }
 
 #[cfg(test)]
@@ -1459,6 +1470,15 @@ fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestApp
         app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
         PlayerState::Playing { .. }
     ));
+    click(&mut visual, "review-start-identifying", Role::Button);
+    assert!(!matches!(
+        app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
+        PlayerState::Playing { .. }
+    ));
+    app.update(&mut visual, |state, cx| {
+        state.open_review_tab(ReviewTab::Dismissed, cx)
+    });
+    visual.run_until_parked();
     click(&mut visual, "review-restore-0", Role::Button);
     assert!(!dismissed_at(&lib, &synthetic, 1));
     visual.update(|window, cx| {

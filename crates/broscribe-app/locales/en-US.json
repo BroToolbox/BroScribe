@@ -2443,6 +2443,8 @@
   "review.restored": "{label} is back in the review queue.",
   "review.update_failed": "Couldn't update {label}.",
   "review.stale_voice": "{label}: the speaker changed. Review the latest selection and try again.",
+  "review.regrouped": "{label}: The speakers were regrouped; review again.",
+  "review.reanalysed": "{label}: This meeting was reanalysed; review its speakers again.",
   "review.named": "Named {person}",
   "review.named_history": "{label}: named {person}.",
   "review.identification": "identification",

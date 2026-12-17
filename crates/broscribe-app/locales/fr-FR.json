@@ -2290,6 +2290,8 @@
   "review.restored": "{label} est de retour dans la file de révision.",
   "review.update_failed": "Impossible de mettre à jour {label}.",
   "review.stale_voice": "{label} · l’intervenant a changé. Vérifiez la sélection actuelle et réessayez.",
+  "review.regrouped": "{label} · les voix ont été regroupées différemment. Vérifiez-les à nouveau.",
+  "review.reanalysed": "{label} · la réunion a été analysée à nouveau. Vérifiez les intervenants.",
   "review.named": "Identifiée comme {person}",
   "review.named_history": "{label} · identifiée comme {person}.",
   "review.identification": "identification",

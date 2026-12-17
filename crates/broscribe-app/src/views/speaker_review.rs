@@ -496,13 +496,7 @@ impl SampleControls<'_> {
         playback: &SamplePlayback,
         cx: &gpui::App,
     ) -> Option<Stateful<Div>> {
-        let text = playback.status_of(self.key)?;
-        let (kind, words) = if text == LOADING {
-            (StatusKind::Pending, i18n::t(Key::ReviewSampleLoading, cx))
-        } else {
-            (StatusKind::Failed, text)
-        };
-        Some(kit::status_line(id, kind, words.to_owned(), cx))
+        playback_status_line(id, self.key, playback, cx)
     }
 
     /// The text of the current clip, muted under the row, once this speaker's
@@ -593,7 +587,7 @@ pub fn playback_status_line(
     let words = if status == LOADING {
         i18n::t(Key::ReviewSampleLoading, cx)
     } else {
-        status
+        SamplePlayback::status_text(status, cx)
     };
     Some(kit::status_line(id, kind, words.to_owned(), cx))
 }

@@ -2059,7 +2059,11 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         let tree = visual.update(draw_and_read);
-        assert_eq!(tree.read(tree.find("speaker-sample-status-2")).0, "Alert");
+        // The player needs a cache. Its queued preparation is still pending.
+        assert_eq!(
+            tree.read(tree.find("speaker-sample-status-2")),
+            ("Status", "Preparing the recording for playback…")
+        );
         assert!(tree.all("speaker-sample-status-1").is_empty());
         for id in ids {
             assert_eq!(tree.all(id).len(), 1);

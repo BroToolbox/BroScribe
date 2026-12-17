@@ -2290,6 +2290,8 @@
   "review.restored": "{label} voltou à fila de revisão.",
   "review.update_failed": "Não foi possível atualizar {label}.",
   "review.stale_voice": "{label} · o falante mudou. Revise a seleção atual e tente novamente.",
+  "review.regrouped": "{label} · as vozes foram reagrupadas. Revise-as novamente.",
+  "review.reanalysed": "{label} · a reunião foi analisada novamente. Confira quem falou.",
   "review.named": "Identificada como {person}",
   "review.named_history": "{label} · identificada como {person}.",
   "review.identification": "identificação",

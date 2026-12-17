@@ -439,6 +439,9 @@ impl Render for ReviewView {
                 let _ = view.update(cx, |view, cx| view.reveal_laid_out_selection(cx));
             });
         }
+        // The dismissal banner applies to all tabs, including duplicates,
+        // which have no speaker list. Never fall through to an older edit.
+        let dismissal = self.undo.as_ref().map(|undo| undo.generation);
         let undo = self
             .identity
             .can_replay(false)
@@ -449,10 +452,15 @@ impl Render for ReviewView {
             .id("review")
             .role(Role::Main)
             .aria_label(i18n::t(Key::ShortcutsGroupReviewQueue, cx))
-            .on_action(cx.listener(move |this, _: &Undo, _, cx| {
-                if let Some(target) = &undo
-                    && this.naming.is_none()
-                    && this.check_naming.is_none()
+            .on_action(cx.listener(move |this, _: &Undo, window, cx| {
+                if this.naming.is_some() || this.check_naming.is_some() {
+                    cx.propagate();
+                } else if let Some(generation) = dismissal {
+                    this.undo_shown(generation, cx);
+                    this.focus_selected_list(window, cx);
+                    cx.stop_propagation();
+                } else if let Some(target) = &undo
+                    && this.undo.is_none()
                 {
                     this.replay_shown(false, target, cx);
                 } else {

@@ -1128,6 +1128,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "PersonPicker::status",
             "PersonPicker::highlight_text",
             "PersonPicker::option_voice",
+            "PersonPicker::render_option",
             "PickerPerson::detail",
             "speaker_meetings_in",
         ],
@@ -1147,6 +1148,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/review/focus/render.rs"),
     LocalizedScope::WholeFile("views/review/identity/render.rs"),
     LocalizedScope::WholeFile("views/review/identity_checks/render.rs"),
+    LocalizedScope::Items(
+        "views/review/identity_checks.rs",
+        &["ReviewView::check_naming_trigger"],
+    ),
     LocalizedScope::WholeFile("views/review/short_reviews/render.rs"),
     LocalizedScope::Items(
         "views/review/mod.rs",
@@ -2481,6 +2486,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 }
             {
                 return true;
+            }
+            if path == "views/person_picker.rs" && tail.as_deref() == Some("kit::list_row") {
+                return idx == 0;
             }
             if path.starts_with("views/review/") {
                 if last.as_deref() == Some("retry_line_with_id") {

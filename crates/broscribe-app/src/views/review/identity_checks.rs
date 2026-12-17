@@ -11,6 +11,14 @@ fn group_id(person: &PersonId, part: &str) -> SharedString {
     format!("identity-check-{part}/{person}").into()
 }
 
+fn naming_id(decision: &IdentityCheckDecision) -> SharedString {
+    format!(
+        "identity-check-naming/{}/{}",
+        decision.meeting_id, decision.speaker_id
+    )
+    .into()
+}
+
 mod render;
 
 use std::sync::Arc;
@@ -236,11 +244,8 @@ impl ReviewView {
             .as_ref()
             .filter(|session| &session.decision == decision)
         {
-            let id = SharedString::from(format!(
-                "identity-check-naming/{}/{}",
-                decision.meeting_id, decision.speaker_id
-            ));
-            let voice = broscribe_core::render::voice_label(decision.speaker_id.number());
+            let id = naming_id(decision);
+            let voice = super::voice_name(decision.speaker_id, cx);
             session.popover.render(
                 id.clone(),
                 trigger,
@@ -252,7 +257,7 @@ impl ReviewView {
                     ))
                     .child(crate::ui::naming_popover::scope_note(
                         SharedString::from(format!("{id}/scope")),
-                        crate::ui::naming_popover::all_lines(&voice),
+                        i18n::fmt(Key::ReviewAllLines, &[("voice", &voice)], cx),
                     ))
                     .child(session.picker.clone()),
                 window,
@@ -270,7 +275,7 @@ impl ReviewView {
         clip: Clip,
         cx: &Context<Self>,
     ) -> Div {
-        let playing = self.playback.is_playing(&key);
+        let playing = self.playback.is_playing(&key) || self.playback.is_pending(&key);
         let playing_key = key.clone();
         div()
             .flex()

@@ -77,7 +77,7 @@ use crate::learning::{self, Focus, RecheckText};
 use crate::state::{AppState, Route};
 use crate::ui::title;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::meeting::{Naming, name_with_history, regrouped_refusal};
+use crate::views::meeting::{Naming, name_with_history};
 use crate::views::people::{ClipSource, SamplePlayback};
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent, VoiceTarget};
 use crate::views::speaker_review::{
@@ -767,7 +767,7 @@ impl ReviewView {
                     let shown = state.read(cx).route().is_review();
                     if !shown && this.shown {
                         this.end_naming(cx);
-                        this.stop_identity_check_sample(cx);
+                        this.playback.stop(&this.state, cx);
                         this.clear_identity_preview();
                         this.undo = None;
                         this.row_popup = None;
@@ -1216,7 +1216,6 @@ impl ReviewView {
         }
     }
 
-    /// Handles a key on the focused list (see the module docs).
     fn clear_identification(&mut self) {
         if self.identity.identify.take().is_some() {
             self.snapshot_generation += 1;
@@ -1511,8 +1510,11 @@ impl ReviewView {
         self.saving.is_none()
             && !self.identity.saving
             && self.naming.is_none()
+            && self.check_naming.is_none()
             && (self.focus_handle.contains_focused(window, cx)
-                || self.short_focus.contains_focused(window, cx))
+                || self.short_focus.contains_focused(window, cx)
+                || self.dismissed_focus.contains_focused(window, cx)
+                || self.duplicates_focus.contains_focused(window, cx))
     }
 
     pub(crate) fn active_tab(&self) -> ReviewTab {
@@ -2052,8 +2054,11 @@ impl ReviewView {
                         i18n::fmt(Key::ReviewRestored, &[("label", &label)], cx)
                     }
                     Err(e) => match e.code() {
-                        code @ ("speakers_regrouped" | "speakers_reanalysed") => {
-                            format!("{label}: {}", regrouped_refusal(code))
+                        "speakers_regrouped" => {
+                            i18n::fmt(Key::ReviewRegrouped, &[("label", &label)], cx)
+                        }
+                        "speakers_reanalysed" => {
+                            i18n::fmt(Key::ReviewReanalysed, &[("label", &label)], cx)
                         }
                         "speaker_changed"
                             if !matches!(action_decision, Decision::Name | Decision::Accept) =>

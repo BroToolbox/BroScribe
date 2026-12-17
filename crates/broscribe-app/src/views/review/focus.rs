@@ -333,6 +333,9 @@ impl ReviewView {
     /// Opens the focused mode on every waiting voice, or (`Some`) on the
     /// voices heard in one meeting.
     pub(crate) fn enter_focus(&mut self, scope: Option<MeetingId>, cx: &mut Context<Self>) {
+        // A dismissed or duplicate sample can be playing even when the
+        // first waiting row has the same index as the previous selection.
+        self.playback.stop(&self.state, cx);
         self.snapshot_generation += 1;
         self.end_naming(cx);
         self.staged_name = None;

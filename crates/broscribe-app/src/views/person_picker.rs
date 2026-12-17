@@ -120,6 +120,10 @@ impl PickerPerson {
         }
     }
 
+    fn id_label(&self, locale: Locale) -> String {
+        i18n::fmt_in(locale, Key::ReviewPickerId, &[("id", self.id.as_str())])
+    }
+
     /// What tells this candidate apart: email, aliases, the ID when the
     /// display name repeats (or is the ID), and the speaker-meeting count.
     pub fn detail(&self, locale: Locale) -> String {
@@ -139,11 +143,7 @@ impl PickerPerson {
             ));
         }
         if self.duplicate_name {
-            parts.push(i18n::fmt_in(
-                locale,
-                Key::ReviewPickerId,
-                &[("id", &self.id.to_string())],
-            ));
+            parts.push(self.id_label(locale));
         }
         parts.push(speaker_meetings_in(self.meetings, locale));
         parts.join(" · ")
@@ -1175,7 +1175,7 @@ impl PersonPicker {
     }
 
     /// What option `ix` (showing `person`) says about their voice: in the
-    /// closest voices section, the similarity, the i18n::t_in(locale,Key::ReviewPickerLikelyDetail) badge and the
+    /// closest voices section, the similarity, the likely badge and the
     /// current suggestion; with a query, the similarity and the current
     /// suggestion.
     fn option_voice(
@@ -1237,7 +1237,7 @@ impl PersonPicker {
         }
         facts.push(speaker_meetings_in(person.meetings, locale));
         if person.duplicate_name {
-            facts.push(format!("ID {}", person.id));
+            facts.push(person.id_label(locale));
         }
         let folded = folded_name(self.query.trim());
         if !folded.is_empty()
