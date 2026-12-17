@@ -29,101 +29,219 @@ use gpui::{
     WindowHandle, WindowOptions, div,
 };
 
-use crate::jobs::{ChildKind, CliRunner, core_user_text, failure_text};
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::jobs::{ChildKind, CliError, CliRunner, core_user_text_in, failure_text};
+use crate::ui::format::integer_in;
 use crate::ui::kit::fact_row;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{text_line, title, windows};
 
-/// The About window's title: in the native title bar and, where the window
-/// system leaves decorations to the app, in the bar BroScribe draws
-/// ([`crate::ui::chrome::framed`]).
-const WINDOW_TITLE: &str = "About BroScribe";
-
 /// This executable's version, given to the platform's About reader.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// How the build is signed and whether the signature still seals it.
-pub fn signature_line(signature: &SignatureFacts) -> String {
-    let team = |team: &Option<String>| {
-        team.as_deref()
-            .map(|team| format!(" (team {team})"))
-            .unwrap_or_default()
-    };
-    let kind = match &signature.kind {
-        SignatureKind::Unsigned => "Not signed".to_owned(),
-        SignatureKind::AdHoc => "Ad-hoc signed: a local build without a signing certificate".into(),
-        SignatureKind::AppleDevelopment { team: t } => format!(
-            "Apple Development certificate{}: for development only, not distribution",
-            team(t)
-        ),
-        SignatureKind::DeveloperId { team: t } => format!("Developer ID certificate{}", team(t)),
-        SignatureKind::AppleOther { team: t } => {
-            format!("Apple-issued certificate of another type{}", team(t))
-        }
-        SignatureKind::Authenticode {
-            fingerprint: Some(fingerprint),
-        } => format!("Authenticode signed (leaf certificate SHA-256 {fingerprint})"),
-        SignatureKind::Authenticode { fingerprint: None } => "Authenticode signed".into(),
-        SignatureKind::ManifestOnly => {
-            "No operating-system code signature on this system; releases are verified by their signed manifest".into()
-        }
-        SignatureKind::Unknown { reason } => format!("Signature not established: {reason}"),
-    };
-    match signature.seal {
-        SealState::Intact => format!("{kind}. The signature matches the app's files."),
-        SealState::Broken { .. } => {
-            format!("{kind}. The signature no longer matches the app's files.")
-        }
-        SealState::NotChecked => format!("{kind}. The file match wasn't checked."),
-    }
+pub(super) fn localized_architecture(locale: Locale, os: &str, arch: &str) -> &'static str {
+    i18n::t_in(locale, super::settings::about_architecture_key(os, arch))
 }
 
-/// Whether Apple notarized the build, as far as the reader established.
-pub fn notarization_line(notarization: Notarization) -> &'static str {
-    match notarization {
-        Notarization::NotApplicable => "Not applicable on this system",
-        Notarization::NotEligible => "Not eligible: Apple notarizes only Developer ID builds",
-        Notarization::Unknown => "Unknown: the signature alone doesn't show notarization",
-    }
+pub(super) fn localized_translation(locale: Locale, translated: Option<bool>) -> &'static str {
+    let key = match translated {
+        Some(true) => Key::SettingsAboutTranslationTranslated,
+        Some(false) => Key::SettingsAboutTranslationNative,
+        None => Key::SettingsAboutTranslationUnknown,
+    };
+    i18n::t_in(locale, key)
 }
 
-pub fn packaging_line(packaging: Packaging, notes: &[LocationNote]) -> String {
-    let mut line = match packaging {
-        Packaging::AppBundle => "App bundle",
-        Packaging::InstallFolder => "Install folder",
-        Packaging::Unbundled => "Not installed: a development build run in place",
-    }
+pub(super) fn localized_packaging(
+    locale: Locale,
+    packaging: Packaging,
+    notes: &[LocationNote],
+) -> String {
+    let mut text = i18n::t_in(
+        locale,
+        match packaging {
+            Packaging::AppBundle => Key::SettingsAboutPackagingAppBundle,
+            Packaging::InstallFolder => Key::SettingsAboutPackagingInstallFolder,
+            Packaging::Unbundled => Key::SettingsAboutPackagingUnbundled,
+        },
+    )
     .to_owned();
     for note in notes {
-        line.push_str(match note {
-            LocationNote::Translocated => {
-                "; running from a temporary location (move it to Applications)"
-            }
-            LocationNote::ReadOnlyVolume => "; on a read-only volume",
-            LocationNote::NetworkVolume => "; on a network volume",
-            LocationNote::Temporary => "; in a temporary folder",
-        });
+        let suffix = match note {
+            LocationNote::Translocated => Key::SettingsAboutNoteTranslocated,
+            LocationNote::ReadOnlyVolume => Key::SettingsAboutNoteReadOnly,
+            LocationNote::NetworkVolume => Key::SettingsAboutNoteNetwork,
+            LocationNote::Temporary => Key::SettingsAboutNoteTemporary,
+        };
+        text.push_str(i18n::t_in(locale, suffix));
     }
-    line
+    text
 }
 
-pub fn mismatch_line(mismatch: &Mismatch) -> String {
+pub(super) fn localized_mismatch(locale: Locale, mismatch: &Mismatch) -> String {
     match mismatch {
         Mismatch::AppVersion {
             running,
             build_info,
-        } => format!("This app is version {running}, but its build information says {build_info}."),
-        Mismatch::BundleVersion { bundle, build_info } => format!(
-            "The bundle says version {bundle}, but the build information says {build_info}."
+        } => i18n::fmt_in(
+            locale,
+            Key::SettingsAboutMismatchAppVersion,
+            &[("running", running), ("build_info", build_info)],
+        ),
+        Mismatch::BundleVersion { bundle, build_info } => i18n::fmt_in(
+            locale,
+            Key::SettingsAboutMismatchBundleVersion,
+            &[("bundle", bundle), ("build_info", build_info)],
         ),
         Mismatch::BundleBuild { bundle, build_info } => {
-            format!("The bundle says build {bundle}, but the build information says {build_info}.")
+            let bundle = bundle.to_string();
+            let build_info = build_info.to_string();
+            i18n::fmt_in(
+                locale,
+                Key::SettingsAboutMismatchBundleBuild,
+                &[("bundle", &bundle), ("build_info", &build_info)],
+            )
         }
-        Mismatch::Target { .. } => "The build information names a different platform.".into(),
+        Mismatch::Target { .. } => i18n::t_in(locale, Key::SettingsAboutMismatchTarget).to_owned(),
         Mismatch::InventoryTarget { .. } => {
-            "The licence inventory was made for a different build platform.".into()
+            i18n::t_in(locale, Key::SettingsAboutMismatchInventoryTarget).to_owned()
         }
     }
+}
+
+pub(super) fn open_doc_button(
+    locale: Locale,
+    facts: &AboutFacts,
+    kind: AboutDocumentKind,
+) -> Button {
+    let button = match kind {
+        AboutDocumentKind::ThirdPartyNotices => Button::new("about-open-notices")
+            .label(i18n::t_in(locale, Key::SettingsAboutOpenNotices)),
+        AboutDocumentKind::Licence => Button::new("about-open-licence")
+            .label(i18n::t_in(locale, Key::SettingsAboutOpenLicense)),
+        AboutDocumentKind::Notice => {
+            Button::new("about-open-notice").label(i18n::t_in(locale, Key::SettingsAboutOpenNotice))
+        }
+    };
+    let path = facts
+        .documents
+        .iter()
+        .find(|document| document.kind == kind)
+        .map(|document| document.path().to_path_buf());
+    button
+        .disabled(path.is_none())
+        .on_click(move |_, _, cx: &mut App| {
+            if let Some(path) = &path {
+                cx.open_with_system(path);
+            }
+        })
+}
+
+pub(super) fn agent_protocol_in(locale: Locale, protocol: Option<u32>) -> String {
+    let agent = protocol.map_or_else(
+        || i18n::t_in(locale, Key::SettingsAboutAgentProtocolUnknown).to_owned(),
+        |p| p.to_string(),
+    );
+    i18n::fmt_in(
+        locale,
+        Key::SettingsAboutAgentProtocolMismatch,
+        &[
+            ("agent", &agent),
+            ("app", &broscribe_ipc::PROTOCOL_VERSION.to_string()),
+        ],
+    )
+}
+
+// Reader reasons may include an OS message or parser details. Leave those
+// in the diagnostic report and describe the state here.
+pub(super) fn build_text_in(locale: Locale, build: &BuildInfoState) -> String {
+    match build {
+        BuildInfoState::Present(info) => info.build.to_string(),
+        BuildInfoState::Missing => i18n::t_in(locale, Key::SettingsAboutBuildMissing).to_owned(),
+        BuildInfoState::Invalid { .. } => i18n::t_in(locale, Key::AboutBuildInvalid).to_owned(),
+    }
+}
+
+pub(super) fn license_count_in(locale: Locale, license: &str, count: usize) -> String {
+    // The platform reader uses a fixed marker for an entry without a license.
+    let license = match license {
+        "Unresolved" => i18n::t_in(locale, Key::AboutUnresolved),
+        other => other,
+    };
+    i18n::fmt_in(
+        locale,
+        Key::SettingsAboutLicenseCountRow,
+        &[("license", license), ("count", &integer_in(locale, count))],
+    )
+}
+
+/// How the build is signed and whether the signature still seals it.
+#[cfg(test)]
+pub fn signature_line(signature: &SignatureFacts) -> String {
+    signature_line_in(Locale::EnUs, signature)
+}
+
+fn signature_line_in(locale: Locale, signature: &SignatureFacts) -> String {
+    let certificate = |key, team: &Option<String>| {
+        let team = team
+            .as_deref()
+            .map(|id| {
+                let team = i18n::fmt_in(locale, Key::AboutTeam, &[("id", id)]);
+                format!(" ({team})")
+            })
+            .unwrap_or_default();
+        i18n::fmt_in(locale, key, &[("team", &team)])
+    };
+    let kind = match &signature.kind {
+        SignatureKind::Unsigned => i18n::t_in(locale, Key::AboutUnsigned).to_owned(),
+        SignatureKind::AdHoc => i18n::t_in(locale, Key::AboutAdHoc).to_owned(),
+        SignatureKind::AppleDevelopment { team } => certificate(Key::AboutDevelopment, team),
+        SignatureKind::DeveloperId { team } => certificate(Key::AboutDeveloperId, team),
+        SignatureKind::AppleOther { team } => certificate(Key::AboutOtherApple, team),
+        SignatureKind::Authenticode {
+            fingerprint: Some(fingerprint),
+        } => i18n::fmt_in(
+            locale,
+            Key::AboutAuthenticodeFingerprint,
+            &[("fingerprint", fingerprint)],
+        ),
+        SignatureKind::Authenticode { fingerprint: None } => {
+            i18n::t_in(locale, Key::AboutAuthenticode).to_owned()
+        }
+        SignatureKind::ManifestOnly => i18n::t_in(locale, Key::AboutManifestOnly).to_owned(),
+        SignatureKind::Unknown { .. } => i18n::t_in(locale, Key::AboutSignatureUnknown).to_owned(),
+    };
+    let seal = match signature.seal {
+        SealState::Intact => Key::AboutSealIntact,
+        SealState::Broken { .. } => Key::AboutSealBroken,
+        SealState::NotChecked => Key::AboutSealUnchecked,
+    };
+    i18n::fmt_in(locale, seal, &[("kind", &kind)])
+}
+
+/// Whether Apple notarized the build, as far as the reader established.
+#[cfg(test)]
+pub fn notarization_line(notarization: Notarization) -> &'static str {
+    notarization_line_in(Locale::EnUs, notarization)
+}
+
+fn notarization_line_in(locale: Locale, notarization: Notarization) -> &'static str {
+    let key = match notarization {
+        Notarization::NotApplicable => Key::AboutNotApplicable,
+        Notarization::NotEligible => Key::AboutNotEligible,
+        Notarization::Unknown => Key::AboutNotarizationUnknown,
+    };
+    i18n::t_in(locale, key)
+}
+
+#[cfg(test)]
+pub fn packaging_line(packaging: Packaging, notes: &[LocationNote]) -> String {
+    localized_packaging(Locale::EnUs, packaging, notes)
+}
+
+#[cfg(test)]
+pub fn mismatch_line(mismatch: &Mismatch) -> String {
+    localized_mismatch(Locale::EnUs, mismatch)
 }
 
 /// Where "Copy diagnostics" stands.
@@ -132,13 +250,12 @@ enum DiagnosticsCopy {
     Idle,
     Running,
     Copied,
-    Failed(String),
+    Failed(CliError),
 }
 
 pub struct AboutView {
-    /// `None` while the platform reads the facts; a failure holds its cause
-    /// in words (`core_user_text`), never the error itself.
-    facts: Option<Result<AboutFacts, String>>,
+    /// Keep a typed cause until render so a locale switch updates the alert.
+    facts: Option<broscribe_core::Result<AboutFacts>>,
     _load: Task<()>,
     /// The app's CLI for its library; `None`: no diagnostics.
     diagnostics: Option<CliRunner>,
@@ -167,9 +284,8 @@ impl AboutView {
         cx: &mut Context<Self>,
     ) -> Self {
         let read = cx.background_executor().spawn(async move {
-            reader.read().map_err(|e| {
+            reader.read().inspect_err(|e| {
                 tracing::warn!(code = e.code(), "reading the About facts");
-                core_user_text(&e)
             })
         });
         let load = cx.spawn(async move |this, cx| {
@@ -196,7 +312,7 @@ impl AboutView {
     }
 
     /// The facts once read.
-    pub fn facts(&self) -> Option<&Result<AboutFacts, String>> {
+    pub fn facts(&self) -> Option<&broscribe_core::Result<AboutFacts>> {
         self.facts.as_ref()
     }
 
@@ -224,10 +340,10 @@ impl AboutView {
         self._copy = Some(cx.spawn(async move |this, cx| {
             let report = run.await;
             this.update(cx, |this, cx| {
-                this.copy = match report.map_err(|e| e.user_text()).and_then(|v| {
+                this.copy = match report.and_then(|v| {
                     serde_json::to_string_pretty(&v).map_err(|e| {
                         tracing::warn!(error = %e, "formatting diagnostics");
-                        String::new()
+                        CliError::new("internal", "")
                     })
                 }) {
                     Ok(text) => {
@@ -248,28 +364,27 @@ impl AboutView {
         let available = self.diagnostics.is_some();
         let running = self.copy == DiagnosticsCopy::Running;
         let note = if available {
-            "Copies a technical report of counts and states only: no names, titles, text, \
-             paths or account details."
+            i18n::t(Key::AboutDiagnosticsNote, cx)
         } else {
-            "Diagnostics are unavailable: BroScribe did not start with a library."
+            i18n::t(Key::AboutDiagnosticsUnavailable, cx)
         };
         div()
             .id("about-diagnostics")
             .role(Role::Group)
-            .aria_label("Diagnostics")
+            .aria_label(i18n::t(Key::CommonDiagnostics, cx))
             .flex()
             .flex_col()
             .gap_1()
             .child(crate::ui::heading(
                 "about-diagnostics-heading",
-                "Diagnostics",
+                i18n::t(Key::CommonDiagnostics, cx),
             ))
             .child(
                 text_line("about-diagnostics-note", Role::Label, note).text_role(TextRole::Caption),
             )
             .child(crate::ui::kit::focus_target(
                 Button::new("about-copy-diagnostics")
-                    .label("Copy diagnostics")
+                    .label(i18n::t(Key::AboutCopyDiagnostics, cx))
                     .track_focus(&self.diagnostics_focus)
                     .self_start()
                     .disabled(!available || running)
@@ -283,11 +398,16 @@ impl AboutView {
     fn diagnostics_status(&self, cx: &App) -> Option<Stateful<gpui::Div>> {
         let (error, text) = match &self.copy {
             DiagnosticsCopy::Idle => return None,
-            DiagnosticsCopy::Running => (false, "Collecting diagnostics…".to_owned()),
-            DiagnosticsCopy::Copied => (false, "Diagnostics copied.".to_owned()),
-            DiagnosticsCopy::Failed(why) => {
-                (true, failure_text("Couldn't collect diagnostics.", why, ""))
-            }
+            DiagnosticsCopy::Running => (false, i18n::t(Key::AboutCollecting, cx).to_owned()),
+            DiagnosticsCopy::Copied => (false, i18n::t(Key::AboutCopied, cx).to_owned()),
+            DiagnosticsCopy::Failed(why) => (
+                true,
+                failure_text(
+                    i18n::t(Key::AboutFailed, cx),
+                    &why.user_text_in(i18n::locale(cx)),
+                    "",
+                ),
+            ),
         };
         Some(crate::ui::kit::status_line(
             "about-diagnostics-status",
@@ -308,22 +428,24 @@ impl AboutView {
     /// is an identified node named by its own text (a fact by its field
     /// and value).
     fn lines(&self, cx: &App) -> Vec<Stateful<gpui::Div>> {
+        let locale = i18n::locale(cx);
         let alert = |id: SharedString, text: String| {
             crate::ui::kit::status_line(id, crate::ui::kit::StatusKind::Failed, text, cx)
         };
         // One "Field: value" node per fact (SYS-40).
-        let fact =
-            |id: &'static str, label: &'static str, value: String| fact_row(id, label, value, cx);
+        let fact = |id: &'static str, label: Key, value: String| {
+            fact_row(id, i18n::t_in(locale, label), value, cx)
+        };
         let mut lines = vec![crate::ui::heading(
             "about-build-heading",
-            "Build and signing",
+            i18n::t_in(locale, Key::AboutBuildHeading),
         )];
         let facts = match &self.facts {
             None => {
                 lines.push(crate::ui::kit::status_line(
                     "about-loading",
                     crate::ui::kit::StatusKind::Pending,
-                    "Reading build, signing and licence information…",
+                    i18n::t_in(locale, Key::AboutLoading),
                     cx,
                 ));
                 return lines;
@@ -332,8 +454,8 @@ impl AboutView {
                 lines.push(alert(
                     "about-unavailable".into(),
                     failure_text(
-                        "Couldn't read the build, signing and licence information.",
-                        why,
+                        i18n::t_in(locale, Key::AboutUnavailable),
+                        &core_user_text_in(locale, why),
                         "",
                     ),
                 ));
@@ -345,58 +467,44 @@ impl AboutView {
         lines.extend([
             fact(
                 "about-architecture",
-                "Architecture",
-                match (architecture.os.as_str(), architecture.arch.as_str()) {
-                    ("macos", "aarch64") => "Apple silicon (arm64)".into(),
-                    ("macos", "x86_64") => "Intel (x86-64)".into(),
-                    (_, "aarch64") => "Arm (arm64)".into(),
-                    (_, "x86_64") => "x86-64".into(),
-                    (_, "x86") => "x86".into(),
-                    _ => "Unknown".into(),
-                },
+                Key::SettingsAboutArchLabel,
+                localized_architecture(locale, &architecture.os, &architecture.arch).to_owned(),
             ),
             fact(
                 "about-translation",
-                "Translation",
-                match architecture.translated {
-                    Some(true) => "Running translated",
-                    Some(false) => "Running natively",
-                    None => "Unknown",
-                }
-                .to_owned(),
+                Key::SettingsAboutTranslationLabel,
+                localized_translation(locale, architecture.translated).to_owned(),
             ),
             fact(
                 "about-build",
-                "Build",
-                match &facts.build {
-                    BuildInfoState::Present(info) => info.build.to_string(),
-                    BuildInfoState::Missing => "No build information".to_owned(),
-                    BuildInfoState::Invalid { reason } => {
-                        format!("Unreadable build information: {reason}")
-                    }
-                },
+                Key::SettingsAboutBuildLabel,
+                build_text_in(locale, &facts.build),
             ),
             fact(
                 "about-installation",
-                "Installation",
-                packaging_line(facts.packaging, &facts.location_notes),
+                Key::SettingsAboutInstallationLabel,
+                localized_packaging(locale, facts.packaging, &facts.location_notes),
             ),
-            fact("about-signing", "Signing", signature_line(&facts.signature)),
+            fact(
+                "about-signing",
+                Key::AboutSigning,
+                signature_line_in(locale, &facts.signature),
+            ),
             fact(
                 "about-notarization",
-                "Notarization",
-                notarization_line(facts.signature.notarization).to_owned(),
+                Key::AboutNotarization,
+                notarization_line_in(locale, facts.signature.notarization).to_owned(),
             ),
         ]);
         lines.extend(facts.mismatches().iter().enumerate().map(|(i, mismatch)| {
             alert(
                 format!("about-mismatch-{i}").into(),
-                mismatch_line(mismatch),
+                localized_mismatch(locale, mismatch),
             )
         }));
         lines.push(crate::ui::heading(
             "about-licences-heading",
-            "Third-party licences",
+            i18n::t_in(locale, Key::SettingsAboutThirdPartyLicenses),
         ));
         match &facts.licences {
             LicenceInventoryState::Present(inventory) => {
@@ -404,52 +512,36 @@ impl AboutView {
                     text_line(
                         "about-licences",
                         Role::Status,
-                        format!("Third-party licences · {} components", inventory.components),
+                        i18n::plural_in(
+                            locale,
+                            PluralKey::AboutLicensesComponents,
+                            inventory.components as u64,
+                        ),
                     )
                     .font_weight(FontWeight::SEMIBOLD),
                 );
                 if !inventory.complete {
                     lines.push(alert(
                         "about-licences-incomplete".into(),
-                        format!(
-                            "The licence inventory is incomplete: {} unresolved.",
-                            inventory.unresolved
+                        i18n::plural_in(
+                            locale,
+                            PluralKey::AboutLicensesIncomplete,
+                            inventory.unresolved as u64,
                         ),
                     ));
                 }
             }
             LicenceInventoryState::Missing => lines.push(alert(
                 "about-licences-missing".into(),
-                "This build carries no licence inventory.".into(),
+                i18n::t_in(locale, Key::SettingsAboutLicensesMissing).to_owned(),
             )),
-            LicenceInventoryState::Invalid { reason } => lines.push(alert(
+            LicenceInventoryState::Invalid { .. } => lines.push(alert(
                 "about-licences-invalid".into(),
-                format!("The licence inventory is unreadable: {reason}"),
+                i18n::t_in(locale, Key::AboutLicensesInvalid).to_owned(),
             )),
         }
         lines
     }
-}
-
-fn open_button(facts: &AboutFacts, kind: AboutDocumentKind) -> Button {
-    let (id, label) = match kind {
-        AboutDocumentKind::Licence => ("about-open-licence", "Open licence"),
-        AboutDocumentKind::Notice => ("about-open-notice", "Open notice"),
-        AboutDocumentKind::ThirdPartyNotices => ("about-open-notices", "Open third-party notices"),
-    };
-    let path = facts
-        .documents
-        .iter()
-        .find(|document| document.kind == kind)
-        .map(|document| document.path().to_path_buf());
-    Button::new(id)
-        .label(label)
-        .disabled(path.is_none())
-        .on_click(move |_, _, cx: &mut App| {
-            if let Some(path) = &path {
-                cx.open_with_system(path);
-            }
-        })
 }
 
 impl Render for AboutView {
@@ -485,6 +577,12 @@ impl Render for AboutView {
             }
             _ => {}
         }
+        let locale = i18n::locale(cx);
+        let heading = i18n::t_in(locale, Key::MenuAppAbout);
+        let native_title = windows::title_in(locale, heading);
+        if window.window_title() != native_title {
+            window.set_window_title(&native_title);
+        }
         let diagnostics = self.diagnostics_section(cx);
         let theme = cx.theme();
         let header = div()
@@ -497,12 +595,19 @@ impl Render for AboutView {
                 gpui::px(crate::ui::kit::ABOUT_TILE_SIZE),
                 cx,
             ))
-            .child(title("about-name", "BroScribe"))
+            .child(title(
+                "about-name",
+                i18n::t_in(locale, Key::SettingsAboutAppName),
+            ))
             .child(
                 text_line(
                     "about-version",
                     Role::Label,
-                    format!("Version {APP_VERSION}"),
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsAboutVersion,
+                        &[("version", APP_VERSION)],
+                    ),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground),
@@ -515,14 +620,7 @@ impl Render for AboutView {
                         text_line(
                             "about-agent-protocol",
                             Role::Label,
-                            format!(
-                                "BroScribe Agent protocol {} · App protocol {}",
-                                protocol.map_or_else(
-                                    || "unknown".into(),
-                                    |protocol| protocol.to_string()
-                                ),
-                                broscribe_ipc::PROTOCOL_VERSION
-                            ),
+                            agent_protocol_in(locale, protocol),
                         )
                         .text_role(TextRole::Caption)
                     }),
@@ -531,7 +629,7 @@ impl Render for AboutView {
                 text_line(
                     "about-license",
                     Role::Label,
-                    "Licensed under the Apache License 2.0",
+                    i18n::t_in(locale, Key::SettingsAboutApacheLicense),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground),
@@ -541,7 +639,7 @@ impl Render for AboutView {
             .debug_selector(|| "about".into())
             .text_role(TextRole::Body)
             .role(Role::Main)
-            .aria_label("About BroScribe")
+            .aria_label(heading)
             .size_full()
             .p_4()
             .flex()
@@ -563,7 +661,7 @@ impl Render for AboutView {
                                 .gap_1()
                                 .child(crate::ui::kit::focus_target(crate::ui::kit::disclosure(
                                     "about-licence-toggle",
-                                    "Licence counts",
+                                    i18n::t_in(locale, Key::SettingsAboutLicenseCountsToggle),
                                     self.licence_counts_open,
                                     cx,
                                     |this, _, cx| {
@@ -577,7 +675,7 @@ impl Render for AboutView {
                                             text_line(
                                                 ("about-licence", i),
                                                 Role::Label,
-                                                format!("{licence}: {count}"),
+                                                license_count_in(locale, licence, *count),
                                             )
                                             .text_role(TextRole::Caption)
                                         },
@@ -589,7 +687,7 @@ impl Render for AboutView {
                     el.child(
                         crate::ui::kit::card("about-third-party-licences", cx)
                             .role(Role::Group)
-                            .aria_label("Third-party licences")
+                            .aria_label(i18n::t_in(locale, Key::SettingsAboutThirdPartyLicenses))
                             .track_focus(&self.licences_focus)
                             .children(disclosure)
                             .child(
@@ -600,7 +698,9 @@ impl Render for AboutView {
                                         AboutDocumentKind::Notice,
                                     ]
                                     .map(|kind| {
-                                        crate::ui::kit::focus_target(open_button(facts, kind))
+                                        crate::ui::kit::focus_target(open_doc_button(
+                                            locale, facts, kind,
+                                        ))
                                     }),
                                 ),
                             ),
@@ -608,7 +708,7 @@ impl Render for AboutView {
                 },
             )
             .child(diagnostics);
-        crate::ui::chrome::framed(WINDOW_TITLE, view, window)
+        crate::ui::chrome::framed(heading, view, window)
     }
 }
 
@@ -627,7 +727,7 @@ fn about_window_options(cx: &App) -> WindowOptions {
         window_min_size: Some(windows::px_size(windows::ABOUT_MIN)),
         is_minimizable: false,
         titlebar: Some(TitlebarOptions {
-            title: Some(crate::ui::windows::title(WINDOW_TITLE).into()),
+            title: Some(windows::title_in(i18n::locale(cx), i18n::t(Key::MenuAppAbout, cx)).into()),
             ..Default::default()
         }),
         ..crate::ui::assets::window_options(cx)
@@ -882,7 +982,7 @@ mod tests {
                 visual,
                 &format!("About at {size:?}"),
                 "about",
-                &["Open licence", "Copy diagnostics"],
+                &["Open license", "Copy diagnostics"],
             );
         }
     }
@@ -923,9 +1023,78 @@ mod tests {
             .update(cx, |about, _, _| {
                 // The cause in words; the error's own text stays out.
                 assert!(matches!(about.facts(), Some(Err(why))
-                        if why == "BroScribe couldn't read or write a file."))
+                        if core_user_text_in(Locale::EnUs, why) == "BroScribe couldn't read or write a file."))
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn about_relabels_loaded_facts_and_failed_diagnostics_without_exposing_reasons(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut loaded = facts(dir.path(), APP_VERSION);
+        let private = "/private/synthetic/example";
+        loaded.build = BuildInfoState::Invalid {
+            reason: private.into(),
+        };
+        loaded.signature = SignatureFacts::apple(
+            SignatureKind::Unknown {
+                reason: private.into(),
+            },
+            None,
+            SealState::NotChecked,
+        );
+        let reader = Arc::new(FakeAboutReader::new(loaded));
+        let runner = crate::test_support::fake_runner(dir.path().into(), move |_, _| {
+            Err(CliError::answered("io", private))
+        });
+        let window = cx.add_window(|_, cx| AboutView::new(reader, Some(runner), cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |about, _, cx| {
+                about.licence_counts_open = true;
+                about.copy_diagnostics(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        for (locale, title, signing, unresolved, failure) in [
+            (
+                Locale::PtBr,
+                "Sobre o BroScribe",
+                "Não foi possível identificar a assinatura",
+                "Não identificada: 1",
+                "Não foi possível coletar o diagnóstico. O BroScribe não conseguiu ler ou gravar um arquivo.",
+            ),
+            (
+                Locale::FrFr,
+                "À propos de BroScribe",
+                "Impossible de déterminer la signature",
+                "Non identifiée\u{00a0}: 1",
+                "Impossible de recueillir les diagnostics. BroScribe n’a pas pu lire ou écrire un fichier.",
+            ),
+        ] {
+            cx.update_window(window.into(), |_, window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                // TestWindow has no get_title implementation. Check the native
+                // options and the actual rendered landmark independently.
+                let native_title = about_window_options(cx).titlebar.unwrap().title.unwrap();
+                assert_eq!(native_title.as_ref(), windows::title_in(locale, title));
+                assert_eq!(tree.read(tree.find("about")), ("Main", title));
+                assert!(tree.read(tree.find("about-signing")).1.contains(signing));
+                assert_eq!(tree.read(tree.find("about-licence-1")).1, unresolved);
+                assert_eq!(
+                    tree.read(tree.find("about-diagnostics-status")),
+                    ("Alert", failure)
+                );
+                assert!(tree.nodes.iter().all(|node| !node.name.contains(private)));
+            })
+            .unwrap();
+        }
+        assert!(cx.read_from_clipboard().is_none());
     }
 
     #[gpui::test]
@@ -1013,6 +1182,7 @@ mod tests {
         assert!(!log.exists(), "opening About ran diagnostics");
         assert!(cx.read_from_clipboard().is_none());
 
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
         window
             .update(cx, |about, _, cx| about.copy_diagnostics(cx))
             .unwrap();
@@ -1027,7 +1197,7 @@ mod tests {
                     (id.as_str(), role),
                     ("about-diagnostics-status", Role::Status)
                 );
-                assert!(label.contains("copied"), "{label}");
+                assert_eq!(label, "Diagnostics copiés.");
             })
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
@@ -1090,7 +1260,10 @@ mod tests {
             client.control_labels(),
             [MINIMIZE_LABEL, MAXIMIZE_LABEL, CLOSE_LABEL]
         );
-        assert_eq!(title_heading(window, cx).as_deref(), Some(WINDOW_TITLE));
+        assert_eq!(
+            title_heading(window, cx).as_deref(),
+            Some("About BroScribe")
+        );
         assert_eq!(client.focused, server.focused, "the title bar took focus");
     }
 
@@ -1182,15 +1355,15 @@ mod tests {
             ("about-license", "Licensed under the Apache License 2.0"),
             ("about-build-heading", "Build and signing"),
             ("about-translation", "Translation: Running translated"),
-            ("about-licences-heading", "Third-party licences"),
-            ("about-licence-toggle", "Licence counts"),
+            ("about-licences-heading", "Third-party licenses"),
+            ("about-licence-toggle", "License counts"),
             ("about-diagnostics-heading", "Diagnostics"),
             (
                 "about-diagnostics-note",
                 "Diagnostics are unavailable: BroScribe did not start with a library.",
             ),
             ("about-copy-diagnostics", "Copy diagnostics"),
-            ("about-open-licence", "Open licence"),
+            ("about-open-licence", "Open license"),
             ("about-open-notice", "Open notice"),
             ("about-open-notices", "Open third-party notices"),
         ];
@@ -1249,7 +1422,7 @@ mod tests {
             );
             gpui::base::test_support::snapshots(window)
                 .iter()
-                .find(|node| node.label() == Some("Licence counts"))
+                .find(|node| node.label() == Some("License counts"))
                 .expect("licence disclosure button")
                 .bounds()
                 .center()
@@ -1304,7 +1477,7 @@ mod tests {
         assert_eq!(*role, Role::Alert);
         assert_eq!(
             unavailable,
-            "Couldn't read the build, signing and licence information. \
+            "Couldn't read the build, signing and license information. \
              BroScribe couldn't read or write a file."
         );
         assert!(!unavailable.contains("synthetic"), "{unavailable}");
@@ -1336,7 +1509,7 @@ mod tests {
                     (id.as_str(), role),
                     ("about-diagnostics-status", Role::Alert)
                 );
-                assert!(label.contains(&why), "{label}");
+                assert!(label.contains(&why.user_text_in(Locale::EnUs)), "{label}");
             })
             .unwrap();
         assert!(cx.read_from_clipboard().is_none());

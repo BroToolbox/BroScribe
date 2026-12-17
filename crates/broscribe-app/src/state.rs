@@ -35,6 +35,7 @@ use crate::generation::{
     GenerationSubmission, GenerationWatcher, JobRead, NotificationSink, Outcome, WatchedJob,
     finished_outcome_in, generation_recovery_in, notification_in, read_job,
 };
+use crate::i18n;
 use crate::jobs::activity::{ActivityFeed, ActivityProvider};
 use crate::jobs::{
     self, ApplyOutcome, CRASH_RESTART_DELAY, ChildKind, CliError, CliRunner, DEFERRED_WAKEUP_MIN,
@@ -47,6 +48,7 @@ use crate::views::generate::{
     providers_fingerprint,
 };
 use crate::views::library::pages::{MeetingSearch, PageJob, PageOutcome};
+use crate::views::removal_result::LeftInPlace;
 use crate::watch::{Changes, LibraryWatch};
 
 /// A load of every person's voice samples ([`AppState::people_samples`]);
@@ -561,6 +563,50 @@ impl ModelDisplayNames {
     }
 }
 
+/// Only the inputs needed to relabel the receipt. The support details stay verbatim.
+pub(crate) struct MeetingDeletion {
+    title: Option<String>,
+    cleanup: u64,
+    save_failed: bool,
+    left: Option<(Vec<broscribe_core::cleanup::LeftItem>, bool)>,
+}
+
+impl MeetingDeletion {
+    pub(crate) fn heading_in(&self, locale: i18n::Locale) -> String {
+        let title = self
+            .title
+            .as_deref()
+            .unwrap_or_else(|| i18n::t_in(locale, i18n::Key::CommonUntitledMeeting));
+        i18n::fmt_in(locale, i18n::Key::DeletionHeading, &[("title", title)])
+    }
+
+    pub(crate) fn left_in(&self, locale: i18n::Locale) -> String {
+        self.left
+            .as_ref()
+            .map(|(items, legacy)| LeftInPlace::words_in(items, *legacy, locale))
+            .unwrap_or_default()
+    }
+
+    fn words_in(&self, locale: i18n::Locale) -> String {
+        let mut lines = vec![format!("{}.", self.heading_in(locale))];
+        if self.cleanup > 0 {
+            lines.push(i18n::plural_in(
+                locale,
+                i18n::PluralKey::DeletionCleanup,
+                self.cleanup,
+            ));
+        }
+        let left = self.left_in(locale);
+        if !left.is_empty() {
+            lines.push(left);
+        }
+        if self.save_failed {
+            lines.push(i18n::t_in(locale, i18n::Key::DeleteManualSaveFailed).to_owned());
+        }
+        lines.join(" ")
+    }
+}
+
 pub struct AppState {
     paths: ResolvedPaths,
     config: Config,
@@ -639,7 +685,7 @@ pub struct AppState {
     /// Meeting views alive now (one per window at most).
     shown_meetings: Vec<ShownMeeting>,
     meeting_places: std::collections::VecDeque<(MeetingId, MeetingPlace)>,
-    meeting_deletion: Option<(String, bool, Option<String>, Option<PathBuf>)>,
+    meeting_deletion: Option<(Rc<MeetingDeletion>, Option<LeftInPlace>)>,
     shown_token: u64,
     _worker_pump: Task<()>,
 }
@@ -650,7 +696,11 @@ impl AppState {
     pub fn new(init: AppStateInit, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = jobs::worker_channel();
         let failure_seq = Arc::new(AtomicU64::new(0));
-        let activity = cx.new(|_| ActivityFeed::new(failure_seq.clone()));
+        let activity = cx.new(|cx: &mut Context<ActivityFeed>| {
+            cx.observe_global::<i18n::ActiveLocale>(|feed, cx| feed.relabel_deletions(cx))
+                .detach();
+            ActivityFeed::new(failure_seq.clone())
+        });
         let weak_state = cx.weak_entity();
         activity.update(cx, |feed, _| feed.attach_state(weak_state.clone()));
         let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
@@ -2165,60 +2215,41 @@ impl AppState {
     pub(crate) fn meeting_deleted(
         &mut self,
         id: MeetingId,
-        title: &str,
+        title: Option<&str>,
         cleanup: u64,
-        left: Option<crate::views::removal_result::LeftInPlace>,
-        preference_warning: Option<&str>,
+        report: &serde_json::Value,
+        save_failed: bool,
         cx: &mut Context<Self>,
     ) {
         self.meeting_places.retain(|(meeting, _)| meeting != &id);
-        let mut text = format!("Deleted “{title}”.");
-        if cleanup > 0 {
-            let files = crate::ui::format::count(cleanup, "leftover file", "leftover files");
-            text.push_str(&format!(
-                " {files} couldn't be removed yet. BroScribe retries the cleanup."
-            ));
+        let receipt = Rc::new(MeetingDeletion {
+            title: title.filter(|t| !t.trim().is_empty()).map(str::to_owned),
+            cleanup,
+            save_failed,
+            left: LeftInPlace::items(report),
+        });
+        let result = LeftInPlace::read_in(report, i18n::locale(cx));
+        if let Some(result) = &result {
+            self.activity.update(cx, |feed, cx| {
+                feed.deletion_completed(receipt.clone(), result.clone(), cx);
+            });
         }
-        let (details, folder) = match left {
-            Some(result) => {
-                if !result.words.is_empty() {
-                    text.push(' ');
-                    text.push_str(&result.words);
-                }
-                let details = result.details.clone();
-                let folder = result.folder.clone();
-                self.activity.update(cx, |feed, cx| {
-                    feed.removal_completed(format!("Deleted “{title}”"), result, cx);
-                });
-                (Some(details), folder)
-            }
-            None => (None, None),
-        };
-        if let Some(warning) = preference_warning {
-            text.push(' ');
-            text.push_str(warning);
-        }
-        self.meeting_deletion = Some((
-            text,
-            cleanup > 0 || preference_warning.is_some(),
-            details,
-            folder,
-        ));
+        self.meeting_deletion = Some((receipt, result));
         cx.emit(AppEvent::MeetingDeleted(id));
         cx.notify();
     }
 
-    pub(crate) fn meeting_deletion(&self) -> Option<(&str, bool, Option<&str>, Option<&Path>)> {
-        self.meeting_deletion
-            .as_ref()
-            .map(|(text, attention, details, folder)| {
-                (
-                    text.as_str(),
-                    *attention,
-                    details.as_deref(),
-                    folder.as_deref(),
-                )
-            })
+    pub(crate) fn meeting_deletion(
+        &self,
+        locale: i18n::Locale,
+    ) -> Option<(String, bool, Option<&str>, Option<&Path>)> {
+        let (receipt, result) = self.meeting_deletion.as_ref()?;
+        Some((
+            receipt.words_in(locale),
+            receipt.cleanup > 0 || receipt.save_failed,
+            result.as_ref().map(|r| r.details.as_str()),
+            result.as_ref().and_then(|r| r.folder.as_deref()),
+        ))
     }
 
     pub(crate) fn meeting_place(&self, id: &MeetingId) -> Option<MeetingPlace> {

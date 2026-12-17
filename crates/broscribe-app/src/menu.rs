@@ -4508,12 +4508,15 @@ mod tests {
         assert_eq!(start.title, "Starting BroScribe Agent…");
 
         let failed = recording_menu(TrayMenu {
-            agent: Some(&AgentStartStatus::Failed("synthetic refusal".into())),
+            agent: Some(&AgentStartStatus::Failed(crate::jobs::CliError::answered(
+                "invalid_input",
+                "synthetic refusal",
+            ))),
             ..Default::default()
         });
         let line = find(&failed, "agent-status");
         assert!(!line.enabled);
-        assert!(line.title.contains("synthetic refusal"));
+        assert!(line.title.contains("Synthetic refusal."));
         assert!(
             find(&failed, "agent-start").enabled,
             "a failure can be retried"
@@ -4591,7 +4594,10 @@ mod tests {
             (
                 "agent failed",
                 None,
-                Some(&AgentStartStatus::Failed("synthetic".into())),
+                Some(&AgentStartStatus::Failed(crate::jobs::CliError::answered(
+                    "invalid_input",
+                    "synthetic",
+                ))),
             ),
         ];
 

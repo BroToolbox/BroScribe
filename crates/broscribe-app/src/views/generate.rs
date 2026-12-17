@@ -1252,8 +1252,8 @@ impl GeneratePanel {
             })
             .map(str::to_owned)
             .unwrap_or_else(|| match &self.providers {
-                Some(Ok(_)) => format!("unknown provider ({id})"),
-                _ => "an AI provider".to_owned(),
+                Some(Ok(_)) => i18n::fmt(Key::ResultUnknownProvider, &[("id", id)], cx),
+                _ => i18n::t(Key::ResultProvider, cx).to_owned(),
             })
     }
 
@@ -2141,7 +2141,6 @@ impl Render for GeneratePanel {
 gpui::actions!(generation_options, [SubmitGeneration]);
 
 pub(crate) const OPTIONS_CONTEXT: &str = "BroScribeGenerationOptions";
-pub(crate) const AI_RESULT_NOTE: &str = "Written by AI from the transcript. It may contain mistakes. Check names, dates and decisions before you share it.";
 
 fn destination(row: &ProviderRow) -> String {
     let name = row.origin.as_ref().map_or_else(
@@ -2531,12 +2530,19 @@ impl GeneratePanel {
                 "Turn on an AI provider to generate a summary.",
             ),
             (GenerationTarget::Template { name, .. }, has_result) => {
-                let label = if has_result { "Run again" } else { "Run" };
+                let label = i18n::t(
+                    if has_result {
+                        Key::TemplatesRunAgain
+                    } else {
+                        Key::TemplatesRun
+                    },
+                    cx,
+                );
                 (
                     format!("{label} {name}"),
                     label,
-                    has_result.then_some("Running again replaces this result."),
-                    "Turn on an AI provider to run this template.",
+                    has_result.then(|| i18n::t(Key::TemplatesReplaces, cx)),
+                    i18n::t(Key::TemplatesEnableProvider, cx),
                 )
             }
         };
@@ -2668,9 +2674,15 @@ impl GeneratePanel {
             unreachable!("only templates have Run controls");
         };
         let (verb, description) = if self.has_enrichment() {
-            ("Run again", format!("Run {name} again…"))
+            (
+                i18n::t(Key::TemplatesRunAgain, cx),
+                i18n::fmt(Key::TemplatesRerunHint, &[("name", name)], cx),
+            )
         } else {
-            ("Run", format!("Run {name}…"))
+            (
+                i18n::t(Key::TemplatesRun, cx),
+                i18n::fmt(Key::TemplatesRunHint, &[("name", name)], cx),
+            )
         };
         let enabled = !self.phase.in_flight();
         let trigger = kit::disable_action(
@@ -2867,15 +2879,17 @@ impl GeneratePanel {
 
     pub(crate) fn summary_credit(&self, cx: &App) -> Option<Div> {
         let credit = self.summary_credit.as_ref()?;
+        let locale = i18n::locale(cx);
         let (words, spoken) = crate::views::meeting::credit_text(
-            "AI summary",
+            locale,
+            Key::ResultSummary,
             &self.name(&credit.provider, cx),
             credit.model.as_deref(),
             credit.requested.as_deref(),
             credit.reported,
             (
-                &crate::ui::format::local_date_time(&credit.created),
-                &crate::ui::format::spoken_date_time(&credit.created),
+                &crate::ui::format::local_date_time_in(locale, &credit.created),
+                &crate::ui::format::spoken_date_time_in(locale, &credit.created),
             ),
         );
         #[cfg(test)]
@@ -2901,20 +2915,25 @@ impl GeneratePanel {
                         .as_deref()
                         .map(str::trim)
                         .filter(|text| !text.is_empty())
-                        .map(credit_instructions),
+                        .map(|instructions| credit_instructions(locale, instructions)),
                 )
                 .child(
-                    text_line("summary-ai-note", Role::Label, AI_RESULT_NOTE)
-                        .w_full()
-                        .whitespace_normal()
-                        .text_role(TextRole::Caption)
-                        .text_color(crate::ui::brand::brand(cx).ai_foreground),
+                    text_line(
+                        "summary-ai-note",
+                        Role::Label,
+                        i18n::t_in(locale, Key::ResultNote),
+                    )
+                    .w_full()
+                    .whitespace_normal()
+                    .text_role(TextRole::Caption)
+                    .text_color(crate::ui::brand::brand(cx).ai_foreground),
                 ),
         )
     }
 }
 
-fn credit_instructions(instructions: &str) -> Popover {
+fn credit_instructions(locale: Locale, instructions: &str) -> Popover {
+    let title = i18n::t_in(locale, Key::ResultInstructionsTitle);
     let text: SharedString = instructions.to_owned().into();
     Popover::new("credit-instructions-popover")
         .anchor(gpui::Anchor::TopRight)
@@ -2924,14 +2943,14 @@ fn credit_instructions(instructions: &str) -> Popover {
             Button::new("credit-instructions")
                 .link()
                 .xsmall()
-                .label("custom instructions")
+                .label(i18n::t_in(locale, Key::ResultInstructions))
                 .tooltip(text.clone()),
         )
         .child(kit::popover_layer(
             "credit-instructions-layer",
-            "Custom instructions",
+            title,
             kit::scroll_y("credit-instructions-text")
-                .text_region("Custom instructions")
+                .text_region(title)
                 .max_h(rems(15.))
                 .child(
                     div()
@@ -2968,13 +2987,13 @@ impl GeneratePanel {
             .result_created
             .filter(|_| self.can_restore && !self.phase.in_flight() && !self.meeting_busy)?;
         let label = match self.target {
-            GenerationTarget::Summary => "Restore previous summary",
-            GenerationTarget::Template { .. } => "Restore previous result",
+            GenerationTarget::Summary => Key::FeedbackGenerationRestoreSummary,
+            GenerationTarget::Template { .. } => Key::FeedbackGenerationRestoreResult,
         };
         Some(
             button(
                 self.live_id("restore"),
-                label,
+                i18n::t(label, cx),
                 !self.editing_generation,
                 cx,
                 move |this, _, cx| {
@@ -3009,7 +3028,7 @@ impl GeneratePanel {
         Some(
             button(
                 self.live_id("cancel"),
-                "Cancel",
+                i18n::t(Key::CommonCancel, cx),
                 !self.editing_generation,
                 cx,
                 move |this, _, cx| {

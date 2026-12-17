@@ -8,12 +8,13 @@ use broscribe_core::index::{
     CURSOR_MISMATCH, CURSOR_STALE, CatalogCursor, CatalogPage, CursorRequest, INVALID_CURSOR,
     Index, IndexDatabase, MeetingHit, PageCursor, PersonSearchHit, SearchMode, SearchQuery,
 };
-use broscribe_core::{Error, Library, MeetingId};
+use broscribe_core::{Error, Library, MeetingId, SpeakerId};
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
-use crate::jobs::{ChildKind, CliError, CliRunner, core_user_text};
-use crate::views::library::pages::transcript_command;
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::{ChildKind, CliRunner, core_user_text_in};
+use crate::views::library::pages::{SearchCause, transcript_command};
 
 const PAGE_SIZE: usize = 50;
 const STALE_RESTARTS: usize = 2;
@@ -64,6 +65,7 @@ pub(super) struct Moment {
     pub meeting_title: Option<String>,
     pub started_at: DateTime<FixedOffset>,
     pub segment_id: u32,
+    pub speaker_id: Option<SpeakerId>,
     pub speaker_name: String,
     pub speaker_display_name: Option<String>,
     pub start: f64,
@@ -74,7 +76,7 @@ pub(super) struct Moment {
 pub(super) enum MatchMode {
     Hybrid,
     Semantic,
-    Keyword(&'static str),
+    Keyword(Key),
 }
 
 impl MatchMode {
@@ -83,22 +85,17 @@ impl MatchMode {
             SearchMode::Hybrid => Self::Hybrid,
             SearchMode::Semantic => Self::Semantic,
             SearchMode::Keyword => Self::Keyword(match note {
-                Some(note) if note.contains("no text vectors yet") => {
-                    "Search by meaning needs a text index."
-                }
-                Some(note) if note.contains("model is configured") => {
-                    "Search by meaning is off in Settings."
-                }
-                Some(note) if note.contains("is not enabled; enable it") => {
-                    "The search provider is off or still needs your consent."
-                }
+                Some(note) if note.contains("no text vectors yet") => Key::SearchNeedsIndex,
+                Some(
+                    "keyword search only: semantic search is unavailable (semantic search is turned off)",
+                ) => Key::SearchDisabled,
+                Some(note) if note.contains("model is configured") => Key::SearchDisabled,
+                Some(note) if note.contains("is not enabled; enable it") => Key::SearchNeedsConsent,
                 Some(note) if note.contains("model missing") || note.contains("not installed") => {
-                    "The text model needs to be downloaded."
+                    Key::SearchNeedsDownload
                 }
-                Some(note) if note.contains("could not embed the query") => {
-                    "The text model couldn't process this search."
-                }
-                _ => "Search by meaning is unavailable for this search.",
+                Some(note) if note.contains("could not embed the query") => Key::SearchModelFailed,
+                _ => Key::SearchUnavailable,
             }),
         }
     }
@@ -118,7 +115,7 @@ pub(super) struct Batch {
     pub tags: Vec<(String, u32)>,
     pub moments: Vec<Moment>,
     pub mode: Option<MatchMode>,
-    pub transcript_error: Option<String>,
+    pub transcript_error: Option<SearchCause>,
     pub cursors: Cursors,
     pub replace: bool,
 }
@@ -148,14 +145,28 @@ impl Batch {
 pub(super) enum ReadError {
     Stale,
     Cancelled,
-    Failed(String),
+    Failed(IndexFailure),
+}
+
+pub(super) enum IndexFailure {
+    Core(Error),
+    Message(Key),
+}
+
+impl IndexFailure {
+    pub(super) fn user_text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Core(error) => core_user_text_in(locale, error),
+            Self::Message(key) => i18n::t_in(locale, *key).to_owned(),
+        }
+    }
 }
 
 fn index_error(error: Error) -> ReadError {
     if is_cursor_error(error.code()) {
         ReadError::Stale
     } else {
-        ReadError::Failed(core_user_text(&error))
+        ReadError::Failed(IndexFailure::Core(error))
     }
 }
 
@@ -206,9 +217,9 @@ impl Read {
                 result => return result,
             }
         }
-        Err(ReadError::Failed(
-            "The library kept changing while it was read.".into(),
-        ))
+        Err(ReadError::Failed(IndexFailure::Message(
+            Key::SearchLibraryChanged,
+        )))
     }
 
     fn check_index_health(&self, lib: &Library) -> Result<IndexDatabase, ReadError> {
@@ -218,10 +229,10 @@ impl Read {
             return Ok(health.database);
         }
         let reason = match health.database {
-            IndexDatabase::Missing => "The search index is missing.",
-            _ => "The search index needs repair.",
+            IndexDatabase::Missing => Key::SearchIndexMissing,
+            _ => Key::SearchIndexRepair,
         };
-        Err(ReadError::Failed(reason.into()))
+        Err(ReadError::Failed(IndexFailure::Message(reason)))
     }
 
     fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
@@ -267,10 +278,14 @@ impl Read {
             };
             let reply = match self.transcript_page(cli, &query, after) {
                 Ok(reply) => reply,
-                Err(error) if error.code == "cancelled" => return Err(ReadError::Cancelled),
-                Err(error) if is_cursor_error(&error.code) => return Err(ReadError::Stale),
+                Err(SearchCause::Command(error)) if error.code == "cancelled" => {
+                    return Err(ReadError::Cancelled);
+                }
+                Err(SearchCause::Command(error)) if is_cursor_error(&error.code) => {
+                    return Err(ReadError::Stale);
+                }
                 Err(error) => {
-                    batch.transcript_error = Some(error.user_text());
+                    batch.transcript_error = Some(error);
                     break;
                 }
             };
@@ -308,16 +323,12 @@ impl Read {
         cli: &CliRunner,
         query: &SearchQuery,
         after: Option<&str>,
-    ) -> Result<TranscriptPage, CliError> {
+    ) -> Result<TranscriptPage, SearchCause> {
         let (args, stdin) = transcript_command(query, PAGE_SIZE, after);
-        let value = cli.run_blocking_cancellable_stdin(
-            &args,
-            ChildKind::Command,
-            stdin,
-            self.cancel.clone(),
-        )?;
-        serde_json::from_value(value)
-            .map_err(|_| CliError::new("bad_output", "The search tool's answer couldn't be read."))
+        let value = cli
+            .run_blocking_cancellable_stdin(&args, ChildKind::Command, stdin, self.cancel.clone())
+            .map_err(SearchCause::Command)?;
+        serde_json::from_value(value).map_err(|_| SearchCause::Label(Key::LibrarySearchUnreadable))
     }
 
     fn check_cancelled(&self) -> Result<(), ReadError> {
@@ -376,17 +387,26 @@ mod tests {
         let mut changed = meeting;
         changed.title = Some("Orbit planning".into());
         library.write(|tx| tx.save_meeting(&changed)).unwrap();
-        assert!(
-            matches!(first(), Err(ReadError::Failed(reason)) if reason == "The search index needs repair.")
-        );
-        assert!(
-            matches!(read(healthy.cursors, false), Err(ReadError::Failed(reason)) if reason == "The search index needs repair.")
-        );
+        assert!(matches!(
+            first(),
+            Err(ReadError::Failed(IndexFailure::Message(
+                Key::SearchIndexRepair
+            )))
+        ));
+        assert!(matches!(
+            read(healthy.cursors, false),
+            Err(ReadError::Failed(IndexFailure::Message(
+                Key::SearchIndexRepair
+            )))
+        ));
 
         std::fs::remove_file(Index::path(library.root())).unwrap();
-        assert!(
-            matches!(first(), Err(ReadError::Failed(reason)) if reason == "The search index is missing.")
-        );
+        assert!(matches!(
+            first(),
+            Err(ReadError::Failed(IndexFailure::Message(
+                Key::SearchIndexMissing
+            )))
+        ));
         assert!(library.load_meeting(&changed.id).is_ok());
     }
 
@@ -451,7 +471,9 @@ mod tests {
             index.upsert_meeting(tx, &meeting)
         })
         .unwrap();
-        let cli = crate::test_support::runner(dir.path().join("no-cli"), library.root().into());
+        let cli = crate::test_support::fake_runner(library.root().into(), |_, _| {
+            Ok(serde_json::json!({"unexpected": "/synthetic/private/path"}))
+        });
         let cancel = Arc::new(AtomicBool::new(false));
         let read = |cursors, depth, replace, skip_moments| Read {
             query: "orbit".into(),
@@ -467,7 +489,13 @@ mod tests {
             .unwrap();
         assert_eq!(first.people.len(), PAGE_SIZE);
         assert_eq!(first.tags.len(), PAGE_SIZE);
-        assert!(first.transcript_error.is_some());
+        let failure = first.transcript_error.unwrap();
+        for locale in [Locale::EnUs, Locale::FrFr, Locale::PtBr] {
+            assert_eq!(
+                failure.user_text_in(locale),
+                i18n::t_in(locale, Key::LibrarySearchUnreadable)
+            );
+        }
         assert!(first.cursors.has_more(false));
         let next = read(first.cursors, 2, false, true)
             .run(&library, &cli)
@@ -511,10 +539,16 @@ mod tests {
 
     #[test]
     fn transcript_fallback_reasons_are_safe() {
+        let off =
+            "keyword search only: semantic search is unavailable (semantic search is turned off)";
+        assert_eq!(
+            MatchMode::from_reply(SearchMode::Keyword, Some(off)),
+            MatchMode::Keyword(Key::SearchDisabled)
+        );
         let note = "keyword search only: the text model could not embed the query (/private/data)";
         assert_eq!(
             MatchMode::from_reply(SearchMode::Keyword, Some(note)),
-            MatchMode::Keyword("The text model couldn't process this search.")
+            MatchMode::Keyword(Key::SearchModelFailed)
         );
     }
 }

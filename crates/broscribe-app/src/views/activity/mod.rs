@@ -18,8 +18,8 @@ mod model;
 mod render;
 
 pub(crate) use actions::{
-    CleanupDismissKind, DISMISS_FOREIGN, DISMISS_LEGACY, DiscardReview, cleanup_feedback,
-    cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
+    CleanupDismissKind, DISMISS_FOREIGN, DiscardReview, cleanup_feedback, cleanup_result_details,
+    confirm_cleanup_dismissal, dismissal_details,
 };
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 pub(crate) use model::{

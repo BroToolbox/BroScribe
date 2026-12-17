@@ -35,7 +35,8 @@ use gpui::{
     Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div, rems,
 };
 
-use crate::jobs::{ChildKind, CliError, failure_text, sentence};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::{ChildKind, CliError, failure_text};
 use crate::state::AppState;
 use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -44,7 +45,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SectionChoice {
     pub section: ExportSection,
-    pub label: String,
+    label: SectionLabel,
     /// The meeting has it (absent ones are shown disabled).
     pub available: bool,
     /// It predates transcript or name changes.
@@ -53,6 +54,33 @@ pub struct SectionChoice {
     /// Opt-in Saved Notes row (`notes_body`); false for timed bookmarks/notes
     /// and every other section.
     pub saved_notes_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SectionLabel {
+    BuiltIn(Key),
+    Template(String),
+}
+
+impl SectionChoice {
+    pub fn label_in(&self, locale: Locale) -> &str {
+        match &self.label {
+            SectionLabel::BuiltIn(key) => i18n::t_in(locale, *key),
+            SectionLabel::Template(name) => name,
+        }
+    }
+
+    fn caption_in(&self, locale: Locale) -> String {
+        let label = self.label_in(locale);
+        let key = if !self.available {
+            Key::ExportUnavailable
+        } else if self.stale {
+            Key::ExportStale
+        } else {
+            return label.to_owned();
+        };
+        i18n::fmt_in(locale, key, &[("section", label)])
+    }
 }
 
 /// Optional per-notes-subset overrides passed on stdin via `export --spec-stdin`.
@@ -69,17 +97,33 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     let available = available_sections(meeting);
     let enrichment_stale = meeting.enrichment.is_some() && ops::enrichment_is_stale(meeting);
     let mut out: Vec<SectionChoice> = [
-        (ExportSection::Transcript, "Transcript", false),
-        (ExportSection::Summary, "Summary", enrichment_stale),
-        (ExportSection::Decisions, "Decisions", enrichment_stale),
-        (ExportSection::Actions, "Action items", enrichment_stale),
+        (
+            ExportSection::Transcript,
+            Key::ShortcutsGroupTranscript,
+            false,
+        ),
+        (
+            ExportSection::Summary,
+            Key::MeetingAboutSummary,
+            enrichment_stale,
+        ),
+        (
+            ExportSection::Decisions,
+            Key::ActionsDecisions,
+            enrichment_stale,
+        ),
+        (
+            ExportSection::Actions,
+            Key::MeetingAboutActions,
+            enrichment_stale,
+        ),
     ]
     .into_iter()
     .map(|(section, label, stale)| {
         let has = available.contains(&section);
         SectionChoice {
             section,
-            label: label.to_owned(),
+            label: SectionLabel::BuiltIn(label),
             available: has,
             stale: has && stale,
             checked: has,
@@ -90,7 +134,7 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     let has_timed_notes = !meeting.bookmarks.is_empty() || !meeting.notes.is_empty();
     out.push(SectionChoice {
         section: ExportSection::Notes,
-        label: "Bookmarks and notes".to_owned(),
+        label: SectionLabel::BuiltIn(Key::MeetingAboutTimeline),
         available: has_timed_notes,
         stale: false,
         checked: has_timed_notes,
@@ -99,7 +143,7 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     if meeting.notes_body.is_some() {
         out.push(SectionChoice {
             section: ExportSection::Notes,
-            label: "Saved notes".to_owned(),
+            label: SectionLabel::BuiltIn(Key::ExportSavedNotes),
             available: true,
             stale: false,
             checked: false,
@@ -111,7 +155,7 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
         let has = available.contains(&section);
         out.push(SectionChoice {
             section,
-            label: result.template_name.clone(),
+            label: SectionLabel::Template(result.template_name.clone()),
             available: has,
             stale: has && ops::template_is_stale(meeting, result),
             checked: has,
@@ -180,14 +224,39 @@ pub(crate) fn export_spec_with_notes(
     .expect("a spec serializes"))
 }
 
-/// “Couldn't export. {Cause}. Choose another folder and try again.”
-/// (WRT-08).
+/// Store the cause so an open form can relabel a failure after a language change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    SaveDialog,
+    NoFolder,
+    OutsideLibrary,
+    InvalidName,
+    Command(CliError),
+}
+
+impl ExportError {
+    pub(super) fn message_in(&self, locale: Locale) -> String {
+        let text = |key| i18n::t_in(locale, key);
+        let cause = match self {
+            Self::SaveDialog => text(Key::ExportSaveDialog),
+            Self::NoFolder => text(Key::ExportNoFolder),
+            Self::OutsideLibrary => text(Key::ExportOutsideLibrary),
+            Self::InvalidName => text(Key::ExportInvalidName),
+            Self::Command(error) => {
+                return failure_text(
+                    text(Key::ExportFailed),
+                    &error.user_text_in(locale),
+                    text(Key::ExportRetry),
+                );
+            }
+        };
+        failure_text(text(Key::ExportFailed), cause, "")
+    }
+}
+
+#[cfg(test)]
 pub fn export_failure(error: &CliError) -> String {
-    failure_text(
-        "Couldn't export.",
-        &error.user_text(),
-        "Choose another folder and try again.",
-    )
+    ExportError::Command(error.clone()).message_in(Locale::EnUs)
 }
 
 /// Starts the export of `sections` of `meeting` to `out` through the CLI
@@ -200,7 +269,7 @@ pub fn run_export(
     timestamps: bool,
     out: &Path,
     cx: &gpui::App,
-) -> std::result::Result<Task<std::result::Result<serde_json::Value, CliError>>, String> {
+) -> std::result::Result<Task<std::result::Result<serde_json::Value, CliError>>, ExportError> {
     run_export_with_notes(
         state,
         meeting,
@@ -223,11 +292,11 @@ pub(crate) fn run_export_with_notes(
     notes: ExportNotesOptions,
     out: &Path,
     cx: &gpui::App,
-) -> std::result::Result<Task<std::result::Result<serde_json::Value, CliError>>, String> {
+) -> std::result::Result<Task<std::result::Result<serde_json::Value, CliError>>, ExportError> {
     if outside_library_parent(state.library().root(), out).is_none() {
-        return Err("Choose an existing folder outside the BroScribe library.".to_owned());
+        return Err(ExportError::OutsideLibrary);
     }
-    let spec = export_spec_with_notes(out, notes)?;
+    let spec = export_spec_with_notes(out, notes).map_err(|_| ExportError::InvalidName)?;
     Ok(state.cli().run_with_stdin(
         export_args(meeting, sections, format, timestamps),
         ChildKind::Command,
@@ -278,10 +347,11 @@ struct GpuiFileActions;
 impl FileActions<App> for GpuiFileActions {
     fn choose_save_path(&self, cx: &App, dir: &Path, name: &str) -> SavePath {
         let picked = cx.prompt_for_new_path(dir, Some(name));
+        let error = i18n::t(Key::ExportSaveDialog, cx);
         Box::pin(async move {
             match picked.await {
                 Ok(Ok(path)) => Ok(path),
-                Ok(Err(_)) => Err("Couldn't open the save dialog.".to_owned()),
+                Ok(Err(_)) => Err(error.to_owned()),
                 Err(_) => Ok(None),
             }
         })
@@ -296,7 +366,7 @@ pub(super) fn choose_export_path(
     state: &AppState,
     name: &str,
     cx: &App,
-) -> impl std::future::Future<Output = Result<Option<PathBuf>, String>> + 'static {
+) -> impl std::future::Future<Output = Result<Option<PathBuf>, ExportError>> + 'static {
     let dir = save_dir(
         state.library().root(),
         state.config().export.last_dir.as_deref(),
@@ -304,12 +374,10 @@ pub(super) fn choose_export_path(
     );
     let picked = dir.map(|dir| GpuiFileActions.choose_save_path(cx, &dir, name));
     async move {
-        match picked {
-            Some(picked) => picked.await,
-            None => {
-                Err("Couldn't find an existing folder outside the BroScribe library.".to_owned())
-            }
-        }
+        picked
+            .ok_or(ExportError::NoFolder)?
+            .await
+            .map_err(|_| ExportError::SaveDialog)
     }
 }
 
@@ -389,7 +457,7 @@ pub struct ExportForm {
     running: bool,
     focus_first: bool,
     scroll: gpui::ScrollHandle,
-    notice: Option<(String, bool)>,
+    notice: Option<ExportError>,
 }
 
 impl EventEmitter<ExportEvent> for ExportForm {}
@@ -415,7 +483,7 @@ impl ExportForm {
     }
 
     #[cfg(test)]
-    pub(crate) fn notice(&self) -> Option<&(String, bool)> {
+    pub(crate) fn notice(&self) -> Option<&ExportError> {
         self.notice.as_ref()
     }
 
@@ -480,7 +548,7 @@ impl ExportForm {
                 Err(error) => {
                     this.update(cx, |this, cx| {
                         this.running = false;
-                        this.notice = Some((error, true));
+                        this.notice = Some(error);
                         cx.notify();
                     })
                     .ok();
@@ -510,8 +578,8 @@ impl ExportForm {
                 return;
             };
             let result = match started {
-                Ok(task) => task.await.map_err(|e| export_failure(&e)),
-                Err(refusal) => Err(failure_text("Couldn't export.", &sentence(&refusal), "")),
+                Ok(task) => task.await.map_err(ExportError::Command),
+                Err(refusal) => Err(refusal),
             };
             let config = if result.is_ok() {
                 remember_export_dir(data_dir, library, path.clone(), executor).await
@@ -526,7 +594,7 @@ impl ExportForm {
                 }
                 match result {
                     Ok(_) => cx.emit(ExportEvent::Saved(path)),
-                    Err(line) => this.notice = Some((line, true)),
+                    Err(error) => this.notice = Some(error),
                 }
                 cx.notify();
             })
@@ -548,44 +616,41 @@ impl ExportForm {
 
 impl Render for ExportForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
         let theme = cx.theme();
         let idle = !self.running;
         let mut sections = div()
             .id("export-sections")
             .role(Role::Group)
-            .aria_label("Sections")
+            .aria_label(t(Key::ExportSections))
             .flex()
             .flex_wrap()
             .gap_2();
         for (ix, choice) in self.sections.iter().enumerate() {
-            let mut text = choice.label.clone();
-            if !choice.available {
-                text.push_str(" (none yet)");
-            } else if choice.stale {
-                text.push_str(" (predates transcript changes)");
-            }
             sections = sections.child(crate::ui::kit::focus_target(
                 Checkbox::new(("export-section", ix))
-                    .label(text)
+                    .label(choice.caption_in(locale))
                     .checked(choice.checked && choice.available)
                     .disabled(!idle || !choice.available)
                     .on_change(cx.listener(move |this, _, _, cx| this.toggle_section(ix, cx))),
             ));
         }
         let formats = [
-            ("export-md", "Markdown (.md)", ExportFormat::Markdown),
-            ("export-txt", "Plain text (.txt)", ExportFormat::Text),
-            ("export-json", "JSON (.json)", ExportFormat::Json),
+            (Key::ExportMarkdown, ExportFormat::Markdown),
+            (Key::ExportText, ExportFormat::Text),
+            (Key::ExportJson, ExportFormat::Json),
         ];
         let mut format_row = crate::ui::kit::ChoiceGroup::new(
             crate::ui::kit::choice_row(),
             "export-formats",
-            "Format",
+            t(Key::ExportFormat),
         );
-        for (id, label, format) in formats {
+        for (key, format) in formats {
+            let label = i18n::fmt_in(locale, key, &[("extension", format.extension())]);
             let selected = self.format == format;
             format_row = format_row.option(crate::ui::kit::radio_option(
-                id,
+                format!("export-{}", format.extension()),
                 label,
                 selected,
                 idle,
@@ -596,43 +661,70 @@ impl Render for ExportForm {
         let timestamps = self.timestamps;
         let chosen = !self.chosen().is_empty();
         let initial_focus = std::mem::take(&mut self.focus_first);
-        let mut el = crate::ui::kit::scroll_y("export-form").track_scroll(&self.scroll)
+        let mut el = crate::ui::kit::scroll_y("export-form")
+            .track_scroll(&self.scroll)
             .debug_selector(|| "export-form".into())
             .role(Role::Group)
-            .aria_label("Export options")
-            .flex().flex_col().gap_3()
-            .max_h((window.viewport_size().height - crate::ui::kit::SPACE_8.to_pixels(window.rem_size()))
+            .aria_label(t(Key::ExportOptions))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_h(
+                (window.viewport_size().height
+                    - crate::ui::kit::SPACE_8.to_pixels(window.rem_size()))
                 .max(crate::ui::kit::CONTROL_LG.to_pixels(window.rem_size()))
-                .min(rems(32.5).to_pixels(window.rem_size())))
-            .when(initial_focus, |el| el.on_prepaint(|_, window, cx| {
-                window.defer(cx, |window, cx| window.focus_next(cx));
-            }))
-            .child(crate::ui::heading("export-include", "Include"))
+                .min(rems(32.5).to_pixels(window.rem_size())),
+            )
+            .when(initial_focus, |el| {
+                el.on_prepaint(|_, window, cx| {
+                    window.defer(cx, |window, cx| window.focus_next(cx));
+                })
+            })
+            .child(crate::ui::heading("export-include", t(Key::ExportInclude)))
             .child(sections)
             .child(crate::ui::kit::focus_target(
                 Checkbox::new("export-timestamps")
-                    .label("Include timestamps")
+                    .label(t(Key::ExportTimestamps))
                     .checked(timestamps)
                     .disabled(!idle)
-                    .on_change(cx.listener(move |this, checked, _, cx| this.set_timestamps(*checked, cx))),
+                    .on_change(
+                        cx.listener(move |this, checked, _, cx| this.set_timestamps(*checked, cx)),
+                    ),
             ))
-            .child(crate::ui::kit::field("export-format-label", "Format", None, |_| format_row, cx))
-            .when(self.sections.iter().any(|section| section.section == ExportSection::Transcript && section.checked), |el| {
-                el.child(text_line("export-local-note", Role::Note,
-                    "The file contains the transcript. It stays on this computer unless you move or share it.")
-                    .text_role(TextRole::Caption).text_color(theme.muted_foreground))
-            })
-            .when(!chosen, |el| el.child(text_line("export-no-sections", Role::Label, "Choose at least one section.")
-                .text_role(TextRole::Caption)));
-        if let Some((text, error)) = &self.notice {
+            .child(crate::ui::kit::field(
+                "export-format-label",
+                t(Key::ExportFormat),
+                None,
+                |_| format_row,
+                cx,
+            ))
+            .when(
+                self.sections
+                    .iter()
+                    .any(|section| section.section == ExportSection::Transcript && section.checked),
+                |el| {
+                    el.child(
+                        text_line("export-local-note", Role::Note, t(Key::ExportPrivacy))
+                            .text_role(TextRole::Caption)
+                            .text_color(theme.muted_foreground),
+                    )
+                },
+            )
+            .when(!chosen, |el| {
+                el.child(
+                    text_line(
+                        "export-no-sections",
+                        Role::Label,
+                        t(Key::ExportChooseSection),
+                    )
+                    .text_role(TextRole::Caption),
+                )
+            });
+        if let Some(error) = &self.notice {
             el = el.child(status_line(
                 "export-notice",
-                if *error {
-                    StatusKind::Failed
-                } else {
-                    StatusKind::Done
-                },
-                text.clone(),
+                StatusKind::Failed,
+                error.message_in(locale),
                 cx,
             ));
         }
@@ -644,7 +736,7 @@ impl Render for ExportForm {
                 .child(crate::ui::kit::focus_target(
                     button(
                         "export-close",
-                        "Cancel",
+                        t(Key::CommonCancel),
                         idle,
                         cx,
                         |this: &mut Self, _, cx| this.close(cx),
@@ -654,9 +746,9 @@ impl Render for ExportForm {
                 .child(crate::ui::kit::focus_target(
                     Button::new("export-save")
                         .label(if self.running {
-                            "Exporting…"
+                            t(Key::ExportRunning)
                         } else {
-                            "Export…"
+                            t(Key::ImportExport)
                         })
                         .map(|button| crate::ui::kit::primary(button, !idle || !chosen, cx))
                         .small()
@@ -823,6 +915,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_export_tracks_locale_without_resetting_choices_or_exposing_errors(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, lib, fixture) = fixtures::state(cx, dir.path());
+        let mut meeting = generated_meeting(&lib, &fixture.meeting);
+        meeting.notes.clear();
+        meeting.bookmarks.clear();
+        meeting.notes_body = Some("Synthetic private notes".to_owned());
+        let (form, visual) = crate::ui::kit::root_window(cx, 760., 780., |_, cx| {
+            let mut form = ExportForm::new(state, meeting);
+            form.sections[1].checked = false;
+            form.sections[6].stale = true;
+            form.notice = Some(ExportError::Command(CliError::answered(
+                "io",
+                "/private/synthetic.json",
+            )));
+            cx.new(|_| form)
+        });
+        for (locale, notes, save) in [
+            (Locale::PtBr, "Notas salvas", "Exportar…"),
+            (Locale::FrFr, "Notes enregistrées", "Exporter…"),
+            (Locale::EnUs, "Saved notes", "Export…"),
+        ] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("export-section-5")),
+                    ("CheckBox", notes)
+                );
+                assert_eq!(tree.read(tree.find("export-save")).1, save);
+                let stale = tree.read(tree.find("export-section-6")).1;
+                assert_eq!(
+                    stale,
+                    i18n::fmt_in(locale, Key::ExportStale, &[("section", "Synthetic notes")])
+                );
+                let notice = tree.read(tree.find("export-notice")).1;
+                assert!(
+                    notice.starts_with(i18n::t_in(locale, Key::ExportFailed)),
+                    "{notice}"
+                );
+                assert!(
+                    notice.ends_with(i18n::t_in(locale, Key::ExportRetry)),
+                    "{notice}"
+                );
+                assert!(!notice.contains("/private"), "{notice}");
+                let chosen = form.read(cx).chosen();
+                assert!(!chosen.contains(&ExportSection::Summary));
+                assert!(!chosen.contains(&ExportSection::Notes));
+            });
+        }
+    }
+
+    #[gpui::test]
     fn form_offers_present_sections_and_exports_through_the_cli(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let args_log = dir.path().join("args.log");
@@ -862,7 +1009,11 @@ mod tests {
         );
         let form = cx.new(|_| ExportForm::new(app.clone(), meeting));
         form.update(cx, |f, cx| {
-            let labels: Vec<&str> = f.sections().iter().map(|c| c.label.as_str()).collect();
+            let labels: Vec<&str> = f
+                .sections()
+                .iter()
+                .map(|c| c.label_in(Locale::EnUs))
+                .collect();
             assert_eq!(
                 labels,
                 [
@@ -920,9 +1071,12 @@ mod tests {
         let choices = section_choices(&only_saved);
         let timed = choices
             .iter()
-            .find(|c| c.label == "Bookmarks and notes")
+            .find(|c| c.label_in(Locale::EnUs) == "Bookmarks and notes")
             .unwrap();
-        let saved = choices.iter().find(|c| c.label == "Saved notes").unwrap();
+        let saved = choices
+            .iter()
+            .find(|c| c.label_in(Locale::EnUs) == "Saved notes")
+            .unwrap();
         assert!(!timed.available && !timed.checked && !timed.saved_notes_only);
         assert!(saved.available && !saved.checked && saved.saved_notes_only);
         assert_eq!(saved.section, ExportSection::Notes);
@@ -937,9 +1091,12 @@ mod tests {
         let choices = section_choices(&both);
         let timed = choices
             .iter()
-            .find(|c| c.label == "Bookmarks and notes")
+            .find(|c| c.label_in(Locale::EnUs) == "Bookmarks and notes")
             .unwrap();
-        let saved = choices.iter().find(|c| c.label == "Saved notes").unwrap();
+        let saved = choices
+            .iter()
+            .find(|c| c.label_in(Locale::EnUs) == "Saved notes")
+            .unwrap();
         assert!(timed.available && timed.checked);
         assert!(saved.available && !saved.checked);
 
@@ -966,7 +1123,11 @@ mod tests {
 
         // 3a. Default export: timed notes only.
         let timed_ix = form.read_with(cx, |f, _| {
-            let labels: Vec<&str> = f.sections().iter().map(|c| c.label.as_str()).collect();
+            let labels: Vec<&str> = f
+                .sections()
+                .iter()
+                .map(|c| c.label_in(Locale::EnUs))
+                .collect();
             assert_eq!(
                 labels,
                 [
@@ -981,7 +1142,7 @@ mod tests {
             );
             f.sections()
                 .iter()
-                .position(|c| c.label == "Bookmarks and notes")
+                .position(|c| c.label_in(Locale::EnUs) == "Bookmarks and notes")
                 .unwrap()
         });
         let saved_ix = timed_ix + 1;

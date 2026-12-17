@@ -2,106 +2,18 @@
 //! licenses, and folded Help & diagnostics.
 
 use broscribe_platform::about::{
-    AboutDocumentKind, AboutFacts, BuildInfoState, LicenceInventoryState, LocationNote, Mismatch,
-    Packaging,
+    AboutDocumentKind, AboutFacts, BuildInfoState, LicenceInventoryState,
 };
 use gpui::{FontWeight, px};
 
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::views::about::{
+    agent_protocol_in, build_text_in, license_count_in, localized_architecture, localized_mismatch,
+    localized_packaging, localized_translation, open_doc_button,
+};
 
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::*;
-
-fn localized_architecture(locale: Locale, os: &str, arch: &str) -> &'static str {
-    i18n::t_in(locale, super::about_architecture_key(os, arch))
-}
-
-fn localized_translation(locale: Locale, translated: Option<bool>) -> &'static str {
-    let key = match translated {
-        Some(true) => Key::SettingsAboutTranslationTranslated,
-        Some(false) => Key::SettingsAboutTranslationNative,
-        None => Key::SettingsAboutTranslationUnknown,
-    };
-    i18n::t_in(locale, key)
-}
-
-fn localized_packaging(locale: Locale, packaging: Packaging, notes: &[LocationNote]) -> String {
-    let mut text = i18n::t_in(
-        locale,
-        match packaging {
-            Packaging::AppBundle => Key::SettingsAboutPackagingAppBundle,
-            Packaging::InstallFolder => Key::SettingsAboutPackagingInstallFolder,
-            Packaging::Unbundled => Key::SettingsAboutPackagingUnbundled,
-        },
-    )
-    .to_owned();
-    for note in notes {
-        let suffix = match note {
-            LocationNote::Translocated => Key::SettingsAboutNoteTranslocated,
-            LocationNote::ReadOnlyVolume => Key::SettingsAboutNoteReadOnly,
-            LocationNote::NetworkVolume => Key::SettingsAboutNoteNetwork,
-            LocationNote::Temporary => Key::SettingsAboutNoteTemporary,
-        };
-        text.push_str(i18n::t_in(locale, suffix));
-    }
-    text
-}
-
-fn localized_mismatch(locale: Locale, mismatch: &Mismatch) -> String {
-    match mismatch {
-        Mismatch::AppVersion {
-            running,
-            build_info,
-        } => i18n::fmt_in(
-            locale,
-            Key::SettingsAboutMismatchAppVersion,
-            &[("running", running), ("build_info", build_info)],
-        ),
-        Mismatch::BundleVersion { bundle, build_info } => i18n::fmt_in(
-            locale,
-            Key::SettingsAboutMismatchBundleVersion,
-            &[("bundle", bundle), ("build_info", build_info)],
-        ),
-        Mismatch::BundleBuild { bundle, build_info } => {
-            let bundle = bundle.to_string();
-            let build_info = build_info.to_string();
-            i18n::fmt_in(
-                locale,
-                Key::SettingsAboutMismatchBundleBuild,
-                &[("bundle", &bundle), ("build_info", &build_info)],
-            )
-        }
-        Mismatch::Target { .. } => i18n::t_in(locale, Key::SettingsAboutMismatchTarget).to_owned(),
-        Mismatch::InventoryTarget { .. } => {
-            i18n::t_in(locale, Key::SettingsAboutMismatchInventoryTarget).to_owned()
-        }
-    }
-}
-
-fn open_doc_button(locale: Locale, facts: &AboutFacts, kind: AboutDocumentKind) -> Button {
-    let button = match kind {
-        AboutDocumentKind::ThirdPartyNotices => Button::new("about-open-notices")
-            .label(i18n::t_in(locale, Key::SettingsAboutOpenNotices)),
-        AboutDocumentKind::Licence => Button::new("about-open-licence")
-            .label(i18n::t_in(locale, Key::SettingsAboutOpenLicense)),
-        AboutDocumentKind::Notice => {
-            Button::new("about-open-notice").label(i18n::t_in(locale, Key::SettingsAboutOpenNotice))
-        }
-    };
-    let path = facts
-        .documents
-        .iter()
-        .find(|document| document.kind == kind)
-        .map(|document| document.path().to_path_buf());
-    button
-        .outline()
-        .disabled(path.is_none())
-        .on_click(move |_, _, cx: &mut App| {
-            if let Some(path) = &path {
-                cx.open_with_system(path);
-            }
-        })
-}
 
 impl SettingsView {
     pub(super) fn append_about_pane(
@@ -146,19 +58,10 @@ impl SettingsView {
             .daemon()
             .and_then(|agent| agent.read(cx).incompatible_agent)
             .map(|protocol| {
-                let agent_proto = protocol.map_or_else(
-                    || i18n::t_in(locale, Key::SettingsAboutAgentProtocolUnknown).to_owned(),
-                    |p| p.to_string(),
-                );
-                let app_proto = broscribe_ipc::PROTOCOL_VERSION.to_string();
                 kit::status_line(
                     "about-agent-protocol",
                     StatusKind::Failed,
-                    i18n::fmt_in(
-                        locale,
-                        Key::SettingsAboutAgentProtocolMismatch,
-                        &[("agent", &agent_proto), ("app", &app_proto)],
-                    ),
+                    agent_protocol_in(locale, protocol),
                     cx,
                 )
             });
@@ -257,7 +160,11 @@ impl SettingsView {
                     .track_focus(&self.about_licences_focus)
                     .child(kit::retry_line(
                         "about-unavailable",
-                        failure_text(i18n::t_in(locale, Key::SettingsAboutUnavailable), why, ""),
+                        failure_text(
+                            i18n::t_in(locale, Key::SettingsAboutUnavailable),
+                            &core_user_text_in(locale, why),
+                            "",
+                        ),
                         cx,
                         |this, _, cx| this.load_about_facts(cx),
                     )),
@@ -282,17 +189,6 @@ impl SettingsView {
         let architecture = &facts.architecture;
         let arch_text = localized_architecture(locale, &architecture.os, &architecture.arch);
         let translation_text = localized_translation(locale, architecture.translated);
-        let build_text = match &facts.build {
-            BuildInfoState::Present(info) => info.build.to_string(),
-            BuildInfoState::Missing => {
-                i18n::t_in(locale, Key::SettingsAboutBuildMissing).to_owned()
-            }
-            BuildInfoState::Invalid { reason } => i18n::fmt_in(
-                locale,
-                Key::SettingsAboutBuildInvalid,
-                &[("reason", reason)],
-            ),
-        };
         let installation_text = localized_packaging(locale, facts.packaging, &facts.location_notes);
 
         let facts_card = settings_card(cx)
@@ -312,7 +208,7 @@ impl SettingsView {
             .child(settings_card_row(true, cx).child(kit::fact_row(
                 "about-build",
                 i18n::t_in(locale, Key::SettingsAboutBuildLabel),
-                build_text,
+                build_text_in(locale, &facts.build),
                 cx,
             )))
             .child(settings_card_row(true, cx).child(kit::fact_row(
@@ -334,10 +230,10 @@ impl SettingsView {
                         text_line(
                             "about-licences",
                             Role::Status,
-                            i18n::fmt_in(
+                            i18n::plural_in(
                                 locale,
-                                Key::SettingsAboutLicensesComponents,
-                                &[("count", &inventory.components.to_string())],
+                                PluralKey::AboutLicensesComponents,
+                                inventory.components as u64,
                             ),
                         )
                         .font_weight(FontWeight::SEMIBOLD),
@@ -346,10 +242,10 @@ impl SettingsView {
                         card.child(kit::status_line(
                             "about-licences-incomplete",
                             StatusKind::Failed,
-                            i18n::fmt_in(
+                            i18n::plural_in(
                                 locale,
-                                Key::SettingsAboutLicensesIncomplete,
-                                &[("unresolved", &inventory.unresolved.to_string())],
+                                PluralKey::AboutLicensesIncomplete,
+                                inventory.unresolved as u64,
                             ),
                             cx,
                         ))
@@ -374,14 +270,7 @@ impl SettingsView {
                                     |(i, (licence, count))| {
                                         muted(
                                             format!("about-licence-{i}"),
-                                            i18n::fmt_in(
-                                                locale,
-                                                Key::SettingsAboutLicenseCountRow,
-                                                &[
-                                                    ("license", licence),
-                                                    ("count", &count.to_string()),
-                                                ],
-                                            ),
+                                            license_count_in(locale, licence, *count),
                                             cx,
                                         )
                                     },
@@ -397,15 +286,11 @@ impl SettingsView {
                     cx,
                 ));
             }
-            LicenceInventoryState::Invalid { reason } => {
+            LicenceInventoryState::Invalid { .. } => {
                 licences_card = licences_card.child(kit::status_line(
                     "about-licences-invalid",
                     StatusKind::Failed,
-                    i18n::fmt_in(
-                        locale,
-                        Key::SettingsAboutLicensesInvalid,
-                        &[("reason", reason)],
-                    ),
+                    i18n::t_in(locale, Key::AboutLicensesInvalid),
                     cx,
                 ));
             }
@@ -417,7 +302,7 @@ impl SettingsView {
                     AboutDocumentKind::Licence,
                     AboutDocumentKind::Notice,
                 ]
-                .map(|kind| kit::focus_target(open_doc_button(locale, facts, kind))),
+                .map(|kind| kit::focus_target(open_doc_button(locale, facts, kind).outline())),
             ),
         );
 

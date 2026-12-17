@@ -3490,7 +3490,7 @@ impl SetupAssistant {
             Some(Ok(HelperRoute::Running)) => None,
             Some(Ok(HelperRoute::Stopped)) => Some(AgentStartStatus::Stopped),
             Some(Ok(HelperRoute::Native)) => Some(AgentStartStatus::NotInstalled),
-            Some(Err(error)) => Some(AgentStartStatus::Failed(error.clone())),
+            Some(Err(error)) => Some(AgentStartStatus::SetupFailed(error.clone())),
             None => Some(AgentStartStatus::Connecting),
         }
     }

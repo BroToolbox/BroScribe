@@ -1,5 +1,7 @@
 //! Rows, status markers and headers shared by the redesigned surfaces.
 
+use crate::i18n;
+use crate::ui::format::integer_in;
 use crate::ui::kit::Button;
 use gpui::component::{ActiveTheme as _, button::ButtonVariants as _};
 use gpui::prelude::FluentBuilder as _;
@@ -546,7 +548,7 @@ fn header_line(title: SharedString, count: Option<usize>, cx: &App) -> Div {
                 div()
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground)
-                    .child(count.to_string()),
+                    .child(integer_in(i18n::locale(cx), count)),
             )
         })
 }
@@ -574,10 +576,10 @@ fn header_row(heading: impl IntoElement, actions: impl IntoIterator<Item = AnyEl
         })
 }
 
-fn heading_name(title: &SharedString, count: Option<usize>) -> SharedString {
+fn heading_name(title: &SharedString, count: Option<usize>, cx: &App) -> SharedString {
     count.map_or_else(
         || title.clone(),
-        |count| format!("{title} ({count})").into(),
+        |count| format!("{title} ({})", integer_in(i18n::locale(cx), count)).into(),
     )
 }
 
@@ -594,7 +596,7 @@ pub fn card_header(
     header_row(
         header_line(title.clone(), count, cx)
             .id(id)
-            .spoken(Role::Heading, heading_name(&title, count))
+            .spoken(Role::Heading, heading_name(&title, count, cx))
             .aria_level(2),
         actions,
     )
@@ -649,7 +651,8 @@ pub fn section_disclosure<V: 'static>(
     toggle: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> Button {
     let title = title.into();
-    let button = super::disclosure_button(id, heading_name(&title, count), expanded, cx, toggle);
+    let button =
+        super::disclosure_button(id, heading_name(&title, count, cx), expanded, cx, toggle);
     Styled::rounded(button, RADIUS_CONTROL)
         .h_auto()
         .min_h(CONTROL_SM)

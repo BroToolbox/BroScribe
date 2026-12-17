@@ -1690,7 +1690,11 @@ fn is_recording_job(item: &ActivityItem) -> bool {
         })
 }
 
-fn pending_row_title(item: &ActivityItem, stopped: Option<&StoppedSessionSnapshot>) -> String {
+fn pending_row_title(
+    item: &ActivityItem,
+    stopped: Option<&StoppedSessionSnapshot>,
+    locale: Locale,
+) -> String {
     let candidate = stopped
         .and_then(|s| s.title.as_deref())
         .map(str::trim)
@@ -1707,7 +1711,9 @@ fn pending_row_title(item: &ActivityItem, stopped: Option<&StoppedSessionSnapsho
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
         });
-    recording_display_title(candidate)
+    candidate
+        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
+        .to_owned()
 }
 
 fn project_pending_recordings(
@@ -1771,7 +1777,7 @@ fn project_pending_recordings(
             .as_ref()
             .map(|m| m.id.clone())
             .or_else(|| feed.session_meeting(session_id).cloned());
-        let title = pending_row_title(item, stopped);
+        let title = pending_row_title(item, stopped, locale);
 
         let stopped_error = stopped.and_then(|s| match &s.phase {
             StoppedSessionPhase::Retrying { error, .. } | StoppedSessionPhase::Failed { error } => {
