@@ -351,7 +351,7 @@ impl ReviewView {
             focused,
             dismissed: false,
         };
-        let row_conflict = row.entry.identity_conflict.clone();
+        let row_conflict = row.conflict_text(cx);
         let row = self.render_row(
             &common,
             div().flex().flex_wrap().items_center().gap_2().map(|line| {
@@ -396,7 +396,10 @@ impl ReviewView {
             crate::ui::text_line(("review-speaker-conflict", ix), Role::Label, text)
                 .text_role(TextRole::Caption)
         }))
-        .children(self.render_identity_preview(&common.key, cx))
+        .children(
+            self.render_identity_preview(&common.key, cx)
+                .map(|preview| preview.track_focus(&self.preview_focus)),
+        )
     }
 
     pub(in crate::views::review) fn render_dismissed(

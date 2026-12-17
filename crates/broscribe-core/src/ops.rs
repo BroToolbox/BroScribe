@@ -83,8 +83,8 @@ pub use grouping::{
     mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
-    IdentityConflict, UserSpeakerEvidence, identity_conflict_labels, visible_identity_conflict,
-    visible_review_notes,
+    ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, identity_conflict_labels,
+    visible_identity_conflict, visible_review_notes,
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
@@ -374,6 +374,9 @@ pub struct ReviewEntry {
     pub live_suggestion_lines: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_conflict: Option<String>,
+    /// Disambiguated, localizable names from the same read as the conflict.
+    #[serde(skip)]
+    pub conflict_names: BTreeMap<PersonId, ConflictName>,
 }
 
 impl ReviewEntry {
@@ -3389,16 +3392,18 @@ fn read_review_entries(
             .ok()
             .and_then(|(_, meeting)| meeting.speaker(item.speaker_id));
         let live_suggestion_lines = speaker.and_then(|speaker| speaker.live_suggestion_lines);
+        let mut conflict_names = BTreeMap::new();
         let identity_conflict = if let Some(conflict) =
             speaker.and_then(|speaker| speaker.identity_conflict.as_ref())
         {
             if people.is_none() {
                 people = Some(lib.people_lookup()?);
             }
-            Some(
-                conflict
-                    .message_with_people(item.speaker_id, people.as_ref().expect("loaded above")),
-            )
+            conflict_names = identity_conflict::conflict_names(
+                conflict.people(),
+                people.as_ref().expect("loaded above"),
+            );
+            Some(conflict.message(item.speaker_id, &identity_conflict::labels(&conflict_names)))
         } else {
             None
         };
@@ -3411,6 +3416,7 @@ fn read_review_entries(
             short_target,
             live_suggestion_lines,
             identity_conflict,
+            conflict_names,
         });
     }
     Ok(out)
@@ -3624,6 +3630,7 @@ fn indexed_review_queue(
             short_target: None,
             live_suggestion_lines: None,
             identity_conflict: None,
+            conflict_names: BTreeMap::new(),
         });
     }
     let model = &config.profile.speaker_embedding;
@@ -3985,6 +3992,7 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
             short_target: None,
             live_suggestion_lines: None,
             identity_conflict: None,
+            conflict_names: BTreeMap::new(),
         });
     }
     let model = &config.profile.speaker_embedding;

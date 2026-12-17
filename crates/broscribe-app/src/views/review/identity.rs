@@ -145,7 +145,7 @@ impl Snapshot {
 }
 
 pub(super) struct Identification {
-    key: RowKey,
+    pub(super) key: RowKey,
     choice: PersonChoice,
     label: String,
     pub(super) group: Arc<Group>,
@@ -1289,28 +1289,32 @@ mod tests {
     #[gpui::test]
     fn matching_voices_are_previewed_before_a_single_confirmation(cx: &mut TestAppContext) {
         let second = MeetingId::random();
-        let (window, _, lib, fixture, _dir) =
-            super::super::tests::open_review_with(cx, |lib, fixture| {
-                let mut first = lib.load_meeting(&fixture.meeting).unwrap();
-                fixtures::set_voice(&mut first, 1, &[1.0, 0.0]);
-                first.speakers[0].talk_s = 45.0;
-                let mut other = Meeting::new(second.clone(), Source::Import, first.started_at);
-                other.title = Some("A different meeting".into());
-                other.processing = first.processing.clone();
-                other.speakers = vec![first.speakers[0].clone()];
-                other.speakers[0].talk_s = 5.0;
-                other.segments = vec![first.segments[0].clone()];
-                ops::with_index(lib, |tx, index| {
-                    tx.save_meeting(&first)?;
-                    index.upsert_meeting(tx, &first)?;
-                    tx.create_meeting_dir(&other)?;
-                    tx.save_meeting(&other)?;
-                    index.upsert_meeting(tx, &other)
-                })
-                .unwrap();
-            });
-        window
-            .update(cx, |view, _, cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, fixture) = fixtures::state(cx, dir.path());
+        let mut first = lib.load_meeting(&fixture.meeting).unwrap();
+        fixtures::set_voice(&mut first, 1, &[1.0, 0.0]);
+        first.speakers[0].talk_s = 45.0;
+        let mut other = Meeting::new(second.clone(), Source::Import, first.started_at);
+        other.title = Some("A different meeting".into());
+        other.processing = first.processing.clone();
+        other.speakers = vec![first.speakers[0].clone()];
+        other.speakers[0].talk_s = 5.0;
+        other.segments = vec![first.segments[0].clone()];
+        ops::with_index(&lib, |tx, index| {
+            tx.save_meeting(&first)?;
+            index.upsert_meeting(tx, &first)?;
+            tx.create_meeting_dir(&other)?;
+            tx.save_meeting(&other)?;
+            index.upsert_meeting(tx, &other)
+        })
+        .unwrap();
+        app.update(cx, |state, cx| state.open_review(cx));
+        let (review, visual) = kit::root_window(cx, 1280., 1080., |window, cx| {
+            cx.new(|cx| ReviewView::new(app.clone(), window, cx))
+        });
+        visual.update(|window, cx| {
+            review.update(cx, |view, cx| {
+                view.focus_handle.focus(window, cx);
                 let key = view.rows[0].key();
                 assert_eq!(view.identity.snapshot.groups[&key].meeting_count(), 2);
                 view.preview_identification(
@@ -1321,7 +1325,7 @@ mod tests {
                     cx,
                 );
             })
-            .unwrap();
+        });
         for id in [&fixture.meeting, &second] {
             assert_eq!(
                 lib.load_meeting(id)
@@ -1332,9 +1336,13 @@ mod tests {
                 Assignment::None
             );
         }
-        let mut visual = VisualTestContext::from_window(window.into(), cx);
-        draw(&mut visual);
-        click(&mut visual, "identify-confirm", Role::Button);
+        draw(visual);
+        // Returning to the preview must also retarget the row shortcuts.
+        visual.simulate_keystrokes("down");
+        assert_eq!(review.read_with(visual, |view, _| view.selected), 1);
+        assert!(kit::tab_to(visual, "Link Ana Silva in 2 meetings"));
+        assert_eq!(review.read_with(visual, |view, _| view.selected), 0);
+        click(visual, "identify-confirm", Role::Button);
         for id in [&fixture.meeting, &second] {
             let meeting = lib.load_meeting(id).unwrap();
             let speaker = meeting.speaker(sid(1)).unwrap();

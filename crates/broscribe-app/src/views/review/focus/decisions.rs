@@ -170,6 +170,8 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) {
         let lib = self.state.read(cx).library().clone();
+        // Keep the offer until we know which occurrences need a retry.
+        self.playback.stop(&self.state, cx);
         self.identity.saving = true;
         self.message = None;
         cx.notify();

@@ -908,7 +908,7 @@ impl ReviewView {
             )
             .children(leading_quotes)
             .children(self.render_heard(row, enabled, window, cx))
-            .children(row.entry.identity_conflict.clone().map(|text| {
+            .children(row.conflict_text(cx).map(|text| {
                 crate::ui::text_line("identify-conflict", Role::Label, text)
                     .text_role(TextRole::Caption)
             }))

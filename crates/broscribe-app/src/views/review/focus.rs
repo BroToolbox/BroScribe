@@ -865,7 +865,7 @@ impl ReviewView {
     }
 
     fn focus_skip(&mut self, cx: &mut Context<Self>) {
-        self.stop_focus_reference(cx);
+        self.playback.stop(&self.state, cx);
         self.snapshot_generation += 1;
         self.staged_name = None;
         self.clear_focus_selection();

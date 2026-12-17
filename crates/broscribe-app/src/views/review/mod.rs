@@ -186,6 +186,91 @@ pub struct ReviewRow {
 }
 
 impl ReviewRow {
+    fn conflict_text(&self, cx: &App) -> Option<String> {
+        use ops::ConflictHint;
+
+        let speaker = self.entry.item.speaker_id;
+        let conflict = self
+            .voice_meeting
+            .as_ref()?
+            .speaker(speaker)?
+            .identity_conflict
+            .as_ref()?;
+        let person = |id: &PersonId| {
+            let Some(label) = self.entry.conflict_names.get(id) else {
+                return i18n::t(Key::ReviewConflictUnknown, cx).to_owned();
+            };
+            let name = label.name.as_deref().unwrap_or_else(|| {
+                i18n::t(
+                    if label.is_self {
+                        Key::PeopleListMe
+                    } else {
+                        Key::ReviewConflictUnknown
+                    },
+                    cx,
+                )
+            });
+            match &label.hint {
+                None => name.to_owned(),
+                Some(ConflictHint::Detail(detail)) => format!("{name} ({detail})"),
+                Some(ConflictHint::You) => {
+                    format!("{name} ({})", i18n::t(Key::ReviewPickerYouDetail, cx))
+                }
+                Some(ConflictHint::Caption) => {
+                    i18n::fmt(Key::ReviewConflictCaptionName, &[("name", name)], cx)
+                }
+                Some(ConflictHint::Profile) => i18n::fmt(
+                    Key::ReviewProfile,
+                    &[("name", name), ("id", id.short_hex())],
+                    cx,
+                ),
+            }
+        };
+        let lines = conflict
+            .lines
+            .iter()
+            .map(|line| {
+                i18n::fmt(
+                    Key::ReviewConflictLine,
+                    &[
+                        ("name", &person(&line.person_id)),
+                        ("time", &broscribe_core::render::format_hms(line.start)),
+                    ],
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let voice = voice_name(speaker, cx);
+        let with_lines = |key, name: &str| {
+            i18n::fmt(
+                key,
+                &[("voice", &voice), ("name", name), ("lines", &lines)],
+                cx,
+            )
+        };
+        Some(if let Some(caption) = &conflict.unlinked_caption {
+            with_lines(Key::ReviewConflictCaption, caption)
+        } else if let Some(id) = &conflict.candidate {
+            let name = person(id);
+            match (conflict.rejected, lines.is_empty()) {
+                (true, true) => i18n::fmt(
+                    Key::ReviewConflictRejected,
+                    &[("voice", &voice), ("name", &name)],
+                    cx,
+                ),
+                (true, false) => with_lines(Key::ReviewConflictRejectedLines, &name),
+                (false, _) => with_lines(Key::ReviewConflictMatch, &name),
+            }
+        } else {
+            i18n::fmt(
+                Key::ReviewConflictLines,
+                &[("voice", &voice), ("lines", &lines)],
+                cx,
+            )
+        })
+    }
+
     fn speaker_revision(&self) -> Option<String> {
         let meeting = self.voice_meeting.as_ref()?;
         let speaker = meeting.speaker(self.entry.item.speaker_id)?;
@@ -646,6 +731,7 @@ pub struct ReviewView {
     embedded: bool,
     focus_handle: FocusHandle,
     selected_row_focus: FocusHandle,
+    preview_focus: FocusHandle,
     scroll: ScrollHandle,
     tab: ReviewTab,
     duplicates_focus: FocusHandle,
@@ -814,6 +900,7 @@ impl ReviewView {
             embedded: false,
             focus_handle: cx.focus_handle(),
             selected_row_focus: cx.focus_handle(),
+            preview_focus: cx.focus_handle(),
             tab,
             duplicates_focus: cx.focus_handle(),
             scroll,
@@ -899,6 +986,15 @@ impl ReviewView {
             });
             view._subscriptions.push(shown);
         }
+        // A group preview stays open while the selection moves. Tabbing
+        // back into its controls targets that group again, including D and R.
+        view._subscriptions
+            .push(cx.on_focus_in(&view.preview_focus, window, |this, _, cx| {
+                if let Some(preview) = &this.identity.identify {
+                    let key = preview.key.clone();
+                    this.select_key(&key, cx);
+                }
+            }));
         view.reload(cx);
         if let Route::Identify { meeting } = view.state.read(cx).route() {
             view.enter_focus(meeting.clone(), cx);
