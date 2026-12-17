@@ -317,7 +317,7 @@ mod error_copy_tests {
         let search = super::library::search_failure(
             &CliError::new("cancelled", "the command was cancelled").user_text(),
         );
-        assert_eq!(search, "Couldn't search the library. It was cancelled.");
+        assert_eq!(search, "Couldn't search the library. It was canceled.");
         // SET-64: "Couldn't open that folder as a library: <reason>."
         let library = super::settings::library_open_failure(&crate::jobs::core_user_text(
             &broscribe_core::Error::io(

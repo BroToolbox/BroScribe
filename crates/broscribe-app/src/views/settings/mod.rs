@@ -53,9 +53,10 @@ use gpui::{
 };
 use serde_json::Value;
 
+use crate::i18n::{self, Key, Locale};
 #[cfg(test)]
 use crate::jobs::CliRunner;
-use crate::jobs::{ChildKind, CliError, WorkerState, core_user_text, failure_text};
+use crate::jobs::{ChildKind, CliError, WorkerState, core_user_text_in, failure_text};
 use crate::state::{AppState, OtherLibrary, SettingsPage, SummarySettingsSection};
 use crate::ui::format::bytes;
 use crate::ui::kit::{self, StatusKind};
@@ -146,7 +147,7 @@ fn try_update_config_cause<T: Send + 'static>(
     cx.spawn(async move |cx| {
         let (config, value) = task.await.map_err(|e| {
             tracing::warn!(code = e.code(), "saving the settings");
-            core_user_text(&e)
+            cx.update(|cx| core_user_text_in(i18n::locale(cx), &e))
         })?;
         state.update(cx, |s, cx| s.apply_saved_config(config, cx));
         Ok(value)
@@ -215,9 +216,10 @@ pub(crate) fn try_update_config(
     cx: &mut App,
 ) -> Task<std::result::Result<(), String>> {
     let task = try_update_config_cause(state, edit, cx);
-    cx.spawn(async move |_| {
-        task.await
-            .map_err(|cause| failure_text("Couldn't save the settings.", &cause, ""))
+    cx.spawn(async move |cx| {
+        task.await.map_err(|cause| {
+            cx.update(|cx| failure_text(i18n::t(Key::SettingsSaveFailed, cx), &cause, ""))
+        })
     })
 }
 
@@ -269,9 +271,6 @@ pub(crate) fn jobs_busy(state: &AppState, imports: &ImportRuns) -> bool {
     let jobs = state.jobs();
     !jobs.active.is_empty() || matches!(jobs.worker, WorkerState::Running) || imports.is_busy()
 }
-
-const EXIT_DRAFTS: &str =
-    "Save or discard your edits in People, Settings or Recording controls before continuing.";
 
 fn exit_drafts_pending(cx: &App) -> bool {
     crate::ui::settings_window::has_unsaved_edits(cx) || other_window_drafts(cx)
@@ -456,20 +455,22 @@ impl RetentionPreview {
     }
 }
 
+#[cfg(test)]
 const UNEXPECTED_ANSWER: &str = "The check gave an unexpected answer";
 
 /// Reads the dry run's answer for `proposed`: a dry run of that very policy
 /// with every count, or the cause for the Failed line. A meeting or a
 /// person the check couldn't prove is listed by name, waiting for
 /// attention; it never fails the check.
-fn parse_retention_dry_run(
+fn parse_retention_dry_run_in(
+    locale: Locale,
     value: &Value,
     proposed: Retention,
 ) -> std::result::Result<RetentionPreview, String> {
     if value["dry_run"].as_bool() != Some(true)
         || value["policy"].as_str() != Some(proposed.cli_value().as_str())
     {
-        return Err(UNEXPECTED_ANSWER.to_owned());
+        return Err(i18n::t_in(locale, Key::FeedbackSettingsRetentionUnexpected).to_owned());
     }
     let count = |key: &str| value[key].as_u64();
     let (
@@ -490,7 +491,7 @@ fn parse_retention_dry_run(
         count("unreadable_people"),
     )
     else {
-        return Err(UNEXPECTED_ANSWER.to_owned());
+        return Err(i18n::t_in(locale, Key::FeedbackSettingsRetentionUnexpected).to_owned());
     };
     let _ = unreadable_people;
     let mut waiting = pending_retention_lines(value, false).collect::<Vec<_>>();
@@ -538,28 +539,30 @@ fn pending_retention_lines(
 /// The cause shown for a failed check, never a path or an ID: the CLI's own
 /// cause when it is a [`PreviewFailure`], else one for the error's code (the
 /// message itself is never shown).
-fn retention_check_cause(err: &CliError) -> &'static str {
+fn retention_check_cause_in(locale: Locale, err: &CliError) -> &'static str {
     // raw-text-allowed: read as a known PreviewFailure, never shown.
-    if let Some(failure) = PreviewFailure::from_text(err.message.trim()) {
-        return failure.text();
-    }
-    match err.code.as_str() {
-        "spawn" => "BroScribe's command-line tool didn't start",
-        "cancelled" => "The check was cancelled",
-        "bad_output" | "output_too_large" => UNEXPECTED_ANSWER,
-        // The runner's own I/O failures share the CLI's `io` code.
-        "io" | "exit" => "The check didn't finish",
-        code if code == broscribe_core::maintenance::ERROR_CODE => {
-            "BroScribe is in maintenance mode"
+    let failure = PreviewFailure::from_text(err.message.trim());
+    let key = match (failure, err.code.as_str()) {
+        (None, "spawn") => Key::FeedbackSettingsRetentionSpawn,
+        (None, "cancelled") => Key::FeedbackSettingsRetentionCanceled,
+        (None, "bad_output" | "output_too_large") => Key::FeedbackSettingsRetentionUnexpected,
+        (None, "io" | "exit") => Key::FeedbackSettingsRetentionInterrupted,
+        (None, broscribe_core::maintenance::ERROR_CODE) => {
+            Key::FeedbackSettingsRetentionMaintenance
         }
-        code => PreviewFailure::from_code(code, false).text(),
-    }
-}
-
-fn retention_check_failed(cause: &str) -> RetentionStatus {
-    RetentionStatus::Failed(format!(
-        "Couldn't check which recordings this deletes. {cause}. Nothing changed."
-    ))
+        (failure, code) => {
+            match failure.unwrap_or_else(|| PreviewFailure::from_code(code, false)) {
+                PreviewFailure::DataFolderUnreadable => Key::FeedbackSettingsRetentionData,
+                PreviewFailure::SettingsUnreadable => Key::FeedbackSettingsRetentionSettings,
+                PreviewFailure::LibraryMissing => Key::FeedbackSettingsRetentionMissing,
+                PreviewFailure::LibraryUnreadable => Key::FeedbackSettingsRetentionLibrary,
+                PreviewFailure::DamagedFile => Key::FeedbackSettingsRetentionDamaged,
+                PreviewFailure::LibraryBusy => Key::FeedbackSettingsRetentionBusy,
+                PreviewFailure::Failed => Key::FeedbackSettingsRetentionFailed,
+            }
+        }
+    };
+    i18n::t_in(locale, key)
 }
 
 /// The confirmation's words for what `preview` deletes (SET-01).
@@ -703,22 +706,27 @@ enum RetentionWrite {
 /// The line shown instead of a check while the saved settings or the
 /// recording agent name another library than the open one: what goes there
 /// is unknown here.
-fn retention_other_library_line(other: OtherLibrary) -> String {
+fn retention_other_library_line_in(locale: Locale, other: OtherLibrary) -> String {
     let (cause, fix) = match other {
         OtherLibrary::SwitchPending => (
-            "BroScribe opens the other library when it restarts",
-            "Restart BroScribe, then choose again",
+            Key::FeedbackSettingsRetentionSwitch,
+            Key::FeedbackSettingsRestart,
         ),
         OtherLibrary::LaunchEnv | OtherLibrary::LaunchFlag => (
-            "BroScribe opened a different library at startup",
-            "Restart BroScribe normally, then choose again",
+            Key::FeedbackSettingsRetentionLaunch,
+            Key::FeedbackSettingsRestartNormally,
         ),
         OtherLibrary::AgentElsewhere => (
-            "BroScribe Agent is running on another library",
-            "Restart BroScribe Agent, then choose again",
+            Key::FeedbackSettingsRetentionAgent,
+            Key::FeedbackSettingsRestartAgent,
         ),
     };
-    format!("Couldn't check which recordings this deletes. {cause}. Nothing changed. {fix}.")
+    let failed = i18n::fmt_in(
+        locale,
+        Key::FeedbackSettingsRetentionPreview,
+        &[("cause", i18n::t_in(locale, cause))],
+    );
+    failure_text(&failed, "", i18n::t_in(locale, fix))
 }
 
 /// Runs the retention safeguard shared by Settings and Setup's Storage step
@@ -799,7 +807,10 @@ fn start_retention_change<V: 'static>(
         return;
     }
     if let Some(other) = other_library {
-        guard(this).status = Some(RetentionStatus::Failed(retention_other_library_line(other)));
+        guard(this).status = Some(RetentionStatus::Failed(retention_other_library_line_in(
+            i18n::locale(cx),
+            other,
+        )));
         return;
     }
 
@@ -822,15 +833,22 @@ fn start_retention_change<V: 'static>(
             }
             guard(this).status = None;
             cx.notify();
+            let locale = i18n::locale(cx);
             let preview = outcome
                 .map_err(|err| {
                     // The code only: the message may name a path.
                     tracing::warn!(code = %err.code, "checking a retention policy failed");
-                    retention_check_cause(&err).to_owned()
+                    retention_check_cause_in(locale, &err).to_owned()
                 })
-                .and_then(|value| parse_retention_dry_run(&value, request.proposed));
+                .and_then(|value| parse_retention_dry_run_in(locale, &value, request.proposed));
             match preview {
-                Err(cause) => guard(this).status = Some(retention_check_failed(&cause)),
+                Err(cause) => {
+                    guard(this).status = Some(RetentionStatus::Failed(i18n::fmt_in(
+                        locale,
+                        Key::FeedbackSettingsRetentionPreview,
+                        &[("cause", &cause)],
+                    )))
+                }
                 Ok(preview) if preview.needs_no_confirmation() => {
                     guard(this).status = Some(RetentionStatus::Saving);
                     save_retention_change(
@@ -960,9 +978,11 @@ fn save_retention_change<V: 'static>(
                     state.update(cx, |s, cx| s.apply_saved_config(config, cx));
                     let guard = request.guard;
                     if guard(this).generation == generation {
-                        guard(this).status = Some(RetentionStatus::Failed(
-                            retention_other_library_line(OtherLibrary::AgentElsewhere),
-                        ));
+                        guard(this).status =
+                            Some(RetentionStatus::Failed(retention_other_library_line_in(
+                                i18n::locale(cx),
+                                OtherLibrary::AgentElsewhere,
+                            )));
                     }
                     cx.notify();
                 }
@@ -973,8 +993,8 @@ fn save_retention_change<V: 'static>(
                     let guard = request.guard;
                     if guard(this).generation == generation {
                         guard(this).status = Some(RetentionStatus::Failed(failure_text(
-                            "Couldn't save the retention choice.",
-                            &core_user_text(&e),
+                            i18n::t(Key::FeedbackSettingsRetentionSave, cx),
+                            &core_user_text_in(i18n::locale(cx), &e),
                             "",
                         )));
                     }
@@ -1181,16 +1201,25 @@ pub(crate) fn row() -> Div {
 
 pub(crate) use crate::model_catalog::{
     ModelRow, ModelsList, PullCancel, PullState, hotword_note, model_state_label,
-    parse_models_list, required_profile_models, spawn_pull, transcription_block, verify_failure,
+    parse_models_list, required_profile_models, spawn_pull, transcription_block,
 };
 #[cfg(test)]
 pub(crate) use crate::model_catalog::{
-    ProfileChoice, PullProgress, download_failure, parse_pull_line, run_pull,
+    ProfileChoice, PullProgress, download_failure, parse_pull_line, run_pull, verify_failure,
 };
 
 /// “Couldn't open that folder as a library. {Cause}.” (SET-64, WRT-08).
+fn library_open_failure_in(locale: Locale, cause: &str) -> String {
+    failure_text(
+        i18n::t_in(locale, Key::FeedbackSettingsLibraryOpen),
+        cause,
+        "",
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn library_open_failure(cause: &str) -> String {
-    failure_text("Couldn't open that folder as a library.", cause, "")
+    library_open_failure_in(Locale::EnUs, cause)
 }
 
 /// Only an empty folder or a recognizable library can be opened for writing.
@@ -1390,7 +1419,7 @@ impl LoginModel {
                 }
                 None => self.error = Some(LoginError::UnexpectedAnswer),
             },
-            Err(e) => self.error = Some(LoginError::Cli(e.user_text())),
+            Err(e) => self.error = Some(LoginError::Cli(e)),
         }
     }
 }
@@ -1917,7 +1946,7 @@ impl SettingsView {
                     let c = catalog.read(cx);
                     (
                         c.loading(),
-                        c.error().map(str::to_owned),
+                        c.error().map(|error| error.user_text_in(i18n::locale(cx))),
                         c.revision(),
                         c.list_matches_profile(&profile),
                         c.list().all_profile_models_installed(),
@@ -2217,7 +2246,7 @@ impl SettingsView {
     ) {
         self.saving.remove(control);
         if let Err(cause) = result {
-            let text = failure_text("Couldn't save the settings.", &cause, "");
+            let text = failure_text(i18n::t(Key::SettingsSaveFailed, cx), &cause, "");
             self.setting_notices
                 .insert(control, Notice { text, error: true });
             self.localized_notices
@@ -2700,7 +2729,7 @@ impl SettingsView {
                 tracing::error!(%error, "cannot open the setup assistant");
                 self.report_setting(
                     "setup",
-                    Err("Couldn't open the setup assistant.".into()),
+                    Err(i18n::t(Key::SettingsGeneralSetupOpenFailed, cx).into()),
                     cx,
                 );
                 self.localized_notices
@@ -2742,7 +2771,11 @@ impl SettingsView {
                             apps
                         })
                         .map_err(|e| {
-                            failure_text("Couldn’t check meeting apps.", &e.user_text(), "")
+                            failure_text(
+                                i18n::t(Key::FeedbackSettingsMeetingApps, cx),
+                                &e.user_text_in(i18n::locale(cx)),
+                                "",
+                            )
                         }),
                 );
                 cx.notify();
@@ -2804,7 +2837,7 @@ impl SettingsView {
                                 locale,
                                 crate::i18n::Key::SettingsRecordingMeetingPolicySaveFailed,
                             ),
-                            &e.user_text(),
+                            &e.user_text_in(i18n::locale(cx)),
                             "",
                         ),
                     )),
@@ -2840,7 +2873,7 @@ impl SettingsView {
                                 crate::i18n::locale(cx),
                                 crate::i18n::Key::SettingsRecordingOpenSystemSettingsFailed,
                             ),
-                            &core_user_text(&e),
+                            &core_user_text_in(i18n::locale(cx), &e),
                             "",
                         )),
                         cx,
@@ -2857,6 +2890,7 @@ impl SettingsView {
         let generation = self.permission_generation;
         let state = self.state.read(cx);
         let measured = state.config().audio_checks.last().cloned();
+        let locale = i18n::locale(cx);
         let data = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
             let opener = NativePlatform::system_settings();
@@ -2864,7 +2898,7 @@ impl SettingsView {
                 || opener.supports(SettingsPane::SystemAudio)
             {
                 let (call, timeout) = setup::permission_call(None);
-                setup::helper_call(&data, call, timeout)
+                setup::helper_call_in(locale, &data, call, timeout)
             } else {
                 Ok(Value::Null)
             };
@@ -2975,14 +3009,13 @@ impl SettingsView {
             cx.notify();
         }
         let reader = Arc::clone(&self.about_reader);
-        let task = cx
-            .background_executor()
-            .spawn(async move { reader.read().map_err(|e| core_user_text(&e)) });
+        let task = cx.background_executor().spawn(async move { reader.read() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.about_generation == generation {
-                    this.about_facts = Some(result);
+                    this.about_facts =
+                        Some(result.map_err(|e| core_user_text_in(i18n::locale(cx), &e)));
                     cx.notify();
                 }
             });
@@ -3187,7 +3220,11 @@ impl SettingsView {
             || self.speaker_grouping_has_unresolved_failure()
             || other_window_drafts(cx)
         {
-            self.report_setting("library", Err(EXIT_DRAFTS.into()), cx);
+            self.report_setting(
+                "library",
+                Err(i18n::t(Key::FeedbackSettingsExitDrafts, cx).into()),
+                cx,
+            );
             return;
         }
         self.library_switch = LibrarySwitch::Opening;
@@ -3216,7 +3253,10 @@ impl SettingsView {
                     tracing::warn!(code = e.code(), "opening the chosen library");
                     this.report_setting(
                         "library",
-                        Err(library_open_failure(&core_user_text(&e))),
+                        Err(library_open_failure_in(
+                            i18n::locale(cx),
+                            &core_user_text_in(i18n::locale(cx), &e),
+                        )),
                         cx,
                     )
                 }
@@ -3397,8 +3437,8 @@ impl SettingsView {
                     Err(e) => {
                         this.mics.devices = None;
                         this.mics.error = Some(failure_text(
-                            "Couldn't list the microphones.",
-                            &e.user_text(),
+                            i18n::t(Key::FeedbackSettingsListMics, cx),
+                            &e.user_text_in(i18n::locale(cx)),
                             "",
                         ));
                     }
@@ -3452,7 +3492,7 @@ impl SettingsView {
                             locale,
                             crate::i18n::Key::SettingsRecordingMicChangeFailed,
                         ),
-                        &e.user_text(),
+                        &e.user_text_in(i18n::locale(cx)),
                         "",
                     )),
                 });
@@ -3764,7 +3804,7 @@ impl SettingsView {
                                     locale,
                                     crate::i18n::Key::SettingsSummariesInstructionsSaveFailed,
                                 ),
-                                &e.user_text(),
+                                &e.user_text_in(i18n::locale(cx)),
                                 crate::i18n::t_in(
                                     locale,
                                     crate::i18n::Key::SettingsSummariesInstructionsTextKept,
@@ -3936,9 +3976,7 @@ impl SettingsView {
                             } else {
                                 StatusKind::Failed
                             },
-                            format!(
-                                "Download stopped at {name}. Models already downloaded are kept."
-                            ),
+                            i18n::fmt(Key::FeedbackSettingsDownloadStopped, &[("name", &name)], cx),
                         ));
                         cx.notify();
                     }
@@ -4118,7 +4156,7 @@ impl SettingsView {
                         this.models.batch_status = Some((
                             fp,
                             StatusKind::Info,
-                            "Download cancelled. Models already downloaded are kept.".into(),
+                            i18n::t(Key::FeedbackSettingsDownloadCanceled, cx).into(),
                         ));
                         cx.notify();
                     });
@@ -4327,8 +4365,8 @@ impl SettingsView {
                     Err(e) => {
                         tracing::warn!(code = e.code(), "reading the enrollment recordings");
                         this.enrollment.error = Some(failure_text(
-                            "Couldn't check for your voice reading.",
-                            &core_user_text(&e),
+                            i18n::t(Key::FeedbackSettingsReadingCheck, cx),
+                            &core_user_text_in(i18n::locale(cx), &e),
                             "",
                         ))
                     }
@@ -4380,7 +4418,7 @@ impl SettingsView {
                     if this.enrollment.files == files && !this.enrollment.deleting {
                         this.delete_enrollment(cx);
                     } else {
-                        let text = "The kept voice readings changed. Review them before deleting.";
+                        let text = i18n::t(Key::FeedbackSettingsReadingChanged, cx);
                         this.report_setting("enrollment", Err(text.into()), cx);
                     }
                 });
@@ -4412,8 +4450,8 @@ impl SettingsView {
                         Ok(format!("{deleted} BroScribe still recognises your voice."))
                     }
                     Err(e) => Err(failure_text(
-                        "Couldn't delete your voice reading.",
-                        &e.user_text(),
+                        i18n::t(Key::FeedbackSettingsReadingDelete, cx),
+                        &e.user_text_in(i18n::locale(cx)),
                         "",
                     )),
                 };
@@ -6241,12 +6279,13 @@ mod tests {
             let catalog = this.state.read(cx).model_catalog().clone();
             catalog.update(cx, |c, cx| {
                 c.set_error_for_tests("Synthetic cause.".into(), cx);
-                *c.doctor_mut_for_tests() = Some(Err("Synthetic cause.".into()));
+                *c.doctor_mut_for_tests() =
+                    Some(Err(CliError::answered("synthetic", "Synthetic cause.")));
                 c.pulls_mut_for_tests().insert(
                     "synthetic-asr".into(),
-                    PullState::Failed(download_failure(
+                    PullState::Failed(crate::model_catalog::DownloadFailure::new(
                         "Synthetic speech model",
-                        &CliError::answered("io", "/synthetic/private/partial: disk full"),
+                        CliError::answered("io", "/synthetic/private/partial: disk full"),
                     )),
                 );
             });
@@ -6303,6 +6342,28 @@ mod tests {
         ] {
             assert_eq!(node(&failed, id), (Role::Alert, text), "{id}");
         }
+
+        for locale in [crate::i18n::Locale::PtBr, crate::i18n::Locale::FrFr] {
+            let translated = named(cx, &|_, cx| {
+                crate::i18n::apply_locale(locale, cx);
+            });
+            for id in ["settings-models-error", "settings-models-verified"] {
+                let (role, words) = node(&translated, id);
+                assert_eq!(role, Role::Alert);
+                assert!(
+                    words.ends_with(crate::i18n::t_in(locale, Key::FeedbackCauseRefusal)),
+                    "{words}"
+                );
+            }
+            let (_, download) = node(&translated, "model-asr-synthetic-asr-pull-result");
+            assert!(download.contains("Synthetic speech model"));
+            assert!(
+                download.ends_with(crate::i18n::t_in(locale, Key::FeedbackModelConnection)),
+                "{download}"
+            );
+            assert!(!download.contains("/synthetic"));
+        }
+        cx.update(|cx| crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx));
 
         // Successes are statuses with their words.
         let done = named(cx, &|this, cx| {
@@ -9901,7 +9962,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             .unwrap()
         };
         assert_eq!(
-            parse_retention_dry_run(&full("processed"), PROCESSED),
+            parse_retention_dry_run_in(Locale::EnUs, &full("processed"), PROCESSED),
             Ok(RetentionPreview {
                 recordings: 2,
                 recordings_kept: 0,
@@ -9916,12 +9977,13 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let unexpected = Err(UNEXPECTED_ANSWER.to_owned());
         // An answer about another policy proves nothing about this one.
         assert_eq!(
-            parse_retention_dry_run(&full("keep"), PROCESSED),
+            parse_retention_dry_run_in(Locale::EnUs, &full("keep"), PROCESSED),
             unexpected
         );
         // Neither does the legacy `deleted` list, a real run or a missing count.
         assert_eq!(
-            parse_retention_dry_run(
+            parse_retention_dry_run_in(
+                Locale::EnUs,
                 &serde_json::json!({"dry_run": true, "policy": "processed", "deleted": []}),
                 PROCESSED
             ),
@@ -9929,7 +9991,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
         let mut not_dry = full("processed");
         not_dry["dry_run"] = false.into();
-        assert_eq!(parse_retention_dry_run(&not_dry, PROCESSED), unexpected);
+        assert_eq!(
+            parse_retention_dry_run_in(Locale::EnUs, &not_dry, PROCESSED),
+            unexpected
+        );
         for key in [
             "recordings",
             "bytes",
@@ -9942,7 +10007,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let mut partial = full("processed");
             partial.as_object_mut().unwrap().remove(key);
             assert_eq!(
-                parse_retention_dry_run(&partial, PROCESSED),
+                parse_retention_dry_run_in(Locale::EnUs, &partial, PROCESSED),
                 unexpected,
                 "{key}"
             );
@@ -9957,7 +10022,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             "advice": broscribe_core::cleanup::ADVICE,
         }]);
         pending["unreadable"] = 1.into();
-        let parsed = parse_retention_dry_run(&pending, PROCESSED).unwrap();
+        let parsed = parse_retention_dry_run_in(Locale::EnUs, &pending, PROCESSED).unwrap();
         assert_eq!(parsed.recordings, 2);
         assert_eq!(
             parsed.waiting,
@@ -9975,38 +10040,68 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     }
 
     #[test]
+    fn retention_translates_wire_causes_without_echoing_unknown_text() {
+        let wire = PreviewFailure::LibraryUnreadable.text();
+        let error = CliError::answered("io", wire);
+        let unsafe_error = CliError::new("io", "/synthetic/private");
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            assert_eq!(
+                retention_check_cause_in(locale, &error),
+                i18n::t_in(locale, Key::FeedbackSettingsRetentionLibrary)
+            );
+            assert_ne!(retention_check_cause_in(locale, &error), wire);
+            assert_eq!(
+                retention_check_cause_in(locale, &unsafe_error),
+                i18n::t_in(locale, Key::FeedbackSettingsRetentionInterrupted)
+            );
+        }
+    }
+
+    #[test]
     fn retention_check_causes_are_path_free() {
         let err = |code: &str, message: &str| CliError::new(code, message);
         assert_eq!(
-            retention_check_cause(&err("io", "Library folder is unreadable")),
+            retention_check_cause_in(Locale::EnUs, &err("io", "Library folder is unreadable")),
             "Library folder is unreadable"
         );
         assert_eq!(
-            retention_check_cause(&err(
-                "schema",
-                "/synthetic/library/people/p-c3c3c3/voiceprints.json: expected value"
-            )),
+            retention_check_cause_in(
+                Locale::EnUs,
+                &err(
+                    "schema",
+                    "/synthetic/library/people/p-c3c3c3/voiceprints.json: expected value"
+                )
+            ),
             "A file in the library folder is damaged"
         );
         assert_eq!(
-            retention_check_cause(&err("spawn", "/synthetic/bin/broscribe: not found")),
+            retention_check_cause_in(
+                Locale::EnUs,
+                &err("spawn", "/synthetic/bin/broscribe: not found")
+            ),
             "BroScribe's command-line tool didn't start"
         );
         assert_eq!(
-            retention_check_cause(&err("io", "waiting for the CLI: /synthetic: gone")),
+            retention_check_cause_in(
+                Locale::EnUs,
+                &err("io", "waiting for the CLI: /synthetic: gone")
+            ),
             "The check didn't finish"
         );
         assert_eq!(
-            retention_check_cause(&err("maintenance", "maintenance is enabled")),
+            retention_check_cause_in(Locale::EnUs, &err("maintenance", "maintenance is enabled")),
             "BroScribe is in maintenance mode"
         );
         assert_eq!(
-            retention_check_cause(&err("bad_output", "the CLI printed no JSON")),
+            retention_check_cause_in(Locale::EnUs, &err("bad_output", "the CLI printed no JSON")),
             UNEXPECTED_ANSWER
         );
         // A failure before the check ran, as the CLI words it.
         assert_eq!(
-            retention_check_cause(&err("io", "BroScribe's data folder is unreadable")),
+            retention_check_cause_in(
+                Locale::EnUs,
+                &err("io", "BroScribe's data folder is unreadable")
+            ),
             "BroScribe's data folder is unreadable"
         );
     }

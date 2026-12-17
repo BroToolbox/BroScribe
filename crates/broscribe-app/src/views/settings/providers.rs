@@ -148,9 +148,9 @@ enum SummaryVerb {
 
 fn classify_summary_verb(verb: &str) -> SummaryVerb {
     match verb {
-        "enable" => SummaryVerb::Enable,
+        VERB_ENABLE => SummaryVerb::Enable,
         "disable" => SummaryVerb::Disable,
-        "set-key" => SummaryVerb::SetKey,
+        VERB_SET_KEY => SummaryVerb::SetKey,
         "delete-key" => SummaryVerb::DeleteKey,
         _ => SummaryVerb::Other,
     }
@@ -162,29 +162,26 @@ fn strip_inference_returned<'a>(cause: &'a str, id: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix(" returned "))
 }
 
-enum RawInferenceCause {
-    Returned(String),
-    Unusable,
+/// Only BroScribe's known verdicts may become UI copy. Provider text can
+/// contain paths, service responses or credentials, even after "returned".
+fn test_verdict_in(locale: Locale, detail: &str) -> &'static str {
+    let key = match detail {
+        "a vector of 0 values" => Key::FeedbackSettingsProviderEmptyVector,
+        detail if detail.starts_with("an unusable reply (") => {
+            Key::FeedbackSettingsProviderInvalidReply
+        }
+        _ => return i18n::t_in(locale, Key::SettingsProvidersTestUnusable),
+    };
+    i18n::t_in(locale, key)
 }
 
-fn classify_inference_error(
-    e: &crate::jobs::CliError,
-    id: &str,
-) -> std::result::Result<RawInferenceCause, String> {
-    if e.code != "inference" {
-        return Err(e.user_text());
-    }
-    // raw-text-allowed: only the CLI's own verdict below is shown, BroScribe's words (SET-63).
-    let answered: &str = &e.message;
-    let message = answered
-        .strip_prefix("inference error: ")
-        .unwrap_or(answered);
-    match message.strip_prefix(id) {
-        Some(rest) if rest.starts_with(" returned ") => {
-            Ok(RawInferenceCause::Returned(message.to_owned()))
-        }
-        _ => Ok(RawInferenceCause::Unusable),
-    }
+const INFERENCE_ERROR: &str = "inference";
+
+fn inference_detail<'a>(e: &'a crate::jobs::CliError, id: &str) -> Option<&'a str> {
+    // raw-text-allowed: match the CLI verdict, never display the wire text.
+    let message = e.message.as_str();
+    let answered = message.strip_prefix("inference error: ").unwrap_or(message);
+    strip_inference_returned(answered, id)
 }
 
 const VERB_ENABLE: &str = "enable";
@@ -220,8 +217,8 @@ impl ProviderScope {
     fn includes(self, row: &ProviderRow) -> bool {
         match self {
             Self::All => true,
-            Self::Llm => row.purpose.as_deref() == Some("llm"),
-            Self::Search => row.purpose.as_deref() == Some("text_embedding"),
+            Self::Llm => is_llm_provider(row),
+            Self::Search => is_search_provider(row),
         }
     }
 }
@@ -423,10 +420,10 @@ impl ProviderOp {
 
     fn verb(self) -> &'static str {
         match self {
-            Self::Enable => "enable",
+            Self::Enable => VERB_ENABLE,
             Self::Disable => "disable",
             Self::Test => "test",
-            Self::SetKey => "set-key",
+            Self::SetKey => VERB_SET_KEY,
             Self::DeleteKey => "delete-key",
         }
     }
@@ -932,11 +929,12 @@ impl ProvidersView {
             cx,
         );
         cx.spawn(async move |this, cx| {
+            let result = task.await;
             let locale = cx.update(|cx| i18n::locale(cx));
-            let parsed = match task.await {
+            let parsed = match result {
                 Ok(val) => parse_model_list(&val)
                     .map_err(|_| i18n::t_in(locale, Key::CommonCommandUnexpectedAnswer).to_owned()),
-                Err(e) => Err(e.user_text()),
+                Err(e) => Err(e.user_text_in(locale)),
             };
             let _ = this.update(cx, |this, cx| {
                 if this.models_generation != generation {
@@ -1077,7 +1075,7 @@ impl ProvidersView {
                             .map_err(|e| {
                                 failure_text(
                                     i18n::t_in(locale, Key::SettingsProvidersModelSaveFailed),
-                                    &e.user_text(),
+                                    &e.user_text_in(locale),
                                     "",
                                 )
                             }),
@@ -1235,7 +1233,7 @@ impl ProvidersView {
                         Err(e) => {
                             let msg = failure_text(
                                 i18n::t_in(locale, Key::SettingsProvidersModelSaveFailed),
-                                &e.user_text(),
+                                &e.user_text_in(locale),
                                 "",
                             );
                             if let Some(draft) = &mut this.other_model
@@ -1309,7 +1307,7 @@ impl ProvidersView {
                     .map_err(|e| {
                         failure_text(
                             i18n::t_in(locale, Key::SettingsProvidersPreferSaveFailed),
-                            &e.user_text(),
+                            &e.user_text_in(locale),
                             "",
                         )
                     });
@@ -1827,7 +1825,7 @@ impl ProvidersView {
                         .map_err(|e| {
                             failure_text(
                                 i18n::t_in(locale, Key::SettingsProvidersSetupSaveFailed),
-                                &e.user_text(),
+                                &e.user_text_in(locale),
                                 "",
                             )
                         }),
@@ -1870,7 +1868,7 @@ impl ProvidersView {
                         this.rows = parse_providers(&v);
                         this.error = None;
                     }
-                    Err(e) => this.error = Some(e.user_text()),
+                    Err(e) => this.error = Some(e.user_text_in(i18n::locale(cx))),
                 }
                 this.reconcile_other_draft(cx);
                 this.ensure_default_models_loaded(cx);
@@ -2057,7 +2055,7 @@ impl ProvidersView {
                     Err(e) if op == ProviderOp::Test => {
                         Err(tested.failure(locale, &test_failure_cause(locale, &e, &id)))
                     }
-                    Err(e) => Err(failure_text(op.failed(locale), &e.user_text(), "")),
+                    Err(e) => Err(failure_text(op.failed(locale), &e.user_text_in(locale), "")),
                 };
                 if op == ProviderOp::Disable && text.is_ok() {
                     // The Test button goes with the provider: so does its
@@ -2263,7 +2261,7 @@ pub(crate) fn parse_providers(v: &Value) -> Vec<ProviderRow> {
 /// `providers <verb> <id>`; enabling states the human's acceptance.
 fn provider_args(verb: &str, id: &str) -> Vec<OsString> {
     let mut a = args(["providers", verb, id]);
-    if verb == "enable" {
+    if verb == VERB_ENABLE {
         a.push("--accept".into());
     }
     a
@@ -2299,22 +2297,11 @@ struct Tested<'a> {
 }
 
 impl Tested<'_> {
-    /// “Couldn't use <provider>. {Cause}.”: a failed provider test. The
-    /// CLI's “<id> returned <what>” reads “It returned <what>”, so the
-    /// provider is named once; a cause that starts with an identifier (the
-    /// id, a path, a model) keeps its case.
+    /// A failed provider test, with a privacy-safe cause.
     fn failure(&self, locale: Locale, cause: &str) -> String {
         let cause = cause.trim();
-        let cause = match strip_inference_returned(cause, self.id) {
-            Some(what) => i18n::fmt_in(
-                locale,
-                Key::SettingsProvidersTestUnusableDetail,
-                &[("detail", what)],
-            ),
-            None => cause.to_owned(),
-        };
-        let keep_case = first_word(&cause) == self.id;
-        match sentence(&cause, keep_case) {
+        let keep_case = first_word(cause) == self.id;
+        match sentence(cause, keep_case) {
             Some(cause) => i18n::fmt_in(
                 locale,
                 Key::SettingsProvidersCannotUseCause,
@@ -2329,21 +2316,16 @@ impl Tested<'_> {
     }
 }
 
-/// Why a refused `providers test` failed, in words (WRT-04). The CLI's own
-/// verdict on the reply (`inference`, "inference error: <id> returned
-/// <what>", written by BroScribe and holding no path) is kept so the row
-/// says what came back; any other model or provider failure is a fixed
-/// sentence, and every other refusal [`CliError::user_text`]'s words.
-///
-/// [`CliError::user_text`]: crate::jobs::CliError::user_text
+/// Inference errors may contain arbitrary text from a service. Translate
+/// the recognized verdict, otherwise give a fixed, path-free explanation.
 fn test_failure_cause(locale: Locale, e: &crate::jobs::CliError, id: &str) -> String {
-    match classify_inference_error(e, id) {
-        Ok(RawInferenceCause::Returned(message)) => message,
-        Ok(RawInferenceCause::Unusable) => {
-            i18n::t_in(locale, Key::SettingsProvidersTestUnusable).to_owned()
-        }
-        Err(user_text) => user_text,
+    if e.code != INFERENCE_ERROR {
+        return e.user_text_in(locale);
     }
+    inference_detail(e, id)
+        .map(|detail| test_verdict_in(locale, detail))
+        .unwrap_or_else(|| i18n::t_in(locale, Key::SettingsProvidersTestUnusable))
+        .to_owned()
 }
 
 /// The outcome of `providers <verb>` for the provider `tested`. A passed
@@ -2388,7 +2370,15 @@ fn provider_summary(
             ),
             None => i18n::t_in(locale, Key::SettingsProvidersTestPassed).into(),
         }),
-        Some(false) => Err(tested.failure(locale, &extract_test_failure(v))),
+        Some(false) => {
+            let detail = extract_test_failure(v);
+            let cause = if detail.is_empty() {
+                ""
+            } else {
+                test_verdict_in(locale, &detail)
+            };
+            Err(tested.failure(locale, cause))
+        }
         None => Ok(i18n::t_in(locale, Key::SettingsProvidersTestFinished).into()),
     }
 }
@@ -3810,6 +3800,32 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn test_rejections_translate_the_verdict_without_returning_service_details() {
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let raw = "an unusable reply (/synthetic/private/service)";
+            let error =
+                crate::jobs::CliError::answered("inference", format!("{AGENT} returned {raw}"));
+            let verdict = test_failure_cause(locale, &error, AGENT);
+            assert_eq!(
+                verdict,
+                i18n::t_in(locale, Key::FeedbackSettingsProviderInvalidReply)
+            );
+            assert!(!verdict.contains("private"));
+            let tested = Tested {
+                id: AGENT,
+                name: "Synthetic Agent",
+            };
+            let result = provider_summary(
+                locale,
+                "test",
+                &tested,
+                &serde_json::json!({"ok": false, "detail": raw}),
+            );
+            assert_eq!(result, Err(tested.failure(locale, &verdict)));
+        }
+    }
+
     /// SET-63: a failed test is an error, read as “Couldn't use <provider>.
     /// {Cause}.”, the provider named once and an identifier never
     /// capitalised; a pass names a model only when the reply names the one
@@ -3839,8 +3855,10 @@ pub(crate) mod tests {
         );
         // An `ok: false` answer is still a failure.
         assert_eq!(
-            summary(serde_json::json!({"ok": false, "detail": "an unusable reply (synthetic)"})),
-            Err("Couldn't use Synthetic Agent. An unusable reply (synthetic).".to_owned())
+            summary(
+                serde_json::json!({"ok": false, "detail": "an unusable reply (actions[1]: empty text)"})
+            ),
+            Err("Couldn't use Synthetic Agent. It returned an unusable reply.".to_owned())
         );
         assert_eq!(
             summary(serde_json::json!({"ok": false})),
@@ -3859,10 +3877,10 @@ pub(crate) mod tests {
                 Locale::EnUs,
                 &cause(
                     "inference",
-                    &format!("inference error: {AGENT} returned an unusable reply (synthetic)")
+                    &format!("inference error: {AGENT} returned an unusable reply (actions[1]: empty text)")
                 )
             ),
-            "Couldn't use Synthetic Agent. It returned an unusable reply (synthetic)."
+            "Couldn't use Synthetic Agent. It returned an unusable reply."
         );
         // Any other model failure is a fixed sentence: its words (a binary,
         // a status, a path) never reach the row.
@@ -3982,7 +4000,7 @@ pub(crate) mod tests {
         std::fs::write(
             &error,
             serde_json::json!({"error": {"code": "inference", "message": format!(
-                "inference error: {AGENT} returned an unusable reply (synthetic)"
+                "inference error: {AGENT} returned an unusable reply (actions[1]: empty text)"
             )}})
             .to_string(),
         )
@@ -3996,7 +4014,7 @@ pub(crate) mod tests {
             node(&failed, &result_id),
             (
                 Role::Alert,
-                "Couldn't use Synthetic Agent. It returned an unusable reply (synthetic)."
+                "Couldn't use Synthetic Agent. It returned an unusable reply."
             )
         );
 

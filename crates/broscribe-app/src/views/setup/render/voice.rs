@@ -57,12 +57,12 @@ impl SetupAssistant {
                 return row()
                     .child(muted(
                         "setup-helper-stopped",
-                        "BroScribe Agent isn't running.",
+                        i18n::t(Key::AgentStatusStopped, cx),
                         cx,
                     ))
                     .child(kit::focus_target(
                         Button::new("setup-start-helper")
-                            .label("Start BroScribe Agent")
+                            .label(i18n::t(Key::AgentRecoveryStart, cx))
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.start_helper(cx)),
                             ),
@@ -103,7 +103,7 @@ impl SetupAssistant {
             .into_any_element(),
             Some(Err(e)) => crate::ui::kit::retry_line(
                 "setup-mic-error",
-                failure_text("Couldn't list the microphones.", &sentence(e), ""),
+                failure_text(i18n::t(Key::FeedbackSettingsListMics, cx), &sentence(e), ""),
                 cx,
                 |this, _, cx| this.retry_device_list(cx),
             )
@@ -206,7 +206,7 @@ impl SetupAssistant {
             label: if self.voice_saved == Some(true) || self.voice_has_result() {
                 "Record your voice again"
             } else {
-                "Start reading"
+                i18n::t(Key::FeedbackAgentStartReading, cx)
             },
             disabled,
             run: Self::start_reading,
@@ -332,7 +332,7 @@ impl SetupAssistant {
             Some(Err(e)) => {
                 el = el.child(crate::ui::kit::retry_line(
                     "passage-state",
-                    failure_text("Couldn't load the passage.", &sentence(e), ""),
+                    failure_text(i18n::t(Key::FeedbackAgentLoadPassage, cx), &sentence(e), ""),
                     cx,
                     |this, _, cx| this.load_passage(cx),
                 ))
@@ -501,7 +501,10 @@ impl SetupAssistant {
         if let Some(feedback) = &self.reading_feedback
             && matches!(stage, VoiceStage::Start | VoiceStage::Phrase)
         {
-            for (i, (error, line)) in reading_feedback_lines(feedback).into_iter().enumerate() {
+            for (i, (error, line)) in reading_feedback_lines(i18n::locale(cx), feedback)
+                .into_iter()
+                .enumerate()
+            {
                 el = el.child(if error {
                     error_line(("voice-feedback", i), line, cx)
                 } else {
@@ -610,7 +613,7 @@ impl SetupAssistant {
             Some(VoiceOutcome::Failed(e)) => {
                 el = el.child(error_line(
                     "voice-outcome",
-                    failure_text("Couldn't save your voice.", &sentence(e), ""),
+                    failure_text(i18n::t(Key::FeedbackAgentSaveVoice, cx), &sentence(e), ""),
                     cx,
                 ));
             }
@@ -797,7 +800,7 @@ impl SetupAssistant {
             TryState::Done(Err(e)) => {
                 el = el.child(kit::retry_line(
                     "try-result",
-                    try_failure(&sentence(e)),
+                    try_failure_in(i18n::locale(cx), &sentence(e)),
                     cx,
                     |this, _, cx| this.start_try_recording(cx),
                 ));

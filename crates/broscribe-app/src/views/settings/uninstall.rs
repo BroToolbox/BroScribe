@@ -168,7 +168,7 @@ impl SettingsView {
             }
             let drafts = super::exit_drafts_pending(cx);
             if drafts && (preview || quit) {
-                body = body.child(text_line("uninstall-drafts", Role::Alert, super::EXIT_DRAFTS));
+                body = body.child(text_line("uninstall-drafts", Role::Alert, i18n::t(Key::FeedbackSettingsExitDrafts, cx)));
             }
             let parent_focus = entity.read(cx).uninstall_focus.clone();
             let dismiss = Button::new("uninstall-dismiss")
@@ -262,10 +262,13 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             flush.await;
             let Ok(task) = this.update(cx, |this, cx| {
+                let locale = i18n::locale(cx);
                 let state = this.state.read(cx);
                 if let Some(token) = confirmation {
                     if this.has_unsaved_edits(cx) || super::other_window_drafts(cx) {
-                        return Task::ready(Err(super::EXIT_DRAFTS.into()));
+                        return Task::ready(Err(
+                            i18n::t(Key::FeedbackSettingsExitDrafts, cx).into()
+                        ));
                     }
                     let task =
                         state
@@ -288,18 +291,18 @@ impl SettingsView {
                             })
                             .map_err(|error| {
                                 failure_text(
-                                    "Couldn't schedule uninstall.",
-                                    &core_user_text(&error),
-                                    "Try again.",
+                                    i18n::t_in(locale, Key::FeedbackSettingsScheduleUninstall),
+                                    &core_user_text_in(locale, &error),
+                                    i18n::t_in(locale, Key::PeopleStateRetry),
                                 )
                             })
                     })
                 } else {
                     let task = state.run_cli(args, ChildKind::Command, cx);
                     cx.background_executor().spawn(async move {
-                        let value = task.await.map_err(|e| e.user_text())?;
+                        let value = task.await.map_err(|e| e.user_text_in(locale))?;
                         serde_json::from_value::<Report>(value).map_err(|_| {
-                            "BroScribe returned an unreadable uninstall report.".to_owned()
+                            i18n::t_in(locale, Key::FeedbackSettingsUninstallReport).to_owned()
                         })
                     })
                 }

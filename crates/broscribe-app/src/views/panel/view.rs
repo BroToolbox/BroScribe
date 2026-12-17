@@ -1179,11 +1179,11 @@ impl RecordingPanel {
                                 &error,
                                 crate::ui::setup_window::capture_active(cx),
                             );
-                            let words = refusal.words.clone();
+                            let words = refusal.words_in(i18n::locale(cx));
                             this.start_refusal = Some(refusal);
                             ControlStatus::Failed(words)
                         } else {
-                            ControlStatus::Failed(control_error(&error))
+                            ControlStatus::Failed(control_error_in(i18n::locale(cx), &error))
                         }
                     }
                 };
@@ -1461,7 +1461,7 @@ impl RecordingPanel {
             window,
             cx,
             move |this, value, current, window, cx| {
-                let status = participant_outcome(&value, &label);
+                let status = participant_outcome_in(i18n::locale(cx), &value, &label);
                 if current
                     && this.attendance_is_current(&target, cx)
                     && value["status"] != "partial"
@@ -1532,7 +1532,7 @@ impl RecordingPanel {
                 if current && this.attendance_is_current(&target, cx) {
                     this.confirmed.remove(&id);
                 }
-                participant_outcome(&value, &label)
+                participant_outcome_in(i18n::locale(cx), &value, &label)
             },
         );
     }
@@ -1930,7 +1930,9 @@ impl RecordingPanel {
             self.controls.insert(
                 ControlKey::new(Control::ResolveJournal, Some(&session)),
                 ControlState {
-                    status: ControlStatus::Failed("BroScribe Agent is using a different library. Open that library to resolve this recording.".into()),
+                    status: ControlStatus::Failed(
+                        i18n::t(Key::FeedbackAgentOtherLibrary, cx).into(),
+                    ),
                     generation: self.generation,
                 },
             );
@@ -2478,8 +2480,11 @@ impl RecordingPanel {
         }) {
             self.live_batch.clear();
             if self.model(cx).active_session() == Some(shown.session_id.as_str()) {
-                self.set_live_status(&shown.session_id, &shown.turn_id,
-                    ControlStatus::Failed("A suggested line changed. Check the remaining suggestions before accepting them.".into()));
+                self.set_live_status(
+                    &shown.session_id,
+                    &shown.turn_id,
+                    ControlStatus::Failed(i18n::t(Key::FeedbackAgentSuggestionChanged, cx).into()),
+                );
                 cx.notify();
             }
             return;
@@ -2522,7 +2527,7 @@ impl RecordingPanel {
             move |this, value, current, _, cx| {
                 let Ok(outcome) = serde_json::from_value::<LiveAttributeOutcome>(value) else {
                     return ControlStatus::Failed(
-                        "BroScribe Agent answered in an unexpected form.".into(),
+                        i18n::t(Key::FeedbackAgentInvalidReply, cx).into(),
                     );
                 };
                 if current && this.library_link_is_current(Some(library_revision), cx) {
@@ -2642,7 +2647,7 @@ impl RecordingPanel {
             self.set_live_status(
                 &shown.session_id,
                 &shown.turn_id,
-                ControlStatus::Failed(LIVE_ROW_GONE.into()),
+                ControlStatus::Failed(i18n::t(Key::FeedbackAgentLineGone, cx).into()),
             );
             cx.notify();
         }
@@ -2841,19 +2846,19 @@ impl RecordingPanel {
     /// rows gone from the preview are dropped, except the latest one.
     fn sync_live_statuses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model(cx);
-        let closed =
-            self.live_naming.as_ref().and_then(|naming| {
-                let current = model.turn(&naming.shown.turn_id);
-                current.is_none_or(|turn| ShownTurn::of(turn) != naming.shown).then(|| {
-                let text = if current.is_none() {
-                    LIVE_ROW_GONE
-                } else {
-                    "This line changed while you were choosing; nothing was saved. Check it \
-                     and choose again."
-                };
-                (naming.shown.clone(), text)
-            })
-            });
+        let closed = self.live_naming.as_ref().and_then(|naming| {
+            let current = model.turn(&naming.shown.turn_id);
+            current
+                .is_none_or(|turn| ShownTurn::of(turn) != naming.shown)
+                .then(|| {
+                    let key = if current.is_none() {
+                        Key::FeedbackAgentLineGone
+                    } else {
+                        Key::FeedbackAgentLineChanged
+                    };
+                    (naming.shown.clone(), i18n::t(key, cx))
+                })
+        });
         let latest = self.live_status_turn.clone();
         let before = self.controls.len();
         self.controls.retain(|key, state| {
@@ -3139,7 +3144,7 @@ impl RecordingPanel {
             move |this, value, current, _, cx| {
                 let Ok(status) = serde_json::from_value::<AutoStopStatus>(value) else {
                     return ControlStatus::Failed(
-                        "BroScribe Agent answered in an unexpected form.".into(),
+                        i18n::t(Key::FeedbackAgentInvalidReply, cx).into(),
                     );
                 };
                 if current {
@@ -3364,8 +3369,3 @@ fn live_publication(
         learned,
     }
 }
-
-/// A live picker whose row left the preview (the agent keeps only its
-/// latest turns).
-const LIVE_ROW_GONE: &str = "This line left the live preview while you were choosing (only the \
-     latest lines are kept); nothing was saved.";

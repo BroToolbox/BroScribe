@@ -10,6 +10,8 @@ use crate::{Error, MeetingId, Result, WriteTx};
 
 pub const PROVIDER_APPROVAL_CHANGED: &str =
     "Provider approval changed. Review the provider before running again.";
+pub const TEMPLATE_PROVIDER_CHANGED: &str =
+    "template provider consent or destination changed; start a new request";
 pub const SEARCH_APPROVAL_CHANGED: &str =
     "Search approval changed. Review Search settings and try again.";
 

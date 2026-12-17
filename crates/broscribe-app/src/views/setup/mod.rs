@@ -116,10 +116,11 @@ use super::settings::{
     update_config,
 };
 use crate::daemon::DaemonEvent;
+use crate::i18n::{self, Key, Locale};
 use crate::jobs::activity::{ActivityProvider, DownloadActivity, download_item};
 use crate::jobs::{
-    ChildKind, ChildrenStopping, CliError, CliRunner, core_user_text, failure_text, io_user_text,
-    sentence, unsendable_path,
+    ChildKind, ChildrenStopping, CliError, CliRunner, core_user_text_in, failure_text,
+    io_user_text_in, sentence, unsendable_path,
 };
 use crate::launch::{AgentRecovery, AgentStartStatus};
 use crate::model_catalog::AsrTestState;
@@ -481,7 +482,7 @@ enum DownloadStatus {
     },
     Done(u64),
     Cancelled,
-    Failed(String),
+    Failed(crate::model_catalog::DownloadFailure),
 }
 
 /// Lives in AppState so setup, the main window and Settings can outlive each other.
@@ -510,16 +511,11 @@ impl ActivityProvider for ModelDownloads {
             DownloadStatus::Running { percent, .. } => DownloadActivity::Running(Some(*percent)),
             DownloadStatus::Done(_) => DownloadActivity::Done,
             DownloadStatus::Cancelled => DownloadActivity::Cancelled,
-            DownloadStatus::Failed(words) => DownloadActivity::Failed(words.clone()),
+            DownloadStatus::Failed(failure) => DownloadActivity::Failed(failure.clone()),
         };
-        let (prefix, label) = match self.purpose {
-            Some(DownloadPurpose::LinuxOcr) => ("setup-linux-ocr-download", "Linux tile OCR model"),
-            Some(DownloadPurpose::SpeechProfile { .. }) | None => {
-                ("setup-model-download", "speech models")
-            }
-        };
+        let (id, label) = self.activity_identity(started_at);
         vec![download_item(
-            format!("{prefix}:{}", started_at.to_rfc3339()),
+            id,
             label,
             started_at,
             self.finished_at,
@@ -578,6 +574,29 @@ async fn confirm_and_save_models_completion(
 }
 
 impl ModelDownloads {
+    fn activity_identity(
+        &self,
+        started_at: chrono::DateTime<chrono::FixedOffset>,
+    ) -> (String, &'static str) {
+        let (prefix, label) = match self.purpose {
+            Some(DownloadPurpose::LinuxOcr) => ("setup-linux-ocr-download", "Linux tile OCR model"),
+            Some(DownloadPurpose::SpeechProfile { .. }) | None => {
+                ("setup-model-download", "speech models")
+            }
+        };
+        (format!("{prefix}:{}", started_at.to_rfc3339()), label)
+    }
+
+    pub(crate) fn download_failure(
+        &self,
+        id: &str,
+    ) -> Option<&crate::model_catalog::DownloadFailure> {
+        let DownloadStatus::Failed(failure) = &self.status else {
+            return None;
+        };
+        (self.activity_identity(self.started_at?).0 == id).then_some(failure)
+    }
+
     pub(crate) fn running(&self) -> bool {
         matches!(self.status, DownloadStatus::Running { .. })
     }
@@ -838,7 +857,8 @@ impl ModelDownloads {
                         this.set_status(DownloadStatus::Running { percent, total }, cx)
                     });
                 }
-                match PullState::finished(&model.name, &task.await) {
+                let result = task.await;
+                match PullState::finished(&model.name, &result) {
                     PullState::Done => {
                         installed += model.bytes;
                         let percent = download_percent(installed, 0, 0, total);
@@ -1281,7 +1301,7 @@ fn stop_device(
     let task = cx.background_executor().spawn(async move {
         let _admission = admission;
         if let Err(e) = session.stop() {
-            tracing::warn!("stopping setup capture: {e}");
+            tracing::warn!(code = e.code(), "stopping setup capture");
         }
     });
     SetupRuns::track(cx, task.shared());
@@ -1731,11 +1751,19 @@ enum ReadingFeedback {
 /// "Couldn't transcribe the test. {Cause}." (WRT-08): Try it's
 /// failure.
 pub fn try_failure(cause: &str) -> String {
-    failure_text("Couldn't transcribe the test.", cause, "")
+    try_failure_in(Locale::EnUs, cause)
+}
+
+fn try_failure_in(locale: Locale, cause: &str) -> String {
+    failure_text(
+        i18n::t_in(locale, Key::FeedbackAgentTranscribeTest),
+        cause,
+        "",
+    )
 }
 
 /// Lines shown under recording 1: `(is_error, text)`.
-fn reading_feedback_lines(feedback: &ReadingFeedback) -> Vec<(bool, String)> {
+fn reading_feedback_lines(locale: Locale, feedback: &ReadingFeedback) -> Vec<(bool, String)> {
     let (mut lines, warnings) = match feedback {
         ReadingFeedback::Ready { warnings } => (Vec::new(), warnings),
         ReadingFeedback::NotReady { warnings } => {
@@ -1745,9 +1773,9 @@ fn reading_feedback_lines(feedback: &ReadingFeedback) -> Vec<(bool, String)> {
             return vec![(
                 true,
                 failure_text(
-                    "Couldn't check the first recording.",
+                    i18n::t_in(locale, Key::FeedbackAgentCheckReading),
                     &sentence(e),
-                    "Choose \"Start reading\" to record it again.",
+                    i18n::t_in(locale, Key::FeedbackAgentRetryReading),
                 ),
             )];
         }
@@ -1776,6 +1804,7 @@ fn reading_check_args(copy: &Path, session: &str) -> Vec<OsString> {
 /// Checks a 0600 copy of `clip` in `<cache>/setup-capture/<session>` and
 /// removes that folder once the child is gone. Returns the original clip.
 fn run_reading_check(
+    locale: Locale,
     cli: &CliRunner,
     cache_dir: &Path,
     session: &str,
@@ -1783,21 +1812,24 @@ fn run_reading_check(
     cancelled: Arc<AtomicBool>,
 ) -> (Clip, std::result::Result<Value, String>) {
     if cancelled.load(Ordering::SeqCst) {
-        return (clip, Err("It was cancelled.".into()));
+        return (
+            clip,
+            Err(i18n::t_in(locale, Key::FeedbackCauseCanceled).into()),
+        );
     }
     let result = private_dir(cache_dir, session)
-        .map_err(|e| io_user_text(&e))
+        .map_err(|e| io_user_text_in(locale, &e))
         .and_then(|dir| {
             let copy = dir.join("passage.wav");
             let result = write_private_file(&copy, &wav_bytes(&clip.samples, clip.sample_rate))
-                .map_err(|e| io_user_text(&e))
+                .map_err(|e| io_user_text_in(locale, &e))
                 .and_then(|()| {
                     cli.run_blocking_cancellable(
                         &reading_check_args(&copy, session),
                         ChildKind::Setup,
                         cancelled,
                     )
-                    .map_err(|e| e.user_text())
+                    .map_err(|e| e.user_text_in(locale))
                 });
             remove_dir(&dir);
             result
@@ -1864,7 +1896,11 @@ enum IdentityError {
     Email(String),
 }
 
-fn me_fields(name: &str, emails: &str) -> Result<(String, Vec<String>), IdentityError> {
+fn me_fields(
+    locale: Locale,
+    name: &str,
+    emails: &str,
+) -> Result<(String, Vec<String>), IdentityError> {
     let emails: Vec<String> = emails
         .split([',', ';', ' ', '\n'])
         .map(str::trim)
@@ -1882,8 +1918,8 @@ fn me_fields(name: &str, emails: &str) -> Result<(String, Vec<String>), Identity
     if !name.is_empty() {
         validate_name(name).map_err(|e| {
             IdentityError::Name(failure_text(
-                "This name can't be used.",
-                &core_user_text(&e),
+                i18n::t_in(locale, Key::FeedbackAgentInvalidName),
+                &core_user_text_in(locale, &e),
                 "",
             ))
         })?;
@@ -2040,18 +2076,18 @@ enum HelperRoute {
     Stopped,
 }
 
-fn helper_route(data_dir: &Path) -> std::result::Result<HelperRoute, String> {
+fn helper_route(locale: Locale, data_dir: &Path) -> std::result::Result<HelperRoute, String> {
     let socket = Endpoint::new(data_dir);
     let method = Call::Ping.method();
     // Setup may ask right after it started the agent: allow its first answer.
     if let Some(mut client) = Client::connect_daemon(&socket, ANSWER_TIMEOUT)
-        .map_err(|e| crate::daemon::connect_error_text(method, &e))?
+        .map_err(|e| crate::daemon::connect_error_text_in(locale, method, &e))?
     {
         crate::daemon::require_operational_agent(&mut client)
-            .map_err(|e| crate::daemon::agent_failure_text(method, &e))?;
+            .map_err(|e| crate::daemon::agent_failure_text_in(locale, method, &e))?;
         return Ok(HelperRoute::Running);
     }
-    let exe = std::env::current_exe().map_err(|e| io_user_text(&e))?;
+    let exe = std::env::current_exe().map_err(|e| io_user_text_in(locale, &e))?;
     NativePlatform::autostart(exe)
         .is_enabled()
         .map(|installed| {
@@ -2063,11 +2099,12 @@ fn helper_route(data_dir: &Path) -> std::result::Result<HelperRoute, String> {
         })
         .map_err(|e| {
             tracing::warn!(code = e.code(), "checking whether the agent is installed");
-            core_user_text(&e)
+            core_user_text_in(locale, &e)
         })
 }
 
-pub(crate) fn helper_call(
+pub(crate) fn helper_call_in(
+    locale: Locale,
     data_dir: &Path,
     call: Call,
     timeout: Duration,
@@ -2076,13 +2113,13 @@ pub(crate) fn helper_call(
     let method = call.method();
     if call.is_mutating() {
         Client::call_mutating(&socket, call, timeout)
-            .map_err(|e| crate::daemon::call_error_text(method, e))
+            .map_err(|e| crate::daemon::call_error_text_in(locale, method, e))
     } else {
         Client::connect_daemon(&socket, timeout)
-            .map_err(|e| crate::daemon::connect_error_text(method, &e))?
-            .ok_or_else(|| "BroScribe Agent isn't running. Start it to continue.".to_owned())?
+            .map_err(|e| crate::daemon::connect_error_text_in(locale, method, &e))?
+            .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentStartPrompt).to_owned())?
             .call(call)
-            .map_err(|e| crate::daemon::call_error_text(method, e))
+            .map_err(|e| crate::daemon::call_error_text_in(locale, method, e))
     }
 }
 
@@ -2102,6 +2139,7 @@ impl PcmSink for Clip {
 /// opened (`device_id`: the pinned microphone, `None` for the system
 /// default input).
 fn capture_helper_sample(
+    locale: Locale,
     purpose: CapturePurpose,
     session: String,
     cache_dir: &Path,
@@ -2122,19 +2160,23 @@ fn capture_helper_sample(
     )
     .and_then(|value| {
         let device = value["device_id"].as_str().map(str::to_owned);
-        helper_clip(value, cache_dir).map(|clip| (clip, device))
+        helper_clip(locale, value, cache_dir).map(|clip| (clip, device))
     })
 }
 
-fn helper_clip(value: Value, cache_dir: &Path) -> std::result::Result<Clip, String> {
+fn helper_clip(
+    locale: Locale,
+    value: Value,
+    cache_dir: &Path,
+) -> std::result::Result<Clip, String> {
     let path = PathBuf::from(
         value["path"]
             .as_str()
-            .ok_or("BroScribe Agent didn't return the recording. Try again.")?,
+            .ok_or(i18n::t_in(locale, Key::FeedbackAgentSampleMissing))?,
     );
     let dir = path
         .parent()
-        .ok_or("BroScribe Agent didn't return a recording BroScribe could open. Try again.")?;
+        .ok_or(i18n::t_in(locale, Key::FeedbackAgentSampleInvalid))?;
     if path.file_name().is_none_or(|name| name != "sample.wav")
         || dir.parent() != Some(cache_dir.join("helper-capture").as_path())
         || dir
@@ -2142,9 +2184,7 @@ fn helper_clip(value: Value, cache_dir: &Path) -> std::result::Result<Clip, Stri
             .and_then(|name| name.to_str())
             .is_none_or(|name| !name.starts_with(broscribe_platform::paths::HELPER_SAMPLE_PREFIX))
     {
-        return Err(
-            "BroScribe Agent didn't return a recording BroScribe could open. Try again.".into(),
-        );
+        return Err(i18n::t_in(locale, Key::FeedbackAgentSampleInvalid).into());
     }
     let mut clip = Clip {
         samples: Vec::new(),
@@ -2155,7 +2195,7 @@ fn helper_clip(value: Value, cache_dir: &Path) -> std::result::Result<Clip, Stri
         .decode(&path, &mut clip)
         .map_err(|e| {
             tracing::warn!(code = e.code(), "decoding the agent's sample");
-            core_user_text(&e)
+            core_user_text_in(locale, &e)
         });
     if let Some(dir) = path.parent() {
         remove_dir(dir);
@@ -2251,18 +2291,19 @@ impl AudioCheckResult {
 /// listens) and ties the report to the default device pair, which must not
 /// change while the check runs.
 fn run_audio_check(
+    locale: Locale,
     devices: &dyn broscribe_platform::DeviceInfo,
     request: impl FnOnce(Call, Duration) -> std::result::Result<Value, String>,
 ) -> std::result::Result<AudioCheckResult, String> {
     let pair = || -> std::result::Result<_, String> {
         let input = devices
             .default_input()
-            .map_err(|e| core_user_text(&e))?
-            .ok_or_else(|| "No default microphone.".to_owned())?;
+            .map_err(|e| core_user_text_in(locale, &e))?
+            .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentInputMissing).to_owned())?;
         let output = devices
             .default_output()
-            .map_err(|e| core_user_text(&e))?
-            .ok_or_else(|| "No default output device.".to_owned())?;
+            .map_err(|e| core_user_text_in(locale, &e))?
+            .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentOutputMissing).to_owned())?;
         Ok((input, output))
     };
     let (input, output) = pair()?;
@@ -2277,14 +2318,12 @@ fn run_audio_check(
         || after_output.id != output.id
         || after_output.output_data_source != output.output_data_source
     {
-        return Err("The microphone or output changed during the check. Run it again.".into());
+        return Err(i18n::t_in(locale, Key::FeedbackAgentDeviceChanged).into());
     }
     let recommendation = value["recommendation"]
         .as_str()
         .filter(|r| ECHO_HANDLINGS.iter().any(|(id, _, _)| id == r))
-        .ok_or_else(|| {
-            "BroScribe Agent didn't suggest echo settings. Try the audio check again.".to_owned()
-        })?
+        .ok_or_else(|| i18n::t_in(locale, Key::FeedbackAgentEchoMissing).to_owned())?
         .to_owned();
     Ok(AudioCheckResult {
         delay_ms: value["delay_ms"].as_f64(),
@@ -2351,11 +2390,11 @@ fn audio_check_to_save(
         .then(|| audio_check_choice(result, echo_choice.unwrap_or(&result.recommendation)))
 }
 
-fn progress_failure(cause: &str) -> String {
+fn progress_failure(locale: Locale, cause: &str) -> String {
     failure_text(
-        "Couldn't save setup progress.",
+        i18n::t_in(locale, Key::FeedbackAgentProgressFailed),
         &sentence(cause),
-        "The assistant stays on this step.",
+        i18n::t_in(locale, Key::FeedbackAgentProgressStays),
     )
 }
 
@@ -2430,13 +2469,13 @@ struct TryResult {
 }
 
 impl TryResult {
-    fn from_reply(reply: Value) -> Result<Self, String> {
+    fn from_reply(locale: Locale, reply: Value) -> Result<Self, String> {
         if reply["committed"].as_bool() == Some(false) {
-            return Err("The setup session ended before saving.".into());
+            return Err(i18n::t_in(locale, Key::FeedbackAgentSessionEnded).into());
         }
         let text = reply["transcript"]
             .as_str()
-            .ok_or("The transcription result was incomplete.")?
+            .ok_or(i18n::t_in(locale, Key::FeedbackAgentIncomplete))?
             .to_owned();
         let me = match reply["me"].as_str() {
             Some("named") => TryMe::Named,
@@ -3158,7 +3197,7 @@ impl SetupAssistant {
                         this.skip(cx);
                     }
                     Err(e) => {
-                        this.progress_error = Some(progress_failure(&e));
+                        this.progress_error = Some(progress_failure(i18n::locale(cx), &e));
                         cx.notify();
                     }
                 }
@@ -3199,7 +3238,7 @@ impl SetupAssistant {
             let _ = this.update(cx, |this, cx| {
                 this.advancing = false;
                 if let Err(text) = result {
-                    this.progress_error = Some(progress_failure(&text));
+                    this.progress_error = Some(progress_failure(i18n::locale(cx), &text));
                 }
                 cx.notify();
             });
@@ -3229,7 +3268,7 @@ impl SetupAssistant {
                 match result {
                     Ok(()) => this.close(cx),
                     Err(text) => {
-                        this.progress_error = Some(progress_failure(&text));
+                        this.progress_error = Some(progress_failure(i18n::locale(cx), &text));
                         cx.notify();
                     }
                 }
@@ -3527,6 +3566,7 @@ impl SetupAssistant {
     /// Reads (or, with `permission`, requests) the helper's audio
     /// permissions; only the newest read is shown, an error included.
     fn refresh_permissions(&mut self, permission: Option<&'static str>, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         if permission.is_some() {
             self.permission_request_pending = true;
             cx.notify();
@@ -3539,16 +3579,16 @@ impl SetupAssistant {
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                match helper_route(&data_dir)? {
+                match helper_route(locale, &data_dir)? {
                     HelperRoute::Running => {
                         let (call, timeout) = permission_call(permission);
-                        helper_call(&data_dir, call, timeout)
+                        helper_call_in(locale, &data_dir, call, timeout)
                     }
-                    HelperRoute::Stopped => Err(
-                        "Start BroScribe Agent to check or request its audio permissions.".into(),
-                    ),
+                    HelperRoute::Stopped => {
+                        Err(i18n::t_in(locale, Key::FeedbackAgentStartPermissions).into())
+                    }
                     HelperRoute::Native => {
-                        Err("Install BroScribe Agent to check recording access.".into())
+                        Err(i18n::t_in(locale, Key::FeedbackAgentInstallPermissions).into())
                     }
                 }
             });
@@ -3614,11 +3654,14 @@ impl SetupAssistant {
 
     // ---- 5 Audio check ----
     fn start_audio_check(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         if self.audio_checking || self.model_action_busy(cx) {
             return;
         }
         if self.helper != Some(Ok(HelperRoute::Running)) {
-            self.audio_check = Some(Err("Start BroScribe Agent to run the audio check.".into()));
+            self.audio_check = Some(Err(
+                i18n::t_in(locale, Key::FeedbackAgentStartAudioCheck).into()
+            ));
             self.load_devices(cx);
             cx.notify();
             return;
@@ -3644,8 +3687,8 @@ impl SetupAssistant {
             .cli()
             .spawn(cx.background_executor(), async move {
                 let devices = NativePlatform::device_info();
-                run_audio_check(devices.as_ref(), |call, timeout| {
-                    helper_call(&data_dir, call, timeout)
+                run_audio_check(locale, devices.as_ref(), |call, timeout| {
+                    helper_call_in(locale, &data_dir, call, timeout)
                 })
             });
         cx.spawn(async move |this, cx| {
@@ -3699,7 +3742,7 @@ impl SetupAssistant {
                     Ok(()) if this.step == Step::AudioCheck => this.skip(cx),
                     Ok(()) => cx.notify(),
                     Err(e) => {
-                        this.progress_error = Some(progress_failure(&e));
+                        this.progress_error = Some(progress_failure(i18n::locale(cx), &e));
                         cx.notify();
                     }
                 }
@@ -3710,17 +3753,26 @@ impl SetupAssistant {
     }
 
     fn start_helper(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         let task = self
             .state
             .read(cx)
             .cli()
-            .spawn(cx.background_executor(), async {
+            .spawn(cx.background_executor(), async move {
                 let exe = std::env::current_exe().map_err(|e| {
-                    failure_text("Couldn't start BroScribe Agent.", &io_user_text(&e), "")
+                    failure_text(
+                        i18n::t_in(locale, Key::AgentStatusFailedPrefix),
+                        &io_user_text_in(locale, &e),
+                        "",
+                    )
                 })?;
                 NativePlatform::autostart(exe).start().map_err(|e| {
                     tracing::warn!(code = e.code(), "starting the agent");
-                    failure_text("Couldn't start BroScribe Agent.", &core_user_text(&e), "")
+                    failure_text(
+                        i18n::t_in(locale, Key::AgentStatusFailedPrefix),
+                        &core_user_text_in(locale, &e),
+                        "",
+                    )
                 })
             });
         cx.spawn(async move |this, cx| {
@@ -3747,19 +3799,20 @@ impl SetupAssistant {
         done: Option<Shared<oneshot::Receiver<()>>>,
         cx: &mut App,
     ) {
+        let locale = i18n::locale(cx);
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let task = self
             .state
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                if let Err(e) = helper_call(
+                // The helper logs failures by method and code. Its user text stays out of the log.
+                let _ = helper_call_in(
+                    locale,
                     &data_dir,
                     Call::CaptureSampleStop { session, discard },
                     Duration::from_secs(5),
-                ) {
-                    tracing::warn!("stopping setup capture: {e}");
-                }
+                );
                 if let Some(done) = done {
                     let _ = done.await;
                 }
@@ -3829,6 +3882,7 @@ impl SetupAssistant {
     /// Installs the recording agent as a login item and starts it through
     /// the CLI (`daemon install`, `daemon start`), then refreshes the route.
     fn install_helper(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         if self.helper_install == HelperInstall::Running
             || self
                 .state
@@ -3846,16 +3900,16 @@ impl SetupAssistant {
         let task = cx.background_executor().spawn(async move {
             for command in helper_install_commands() {
                 cli.run_blocking(&command, ChildKind::Command)
-                    .map_err(|e| e.user_text())?;
+                    .map_err(|e| e.user_text_in(locale))?;
             }
-            let mut route = helper_route(&data_dir);
+            let mut route = helper_route(locale, &data_dir);
             let polls = HELPER_START_WAIT.as_millis() / HELPER_START_POLL.as_millis();
             for _ in 0..polls {
                 if route != Ok(HelperRoute::Stopped) {
                     break;
                 }
                 executor.timer(HELPER_START_POLL).await;
-                route = helper_route(&data_dir);
+                route = helper_route(locale, &data_dir);
             }
             Ok::<_, String>(route)
         });
@@ -3882,6 +3936,7 @@ impl SetupAssistant {
     }
 
     fn load_devices(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         let mic = self.deps.mic.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         self.devices_generation += 1;
@@ -3898,9 +3953,11 @@ impl SetupAssistant {
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                let route = known.unwrap_or_else(|| helper_route(&data_dir));
+                let route = known.unwrap_or_else(|| helper_route(locale, &data_dir));
                 let devices = match &route {
-                    Ok(HelperRoute::Native) => mic.devices().map_err(|e| core_user_text(&e)),
+                    Ok(HelperRoute::Native) => {
+                        mic.devices().map_err(|e| core_user_text_in(locale, &e))
+                    }
                     Ok(_) => Ok(Vec::new()),
                     Err(e) => Err(e.clone()),
                 };
@@ -3916,7 +3973,7 @@ impl SetupAssistant {
                 Some(task) => Some(
                     task.await
                         .map(|reply| super::settings::parse_input_devices(&reply))
-                        .map_err(|error| error.user_text()),
+                        .map_err(|error| error.user_text_in(locale)),
                 ),
                 None => None,
             };
@@ -3956,6 +4013,7 @@ impl SetupAssistant {
     }
 
     pub fn start_capture(&mut self, purpose: CapturePurpose, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         if matches!(self.step, Step::Voice | Step::TryIt) && !self.models_ready(purpose, cx) {
             self.sync_passage_language_from_config(cx);
             return;
@@ -3968,10 +4026,12 @@ impl SetupAssistant {
                 purpose,
                 match &self.helper {
                     Some(Ok(HelperRoute::Stopped)) => {
-                        "Start BroScribe Agent before recording.".into()
+                        i18n::t_in(locale, Key::FeedbackAgentStartRecording).into()
                     }
-                    Some(Err(e)) => failure_text("Couldn't start recording.", &sentence(e), ""),
-                    _ => "Checking BroScribe Agent. Try again in a moment.".into(),
+                    Some(Err(e)) => {
+                        failure_text(i18n::t_in(locale, Key::RecordErrorStart), &sentence(e), "")
+                    }
+                    _ => i18n::t_in(locale, Key::FeedbackAgentChecking).into(),
                 },
                 cx,
             );
@@ -4012,10 +4072,13 @@ impl SetupAssistant {
                 .read(cx)
                 .cli()
                 .spawn(cx.background_executor(), async move {
-                    let result =
-                        capture_helper_sample(purpose, session, &cache_dir, |call, timeout| {
-                            helper_call(&data_dir, call, timeout)
-                        });
+                    let result = capture_helper_sample(
+                        locale,
+                        purpose,
+                        session,
+                        &cache_dir,
+                        |call, timeout| helper_call_in(locale, &data_dir, call, timeout),
+                    );
                     // The request has ended: a pending discard may finish now.
                     drop(done);
                     result
@@ -4045,7 +4108,7 @@ impl SetupAssistant {
                         }
                         Err(e) => this.capture_failed_for(
                             purpose,
-                            failure_text("Couldn't record.", &sentence(&e), ""),
+                            failure_text(i18n::t(Key::FeedbackAgentCapture, cx), &sentence(&e), ""),
                             cx,
                         ),
                     }
@@ -4115,6 +4178,7 @@ impl SetupAssistant {
         result: broscribe_core::Result<Box<dyn CaptureSession>>,
         cx: &mut Context<Self>,
     ) {
+        let locale = i18n::locale(cx);
         let current = self
             .capture
             .as_ref()
@@ -4137,9 +4201,9 @@ impl SetupAssistant {
                 let purpose = self.capture.take().map(|c| c.purpose);
                 tracing::warn!(code = e.code(), "opening the microphone");
                 let text = failure_text(
-                    "Couldn't record from the microphone.",
-                    &core_user_text(&e),
-                    microphone_instructions(self.system_settings.host_platform()),
+                    i18n::t_in(locale, Key::FeedbackAgentMicrophone),
+                    &core_user_text_in(locale, &e),
+                    microphone_instructions(locale, self.system_settings.host_platform()),
                 );
                 if let Some(purpose) = purpose {
                     self.capture_failed_for(purpose, text, cx);
@@ -4183,9 +4247,7 @@ impl SetupAssistant {
         if let Some(session) = capture.session {
             stop_device(session, self.state.read(cx).cli().admission(), cx);
         }
-        let text = "The microphone stopped (was it disconnected?). Try again or pick another \
-                    microphone."
-            .to_owned();
+        let text = i18n::t(Key::FeedbackAgentMicStopped, cx).to_owned();
         self.capture_failed_for(capture.purpose, text, cx);
         cx.notify();
     }
@@ -4273,11 +4335,12 @@ impl SetupAssistant {
         match purpose {
             CapturePurpose::MicCheck => {
                 self.mic_check = Some(match broscribe_platform::mic_check(&clip.samples).0 {
-                    "no_audio" => Outcome::Err(format!(
-                        "No audio arrived. {}",
-                        microphone_instructions(self.system_settings.host_platform())
+                    "no_audio" => Outcome::Err(failure_text(
+                        i18n::t(Key::FeedbackAgentNoAudio, cx),
+                        "",
+                        microphone_instructions(i18n::locale(cx), self.system_settings.host_platform())
                     )),
-                    "silence" => Outcome::Err("The microphone works but recorded silence. Is it muted?".into()),
+                    "silence" => Outcome::Err(i18n::t(Key::FeedbackAgentSilence, cx).to_owned()),
                     "quiet" => Outcome::Ok("The microphone works, but it's quiet. Move closer or raise its input level. Nothing was kept.".into()),
                     _ => Outcome::Ok("The microphone works · good level. Nothing was kept.".into()),
                 });
@@ -4754,7 +4817,7 @@ impl SetupAssistant {
                     text: v["passage"].as_str().unwrap_or("").to_owned(),
                     confirmation: v["confirmation_phrase"].as_str().unwrap_or("").to_owned(),
                 })
-                .map_err(|e| e.user_text()),
+                .map_err(|e| e.user_text_in(i18n::locale(cx))),
         );
         cx.notify();
     }
@@ -4763,6 +4826,7 @@ impl SetupAssistant {
     /// one is an error message).
     fn me_fields(&self, cx: &App) -> Result<(String, Vec<String>), IdentityError> {
         me_fields(
+            i18n::locale(cx),
             self.name.read(cx).value().as_ref(),
             self.emails.read(cx).value().as_ref(),
         )
@@ -4871,8 +4935,8 @@ impl SetupAssistant {
                     }
                     Err(e) => {
                         this.identity_save_error = Some(failure_text(
-                            "Couldn't save your details.",
-                            &e.user_text(),
+                            i18n::t(Key::FeedbackAgentSaveDetails, cx),
+                            &e.user_text_in(i18n::locale(cx)),
                             "",
                         ))
                     }
@@ -4966,6 +5030,7 @@ impl SetupAssistant {
     /// thread. The clip moves into the task and comes back with the reply;
     /// it is held only when the reply says `ready`.
     fn check_reading(&mut self, clip: Clip, device: Option<String>, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         self.discard_recordings(cx);
         self.voice_outcome = None;
         if clip.samples.is_empty() || clip.sample_rate == 0 {
@@ -5001,7 +5066,8 @@ impl SetupAssistant {
             }
             let (clip, result) = executor
                 .spawn(async move {
-                    let checked = run_reading_check(&cli, &cache_dir, &session, clip, cancelled);
+                    let checked =
+                        run_reading_check(locale, &cli, &cache_dir, &session, clip, cancelled);
                     // The child (if any) is reaped and the copy removed.
                     drop(over);
                     checked
@@ -5107,6 +5173,7 @@ impl SetupAssistant {
         me: (String, Vec<String>),
         cx: &mut Context<Self>,
     ) {
+        let locale = i18n::locale(cx);
         // A new submission supersedes a running one; its child is killed
         // before the new one can start.
         let previous = self.cancel_voice_job_task(cx);
@@ -5132,7 +5199,8 @@ impl SetupAssistant {
         // Recording 1's own device, whatever the picker shows now.
         let device = self.passage_device.clone();
         let prep = async move {
-            let dir = private_dir(&cache_dir, &dir_name).map_err(|e| io_user_text(&e))?;
+            let dir =
+                private_dir(&cache_dir, &dir_name).map_err(|e| io_user_text_in(locale, &e))?;
             let passage_path = dir.join("passage.wav");
             let confirm_path = dir.join("confirmation.wav");
             let written = write_private_file(
@@ -5145,7 +5213,7 @@ impl SetupAssistant {
             });
             if let Err(e) = written {
                 remove_dir(&dir);
-                return Err(io_user_text(&e));
+                return Err(io_user_text_in(locale, &e));
             }
             let prepared = library.write(|_| {
                 let before = enrollment_ids(&library)?;
@@ -5171,7 +5239,7 @@ impl SetupAssistant {
                 }),
                 Err(e) => {
                     remove_dir(&dir);
-                    Err(core_user_text(&e))
+                    Err(core_user_text_in(locale, &e))
                 }
             }
         };
@@ -5300,7 +5368,7 @@ impl SetupAssistant {
         let reading = job.reading.take();
         let outcome = match &result {
             Ok(v) => voice_outcome(v),
-            Err(e) => VoiceOutcome::Failed(e.user_text()),
+            Err(e) => VoiceOutcome::Failed(e.user_text_in(i18n::locale(cx))),
         };
         let outcome = match (outcome, reading) {
             // Nothing was saved: recording 1 is held again, as ready as its
@@ -5428,6 +5496,7 @@ impl SetupAssistant {
 
     /// The user's Cancel: reports "completed" when the child had committed.
     fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         let Some(job) = self.voice_job.take() else {
             return;
         };
@@ -5436,7 +5505,7 @@ impl SetupAssistant {
         let generation = self.capture_generation;
         let task = self
             .spawn_cancel_job(job, cx)
-            .map(|result| result.map_err(|e| core_user_text(&e)))
+            .map(move |result| result.map_err(|e| core_user_text_in(locale, &e)))
             .shared();
         let completion = task.clone();
         self.pending_cancel = Some(
@@ -5460,9 +5529,11 @@ impl SetupAssistant {
                         VoiceOutcome::CompletedBeforeCancel
                     }
                     Ok(false) => VoiceOutcome::Cancelled,
-                    Err(e) => {
-                        VoiceOutcome::Failed(failure_text("Cancelling didn't finish.", &e, ""))
-                    }
+                    Err(e) => VoiceOutcome::Failed(failure_text(
+                        i18n::t(Key::FeedbackAgentCancelFailed, cx),
+                        &e,
+                        "",
+                    )),
                 });
                 reload_config(&this.state, cx).detach();
                 cx.notify();
@@ -5547,7 +5618,7 @@ impl SetupAssistant {
                 this.meeting_apps = Some(
                     result
                         .map(|v| parse_meeting_apps(&v))
-                        .map_err(|e| e.user_text()),
+                        .map_err(|e| e.user_text_in(i18n::locale(cx))),
                 );
                 cx.notify();
             })
@@ -5582,7 +5653,11 @@ impl SetupAssistant {
                     Err(e) => {
                         this.policy_errors.insert(
                             app,
-                            failure_text("Couldn't change this app's setting.", &e.user_text(), ""),
+                            failure_text(
+                                i18n::t(Key::FeedbackAgentChangePolicy, cx),
+                                &e.user_text_in(i18n::locale(cx)),
+                                "",
+                            ),
                         );
                     }
                 }
@@ -5671,8 +5746,8 @@ impl SetupAssistant {
                                 )
                             }
                             Err(e) => Outcome::Err(failure_text(
-                                "Couldn't import the manifest.",
-                                &e.user_text(),
+                                i18n::t(Key::FeedbackAgentImportManifest, cx),
+                                &e.user_text_in(i18n::locale(cx)),
                                 "",
                             )),
                         });
@@ -5779,9 +5854,11 @@ impl SetupAssistant {
     }
 
     fn run_try(&mut self, clip: Clip, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         self.discard_try(cx);
         if clip.samples.is_empty() {
-            self.try_state = TryState::Done(Err("Nothing was recorded.".into()));
+            self.try_state =
+                TryState::Done(Err(i18n::t_in(locale, Key::FeedbackAgentEmpty).into()));
             cx.notify();
             return;
         }
@@ -5823,11 +5900,12 @@ impl SetupAssistant {
             let task = executor.spawn(async move {
                 // Dropped when this run is over (its child reaped).
                 let _over = over;
-                let dir = private_dir(&cache_dir, &session).map_err(|e| io_user_text(&e))?;
+                let dir =
+                    private_dir(&cache_dir, &session).map_err(|e| io_user_text_in(locale, &e))?;
                 let file = dir.join("try.wav");
                 let result = (|| {
                     let wav = wav_bytes(&clip.samples, clip.sample_rate);
-                    write_private_file(&file, &wav).map_err(|e| io_user_text(&e))?;
+                    write_private_file(&file, &wav).map_err(|e| io_user_text_in(locale, &e))?;
                     library
                         .write(|_| {
                             if cancelled.load(Ordering::SeqCst) {
@@ -5841,9 +5919,9 @@ impl SetupAssistant {
                             })
                             .map(|_| ())
                         })
-                        .map_err(|e| core_user_text(&e))?;
+                        .map_err(|e| core_user_text_in(locale, &e))?;
                     if cancelled.load(Ordering::SeqCst) {
-                        return Err("It was cancelled.".into());
+                        return Err(i18n::t_in(locale, Key::FeedbackCauseCanceled).into());
                     }
                     let mut a = args(["setup", "try", "--from-file"]);
                     a.push(file.into());
@@ -5861,7 +5939,7 @@ impl SetupAssistant {
                         });
                     }
                     cli.run_blocking_cancellable(&a, ChildKind::Setup, stop)
-                        .map_err(|e| e.user_text())
+                        .map_err(|e| e.user_text_in(locale))
                 })();
                 let _ = invalidate_session(&library, &data_dir, &session, None);
                 remove_dir(&dir);
@@ -5877,7 +5955,9 @@ impl SetupAssistant {
                     return;
                 }
                 this.try_recording = None;
-                this.try_state = TryState::Done(result.and_then(TryResult::from_reply));
+                this.try_state = TryState::Done(
+                    result.and_then(|reply| TryResult::from_reply(i18n::locale(cx), reply)),
+                );
                 if let TryState::Done(Ok(result)) = &this.try_state {
                     if !result.text.trim().is_empty() {
                         let task = mark_step(&this.state, Step::TryIt.id(), cx);
@@ -5946,7 +6026,7 @@ impl SetupAssistant {
                     Err(e) if matches!(step, Step::Words | Step::Storage | Step::Existing) => {
                         this.legacy_outcome = Some(Outcome::Err(e));
                     }
-                    Err(e) => this.progress_error = Some(progress_failure(&e)),
+                    Err(e) => this.progress_error = Some(progress_failure(i18n::locale(cx), &e)),
                     Ok(()) => {
                         if let Some(text) = ok {
                             this.legacy_outcome = Some(Outcome::Ok(text.into()));
@@ -6216,32 +6296,22 @@ fn permission_kind(state: Option<&str>) -> kit::StatusKind {
     }
 }
 
-fn microphone_instructions(host: HostPlatform) -> &'static str {
-    match host {
-        HostPlatform::MacOs => {
-            "Allow BroScribe Agent in System Settings › Privacy & Security › Microphone, then try again."
-        }
-        HostPlatform::Windows => {
-            "Check that Let desktop apps access your microphone is on in Settings › Privacy & security › Microphone, then try again."
-        }
-        HostPlatform::Linux => {
-            "Check that the microphone isn't muted in your sound settings, then try again."
-        }
-    }
+fn microphone_instructions(locale: Locale, host: HostPlatform) -> &'static str {
+    let key = match host {
+        HostPlatform::MacOs => Key::FeedbackAgentMicMac,
+        HostPlatform::Windows => Key::FeedbackAgentMicWindows,
+        HostPlatform::Linux => Key::FeedbackAgentMicLinux,
+    };
+    i18n::t_in(locale, key)
 }
 
-fn system_audio_instructions(host: HostPlatform) -> &'static str {
-    match host {
-        HostPlatform::MacOs => {
-            "Allow BroScribe Agent in System Settings › Privacy & Security › Screen & System Audio Recording, then try again."
-        }
-        HostPlatform::Windows => {
-            "Check that system audio plays through the selected output device, then try again."
-        }
-        HostPlatform::Linux => {
-            "Check that the output device and its monitor are available, then try again."
-        }
-    }
+fn system_audio_instructions(locale: Locale, host: HostPlatform) -> &'static str {
+    let key = match host {
+        HostPlatform::MacOs => Key::FeedbackAgentSystemMac,
+        HostPlatform::Windows => Key::FeedbackAgentSystemWindows,
+        HostPlatform::Linux => Key::FeedbackAgentSystemLinux,
+    };
+    i18n::t_in(locale, key)
 }
 
 /// The distinct non-empty lines of the Words field, in order.
@@ -6250,6 +6320,7 @@ pub(crate) fn save_word_list(
     text: &str,
     cx: &App,
 ) -> Option<Task<std::result::Result<Value, String>>> {
+    let locale = i18n::locale(cx);
     let words = terms(text);
     if words.is_empty() {
         return None;
@@ -6259,16 +6330,16 @@ pub(crate) fn save_word_list(
     let cache_dir = state.paths().cache_dir.clone();
     let cli = state.cli().clone();
     Some(cx.background_executor().spawn(async move {
-        let dir =
-            private_dir(&cache_dir, &unique_name("words", 0)).map_err(|e| io_user_text(&e))?;
+        let dir = private_dir(&cache_dir, &unique_name("words", 0))
+            .map_err(|e| io_user_text_in(locale, &e))?;
         let file = dir.join("words.txt");
         let result = write_private_file(&file, body.as_bytes())
-            .map_err(|e| io_user_text(&e))
+            .map_err(|e| io_user_text_in(locale, &e))
             .and_then(|()| {
                 let mut a = args(["setup", "--non-interactive", "--words-file"]);
                 a.push(file.into());
                 cli.run_blocking(&a, ChildKind::Command)
-                    .map_err(|e| e.user_text())
+                    .map_err(|e| e.user_text_in(locale))
             });
         remove_dir(&dir);
         result
@@ -7281,10 +7352,11 @@ mod tests {
                 "Download canceled. Models already downloaded stay installed.",
             ),
             (
-                DownloadStatus::Failed(
-                    "Couldn't download Acorn Speech. Network unavailable.".into(),
-                ),
-                "Couldn't download Acorn Speech. Network unavailable.",
+                DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new(
+                    "Acorn Speech",
+                    CliError::answered("synthetic", "Network unavailable."),
+                )),
+                "Couldn't download Acorn Speech. Network unavailable. Check your connection, then try again.",
             ),
         ] {
             // Draw the terminal result before allowing the synthetic registry reload.
@@ -7469,7 +7541,7 @@ mod tests {
                     );
                     assert_eq!(
                         tree.read(tree.find("setup-microphone-denied-help")),
-                        ("Label", microphone_instructions(host))
+                        ("Label", microphone_instructions(Locale::EnUs, host))
                     );
                     assert!(tree.nodes.iter().all(|node| node.element_id.as_deref()
                         != Some("setup-open-system_audio-settings")));
@@ -7526,23 +7598,61 @@ mod tests {
     #[test]
     fn microphone_instructions_follow_the_native_platform() {
         assert_eq!(
-            microphone_instructions(HostPlatform::MacOs),
+            microphone_instructions(Locale::EnUs, HostPlatform::MacOs),
             "Allow BroScribe Agent in System Settings › Privacy & Security › Microphone, then try again."
         );
         assert_eq!(
-            microphone_instructions(HostPlatform::Windows),
+            microphone_instructions(Locale::EnUs, HostPlatform::Windows),
             "Check that Let desktop apps access your microphone is on in Settings › Privacy & security › Microphone, then try again."
         );
         assert_eq!(
-            microphone_instructions(HostPlatform::Linux),
+            microphone_instructions(Locale::EnUs, HostPlatform::Linux),
             "Check that the microphone isn't muted in your sound settings, then try again."
         );
         assert!(
-            system_audio_instructions(HostPlatform::MacOs)
+            system_audio_instructions(Locale::EnUs, HostPlatform::MacOs)
                 .contains("Screen & System Audio Recording")
         );
-        assert!(system_audio_instructions(HostPlatform::Windows).contains("output device"));
-        assert!(system_audio_instructions(HostPlatform::Linux).contains("monitor"));
+        assert!(
+            system_audio_instructions(Locale::EnUs, HostPlatform::Windows)
+                .contains("output device")
+        );
+        assert!(system_audio_instructions(Locale::EnUs, HostPlatform::Linux).contains("monitor"));
+    }
+
+    #[test]
+    fn localized_setup_failures_omit_private_paths_and_keep_recovery() {
+        let cache_dir = Path::new("/synthetic/cache");
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let invalid = serde_json::json!({"path": "/synthetic/private/sample.wav"});
+            let failure = helper_clip(locale, invalid, cache_dir).unwrap_err();
+            assert_eq!(failure, i18n::t_in(locale, Key::FeedbackAgentSampleInvalid));
+            assert!(!failure.contains("private"));
+
+            let cause =
+                CliError::answered("io", "/synthetic/private/clip.wav").user_text_in(locale);
+            let lines = reading_feedback_lines(locale, &ReadingFeedback::Failed(cause));
+            assert_eq!(lines.len(), 1);
+            let (failed, line) = &lines[0];
+            assert!(*failed);
+            assert!(line.contains(i18n::t_in(locale, Key::FeedbackCauseFile)));
+            assert!(line.contains(i18n::t_in(locale, Key::FeedbackAgentStartReading)));
+            assert!(!line.contains("private"));
+            for host in [
+                HostPlatform::MacOs,
+                HostPlatform::Windows,
+                HostPlatform::Linux,
+            ] {
+                assert_ne!(
+                    microphone_instructions(locale, host),
+                    microphone_instructions(Locale::EnUs, host)
+                );
+                assert_ne!(
+                    system_audio_instructions(locale, host),
+                    system_audio_instructions(Locale::EnUs, host)
+                );
+            }
+        }
     }
 
     #[test]
@@ -7552,7 +7662,8 @@ mod tests {
         let call = Call::KickQueue;
         let method = call.method();
         assert!(call.is_mutating());
-        let error = helper_call(dir.path(), call, Duration::from_millis(500)).unwrap_err();
+        let error =
+            helper_call_in(Locale::EnUs, dir.path(), call, Duration::from_millis(500)).unwrap_err();
         assert_eq!(error, "BroScribe Agent isn't running.");
         let text = log.text();
         assert_eq!(text.lines().count(), 1, "{text}");
@@ -7790,37 +7901,41 @@ mod tests {
             "Synthetic \u{202E}eM",
             "Synthetic \u{2066}Me\u{2069}",
         ] {
-            let err = me_fields(bad, "me@example.org").unwrap_err();
+            let err = me_fields(Locale::EnUs, bad, "me@example.org").unwrap_err();
             assert!(
                 matches!(&err, IdentityError::Name(text) if text.contains("control characters")),
                 "{bad:?}: {err:?}"
             );
         }
         let long = "S".repeat(201);
-        let err = me_fields(&long, "").unwrap_err();
+        let err = me_fields(Locale::EnUs, &long, "").unwrap_err();
         assert!(
             matches!(&err, IdentityError::Name(text) if text.contains("at most 200 characters")),
             "{err:?}"
         );
         assert_eq!(
-            me_fields(&"S".repeat(200), "").unwrap(),
+            me_fields(Locale::EnUs, &"S".repeat(200), "").unwrap(),
             ("S".repeat(200), vec![])
         );
         assert_eq!(
-            me_fields("   ", "me@example.org").unwrap(),
+            me_fields(Locale::EnUs, "   ", "me@example.org").unwrap(),
             (String::new(), vec!["me@example.org".to_owned()])
         );
         assert_eq!(
-            me_fields(" Synthetic Me ", "").unwrap(),
+            me_fields(Locale::EnUs, " Synthetic Me ", "").unwrap(),
             ("Synthetic Me".to_owned(), vec![])
         );
     }
 
     #[test]
     fn enrollment_sends_the_typed_name_and_emails_on_stdin_only() {
-        assert!(me_fields("Synthetic Me", "not-an-email").is_err());
-        let (name, emails) =
-            me_fields(" Synthetic Me ", "me@example.org; alt@example.org").unwrap();
+        assert!(me_fields(Locale::EnUs, "Synthetic Me", "not-an-email").is_err());
+        let (name, emails) = me_fields(
+            Locale::EnUs,
+            " Synthetic Me ",
+            "me@example.org; alt@example.org",
+        )
+        .unwrap();
         let a: Vec<String> = voice_args(Path::new("/tmp/passage.wav"), None, "session-1", None)
             .into_iter()
             .map(|a| a.into_string().unwrap())
@@ -7880,7 +7995,7 @@ mod tests {
             FakeDeviceInfo::device("mic", DeviceTransport::BuiltIn, true, false),
             output,
         ]);
-        run_audio_check(&devices, |_, _| {
+        run_audio_check(Locale::EnUs, &devices, |_, _| {
             Ok(serde_json::json!({
                 "delay_ms": delay_ms, "leakage_db": leakage_db,
                 "recommendation": "none", "bluetooth_call_profile": false
@@ -8195,14 +8310,14 @@ mod tests {
             (Value::Null, (-30.0).into()),
         ] {
             let value = report(delay, leakage);
-            let result = run_audio_check(&devices, |_, _| Ok(value)).unwrap();
+            let result = run_audio_check(Locale::EnUs, &devices, |_, _| Ok(value)).unwrap();
             assert!(!result.measured());
             assert!(audio_check_to_save(&result, Some("full_aec")).is_none());
             assert!(audio_check_to_save(&result, None).is_none());
         }
         // A real measurement saves the user's choice, else the recommendation.
         let measured = report(12.5.into(), (-30.0).into());
-        let result = run_audio_check(&devices, |_, _| Ok(measured)).unwrap();
+        let result = run_audio_check(Locale::EnUs, &devices, |_, _| Ok(measured)).unwrap();
         assert_eq!(
             audio_check_to_save(&result, Some("full_aec")).map(|c| c.echo_handling),
             Some("full_aec".to_owned())
@@ -8229,7 +8344,7 @@ mod tests {
             "bluetooth_call_profile": false, "setup": "speakers_mic"
         });
         let mut asked = None;
-        let result = run_audio_check(&devices, |call, timeout| {
+        let result = run_audio_check(Locale::EnUs, &devices, |call, timeout| {
             asked = Some((call, timeout));
             Ok(report.clone())
         })
@@ -8261,7 +8376,7 @@ mod tests {
         // Devices changing mid-check void the measurement.
         let mut headphones = speakers.clone();
         headphones.output_data_source = Some("Headphones".into());
-        let error = run_audio_check(&devices, |_, _| {
+        let error = run_audio_check(Locale::EnUs, &devices, |_, _| {
             devices.set(vec![
                 FakeDeviceInfo::device("mic", DeviceTransport::BuiltIn, true, false),
                 headphones,
@@ -8273,10 +8388,10 @@ mod tests {
         // An unknown recommendation is refused rather than saved.
         let mut bogus = report.clone();
         bogus["recommendation"] = "bogus".into();
-        assert!(run_audio_check(&devices, |_, _| Ok(bogus)).is_err());
+        assert!(run_audio_check(Locale::EnUs, &devices, |_, _| Ok(bogus)).is_err());
         // Helper errors surface as-is.
         assert_eq!(
-            run_audio_check(&devices, |_, _| Err("busy".into())).unwrap_err(),
+            run_audio_check(Locale::EnUs, &devices, |_, _| Err("busy".into())).unwrap_err(),
             "busy"
         );
     }
@@ -8930,7 +9045,7 @@ mod tests {
             ))
         );
         cx.update(gpui::init);
-        let text = progress_failure("Synthetic failure.");
+        let text = progress_failure(Locale::EnUs, "Synthetic failure.");
         let failure = cx.update(|cx| a11y_name(&error_line("setup-message", text.clone(), cx)));
         assert_eq!(
             failure,
@@ -9970,6 +10085,7 @@ mod tests {
             // system default input.
             let pinned = (index % 2 == 1).then(|| format!("synthetic-usb-{index}"));
             let (clip, device) = capture_helper_sample(
+                Locale::EnUs,
                 purpose,
                 "synthetic".into(),
                 cache.path(),
@@ -10005,7 +10121,14 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let path = cache.path().join("unrelated.wav");
         write_private_file(&path, &wav_bytes(&[0.0], 16_000)).unwrap();
-        assert!(helper_clip(serde_json::json!({"path": path}), cache.path()).is_err());
+        assert!(
+            helper_clip(
+                Locale::EnUs,
+                serde_json::json!({"path": path}),
+                cache.path()
+            )
+            .is_err()
+        );
         assert!(path.is_file());
     }
 
@@ -10142,7 +10265,8 @@ mod tests {
                 assert!(!this.voice_stage().shows_phrase());
                 assert!(this.passage_clip.is_none());
                 // Actionable, with the translated warnings and the quiet hint.
-                let lines = reading_feedback_lines(this.reading_feedback.as_ref().unwrap());
+                let lines =
+                    reading_feedback_lines(Locale::EnUs, this.reading_feedback.as_ref().unwrap());
                 assert_eq!(
                     lines,
                     [
@@ -10173,7 +10297,7 @@ mod tests {
                 assert!(this.first_recording_ready());
                 assert_eq!(this.passage_clip, Some(clip()));
                 assert_eq!(
-                    reading_feedback_lines(this.reading_feedback.as_ref().unwrap()),
+                    reading_feedback_lines(Locale::EnUs, this.reading_feedback.as_ref().unwrap()),
                     [
                         (true, warning_text("low_level").to_owned()),
                         (false, QUIET_HINT.to_owned()),
@@ -10321,7 +10445,9 @@ mod tests {
                 clip.clone(),
                 cancelled.clone(),
             );
-            std::thread::spawn(move || run_reading_check(&cli, &cache, &session, clip, cancelled))
+            std::thread::spawn(move || {
+                run_reading_check(Locale::EnUs, &cli, &cache, &session, clip, cancelled)
+            })
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while !ready.exists() {
@@ -10351,7 +10477,7 @@ mod tests {
         assert!(!session_dir.exists());
         // The original clip comes back; the stopped child's reply is a cancel error.
         assert_eq!(returned, clip);
-        assert_eq!(result.unwrap_err(), "It was cancelled.");
+        assert_eq!(result.unwrap_err(), "It was canceled.");
     }
 
     fn unconfirmed_reply() -> serde_json::Value {
@@ -11941,9 +12067,12 @@ mod tests {
                 ),
             ] {
                 setup.update(visual, |view, cx| {
-                    view.try_state = TryState::Done(TryResult::from_reply(serde_json::json!({
-                        "transcript":"Synthetic test words", "me":me, "meeting_id":"m-a1b2c3",
-                    })));
+                    view.try_state = TryState::Done(TryResult::from_reply(
+                        Locale::EnUs,
+                        serde_json::json!({
+                            "transcript":"Synthetic test words", "me":me, "meeting_id":"m-a1b2c3",
+                        }),
+                    ));
                     cx.notify();
                 });
                 visual.update(|window, cx| {
@@ -11968,6 +12097,7 @@ mod tests {
             );
             setup.update(visual, |view, cx| {
                 view.try_state = TryState::Done(TryResult::from_reply(
+                    Locale::EnUs,
                     serde_json::json!({"transcript":"", "me":"none"}),
                 ));
                 cx.notify();
@@ -12176,7 +12306,8 @@ mod tests {
                 }]));
                 view.policy_errors
                     .insert("mock".into(), "Synthetic policy failure.".into());
-                view.progress_error = Some(progress_failure("Synthetic write failure."));
+                view.progress_error =
+                    Some(progress_failure(Locale::EnUs, "Synthetic write failure."));
                 view
             });
             visual.simulate_resize(gpui::size(px(800.), px(900.)));
@@ -12855,7 +12986,7 @@ mod tests {
                 d.purpose = Some(DownloadPurpose::SpeechProfile {
                     fingerprint: fp.clone(),
                 });
-                d.set_status(DownloadStatus::Failed("old network error".into()), cx);
+                d.set_status(DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new("Acorn", CliError::new("io", "old network error"))), cx);
             });
             let installed_list = parse_models_list(&serde_json::json!({
                 "active_speech_profile": { "speech_profile_fingerprint": fp },
@@ -12885,7 +13016,10 @@ mod tests {
                 .update(cx, |d, cx| {
                     d.completion_save_error = Some((fp.clone(), "Couldn't write config.".into()));
                     d.set_linux_ocr_status_for_test(
-                        DownloadStatus::Failed("ocr failed".into()),
+                        DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new(
+                            "OCR",
+                            CliError::new("io", "ocr failed"),
+                        )),
                         false,
                         cx,
                     );

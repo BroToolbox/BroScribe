@@ -343,9 +343,9 @@ fn confirm_quit_with(
                         {
                             Ok(true)
                         }
-                        Either::Left((Err(error), _)) => {
-                            Err(Some(crate::daemon::agent_error_text(&error)))
-                        }
+                        Either::Left((Err(error), _)) => Err(Some(cx.update(|cx| {
+                            crate::daemon::agent_error_text_in(i18n::locale(cx), &error)
+                        }))),
                         Either::Right(_) => {
                             tracing::warn!(
                                 method = "record.stop",

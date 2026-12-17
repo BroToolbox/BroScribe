@@ -58,7 +58,11 @@ impl SetupAssistant {
         if let Some(error) = catalog.error() {
             return kit::retry_line(
                 "setup-models-state",
-                failure_text("Couldn't list the models.", &sentence(error), ""),
+                failure_text(
+                    i18n::t(Key::FeedbackSettingsListModels, cx),
+                    &error.user_text_in(i18n::locale(cx)),
+                    "",
+                ),
                 cx,
                 |this: &mut Self, _, cx| this.load_models(cx),
             )
@@ -348,8 +352,8 @@ impl SetupAssistant {
                 body = body.child(kit::retry_line(
                     "sample-result",
                     failure_text(
-                        "Couldn't transcribe the example audio.",
-                        &sentence(error),
+                        i18n::t(Key::FeedbackModelTest, cx),
+                        &sentence(&error.user_text_in(i18n::locale(cx))),
                         "",
                     ),
                     cx,
@@ -526,7 +530,7 @@ impl SetupAssistant {
                         body = body.child(kit::status_line(
                             "setup-download-state",
                             Failed,
-                            message.clone(),
+                            message.words_in(i18n::locale(cx)),
                             cx,
                         ));
                         if self.step == Step::Models {
@@ -623,7 +627,7 @@ impl SetupAssistant {
                             .child(kit::status_line(
                                 "setup-linux-ocr-download-state",
                                 Failed,
-                                message.clone(),
+                                message.words_in(i18n::locale(cx)),
                                 cx,
                             ))
                             .child(kit::focus_target(

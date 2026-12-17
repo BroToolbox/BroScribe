@@ -4972,7 +4972,9 @@ pub(crate) fn timer_line(
 }
 
 pub use format::format_clock;
-pub(crate) use format::{spoken_duration, spoken_seconds};
+#[cfg(test)]
+use format::spoken_duration;
+pub(crate) use format::spoken_seconds;
 
 /// A level-two section heading named by its text.
 pub(crate) fn heading(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
@@ -10789,7 +10791,10 @@ mod tests {
                 ENRICH_KIND,
                 "Summary failed",
                 "Summary failed.",
-                TRANSCRIPT_CHANGED,
+                crate::i18n::t_in(
+                    crate::i18n::Locale::EnUs,
+                    crate::i18n::Key::FeedbackCauseTranscriptChanged,
+                ),
             ),
             (
                 TEMPLATE_KIND,
@@ -12909,6 +12914,18 @@ mod tests {
                 tree.all("job-dismiss").is_empty(),
                 "only-copy job must never offer Dismiss"
             );
+            use crate::i18n::{self, Key, Locale};
+            for locale in [Locale::PtBr, Locale::FrFr] {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let warning = tree.read(tree.find("job-failure")).1;
+                assert!(
+                    warning.contains(i18n::t_in(locale, Key::FeedbackImportKeptFile)),
+                    "{warning}"
+                );
+                assert!(tree.all("job-dismiss").is_empty());
+            }
+            i18n::apply_locale(Locale::EnUs, cx);
         });
 
         // A foreign-profile job (no durable Dismiss) still keeps in-session Dismiss.

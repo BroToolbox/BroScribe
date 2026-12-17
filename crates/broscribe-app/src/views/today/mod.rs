@@ -18,7 +18,7 @@ use gpui::{
 };
 
 use self::data::{IndexProblem, LibraryRows, meeting_title};
-use crate::daemon::{DaemonClient, DaemonEvent, agent_error_text};
+use crate::daemon::{DaemonClient, DaemonEvent, agent_error_text_in};
 use crate::launch::{AgentStartStatus, AgentStarter};
 use crate::menu::UpdateMenu;
 use crate::notify::NotificationHost;
@@ -895,8 +895,8 @@ impl TodayView {
                     Err(error) => Some((
                         StatusKind::Failed,
                         crate::jobs::failure_text(
-                            "Couldn’t repair the library index.",
-                            &error.user_text(),
+                            crate::i18n::t(crate::i18n::Key::FeedbackTodayIndex, cx),
+                            &error.user_text_in(crate::i18n::locale(cx)),
                             "",
                         ),
                     )),
@@ -941,7 +941,9 @@ impl TodayView {
                         .unwrap_or_else(|_| {
                             Calendar::Unavailable("Couldn’t read upcoming events.".into())
                         }),
-                    Err(error) => Calendar::Unavailable(agent_error_text(&error)),
+                    Err(error) => {
+                        Calendar::Unavailable(agent_error_text_in(crate::i18n::locale(cx), &error))
+                    }
                 };
                 cx.notify();
             });
@@ -991,9 +993,10 @@ impl TodayView {
                     ),
                     Err(error) => (
                         StatusKind::Failed,
-                        format!(
-                            "Couldn’t save recording policy. {}",
-                            agent_error_text(&error)
+                        crate::jobs::failure_text(
+                            crate::i18n::t(crate::i18n::Key::FeedbackTodayPolicy, cx),
+                            &agent_error_text_in(crate::i18n::locale(cx), &error),
+                            "",
                         ),
                     ),
                 };
@@ -1080,13 +1083,23 @@ impl TodayView {
                 view.recording_pending.remove(&id);
                 if let Err(error) = result {
                     let prefix = match command {
-                        RecordingCommand::Stop => "Couldn’t stop and save recording.",
-                        RecordingCommand::Keep(_) => "Couldn’t cancel automatic stop.",
-                        RecordingCommand::Retry => "Couldn’t retry transcription.",
+                        RecordingCommand::Stop => {
+                            crate::i18n::t(crate::i18n::Key::FeedbackTodayStop, cx)
+                        }
+                        RecordingCommand::Keep(_) => {
+                            crate::i18n::t(crate::i18n::Key::FeedbackTodayKeep, cx)
+                        }
+                        RecordingCommand::Retry => {
+                            crate::i18n::t(crate::i18n::Key::FeedbackTodayRetry, cx)
+                        }
                     };
                     view.recording_feedback.insert(
                         id,
-                        crate::jobs::failure_text(prefix, &agent_error_text(&error), ""),
+                        crate::jobs::failure_text(
+                            prefix,
+                            &agent_error_text_in(crate::i18n::locale(cx), &error),
+                            "",
+                        ),
                     );
                 }
                 cx.notify();

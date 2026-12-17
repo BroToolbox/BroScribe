@@ -191,9 +191,7 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
             if *is_cleanup {
                 return format_subject_detail(&label, subject.as_deref(), &detail_text, locale);
             }
-            if detail_text.is_empty()
-                || detail_text == i18n::t_in(Locale::EnUs, Key::ActivityBadgeFailed)
-            {
+            if detail_text.is_empty() {
                 match subject.as_deref() {
                     Some(subject) => i18n::fmt_in(
                         locale,
@@ -206,7 +204,7 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
                         &[("label", &label)],
                     ),
                 }
-            } else if model::is_self_contained_failure_words(&label, &detail_text) {
+            } else if detail.includes_failure_heading() {
                 detail_text
             } else {
                 format_subject_detail(&label, subject.as_deref(), &detail_text, locale)
@@ -780,7 +778,6 @@ fn queued_subtitle(row: &Row, locale: Locale) -> String {
     if item.state == ActivityState::Queued
         && !is_confirmation(item)
         && let Some(ahead) = row.tasks_ahead
-        && model::is_generic_queued_words(&item.progress.words)
     {
         return if ahead == 0 {
             i18n::t_in(locale, Key::ActivityQueuedNext).to_owned()
@@ -1397,6 +1394,63 @@ mod tests {
             session_id: None,
             missing_model_id: None,
             copy_meta: None,
+        }
+    }
+
+    #[test]
+    fn activity_relabels_cached_job_failures_without_repeating_the_heading() {
+        let download = crate::model_catalog::DownloadFailure::new(
+            "Acorn",
+            crate::jobs::CliError::answered("io", "/private/synthetic"),
+        );
+        let label = super::SemanticText::Label {
+            key: crate::i18n::Key::FeedbackModelDownloadFailed,
+            name: download.name.clone(),
+        };
+        let failed_download = AnnouncementKey::Failed {
+            is_cleanup: false,
+            label: label.clone(),
+            subject: None,
+            detail: super::SemanticText::DownloadFailure(download.clone()),
+        };
+        let key = AnnouncementKey::Failed {
+            is_cleanup: false,
+            label: super::SemanticText::Static(
+                crate::i18n::Key::FeedbackGenerationActivitySummaryFailed,
+            ),
+            subject: Some("Synthetic".into()),
+            detail: super::SemanticText::WorkerFailure {
+                kind: broscribe_core::queue::ENRICH_KIND.into(),
+                title: Some("Synthetic".into()),
+                template: None,
+                stored: "inference error: /private/synthetic (inference)".into(),
+            },
+        };
+        for (locale, expected) in [
+            (
+                Locale::EnUs,
+                "Couldn't finish generating the summary for “Synthetic”. The AI provider didn't give a usable answer.",
+            ),
+            (
+                Locale::PtBr,
+                "Não foi possível concluir o resumo de “Synthetic”. O provedor de IA não deu uma resposta útil.",
+            ),
+            (
+                Locale::FrFr,
+                "Impossible de terminer le résumé de « Synthetic ». La réponse du fournisseur d’IA est inutilisable.",
+            ),
+        ] {
+            assert_eq!(format_announcement(&key, locale), expected);
+            let heading = match locale {
+                Locale::EnUs => "Download failed · Acorn",
+                Locale::PtBr => "Falha no download · Acorn",
+                Locale::FrFr => "Échec du téléchargement · Acorn",
+            };
+            assert_eq!(label.resolve(locale), heading);
+            assert_eq!(
+                format_announcement(&failed_download, locale),
+                download.words_in(locale)
+            );
         }
     }
 

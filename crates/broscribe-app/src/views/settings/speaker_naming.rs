@@ -9,10 +9,11 @@ use gpui::{
 };
 
 use super::{
-    ChoiceGroup, SettingsView, args, core_user_text, error_line, failure_text, kit, muted,
+    ChoiceGroup, SettingsView, args, core_user_text_in, error_line, failure_text, kit, muted,
     reload_config,
     speaker_grouping::{parse_threshold, percent},
 };
+use crate::i18n::{self, Key};
 use crate::jobs::ChildKind;
 use crate::ui::format::threshold_percent;
 
@@ -98,7 +99,7 @@ impl SpeakerNamingEditor {
             parse_percent(&self.suggest.read(cx).value(), "Suggest at")?,
             parse_percent(&self.lead.read(cx).value(), "Minimum lead")?,
         )
-        .map_err(|err| core_user_text(&err))
+        .map_err(|err| core_user_text_in(i18n::locale(cx), &err))
     }
 }
 
@@ -146,7 +147,11 @@ impl SettingsView {
                 view.finish_save(
                     CONTROL,
                     result.map(|_| ()).map_err(|err| {
-                        failure_text("Couldn't apply speaker naming.", &err.user_text(), "")
+                        failure_text(
+                            i18n::t(Key::FeedbackSettingsSpeakerNaming, cx),
+                            &err.user_text_in(i18n::locale(cx)),
+                            "",
+                        )
                     }),
                     cx,
                 );

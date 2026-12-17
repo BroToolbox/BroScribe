@@ -61,7 +61,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::i18n::{self, Key};
+use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, CliError, CliRunner, failure_text};
 use crate::state::AppState;
 use crate::ui::kit::{self, ChoiceGroup, ConfirmSpec, StatusKind, confirm_line};
@@ -73,7 +73,6 @@ pub(crate) const RECORDING_HELD: &str =
     "Recording is off until you keep or roll back the BroScribe update.";
 const ADMIN_COMMAND: &str = "broscribe update settings set --spec-stdin";
 const AUTO_LABEL: &str = "Check for updates automatically";
-const RECOVERY_AGENT_STOPPED: &str = "Start BroScribe Agent to finish recovery.";
 const AUTO_HELP: &str = "Checks shortly after BroScribe starts if due, then every 6 hours. Downloading and installing always wait for you.";
 const CHANNEL_LABEL: &str = "Release channel";
 const CHANNEL_HELP: &str =
@@ -210,8 +209,8 @@ pub struct UpdateSnapshot {
     pub admission_in_progress: bool,
     /// A replacement step was handed to the update runner.
     pub handed_off: bool,
-    /// The update runner's last result, in words.
-    pub runner: Option<String>,
+    /// Keep only the public outcome, never the runner's raw error.
+    runner: Option<RunnerResult>,
 }
 
 pub fn parse_status(value: &Value) -> UpdateSnapshot {
@@ -239,7 +238,7 @@ pub fn parse_status(value: &Value) -> UpdateSnapshot {
     let settings = &value["settings"];
     let runner = value["runner"]["outcome"]
         .as_object()
-        .map(|_| runner_text(&value["runner"]));
+        .map(|_| RunnerResult::parse(&value["runner"]));
     let agent = &value["agent"];
     let agent_running = agent["running"].as_bool();
     let install = agent.get("install");
@@ -274,27 +273,57 @@ fn unreadable() -> UpdateState {
     }
 }
 
-fn runner_text(report: &Value) -> String {
-    let outcome = &report["outcome"];
-    let mut text = match outcome["state"].as_str() {
-        Some("installed") => Release::from_value(&outcome["to"]).map_or_else(
-            || "The update was installed.".to_owned(),
-            |to| format!("BroScribe {} was installed.", to.label()),
-        ),
-        Some("rolled_back") => Release::from_value(&outcome["restored"]).map_or_else(
-            || "The previous version was restored.".to_owned(),
-            |restored| format!("BroScribe {} was restored.", restored.label()),
-        ),
-        Some("unchanged") => "Nothing needed replacing.".to_owned(),
-        _ => format!(
-            "The update did not finish: {}",
-            outcome["message"].as_str().unwrap_or("unknown failure")
-        ),
-    };
-    if report["agent_start_error"].is_string() {
-        text.push_str(" BroScribe Agent didn't restart. Open BroScribe to start it.");
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunnerResult {
+    outcome: RunnerOutcome,
+    agent_start_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RunnerOutcome {
+    Installed(Option<Release>),
+    Restored(Option<Release>),
+    Unchanged,
+    Failed,
+}
+
+impl RunnerResult {
+    fn parse(report: &Value) -> Self {
+        let outcome = &report["outcome"];
+        Self {
+            outcome: match outcome["state"].as_str() {
+                Some("installed") => RunnerOutcome::Installed(Release::from_value(&outcome["to"])),
+                Some("rolled_back") => {
+                    RunnerOutcome::Restored(Release::from_value(&outcome["restored"]))
+                }
+                Some("unchanged") => RunnerOutcome::Unchanged,
+                _ => RunnerOutcome::Failed,
+            },
+            agent_start_failed: report["agent_start_error"].is_string(),
+        }
     }
-    text
+
+    fn text_in(&self, locale: Locale) -> String {
+        let key = match &self.outcome {
+            RunnerOutcome::Installed(Some(_)) => Key::FeedbackSettingsUpdateInstalledBuild,
+            RunnerOutcome::Installed(None) => Key::FeedbackSettingsUpdateInstalled,
+            RunnerOutcome::Restored(Some(_)) => Key::FeedbackSettingsUpdateRestoredBuild,
+            RunnerOutcome::Restored(None) => Key::FeedbackSettingsUpdateRestored,
+            RunnerOutcome::Unchanged => Key::FeedbackSettingsUpdateUnchanged,
+            RunnerOutcome::Failed => Key::FeedbackSettingsUpdateRunnerFailed,
+        };
+        let mut text = match &self.outcome {
+            RunnerOutcome::Installed(Some(release)) | RunnerOutcome::Restored(Some(release)) => {
+                i18n::fmt_in(locale, key, &[("release", &release.label())])
+            }
+            _ => i18n::t_in(locale, key).to_owned(),
+        };
+        if self.agent_start_failed {
+            text.push(' ');
+            text.push_str(i18n::t_in(locale, Key::FeedbackSettingsUpdateRestartFailed));
+        }
+        text
+    }
 }
 
 /// A newer release offered by `update check`.
@@ -579,83 +608,75 @@ fn replacement_spec(pending: &Pending) -> ConfirmSpec {
 
 /// Words for a refused or failed step: its own sentence for a known code,
 /// otherwise "Couldn't continue the update. {Cause}." without the code.
-pub fn refusal_text(error: &CliError) -> String {
-    known_refusal(&error.code).map_or_else(
-        || failure_text("Couldn't continue the update.", &error.user_text(), ""),
+fn refusal_text_in(locale: Locale, error: &CliError) -> String {
+    known_refusal_in(locale, &error.code).map_or_else(
+        || {
+            failure_text(
+                i18n::t_in(locale, Key::FeedbackSettingsUpdateContinue),
+                &error.user_text_in(locale),
+                "",
+            )
+        },
         str::to_owned,
     )
 }
 
-/// The sentence of a refusal whose code the update view knows.
-fn update_location_instructions(host: HostPlatform) -> &'static str {
-    match host {
-        HostPlatform::MacOs => {
-            "BroScribe can't update itself where it's installed. Move it to Applications, then try again."
-        }
-        HostPlatform::Windows | HostPlatform::Linux => {
-            "BroScribe can't update itself where it's installed. Reinstall it in a folder you can write to, then try again."
-        }
-    }
+#[cfg(test)]
+pub fn refusal_text(error: &CliError) -> String {
+    refusal_text_in(Locale::EnUs, error)
 }
 
-fn known_refusal(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "recording_active" => {
-            "BroScribe is recording, or a recording isn't saved yet. Updates install after it is \
-             saved."
-        }
-        "update_installing" | "busy" | "update_busy" => {
-            "Another update step is in progress. Try again when it has finished."
-        }
-        "daemon_unavailable" => {
-            "BroScribe Agent isn't running. Start it and try again: it \
-                                 keeps recording off while BroScribe is replaced."
-        }
-        "helper_outdated" => {
-            "BroScribe Agent and the app are different versions. Restart the installed \
-                              BroScribe, then choose Finish recovery."
-        }
-        "update_agent_registration_required" => {
-            "Start or set up BroScribe Agent from the installed copy. Approve it in System Settings if asked, then retry."
-        }
-        "update_confirm_record_missing" => {
-            "BroScribe cannot verify this installation. Choose Roll back to restore the previous version."
-        }
-        "update_agent_unproven" => {
-            "BroScribe Agent hasn't confirmed the installed build. \
-                                    Restart the installed BroScribe and choose Finish recovery. \
-                                    Recording stays off until verification succeeds."
-        }
-        "not_configured" => "Automatic updates are off or not set up.",
+fn update_location_instructions_in(locale: Locale, host: HostPlatform) -> &'static str {
+    i18n::t_in(
+        locale,
+        match host {
+            HostPlatform::MacOs => Key::FeedbackSettingsUpdateMove,
+            HostPlatform::Windows | HostPlatform::Linux => Key::FeedbackSettingsUpdateReinstall,
+        },
+    )
+}
+
+fn known_refusal_in(locale: Locale, code: &str) -> Option<&'static str> {
+    let key = match code {
+        "recording_active" => Key::FeedbackSettingsUpdateRecording,
+        "update_installing" | "busy" | "update_busy" => Key::FeedbackSettingsUpdateBusy,
+        "daemon_unavailable" => Key::FeedbackSettingsUpdateAgentMissing,
+        "helper_outdated" => Key::FeedbackSettingsUpdateAgentOutdated,
+        "update_agent_registration_required" => Key::FeedbackSettingsUpdateRegister,
+        "update_confirm_record_missing" => Key::FeedbackSettingsUpdateVerify,
+        "update_agent_unproven" => Key::FeedbackSettingsUpdateUnproven,
+        "not_configured" => Key::FeedbackSettingsUpdateOff,
         "update_signature_invalid" | "update_signer_mismatch" => {
-            "The update isn't signed by the trusted publisher. Nothing was installed."
+            Key::FeedbackSettingsUpdateSignature
         }
         "update_location_unsupported" => {
-            update_location_instructions(NativePlatform::host_platform())
+            return Some(update_location_instructions_in(
+                locale,
+                NativePlatform::host_platform(),
+            ));
         }
-        "trust_store_unavailable" => {
-            "The system's certificates couldn't be read, so updates can't be downloaded."
-        }
-        CONFIG_STALE => "The update settings changed elsewhere. Try again.",
-        "update_changed" => {
-            "The pending update changed since you confirmed it, so nothing was \
-                             replaced. Check the details shown now and confirm again."
-        }
-        "update_foreign_stage" => {
-            "Another BroScribe data folder has an update pending for this \
-                                   installation. Finish or remove it there first."
-        }
-        "cancelled" => "Cancelled. Nothing was installed.",
+        "trust_store_unavailable" => Key::FeedbackSettingsUpdateCertificates,
+        CONFIG_STALE => Key::FeedbackSettingsUpdateStale,
+        "update_changed" => Key::FeedbackSettingsUpdateChanged,
+        "update_foreign_stage" => Key::FeedbackSettingsUpdateForeignStage,
+        "cancelled" => Key::FeedbackSettingsUpdateCanceled,
         _ => return None,
-    })
+    };
+    Some(i18n::t_in(locale, key))
 }
 
-/// The automatic check's failure: a known refusal after "The last check
-/// didn't finish.", otherwise "Couldn't check for updates. {Cause}.".
-pub fn last_check_failure(error: &CliError) -> String {
-    match known_refusal(&error.code) {
-        Some(refusal) => format!("The last check didn't finish. {refusal}"),
-        None => failure_text("Couldn't check for updates.", &error.user_text(), ""),
+fn last_check_failure_in(locale: Locale, error: &CliError) -> String {
+    match known_refusal_in(locale, &error.code) {
+        Some(refusal) => i18n::fmt_in(
+            locale,
+            Key::FeedbackSettingsUpdateLastCheck,
+            &[("cause", refusal)],
+        ),
+        None => failure_text(
+            i18n::t_in(locale, Key::FeedbackSettingsUpdateCheck),
+            &error.user_text_in(locale),
+            "",
+        ),
     }
 }
 
@@ -689,7 +710,7 @@ pub enum AutoCheck {
     Checked(CheckResult),
     /// The check failed: the CLI's answer, or the app's own failure around
     /// it ([`CliError::from_cli`] tells them apart), shown through
-    /// [`last_check_failure`].
+    /// [`last_check_failure_in`].
     Failed(CliError),
 }
 
@@ -1336,6 +1357,14 @@ pub(crate) enum UpdatesPrivacyState {
     NotSetUp,
 }
 
+/// Recovery is cleared by an agent status change, independent of the UI language.
+enum StepMessage {
+    Success(String),
+    Failed(Key),
+    Refused(CliError),
+    RecoveryAgentStopped,
+}
+
 pub struct UpdateView {
     cli: CliRunner,
     state: Option<WeakEntity<AppState>>,
@@ -1354,10 +1383,9 @@ pub struct UpdateView {
     install_focus: gpui::FocusHandle,
     rollback_focus: gpui::FocusHandle,
     banner_rollback_focus: gpui::FocusHandle,
-    /// `(is_error, text)`.
-    message: Option<(bool, String)>,
+    message: Option<StepMessage>,
     /// A failed foreground status read, cleared when local status recovers.
-    status_message: Option<(bool, String)>,
+    status_message: Option<CliError>,
     last_status_failed: bool,
     kept: bool,
     restart: Option<Restart>,
@@ -1476,8 +1504,19 @@ impl UpdateView {
         self.snapshot.as_ref()
     }
 
-    pub(crate) fn message(&self) -> Option<&(bool, String)> {
-        self.status_message.as_ref().or(self.message.as_ref())
+    fn message_in(&self, locale: Locale) -> Option<(bool, String)> {
+        if let Some(error) = &self.status_message {
+            return Some((true, refusal_text_in(locale, error)));
+        }
+        Some(match self.message.as_ref()? {
+            StepMessage::Success(text) => (false, text.clone()),
+            StepMessage::Failed(key) => (true, i18n::t_in(locale, *key).to_owned()),
+            StepMessage::Refused(error) => (true, refusal_text_in(locale, error)),
+            StepMessage::RecoveryAgentStopped => (
+                true,
+                i18n::t_in(locale, Key::FeedbackSettingsUpdateRecoveryStopped).to_owned(),
+            ),
+        })
     }
 
     pub(crate) fn privacy_summary(&self) -> UpdatesPrivacyState {
@@ -1562,7 +1601,7 @@ impl UpdateView {
                 self.last_status_failed = false;
                 self.status_message = None;
                 if snapshot.agent_running == Some(true)
-                    && matches!(&self.message, Some((true, text)) if text == RECOVERY_AGENT_STOPPED)
+                    && matches!(self.message, Some(StepMessage::RecoveryAgentStopped))
                 {
                     self.message = None;
                 }
@@ -1616,7 +1655,7 @@ impl UpdateView {
                 check.outcome = Some(AutoCheck::Failed(error));
             }
             if let Some(message) = check.finish(status_failed, &self.notices, cx) {
-                self.message = Some((false, message));
+                self.message = Some(StepMessage::Success(message));
             }
         } else if status_failed && self.notices.read(cx).verified_notice(cx).is_some() {
             ui_state::remember_update_notice(cx, |saved| {
@@ -1735,11 +1774,14 @@ impl UpdateView {
                     this.generation += 1;
                     this.reading.store(true, Ordering::SeqCst);
                     if let Err(error) = &status {
-                        this.status_message = Some((true, refusal_text(error)));
+                        this.status_message = Some(error.clone());
                     }
                 }
                 this.apply_local_status(started, config, status, check, cx);
-                if std::mem::take(&mut this.check_when_ready) && this.message().is_none() {
+                if std::mem::take(&mut this.check_when_ready)
+                    && this.message.is_none()
+                    && this.status_message.is_none()
+                {
                     this.check_from_menu(cx);
                 }
             })
@@ -1808,10 +1850,13 @@ impl UpdateView {
                 }
                 this.enter(Phase::Ready);
                 if let Err(error) = &status {
-                    this.status_message = Some((true, refusal_text(error)));
+                    this.status_message = Some(error.clone());
                 }
                 this.apply_local_status(started, config, status, check, cx);
-                if std::mem::take(&mut this.check_when_ready) && this.message().is_none() {
+                if std::mem::take(&mut this.check_when_ready)
+                    && this.message.is_none()
+                    && this.status_message.is_none()
+                {
                     this.check_from_menu(cx);
                 }
                 cx.notify();
@@ -1891,7 +1936,7 @@ impl UpdateView {
     ) {
         let outcome = match result {
             Err(error) if error.code == "cancelled" => {
-                self.message = Some((true, refusal_text(&error)));
+                self.message = Some(StepMessage::Refused(error));
                 None
             }
             result => {
@@ -1899,7 +1944,7 @@ impl UpdateView {
                 if let AutoCheck::Failed(error) = &outcome
                     && error.code == CONFIG_STALE
                 {
-                    self.message = Some((true, refusal_text(error)));
+                    self.message = Some(StepMessage::Refused(error.clone()));
                 }
                 Some(outcome)
             }
@@ -1924,7 +1969,8 @@ impl UpdateView {
                         Some("no_verified_update" | "up_to_date")
                     );
                     if unavailable {
-                        self.message = Some((false, "No verified update available.".into()));
+                        self.message =
+                            Some(StepMessage::Success("No verified update available.".into()));
                     }
                     self.notices.update(cx, |notices, cx| {
                         if !unavailable {
@@ -1945,8 +1991,7 @@ impl UpdateView {
                     } else {
                         Restart::Relaunch
                     });
-                    self.message = Some((
-                        false,
+                    self.message = Some(StepMessage::Success(
                         if handed_off {
                             "Quit BroScribe so the update can replace it. Recording stays off \
                              until you keep the new version or roll back."
@@ -1968,23 +2013,17 @@ impl UpdateView {
                                 }
                                 _ => None,
                             });
-                    self.message = Some((
-                        false,
-                        version.map_or_else(
-                            || "This version is kept. Recording is available again.".into(),
-                            |version| {
-                                format!(
-                                    "BroScribe {version} is kept. Recording is available again."
-                                )
-                            },
-                        ),
-                    ));
+                    self.message = Some(StepMessage::Success(version.map_or_else(
+                        || "This version is kept. Recording is available again.".into(),
+                        |version| {
+                            format!("BroScribe {version} is kept. Recording is available again.")
+                        },
+                    )));
                     self.restart = None;
                 }
                 Step::Rollback => {
                     self.restart = None;
-                    self.message = Some((
-                        false,
+                    self.message = Some(StepMessage::Success(
                         if value["state"] == "handed_off" {
                             "Quit BroScribe so the previous version can be restored."
                         } else {
@@ -1999,17 +2038,19 @@ impl UpdateView {
                     }
                 }
                 Step::Discard => {
-                    self.message = Some((false, "The download was removed.".into()));
+                    self.message = Some(StepMessage::Success("The download was removed.".into()));
                 }
                 Step::Recover => {
                     self.message = Some(if value["admission"]["agent"] == "not_running" {
-                        (true, RECOVERY_AGENT_STOPPED.into())
+                        StepMessage::RecoveryAgentStopped
                     } else {
-                        (false, "Recovery finished.".into())
+                        StepMessage::Success("Recovery finished.".into())
                     });
                 }
                 Step::SettingsSet { enabled, .. } => {
-                    self.message = Some((false, "Automatic update preference saved.".into()));
+                    self.message = Some(StepMessage::Success(
+                        "Automatic update preference saved.".into(),
+                    ));
                     if !enabled {
                         self.notices.update(cx, |notices, cx| {
                             notices.set_preferences(
@@ -2023,7 +2064,7 @@ impl UpdateView {
                     }
                 }
                 Step::ChannelSet { channel, .. } => {
-                    self.message = Some((false, "Release channel saved.".into()));
+                    self.message = Some(StepMessage::Success("Release channel saved.".into()));
                     let enabled = self.snapshot.as_ref().is_none_or(|s| s.enabled);
                     self.notices.update(cx, |notices, cx| {
                         notices.set_preferences(
@@ -2041,28 +2082,23 @@ impl UpdateView {
             Err(e) => {
                 let message = match (step, e.code.as_str()) {
                     (Step::Confirm, "update_agent_registration_required") => {
-                        "Recording stays off. Start or set up BroScribe Agent from the installed copy, approve it in System Settings if asked, then choose Keep this version again.".into()
+                        StepMessage::Failed(Key::FeedbackSettingsUpdateKeepRegister)
                     }
-                    (Step::Confirm, "update_agent_unproven") => failure_text(
-                        "Couldn't keep this version.",
-                        &e.user_text(),
-                        "Recording stays off.",
-                    ),
-                    (
-                        Step::Rollback | Step::Recover,
-                        "update_restored_agent_start_required",
-                    ) => {
+                    (Step::Confirm, "update_agent_unproven") => {
+                        StepMessage::Failed(Key::FeedbackSettingsUpdateKeepUnproven)
+                    }
+                    (Step::Rollback | Step::Recover, "update_restored_agent_start_required") => {
                         self.restart = Some(Restart::Relaunch);
                         self.notices.update(cx, |notices, cx| {
                             // The restored build is in place and its admission is still held.
                             notices.hold = Some(UpdateHold::Held { handed_off: false });
                             cx.notify();
                         });
-                        "The previous version is back. Restart BroScribe, start its agent, then choose Finish recovery before recording.".into()
+                        StepMessage::Failed(Key::FeedbackSettingsUpdateRecovered)
                     }
-                    _ => refusal_text(&e),
+                    _ => StepMessage::Refused(e),
                 };
-                self.message = Some((true, message));
+                self.message = Some(message);
             }
         }
         self.refresh(cx);
@@ -2121,7 +2157,7 @@ impl UpdateView {
                     }
                     Err(error) => {
                         this.enter(Phase::Ready);
-                        this.message = Some((true, refusal_text(&error)));
+                        this.message = Some(StepMessage::Refused(error.clone()));
                         if error.code == "not_configured" {
                             this.refresh(cx);
                         }
@@ -2304,7 +2340,9 @@ impl UpdateView {
         };
         self.enter(Phase::Ready);
         if self.recording(cx) {
-            self.message = Some((true, "Finish recording before replacing BroScribe.".into()));
+            self.message = Some(StepMessage::Failed(
+                Key::FeedbackSettingsUpdateFinishRecording,
+            ));
             cx.notify();
             return;
         }
@@ -2316,7 +2354,7 @@ impl UpdateView {
             Ok(expected) => self.run(step, Some(expected), cx),
             Err(e) => {
                 tracing::warn!(error = %e, "writing the confirmed update");
-                self.message = Some((true, refusal_text(&CliError::new("internal", ""))));
+                self.message = Some(StepMessage::Refused(CliError::new("internal", "")));
                 cx.notify();
             }
         }
@@ -2591,7 +2629,7 @@ impl UpdateView {
             parts.push(Part::Node(kit::status_line(
                 "updates-last-check",
                 StatusKind::Failed,
-                last_check_failure(error),
+                last_check_failure_in(i18n::locale(cx), error),
                 cx,
             )));
         }
@@ -2714,7 +2752,7 @@ impl UpdateView {
         if !super::exit_drafts_pending(cx) {
             return false;
         }
-        self.message = Some((true, super::EXIT_DRAFTS.into()));
+        self.message = Some(StepMessage::Failed(Key::FeedbackSettingsExitDrafts));
         cx.notify();
         true
     }
@@ -2760,15 +2798,15 @@ impl UpdateView {
             }
             (Phase::Ready | Phase::Confirming, _) => {}
         }
-        if let Some((error, text)) = self.message() {
+        if let Some((error, text)) = self.message_in(i18n::locale(cx)) {
             parts.push(Part::Node(status_line(
                 "updates-message",
-                if *error {
+                if error {
                     StatusKind::Failed
                 } else {
                     StatusKind::Done
                 },
-                text.clone(),
+                text,
                 cx,
             )));
         }
@@ -2824,7 +2862,11 @@ impl UpdateView {
             })
         };
         if let Some(runner) = &snapshot.runner {
-            parts.push(note("updates-runner", Role::Status, runner.clone()));
+            parts.push(note(
+                "updates-runner",
+                Role::Status,
+                runner.text_in(i18n::locale(cx)),
+            ));
         }
         if snapshot.handed_off {
             parts.push(note(
@@ -2841,7 +2883,7 @@ impl UpdateView {
                 parts.push(note(
                     "updates-state",
                     Role::Alert,
-                    refusal_text(&CliError::new(code, message.clone())),
+                    refusal_text_in(i18n::locale(cx), &CliError::new(code, message.clone())),
                 ));
                 parts.push(Part::control(
                     Button::new("updates-retry")
@@ -3047,7 +3089,7 @@ impl UpdateView {
             hold,
             enabled: self.phase == Phase::Ready && !recording,
             pending,
-            message: self.message().cloned(),
+            message: self.message_in(i18n::locale(cx)),
             dismissible,
         })
     }
@@ -4027,13 +4069,27 @@ mod tests {
     #[test]
     fn update_location_recovery_follows_the_host() {
         assert!(
-            update_location_instructions(HostPlatform::MacOs).contains("Move it to Applications")
+            update_location_instructions_in(Locale::EnUs, HostPlatform::MacOs)
+                .contains("Move it to Applications")
         );
         for host in [HostPlatform::Windows, HostPlatform::Linux] {
             assert_eq!(
-                update_location_instructions(host),
+                update_location_instructions_in(Locale::EnUs, host),
                 "BroScribe can't update itself where it's installed. Reinstall it in a folder you can write to, then try again."
             );
+        }
+    }
+
+    #[test]
+    fn failed_runner_and_agent_restart_keep_raw_service_details_out_of_the_ui() {
+        let runner = RunnerResult::parse(&json!({
+            "outcome": { "state": "failed", "message": "/synthetic/private" },
+            "agent_start_error": "service details"
+        }));
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let text = runner.text_in(locale);
+            assert!(text.contains(i18n::t_in(locale, Key::FeedbackSettingsUpdateRestartFailed)));
+            assert!(!text.contains("private") && !text.contains("service details"));
         }
     }
 
@@ -4059,7 +4115,7 @@ mod tests {
         assert!(snapshot.enabled && snapshot.configured && snapshot.admission_held);
         assert!(!snapshot.handed_off);
         assert_eq!(snapshot.signer_pin.as_deref(), Some("TEAMID1234"));
-        let runner = snapshot.runner.unwrap();
+        let runner = snapshot.runner.unwrap().text_in(Locale::EnUs);
         assert!(runner.contains("1.2.0 (build 11) was installed"));
         assert!(runner.contains("BroScribe Agent didn't restart"));
 
@@ -4270,11 +4326,14 @@ mod tests {
             "Couldn't continue the update. Bad hash."
         );
         assert_eq!(
-            last_check_failure(&CliError::new("spawn", "/x/broscribe: not found")),
+            last_check_failure_in(
+                Locale::EnUs,
+                &CliError::new("spawn", "/x/broscribe: not found")
+            ),
             "Couldn't check for updates. BroScribe's command-line tool couldn't start."
         );
         assert!(
-            last_check_failure(&CliError::new("trust_store_unavailable", "x"))
+            last_check_failure_in(Locale::EnUs, &CliError::new("trust_store_unavailable", "x"))
                 .starts_with("The last check didn't finish. ")
         );
     }
@@ -4545,7 +4604,7 @@ mod tests {
         assert!(view.read_with(cx, |view, cx| {
             view.banner_state(cx).is_none()
                 && view
-                    .message
+                    .message_in(i18n::locale(cx))
                     .as_ref()
                     .is_some_and(|(error, text)| *error && text.contains("Try again"))
         }));
@@ -4758,7 +4817,9 @@ mod tests {
         }
         assert_eq!(ran(dir.path(), "update status"), reads + 2);
         assert_eq!(ran(dir.path(), "update check"), 0);
-        view.read_with(cx, |view, _| assert_eq!(view.message(), None));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.message_in(Locale::EnUs).as_ref(), None)
+        });
 
         assert_eq!(cx.update(rendered_update_switch), "False");
         click_switch(cx);
@@ -5011,7 +5072,7 @@ mod tests {
             (
                 Step::Confirm,
                 "update_agent_unproven",
-                "Couldn't keep this version. The agent did not prove its build. Recording stays off.",
+                "Couldn't keep this version. BroScribe Agent didn't confirm the installed build. Recording stays off.",
                 Some("Restart the installed BroScribe and choose Finish recovery."),
                 None,
             ),
@@ -5040,7 +5101,10 @@ mod tests {
             view.update(cx, |view, cx| view.finished(step, Err(error), cx));
             cx.run_until_parked();
             view.read_with(cx, |view, cx| {
-                assert_eq!(view.message(), Some(&(true, expected.into())));
+                assert_eq!(
+                    view.message_in(Locale::EnUs).as_ref(),
+                    Some(&(true, expected.into()))
+                );
                 assert_eq!(view.restart(), restart);
                 let notices = view.notices.read(cx);
                 assert!(notices.holding());
@@ -5055,13 +5119,19 @@ mod tests {
             assert_eq!(snapshot.agent_running, Some(false));
             assert_eq!(snapshot.state, UpdateState::Idle);
             assert!(!snapshot.admission_known);
-            assert_eq!(view.message(), Some(&(true, recovery.into())));
+            assert_eq!(
+                view.message_in(Locale::EnUs).as_ref(),
+                Some(&(true, recovery.into()))
+            );
             assert_eq!(view.restart(), Some(Restart::Relaunch));
             assert!(view.notices.read(cx).notice_deferred(false));
             assert!(view.notices.read(cx).visible_offer(false).is_none());
             let banner = view.banner_state(cx).unwrap();
             assert_eq!(banner.hold, Some(UpdateHold::Held { handed_off: false }));
-            assert_eq!(banner.message.as_ref(), view.message());
+            assert_eq!(
+                banner.message.as_ref(),
+                view.message_in(Locale::EnUs).as_ref()
+            );
             assert!(banner.available.is_none());
         });
     }
@@ -5263,7 +5333,7 @@ mod tests {
                     }),
                     cx,
                 );
-                assert_eq!(view.message(), None);
+                assert_eq!(view.message_in(Locale::EnUs).as_ref(), None);
                 assert!(view.notices.read(cx).latest().is_none());
             });
             view.update(cx, |view, cx| view.apply_config(Config::default(), cx));
@@ -6126,7 +6196,7 @@ exec sleep 60
                 assert_eq!(this.phase(), &Phase::Ready, "no confirmation is reused");
                 assert_eq!(this.pending(), None);
                 assert_eq!(
-                    this.message(),
+                    this.message_in(Locale::EnUs).as_ref(),
                     Some(&(true, refusal_text(&CliError::new("update_changed", ""))))
                 );
                 assert_eq!(this.restart(), None, "nothing was installed");
@@ -6185,7 +6255,7 @@ exec sleep 60
         window
             .update(cx, |this, _, _| {
                 assert_eq!(
-                    this.message(),
+                    this.message_in(Locale::EnUs).as_ref(),
                     Some(&(true, refusal_text(&CliError::new("update_changed", ""))))
                 );
                 assert_eq!(this.restart(), None);
@@ -6221,7 +6291,7 @@ exec sleep 60
         window
             .update(cx, |this, _, _| {
                 assert_eq!(this.phase(), &Phase::Ready);
-                assert_eq!(this.message(), None);
+                assert_eq!(this.message_in(Locale::EnUs).as_ref(), None);
                 assert_eq!(this.snapshot().unwrap().settings_revision, Some(3));
             })
             .unwrap();
@@ -6234,8 +6304,8 @@ exec sleep 60
             .update(cx, |this, _, _| {
                 assert_eq!(this.phase(), &Phase::Ready, "never left loading");
                 assert_eq!(this.snapshot(), None);
-                let (error, text) = this.message().expect("an explicit error");
-                assert!(*error);
+                let (error, text) = this.message_in(Locale::EnUs).expect("an explicit error");
+                assert!(error);
                 // Too large is a failure of the tool in words; its code and
                 // the byte count stay in the log (WRT-04).
                 assert_eq!(
@@ -6368,7 +6438,7 @@ exec sleep 60
                 .update(cx, |this, _, _| {
                     assert_eq!(this.phase(), &Phase::Ready);
                     assert_eq!(
-                        this.message(),
+                        this.message_in(Locale::EnUs).as_ref(),
                         Some(&(true, refusal_text(&CliError::new("cancelled", ""))))
                     );
                 })
@@ -6382,7 +6452,11 @@ exec sleep 60
         window
             .update(cx, |this, _, _| {
                 assert_eq!(this.phase(), &Phase::Ready);
-                assert_eq!(this.message(), None, "staged: its own answer");
+                assert_eq!(
+                    this.message_in(Locale::EnUs).as_ref(),
+                    None,
+                    "staged: its own answer"
+                );
             })
             .unwrap();
         assert_eq!(ran(dir.path(), "update download"), 1);
@@ -6406,8 +6480,8 @@ exec sleep 60
             .update(cx, |this, _, _| {
                 assert_eq!(this.phase(), &Phase::Ready);
                 assert_eq!(this.restart(), Some(Restart::Relaunch));
-                let (error, text) = this.message().expect("the install's answer");
-                assert!(!*error && text.contains("is installed"), "{text}");
+                let (error, text) = this.message_in(Locale::EnUs).expect("the install's answer");
+                assert!(!error && text.contains("is installed"), "{text}");
             })
             .unwrap();
         assert_eq!(sent_expectation(dir.path()), exact(10, 11));
@@ -6693,7 +6767,7 @@ exec sleep 60
         view.update(cx, |this, cx| {
             assert_eq!(this.phase(), &Phase::Ready);
             assert_eq!(
-                this.message(),
+                this.message_in(Locale::EnUs).as_ref(),
                 Some(&(false, "Recovery finished.".to_owned()))
             );
             let snapshot = this.snapshot().expect("read again after recovering");
@@ -6738,20 +6812,30 @@ exec sleep 60
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.phase(), &Phase::Ready);
-            let (error, message) = view.message().unwrap();
-            assert!(*error);
+            let (error, message) = view.message_in(Locale::EnUs).unwrap();
+            assert!(error);
             assert_eq!(message, "Start BroScribe Agent to finish recovery.");
+            assert_eq!(
+                view.message_in(Locale::PtBr),
+                Some((
+                    true,
+                    "Inicie o BroScribe Agent para concluir a recuperação.".into()
+                ))
+            );
             assert!(view.snapshot().unwrap().admission_held);
             assert!(view.notices.read(cx).holding());
         });
         assert_eq!(ran(dir.path(), "update recover"), 1);
 
         std::fs::write(&path, status.to_string()).unwrap();
-        cx.update(|cx| admission_changed(true, cx));
+        cx.update(|cx| {
+            i18n::apply_locale(Locale::FrFr, cx);
+            admission_changed(true, cx);
+        });
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.snapshot().unwrap().agent_running, Some(true));
-            assert_eq!(view.message(), None);
+            assert_eq!(view.message_in(Locale::EnUs).as_ref(), None);
             let banner = view.banner_state(cx).unwrap();
             assert_eq!(banner.hold, Some(UpdateHold::Held { handed_off: false }));
             assert!(banner.enabled);
@@ -7110,7 +7194,7 @@ exec sleep 60
         view.read_with(cx, |this, _| {
             assert_eq!(this.phase(), &Phase::Ready);
             assert_eq!(
-                this.message(),
+                this.message_in(Locale::EnUs).as_ref(),
                 Some(&(false, "Release channel saved.".to_owned()))
             );
             let snapshot = this.snapshot().unwrap();

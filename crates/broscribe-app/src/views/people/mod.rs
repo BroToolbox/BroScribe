@@ -800,7 +800,9 @@ fn prepare_cache<V: 'static>(
     });
     cx.spawn(async move |this, cx| {
         let result = async {
-            let job = enqueue.await.map_err(|error| core_user_text(&error))?;
+            let job = enqueue
+                .await
+                .map_err(|error| crate::jobs::core_user_text_in(locale, &error))?;
             state.update(cx, |state, cx| state.kick_jobs(cx));
             loop {
                 let lib = lib.clone();
@@ -817,16 +819,18 @@ fn prepare_cache<V: 'static>(
                             &meeting_id,
                             &sha256,
                         )
-                        .map_err(|error| core_user_text(&error))?
+                        .map_err(|error| crate::jobs::core_user_text_in(locale, &error))?
                         .is_some()
                         {
                             return Ok(true);
                         }
-                        let job = job.map_err(|error| core_user_text(&error))?;
+                        let job =
+                            job.map_err(|error| crate::jobs::core_user_text_in(locale, &error))?;
                         match job.state {
-                            JobState::Failed => {
-                                Err(crate::jobs::playback_cache_failure(job.error.as_deref()))
-                            }
+                            JobState::Failed => Err(crate::jobs::playback_cache_failure_in(
+                                locale,
+                                job.error.as_deref(),
+                            )),
                             JobState::Done => {
                                 Err(i18n::t_in(locale, Key::PeopleStatePreparedMissing).into())
                             }

@@ -27,7 +27,8 @@ use gpui::{
 };
 use serde_json::Value;
 
-use crate::jobs::{ChildKind, failure_text, sentence};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::{ChildKind, failure_text, refusal_text_in};
 use crate::state::AppState;
 use crate::ui::kit::{self, StatusKind};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -154,9 +155,6 @@ fn error_of(v: &Value) -> Option<String> {
     Some(v["error"].as_str().unwrap_or("").trim().to_owned())
 }
 
-/// The CLI's answer could not be read.
-const UNEXPECTED_ANSWER: &str = "BroScribe got an answer it didn't expect.";
-
 /// `agents status`; `None` when the answer is not one.
 pub fn parse_status(v: &Value) -> Option<AgentsStatus> {
     let cli = v["cli"]["path"].as_str()?.to_owned();
@@ -265,13 +263,18 @@ pub fn shell_quote(s: &str) -> String {
 
 /// An `agents install|uninstall` item (`link`, `skill:<target>`,
 /// `setting:skill_enabled`) as people read it.
-fn item_label(item: &str) -> Cow<'static, str> {
+fn item_label_in(locale: Locale, item: &str) -> Cow<'static, str> {
     match item {
-        "link" => "Terminal command".into(),
-        "skill:agents" => "BroScribe skill".into(),
-        "setting:skill_enabled" => "the saved skill setting".into(),
+        "link" => i18n::t_in(locale, Key::FeedbackSettingsTerminal).into(),
+        "skill:agents" => i18n::t_in(locale, Key::FeedbackSettingsSkill).into(),
+        "setting:skill_enabled" => i18n::t_in(locale, Key::FeedbackSettingsSavedSkill).into(),
         other => match other.strip_prefix("skill:") {
-            Some(id) => format!("{} skill", tool_name(id)).into(),
+            Some(id) => i18n::fmt_in(
+                locale,
+                Key::FeedbackSettingsToolSkill,
+                &[("tool", &tool_name(id))],
+            )
+            .into(),
             None => other.to_owned().into(),
         },
     }
@@ -510,8 +513,9 @@ impl AgentsView {
                     return;
                 }
                 this.status = Some(match result {
-                    Ok(v) => parse_status(&v).ok_or_else(|| UNEXPECTED_ANSWER.to_owned()),
-                    Err(e) => Err(e.user_text()),
+                    Ok(v) => parse_status(&v)
+                        .ok_or_else(|| i18n::t(Key::CommonUnexpectedAnswer, cx).to_owned()),
+                    Err(e) => Err(e.user_text_in(i18n::locale(cx))),
                 });
                 cx.notify();
             })
@@ -591,8 +595,8 @@ impl AgentsView {
                             Err(e) => {
                                 stale = true;
                                 Err(failure_text(
-                                    "Couldn't change agent access.",
-                                    &e.user_text(),
+                                    i18n::t(Key::FeedbackSettingsAgentAccess, cx),
+                                    &e.user_text_in(i18n::locale(cx)),
                                     "",
                                 ))
                             }
@@ -610,16 +614,16 @@ impl AgentsView {
                             Ok(None) => {
                                 stale = true;
                                 Err(failure_text(
-                                    "Couldn't change MCP access.",
-                                    UNEXPECTED_ANSWER,
+                                    i18n::t(Key::FeedbackSettingsMcpAccess, cx),
+                                    i18n::t(Key::CommonUnexpectedAnswer, cx),
                                     "",
                                 ))
                             }
                             Err(e) => {
                                 stale = true;
                                 Err(failure_text(
-                                    "Couldn't change MCP access.",
-                                    &e.user_text(),
+                                    i18n::t(Key::FeedbackSettingsMcpAccess, cx),
+                                    &e.user_text_in(i18n::locale(cx)),
                                     "",
                                 ))
                             }
@@ -700,7 +704,7 @@ impl AgentsView {
     }
 
     /// The last install or uninstall, one line per item.
-    pub fn item_lines(&self) -> Vec<Line> {
+    pub fn item_lines_in(&self, locale: Locale) -> Vec<Line> {
         match &self.items {
             None => Vec::new(),
             Some(Err(e)) => vec![(true, e.clone())],
@@ -714,15 +718,19 @@ impl AgentsView {
                 .map(|i| match (&i.error, &i.skipped) {
                     (Some(cause), _) => {
                         let detail = i.error_code.as_deref().map_or_else(
-                            || sentence(cause),
+                            || refusal_text_in(locale, cause),
                             |code| {
-                                sentence(&crate::jobs::CliError::answered(code, cause).user_text())
+                                crate::jobs::CliError::answered(code, cause).user_text_in(locale)
                             },
                         );
                         (
                             true,
                             failure_text(
-                                &format!("Couldn't change {}.", item_label(&i.item)),
+                                &i18n::fmt_in(
+                                    locale,
+                                    Key::FeedbackSettingsChangeTool,
+                                    &[("item", &item_label_in(locale, &i.item))],
+                                ),
                                 &detail,
                                 "",
                             ),
@@ -730,9 +738,15 @@ impl AgentsView {
                     }
                     (None, Some(_)) => (
                         false,
-                        format!("{}: not available on this system", item_label(&i.item)),
+                        format!(
+                            "{}: not available on this system",
+                            item_label_in(locale, &i.item)
+                        ),
                     ),
-                    (None, None) => (false, format!("{}: {} done.", item_label(&i.item), i.path)),
+                    (None, None) => (
+                        false,
+                        format!("{}: {} done.", item_label_in(locale, &i.item), i.path),
+                    ),
                 })
                 .collect(),
         }
@@ -740,9 +754,9 @@ impl AgentsView {
 
     /// The `mcp enable|disable` run here, one line per agent; before one
     /// runs, the saved result of the last one (from `agents status`).
-    pub fn mcp_lines(&self) -> Vec<Line> {
+    pub fn mcp_lines_in(&self, locale: Locale) -> Vec<Line> {
         match &self.mcp {
-            None => self.last_registration_lines(),
+            None => self.last_registration_lines_in(locale),
             Some(Err(e)) => vec![(true, e.clone())],
             Some(Ok(outcome)) if outcome.agents.is_empty() => vec![(
                 false,
@@ -771,15 +785,16 @@ impl AgentsView {
                     Some(cause) => (
                         true,
                         failure_text(
-                            &if outcome.enabled {
-                                format!("Couldn't register MCP access with {}.", tool_name(&a.name))
-                            } else {
-                                format!(
-                                    "Couldn't remove the registration from {}.",
-                                    tool_name(&a.name)
-                                )
-                            },
-                            &sentence(cause),
+                            &i18n::fmt_in(
+                                locale,
+                                if outcome.enabled {
+                                    Key::FeedbackSettingsRegister
+                                } else {
+                                    Key::FeedbackSettingsUnregister
+                                },
+                                &[("tool", &tool_name(&a.name))],
+                            ),
+                            &refusal_text_in(locale, cause),
                             "",
                         ),
                     ),
@@ -788,7 +803,7 @@ impl AgentsView {
         }
     }
 
-    fn last_registration_lines(&self) -> Vec<Line> {
+    fn last_registration_lines_in(&self, locale: Locale) -> Vec<Line> {
         let Some(Ok(AgentsStatus {
             last_registration: Some(last),
             ..
@@ -797,9 +812,9 @@ impl AgentsView {
             return Vec::new();
         };
         let record_head = match last.action.as_str() {
-            "enable" => "Last change (turned on)",
-            "disable" => "Last change (turned off)",
-            _ => "Last change",
+            "enable" => i18n::t_in(locale, Key::FeedbackSettingsLastOn),
+            "disable" => i18n::t_in(locale, Key::FeedbackSettingsLastOff),
+            _ => i18n::t_in(locale, Key::FeedbackSettingsLast),
         };
         if last.agents.is_empty() {
             return vec![(
@@ -812,7 +827,7 @@ impl AgentsView {
             .map(|a| {
                 let name = tool_name(&a.name);
                 let row_head = if a.action.is_some() {
-                    "Last change"
+                    i18n::t_in(locale, Key::FeedbackSettingsLast)
                 } else {
                     record_head
                 };
@@ -829,8 +844,12 @@ impl AgentsView {
                     Some(cause) => (
                         true,
                         failure_text(
-                            &format!("{row_head}: {name} didn't finish."),
-                            &sentence(cause),
+                            &i18n::fmt_in(
+                                locale,
+                                Key::FeedbackSettingsToolFailed,
+                                &[("action", row_head), ("tool", &name)],
+                            ),
+                            &refusal_text_in(locale, cause),
                             "",
                         ),
                     ),
@@ -886,7 +905,7 @@ impl Render for AgentsView {
             .map(|el| match &self.status {
                 Some(Err(cause)) => el.child(kit::retry_line(
                     "agents-status-error",
-                    failure_text("Couldn't check AI tools.", cause, ""),
+                    failure_text(i18n::t(Key::FeedbackSettingsTools, cx), cause, ""),
                     cx,
                     |this, _, cx| this.reload(cx),
                 )),
@@ -939,7 +958,7 @@ impl Render for AgentsView {
             )
             .child(lines_el(
                 "agents-item-line",
-                self.item_lines(),
+                self.item_lines_in(i18n::locale(cx)),
                 Some(StatusKind::Done),
                 cx,
             ));
@@ -987,7 +1006,7 @@ impl Render for AgentsView {
             })
             .child(lines_el(
                 "agents-mcp-line",
-                self.mcp_lines(),
+                self.mcp_lines_in(i18n::locale(cx)),
                 Some(StatusKind::Done),
                 cx,
             ))
@@ -1233,11 +1252,17 @@ pub(crate) mod tests {
         assert_eq!(ids, 8, "a new registry agent needs a line above");
         assert_eq!(skill_label("agy"), "Skill for Antigravity CLI");
         assert_eq!(skill_label("agents"), "BroScribe skill");
-        assert_eq!(item_label("skill:copilot"), "GitHub Copilot skill");
-        assert_eq!(item_label("skill:agents"), "BroScribe skill");
-        assert_eq!(item_label("link"), "Terminal command");
         assert_eq!(
-            item_label("setting:skill_enabled"),
+            item_label_in(Locale::EnUs, "skill:copilot"),
+            "GitHub Copilot skill"
+        );
+        assert_eq!(
+            item_label_in(Locale::EnUs, "skill:agents"),
+            "BroScribe skill"
+        );
+        assert_eq!(item_label_in(Locale::EnUs, "link"), "Terminal command");
+        assert_eq!(
+            item_label_in(Locale::EnUs, "setting:skill_enabled"),
             "the saved skill setting"
         );
     }
@@ -1359,7 +1384,7 @@ pub(crate) mod tests {
             assert!(this.controls_enabled());
             let s = this.status().unwrap().as_ref().unwrap();
             assert_eq!(s.link_state, "ours", "the answer's status is taken in");
-            let items = this.item_lines();
+            let items = this.item_lines_in(Locale::EnUs);
             assert_eq!(items.len(), 3, "{items:?}");
             assert!(has_ok(&items, "/synthetic/home/.local/bin/broscribe"));
             assert!(has_ok(&items, "/synthetic/home/.agents/skills/broscribe"));
@@ -1377,7 +1402,7 @@ pub(crate) mod tests {
                 this.status().unwrap().as_ref().unwrap().link_state,
                 "missing"
             );
-            assert_eq!(this.item_lines().len(), 1);
+            assert_eq!(this.item_lines_in(Locale::EnUs).len(), 1);
         });
     }
 
@@ -1397,7 +1422,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.mcp_enabled(), Some(true));
-            let lines = this.mcp_lines();
+            let lines = this.mcp_lines_in(Locale::EnUs);
             assert!(has_ok(&lines, "Claude Code"), "{lines:?}");
             assert!(has_error(&lines, "Synthetic vendor failure."), "{lines:?}");
         });
@@ -1412,7 +1437,7 @@ pub(crate) mod tests {
         );
         view.read_with(cx, |this, _| {
             assert_eq!(this.mcp_enabled(), Some(false));
-            assert!(has_ok(&this.mcp_lines(), "Claude Code"));
+            assert!(has_ok(&this.mcp_lines_in(Locale::EnUs), "Claude Code"));
             assert!(this.controls_enabled());
         });
     }
@@ -1608,7 +1633,9 @@ pub(crate) mod tests {
     fn the_saved_last_registration_is_shown_until_one_runs(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (view, cx) = agents_window(cx, dir.path());
-        view.read_with(cx, |this, _| assert!(this.mcp_lines().is_empty()));
+        view.read_with(cx, |this, _| {
+            assert!(this.mcp_lines_in(Locale::EnUs).is_empty())
+        });
         let mut status: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
                 .unwrap();
@@ -1621,7 +1648,7 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.reload(cx));
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
-            let lines = this.mcp_lines();
+            let lines = this.mcp_lines_in(Locale::EnUs);
             assert!(
                 has_ok(&lines, "Last change (turned on): Claude Code registered"),
                 "{lines:?}"
@@ -1643,7 +1670,7 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.set_mcp(true, cx));
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
-            let lines = this.mcp_lines();
+            let lines = this.mcp_lines_in(Locale::EnUs);
             assert!(lines.iter().all(|(_, t)| !t.contains("Last change")));
             assert!(has_error(&lines, "Synthetic vendor failure."), "{lines:?}");
         });
@@ -1662,7 +1689,11 @@ pub(crate) mod tests {
             ["agents status", "mcp enable", "agents status"]
         );
         view.read_with(cx, |this, _| {
-            assert!(this.mcp_lines().iter().all(|(error, _)| *error));
+            assert!(
+                this.mcp_lines_in(Locale::EnUs)
+                    .iter()
+                    .all(|(error, _)| *error)
+            );
             assert!(this.controls_enabled());
         });
     }
@@ -1710,7 +1741,7 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.install(cx));
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
-            let items = this.item_lines();
+            let items = this.item_lines_in(Locale::EnUs);
             assert!(
                 items
                     .iter()
@@ -1746,7 +1777,7 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.uninstall(cx));
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
-            let items = this.item_lines();
+            let items = this.item_lines_in(Locale::EnUs);
             let (_, line) = items
                 .iter()
                 .find(|(err, line)| *err && line.contains("the saved skill setting"))
@@ -1802,7 +1833,7 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.reload(cx));
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
-            let lines = this.last_registration_lines();
+            let lines = this.last_registration_lines_in(Locale::EnUs);
             assert_eq!(lines, [(false, "Last change: Codex registered".to_owned())]);
         });
 
@@ -1829,7 +1860,7 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.reload(cx));
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
-            let lines = this.last_registration_lines();
+            let lines = this.last_registration_lines_in(Locale::EnUs);
             assert_eq!(
                 lines[0],
                 (

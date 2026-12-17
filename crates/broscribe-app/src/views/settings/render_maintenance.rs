@@ -305,11 +305,11 @@ impl SettingsView {
                         StatusKind::Failed,
                         failure_text(
                             if dismissing {
-                                "Couldn't dismiss the removal request."
+                                i18n::t(Key::FeedbackSettingsDismissRemoval, cx)
                             } else {
-                                "Couldn't try the deletion again."
+                                i18n::t(Key::FeedbackSettingsRetryDeletion, cx)
                             },
-                            &error.user_text(),
+                            &error.user_text_in(i18n::locale(cx)),
                             "",
                         ),
                     ),
@@ -621,7 +621,7 @@ impl SettingsView {
                     .children(RepairScope::ALL.map(|scope| {
                         kit::focus_target(
                             Checkbox::new(format!("settings-repair-scope-{}", scope.key()))
-                                .label(scope.label())
+                                .label(scope.label_in(i18n::locale(cx)))
                                 .checked(self.maintenance.repair_scopes.contains(&scope))
                                 .disabled(library_idle.is_err())
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {

@@ -10,10 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::ui::kit;
 
-use crate::ui::format::{count, plural};
 use crate::ui::kit::Button;
 use crate::ui::kit::Input;
 use broscribe_core::MeetingId;
@@ -425,11 +424,18 @@ impl ImportForm {
 /// Why importing a file failed, in words (WRT-04): a file whose audio can't
 /// be decoded (`decode`) is said as such; anything else is
 /// [`CliError::user_text`].
-pub fn import_cause(error: &CliError) -> String {
-    match error.code.as_str() {
-        "decode" if error.from_cli => "BroScribe couldn't read the file's audio.".to_owned(),
-        _ => error.user_text(),
-    }
+fn import_cause(locale: Locale, error: &CliError) -> String {
+    let key = match (error.from_cli, error.code.as_str()) {
+        (true, "decode") => Key::FeedbackCauseAudio,
+        (false, "closing") => Key::FeedbackImportClosing,
+        (false, "bad_path") => Key::ImportBadPath,
+        _ => return error.user_text_in(locale),
+    };
+    i18n::t_in(locale, key).to_owned()
+}
+
+fn quoted(locale: Locale, name: &str) -> String {
+    i18n::fmt_in(locale, Key::FeedbackImportQuote, &[("name", name)])
 }
 
 /// The child's outcome, kept with its run so actions always address that run.
@@ -522,7 +528,7 @@ impl ImportOutcome {
             })
     }
 
-    fn rerun_reason(&self) -> &'static str {
+    fn rerun_reason(&self, locale: Locale) -> &'static str {
         let changed = self.0["notes"]
             .as_array()
             .into_iter()
@@ -533,9 +539,9 @@ impl ImportOutcome {
                     || note.starts_with("the hint evidence of this batch kept changing")
             });
         if changed {
-            "The voice information used by this import changed. Try again."
+            i18n::t_in(locale, Key::FeedbackImportChanged)
         } else {
-            "This batch stopped before it finished. Try again."
+            i18n::t_in(locale, Key::FeedbackImportInterrupted)
         }
     }
 
@@ -570,8 +576,15 @@ impl ImportOutcome {
             })
     }
 
-    fn words(&self, name: &str) -> String {
-        let mut words = self.summary_words(name);
+    fn words(&self, locale: Locale, name: &str) -> String {
+        let mut words = self.summary_words(locale, name);
+        let entry_label = |index| {
+            i18n::fmt_in(
+                locale,
+                Key::FeedbackImportEntry,
+                &[("n", &ui::format::integer_in(locale, index))],
+            )
+        };
         let copies = self.0["imported"]
             .as_array()
             .into_iter()
@@ -581,8 +594,8 @@ impl ImportOutcome {
             .map(|(index, entry)| {
                 entry["source_path"]
                     .as_str()
-                    .map(|path| format!("“{}”", file_label(Path::new(path))))
-                    .unwrap_or_else(|| format!("Entry {}", index + 1))
+                    .map(|path| quoted(locale, &file_label(Path::new(path))))
+                    .unwrap_or_else(|| entry_label(index + 1))
             })
             .chain(
                 self.0["notes"]
@@ -598,15 +611,13 @@ impl ImportOutcome {
                             .parse::<usize>()
                             .ok()?
                             .checked_add(1)?;
-                        Some(format!("Entry {entry}"))
+                        Some(entry_label(entry))
                     }),
             );
         for entry in copies {
             append_notice(
                 &mut words,
-                &format!(
-                    "{entry} was copied from BroScribe storage and the original stayed in place."
-                ),
+                &i18n::fmt_in(locale, Key::FeedbackImportCopied, &[("entry", &entry)]),
             );
         }
         for recovery in self.0["completed_moves"].as_array().into_iter().flatten() {
@@ -614,45 +625,53 @@ impl ImportOutcome {
                 let label = file_label(Path::new(recovery["source"].as_str().unwrap_or_default()));
                 append_notice(
                     &mut words,
-                    &format!(
-                        "Finished importing “{label}”. The original stayed in BroScribe storage."
-                    ),
+                    &i18n::fmt_in(locale, Key::FeedbackImportFinishedCopy, &[("name", &label)]),
                 );
             }
         }
         words
     }
 
-    fn summary_words(&self, name: &str) -> String {
+    fn summary_words(&self, locale: Locale, name: &str) -> String {
+        let named_line = |key| i18n::fmt_in(locale, key, &[("name", name)]);
+        let from = |detail: &str| {
+            i18n::fmt_in(
+                locale,
+                Key::FeedbackImportFrom,
+                &[("name", name), ("detail", detail)],
+            )
+        };
+        let count = |key, n| i18n::plural_in(locale, key, n);
         let value = &self.0;
         let failures = self.failures();
         if value["already_exists"].as_bool() == Some(true) {
-            return format!("{name} is already in the library.");
+            return named_line(Key::FeedbackImportExisting);
         }
         if let Some(imported) = value["imported"].as_array() {
-            let mut words = format!("From {name}: {} imported", imported.len());
+            let mut words = count(PluralKey::FeedbackImportImported, imported.len() as u64);
             if failures > 0 {
-                words.push_str(&format!(", {failures} couldn’t be read"));
+                let failed = count(PluralKey::FeedbackImportUnreadable, failures as u64);
+                words.push_str(&format!(", {failed}"));
                 let first = &value["failed"][0];
-                let cause = import_cause(&CliError::answered(
-                    first["code"].as_str().unwrap_or_default(),
-                    first["message"].as_str().unwrap_or_default(),
-                ));
-                return format!("{words}. {cause}");
+                let cause = import_cause(
+                    locale,
+                    &CliError::answered(
+                        first["code"].as_str().unwrap_or_default(),
+                        first["message"].as_str().unwrap_or_default(),
+                    ),
+                );
+                return crate::jobs::failure_text(&from(&format!("{words}.")), &cause, "");
             }
-            return format!("{words}.");
+            return from(&format!("{words}."));
         }
         if value["meeting_id"].is_string() {
             let title = value["title"]
                 .as_str()
                 .filter(|title| !title.is_empty())
                 .unwrap_or(name);
-            let mut words = format!("Imported “{title}”");
+            let mut words = i18n::fmt_in(locale, Key::FeedbackImportSuccess, &[("name", title)]);
             if let Some(duration) = value["duration_s"].as_f64().filter(|seconds| *seconds > 0.) {
-                words.push_str(&format!(
-                    " · {}",
-                    broscribe_core::display_units::length(duration)
-                ));
+                words.push_str(&format!(" · {}", ui::format::length_in(locale, duration)));
             }
             let named = value["auto_named"].as_u64().unwrap_or_default();
             let unnamed = value["speakers"]
@@ -661,25 +680,16 @@ impl ImportOutcome {
                 .saturating_sub(named);
             let mut speakers = Vec::new();
             if named > 0 {
-                speakers.push(format!(
-                    "{named} {} named automatically",
-                    if named == 1 { "speaker" } else { "speakers" }
-                ));
+                speakers.push(count(PluralKey::FeedbackImportNamed, named));
             }
             if unnamed > 0 {
-                speakers.push(format!(
-                    "{unnamed} {} a name",
-                    if unnamed == 1 { "needs" } else { "need" }
-                ));
+                speakers.push(count(PluralKey::FeedbackImportUnnamed, unnamed));
             }
             if !speakers.is_empty() {
                 words.push_str(&format!(" · {}", speakers.join(", ")));
             }
             if value["copied_from_managed_storage"].as_bool() == Some(true) {
-                append_notice(
-                    &mut words,
-                    "Copied into the library from BroScribe storage.",
-                );
+                append_notice(&mut words, i18n::t_in(locale, Key::FeedbackImportManaged));
             }
             if value["notes"].as_array().is_some_and(|notes| {
                 notes.iter().any(|note| {
@@ -687,18 +697,15 @@ impl ImportOutcome {
                         .is_some_and(|note| note.starts_with("--lang "))
                 })
             }) {
-                append_notice(
-                    &mut words,
-                    "The speech model detects the language automatically.",
-                );
+                append_notice(&mut words, i18n::t_in(locale, Key::FeedbackImportAuto));
             }
             return words;
         }
         if let Some(resolved) = value["resolved"].as_u64() {
             let busy = self.busy();
             let counts = [
-                (resolved > 0).then(|| format!("{resolved} imported")),
-                (failures > 0).then(|| format!("{failures} couldn’t be read")),
+                (resolved > 0).then(|| count(PluralKey::FeedbackImportImported, resolved)),
+                (failures > 0).then(|| count(PluralKey::FeedbackImportUnreadable, failures as u64)),
             ]
             .into_iter()
             .flatten()
@@ -711,10 +718,12 @@ impl ImportOutcome {
             };
             let unavailable = self.unavailable_reembedding_meetings();
             if !unavailable.is_empty() {
-                let mut words =
-                    format!("From {name}: {counts}{}", reembedding_advice(&unavailable));
+                let mut words = from(&format!(
+                    "{counts}{}",
+                    reembedding_advice(locale, &unavailable)
+                ));
                 if !self.reembedding_is_blocked() || busy > 0 {
-                    words.push_str(" Try again to continue with the other recordings.");
+                    append_notice(&mut words, i18n::t_in(locale, Key::FeedbackImportOther));
                 }
                 return words;
             }
@@ -726,30 +735,22 @@ impl ImportOutcome {
                     .and_then(|ids| u64::try_from(ids.len()).ok())
                     .unwrap_or(1)
                     .max(1);
-                let meetings = count(waiting, "meeting uses", "meetings use");
-                return format!(
-                    "From {name}: {meetings} an older speaker model. Try again to update \
-                     their voices to the current model and finish the import."
-                );
+                return from(&count(PluralKey::FeedbackImportOlder, waiting));
             }
             if busy > 0 {
-                let meetings = count(busy, "meeting", "meetings");
-                let verb = plural(busy, "is", "are");
-                return format!(
-                    "From {name}: {counts}{meetings} {verb} still being processed. \
-                     Try again when processing finishes."
-                );
+                let detail = count(PluralKey::FeedbackImportBusy, busy);
+                return from(&format!("{counts}{detail}"));
             }
             return match (self.rerun_requested(), counts.is_empty()) {
-                (true, _) => format!("From {name}: {counts}{}", self.rerun_reason()),
-                (false, true) => format!("Finished importing {name}."),
-                (false, false) => format!("From {name}: {}", counts.trim_end()),
+                (true, _) => from(&format!("{counts}{}", self.rerun_reason(locale))),
+                (false, true) => named_line(Key::FeedbackImportFinished),
+                (false, false) => from(counts.trim_end()),
             };
         }
         if value["jobs"].is_array() || value["job_id"].is_string() {
-            return format!("{name} is queued for transcription.");
+            return named_line(Key::FeedbackImportQueued);
         }
-        format!("Finished importing {name}.")
+        named_line(Key::FeedbackImportFinished)
     }
 }
 
@@ -761,37 +762,32 @@ fn append_notice(words: &mut String, notice: &str) {
     words.push_str(notice);
 }
 
-fn reembedding_advice(unavailable: &[(&str, &str)]) -> String {
+fn reembedding_advice(locale: Locale, unavailable: &[(&str, &str)]) -> String {
     ["deleted", "no_usable_speech", "missing", ""]
         .into_iter()
         .filter_map(|reason| {
             let names: Vec<_> = unavailable
                 .iter()
                 .filter(|(_, cause)| *cause == reason)
-                .map(|(name, _)| format!("“{name}”"))
+                .map(|(name, _)| quoted(locale, name))
                 .collect();
             if names.is_empty() {
                 return None;
             }
             let n = names.len() as u64;
-            let subject = plural(n, "meeting", "meetings");
-            let recording = plural(n, "recording is", "recordings are");
-            let unchanged = "These voices stay as they are.";
+            let headline = i18n::fmt_plural_in(
+                locale,
+                PluralKey::FeedbackImportVoices,
+                n,
+                &[("names", &names.join(", "))],
+            );
             let detail = match reason {
-                "deleted" => {
-                    let deleted = plural(n, "recording was", "recordings were");
-                    format!("The {deleted} deleted. {unchanged}")
-                }
-                "no_usable_speech" => {
-                    format!("BroScribe found no speech it could use. {unchanged}")
-                }
-                "missing" => {
-                    let file = plural(n, "file back where it was", "files back where they were");
-                    format!("The {recording} missing. Put the audio {file} before running this manifest again.")
-                }
-                _ => format!("The {recording} unavailable."),
+                "deleted" => i18n::plural_in(locale, PluralKey::FeedbackImportDeleted, n),
+                "no_usable_speech" => i18n::t_in(locale, Key::FeedbackImportNoSpeech).to_owned(),
+                "missing" => i18n::plural_in(locale, PluralKey::FeedbackImportMissing, n),
+                _ => i18n::plural_in(locale, PluralKey::FeedbackImportUnavailable, n),
             };
-            Some(format!("BroScribe couldn’t update voices for {subject} {}. {detail}", names.join(", ")))
+            Some(format!("{headline} {detail}"))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -928,8 +924,8 @@ pub enum ImportRunStatus {
     Running,
     /// Summary of the CLI output.
     Done(ImportOutcome),
-    /// Why it failed, as a sentence in words ([`import_cause`]).
-    Failed(String),
+    /// Keep the failure typed until the run is displayed.
+    Failed(CliError),
 }
 
 impl ImportRunStatus {
@@ -1011,12 +1007,18 @@ impl ImportRun {
                 progress(Key::ImportSavingFile)
             }
             ImportRunStatus::Running => progress(Key::ImportRunningFile),
-            ImportRunStatus::Done(outcome) => outcome.words(&name),
-            ImportRunStatus::Failed(cause) => {
-                crate::jobs::failure_text(&format!("Couldn't import {name}."), cause, "")
-            }
+            ImportRunStatus::Done(outcome) => outcome.words(locale, &name),
+            ImportRunStatus::Failed(cause) => failure_words(locale, &name, cause),
         }
     }
+}
+
+pub(super) fn failure_words(locale: Locale, name: &str, cause: &CliError) -> String {
+    crate::jobs::failure_text(
+        &i18n::fmt_in(locale, Key::FeedbackImportFailed, &[("name", name)]),
+        &import_cause(locale, cause),
+        "",
+    )
 }
 
 /// Imports started from the sheet, run one at a time.
@@ -1068,26 +1070,23 @@ impl ActivityProvider for ImportRuns {
                     related_meetings.extend(meetings.map(|(id, _)| id));
                 }
                 let kind = ActivityKind::Import;
-                let running_label = if run.is_manifest() {
-                    "Importing meetings"
-                } else {
-                    "Importing a recording"
-                };
                 let label = match state {
-                    ActivityState::DoneRecently => kind.completed_label(running_label),
-                    ActivityState::Failed => "Import failed".into(),
+                    ActivityState::DoneRecently if run.is_manifest() => {
+                        Key::FeedbackImportMeetingsDone
+                    }
+                    ActivityState::DoneRecently => Key::FeedbackImportRecordingDone,
+                    ActivityState::Failed => Key::FeedbackGenerationActivityImportFailed,
                     ActivityState::DoneWithProblems if run.unfinished() => {
-                        "Import unfinished".into()
+                        Key::FeedbackImportUnfinished
                     }
-                    ActivityState::DoneWithProblems => {
-                        "Import finished · some recordings skipped".into()
-                    }
-                    _ => running_label.into(),
+                    ActivityState::DoneWithProblems => Key::FeedbackImportSkipped,
+                    _ if run.is_manifest() => Key::FeedbackImportMeetings,
+                    _ => Key::FeedbackImportRecording,
                 };
                 ActivityItem {
                     id: format!("import-sheet:{}", run.id),
                     kind,
-                    label,
+                    label: i18n::t_in(self.locale, label).to_owned(),
                     meeting,
                     target: None,
                     state,
@@ -1115,7 +1114,12 @@ impl ActivityProvider for ImportRuns {
                     import_path: Some(run.path.clone()),
                     session_id: None,
                     missing_model_id: None,
-                    copy_meta: None,
+                    copy_meta: matches!(run.status, ImportRunStatus::Failed(_)).then(|| {
+                        broscribe_core::activity::ActivityCopyMeta {
+                            import_failure_run: Some(run.id),
+                            ..Default::default()
+                        }
+                    }),
                 }
             })
             .collect()
@@ -1131,7 +1135,7 @@ impl ImportRuns {
         let runs = cx.new(|cx: &mut Context<Self>| {
             cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
                 this.locale = i18n::locale(cx);
-                if this.runs.iter().any(|run| !run.status.is_finished()) {
+                if !this.runs.is_empty() {
                     cx.notify();
                 }
             })
@@ -1339,7 +1343,7 @@ impl AppState {
                             result.save(&cli, request.handling).map(|outcome| outcome.0)
                         })
                     })
-                    .map_err(|_| "BroScribe is closing.".to_owned())
+                    .map_err(|_| CliError::new("closing", ""))
                 } else {
                     match request.spec() {
                         Ok(spec) => this
@@ -1351,16 +1355,17 @@ impl AppState {
                                     cx.background_executor(),
                                 )
                             })
-                            .map_err(|_| "BroScribe is closing.".to_owned()),
-                        Err(message) => Err(message),
+                            .map_err(|_| CliError::new("closing", "")),
+                        Err(_) => Err(CliError::new("bad_path", "")),
                     }
                 };
-                let status = match task {
-                    Ok(task) => match task.await {
-                        Ok(value) => ImportRunStatus::Done(ImportOutcome(value)),
-                        Err(e) => ImportRunStatus::Failed(import_cause(&e)),
-                    },
-                    Err(message) => ImportRunStatus::Failed(message),
+                let result = match task {
+                    Ok(task) => task.await,
+                    Err(error) => Err(error),
+                };
+                let status = match result {
+                    Ok(value) => ImportRunStatus::Done(ImportOutcome(value)),
+                    Err(error) => ImportRunStatus::Failed(error),
                 };
                 runs.update(cx, |r, cx| r.finish(id, status, cx));
                 this.update(cx, |state, cx| {
@@ -2075,13 +2080,38 @@ mod tests {
     use broscribe_core::config::ReadingSize;
 
     #[test]
+    fn import_feedback_uses_the_current_locale_without_showing_worker_details() {
+        let outcome = ImportOutcome(serde_json::json!({
+            "imported": [],
+            "failed": [{"code":"decode", "message":"/synthetic/private.wav: decoder error"}],
+            "notes": ["Entry 1 was copied into the library from BroScribe storage."]
+        }));
+        let fr = outcome.words(Locale::FrFr, "Demo");
+        let pt = outcome.words(Locale::PtBr, "Demo");
+        assert!(
+            fr.starts_with("Depuis Demo : 0 importé, 1 illisible."),
+            "{fr}"
+        );
+        assert!(
+            pt.starts_with("De Demo: 0 importados, 1 com erro de leitura."),
+            "{pt}"
+        );
+        for (locale, words, entry) in [(Locale::PtBr, pt, "Item 2"), (Locale::FrFr, fr, "Entrée 2")]
+        {
+            assert!(words.contains(i18n::t_in(locale, Key::FeedbackCauseAudio)));
+            assert!(words.contains(entry));
+            assert!(!words.contains("private.wav") && !words.contains("decoder"));
+        }
+    }
+
+    #[test]
     fn r38_manifest_copy_notice_uses_display_number_and_omits_zero_failures() {
         let report = ImportOutcome(serde_json::json!({
             "resolved": 1,
             "notes": ["Entry 0 was copied into the library from BroScribe storage."]
         }));
         assert_eq!(
-            report.words("Workshop.json"),
+            report.words(Locale::EnUs, "Workshop.json"),
             "From Workshop.json: 1 imported. Entry 1 was copied from BroScribe storage and the original stayed in place."
         );
     }
@@ -2097,7 +2127,7 @@ mod tests {
             "failed": [{"code": "invalid_input", "message": "Unreadable recording."}],
             "completed_moves": [{"source": "/private/cache/legacy.wav", "source_kept_in_managed_storage": true}]
         }));
-        let words = folder.words("Recordings");
+        let words = folder.words(Locale::EnUs, "Recordings");
         assert!(words.contains("1 couldn’t be read"), "{words}");
         for name in ["one.wav", "two.wav", "legacy.wav", "original stayed"] {
             assert!(words.contains(name), "{words}");
@@ -2115,7 +2145,7 @@ mod tests {
                 "/private/cache/never-show-this.wav"
             ]
         }));
-        let words = manifest.words("Meetings.json");
+        let words = manifest.words(Locale::EnUs, "Meetings.json");
         for name in ["Entry 4", "Entry 8", "original stayed"] {
             assert!(words.contains(name), "{words}");
         }
@@ -2548,7 +2578,7 @@ mod tests {
             assert_eq!(runs.runs()[0].status, ImportRunStatus::Running);
             runs.finish(
                 active,
-                ImportRunStatus::Failed("Synthetic failure.".into()),
+                ImportRunStatus::Failed(CliError::answered("synthetic", "Synthetic failure.")),
                 cx,
             );
             let activity = runs.activity_items();
@@ -2663,7 +2693,7 @@ mod tests {
             "notes": ["job synthetic: hints changed in another manifest"]
         }));
         assert_eq!(
-            report.words("synthetic.json"),
+            report.words(Locale::EnUs, "synthetic.json"),
             "From synthetic.json: The voice information used by this import changed. Try again."
         );
     }
@@ -2735,7 +2765,7 @@ mod tests {
             "notes": ["meeting m-0abcde still has speaker centroids of old, not new: its recording is not available to re-embed, so it was not resolved"],
         }));
         assert!(outcome.unfinished());
-        let words = outcome.words("synthetic.json");
+        let words = outcome.words(Locale::EnUs, "synthetic.json");
         assert!(words.contains("recording is unavailable"), "{words}");
         assert!(!words.contains("Try again"), "{words}");
     }
@@ -2750,7 +2780,7 @@ mod tests {
                 {"meeting_id": "m-000002", "title": "Synthetic test call", "reason": "no_usable_speech"}
             ]
         }));
-        let words = outcome.words("synthetic.json");
+        let words = outcome.words(Locale::EnUs, "synthetic.json");
         assert!(
             words.contains("“Synthetic planning”. The recording was deleted."),
             "{words}"
@@ -2767,7 +2797,7 @@ mod tests {
             .push(serde_json::json!({
                 "meeting_id": "m-000003", "title": "Synthetic interview", "reason": "missing"
             }));
-        let words = outcome.words("synthetic.json");
+        let words = outcome.words(Locale::EnUs, "synthetic.json");
         assert!(
             words.contains(
                 "“Synthetic interview”. The recording is missing. Put the audio file back"
@@ -3062,7 +3092,7 @@ mod tests {
             assert_eq!(runs.start_next(cx).unwrap().0, failed);
             runs.finish(
                 failed,
-                ImportRunStatus::Failed("Synthetic failure.".into()),
+                ImportRunStatus::Failed(CliError::answered("synthetic", "Synthetic failure.")),
                 cx,
             );
             runs.cancel_waiting(None, cx);
@@ -3442,7 +3472,7 @@ mod tests {
                 "copied_from_managed_storage": copy_notice,
                 "notes": if language_notice { vec!["--lang en has no effect"] } else { vec![] },
             }));
-            assert_eq!(outcome.words("standup.wav"), expected);
+            assert_eq!(outcome.words(Locale::EnUs, "standup.wav"), expected);
         }
     }
 
@@ -3458,15 +3488,18 @@ mod tests {
             "m-00000a"
         );
         assert_eq!(
-            success.words("standup.wav"),
+            success.words(Locale::EnUs, "standup.wav"),
             "Imported “Synthetic standup” · 7 min · 2 speakers named automatically, 1 needs a name. The speech model detects the language automatically."
         );
         let missing_title = ImportOutcome(serde_json::json!({"meeting_id": "m-00000a"}));
-        assert_eq!(missing_title.words("standup.wav"), "Imported “standup.wav”");
+        assert_eq!(
+            missing_title.words(Locale::EnUs, "standup.wav"),
+            "Imported “standup.wav”"
+        );
         let existing =
             ImportOutcome(serde_json::json!({"meeting_id": "m-00000a", "already_exists": true}));
         assert_eq!(
-            existing.words("standup.wav"),
+            existing.words(Locale::EnUs, "standup.wav"),
             "standup.wav is already in the library."
         );
         assert_eq!(
@@ -3483,7 +3516,7 @@ mod tests {
             "notes": ["--lang has no effect"],
         }));
         assert_eq!(
-            folder.words("Recordings"),
+            folder.words(Locale::EnUs, "Recordings"),
             "From Recordings: 2 imported, 1 couldn’t be read. zq9.wav is not a recording."
         );
         assert_eq!(

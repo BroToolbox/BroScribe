@@ -309,7 +309,7 @@ pub(crate) fn recheck_lines_in(
             .error
             .as_deref()
             .and_then(crate::jobs::stored_error)
-            .map(|error| crate::jobs::core_user_text(&error))
+            .map(|error| crate::jobs::core_user_text_in(locale, &error))
             .unwrap_or_default();
         lines.push(crate::jobs::failure_text(
             i18n::t_in(locale, Key::PeopleRecheckStopped),
