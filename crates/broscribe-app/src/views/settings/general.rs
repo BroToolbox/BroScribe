@@ -621,11 +621,7 @@ mod tests {
         let host = main.read_with(visual, |m, _| m.host_for_test());
         assert_eq!(
             visual.window_title(),
-            Some(crate::ui::windows::title_for_in(
-                Locale::EnUs,
-                host,
-                "General"
-            ))
+            Some(crate::ui::windows::title_for(host, "General"))
         );
 
         // Open the Stop Agent confirmation dialog, then switch to French via picker/config
@@ -698,11 +694,7 @@ mod tests {
         );
         assert_eq!(
             visual.window_title(),
-            Some(crate::ui::windows::title_for_in(
-                Locale::FrFr,
-                host,
-                "Général"
-            ))
+            Some(crate::ui::windows::title_for(host, "Général"))
         );
         visual.update(|window, cx| {
             assert_eq!(i18n::locale(cx), Locale::FrFr);
@@ -741,11 +733,7 @@ mod tests {
         );
         assert_eq!(
             visual.window_title(),
-            Some(crate::ui::windows::title_for_in(
-                Locale::PtBr,
-                host,
-                "Geral"
-            ))
+            Some(crate::ui::windows::title_for(host, "Geral"))
         );
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);

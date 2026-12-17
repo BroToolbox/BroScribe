@@ -137,18 +137,21 @@ impl Drop for Icon {
 }
 
 struct TaskbarButton {
-    state: Cell<TaskbarState>,
+    // Explorer can recreate the button at any time, including after an
+    // app language change that left the recording state unchanged.
+    overlay: Cell<(TaskbarState, &'static str)>,
     created: u32,
 }
 
 const TASKBAR_SUBCLASS: usize = 1;
 
-fn paint_taskbar_state(hwnd: HWND, state: TaskbarState) -> Result<()> {
-    let (icon, description) = match state {
-        TaskbarState::Recording => (Some(Icon::status(StatusIcon::Recording)), w!("Recording")),
-        TaskbarState::Paused => (Some(Icon::status(StatusIcon::Paused)), w!("Paused")),
-        TaskbarState::None => (None, PCWSTR::null()),
+fn paint_taskbar_state(hwnd: HWND, state: TaskbarState, description: &str) -> Result<()> {
+    let icon = match state {
+        TaskbarState::Recording => Some(Icon::status(StatusIcon::Recording)),
+        TaskbarState::Paused => Some(Icon::status(StatusIcon::Paused)),
+        TaskbarState::None => None,
     };
+    let text = icon.as_ref().map(|_| crate::wide(description));
     // SAFETY: GPUI has already initialized OLE on this UI thread. Explorer
     // copies the glyph during the call, so the temporary HICON can drop here.
     unsafe {
@@ -161,7 +164,7 @@ fn paint_taskbar_state(hwnd: HWND, state: TaskbarState) -> Result<()> {
             .SetOverlayIcon(
                 hwnd,
                 icon.as_ref().map_or(HICON::default(), |icon| icon.handle),
-                description,
+                text.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
             )
             .map_err(|error| crate::error("setting taskbar overlay", error))
     }
@@ -186,8 +189,8 @@ unsafe extern "system" fn taskbar_subclass(
                 } else {
                     let button = &*(data as *const TaskbarButton);
                     if message == button.created {
-                        let state = button.state.get();
-                        let _ = paint_taskbar_state(hwnd, state);
+                        let (state, description) = button.overlay.get();
+                        let _ = paint_taskbar_state(hwnd, state, description);
                     }
                 }
             }
@@ -207,7 +210,7 @@ fn dispatch_window_message(
     }
 }
 
-fn set_taskbar_state(hwnd: HWND, state: TaskbarState) -> Result<()> {
+fn set_taskbar_state(hwnd: HWND, state: TaskbarState, description: &'static str) -> Result<()> {
     // SAFETY: registration, updates and destruction all happen on the UI
     // thread that owns this HWND. The callback dispatches to GPUI afterwards.
     unsafe {
@@ -220,7 +223,9 @@ fn set_taskbar_state(hwnd: HWND, state: TaskbarState) -> Result<()> {
         )
         .as_bool()
         {
-            (*(data as *const TaskbarButton)).state.set(state);
+            (*(data as *const TaskbarButton))
+                .overlay
+                .set((state, description));
         } else {
             let created = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
             if created == 0 {
@@ -231,7 +236,7 @@ fn set_taskbar_state(hwnd: HWND, state: TaskbarState) -> Result<()> {
             }
             let _ = ChangeWindowMessageFilterEx(hwnd, created, MSGFLT_ALLOW, None);
             let button = Box::into_raw(Box::new(TaskbarButton {
-                state: Cell::new(state),
+                overlay: Cell::new((state, description)),
                 created,
             }));
             if !SetWindowSubclass(
@@ -251,7 +256,7 @@ fn set_taskbar_state(hwnd: HWND, state: TaskbarState) -> Result<()> {
         }
     }
     // An already visible window may already have received TaskbarButtonCreated.
-    paint_taskbar_state(hwnd, state)
+    paint_taskbar_state(hwnd, state, description)
 }
 
 /// Whether a broadcast means the icon should be drawn again: the light or
@@ -587,8 +592,9 @@ impl StatusItem for WinStatusItem {
         &mut self,
         window: &dyn broscribe_platform::overlay::HasWindowHandle,
         state: TaskbarState,
+        description: &'static str,
     ) -> Result<()> {
-        set_taskbar_state(crate::overlay::hwnd(window)?, state)
+        set_taskbar_state(crate::overlay::hwnd(window)?, state, description)
     }
 }
 impl Drop for WinStatusItem {

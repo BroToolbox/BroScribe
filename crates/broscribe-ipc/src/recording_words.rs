@@ -1,6 +1,8 @@
 //! Recording causes shared by the daemon's notifications and its clients.
 use crate::IpcError;
 
+/// Older agents only send the full English sentence for a detection ask.
+pub const DETECTION_SUFFIX: &str = " is using the microphone.";
 pub const UNTITLED_MEETING: &str = "Untitled meeting";
 pub const MIN_FREE_BYTES: u64 = 500 * 1024 * 1024;
 pub const MIN_HEADROOM_SECONDS: u64 = 15 * 60;
@@ -44,10 +46,15 @@ pub fn journal_library_issue(code: &str) -> Option<&'static str> {
 }
 
 pub fn meeting_title(title: Option<&str>) -> &str {
+    visible_meeting_title(title, true).unwrap_or(UNTITLED_MEETING)
+}
+
+/// Redact before constructing either form of a notification. A saved title
+/// literally equal to the English placeholder is still a user-supplied title.
+pub fn visible_meeting_title(title: Option<&str>, show_title: bool) -> Option<&str> {
     title
         .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or(UNTITLED_MEETING)
+        .filter(|title| show_title && !title.is_empty())
 }
 
 pub fn interrupted_stop(reason: Option<&str>) -> Option<&str> {
@@ -56,24 +63,37 @@ pub fn interrupted_stop(reason: Option<&str>) -> Option<&str> {
 }
 
 pub fn stop_reason_text(reason: &str) -> &'static str {
-    match interrupted_stop(Some(reason)) {
-        Some("disk_low") => {
+    stop_notice(reason).1
+}
+
+/// The public stop code and its fallback wording. Drop diagnostic suffixes
+/// and use an empty code for an unrecognized reason.
+pub fn stop_notice(reason: &str) -> (&str, &'static str) {
+    let code = interrupted_stop(Some(reason)).unwrap_or_default();
+    let text = match code {
+        "disk_low" => {
             "The disk is almost full, so recording stopped to protect what was already recorded. Free some space to record again."
         }
-        Some("disk_check_failed") => {
+        "disk_check_failed" => {
             "BroScribe couldn't check free disk space, so recording stopped to protect what was already recorded."
         }
-        Some("capture_device_unavailable") => {
+        "capture_device_unavailable" => {
             "The microphone or audio output was disconnected. What was recorded until then is kept."
         }
-        Some("journal_error") => {
+        "journal_error" => {
             "BroScribe couldn't write the recording to disk. What was written until then is kept. Check that the library folder is still available."
         }
-        Some("start_failed") => {
+        "start_failed" => {
             "The audio devices didn't start, so nothing was recorded. Try again, or choose another microphone in Settings."
         }
-        _ => "Recording stopped unexpectedly. What was recorded until then is kept.",
-    }
+        _ => {
+            return (
+                "",
+                "Recording stopped unexpectedly. What was recorded until then is kept.",
+            );
+        }
+    };
+    (code, text)
 }
 
 /// Known final-job causes, with any filenames or pipeline messages removed.

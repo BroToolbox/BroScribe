@@ -13,11 +13,24 @@ use broscribe_platform::system::{
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
 
+mod words;
+pub(crate) use words::{localize_notice, prompt_subject, stop_reason_key};
+
 use crate::daemon::{DaemonClient, DaemonEvent};
+use crate::i18n::{self, Key, Locale, MenuKey};
 use crate::state::AppState;
 use crate::ui_state;
 use crate::views::update::UpdateNotices;
 
+// These are IPC action identifiers, never the displayed button labels.
+pub(crate) const RECORD: &str = "record";
+pub(crate) const IGNORE: &str = "ignore";
+pub(crate) const OPEN: &str = "open";
+const DISMISS: &str = "dismiss";
+const CAPTION_TIP: &str = "caption-tip";
+const MENU_REFUSAL_PREFIX: &str = "menu-command-unavailable-";
+pub(crate) const GENERATION_PREFIX: &str = "generation-";
+const REAUTH_PREFIX: &str = "integration-reauth-";
 const MAIN_WINDOW_CLOSED: &str = "window-closed";
 const PANEL_CLOSED_WHILE_RECORDING: &str = "still-recording";
 const UPDATE_AVAILABLE_PREFIX: &str = "update-available-";
@@ -147,7 +160,7 @@ impl FallbackState {
     }
     pub fn accepts(request: &NotificationRequest, action: &str) -> bool {
         request.actions.iter().any(|button| button.id == action)
-            || (action == "open"
+            || (action == OPEN
                 && (request.meeting_id.is_some() || request.id.starts_with("failed-")))
     }
     pub fn delivered(
@@ -223,8 +236,75 @@ struct DeliveredUpdate {
     previous: Option<u64>,
 }
 
+/// Only locally authored notices need extra state. The agent supplies
+/// its display operands in the original request instead.
+enum AppNotice {
+    CaptionTip,
+    Overlay,
+    MenuRefusal { id: String, reason: Key },
+    MainClosed(Key),
+    ControlsClosed { mac: bool, reopen: Key },
+    Generation(Box<crate::generation::GenerationNotice>),
+}
+
+impl AppNotice {
+    fn request_in(&self, locale: Locale) -> NotificationRequest {
+        let t = |key| i18n::t_in(locale, key);
+        let (id, title, body) = match self {
+            Self::CaptionTip => (
+                CAPTION_TIP,
+                words::heading(locale, MenuKey::NotifyCaptionTitle),
+                t(Key::NotifyCaptionBody).to_owned(),
+            ),
+            Self::Overlay => (
+                crate::views::panel::OVERLAY_NOTICE_ID,
+                words::heading(locale, MenuKey::NotifyOverlayTitle),
+                t(Key::NotifyOverlayBody).to_owned(),
+            ),
+            Self::MenuRefusal { id, reason } => (
+                id.as_str(),
+                words::heading(locale, MenuKey::NotifyMenuRefusalTitle),
+                t(*reason).to_owned(),
+            ),
+            Self::MainClosed(body) => (
+                MAIN_WINDOW_CLOSED,
+                t(Key::NotifyMainWindowClosedTitle),
+                t(*body).to_owned(),
+            ),
+            Self::ControlsClosed { mac, reopen } => {
+                let instruction = if *reopen == Key::NotifyRecordingControlsClosedReopenWindowMenu {
+                    let item = i18n::t_menu_in(locale, MenuKey::MenuRecordingShowControls, true);
+                    i18n::fmt_in(locale, *reopen, &[("item", item)])
+                } else {
+                    t(*reopen).to_owned()
+                };
+                (
+                    PANEL_CLOSED_WHILE_RECORDING,
+                    i18n::t_menu_in(locale, MenuKey::NotifyRecordingControlsClosedTitle, *mac),
+                    i18n::fmt_in(
+                        locale,
+                        Key::NotifyRecordingControlsClosedBody,
+                        &[("reopen", &instruction)],
+                    ),
+                )
+            }
+            Self::Generation(notice) => return notice.request_in(locale),
+        };
+        NotificationRequest {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            body,
+            actions: Vec::new(),
+            meeting_id: None,
+            notice: None,
+        }
+    }
+}
+
 struct Delivery {
     serial: u64,
+    native_pending: bool,
+    local: Option<AppNotice>,
     update: Option<DeliveredUpdate>,
 }
 
@@ -297,11 +377,19 @@ impl NotificationHost {
         notifier.set_unmatched_action_handler(Arc::new(move |action| {
             let _ = retained.unbounded_send((None, action));
         }));
+        words::configure(&*notifier, i18n::locale(cx));
         cx.new(|cx: &mut Context<Self>| {
+            cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
+                words::configure(&*this.notifier, i18n::locale(cx));
+                // Redrawing is enough. Emitting FallbackChanged here would
+                // reopen the panel for an already pending prompt.
+                cx.notify();
+            })
+            .detach();
             let subscription =
                 cx.subscribe(&daemon, |this, _, event: &DaemonEvent, cx| match event {
                     DaemonEvent::Received(Event::Notification(request)) => {
-                        this.post(request.clone(), cx)
+                        this.post(this.agent_request(request, cx), cx)
                     }
                     DaemonEvent::Received(Event::NotificationDismissed { id }) => {
                         this.dismiss(id, cx);
@@ -315,19 +403,23 @@ impl NotificationHost {
                     }
                     DaemonEvent::Received(Event::State(state)) => {
                         let stale = this.state.reconcile(&state.pending_notifications);
-                        let refreshed = this.state.refresh(&state.pending_notifications);
-                        let changed = !stale.is_empty() || refreshed;
+                        let mut changed = !stale.is_empty();
                         for id in stale {
                             this.deliveries.remove(&id);
                             if let Err(error) = this.notifier.withdraw(&id) {
                                 tracing::warn!(%error, "withdrawing stale notification");
                             }
                         }
+                        for request in &state.pending_notifications {
+                            let request = this.agent_request(request, cx);
+                            if this.state.pending.contains_key(&request.id) {
+                                changed |= this.refresh_retained(&request);
+                            } else {
+                                this.post(request, cx);
+                            }
+                        }
                         if changed {
                             this.changed(cx);
-                        }
-                        for request in &state.pending_notifications {
-                            this.post(request.clone(), cx);
                         }
                         let active = state
                             .recording
@@ -349,23 +441,24 @@ impl NotificationHost {
                     if this
                         .update(cx, |this, cx| {
                             let Some(serial) = serial else {
-                                if action.action == "open"
+                                if action.action == OPEN
                                     && (is_update_notice(&action.id)
                                         || action.id.starts_with(FINAL_PREFIX))
                                 {
-                                    this.act(&action.id, "open", cx);
+                                    this.act(&action.id, OPEN, cx);
                                 }
                                 return;
                             };
-                            if this.delivery_serial(&action.id) != Some(serial) {
-                                if this.delivery_serial(&action.id).is_none()
-                                    && action.action == "open"
-                                    && action.id.starts_with(FINAL_PREFIX)
-                                {
-                                    this.act(&action.id, "open", cx);
+                            let Some(delivery) = this.deliveries.get_mut(&action.id) else {
+                                if action.action == OPEN && action.id.starts_with(FINAL_PREFIX) {
+                                    this.act(&action.id, OPEN, cx);
                                 }
                                 return;
+                            };
+                            if delivery.serial != serial {
+                                return;
                             }
+                            delivery.native_pending = false;
                             if let Some(claim) = &mut this.update_claim
                                 && claim.id == action.id
                                 && matches!(claim.delivery, UpdateDelivery::Pending)
@@ -436,9 +529,7 @@ impl NotificationHost {
         cx.spawn(async move |this, cx| match claim.await {
             Ok(true) => {
                 this.update(cx, |this, cx| {
-                    let request = caption_tip_notice();
-                    this.state.local.insert(request.id.clone());
-                    this.post(request, cx);
+                    this.post_app(AppNotice::CaptionTip, cx);
                 })
                 .ok();
             }
@@ -571,8 +662,10 @@ impl NotificationHost {
             if !matches!(claim.delivery, UpdateDelivery::Claimed) {
                 return;
             }
-            let title = crate::i18n::fmt(
-                crate::i18n::Key::NotifyUpdateAvailableTitle,
+            let title = i18n::fmt_menu(
+                MenuKey::NotifyUpdateAvailableTitle,
+                broscribe_platform_native::NativePlatform::host_platform()
+                    == broscribe_platform::HostPlatform::MacOs,
                 &[("version", &release.version)],
                 cx,
             );
@@ -580,12 +673,14 @@ impl NotificationHost {
             let settings = self.settings(cx);
             let delivery = self.submit(
                 NotificationRequest {
+                    notice: None,
                     id: id.clone(),
                     title,
                     body,
                     actions: Vec::new(),
                     meeting_id: None,
                 },
+                None,
                 &settings,
                 cx,
             );
@@ -746,7 +841,7 @@ impl NotificationHost {
                 .request_reporting(
                     Call::NotificationAction {
                         notification_id: request.id,
-                        action: "dismiss".into(),
+                        action: DISMISS.into(),
                     },
                     |error| !notification_not_found(error),
                     cx,
@@ -754,20 +849,33 @@ impl NotificationHost {
                 .detach();
             return;
         }
-        self.post_new(request, cx);
-    }
-
-    fn post_new(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
         let settings = self.settings(cx);
-        self.submit(request, &settings, cx);
+        self.submit(request, None, &settings, cx);
     }
 
-    /// A new generation for the same meeting and target replaces the previous
-    /// result under its stable native ID.
-    pub fn post_local(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
-        if request.id.starts_with("generation-") {
+    fn post_app(&mut self, local: AppNotice, cx: &mut Context<Self>) {
+        let request = local.request_in(i18n::locale(cx));
+        if self.state.pending.contains_key(&request.id)
+            || self.state.dismissed.contains(&request.id)
+            || (!matches!(local, AppNotice::MenuRefusal { .. })
+                && !self.state.seen_untracked.insert(request.id.clone()))
+        {
+            return;
+        }
+        let settings = self.settings(cx);
+        self.submit(request, Some(local), &settings, cx);
+    }
+
+    pub(crate) fn post_overlay(&mut self, cx: &mut Context<Self>) {
+        self.post_app(AppNotice::Overlay, cx);
+    }
+
+    /// Test injection for synthetic local requests without a watcher.
+    #[cfg(test)]
+    pub(crate) fn post_local(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
+        if request.id.starts_with(GENERATION_PREFIX) {
             let settings = self.settings(cx);
-            self.post_generation(request, &settings, cx);
+            self.post_generation(request, None, &settings, cx);
         } else {
             self.state.local.insert(request.id.clone());
             self.post(request, cx);
@@ -780,19 +888,24 @@ impl NotificationHost {
     fn post_generation(
         &mut self,
         request: NotificationRequest,
+        local: Option<AppNotice>,
         settings: &NotificationsSettings,
         cx: &mut Context<Self>,
     ) {
         self.state.local.insert(request.id.clone());
         self.state.dismissed.remove(&request.id);
-        self.submit(request, settings, cx);
+        self.submit(request, local, settings, cx);
     }
 
     /// The generation watcher's sink: posts through this host.
     pub fn generation_sink(host: &Entity<Self>) -> crate::generation::NotificationSink {
         let host = host.clone();
-        std::rc::Rc::new(move |request, settings, cx| {
-            host.update(cx, |host, cx| host.post_generation(request, settings, cx));
+        std::rc::Rc::new(move |notice, settings, cx| {
+            let local = AppNotice::Generation(Box::new(notice));
+            let request = local.request_in(i18n::locale(cx));
+            host.update(cx, |host, cx| {
+                host.post_generation(request, Some(local), settings, cx)
+            });
         })
     }
 
@@ -800,16 +913,8 @@ impl NotificationHost {
     pub fn post_menu_refusal(&mut self, reason: crate::i18n::Key, cx: &mut Context<Self>) {
         // Each refusal is a new event. Distinct native IDs keep overlapping
         // asynchronous deliveries from replacing each other.
-        self.post_new(
-            NotificationRequest {
-                id: format!("menu-command-unavailable-{:032x}", rand::random::<u128>()),
-                title: crate::i18n::t(crate::i18n::Key::NoticeMenuRefusalTitle, cx).into(),
-                body: crate::i18n::t(reason, cx).into(),
-                actions: Vec::new(),
-                meeting_id: None,
-            },
-            cx,
-        );
+        let id = format!("{MENU_REFUSAL_PREFIX}{:032x}", rand::random::<u128>());
+        self.post_app(AppNotice::MenuRefusal { id, reason }, cx);
     }
 
     /// The main window closed while the app and its background work stay up.
@@ -820,28 +925,14 @@ impl NotificationHost {
     ) {
         use broscribe_platform::HostPlatform;
         let body = match host {
-            HostPlatform::Windows => {
-                crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedBodyWindows, cx)
-            }
-            HostPlatform::Linux => {
-                crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedBodyLinux, cx)
-            }
+            HostPlatform::Windows => Key::NotifyMainWindowClosedBodyWindows,
+            HostPlatform::Linux => Key::NotifyMainWindowClosedBodyLinux,
             HostPlatform::MacOs => return,
         };
         let seen = crate::ui_state::current(cx)
             .is_some_and(|state| state.seen_notices.iter().any(|id| id == MAIN_WINDOW_CLOSED));
         if !seen && crate::ui::once::claim(&self.data_dir, MAIN_WINDOW_CLOSED) {
-            let title = crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedTitle, cx).into();
-            self.post_local(
-                NotificationRequest {
-                    id: MAIN_WINDOW_CLOSED.into(),
-                    title,
-                    body: body.into(),
-                    actions: Vec::new(),
-                    meeting_id: None,
-                },
-                cx,
-            );
+            self.post_app(AppNotice::MainClosed(body), cx);
         }
     }
 
@@ -855,62 +946,22 @@ impl NotificationHost {
             return;
         }
         let mac = host == HostPlatform::MacOs;
-        let reopen: String = match (host, crate::ui::status_icon_place(cx)) {
+        let reopen = match (host, crate::ui::status_icon_place(cx)) {
             (HostPlatform::MacOs, StatusIconPlace::MenuBar)
                 if !crate::menu::status_item_hidden(cx) =>
             {
-                crate::i18n::t(
-                    crate::i18n::Key::NotifyRecordingControlsClosedReopenMenuBar,
-                    cx,
-                )
-                .into()
+                Key::NotifyRecordingControlsClosedReopenMenuBar
             }
-            (HostPlatform::MacOs, _) => crate::i18n::fmt(
-                crate::i18n::Key::NotifyRecordingControlsClosedReopenWindowMenu,
-                &[(
-                    "item",
-                    crate::i18n::t_menu(crate::i18n::MenuKey::MenuRecordingShowControls, true, cx),
-                )],
-                cx,
-            ),
-            (HostPlatform::Windows, _) => crate::i18n::t(
-                crate::i18n::Key::NotifyRecordingControlsClosedReopenNotificationArea,
-                cx,
-            )
-            .into(),
-            (HostPlatform::Linux, StatusIconPlace::SystemTray) => crate::i18n::t(
-                crate::i18n::Key::NotifyRecordingControlsClosedReopenSystemTray,
-                cx,
-            )
-            .into(),
-            (HostPlatform::Linux, _) => crate::i18n::t(
-                crate::i18n::Key::NotifyRecordingControlsClosedReopenToolbar,
-                cx,
-            )
-            .into(),
+            (HostPlatform::MacOs, _) => Key::NotifyRecordingControlsClosedReopenWindowMenu,
+            (HostPlatform::Windows, _) => Key::NotifyRecordingControlsClosedReopenNotificationArea,
+            (HostPlatform::Linux, StatusIconPlace::SystemTray) => {
+                Key::NotifyRecordingControlsClosedReopenSystemTray
+            }
+            (HostPlatform::Linux, _) => Key::NotifyRecordingControlsClosedReopenToolbar,
         };
-        let title = crate::i18n::t_menu(
-            crate::i18n::MenuKey::NotifyRecordingControlsClosedTitle,
-            mac,
-            cx,
-        )
-        .into();
-        let body = crate::i18n::fmt(
-            crate::i18n::Key::NotifyRecordingControlsClosedBody,
-            &[("reopen", reopen.as_str())],
-            cx,
-        );
-        self.post_local(
-            NotificationRequest {
-                id: PANEL_CLOSED_WHILE_RECORDING.into(),
-                title,
-                body,
-                actions: Vec::new(),
-                meeting_id: None,
-            },
-            cx,
-        );
+        self.post_app(AppNotice::ControlsClosed { mac, reopen }, cx);
     }
+
     /// The saved `[notifications]` switches: the open app's copy, else the
     /// profile's file, else the defaults.
     fn settings(&self, cx: &App) -> NotificationsSettings {
@@ -928,22 +979,17 @@ impl NotificationHost {
     fn submit(
         &mut self,
         request: NotificationRequest,
+        local: Option<AppNotice>,
         settings: &NotificationsSettings,
         cx: &mut Context<Self>,
     ) -> NotificationDelivery {
         self.delivery_serial += 1;
         let serial = self.delivery_serial;
-        self.deliveries.insert(
-            request.id.clone(),
-            Delivery {
-                serial,
-                update: None,
-            },
-        );
+        let shown = localize_notice(&request, i18n::locale(cx));
         let notification = Notification {
             id: request.id.clone(),
-            title: request.title.clone(),
-            body: request.body.clone(),
+            title: shown.title,
+            body: shown.body,
             preview: notification_preview(&request),
             opens_on_click: request.meeting_id.is_some()
                 || request.id == MAIN_WINDOW_CLOSED
@@ -952,11 +998,11 @@ impl NotificationHost {
                 || request.id == crate::views::panel::OVERLAY_NOTICE_ID
                 || request.id.starts_with("failed-")
                 || request.is_recording_prompt(),
-            actions: request
+            actions: shown
                 .actions
                 .iter()
                 // Older agents can still send a redundant Open meeting button.
-                .filter(|button| button.id != "open" || request.meeting_id.is_none())
+                .filter(|button| button.id != OPEN || request.meeting_id.is_none())
                 .map(|button| NotificationActionSpec {
                     id: button.id.clone(),
                     label: button.label.clone(),
@@ -984,11 +1030,100 @@ impl NotificationHost {
                     NotificationDelivery::Denied
                 })
         };
+        self.deliveries.insert(
+            request.id.clone(),
+            Delivery {
+                serial,
+                native_pending: delivery == NotificationDelivery::Pending,
+                local,
+                update: None,
+            },
+        );
         if self.state.delivered(request, delivery) || ask {
             self.changed(cx);
         }
         delivery
     }
+
+    /// The agent may still be sending snapshots made before the user hid titles.
+    fn agent_request(&self, request: &NotificationRequest, cx: &App) -> NotificationRequest {
+        let mut request = request.clone();
+        if self
+            .app_state
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+            .is_some_and(|app| !app.read(cx).config().notifications.show_meeting_title)
+        {
+            words::hide_title(&mut request);
+        }
+        request
+    }
+
+    /// The platform can be waiting for permission with its own stale copy.
+    /// Retire callbacks before withdrawal and keep the current in-app actions.
+    fn refresh_retained(&mut self, request: &NotificationRequest) -> bool {
+        if !self.state.refresh(std::slice::from_ref(request)) {
+            return false;
+        }
+        if let Some(delivery) = self.deliveries.get_mut(&request.id)
+            && delivery.native_pending
+        {
+            self.delivery_serial += 1;
+            delivery.serial = self.delivery_serial;
+            delivery.native_pending = false;
+            if self.notifier.withdraw(&request.id).is_err() {
+                tracing::warn!("could not withdraw an outdated pending notification");
+            }
+            self.state.denied(&request.id);
+        }
+        true
+    }
+
+    pub(crate) fn hide_meeting_titles(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
+        let mut redacted = Vec::new();
+        for (id, delivery) in &mut self.deliveries {
+            match &mut delivery.local {
+                Some(AppNotice::Generation(notice)) => {
+                    if notice.title.take().is_some() {
+                        redacted.push(notice.request_in(locale));
+                    }
+                }
+                None => {
+                    if let Some(mut request) = self.state.pending.get(id).cloned()
+                        && words::hide_title(&mut request)
+                    {
+                        redacted.push(request);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !redacted.is_empty() {
+            for request in &redacted {
+                self.refresh_retained(request);
+            }
+            // A privacy change should not surface a waiting recording prompt.
+            self.fallbacks.clone_from(&self.state.fallbacks);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn display_notice(
+        &self,
+        request: &NotificationRequest,
+        locale: Locale,
+    ) -> NotificationRequest {
+        match self
+            .deliveries
+            .get(&request.id)
+            .and_then(|delivery| delivery.local.as_ref())
+        {
+            Some(local) => local.request_in(locale),
+            None => localize_notice(request, locale),
+        }
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.fallbacks = self.state.fallbacks.clone();
         cx.emit(NotificationEvent::FallbackChanged);
@@ -1054,7 +1189,7 @@ impl NotificationHost {
                         .request_reporting(
                             Call::NotificationAction {
                                 notification_id: id,
-                                action: "open".into(),
+                                action: OPEN.into(),
                             },
                             |_| false,
                             cx,
@@ -1068,22 +1203,22 @@ impl NotificationHost {
     }
 
     pub fn act(&mut self, id: &str, action: &str, cx: &mut Context<Self>) {
-        if action == "open" && is_update_notice(id) {
+        if action == OPEN && is_update_notice(id) {
             self.dismiss_local(id, cx);
             cx.emit(NotificationEvent::OpenUpdates);
             return;
         }
-        if action == "open" && id.starts_with(FINAL_PREFIX) {
+        if action == OPEN && id.starts_with(FINAL_PREFIX) {
             self.open_final_meeting(id, cx);
             return;
         }
         let Some(request) = self.state.pending.get(id) else {
-            if action == "open" && id.starts_with("failed-") {
+            if action == OPEN && id.starts_with("failed-") {
                 cx.emit(NotificationEvent::OpenLibrary);
             }
             return;
         };
-        if action == "open" && self.state.local.contains(id) {
+        if action == OPEN && self.state.local.contains(id) {
             let meeting = request.meeting_id.clone();
             self.dismiss_local(id, cx);
             if let Some(meeting) = meeting {
@@ -1098,7 +1233,7 @@ impl NotificationHost {
             }
             return;
         }
-        if action == "open"
+        if action == OPEN
             && request.meeting_id.is_none()
             && request.actions.is_empty()
             && !id.starts_with("failed-")
@@ -1106,7 +1241,7 @@ impl NotificationHost {
             self.dismiss_local(id, cx);
             return;
         }
-        if action == "open" && request.is_recording_prompt() {
+        if action == OPEN && request.is_recording_prompt() {
             self.state.opened_prompt = Some(id.to_owned());
             cx.notify();
             cx.emit(NotificationEvent::OpenPanel);
@@ -1141,7 +1276,7 @@ impl NotificationHost {
                 match result {
                     Ok(value) => {
                         this.dismiss(&id, cx);
-                        if action == "open" {
+                        if action == OPEN {
                             if let Some(integration) =
                                 value.get("integration").and_then(serde_json::Value::as_str)
                             {
@@ -1175,7 +1310,7 @@ impl NotificationHost {
                     }
                     Err(error) if notification_not_found(&error) => {
                         this.dismiss(&id, cx);
-                        if action == "open" {
+                        if action == OPEN {
                             if let Some(meeting) = meeting {
                                 cx.emit(NotificationEvent::OpenMeeting(meeting));
                             } else if id.starts_with("failed-") {
@@ -1233,21 +1368,6 @@ fn caption_capable(app: &str) -> bool {
     })
 }
 
-fn caption_tip_notice() -> NotificationRequest {
-    NotificationRequest {
-        id: "caption-tip".into(),
-        title: broscribe_platform_native::NativePlatform::notification_title(
-            "Captions Help with Names",
-            "Captions help with names",
-        ),
-        body: "For your next meeting, turn on captions in the meeting app. \
-               BroScribe can use named captions to help identify speakers."
-            .into(),
-        actions: Vec::new(),
-        meeting_id: None,
-    }
-}
-
 fn claim_caption_tip(data_dir: &Path) -> std::io::Result<bool> {
     let state_dir = data_dir.join("state");
     std::fs::create_dir_all(&state_dir)?;
@@ -1266,18 +1386,182 @@ fn claim_caption_tip(data_dir: &Path) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
+    struct NoCalls;
+    impl crate::daemon::Transport for NoCalls {
+        fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+            unreachable!("detached client")
+        }
+        fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
+            panic!("posting never calls the agent")
+        }
+    }
+
+    #[gpui::test]
+    fn redacted_agent_snapshot_retires_the_pending_post_but_keeps_calendar_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
+        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(NoCalls), cx));
+        let host = cx.update(|cx| {
+            NotificationHost::attach(
+                daemon.clone(),
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            )
+        });
+        let (app, _, _) = crate::views::person_picker::fixtures::state_with_cli(
+            cx,
+            dir.path(),
+            dir.path().join("no-such-cli"),
+        );
+        host.update(cx, |host, _| host.follow_meeting_focus(&app));
+        app.update(cx, |app, _| app.attach_notifications(&host));
+        let id = "calendar-synthetic";
+        let snapshot = |title: Option<&str>| {
+            Event::State(Box::new(serde_json::from_value(serde_json::json!({
+                "pid": 123, "version": "synthetic", "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": "", "recording": null, "preview": {"state":"off"},
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "pending_notifications": [{
+                    "id": id, "title": "Meeting starting",
+                    "body": format!("{} starts in 5 min.", title.unwrap_or("A meeting")),
+                    "notice": {"kind":"calendar_reminder", "title":title, "minutes":5},
+                    "actions": [{"id":"record", "label":"Record"}, {"id":"dismiss", "label":"Dismiss"}]
+                }]
+            })).unwrap()))
+        };
+        daemon.update(cx, |agent, cx| agent.received(snapshot(Some("Atlas")), cx));
+        assert!(notifier.actions.lock().unwrap()[0].body.contains("Atlas"));
+        daemon.update(cx, |agent, cx| {
+            assert!(notifier.act(id, "__delivered"));
+            agent.received(snapshot(None), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !notifier.act(id, "__delivered"),
+            "the titled reminder is still pending"
+        );
+        // Even a stale snapshot cannot restore a title hidden locally.
+        app.update(cx, |app, cx| {
+            let mut config = app.config().clone();
+            config.notifications.show_meeting_title = false;
+            app.set_config(config, cx);
+        });
+        daemon.update(cx, |agent, cx| agent.received(snapshot(Some("Atlas")), cx));
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+        host.read_with(cx, |host, _| {
+            let alert = &host.fallbacks[id];
+            assert!(!alert.body.contains("Atlas"));
+            assert!(FallbackState::accepts(alert, RECORD));
+            assert!(FallbackState::accepts(alert, DISMISS));
+            assert!(!alert.is_recording_prompt());
+            for locale in Locale::ALL {
+                let shown = host.display_notice(alert, locale);
+                assert!(!shown.body.contains("Atlas"));
+                assert_eq!(
+                    shown.actions[1].label,
+                    i18n::t_in(locale, Key::CommonDismiss)
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn changing_language_relabels_pending_notices_without_posting_or_reopening_controls(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_ipc::NoticeKind;
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        let (host, daemon) = cx.update(|cx| {
+            i18n::apply_locale(Locale::PtBr, cx);
+            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let host = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            );
+            (host, daemon)
+        });
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _events = cx.update(|cx| {
+            let changes = changes.clone();
+            cx.subscribe(&host, move |_, event: &NotificationEvent, _| {
+                if matches!(event, NotificationEvent::FallbackChanged) {
+                    changes.set(changes.get() + 1);
+                }
+            })
+        });
+        let mut ask = prompt();
+        ask.notice = Some(NoticeKind::MeetingDetected {
+            title: Some("Atlas {app}".into()),
+            app: Some("Orbit".into()),
+        });
+        daemon.update(cx, |agent, cx| {
+            agent.received(Event::Notification(ask.clone()), cx)
+        });
+        host.update(cx, |host, cx| host.post_overlay(cx));
+        let posted = notifier.actions.lock().unwrap().clone();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(
+            posted[0].body,
+            "“Atlas {app}” no app Orbit está usando o microfone."
+        );
+        assert_eq!(posted[0].actions[0].label, "Gravar");
+        assert_eq!(
+            posted[1].body,
+            i18n::t_in(Locale::PtBr, Key::NotifyOverlayBody)
+        );
+        assert_eq!(changes.get(), 2);
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            host.read_with(cx, |host, cx| {
+                let current = i18n::locale(cx);
+                let request = host.pending_asks().next().unwrap();
+                assert_eq!(request, &ask);
+                let shown = host.display_notice(request, current);
+                assert!(shown.body.contains("Atlas {app}") && shown.body.contains("Orbit"));
+                assert_eq!(shown.actions[0].id, "record");
+                assert_eq!(shown.actions[1].id, "ignore");
+                assert_eq!(
+                    shown.actions[0].label,
+                    i18n::t_in(locale, Key::TrayPromptRecord)
+                );
+                assert_eq!(
+                    shown.actions[1].label,
+                    i18n::t_in(locale, Key::TrayPromptIgnore)
+                );
+                let overlay = &host.fallbacks[crate::views::panel::OVERLAY_NOTICE_ID];
+                assert_eq!(
+                    host.display_notice(overlay, current).body,
+                    i18n::t_in(locale, Key::NotifyOverlayBody)
+                );
+                let labels = notifier.notification_labels.lock().unwrap();
+                assert_eq!(labels.last().unwrap().record, shown.actions[0].label);
+                for lang in Locale::ALL {
+                    for key in [
+                        Key::ActionsOpenMeeting,
+                        Key::NotifySigninAction,
+                        Key::LibraryRowOpen,
+                    ] {
+                        assert_eq!(
+                            labels.last().unwrap().open_titles[i18n::t_in(lang, key)],
+                            i18n::t_in(locale, key)
+                        );
+                    }
+                }
+            });
+        }
+        assert_eq!(notifier.actions.lock().unwrap().len(), 2);
+        assert_eq!(changes.get(), 2);
+    }
+
     #[gpui::test]
     fn r21_menu_refusals_each_reach_the_notifier(cx: &mut gpui::TestAppContext) {
-        struct NoCalls;
-        impl crate::daemon::Transport for NoCalls {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached client")
-            }
-            fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
-                panic!("menu refusals never call the agent")
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
@@ -1345,6 +1629,7 @@ mod tests {
             })
         });
         let notice = |id: &str, actions: &[&str]| NotificationRequest {
+            notice: None,
             id: id.into(),
             title: "Synthetic notice".into(),
             body: "Synthetic body".into(),
@@ -1402,15 +1687,6 @@ mod tests {
     /// others silently.
     #[gpui::test]
     fn quiet_asks_stay_in_the_app_and_sound_off_posts_silently(cx: &mut gpui::TestAppContext) {
-        struct NoCalls;
-        impl crate::daemon::Transport for NoCalls {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached client")
-            }
-            fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
-                panic!("posting never calls the agent")
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         broscribe_core::config::Config::update(dir.path(), |config| {
             config.notifications.meeting_started_ask = false;
@@ -1431,6 +1707,7 @@ mod tests {
             (host, daemon)
         });
         let request = |id: &str, actions: &[&str]| NotificationRequest {
+            notice: None,
             id: id.into(),
             title: "Synthetic notice".into(),
             body: "Synthetic body".into(),
@@ -1507,6 +1784,7 @@ mod tests {
             (MAIN_WINDOW_CLOSED, true),
         ] {
             let notice = NotificationRequest {
+                notice: None,
                 id: id.into(),
                 title: "Synthetic notice".into(),
                 body: "A synthetic update.".into(),
@@ -1617,6 +1895,7 @@ mod tests {
             (host, daemon)
         });
         let request = |id: &str| NotificationRequest {
+            notice: None,
             id: NotificationRequest::final_transcript_id(
                 dir.path(),
                 library.root(),
@@ -1657,6 +1936,7 @@ mod tests {
         );
 
         let generation = NotificationRequest {
+            notice: None,
             id: format!("generation-{open_id}-summary"),
             title: "Summary ready".into(),
             body: "A synthetic summary is ready.".into(),
@@ -1762,6 +2042,7 @@ mod tests {
         });
 
         let request = |id: &str| NotificationRequest {
+            notice: None,
             id: NotificationRequest::final_transcript_id(
                 dir.path(),
                 library.root(),
@@ -1802,6 +2083,7 @@ mod tests {
 
     fn prompt() -> NotificationRequest {
         NotificationRequest {
+            notice: None,
             id: "synthetic-ask".into(),
             title: "Record?".into(),
             body: "Synthetic meeting".into(),
@@ -1823,6 +2105,7 @@ mod tests {
         let mut state = FallbackState::default();
         let id = "update-available-11";
         let request = NotificationRequest {
+            notice: None,
             id: id.into(),
             title: "A synthetic update".into(),
             body: String::new(),
@@ -1903,6 +2186,7 @@ mod tests {
     fn daemon_notice_without_actions_survives_state_snapshots() {
         let mut state = FallbackState::default();
         let stopped = NotificationRequest {
+            notice: None,
             id: "stopped-0000abcd".into(),
             title: "Recording stopped".into(),
             body: "Synthetic: disk below 500 MB".into(),
@@ -1926,6 +2210,7 @@ mod tests {
     fn only_the_record_and_ignore_ask_is_a_meeting_prompt() {
         let notice = |id: &str, title: &str, buttons: &[(&str, &str)], meeting: Option<&str>| {
             NotificationRequest {
+                notice: None,
                 id: id.into(),
                 title: title.into(),
                 body: "Synthetic".into(),
@@ -1997,7 +2282,7 @@ mod tests {
     }
     #[test]
     fn caption_tip_is_relevant_and_claimed_only_once_across_restarts() {
-        let notice = caption_tip_notice();
+        let notice = AppNotice::CaptionTip.request_in(Locale::EnUs);
         let title = if broscribe_platform_native::NativePlatform::host_platform()
             == broscribe_platform::HostPlatform::MacOs
         {
@@ -2034,6 +2319,7 @@ mod tests {
     fn local_generation_notice_survives_snapshots_and_opens_its_meeting() {
         let mut state = FallbackState::default();
         let ready = NotificationRequest {
+            notice: None,
             id: "generation-synthetic-1".into(),
             title: "Summary ready — Synthetic sync".into(),
             body: "Open the meeting to read it.".into(),

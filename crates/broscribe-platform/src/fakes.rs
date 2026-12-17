@@ -1201,6 +1201,7 @@ type NotificationCallback = Arc<dyn Fn(crate::system::NotificationAction) + Send
 #[derive(Clone, Default)]
 pub struct FakeNotifier {
     pub sent: Arc<Mutex<Vec<(String, String)>>>,
+    pub notification_labels: Arc<Mutex<Vec<crate::system::NotificationLabels>>>,
     pub authorization: Arc<Mutex<crate::system::NotificationAuthorization>>,
     pub authorization_answer: Arc<Mutex<Option<crate::system::NotificationAuthorization>>>,
     pub authorization_requests: Arc<AtomicUsize>,
@@ -1240,6 +1241,10 @@ impl FakeNotifier {
 }
 
 impl Notifier for FakeNotifier {
+    fn set_notification_labels(&self, labels: crate::system::NotificationLabels) {
+        lock(&self.notification_labels).push(labels);
+    }
+
     fn authorization(&self) -> crate::system::NotificationAuthorization {
         *lock(&self.authorization)
     }
@@ -1295,6 +1300,7 @@ pub struct FakeStatusItem {
     pub menu: Vec<MenuItemSpec>,
     pub badge_count: usize,
     pub taskbar_states: Arc<Mutex<Vec<crate::TaskbarState>>>,
+    pub taskbar_descriptions: Arc<Mutex<Vec<&'static str>>>,
     clicks: StatusClickSender,
 }
 
@@ -1306,6 +1312,7 @@ impl FakeStatusItem {
             menu: Vec::new(),
             badge_count: 0,
             taskbar_states: Arc::default(),
+            taskbar_descriptions: Arc::default(),
             clicks,
         }
     }
@@ -1362,8 +1369,10 @@ impl StatusItem for FakeStatusItem {
         &mut self,
         _window: &dyn crate::overlay::HasWindowHandle,
         state: crate::TaskbarState,
+        description: &'static str,
     ) -> Result<()> {
         lock(&self.taskbar_states).push(state);
+        lock(&self.taskbar_descriptions).push(description);
         Ok(())
     }
 }

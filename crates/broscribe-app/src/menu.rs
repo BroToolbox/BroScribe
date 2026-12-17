@@ -460,8 +460,10 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
         if index == 1 && !prompts.is_empty() {
             items.push(MenuItemSpec::separator());
             for prompt in &prompts {
-                let mut caption =
-                    MenuItemSpec::new(format!("prompt-caption:{}", prompt.id), &prompt.body);
+                let mut caption = MenuItemSpec::new(
+                    format!("prompt-caption:{}", prompt.id),
+                    crate::notify::localize_notice(prompt, locale).body,
+                );
                 caption.enabled = false;
                 items.push(caption);
                 for action in PromptAction::ALL {
@@ -697,7 +699,7 @@ struct InstalledStatus {
     mac_factory: Option<StatusFactory>,
     wanted: bool,
     shown: Option<StatusPresentation>,
-    taskbars: HashMap<gpui::WindowId, TaskbarState>,
+    taskbars: HashMap<gpui::WindowId, (TaskbarState, &'static str)>,
 }
 
 struct TaskbarStatus(Rc<RefCell<InstalledStatus>>);
@@ -720,7 +722,12 @@ pub fn sync_taskbar(
         None => TaskbarState::None,
     };
     let id = handle.window_id();
-    if status.borrow().taskbars.get(&id) == Some(&state) {
+    let description = match state {
+        TaskbarState::Recording => i18n::t(Key::RecordStatusRecording, cx),
+        TaskbarState::Paused => i18n::t(Key::RecordStatusPaused, cx),
+        TaskbarState::None => "",
+    };
+    if status.borrow().taskbars.get(&id) == Some(&(state, description)) {
         return;
     }
     let _ = handle.update(cx, |_, window, _| {
@@ -728,9 +735,9 @@ pub fn sync_taskbar(
         let Some(item) = status.item.as_mut() else {
             return;
         };
-        match item.set_taskbar_state(&*window, state) {
+        match item.set_taskbar_state(&*window, state, description) {
             Ok(()) => {
-                status.taskbars.insert(id, state);
+                status.taskbars.insert(id, (state, description));
             }
             Err(error) => tracing::warn!(code = error.code(), "setting taskbar recording overlay"),
         }
@@ -892,10 +899,11 @@ pub fn install(
         move |_, cx| sources.refresh(&item, cx)
     })
     .detach();
-    cx.subscribe(&sources.notifications, {
+    // Hiding titles updates pending prompts without reopening the panel.
+    cx.observe(&sources.notifications, {
         let item = item.clone();
         let sources = sources.clone();
-        move |_, _: &NotificationEvent, cx| sources.refresh(&item, cx)
+        move |_, cx| sources.refresh(&item, cx)
     })
     .detach();
     cx.observe(&sources.agent, {
@@ -2072,8 +2080,10 @@ impl NativeMenuState {
                 .read(cx)
                 .pending_asks()
                 .map(|prompt| {
-                    let meeting = prompt.body.trim_end_matches(" is using the microphone.");
-                    (prompt.id.clone(), meeting.to_owned())
+                    (
+                        prompt.id.clone(),
+                        crate::notify::prompt_subject(prompt, state.locale),
+                    )
                 })
                 .collect();
         }
@@ -3287,6 +3297,7 @@ mod tests {
         let (send, _receive) = futures::channel::mpsc::unbounded();
         let item = FakeStatusItem::new(send);
         let calls = item.taskbar_states.clone();
+        let descriptions = item.taskbar_descriptions.clone();
         cx.update(|cx| {
             cx.set_global(TaskbarStatus(Rc::new(RefCell::new(InstalledStatus {
                 item: Some(Box::new(item)),
@@ -3302,21 +3313,38 @@ mod tests {
                 })
                 .unwrap()
             });
-            for recording in [
-                Some(RecordingStatus::Recording),
-                Some(RecordingStatus::Recording),
-                Some(RecordingStatus::Paused),
-                None,
-                None,
+            for (locale, recording) in [
+                (Locale::EnUs, Some(RecordingStatus::Recording)),
+                (Locale::EnUs, Some(RecordingStatus::Recording)),
+                (Locale::FrFr, Some(RecordingStatus::Recording)),
+                (Locale::PtBr, Some(RecordingStatus::Paused)),
+                (Locale::PtBr, None),
+                (Locale::FrFr, None),
             ] {
+                i18n::apply_locale(locale, cx);
                 for window in windows {
                     sync_taskbar(window, recording, cx);
                 }
             }
         });
         assert_eq!(
+            *descriptions.lock().unwrap(),
+            [
+                "Recording",
+                "Recording",
+                i18n::t_in(Locale::FrFr, Key::RecordStatusRecording),
+                i18n::t_in(Locale::FrFr, Key::RecordStatusRecording),
+                i18n::t_in(Locale::PtBr, Key::RecordStatusPaused),
+                i18n::t_in(Locale::PtBr, Key::RecordStatusPaused),
+                "",
+                ""
+            ]
+        );
+        assert_eq!(
             *calls.lock().unwrap(),
             [
+                TaskbarState::Recording,
+                TaskbarState::Recording,
                 TaskbarState::Recording,
                 TaskbarState::Recording,
                 TaskbarState::Paused,
@@ -3864,6 +3892,10 @@ mod tests {
                 );
                 daemon.received(
                     broscribe_ipc::Event::Notification(broscribe_ipc::NotificationRequest {
+                        notice: Some(broscribe_ipc::NoticeKind::MeetingDetected {
+                            title: None,
+                            app: Some("Synthetic meeting".into()),
+                        }),
                         id: "synthetic-ask".into(),
                         title: "Meeting detected".into(),
                         body: "Synthetic meeting is using the microphone.".into(),
@@ -4681,6 +4713,7 @@ mod tests {
         };
         let notice = |id: &str, title: &str, actions: Vec<NotificationButton>, meeting: bool| {
             NotificationRequest {
+                notice: None,
                 id: id.into(),
                 title: title.into(),
                 body: "Synthetic".into(),
@@ -4775,10 +4808,27 @@ mod tests {
         );
     }
 
+    struct SharedStatusItem(Rc<RefCell<broscribe_platform::fakes::FakeStatusItem>>);
+    impl StatusItem for SharedStatusItem {
+        fn set_title(&mut self, title: &str) -> broscribe_platform::Result<()> {
+            self.0.borrow_mut().set_title(title)
+        }
+        fn set_icon(&mut self, icon: StatusIcon) -> broscribe_platform::Result<()> {
+            self.0.borrow_mut().set_icon(icon)
+        }
+        fn set_menu(&mut self, items: Vec<MenuItemSpec>) -> broscribe_platform::Result<()> {
+            self.0.borrow_mut().set_menu(items)
+        }
+        fn set_badge_count(&mut self, n: usize) -> broscribe_platform::Result<()> {
+            self.0.borrow_mut().set_badge_count(n)
+        }
+    }
+
     #[gpui::test]
     fn menus_route_record_and_ignore_to_their_exact_pending_requests(cx: &mut TestAppContext) {
         use broscribe_ipc::{Call, Event, NotificationButton, NotificationRequest};
         use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
+        use broscribe_platform::system::NotificationDelivery;
         use std::sync::{Arc, Mutex};
 
         #[derive(Default)]
@@ -4797,11 +4847,13 @@ mod tests {
         let state = state(cx, dir.path());
         let transport = Arc::new(Agent::default());
         let (tx, clicks) = futures::channel::mpsc::unbounded();
+        let notifier = FakeNotifier::default();
+        let tray = Rc::new(RefCell::new(FakeStatusItem::new(tx.clone())));
         let sources = cx.update(|cx| {
             let daemon = DaemonClient::detached(transport.clone(), cx);
             let notifications = NotificationHost::attach(
                 daemon.clone(),
-                Box::new(FakeNotifier::default()),
+                Box::new(notifier.clone()),
                 dir.path().into(),
                 cx,
             );
@@ -4815,7 +4867,7 @@ mod tests {
                 agent,
             };
             install(
-                Some(Box::new(FakeStatusItem::new(tx.clone()))),
+                Some(Box::new(SharedStatusItem(tray.clone()))),
                 clicks,
                 sources.clone(),
                 None,
@@ -4824,14 +4876,23 @@ mod tests {
             sources
         });
         let ids = ["ask-z-synthetic", "ask-a-synthetic"];
-        for id in ids {
+        // One prompt is already on the tray. The other still awaits native delivery.
+        for (id, delivery) in ids
+            .into_iter()
+            .zip([NotificationDelivery::Denied, NotificationDelivery::Pending])
+        {
+            *notifier.delivery.lock().unwrap() = Some(delivery);
             sources.daemon.update(cx, |daemon, cx| {
                 daemon.connected = true;
                 daemon.received(
                     Event::Notification(NotificationRequest {
+                        notice: Some(broscribe_ipc::NoticeKind::MeetingDetected {
+                            title: Some("Atlas".into()),
+                            app: Some(format!("Synthetic meeting {id}")),
+                        }),
                         id: id.into(),
                         title: "Meeting detected".into(),
-                        body: format!("Synthetic meeting {id} is using the microphone."),
+                        body: format!("Atlas in Synthetic meeting {id} is using the microphone."),
                         actions: ["record", "ignore"]
                             .map(|action| NotificationButton {
                                 id: action.into(),
@@ -4844,15 +4905,30 @@ mod tests {
                 );
             });
         }
-        let mut status = FakeStatusItem::new(tx.clone());
-        cx.update(|cx| sources.presentation(cx).apply(&mut status, None))
-            .unwrap();
-        assert_eq!(status.badge_count, 2);
-        let menu: Vec<_> = status
-            .menu
-            .iter()
-            .filter(|item| item.id.starts_with("prompt"))
-            .collect();
+        cx.run_until_parked();
+        let prompts = || {
+            tray.borrow()
+                .menu
+                .iter()
+                .filter(|item| item.id.starts_with("prompt"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tray.borrow().badge_count, 1);
+        let titled = prompts();
+        assert!(titled[0].title.contains("Atlas"));
+        sources.state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.notifications.show_meeting_title = false;
+            state.set_config(config, cx);
+        });
+        cx.run_until_parked();
+        // Inspect the installed menu before any unrelated redraw or language change.
+        let menu = prompts();
+        assert!(menu.iter().all(|item| !item.title.contains("Atlas")));
+        assert_eq!(tray.borrow().badge_count, 2);
+        assert_eq!(notifier.actions.lock().unwrap().len(), 2);
+        assert!(!notifier.act(ids[1], "__delivered"));
         assert_eq!(
             menu.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
             [
@@ -4866,6 +4942,25 @@ mod tests {
         );
         assert!(menu[0].title.contains("Synthetic meeting ask-z-synthetic"));
         assert!(!menu[0].enabled);
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            cx.run_until_parked();
+            let status = tray.borrow();
+            assert_eq!(status.badge_count, 2);
+            let prompt = |id: &str| &status.menu.iter().find(|item| item.id == id).unwrap().title;
+            assert_eq!(
+                prompt("prompt-caption:ask-z-synthetic"),
+                &i18n::fmt_in(
+                    locale,
+                    Key::NotifyDetectedBody,
+                    &[("meeting", "Synthetic meeting ask-z-synthetic")]
+                )
+            );
+            assert_eq!(
+                prompt("prompt:ask-z-synthetic:record"),
+                i18n::t_in(locale, Key::TrayPromptRecord)
+            );
+        }
         assert!(transport.0.lock().unwrap().is_empty());
 
         let record = cx.update(|cx| {
@@ -4891,7 +4986,7 @@ mod tests {
                 })
                 .expect("the Recording group offers the pending prompt by name")
         });
-        assert!(status.click("prompt:ask-z-synthetic:ignore"));
+        assert!(tray.borrow().click("prompt:ask-z-synthetic:ignore"));
         cx.run_until_parked();
         cx.update(|cx| cx.dispatch_action(record.as_ref()));
         cx.run_until_parked();
@@ -4908,10 +5003,8 @@ mod tests {
                 },
             ]
         );
-        cx.update(|cx| sources.presentation(cx).apply(&mut status, None))
-            .unwrap();
-        assert_eq!(status.badge_count, 0);
-        assert!(!status.click("prompt:ask-a-synthetic:record"));
+        assert_eq!(tray.borrow().badge_count, 0);
+        assert!(!tray.borrow().click("prompt:ask-a-synthetic:record"));
         tx.unbounded_send("prompt:ask-z-synthetic:record".into())
             .unwrap();
         cx.update(|cx| cx.dispatch_action(record.as_ref()));
@@ -5247,6 +5340,7 @@ mod tests {
         daemon.update(cx, |daemon, cx| {
             daemon.received(
                 broscribe_ipc::Event::Notification(broscribe_ipc::NotificationRequest {
+                    notice: None,
                     id: "ask-synthetic".into(),
                     title: "Meeting detected".into(),
                     body: "A synthetic meeting is using the microphone.".into(),
@@ -5598,22 +5692,6 @@ mod tests {
             }
             fn call(&self, _: broscribe_ipc::Call) -> Result<serde_json::Value, IpcError> {
                 unreachable!("no daemon calls")
-            }
-        }
-
-        struct SharedStatusItem(Rc<RefCell<FakeStatusItem>>);
-        impl StatusItem for SharedStatusItem {
-            fn set_title(&mut self, title: &str) -> broscribe_platform::Result<()> {
-                self.0.borrow_mut().set_title(title)
-            }
-            fn set_icon(&mut self, icon: StatusIcon) -> broscribe_platform::Result<()> {
-                self.0.borrow_mut().set_icon(icon)
-            }
-            fn set_menu(&mut self, items: Vec<MenuItemSpec>) -> broscribe_platform::Result<()> {
-                self.0.borrow_mut().set_menu(items)
-            }
-            fn set_badge_count(&mut self, n: usize) -> broscribe_platform::Result<()> {
-                self.0.borrow_mut().set_badge_count(n)
             }
         }
 

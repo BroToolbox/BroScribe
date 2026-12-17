@@ -9,9 +9,9 @@ jobs/activity.rs	17	75e7d45588560c6a
 launch.rs	14	74ed257a236dd613
 learning.rs	3	7f778162cca6e9f9
 lib.rs	1	d0aa3eeb9c1a56ce
-menu.rs	11	a14ba120fedd45c0
+menu.rs	10	936f71a04dfbeb88
 model_catalog.rs	50	89dffe1baf2e6302
-notify.rs	20	61341ede8abce2ea
+notify.rs	5	c629532258fd94f6
 readers.rs	1	7cfac34b12f51178
 state.rs	10	16a729f6d402fcc6
 ui.rs	1	bed8e24f4bf779a2
@@ -56,9 +56,9 @@ views/meeting/templates.rs	11	d4e7ce70addb55bb
 views/mod.rs	1	77c6c1e2a3ba9de7
 views/panel/dock.rs	21	885f7cc4d27428dd
 views/panel/dock_view.rs	33	207dc8a7ee8666b7
-views/panel/mod.rs	108	949324233216e262
+views/panel/mod.rs	104	46b0d8984dfe9c75
 views/panel/view.rs	54	1b129d8dd899e816
-views/panel/view/render.rs	274	f68b8ebf5d474d6a
+views/panel/view/render.rs	264	0a6017ef55573bdc
 views/people/editor.rs	6	a9525f0b57c31e6e
 views/people/mod.rs	14	7c11123f2723c049
 views/people/own_voice.rs	1	851bf24ff5790722
@@ -96,6 +96,6 @@ views/setup/render/voice.rs	62	c4258bcdf613385f
 views/setup/window.rs	1	9f5db65d8fff88d5
 views/today/data.rs	16	f8669eeec2229346
 views/today/mod.rs	11	7061162c2866b1e4
-views/today/render/library.rs	46	8a5d6a657cda488a
+views/today/render/library.rs	37	2a2cf856b14cead3
 views/today/render/next.rs	25	088a6d957565d8ba
 views/today/render/now.rs	32	7f099e234c1ce7df

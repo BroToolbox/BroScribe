@@ -249,10 +249,8 @@ enum CommandNotice {
         title: Key,
         detail: Key,
     },
-    QuitStopFailed {
-        timeout: bool,
-        cause: Option<String>,
-    },
+    /// No reply means the wait for the agent timed out.
+    QuitStopFailed(Option<broscribe_ipc::IpcError>),
 }
 
 impl CommandNotice {
@@ -263,22 +261,17 @@ impl CommandNotice {
                 i18n::t_in(locale, *title),
                 i18n::t_in(locale, *detail).into(),
             ),
-            Self::QuitStopFailed { timeout: true, .. } => {
-                let timeout = i18n::t_in(locale, Key::QuitStopTimeout);
+            Self::QuitStopFailed(error) => {
+                let cause = match error {
+                    None => i18n::t_in(locale, Key::QuitStopTimeout).to_owned(),
+                    Some(error) if error.code == broscribe_core::lifecycle::STALE_SESSION => {
+                        i18n::t_in(locale, Key::FeedbackAgentStaleSession).to_owned()
+                    }
+                    Some(error) => crate::daemon::agent_error_text_in(locale, error),
+                };
                 let detail = crate::jobs::failure_text(
                     "",
-                    timeout,
-                    i18n::t_in(locale, Key::QuitStopFailedHint),
-                );
-                (i18n::t_in(locale, Key::QuitStopFailedTitle), detail.into())
-            }
-            Self::QuitStopFailed {
-                timeout: false,
-                cause,
-            } => {
-                let detail = crate::jobs::failure_text(
-                    "",
-                    cause.as_deref().unwrap_or_default(),
+                    &cause,
                     i18n::t_in(locale, Key::QuitStopFailedHint),
                 );
                 (i18n::t_in(locale, Key::QuitStopFailedTitle), detail.into())
@@ -416,11 +409,10 @@ impl MainWindow {
 
     pub(crate) fn show_quit_stop_failed_notice(
         view: gpui::AnyView,
-        timeout: bool,
-        cause: Option<String>,
+        cause: Option<broscribe_ipc::IpcError>,
         cx: &mut App,
     ) -> bool {
-        Self::set_command_notice(view, CommandNotice::QuitStopFailed { timeout, cause }, cx)
+        Self::set_command_notice(view, CommandNotice::QuitStopFailed(cause), cx)
     }
 
     pub fn new(
@@ -1451,8 +1443,7 @@ impl MainWindow {
                     let view =
                         cx.new(|cx| MeetingView::new(state, id.clone(), window, cx).embedded());
                     if !self.settings_open {
-                        window.set_window_title(&windows::title_for_in(
-                            i18n::locale(cx),
+                        window.set_window_title(&windows::title_for(
                             self.host,
                             &view.read(cx).window_title(cx),
                         ));
@@ -1772,21 +1763,18 @@ impl MainWindow {
                 .map_or(SettingsPage::General, |settings| {
                     settings.read(cx).current_page()
                 });
-            return windows::title_for_in(locale, self.host, page.title_in(locale));
+            return windows::title_for(self.host, page.title_in(locale));
         }
         let route = self.last_route.as_ref().unwrap_or(&self.shown.route);
         let location = match &self.meeting {
             Some((_, view)) => view.read(cx).window_title(cx),
             None => history_destination_in(route, locale).to_owned(),
         };
-        windows::title_for_in(locale, self.host, &location)
+        windows::title_for(self.host, &location)
     }
 
     fn update_window_title(&self, window: &mut Window, cx: &App) {
-        let title = self.window_title_text(cx);
-        if window.window_title() != title {
-            window.set_window_title(&title);
-        }
+        sync_window_title(window, &self.window_title_text(cx));
     }
 
     fn history_destination(&self, forward: bool, cx: &App) -> Option<&'static str> {
@@ -4041,7 +4029,9 @@ impl Render for StartupErrorView {
                     cx,
                 ))
             });
-        chrome::framed(i18n::t(Key::WindowStartupTitle, cx), view, window)
+        let title = i18n::t(Key::WindowStartupTitle, cx);
+        sync_window_title(window, title);
+        chrome::framed(title, view, window)
     }
 }
 
@@ -4139,11 +4129,9 @@ impl Render for MaintenanceView {
                     .map(|button| kit::primary(button, false, cx))
                     .on_click(|_, _, cx| cx.quit()),
             );
-        chrome::framed(
-            windows::title_in(locale, windows::maintenance_title_in(locale, host)),
-            view,
-            window,
-        )
+        let title = windows::title_for(host, windows::maintenance_title_in(locale, host));
+        sync_window_title(window, &title);
+        chrome::framed(title, view, window)
     }
 }
 
@@ -4165,13 +4153,6 @@ pub fn already_running_text_in(locale: i18n::Locale, place: StatusIconPlace) -> 
     i18n::t_in(locale, key)
 }
 
-/// What that window says: where the running app's icon is, in the
-/// platform's own words, or, on a Linux desktop without a tray, what to do
-/// instead.
-pub fn already_running_text(place: StatusIconPlace) -> &'static str {
-    already_running_text_in(i18n::Locale::EnUs, place)
-}
-
 /// The notice a second launch shows when the single-instance handoff
 /// failed: what happened and one Close button, which quits this launch.
 pub struct AlreadyRunningView {
@@ -4180,10 +4161,6 @@ pub struct AlreadyRunningView {
 }
 
 impl AlreadyRunningView {
-    pub fn text(&self) -> &'static str {
-        already_running_text(self.place)
-    }
-
     pub fn close(&self, cx: &mut App) {
         (self.on_close)(cx);
     }
@@ -4216,6 +4193,7 @@ impl Render for AlreadyRunningView {
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 ),
             );
+        sync_window_title(window, heading);
         chrome::framed(heading, view, window)
     }
 }
@@ -4247,6 +4225,12 @@ pub fn open_already_running_window(
     Ok(handle)
 }
 
+fn sync_window_title(window: &mut Window, title: &str) {
+    if window.window_title() != title {
+        window.set_window_title(title);
+    }
+}
+
 /// A launch window that remembers nothing: centred at `default`, at least
 /// `min`.
 fn fixed_window_options(
@@ -4263,7 +4247,7 @@ fn fixed_window_options(
         ))),
         window_min_size: Some(windows::px_size(min)),
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title_in(i18n::locale(cx), title).into()),
+            title: Some(title.to_owned().into()),
             ..Default::default()
         }),
         ..crate::ui::assets::window_options(cx)
@@ -4280,7 +4264,7 @@ pub fn open_maintenance_window(
         broscribe_platform_native::NativePlatform::host_platform(),
     );
     open_startup_window(
-        title,
+        &windows::title(title),
         move |_, cx| {
             cx.new(|_| MaintenanceView {
                 data_dir,
@@ -4317,12 +4301,11 @@ fn open_startup_window<V: Render + 'static>(
     view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
-    let window_title = windows::title_in(i18n::locale(cx), title);
     let handle = cx.open_window(
         fixed_window_options(title, windows::STARTUP_SIZE, windows::STARTUP_MIN, cx),
         |window, cx| {
             theme::follow_appearance(window, cx);
-            window.set_window_title(&window_title);
+            window.set_window_title(title);
             let view = view(window, cx);
             cx.new(|cx| {
                 cx.observe_window_activation(window, |_, _, cx| {
@@ -4495,7 +4478,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
         window_min_size: Some(windows::px_size(windows::MAIN_MIN)),
         app_owns_titlebar_drag: unified,
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title_in(i18n::locale(cx), i18n::t(Key::NavMeetings, cx)).into()),
+            title: Some(windows::title(i18n::t(Key::NavMeetings, cx)).into()),
             appears_transparent: unified,
             traffic_light_position: unified.then(|| gpui::point(px(20.), px(18.))),
         }),
@@ -6021,7 +6004,7 @@ mod tests {
                     .titlebar
                     .and_then(|titlebar| titlebar.title)
                     .as_deref(),
-                Some(windows::title(ALREADY_RUNNING_TITLE).as_str())
+                Some(ALREADY_RUNNING_TITLE)
             );
         });
     }
@@ -6039,7 +6022,7 @@ mod tests {
             ),
             (StatusIconPlace::SystemTray, "in the system tray"),
         ] {
-            let text = already_running_text(place);
+            let text = already_running_text_in(Locale::EnUs, place);
             assert!(
                 text.starts_with(
                     "BroScribe couldn't bring its window forward. Open it from the BroScribe icon "
@@ -6053,7 +6036,7 @@ mod tests {
             }
         }
         assert_eq!(
-            already_running_text(StatusIconPlace::NoTrayHost),
+            already_running_text_in(Locale::EnUs, StatusIconPlace::NoTrayHost),
             "BroScribe is running but didn't respond. Wait a moment, then open BroScribe again. \
              If it still doesn't appear, end broscribe-app in your system monitor, then open \
              BroScribe."
@@ -6087,12 +6070,21 @@ mod tests {
                     .unwrap()
             })
             .unwrap();
-        notice.read_with(cx, |notice, _| {
-            assert_eq!(
-                notice.text(),
-                already_running_text(StatusIconPlace::SystemTray)
-            )
-        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("already-running-text")).1,
+                    already_running_text_in(locale, StatusIconPlace::SystemTray)
+                );
+                assert_eq!(
+                    tree.read(tree.find("already-running-close")).1,
+                    i18n::t_in(locale, Key::CommonClose)
+                );
+            });
+        }
         notice.update(cx, |notice, cx| notice.close(cx));
         assert_eq!(closed.get(), 1);
     }
@@ -9164,10 +9156,6 @@ mod tests {
                 assert_eq!(visual.window_title(), Some(expected));
             }
             assert_eq!(
-                windows::title_for(host, windows::STARTUP_TITLE),
-                "BroScribe can't start"
-            );
-            assert_eq!(
                 windows::title_for(host, windows::maintenance_title(host)),
                 if host == HostPlatform::MacOs {
                     "Maintenance Mode"
@@ -9176,26 +9164,36 @@ mod tests {
                 }
             );
         }
-        let (error, maintenance) = cx.update(|cx| {
+        let (error, maintenance, running) = cx.update(|cx| {
             let failure = StartupFailure::new(crate::launch::StartupStage::Config, None);
             (
                 open_startup_error_window(failure, |_| {}, cx).unwrap(),
                 open_maintenance_window(dir.path().into(), cx).unwrap(),
+                open_already_running_window(StatusIconPlace::MenuBar, |_| {}, cx).unwrap(),
             )
         });
-        for (window, title) in [
-            (error, windows::STARTUP_TITLE),
-            (
-                maintenance,
-                windows::maintenance_title(
-                    broscribe_platform_native::NativePlatform::host_platform(),
+        let host = broscribe_platform_native::NativePlatform::host_platform();
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            cx.run_until_parked();
+            for (window, title) in [
+                (
+                    error,
+                    i18n::t_in(locale, Key::WindowStartupTitle).to_owned(),
                 ),
-            ),
-        ] {
-            assert_eq!(
-                gpui::VisualTestContext::from_window(window.into(), cx).window_title(),
-                Some(windows::title(title))
-            );
+                (
+                    maintenance,
+                    windows::title(windows::maintenance_title_in(locale, host)),
+                ),
+                (
+                    running,
+                    i18n::t_in(locale, Key::AlreadyRunningTitle).to_owned(),
+                ),
+            ] {
+                let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                assert_eq!(visual.window_title(), Some(title));
+            }
         }
     }
 
@@ -13285,6 +13283,26 @@ mod tests {
             title_heading(maintenance, cx),
             Some(windows::title_for(host, windows::maintenance_title(host)))
         );
+        // The main window follows the configured language on every state update.
+        let state = main.read_with(cx, |main, _| main.state.clone()).unwrap();
+        let set_language = |locale, cx: &mut TestAppContext| {
+            state.update(cx, |state, cx| {
+                let mut config = state.config().clone();
+                config.app.language = broscribe_core::config::AppLanguage::Fixed(locale);
+                state.set_config(config, cx);
+            });
+            cx.run_until_parked();
+        };
+        set_language(Locale::FrFr, cx);
+        assert_eq!(
+            title_heading(error, cx).as_deref(),
+            Some("Impossible de démarrer BroScribe")
+        );
+        assert_eq!(
+            chrome(error.into(), cx).control_labels(),
+            ["Réduire", "Agrandir", "Fermer"]
+        );
+        set_language(Locale::EnUs, cx);
         for (window, focused_without) in windows.into_iter().zip(focused_without) {
             let shown = chrome(window, cx);
             shown.assert_first();
@@ -17500,7 +17518,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         });
         assert_eq!(
             visual.window_title(),
-            Some(windows::title_for_in(Locale::EnUs, host, "Meetings"))
+            Some(windows::title_for(host, "Meetings"))
         );
 
         visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
@@ -17532,7 +17550,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         });
         assert_eq!(
             visual.window_title(),
-            Some(windows::title_for_in(Locale::FrFr, host, "Réunions"))
+            Some(windows::title_for(host, "Réunions"))
         );
 
         state.update(visual, |state, cx| {

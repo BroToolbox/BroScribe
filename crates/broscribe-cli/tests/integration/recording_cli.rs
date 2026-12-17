@@ -239,7 +239,14 @@ fn daemon_status_waits_for_a_just_started_agent_s_first_answer() {
             .expect("the command asked for the status");
         let request = broscribe_ipc::Request::parse(&line).unwrap();
         assert_eq!(request.call.method(), "status");
-        let state = broscribe_ipc::Response::ok(request.id, serde_json::json!({"synthetic": true}));
+        let state = broscribe_ipc::Response::ok(
+            request.id,
+            serde_json::json!({
+                "synthetic": true, "pending_notifications": [{
+                    "id":"ask-synthetic", "body":"Synthetic prompt", "notice":{"kind":"meeting_detected", "app":"Synthetic"}
+                }]
+            }),
+        );
         writer.write_line(state.to_line().unwrap()).await.unwrap();
     });
     let (code, value) = command(&deps, &["daemon", "status"]);
@@ -248,6 +255,12 @@ fn daemon_status_waits_for_a_just_started_agent_s_first_answer() {
     assert_eq!(value["running"], true);
     assert_eq!(value["agent"]["pid"], pid);
     assert_eq!(value["inventory"], "assessed");
+    assert_eq!(
+        value["state"]["pending_notifications"][0],
+        serde_json::json!({
+            "id":"ask-synthetic", "body":"Synthetic prompt"
+        })
+    );
     server.join().unwrap();
 }
 
@@ -312,6 +325,8 @@ fn app_show_and_record_prompt_commands_use_the_agent_and_report_json() {
         "actions": [{"id":"record", "label":"Record"}, {"id":"ignore", "label":"Ignore"}]
     });
     let expected_prompt = prompt.clone();
+    let mut prompt = prompt;
+    prompt["notice"] = json!({"kind":"meeting_detected", "app":"Synthetic meeting"});
     let server = spawn_agent(&deps, |mut listener| async move {
         for (call, result) in [
             (Call::AppShow, json!({"subscribers": 1})),
@@ -5922,6 +5937,7 @@ fn parity_watch_streams_state_meters_and_job_progress() {
         }),
         Event::Notification(NotificationRequest {
             id: "synthetic-notice".into(),
+            notice: None,
             title: "Transcript ready".into(),
             body: "Synthetic transcript ready.".into(),
             actions: vec![],
@@ -5930,6 +5946,21 @@ fn parity_watch_streams_state_meters_and_job_progress() {
         Event::Lagged { dropped: 2 },
     ];
     let expected = events.clone();
+    let mut events = events;
+    let Event::State(state) = &mut events[0] else {
+        unreachable!()
+    };
+    state.pending_notifications[0].notice = Some(broscribe_ipc::NoticeKind::MeetingDetected {
+        title: None,
+        app: Some("Synthetic".into()),
+    });
+    let Event::Notification(notice) = &mut events[3] else {
+        unreachable!()
+    };
+    notice.notice = Some(broscribe_ipc::NoticeKind::FinalTranscript {
+        title: None,
+        speakers: 1,
+    });
     let server = spawn_agent(&deps, |mut listener| async move {
         let (_, mut writer, request) = next_request(&mut listener).await;
         assert_eq!(request.call, Call::Subscribe);

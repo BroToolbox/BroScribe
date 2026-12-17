@@ -1,4 +1,127 @@
 {
+  "notify.actions.body": {
+    "one": "{n} of your action items is due today.",
+    "other": "{n} of your action items are due today."
+  },
+  "notify.actions.title": {
+    "mac": "Actions Due Today",
+    "other": "Actions due today"
+  },
+  "notify.auto.app": "The meeting app",
+  "notify.auto.ended": "{app} showed the call ended. BroScribe is transcribing it.",
+  "notify.auto.failed": "Recording stopped, but saving couldn't start. BroScribe will try to recover it.",
+  "notify.auto.failed_title": {
+    "mac": "Recording Needs Attention",
+    "other": "Recording needs attention"
+  },
+  "notify.auto.held": "{app} still has the microphone, so its next call won't start recording by itself. Start it yourself if you need it.",
+  "notify.auto.released": "{app} released the microphone. BroScribe is transcribing it.",
+  "notify.auto.title": {
+    "mac": "Recording Stopped Automatically",
+    "other": "Recording stopped automatically"
+  },
+  "notify.calendar.in_app": "{when} in {app}.",
+  "notify.calendar.meeting": "A calendar meeting",
+  "notify.calendar.now": "{meeting} is starting",
+  "notify.calendar.soon": "{meeting} starts in {minutes} min",
+  "notify.calendar.title": {
+    "mac": "Meeting Starting",
+    "other": "Meeting starting"
+  },
+  "notify.call.ended": "The call ended before recording started.",
+  "notify.call.ended_app": "The {app} call ended before recording started.",
+  "notify.call.failed": "A call was found, but BroScribe Agent couldn't record it. {cause}",
+  "notify.call.failed_app": "A {app} call was found, but BroScribe Agent couldn't record it. {cause}",
+  "notify.call.failed_title": {
+    "mac": "Couldn't Start Recording",
+    "other": "Couldn't start recording"
+  },
+  "notify.call.retry": "Try starting the recording again.",
+  "notify.call.title": {
+    "mac": "Recording Didn't Start",
+    "other": "Recording didn't start"
+  },
+  "notify.caption.body": "For your next meeting, turn on captions in the meeting app. BroScribe can use named captions to help identify speakers.",
+  "notify.caption.title": {
+    "mac": "Captions Help with Names",
+    "other": "Captions help with names"
+  },
+  "notify.detected.anonymous": "A meeting is using the microphone.",
+  "notify.detected.body": "{meeting} is using the microphone.",
+  "notify.detected.ignore": "Ignore detected meeting. {body}",
+  "notify.detected.in_app": "{meeting} in {app}",
+  "notify.detected.meeting": "a meeting",
+  "notify.detected.named": "“{title}”",
+  "notify.detected.record": "Record detected meeting. {body}",
+  "notify.detected.title": {
+    "mac": "Meeting Detected",
+    "other": "Meeting detected"
+  },
+  "notify.disk.body": "{space} free, {time} of recording. Recording stops and is saved before the disk fills.",
+  "notify.disk.title": {
+    "mac": "Disk Space Is Low",
+    "other": "Disk space is low"
+  },
+  "notify.final.all": "Every speaker in “{title}” has a name.",
+  "notify.final.some": {
+    "one": "{n} speaker in “{title}” needs a name.",
+    "other": "{n} speakers in “{title}” need a name."
+  },
+  "notify.final.title": {
+    "mac": "Final Transcript Ready",
+    "other": "Final transcript ready"
+  },
+  "notify.long": "This recording has passed 2 hours. Stop it if the meeting has ended.",
+  "notify.menu_refusal.title": {
+    "mac": "Menu Command Unavailable",
+    "other": "Menu command unavailable"
+  },
+  "notify.overlay.body": "Other apps can cover the recording controls, because they can't be kept on top. Recording isn't affected.",
+  "notify.overlay.standard": "On this system this window can't stay above other apps. Recording is unaffected.",
+  "notify.overlay.title": {
+    "mac": "Recording Controls Can't Stay on Top",
+    "other": "Recording controls can't stay on top"
+  },
+  "notify.preview.app": "BroScribe update",
+  "notify.preview.meeting": "Meeting update",
+  "notify.preview.recording": "Recording update",
+  "notify.save.body": "“{title}” · {recovery}",
+  "notify.save.conflict": "BroScribe couldn't save “{title}”. {cause} The recording is kept.",
+  "notify.save.conflict_title": {
+    "mac": "Couldn't Save Recording",
+    "other": "Couldn't save recording"
+  },
+  "notify.save.saved": "Recording saved",
+  "notify.save.title": {
+    "mac": "Recording Save Needs Attention",
+    "other": "Recording save needs attention"
+  },
+  "notify.save.transcribe": "BroScribe couldn't transcribe “{title}”.{cause} The recording is kept.",
+  "notify.save.transcribe_title": {
+    "mac": "Couldn't Transcribe",
+    "other": "Couldn't transcribe"
+  },
+  "notify.save.unavailable": "Meeting unavailable in this library.",
+  "notify.signin.account": "Sign in to restore this {provider} account's access.",
+  "notify.signin.action": "Sign in",
+  "notify.signin.calendar": "Sign in to {provider} to keep calendar sync.",
+  "notify.signin.title": {
+    "mac": "Sign-In Required",
+    "other": "Sign-in required"
+  },
+  "notify.stop.start_failed": "The audio devices didn't start, so nothing was recorded. Try again, or choose another microphone in Settings.",
+  "notify.stop.title": {
+    "mac": "Recording Stopped",
+    "other": "Recording stopped"
+  },
+  "notify.voices.body": {
+    "one": "{n} voice is waiting for a name in Review.",
+    "other": "{n} voices are waiting for a name in Review."
+  },
+  "notify.voices.title": {
+    "mac": "Voices Waiting",
+    "other": "Voices waiting"
+  },
   "about.ad_hoc": "Ad hoc signature for a local build without a signing certificate",
   "about.authenticode": "Authenticode signed",
   "about.authenticode_fingerprint": "Authenticode signed (leaf certificate SHA-256 {fingerprint})",
@@ -1733,7 +1856,10 @@
   "notify.recording_controls_closed.reopen_notification_area": "The BroScribe icon in the notification area opens them again; Windows may keep it under Show hidden icons (^).",
   "notify.recording_controls_closed.reopen_system_tray": "The BroScribe icon in the system tray opens them again.",
   "notify.recording_controls_closed.reopen_toolbar": "The Recording button in BroScribe's main window opens them again.",
-  "notify.update_available.title": "BroScribe {version} is available",
+  "notify.update_available.title": {
+    "mac": "BroScribe {version} Is Available",
+    "other": "BroScribe {version} is available"
+  },
   "notify.update_available.body": "Open Settings to download it. Installation needs your confirmation.",
   "status.pending.waiting_time": "Waiting time",
   "status.pending.help": "If this continues, check Diagnostics for details.",

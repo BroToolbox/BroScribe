@@ -83,6 +83,11 @@ pub(crate) fn saved_notice(decision: &StopDecision) -> broscribe_ipc::Notificati
     }
     broscribe_ipc::NotificationRequest {
         id: format!("auto-stopped-{}", decision.session_id),
+        notice: Some(broscribe_ipc::NoticeKind::AutoStopped {
+            app: (!decision.app_name.is_empty()).then(|| decision.app_name.clone()),
+            call_ended: decision.reason == AutoStopReason::CallEnded,
+            mic_held: decision.mic_held,
+        }),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Recording Stopped Automatically",
             "Recording stopped automatically",
@@ -873,6 +878,14 @@ mod tests {
         ] {
             for mic_held in [false, true] {
                 let n = notice(reason, mic_held, "Zoom");
+                assert_eq!(
+                    n.notice,
+                    Some(broscribe_ipc::NoticeKind::AutoStopped {
+                        app: Some("Zoom".into()),
+                        call_ended: reason == AutoStopReason::CallEnded,
+                        mic_held,
+                    })
+                );
                 // The final transcript is still to come: "saved" waits for it.
                 for text in [&n.title, &n.body] {
                     assert!(!text.to_lowercase().contains("saved"), "{text}");

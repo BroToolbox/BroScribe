@@ -2213,9 +2213,9 @@ pub struct RecordingPanel {
     exclusion_pending: bool,
     exclusion_error: Option<String>,
     /// Why this window is not the always-on-top overlay, when it failed.
-    overlay_warning: Option<String>,
+    overlay_warning: bool,
     /// That this platform has no persistent overlay (informational).
-    overlay_note: Option<String>,
+    overlay_note: bool,
     menu_refusal: Option<crate::i18n::Key>,
     _subscriptions: Vec<Subscription>,
     /// The once-a-second redraw, only while something shown counts (the
@@ -2673,47 +2673,23 @@ pub fn prepare_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
     })
 }
 
-/// Shows `warning` at the top of `panel`, while it exists.
-fn warn_in_panel(panel: &WeakEntity<RecordingPanel>, warning: String, cx: &mut App) {
+fn warn_in_panel(panel: &WeakEntity<RecordingPanel>, cx: &mut App) {
     panel
         .update(cx, |panel, cx| {
-            panel.overlay_warning = Some(warning);
+            panel.overlay_warning = true;
             cx.notify();
         })
         .ok();
 }
 
-/// What a panel on a platform without a nonactivating panel says, always
-/// (not an error: the capability is simply not there).
-pub const STANDARD_OVERLAY_NOTE: &str =
-    "On this system this window can’t stay above other apps. Recording is unaffected.";
-
 /// The app's own notice when the overlay is unavailable (one id: a repeat
 /// replaces nothing until the user dismisses it).
 pub const OVERLAY_NOTICE_ID: &str = "recording-overlay-unavailable";
 
-/// Shared copy for the panel and the notice when the overlay failed.
-pub fn overlay_warning() -> &'static str {
-    "Other apps can cover the recording controls, because they can't be kept on top. Recording isn't affected."
-}
-
-fn overlay_notice() -> broscribe_ipc::NotificationRequest {
-    broscribe_ipc::NotificationRequest {
-        id: OVERLAY_NOTICE_ID.into(),
-        title: broscribe_platform_native::NativePlatform::notification_title(
-            "Recording Controls Can't Stay on Top",
-            "Recording controls can't stay on top",
-        ),
-        body: overlay_warning().into(),
-        actions: Vec::new(),
-        meeting_id: None,
-    }
-}
-
 /// A durable notice: kept until the user dismisses it; clicking it opens the
 /// recording controls (a deliberate action).
 fn post_overlay_notice(notifications: &Entity<NotificationHost>, cx: &mut App) {
-    notifications.update(cx, |host, cx| host.post_local(overlay_notice(), cx));
+    notifications.update(cx, |host, cx| host.post_overlay(cx));
 }
 
 /// The recording controls window's title: in the native title bar and,
@@ -2917,7 +2893,7 @@ pub fn show(
                 // Left where it is (still the configured panel); never
                 // activated as a substitute.
                 if failure {
-                    warn_in_panel(&open.panel, overlay_warning().into(), cx);
+                    warn_in_panel(&open.panel, cx);
                     post_overlay_notice(notifications, cx);
                 }
                 // The user asked for it: it stays open even after the
@@ -2950,7 +2926,7 @@ pub fn show(
     if capability == OverlayCapability::Standard {
         // The persistent overlay is unavailable here: said in the panel.
         view.update(cx, |panel, cx| {
-            panel.overlay_note = Some(STANDARD_OVERLAY_NOTE.to_owned());
+            panel.overlay_note = true;
             cx.notify();
         });
         if reason != PanelReason::Automatic {
@@ -3027,7 +3003,7 @@ pub fn show(
             panel.update(cx, |panel, _| panel.keep_open());
         }
         let panel = panel.downgrade();
-        warn_in_panel(&panel, overlay_warning().into(), cx);
+        warn_in_panel(&panel, cx);
         // Only the user's own request may focus the ordinary window.
         if reason != PanelReason::Automatic {
             fallback
@@ -5227,6 +5203,7 @@ mod tests {
         h.event(
             cx,
             Event::Notification(broscribe_ipc::NotificationRequest {
+                notice: None,
                 id: "final-m-000123".into(),
                 title: "Final transcript ready".into(),
                 body: "A synthetic meeting is ready.".into(),
@@ -7191,13 +7168,19 @@ mod tests {
         }
 
         fn warning(&self, cx: &mut TestAppContext) -> Option<String> {
-            self.panel()
-                .read_with(cx, |panel, _| panel.overlay_warning.clone())
+            self.panel().read_with(cx, |panel, cx| {
+                panel
+                    .overlay_warning
+                    .then(|| i18n::t(Key::NotifyOverlayBody, cx).to_owned())
+            })
         }
 
         fn note(&self, cx: &mut TestAppContext) -> Option<String> {
-            self.panel()
-                .read_with(cx, |panel, _| panel.overlay_note.clone())
+            self.panel().read_with(cx, |panel, cx| {
+                panel
+                    .overlay_note
+                    .then(|| i18n::t(Key::NotifyOverlayStandard, cx).to_owned())
+            })
         }
 
         fn noticed(&self, cx: &mut TestAppContext) -> bool {
@@ -7477,7 +7460,7 @@ mod tests {
         assert_eq!(shown.warning(cx), None, "nothing failed: no warning");
         assert_eq!(
             shown.note(cx).as_deref(),
-            Some(STANDARD_OVERLAY_NOTE),
+            Some(i18n::t_in(Locale::EnUs, Key::NotifyOverlayStandard)),
             "the unavailable overlay is said in the panel"
         );
     }
@@ -9809,23 +9792,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_notice_and_panel_share_the_plain_warning() {
-        let notice = overlay_notice();
-        let platform = broscribe_platform_native::NativePlatform::host_platform();
-        let title = if platform == broscribe_platform::HostPlatform::MacOs {
-            "Recording Controls Can't Stay on Top"
-        } else {
-            "Recording controls can't stay on top"
-        };
-        assert_eq!(notice.title, title);
-        assert_eq!(notice.body, overlay_warning());
-        assert_eq!(
-            notice.body,
-            "Other apps can cover the recording controls, because they can't be kept on top. Recording isn't affected."
-        );
-    }
-
-    #[test]
     fn recording_health_and_saving_states_are_told_apart() {
         let loading = PreviewState::Loading {
             model: Some("synthetic-asr".into()),
@@ -10444,7 +10410,7 @@ mod tests {
         assert!(initial.all("panel-details-heading").is_empty());
         h.window
             .update(vcx, |view, _, cx| {
-                view.overlay_note = Some(STANDARD_OVERLAY_NOTE.into());
+                view.overlay_note = true;
                 cx.notify();
             })
             .unwrap();
@@ -10499,7 +10465,10 @@ mod tests {
         assert!(details.all("live-transcript").is_empty());
         assert_eq!(
             details.read(details.find("overlay-note")),
-            ("Status", STANDARD_OVERLAY_NOTE)
+            (
+                "Status",
+                i18n::t_in(Locale::EnUs, Key::NotifyOverlayStandard)
+            )
         );
         assert!(
             details
@@ -10983,6 +10952,10 @@ mod tests {
         let h = Harness::new(cx);
         let id = h._s.meeting.as_str();
         let notice = broscribe_ipc::NotificationRequest {
+            notice: Some(broscribe_ipc::NoticeKind::FinalTranscript {
+                title: Some("Atlas".into()),
+                speakers: 1,
+            }),
             id: format!("meeting-ready-{id}"),
             title: "Final transcript ready".into(),
             body: "A synthetic meeting is ready.".into(),
@@ -11013,6 +10986,32 @@ mod tests {
         h.event_on_open_library(cx, same_state);
         let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
         let open = format!("prompt-{}-open", notice.id);
+        for locale in [i18n::Locale::FrFr, i18n::Locale::PtBr, i18n::Locale::EnUs] {
+            vcx.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let body = tree
+                    .read(tree.find(&format!("prompt-{}-body", notice.id)))
+                    .1;
+                assert_eq!(
+                    body,
+                    i18n::fmt_plural_in(
+                        locale,
+                        i18n::PluralKey::NotifyFinalSome,
+                        1,
+                        &[("title", "Atlas")]
+                    )
+                );
+                assert_eq!(
+                    tree.read(tree.find(&open)).1,
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityActionOpenMeetingA11y,
+                        &[("title", "Atlas")]
+                    )
+                );
+            });
+        }
         h.agent
             .answer(|_| Ok(json!({ "meeting_id": "m-unexpected" })));
         click(vcx, &open, Role::Button);
@@ -11058,6 +11057,7 @@ mod tests {
         h.notifications.update(cx, |host, cx| {
             host.post_local(
                 broscribe_ipc::NotificationRequest {
+                    notice: None,
                     id: id.clone(),
                     title: "Summary ready".into(),
                     body: "A synthetic summary is ready.".into(),
@@ -12657,6 +12657,7 @@ mod tests {
         h.event(
             vcx,
             Event::Notification(broscribe_ipc::NotificationRequest {
+                notice: None,
                 id: "final-m-000123".into(),
                 title: "Final transcript ready".into(),
                 body: "A synthetic meeting is ready.".into(),

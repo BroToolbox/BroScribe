@@ -3348,7 +3348,13 @@ mod tests {
         set_recording(&daemon, false, cx);
         cx.run_until_parked();
         let notice = notifier.actions.lock().unwrap()[0].clone();
-        assert_eq!(notice.title, "BroScribe 1.2.0 is available");
+        assert_eq!(
+            notice.title,
+            broscribe_platform_native::NativePlatform::notification_title(
+                "BroScribe 1.2.0 Is Available",
+                "BroScribe 1.2.0 is available"
+            )
+        );
         assert_eq!(
             notice.body,
             "Open Settings to download it. Installation needs your confirmation."

@@ -579,7 +579,7 @@ impl Render for AboutView {
         }
         let locale = i18n::locale(cx);
         let heading = i18n::t_in(locale, Key::MenuAppAbout);
-        let native_title = windows::title_in(locale, heading);
+        let native_title = windows::title(heading);
         if window.window_title() != native_title {
             window.set_window_title(&native_title);
         }
@@ -727,7 +727,7 @@ fn about_window_options(cx: &App) -> WindowOptions {
         window_min_size: Some(windows::px_size(windows::ABOUT_MIN)),
         is_minimizable: false,
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title_in(i18n::locale(cx), i18n::t(Key::MenuAppAbout, cx)).into()),
+            title: Some(windows::title(i18n::t(Key::MenuAppAbout, cx)).into()),
             ..Default::default()
         }),
         ..crate::ui::assets::window_options(cx)
@@ -1082,7 +1082,7 @@ mod tests {
                 // TestWindow has no get_title implementation. Check the native
                 // options and the actual rendered landmark independently.
                 let native_title = about_window_options(cx).titlebar.unwrap().title.unwrap();
-                assert_eq!(native_title.as_ref(), windows::title_in(locale, title));
+                assert_eq!(native_title.as_ref(), windows::title(title));
                 assert_eq!(tree.read(tree.find("about")), ("Main", title));
                 assert!(tree.read(tree.find("about-signing")).1.contains(signing));
                 assert_eq!(tree.read(tree.find("about-licence-1")).1, unresolved);

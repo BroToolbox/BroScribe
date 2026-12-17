@@ -3835,18 +3835,21 @@ impl RecordingPanel {
         compact: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let locale = i18n::locale(cx);
+        let notice = self.notifications.read(cx).display_notice(notice, locale);
         let ask = notice.is_recording_prompt();
         let id = &notice.id;
         // Generation notices are posted by the app for its own library.
         let agent_meeting = notice
             .meeting_id
             .as_ref()
-            .filter(|_| !id.starts_with("generation-"));
+            .filter(|_| !id.starts_with(crate::notify::GENERATION_PREFIX));
         let final_transcript = id.starts_with(crate::notify::FINAL_PREFIX);
-        let (title, body) = if agent_meeting.is_some() && self.library_match.is_none() {
+        let unavailable = agent_meeting.is_some() && self.library_match.is_none();
+        let (title, body) = if unavailable {
             (
-                "Recording saved".to_owned(),
-                "Meeting unavailable in this library.".to_owned(),
+                i18n::t_in(locale, Key::NotifySaveSaved).to_owned(),
+                i18n::t_in(locale, Key::NotifySaveUnavailable).to_owned(),
             )
         } else {
             (notice.title.clone(), notice.body.clone())
@@ -3890,14 +3893,17 @@ impl RecordingPanel {
         let mut actions = div().flex().flex_wrap().gap_2();
         // A native body click has an explicit accessible counterpart here.
         let implicit_open = (notice.meeting_id.is_some()
-            && !notice.actions.iter().any(|action| action.id == "open"))
+            && !notice
+                .actions
+                .iter()
+                .any(|action| action.id == crate::notify::OPEN))
         .then(|| broscribe_ipc::NotificationButton {
-            id: "open".into(),
-            label: "Open meeting".into(),
+            id: crate::notify::OPEN.into(),
+            label: i18n::t_in(locale, Key::ActionsOpenMeeting).into(),
         });
         for action in notice.actions.iter().chain(implicit_open.iter()) {
-            let record = ask && action.id == "record";
-            let opens_meeting = action.id == "open" && notice.meeting_id.is_some();
+            let record = ask && action.id == crate::notify::RECORD;
+            let opens_meeting = action.id == crate::notify::OPEN && notice.meeting_id.is_some();
             let agent_meeting = agent_meeting
                 .filter(|_| opens_meeting && !final_transcript)
                 .cloned();
@@ -3905,7 +3911,7 @@ impl RecordingPanel {
                 continue;
             }
             let label = if opens_meeting {
-                "Open meeting".to_owned()
+                i18n::t_in(locale, Key::ActionsOpenMeeting).to_owned()
             } else {
                 action.label.clone()
             };
@@ -3931,11 +3937,28 @@ impl RecordingPanel {
                             .meeting_id
                             .as_deref()
                             .and_then(|id| MeetingId::parse(id).ok());
-                        let label = linked
-                            .as_ref()
-                            .and_then(|id| self.state.read(cx).job_meeting_title(id))
-                            .unwrap_or(&notice.body);
-                        button.accessibility_label(format!("Open meeting {label}"))
+                        let label = match &notice.notice {
+                            _ if unavailable => i18n::t_in(locale, Key::CommonUntitledMeeting),
+                            Some(broscribe_ipc::NoticeKind::FinalTranscript { title, .. }) => title
+                                .as_deref()
+                                .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting)),
+                            _ => linked
+                                .as_ref()
+                                .filter(|_| {
+                                    self.state
+                                        .read(cx)
+                                        .config()
+                                        .notifications
+                                        .show_meeting_title
+                                })
+                                .and_then(|id| self.state.read(cx).job_meeting_title(id))
+                                .unwrap_or(&notice.body),
+                        };
+                        button.accessibility_label(i18n::fmt_in(
+                            locale,
+                            Key::ActivityActionOpenMeetingA11y,
+                            &[("title", label)],
+                        ))
                     })
                     .when(record, |button| kit::primary(button, false, cx))
                     .when(!record, |button| button.outline())
@@ -3958,7 +3981,7 @@ impl RecordingPanel {
             let id = id.clone();
             actions = actions.child(
                 Button::new(SharedString::from(format!("dismiss-{id}")))
-                    .label("Dismiss")
+                    .label(i18n::t_in(locale, Key::CommonDismiss))
                     .small()
                     .ghost()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4658,8 +4681,13 @@ impl Render for RecordingPanel {
                     )
                     .child(self.capture_exclusion_section(cx))
                     .children(self.health_lines(&recording, false, cx))
-                    .children(self.overlay_note.clone().map(|note| {
-                        text_line("overlay-note", Role::Status, note).text_role(TextRole::Caption)
+                    .children(self.overlay_note.then(|| {
+                        text_line(
+                            "overlay-note",
+                            Role::Status,
+                            i18n::t_in(locale, Key::NotifyOverlayStandard),
+                        )
+                        .text_role(TextRole::Caption)
                     }))
                     .child(
                         crate::ui::subheading("panel-other-heading", "Other recordings")
@@ -5058,13 +5086,13 @@ impl Render for RecordingPanel {
                         ),
                 );
         }
-        if let Some(warning) = self.overlay_warning.clone() {
+        if self.overlay_warning {
             attention.push(
                 kit::banner(
                     "overlay-warning",
                     kit::StatusKind::Attention,
                     Role::Alert,
-                    warning,
+                    i18n::t_in(locale, Key::NotifyOverlayBody),
                     cx,
                 )
                 .into_any_element(),
