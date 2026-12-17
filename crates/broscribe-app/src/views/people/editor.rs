@@ -27,11 +27,13 @@ impl PersonForm {
     }
 
     fn validate(&self, before: Option<&Person>) -> std::result::Result<(), (PersonField, Key)> {
-        if self.name.trim().is_empty() {
-            return Err((PersonField::Name, Key::PeopleEditNameEmpty));
+        if before.is_none_or(|person| person.name.trim() != self.name.trim()) {
+            if self.name.trim().is_empty() {
+                return Err((PersonField::Name, Key::PeopleEditNameEmpty));
+            }
+            names::validate_name(&self.name)
+                .map_err(|_| (PersonField::Name, Key::PeopleEditNameInvalid))?;
         }
-        names::validate_name(&self.name)
-            .map_err(|_| (PersonField::Name, Key::PeopleEditNameInvalid))?;
         for (field, text, original) in [
             (
                 PersonField::Company,
@@ -324,6 +326,7 @@ pub(super) struct Editor {
     pub(super) baseline: Option<PersonState>,
     /// Fields the latest read found changed elsewhere since `baseline`.
     pub(super) external: Vec<PersonField>,
+    pub(super) merged: bool,
     pub(super) name: Entity<InputState>,
     pub(super) aliases: Entity<InputState>,
     pub(super) emails: Entity<InputState>,
@@ -401,8 +404,9 @@ impl PeopleView {
         if self.editor.is_some() {
             return;
         }
+        // The new draft has no route ID, even when opened from a highlighted row.
+        self.clear_selection(cx);
         self.single_detail = true;
-        self.single_forward = false;
         self.open_editor(None, window, cx);
     }
 
@@ -483,6 +487,7 @@ impl PeopleView {
             generation: self.editor_generation,
             baseline,
             external: Vec::new(),
+            merged: false,
             name,
             aliases,
             emails,
@@ -501,8 +506,14 @@ impl PeopleView {
     pub(super) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.as_ref().is_some_and(|editor| !editor.saving) {
             let adding = self.adding_person();
+            let merged = self.editor.as_ref().is_some_and(|editor| editor.merged);
             self.editor = None;
             self.pending_selection = None;
+            if merged {
+                self.return_to_list(false, window, cx);
+                self.clear_selection(cx);
+                return;
+            }
             let focus = if adding {
                 self.single_detail = false;
                 self.add_focus.clone()
@@ -527,7 +538,7 @@ impl PeopleView {
         let Some(editor) = &self.editor else {
             return;
         };
-        if editor.saving || self.pending_selection.is_some() {
+        if editor.saving || editor.merged || self.pending_selection.is_some() {
             return;
         }
         let form = editor.form(cx);
@@ -824,6 +835,7 @@ impl PeopleView {
             return div().into_any_element();
         };
         let enabled = !editor.saving && self.pending_selection.is_none();
+        let can_save = enabled && !editor.merged;
         let row = || {
             div()
                 .w_full()
@@ -893,11 +905,11 @@ impl PeopleView {
                     },
                     cx,
                 ),
-                enabled,
+                can_save,
                 cx,
                 |this: &mut Self, _, cx| this.save_edit(cx),
             )
-            .map(|button| kit::primary(button, !enabled, cx)),
+            .map(|button| kit::primary(button, !can_save, cx)),
             cx,
         );
         div()
@@ -978,6 +990,14 @@ impl PeopleView {
                 },
                 cx,
             ))
+            .when(editor.merged, |pane| {
+                pane.child(kit::status_line(
+                    "person-edit-merged",
+                    StatusKind::Attention,
+                    i18n::t(Key::PeopleEditMerged, cx),
+                    cx,
+                ))
+            })
             .children(
                 external_change_notice(&editor.external, i18n::locale(cx)).map(|notice| {
                     kit::status_line("person-edit-external", StatusKind::Attention, notice, cx)

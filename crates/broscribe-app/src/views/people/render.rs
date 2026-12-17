@@ -221,7 +221,7 @@ impl PeopleView {
             .child(
                 column(0.65)
                     .text_right()
-                    .child(i18n::t(Key::NavMeetings, cx)),
+                    .child(i18n::t(Key::PeopleListAsSpeaker, cx)),
             )
             .child(div().w(kit::SPACE_4).flex_none());
 
@@ -286,39 +286,44 @@ impl PeopleView {
                     )
                     .child(self.contacts_import_control(false, cx)),
             )
-            .when_some(self.import_contacts_result.as_ref(), |pane, result| {
-                pane.child(self.contacts_result(result, cx))
-            })
-            .children(self.message_status(cx))
-            .when(self.record_after_forget, |pane| {
-                pane.child(self.record_voice_button("person-record-after-forget", cx))
-            })
-            .children(self.recheck_panel(cx))
-            .when_some(self.list_error.as_ref(), |pane, error| {
-                pane.child(kit::retry_line_with_id(
-                    "people-list-error",
-                    "people-list-retry",
-                    localized_load_failure(error, cx),
-                    cx,
-                    |this, _, cx| this.reload(cx),
-                ))
-            })
-            .when(self.incomplete, |pane| {
-                pane.child(kit::status_line(
-                    "people-incomplete",
-                    StatusKind::Attention,
-                    i18n::t(Key::PeopleListIncomplete, cx),
-                    cx,
-                ))
-            })
-            .when(self.people.is_empty() && self.list_loading, |pane| {
-                pane.child(kit::status_line(
-                    "people-list-loading",
-                    StatusKind::Pending,
-                    i18n::t(Key::PeopleListLoading, cx),
-                    cx,
-                ))
-            })
+            .child(
+                kit::stack()
+                    .px(kit::SPACE_4)
+                    .gap(kit::SPACE_2)
+                    .when_some(self.import_contacts_result.as_ref(), |pane, result| {
+                        pane.child(self.contacts_result(result, cx))
+                    })
+                    .children(self.message_status(cx))
+                    .when(self.record_after_forget, |pane| {
+                        pane.child(self.record_voice_button("person-record-after-forget", cx))
+                    })
+                    .children(self.recheck_panel(cx))
+                    .when_some(self.list_error.as_ref(), |pane, error| {
+                        pane.child(kit::retry_line_with_id(
+                            "people-list-error",
+                            "people-list-retry",
+                            localized_load_failure(error, cx),
+                            cx,
+                            |this, _, cx| this.reload(cx),
+                        ))
+                    })
+                    .when(self.incomplete, |pane| {
+                        pane.child(kit::status_line(
+                            "people-incomplete",
+                            StatusKind::Attention,
+                            i18n::t(Key::PeopleListIncomplete, cx),
+                            cx,
+                        ))
+                    })
+                    .when(self.people.is_empty() && self.list_loading, |pane| {
+                        pane.child(kit::status_line(
+                            "people-list-loading",
+                            StatusKind::Pending,
+                            i18n::t(Key::PeopleListLoading, cx),
+                            cx,
+                        ))
+                    }),
+            )
             .when(!compact, |pane| pane.child(columns))
             .when(
                 !query.trim().is_empty() && self.visible_rows.is_empty() && !self.people.is_empty(),
@@ -372,11 +377,12 @@ impl PeopleView {
             .flatten()
             .collect();
         facts.extend_from_slice(&employment);
-        facts.push(if person.meetings == 0 {
-            i18n::t(Key::PeopleListNoMeetings, cx)
+        let named = if person.meetings == 0 {
+            i18n::t(Key::PeopleListNoMeetings, cx).to_owned()
         } else {
-            &meetings
-        });
+            i18n::fmt(Key::PeopleListNamedIn, &[("meetings", &meetings)], cx)
+        };
+        facts.push(&named);
         facts.push(&samples);
         let label = facts.join(", ");
         let id = person.id.clone();
@@ -393,7 +399,7 @@ impl PeopleView {
         let total = div()
             .text_role(TextRole::Caption)
             .text_color(metadata)
-            .child(meetings);
+            .child(if compact { named } else { meetings });
         let contact = div()
             .flex()
             .items_center()
@@ -556,12 +562,14 @@ impl PeopleView {
                 .cloned()
                 .unwrap_or_else(|| i18n::t(Key::PeopleSectionNoEmail, cx).into()),
         ];
-        if let Some(summary) = summary {
+        if let Some(detail) = detail {
             facts.push(i18n::plural(
                 PluralKey::PeopleListMeetings,
-                summary.meetings.into(),
+                detail.meetings.len() as u64,
                 cx,
             ));
+        }
+        if let Some(summary) = summary {
             let time = length_in(i18n::locale(cx), summary.talk_s);
             facts.push(i18n::fmt(Key::PeopleListSpeech, &[("time", &time)], cx));
         }
@@ -728,7 +736,11 @@ impl PeopleView {
 
     fn person_actions(&self, detail: &PersonDetail, cx: &Context<Self>) -> impl IntoElement {
         const INITIAL: usize = 5;
-        let count = detail.open_actions.as_ref().map(Vec::len);
+        let count = detail
+            .open_actions
+            .as_ref()
+            .filter(|items| !items.is_empty())
+            .map(Vec::len);
         let shown = if self.actions_expanded {
             count.unwrap_or_default()
         } else {
@@ -1069,6 +1081,10 @@ impl PeopleView {
 
 impl Render for PeopleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.restore_list_focus) && !self.detail_is_visible() {
+            let focus = self.focus_handle.clone();
+            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        }
         if !self.detail_loading
             && let Some(action) = self.list_action_on_load.take()
             && let Some(id) = self.detail.as_ref().map(|detail| detail.person.id.clone())

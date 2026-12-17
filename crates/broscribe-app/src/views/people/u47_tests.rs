@@ -516,6 +516,8 @@ fn filtered_contacts_open_assigned_actions_and_return_to_the_same_row(cx: &mut T
 fn leaving_people_discards_an_unnamed_contact_but_preserves_a_named_draft(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
+    let previous = Person::new(PersonId::random(), "First Fiction");
+    save_people(&lib, &[&previous]);
     let state = state(dir.path(), lib, dir.path().join("unused"), cx);
     let (people, window) = mounted(&state, cx);
     let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -525,7 +527,9 @@ fn leaving_people_discards_an_unnamed_contact_but_preserves_a_named_draft(cx: &m
         visual.update(|window, cx| {
             people.update(cx, |view, cx| {
                 view.embedded = true;
+                view.highlight(previous.id.clone(), cx);
                 view.start_add(window, cx);
+                assert!(view.selected_person().is_none());
                 let editor = view.editor.as_ref().unwrap();
                 editor
                     .name
@@ -586,7 +590,7 @@ fn empty_and_loading_people_and_detail_show_the_correct_header(cx: &mut TestAppC
         assert_eq!(tree.read(tree.find("person-name")).1, "Amira Fiction");
         assert_eq!(
             tree.read(tree.find("person-summary")).1,
-            "amira@example.invalid · 0 meetings · 0 s of speech"
+            "amira@example.invalid · 0 s of speech"
         );
         assert_eq!(
             tree.read(tree.find("person-detail-loading")),
@@ -861,6 +865,12 @@ fn person_meetings_open_with_keyboard_and_full_library_filter(cx: &mut TestAppCo
                 .any(|action| action == "Click")
         );
         assert!(tree.all("person-meeting-10").is_empty());
+        // All twelve are participant links, without any assigned speaker.
+        assert!(
+            tree.read(tree.find("person-summary"))
+                .1
+                .contains("12 meetings")
+        );
         assert_eq!(
             tree.read(tree.find("person-meetings-all")),
             ("Link", "Show all 12 meetings")

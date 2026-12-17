@@ -302,12 +302,20 @@ impl SamplePlayback {
     }
 
     /// Keep the shared loading markers stable for Review and toggle checks.
-    /// Translate the two pending states only when displaying them in People.
+    /// Also translate the unavailability messages returned by locate_clip.
     pub(super) fn status_text<'a>(status: &'a str, cx: &App) -> &'a str {
         match status {
             LOADING => i18n::t(Key::PeopleStateLoadingSample, cx),
             PREPARING_CACHE => i18n::t(Key::PeopleStatePreparingCache, cx),
             UNSUPPORTED_FORMAT => i18n::t(Key::PeopleStateUnsupported, cx),
+            "The voice reading was deleted." => i18n::t(Key::PeopleStateReadingDeleted, cx),
+            "The meeting was deleted." => i18n::t(Key::PeopleStateMeetingDeleted, cx),
+            "This meeting has no recording." => i18n::t(Key::PeopleStateNoRecording, cx),
+            "The recording this sample came from is no longer in the meeting." => {
+                i18n::t(Key::PeopleStateSampleReplaced, cx)
+            }
+            "The recording was deleted." => i18n::t(Key::PeopleStateRecordingDeleted, cx),
+            "The recording file is missing." => i18n::t(Key::PeopleStateRecordingMissing, cx),
             _ => status,
         }
     }
@@ -1769,6 +1777,7 @@ pub struct PeopleView {
     pending_profile_merge: Option<ops::MergePeople>,
     single_detail: bool,
     single_forward: bool,
+    restore_list_focus: bool,
     list_scroll: gpui::ListState,
     detail_scroll: gpui::ScrollHandle,
     row_popup: Option<kit::RowPopup>,
@@ -2000,6 +2009,17 @@ impl PeopleView {
                         field.set_placeholder(i18n::t(key, cx), window, cx)
                     });
                 }
+                if let Some(editor) = &this.editor {
+                    for (field, key) in [
+                        (&editor.name, Key::PeopleEditFullName),
+                        (&editor.emails, Key::PeopleEditEmailExample),
+                        (&editor.aliases, Key::PeopleEditAliasExamples),
+                    ] {
+                        field.update(cx, |field, cx| {
+                            field.set_placeholder(i18n::t(key, cx), window, cx)
+                        });
+                    }
+                }
                 cx.notify();
             }),
             crate::ui::kit::on_keyboard_focus(
@@ -2097,6 +2117,7 @@ impl PeopleView {
             pending_profile_merge: None,
             single_detail: false,
             single_forward: false,
+            restore_list_focus: false,
             list_scroll: crate::ui::kit::list_state(
                 gpui::ListAlignment::Top,
                 crate::ui::kit::LIST_OVERDRAW,
@@ -2229,6 +2250,10 @@ impl PeopleView {
             && !self.adding_person()
         {
             self.load_detail(cx);
+        } else {
+            // A row command can load a hidden profile. Never reuse that
+            // snapshot (or a pending read) across a library change.
+            self.invalidate_detail();
         }
         cx.notify();
     }
@@ -2253,11 +2278,23 @@ impl PeopleView {
         if self.selected.as_ref() == Some(&id) {
             return;
         }
+        self.clear_selection(cx);
+        self.selected = Some(id);
+    }
+
+    fn invalidate_detail(&mut self) {
+        self.detail = None;
+        self.detail_error = None;
+        self.detail_loading = false;
+        self.detail_generation += 1;
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.detail_scroll.set_offset(Default::default());
         self.playback.stop(&self.state, cx);
         self.single_forward = false;
-        self.selected = Some(id);
-        self.detail = None;
+        self.selected = None;
+        self.invalidate_detail();
         self.list_action_on_load = None;
         self.editor = None;
         self.confirm = None;
@@ -2272,9 +2309,6 @@ impl PeopleView {
         self.pending_selection = None;
         self.directory.open = false;
         self.directory.reset();
-        self.detail_error = None;
-        self.detail_loading = false;
-        self.detail_generation += 1;
         cx.notify();
     }
 
@@ -2531,6 +2565,9 @@ impl PeopleView {
                 Self::finish_exit(action, cx);
             }
             AfterDiscard::List { search } if discard => {
+                if self.editor.as_ref().is_some_and(|editor| editor.merged) {
+                    self.clear_selection(cx);
+                }
                 self.editor = None;
                 self.return_to_list(search, window, cx);
             }
@@ -2840,6 +2877,13 @@ impl PeopleView {
         match result {
             Ok(detail) => {
                 if detail.person.id != *id {
+                    if let Some(editor) = &mut self.editor {
+                        // Keep the draft available for copying. Its revision
+                        // belongs to the old profile, never to the survivor.
+                        editor.merged = true;
+                        cx.notify();
+                        return;
+                    }
                     self.highlight(detail.person.id.clone(), cx);
                     if self.single_detail {
                         self.ensure_detail(cx);
@@ -2850,6 +2894,7 @@ impl PeopleView {
                     && let Some(baseline) = &editor.baseline
                     && baseline.person.id == *id
                 {
+                    editor.merged = false;
                     editor.external = changed_fields(&baseline.revision, &detail.revision);
                 }
                 self.detail = Some(detail);
@@ -2858,13 +2903,19 @@ impl PeopleView {
             Err(Error::NotFound(_)) => {
                 // Forgotten or deleted elsewhere: nothing of theirs can be
                 // saved without re-creating them.
-                if !self.adding_person() && self.editor.take().is_some() {
+                let editing = self.editor.is_some();
+                self.restore_list_focus = self.single_detail;
+                self.single_detail = false;
+                self.clear_selection(cx);
+                if editing {
+                    self.message_kind = StatusKind::Attention;
                     self.message = Some(i18n::t(Key::PeopleStateDeletedElsewhere, cx).into());
                 }
-                self.selected = None;
-                self.detail = None;
-                self.detail_error = None;
-                self.confirm = None;
+                self.state.update(cx, |state, cx| {
+                    if matches!(state.route(), Route::People { person: Some(current) } if current == id) {
+                        state.navigate(Route::people(), cx);
+                    }
+                });
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading a person");
@@ -3451,6 +3502,10 @@ impl PeopleView {
             if self.undo.as_ref().is_some_and(|u| u.person == *person) {
                 self.undo = None;
             }
+            if still_shown {
+                self.playback.stop(&self.state, cx);
+                self.invalidate_detail();
+            }
             if outcome.person_deleted {
                 let previous_position = self
                     .visible_rows
@@ -3462,13 +3517,8 @@ impl PeopleView {
                 );
                 self.filter_rows(cx);
                 if still_shown {
-                    self.selected = None;
-                    self.detail = None;
-                    self.detail_error = None;
-                    self.detail_loading = false;
-                    self.editor = None;
+                    self.clear_selection(cx);
                     self.single_detail = false;
-                    self.single_forward = false;
                     if let Some(&index) = previous_position.and_then(|position| {
                         self.visible_rows
                             .get(position)
@@ -3701,7 +3751,14 @@ impl PeopleView {
                 }
             }
             ListAction::Forget(kind) => {
-                self.ask_forget_from(kind, self.focus_handle.clone(), window, cx)
+                // A filter or reload can hide the selection while the profile loads.
+                if self
+                    .visible_rows
+                    .iter()
+                    .any(|&i| self.selected.as_ref() == Some(&self.people[i].summary.id))
+                {
+                    self.ask_forget_from(kind, self.focus_handle.clone(), window, cx);
+                }
             }
         }
     }
@@ -5192,7 +5249,7 @@ mod tests {
         window.update(cx, |view, _, cx| view.reload(cx)).unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |view, _, cx| {
+            .update(cx, |view, window, cx| {
                 assert_eq!(view.detail().unwrap().person.name, "Ana Souza");
                 let editor = view.editor.as_ref().expect("the editor stays open");
                 assert_eq!(
@@ -5210,6 +5267,17 @@ mod tests {
                 let stale = view.detail_generation - 1;
                 view.finish_detail(&a.id, stale, Err(Error::NotFound("gone".into())), cx);
                 assert!(view.editor.is_some() && view.selected.as_ref() == Some(&a.id));
+                // A current deletion must also dismiss any guard owned by this editor.
+                view.return_to_list(false, window, cx);
+                assert!(view.pending_selection.is_some());
+                view.finish_detail(
+                    &a.id,
+                    view.detail_generation,
+                    Err(Error::NotFound("gone".into())),
+                    cx,
+                );
+                assert!(view.editor.is_none() && view.pending_selection.is_none());
+                assert!(!view.single_detail && !view.single_forward);
             })
             .unwrap();
     }
