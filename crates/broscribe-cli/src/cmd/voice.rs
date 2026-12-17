@@ -100,10 +100,11 @@ const CAPTURE_GRACE: Duration = Duration::from_secs(2);
 
 /// Passage files: the passage, a line `---`, the confirmation phrase.
 /// Keyed by BCP 47 tag; the first entry of a language is its default.
-const PASSAGES: [(&str, &str); 3] = [
+const PASSAGES: [(&str, &str); 4] = [
     ("en", include_str!("../../passages/en.txt")),
     ("pt-BR", include_str!("../../passages/pt-BR.txt")),
     ("pt-PT", include_str!("../../passages/pt-PT.txt")),
+    ("fr-FR", include_str!("../../passages/fr-FR.txt")),
 ];
 
 pub(crate) struct Passage {
@@ -1763,6 +1764,9 @@ mod tests {
 
     #[test]
     fn passages_fall_back_by_language() {
+        for tag in ["fr", "fr-FR", "FR-ca"] {
+            assert_eq!(passage_for(Some(tag)).lang, "fr-FR");
+        }
         assert_eq!(passage_for(Some("pt-PT")).lang, "pt-PT");
         assert_eq!(passage_for(Some("pt")).lang, "pt-BR");
         assert_eq!(passage_for(Some("PT-br")).lang, "pt-BR");

@@ -45,11 +45,22 @@ impl StepAction {
     }
 }
 
+fn step_status(done: bool, cx: &App) -> &'static str {
+    i18n::t(
+        if done {
+            Key::SetupFrameDoneSpoken
+        } else {
+            Key::SetupFrameNotDoneSpoken
+        },
+        cx,
+    )
+}
+
 fn clipping_warning(cx: &App) -> Stateful<Div> {
     kit::status_line(
         "setup-too-loud",
         kit::StatusKind::Attention,
-        "Too loud at times: move a little away from the microphone.",
+        i18n::t(Key::SetupFrameTooLoud, cx),
         cx,
     )
 }
@@ -57,15 +68,11 @@ fn clipping_warning(cx: &App) -> Stateful<Div> {
 /// One outcome as a single line: `ok_role` (a `Label`, or the `Status`
 /// of the assistant's own message) on success, an alert on failure.
 fn outcome_line(id: impl Into<ElementId>, ok_role: Role, o: &Outcome, cx: &App) -> Stateful<Div> {
-    match o {
-        Outcome::Ok(t) => crate::ui::kit::status_line_role(
-            id,
-            crate::ui::kit::StatusKind::Done,
-            ok_role,
-            t.clone(),
-            cx,
-        ),
-        Outcome::Err(t) => error_line(id, t.clone(), cx),
+    let text = o.text_in(i18n::locale(cx));
+    if o.succeeded() {
+        kit::status_line_role(id, kit::StatusKind::Done, ok_role, text, cx)
+    } else {
+        error_line(id, text, cx)
     }
 }
 
@@ -98,17 +105,28 @@ impl SetupAssistant {
     fn render_body(&self, content: AnyElement, cx: &Context<Self>) -> impl IntoElement {
         let step = self.step;
         let narrow = self.narrow;
+        let locale = i18n::locale(cx);
         let position = match step.position() {
-            Some(i) if i < ESSENTIAL_SETUP_COUNT => Some(format!(
-                "Step {} of {ESSENTIAL_SETUP_COUNT} · {}",
-                i + 1,
-                step.title()
+            Some(i) if i < ESSENTIAL_SETUP_COUNT => Some(i18n::fmt(
+                Key::SetupFrameStepPosition,
+                &[
+                    ("position", &crate::ui::format::integer_in(locale, i + 1)),
+                    (
+                        "total",
+                        &crate::ui::format::integer_in(locale, ESSENTIAL_SETUP_COUNT),
+                    ),
+                    ("step", step.title_in(locale)),
+                ],
+                cx,
             )),
-            Some(_) => Some(format!("Recommended · {}", step.title())),
-            None if narrow && step != Step::Welcome => Some(format!(
-                "{} of {ESSENTIAL_SETUP_COUNT} essentials done",
-                self.essential_steps_done(cx)
+            Some(_) => Some(i18n::fmt(
+                Key::SetupFrameRecommendedStep,
+                &[("step", step.title_in(locale))],
+                cx,
             )),
+            None if narrow && step != Step::Welcome => {
+                Some(self.essential_progress(Key::SetupFrameEssentialsDone, cx))
+            }
             None => None,
         };
         let progress = |position: String| {
@@ -237,7 +255,7 @@ impl SetupAssistant {
                             div()
                                 .id("setup-narrow-navigation")
                                 .role(Role::Navigation)
-                                .aria_label("Setup steps")
+                                .aria_label(i18n::t(Key::SetupFrameSetupSteps, cx))
                                 .child(self.all_steps(cx)),
                         ),
                 )
@@ -365,7 +383,7 @@ impl Render for SetupAssistant {
                     .update(cx, |_, cx| cx.emit(crate::state::AppEvent::OpenMainWindow));
             }))
             .role(Role::Main)
-            .aria_label("Setup assistant")
+            .aria_label(i18n::t(Key::SettingsGeneralSetupLabel, cx))
             .size_full()
             .flex()
             .when(!narrow && step != Step::Welcome, |el| {

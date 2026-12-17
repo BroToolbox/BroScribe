@@ -2676,10 +2676,11 @@ fn track_meter(
     show_level: bool,
     cx: &App,
 ) -> Stateful<Div> {
+    use crate::i18n::{self, Key};
     let colours = brand(cx);
     let (label, lit_colour) = match track {
-        Track::Me => ("Me", colours.meter_me),
-        Track::Others => ("Others", colours.meter_others),
+        Track::Me => (i18n::t(Key::PeopleListMe, cx), colours.meter_me),
+        Track::Others => (i18n::t(Key::MeterOthers, cx), colours.meter_others),
     };
     let dbfs = if state == MeterState::Recording && dbfs.is_finite() {
         dbfs.clamp(-60., 0.)
@@ -2689,19 +2690,37 @@ fn track_meter(
     let segments = if show_level { 24 } else { METER_SEGMENTS };
     let (_, has_sound) = meter_readout(dbfs);
     let lit = (meter_fraction(dbfs) * segments as f32).round() as usize;
-    let activity = match state {
-        MeterState::Recording => "recording",
-        MeterState::Paused => "paused",
-        MeterState::Retrying => "retrying",
-        MeterState::NoAccess => "no access",
-        MeterState::Unknown => "capture status unavailable",
-        MeterState::Disconnected => "not connected",
-    };
+    let activity = i18n::t(
+        match state {
+            MeterState::Recording => Key::MeterRecording,
+            MeterState::Paused => Key::MeterPaused,
+            MeterState::Retrying => Key::MeterRetrying,
+            MeterState::NoAccess => Key::MeterNoAccess,
+            MeterState::Unknown => Key::MeterUnknown,
+            MeterState::Disconnected => Key::MeterDisconnected,
+        },
+        cx,
+    );
+    let sound = i18n::t(
+        if has_sound {
+            Key::MeterSound
+        } else {
+            Key::MeterSilent
+        },
+        cx,
+    );
     let words = if state == MeterState::Recording {
-        let sound = if has_sound { "sound" } else { "silent" };
-        format!("{label}: {activity}, {sound}")
+        i18n::fmt(
+            Key::MeterLevel,
+            &[("track", label), ("state", activity), ("sound", sound)],
+            cx,
+        )
     } else {
-        format!("{label}: {activity}")
+        i18n::fmt(
+            Key::MeterStatus,
+            &[("track", label), ("state", activity)],
+            cx,
+        )
     };
     div()
         .id(id)
@@ -2746,7 +2765,14 @@ fn track_meter(
                     .text_role(TextRole::Mono)
                     .text_color(cx.theme().muted_foreground)
                     .child(if state == MeterState::Recording {
-                        format!("{} dB", (dbfs.round() as i16).to_string().replace('-', "−"))
+                        i18n::fmt(
+                            Key::MeterDecibels,
+                            &[(
+                                "value",
+                                &(dbfs.round() as i16).to_string().replace('-', "−"),
+                            )],
+                            cx,
+                        )
                     } else {
                         "—".into()
                     }),
@@ -2757,7 +2783,7 @@ fn track_meter(
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground)
                 .child(if state == MeterState::Recording && !has_sound {
-                    "silent"
+                    sound
                 } else {
                     activity
                 }),

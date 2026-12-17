@@ -1,29 +1,36 @@
 use super::*;
 use crate::i18n::{self, Key};
-use crate::ui::format::{language_autonym, language_name_in};
+use crate::ui::format::{language_autonym, language_name_in, seconds_in, spoken_seconds_in};
 
 impl SetupAssistant {
     pub(in crate::views::setup) fn render_meter(&self, cx: &App) -> Option<AnyElement> {
         let c = self.capture.as_ref()?;
         let Some((level, seconds)) = c.meter() else {
             return Some(
-                muted("setup-meter-opening", "Opening the microphone…", cx).into_any_element(),
+                muted(
+                    "setup-meter-opening",
+                    i18n::t(Key::SetupVoiceMicOpen, cx),
+                    cx,
+                )
+                .into_any_element(),
             );
         };
         let seconds = seconds.round() as u64;
         let limit = c.shared.limit.as_secs();
-        let shown = meter_time_text(c.purpose, seconds, limit, crate::ui::format::seconds);
-        let spoken = meter_time_text(c.purpose, seconds, limit, crate::ui::format::spoken_seconds);
+        let locale = i18n::locale(cx);
+        let shown = meter_time_text(locale, c.purpose, seconds, limit, seconds_in);
+        let spoken = meter_time_text(locale, c.purpose, seconds, limit, spoken_seconds_in);
         let maximum = if matches!(
             c.purpose,
             CapturePurpose::Passage | CapturePurpose::Confirmation
         ) {
-            format!(
-                "Recording time, maximum {}",
-                crate::ui::format::spoken_seconds(limit)
+            i18n::fmt_in(
+                locale,
+                Key::SetupVoiceMeterLimit,
+                &[("limit", &spoken_seconds_in(locale, limit))],
             )
         } else {
-            "Recording time".into()
+            i18n::t(Key::SetupVoiceMeterTime, cx).into()
         };
         let clock = crate::ui::timer_line("setup-meter-time", maximum, spoken, shown)
             .text_role(TextRole::Caption)
@@ -67,17 +74,15 @@ impl SetupAssistant {
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.start_helper(cx)),
                             ),
                     ))
-                    .children(
-                        self.agent_start_error
-                            .as_ref()
-                            .map(|e| error_line("setup-agent-start-error", e.clone(), cx)),
-                    )
+                    .children(self.agent_start_error.as_ref().map(|e| {
+                        error_line("setup-agent-start-error", e.text_in(i18n::locale(cx)), cx)
+                    }))
                     .into_any_element();
             }
             Some(Ok(HelperRoute::Running)) => {
                 return muted(
                     "setup-helper-default-mic",
-                    "BroScribe records with your default microphone.",
+                    i18n::t(Key::SetupVoiceMicDefault, cx),
                     cx,
                 )
                 .into_any_element();
@@ -85,7 +90,7 @@ impl SetupAssistant {
             Some(Err(e)) => {
                 return crate::ui::kit::retry_line(
                     "setup-helper-error",
-                    e.clone(),
+                    e.text_in(i18n::locale(cx)),
                     cx,
                     |this, _, cx| this.retry_device_list(cx),
                 )
@@ -97,20 +102,20 @@ impl SetupAssistant {
             None => crate::ui::kit::status_line(
                 "setup-mic-loading",
                 crate::ui::kit::StatusKind::Pending,
-                "Looking for microphones…",
+                i18n::t(Key::SettingsRecordingMicLoading, cx),
                 cx,
             )
             .into_any_element(),
             Some(Err(e)) => crate::ui::kit::retry_line(
                 "setup-mic-error",
-                failure_text(i18n::t(Key::FeedbackSettingsListMics, cx), &sentence(e), ""),
+                e.failure_in(i18n::locale(cx), Key::FeedbackSettingsListMics),
                 cx,
                 |this, _, cx| this.retry_device_list(cx),
             )
             .into_any_element(),
             Some(Ok(devices)) if devices.is_empty() => crate::ui::kit::retry_line(
                 "setup-mic-error",
-                "No microphone found.",
+                i18n::t(Key::SetupVoiceMicMissing, cx),
                 cx,
                 |this, _, cx| this.retry_device_list(cx),
             )
@@ -130,7 +135,7 @@ impl SetupAssistant {
             .collect();
         crate::ui::kit::field(
             "setup-microphone-label",
-            "Microphone",
+            i18n::t(Key::SettingsRecordingMicTitle, cx),
             None,
             |label| {
                 crate::ui::select::Picker::new(
@@ -157,11 +162,10 @@ impl SetupAssistant {
         cx: &mut Context<Self>,
     ) -> ChoiceGroup {
         let mut languages = ChoiceGroup::new(
-            div().flex().items_start().gap(kit::OPTION_GAP).min_w_0(),
+            kit::choice_row().min_w_0(),
             "voice-language",
-            "Reading language",
-        )
-        .fit_options();
+            i18n::t(Key::SetupVoiceLanguage, cx),
+        );
         let active_language = self
             .passage
             .as_ref()
@@ -193,18 +197,19 @@ impl SetupAssistant {
 
     fn voice_start_action(&self, cx: &App) -> StepAction {
         let disabled = if !self.models_ready(CapturePurpose::Passage, cx) {
-            Some("Download the speech models first.")
+            Some(i18n::t(Key::SetupVoiceDownloadModels, cx))
         } else if !matches!(self.passage, Some(Ok(_))) {
-            Some("Wait for the reading passage to load.")
+            Some(i18n::t(Key::SetupVoiceWaitPassage, cx))
         } else if self.capture.is_some() {
-            Some("The microphone is already recording.")
+            Some(i18n::t(Key::SetupVoiceMicBusy, cx))
         } else {
-            self.advancing.then_some("Your progress is being saved.")
+            self.advancing
+                .then_some(i18n::t(Key::SetupVoiceSavingProgress, cx))
         };
         StepAction {
             id: "voice-record",
             label: if self.voice_saved == Some(true) || self.voice_has_result() {
-                "Record your voice again"
+                i18n::t(Key::SetupVoiceRecordAgain, cx)
             } else {
                 i18n::t(Key::FeedbackAgentStartReading, cx)
             },
@@ -217,7 +222,7 @@ impl SetupAssistant {
         let action = match self.voice_stage() {
             VoiceStage::Recording(_) => StepAction {
                 id: "voice-stop",
-                label: "Done reading",
+                label: i18n::t(Key::SetupVoiceDoneReading, cx),
                 disabled: None,
                 run: Self::stop_capture,
             },
@@ -227,7 +232,7 @@ impl SetupAssistant {
             {
                 StepAction {
                     id: "voice-submit",
-                    label: "Submit the recordings",
+                    label: i18n::t(Key::SetupVoiceSubmit, cx),
                     disabled: None,
                     run: |this, cx| {
                         let confirmation = this.confirmation_clip.take();
@@ -238,15 +243,21 @@ impl SetupAssistant {
             VoiceStage::Phrase => {
                 let retry = matches!(self.voice_outcome, Some(VoiceOutcome::Unconfirmed(_)));
                 let (id, label) = if retry {
-                    ("voice-retry-confirm", "Read confirmation again")
+                    (
+                        "voice-retry-confirm",
+                        i18n::t(Key::SetupVoiceReadConfirmationAgain, cx),
+                    )
                 } else {
-                    ("voice-confirm", "Record the confirmation reading")
+                    (
+                        "voice-confirm",
+                        i18n::t(Key::SetupVoiceRecordConfirmation, cx),
+                    )
                 };
                 StepAction {
                     id,
                     label,
                     disabled: (!self.models_ready(CapturePurpose::Passage, cx))
-                        .then_some("Download the speech models first."),
+                        .then_some(i18n::t(Key::SetupVoiceDownloadModels, cx)),
                     run: Self::record_phrase,
                 }
             }
@@ -263,9 +274,9 @@ impl SetupAssistant {
     fn try_start_action(&self, cx: &App) -> StepAction {
         StepAction {
             id: "try-record",
-            label: "Start test recording",
+            label: i18n::t(Key::SetupVoiceStartTest, cx),
             disabled: (!self.models_ready(CapturePurpose::TryIt, cx))
-                .then_some("Download the speech models first."),
+                .then_some(i18n::t(Key::SetupVoiceDownloadModels, cx)),
             run: Self::start_try_recording,
         }
     }
@@ -278,7 +289,7 @@ impl SetupAssistant {
         {
             Some(StepAction {
                 id: "try-stop",
-                label: "Stop",
+                label: i18n::t(Key::ReviewStop, cx),
                 disabled: None,
                 run: Self::stop_capture,
             })
@@ -301,22 +312,28 @@ impl SetupAssistant {
             .child(text_line(
                 "setup-intro",
                 Role::Label,
-                "BroScribe learns your voice, not your pronunciation. Use the language you \
-                 speak most comfortably, at your normal pace.",
+                i18n::t(Key::SetupVoiceIntro, cx),
             ))
             .child(muted(
                 "voice-alternative",
-                "Rather not read aloud? Skip this step, then name yourself in a meeting's Speakers tab. BroScribe learns your voice from that speaker.",
+                i18n::t(Key::SetupVoiceAlternative, cx),
                 cx,
             ))
             .children(self.model_wait(CapturePurpose::Passage, cx))
             .child(self.render_voice_identity(cx))
             .child(self.render_device_picker(cx))
-            .child(text_line("setup-voice-language-label", Role::Label, "Reading language").text_role(TextRole::Label))
+            .child(
+                text_line(
+                    "setup-voice-language-label",
+                    Role::Label,
+                    i18n::t(Key::SetupVoiceLanguage, cx),
+                )
+                .text_role(TextRole::Label),
+            )
             .child(languages)
             .child(muted(
                 "voice-language-note",
-                "This changes only the reading, not your meeting language.",
+                i18n::t(Key::SetupVoiceLanguageNote, cx),
                 cx,
             ));
         let mut passage = None;
@@ -325,14 +342,18 @@ impl SetupAssistant {
                 el = el.child(crate::ui::kit::status_line(
                     "passage-state",
                     crate::ui::kit::StatusKind::Pending,
-                    "Loading the passage…",
+                    i18n::t(Key::SetupVoiceLoading, cx),
                     cx,
                 ))
             }
             Some(Err(e)) => {
                 el = el.child(crate::ui::kit::retry_line(
                     "passage-state",
-                    failure_text(i18n::t(Key::FeedbackAgentLoadPassage, cx), &sentence(e), ""),
+                    failure_text(
+                        i18n::t(Key::FeedbackAgentLoadPassage, cx),
+                        &sentence(&e.user_text_in(i18n::locale(cx))),
+                        "",
+                    ),
                     cx,
                     |this, _, cx| this.load_passage(cx),
                 ))
@@ -342,8 +363,8 @@ impl SetupAssistant {
                 let language = language_name_in(i18n::locale(cx), &p.lang);
                 let (label, instruction, text, aria) = if phrase {
                     (
-                        PHRASE_LABEL,
-                        phrase_instruction(),
+                        i18n::t(Key::SetupVoiceConfirmationLabel, cx),
+                        phrase_instruction(i18n::locale(cx)),
                         p.confirmation.clone(),
                         i18n::fmt(
                             Key::SetupConfirmationReading,
@@ -353,8 +374,8 @@ impl SetupAssistant {
                     )
                 } else {
                     (
-                        FIRST_RECORDING_LABEL,
-                        FIRST_RECORDING_INSTRUCTION.to_owned(),
+                        i18n::t(Key::SetupVoiceFirstLabel, cx),
+                        i18n::t(Key::SetupVoiceFirstInstruction, cx).to_owned(),
                         p.text.clone(),
                         i18n::fmt(Key::SetupPassage, &[("language", &language)], cx),
                     )
@@ -381,7 +402,7 @@ impl SetupAssistant {
                 buttons = buttons.child(kit::focus_target(
                     Button::new("voice-cancel-capture")
                         .outline()
-                        .label("Cancel")
+                        .label(i18n::t(Key::CommonCancel, cx))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.discard_recordings(cx);
                             this.cancel_capture(cx);
@@ -394,13 +415,15 @@ impl SetupAssistant {
                     .child(kit::status_line(
                         "voice-processing",
                         kit::StatusKind::Pending,
-                        "Analysing your voice…",
+                        i18n::t(Key::SetupVoiceAnalysing, cx),
                         cx,
                     ))
                     .child(kit::focus_target(
-                        Button::new("voice-cancel").label("Cancel").on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_voice(cx)),
-                        ),
+                        Button::new("voice-cancel")
+                            .label(i18n::t(Key::CommonCancel, cx))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_voice(cx)),
+                            ),
                     ));
             }
             VoiceStage::Checking => {
@@ -408,12 +431,12 @@ impl SetupAssistant {
                     .child(kit::status_line(
                         "voice-checking",
                         kit::StatusKind::Pending,
-                        "Checking the first reading…",
+                        i18n::t(Key::SetupVoiceChecking, cx),
                         cx,
                     ))
                     .child(kit::focus_target(
                         Button::new("voice-check-cancel")
-                            .label("Cancel")
+                            .label(i18n::t(Key::CommonCancel, cx))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.discard_recordings(cx);
                                 this.sync_passage_language_from_config(cx);
@@ -426,7 +449,7 @@ impl SetupAssistant {
                                 !self.models_ready(CapturePurpose::Passage, cx)
                                     || !matches!(self.passage, Some(Ok(_))),
                             )
-                            .label("Record again")
+                            .label(i18n::t(Key::SetupVoiceRerecord, cx))
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.start_reading(cx)),
                             ),
@@ -441,7 +464,7 @@ impl SetupAssistant {
                     .child(kit::focus_target(
                         kit::design_button(
                             "voice-save-unconfirmed",
-                            "Save first reading without confirmation",
+                            i18n::t(Key::SetupVoiceSaveFirst, cx),
                             kit::ActionStyle::default(),
                             cx,
                             |this, _, cx| this.submit_recordings(None, cx),
@@ -451,10 +474,10 @@ impl SetupAssistant {
                     .child(kit::focus_target(
                         kit::design_button(
                             "voice-discard-unconfirmed",
-                            "Discard and read again",
+                            i18n::t(Key::SetupVoiceDiscard, cx),
                             kit::ActionStyle {
                                 disabled_reason: (!self.models_ready(CapturePurpose::Passage, cx))
-                                    .then(|| "Download the speech models first.".into()),
+                                    .then(|| i18n::t(Key::SetupVoiceDownloadModels, cx).into()),
                                 ..Default::default()
                             },
                             cx,
@@ -468,7 +491,7 @@ impl SetupAssistant {
                     buttons = buttons.child(kit::focus_target(
                         kit::design_button(
                             "voice-skip-confirm",
-                            "Skip the confirmation reading",
+                            i18n::t(Key::SetupVoiceSkip, cx),
                             kit::ActionStyle::default(),
                             cx,
                             |this, _, cx| this.submit_recordings(None, cx),
@@ -479,7 +502,7 @@ impl SetupAssistant {
                 buttons = buttons.child(kit::focus_target(
                     Button::new("voice-restart")
                         .disabled(!self.models_ready(CapturePurpose::Passage, cx))
-                        .label("Read again")
+                        .label(i18n::t(Key::SetupVoiceReadAgain, cx))
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.start_reading(cx)),
                         ),
@@ -496,7 +519,7 @@ impl SetupAssistant {
             .children(
                 self.capture_error
                     .as_ref()
-                    .map(|e| error_line("voice-capture-error", e.clone(), cx)),
+                    .map(|e| error_line("voice-capture-error", e.text_in(i18n::locale(cx)), cx)),
             );
         if let Some(feedback) = &self.reading_feedback
             && matches!(stage, VoiceStage::Start | VoiceStage::Phrase)
@@ -528,33 +551,30 @@ impl SetupAssistant {
                     .child(kit::status_line(
                         "voice-outcome",
                         kit::StatusKind::Done,
-                        "Your voice is saved.",
+                        i18n::t(Key::SetupVoiceSaved, cx),
                         cx,
                     ))
                     .when(*kept, |el| {
-                        el.child(muted(
-                            "voice-kept",
-                            "Your first reading is kept with your voice.",
-                            cx,
-                        ))
-                        .child(self.settings_link(
-                            SettingsPage::SpeechAndVoices,
-                            "Open Voices settings",
-                            cx,
-                        ))
+                        el.child(muted("voice-kept", i18n::t(Key::SetupVoiceKept, cx), cx))
+                            .child(self.settings_link(
+                                SettingsPage::SpeechAndVoices,
+                                Key::SetupFrameOpenVoices,
+                                cx,
+                            ))
                     })
                     .child(muted(
                         "voice-confirmation",
-                        enrolled_confirmation_line(confirmation.as_ref()),
+                        enrolled_confirmation_line(i18n::locale(cx), confirmation.as_ref()),
                         cx,
                     ));
-                if let Some((visual, spoken)) =
-                    confirmation.as_ref().and_then(PhraseComparison::details)
+                if let Some((visual, spoken)) = confirmation
+                    .as_ref()
+                    .and_then(|c| c.details(i18n::locale(cx)))
                 {
                     el = el
                         .child(kit::disclosure(
                             "voice-details",
-                            "Details",
+                            i18n::t(Key::FeedbackImportDetails, cx),
                             self.voice_details,
                             cx,
                             |this, _, cx| {
@@ -570,13 +590,16 @@ impl SetupAssistant {
                     el = el.child(crate::ui::kit::status_line(
                         ("voice-warning", i),
                         crate::ui::kit::StatusKind::Attention,
-                        warning_text(w),
+                        warning_text(i18n::locale(cx), w),
                         cx,
                     ));
                 }
             }
             Some(VoiceOutcome::Unconfirmed(u)) => {
-                for (i, (error, line)) in unconfirmed_lines(u).into_iter().enumerate() {
+                for (i, (error, line)) in unconfirmed_lines(i18n::locale(cx), u)
+                    .into_iter()
+                    .enumerate()
+                {
                     el = el.child(kit::status_line(
                         ("voice-unconfirmed", i),
                         if error {
@@ -589,7 +612,7 @@ impl SetupAssistant {
                     ));
                 }
                 if let ConfirmationIssue::BelowThreshold(comparison) = &u.issue
-                    && let Some((visual, spoken)) = comparison.details()
+                    && let Some((visual, spoken)) = comparison.details(i18n::locale(cx))
                 {
                     el = el.child(muted("voice-comparison", visual, cx).aria_label(spoken));
                 }
@@ -598,7 +621,7 @@ impl SetupAssistant {
                 el = el.child(kit::status_line(
                     "voice-outcome",
                     kit::StatusKind::Attention,
-                    TEST_CANCELLED,
+                    i18n::t(Key::SetupCanceled, cx),
                     cx,
                 ));
             }
@@ -606,14 +629,25 @@ impl SetupAssistant {
                 el = el.child(kit::status_line(
                     "voice-outcome",
                     kit::StatusKind::Done,
-                    "Your voice had already been saved before it could be cancelled.",
+                    i18n::t(Key::SetupVoiceAlreadySaved, cx),
                     cx,
                 ));
             }
-            Some(VoiceOutcome::Failed(e)) => {
+            Some(VoiceOutcome::Incomplete) => {
                 el = el.child(error_line(
                     "voice-outcome",
-                    failure_text(i18n::t(Key::FeedbackAgentSaveVoice, cx), &sentence(e), ""),
+                    failure_text(
+                        i18n::t(Key::FeedbackAgentSaveVoice, cx),
+                        i18n::t(Key::SetupVoiceIncomplete, cx),
+                        "",
+                    ),
+                    cx,
+                ));
+            }
+            Some(VoiceOutcome::Failed(key, cause)) => {
+                el = el.child(error_line(
+                    "voice-outcome",
+                    cause.failure_in(i18n::locale(cx), *key),
                     cx,
                 ));
             }
@@ -632,21 +666,49 @@ impl SetupAssistant {
             Some(IdentityError::Email(error)) => Some(error),
             _ => None,
         };
-        kit::stack().gap_1()
-            .child(kit::field(
-                "voice-name-label", "Your name",
-                Some(("voice-name-help".into(), "Shown for Me in transcripts and summaries.".into())),
-                |label| div().w_full().max_w(gpui::rems(20.)).child(Input::new(&self.name).aria_label(label).disabled(locked)),
-                cx,
-            ).children(name_error.map(|e| error_line("voice-name-error", e.clone(), cx))))
-            .child(kit::field(
-                "voice-emails-label", "Email addresses",
-                Some(("voice-emails-help".into(),
-                    "Optional. Separate them with commas. Helps BroScribe recognise you in calendar attendees and imported participant lists.".into())),
-                |label| div().w_full().max_w(gpui::rems(28.)).child(Input::new(&self.emails).aria_label(label).disabled(locked)),
-                cx,
-            ).children(email_error.map(|e| error_line("voice-emails-error", e.clone(), cx))))
-            .children(self.identity_save_error.as_ref().map(|e| error_line("voice-identity-save", e.clone(), cx)))
+        kit::stack()
+            .gap_1()
+            .child(
+                kit::field(
+                    "voice-name-label",
+                    i18n::t(Key::SetupVoiceName, cx),
+                    Some((
+                        "voice-name-help".into(),
+                        i18n::t(Key::SetupVoiceNameHelp, cx).into(),
+                    )),
+                    |label| {
+                        div()
+                            .w_full()
+                            .max_w(gpui::rems(20.))
+                            .child(Input::new(&self.name).aria_label(label).disabled(locked))
+                    },
+                    cx,
+                )
+                .children(name_error.map(|e| error_line("voice-name-error", e.clone(), cx))),
+            )
+            .child(
+                kit::field(
+                    "voice-emails-label",
+                    i18n::t(Key::SetupVoiceEmails, cx),
+                    Some((
+                        "voice-emails-help".into(),
+                        i18n::t(Key::SetupVoiceEmailsHelp, cx).into(),
+                    )),
+                    |label| {
+                        div()
+                            .w_full()
+                            .max_w(gpui::rems(28.))
+                            .child(Input::new(&self.emails).aria_label(label).disabled(locked))
+                    },
+                    cx,
+                )
+                .children(email_error.map(|e| error_line("voice-emails-error", e.clone(), cx))),
+            )
+            .children(
+                self.identity_save_error
+                    .as_ref()
+                    .map(|e| error_line("voice-identity-save", e.text_in(i18n::locale(cx)), cx)),
+            )
     }
 
     pub(in crate::views::setup) fn render_try(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -661,16 +723,26 @@ impl SetupAssistant {
             .child(text_line(
                 "try-intro",
                 Role::Label,
-                "Say a few sentences, as you would in a meeting. BroScribe transcribes them on this computer and should label you as Me. The test is deleted afterwards unless you save it.",
+                i18n::t(Key::SetupVoiceTestIntro, cx),
             ))
-            .when(!recording && !running && !matches!(self.try_state, TryState::Done(Ok(_))) && self.voice_saved == Some(false), |el| {
-                el.child(self.try_voice_status("try-no-voice", "Your voice isn't set up, so this test can't label you as Me.", cx))
-            })
+            .when(
+                !recording
+                    && !running
+                    && !matches!(self.try_state, TryState::Done(Ok(_)))
+                    && self.voice_saved == Some(false),
+                |el| {
+                    el.child(self.try_voice_status(
+                        "try-no-voice",
+                        i18n::t(Key::SetupVoiceTestNoVoice, cx),
+                        cx,
+                    ))
+                },
+            )
             .children(self.model_wait(CapturePurpose::TryIt, cx))
             .child(self.render_device_picker(cx))
             .child(
                 crate::ui::kit::Checkbox::new("try-save")
-                    .label("Keep as a meeting")
+                    .label(i18n::t(Key::SetupVoiceTestKeep, cx))
                     .checked(self.save_try_as_meeting)
                     .disabled(recording || running)
                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -684,7 +756,7 @@ impl SetupAssistant {
                     row().child(kit::focus_target(
                         Button::new("try-cancel")
                             .outline()
-                            .label("Cancel")
+                            .label(i18n::t(Key::CommonCancel, cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_capture(cx);
                                 this.try_state = TryState::Cancelled;
@@ -699,7 +771,7 @@ impl SetupAssistant {
         el = el.children(
             self.capture_error
                 .as_ref()
-                .map(|e| error_line("try-capture-error", e.clone(), cx)),
+                .map(|e| error_line("try-capture-error", e.text_in(i18n::locale(cx)), cx)),
         );
         match &self.try_state {
             TryState::Idle => {}
@@ -711,9 +783,9 @@ impl SetupAssistant {
                             "try-result",
                             Pending,
                             if can_cancel {
-                                "Transcribing the test…"
+                                i18n::t(Key::SetupVoiceTestTranscribing, cx)
                             } else {
-                                "Cancelling the test…"
+                                i18n::t(Key::SetupVoiceTestCancelling, cx)
                             },
                             cx,
                         ))
@@ -721,7 +793,7 @@ impl SetupAssistant {
                             el.child(kit::focus_target(
                                 Button::new("try-transcribe-cancel")
                                     .outline()
-                                    .label("Cancel")
+                                    .label(i18n::t(Key::CommonCancel, cx))
                                     .tab_stop(true)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_try_transcription(cx)
@@ -734,7 +806,7 @@ impl SetupAssistant {
                 el = el.child(kit::status_line(
                     "try-result",
                     Attention,
-                    TEST_CANCELLED,
+                    i18n::t(Key::SetupCanceled, cx),
                     cx,
                 ));
             }
@@ -742,23 +814,32 @@ impl SetupAssistant {
                 el = if result.saved_before_cancel {
                     el
                 } else if result.text.trim().is_empty() {
-                    el.child(kit::status_line("try-result", Attention,
-                        "No speech was recognised. Speak a little closer to the microphone and try again.", cx))
+                    el.child(kit::status_line(
+                        "try-result",
+                        Attention,
+                        i18n::t(Key::SetupVoiceTestNoSpeech, cx),
+                        cx,
+                    ))
                 } else {
                     let status = if result.me == TryMe::Named {
-                        kit::status_line("try-result", Done, "Recognised you as Me.", cx)
-                            .into_any_element()
+                        kit::status_line(
+                            "try-result",
+                            Done,
+                            i18n::t(Key::SetupVoiceTestRecognised, cx),
+                            cx,
+                        )
+                        .into_any_element()
                     } else {
                         self.try_voice_status(
                             "try-result",
-                            "This test wasn't labelled as Me. Recording your voice again can help.",
+                            i18n::t(Key::SetupVoiceTestUnrecognised, cx),
                             cx,
                         )
                         .into_any_element()
                     };
                     el.child(status).child(transcript_box(
                         "try-transcript",
-                        "Transcript",
+                        i18n::t(Key::ShortcutsGroupTranscript, cx),
                         &result.text,
                         cx,
                     ))
@@ -770,16 +851,16 @@ impl SetupAssistant {
                                 "try-saved",
                                 Done,
                                 if result.saved_before_cancel {
-                                    "The test was saved before it could be cancelled."
+                                    i18n::t(Key::SetupVoiceTestAlreadySaved, cx)
                                 } else {
-                                    "Saved as a meeting."
+                                    i18n::t(Key::SetupVoiceTestSaved, cx)
                                 },
                                 cx,
                             ))
                             .child(kit::focus_target(
                                 Button::new("try-open-meeting")
                                     .outline()
-                                    .label("Open meeting")
+                                    .label(i18n::t(Key::ActionsOpenMeeting, cx))
                                     .tab_stop(true)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let route = Route::Meeting { id: id.clone() };
@@ -797,10 +878,18 @@ impl SetupAssistant {
                     );
                 }
             }
+            TryState::Unverified => {
+                el = el.child(kit::retry_line(
+                    "try-result",
+                    i18n::t(Key::SetupTryUnverified, cx),
+                    cx,
+                    |this, _, cx| this.start_try_recording(cx),
+                ));
+            }
             TryState::Done(Err(e)) => {
                 el = el.child(kit::retry_line(
                     "try-result",
-                    try_failure_in(i18n::locale(cx), &sentence(e)),
+                    try_failure_in(i18n::locale(cx), &sentence(&e.text_in(i18n::locale(cx)))),
                     cx,
                     |this, _, cx| this.start_try_recording(cx),
                 ));
@@ -814,7 +903,7 @@ impl SetupAssistant {
             .child(kit::status_line(id, kit::StatusKind::Attention, text, cx))
             .child(kit::focus_target(self.step_link(
                 Step::Voice,
-                "Go to Your voice",
+                Key::SetupFrameGoVoice,
                 cx,
             )))
     }

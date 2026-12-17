@@ -1,5 +1,4 @@
 use super::*;
-use crate::i18n::{self, Key};
 
 impl SetupAssistant {
     pub(super) fn step_heading(&self, cx: &App) -> &'static str {
@@ -15,11 +14,9 @@ impl SetupAssistant {
                         )
                     }))
         {
-            "Almost ready"
-        } else if matches!(self.step, Step::Languages | Step::Models) {
-            i18n::t(Key::SpeechTitle, cx)
+            i18n::t(Key::SetupFrameAlmostReady, cx)
         } else {
-            self.step.title()
+            self.step.title_in(i18n::locale(cx))
         }
     }
 
@@ -35,25 +32,53 @@ impl SetupAssistant {
         use gpui::assets::IconName;
 
         let plan = [
-            "The languages you speak and the model that transcribes them.",
-            "The permissions BroScribe needs to record.",
-            "Read a short passage so BroScribe knows which voice is you.",
-            "A short test recording.",
+            Key::SetupFramePlanLanguages,
+            Key::SetupFramePlanPermissions,
+            Key::SetupFramePlanVoice,
+            Key::SetupFramePlanTest,
         ];
         kit::stack()
             .items_stretch()
             .gap(kit::SPACE_3)
             .child(
-                kit::stack().items_stretch().children([
-                    ("setup-welcome-recording", IconName::AudioLines, "BroScribe records each meeting as two tracks, your microphone (Me) and your computer’s sound (Others), and transcribes them on this computer."),
-                    ("setup-welcome-voice", IconName::Users, "It learns your voice so your lines are labelled Me, and recognises people after you name them once."),
-                    ("setup-welcome-privacy", IconName::Lock, "Recordings and transcripts stay here. Transcript text goes to an AI provider only if you turn one on. Audio and voice data stay local."),
-                    ("setup-welcome-download", IconName::Clock, "Setup takes a few minutes. The speech models download while you continue."),
-                ].map(|(id, icon, text)| {
-                    div().flex().gap(kit::SPACE_2)
-                        .child(crate::ui::icons::icon(icon).text_color(cx.theme().muted_foreground))
-                        .child(text_line(id, Role::Label, text).min_w_0().text_role(TextRole::Body))
-                })),
+                kit::stack().items_stretch().children(
+                    [
+                        (
+                            "setup-welcome-recording",
+                            IconName::AudioLines,
+                            Key::SetupFrameWelcomeRecording,
+                        ),
+                        (
+                            "setup-welcome-voice",
+                            IconName::Users,
+                            Key::SetupFrameWelcomeVoice,
+                        ),
+                        (
+                            "setup-welcome-privacy",
+                            IconName::Lock,
+                            Key::SetupFrameWelcomePrivacy,
+                        ),
+                        (
+                            "setup-welcome-download",
+                            IconName::Clock,
+                            Key::SetupFrameWelcomeDownload,
+                        ),
+                    ]
+                    .map(|(id, icon, key)| {
+                        div()
+                            .flex()
+                            .gap(kit::SPACE_2)
+                            .child(
+                                crate::ui::icons::icon(icon)
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                text_line(id, Role::Label, i18n::t(key, cx))
+                                    .min_w_0()
+                                    .text_role(TextRole::Body),
+                            )
+                    }),
+                ),
             )
             .child(
                 kit::stack()
@@ -63,40 +88,59 @@ impl SetupAssistant {
                     .pt(kit::SPACE_3)
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(crate::ui::heading("setup-welcome-plan-title", "What you’ll do"))
-                    .children(Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT].iter().zip(plan).enumerate().map(
-                        |(index, (step, detail))| {
-                            let number = index + 1;
-                            let title = step.title();
-                            let line = format!("{title} · {detail}");
-                            let copy = gpui::StyledText::new(line.clone()).with_highlights([(
-                                0..title.len(),
-                                gpui::HighlightStyle {
-                                    color: Some(cx.theme().foreground),
-                                    font_weight: Some(FontWeight::MEDIUM),
-                                    ..Default::default()
-                                },
-                            )]);
-                            div().flex().gap(kit::SPACE_2)
-                                .child(
-                                    div().flex().flex_none().items_center().justify_center()
-                                        .size(kit::CONTROL_XS).rounded_full().border_1()
-                                        .border_color(cx.theme().border)
-                                        .text_role(TextRole::Micro)
-                                        .child(number.to_string()),
-                                )
-                                .child(
-                                    div().id(("setup-welcome-plan-step", index))
-                                        .spoken(Role::Label, format!("{number}. {line}"))
-                                        .min_w_0().text_role(TextRole::Body)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(copy),
-                                )
-                        },
+                    .child(crate::ui::heading(
+                        "setup-welcome-plan-title",
+                        i18n::t(Key::SetupFramePlan, cx),
                     ))
+                    .children(
+                        Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT]
+                            .iter()
+                            .zip(plan)
+                            .enumerate()
+                            .map(|(index, (step, detail))| {
+                                let number =
+                                    crate::ui::format::integer_in(i18n::locale(cx), index + 1);
+                                let detail = i18n::t(detail, cx);
+                                let title = step.title_in(i18n::locale(cx));
+                                let line = format!("{title} · {detail}");
+                                let copy = gpui::StyledText::new(line.clone()).with_highlights([(
+                                    0..title.len(),
+                                    gpui::HighlightStyle {
+                                        color: Some(cx.theme().foreground),
+                                        font_weight: Some(FontWeight::MEDIUM),
+                                        ..Default::default()
+                                    },
+                                )]);
+                                div()
+                                    .flex()
+                                    .gap(kit::SPACE_2)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(kit::CONTROL_XS)
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_role(TextRole::Micro)
+                                            .child(number.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("setup-welcome-plan-step", index))
+                                            .spoken(Role::Label, format!("{number}. {line}"))
+                                            .min_w_0()
+                                            .text_role(TextRole::Body)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(copy),
+                                    )
+                            }),
+                    )
                     .child(muted(
                         "setup-welcome-plan-recommended",
-                        "Audio check, Summaries, Meeting apps and Storage are optional. Set up later saves your progress.",
+                        i18n::t(Key::SetupFrameOptional, cx),
                         cx,
                     )),
             )
@@ -128,7 +172,7 @@ impl SetupAssistant {
             if repair_link {
                 block = block.child(self.settings_link(
                     crate::state::SettingsPage::SpeechModels,
-                    i18n::t(Key::SpeechOpenSettings, cx),
+                    Key::SpeechOpenSettings,
                     cx,
                 ));
             }
@@ -142,9 +186,9 @@ impl SetupAssistant {
                     "setup-ready-agent",
                     if running { Done } else { Attention },
                     if running {
-                        "BroScribe Agent · running"
+                        i18n::t(Key::SetupFrameAgentRunning, cx)
                     } else {
-                        "BroScribe Agent · not running"
+                        i18n::t(Key::SetupFrameAgentStopped, cx)
                     },
                     cx,
                 ))
@@ -154,14 +198,14 @@ impl SetupAssistant {
                             "setup-ready-voice",
                             if voice { Done } else { Attention },
                             if voice {
-                                "Your voice · saved"
+                                i18n::t(Key::SetupFrameVoiceSaved, cx)
                             } else {
-                                "Your voice · not set up"
+                                i18n::t(Key::SetupFrameVoiceMissing, cx)
                             },
                             cx,
                         ))
                         .when(!voice, |el| {
-                            el.child(kit::focus_target(self.step_link(Step::Voice, "Set up", cx)))
+                            el.child(kit::focus_target(self.step_link(Step::Voice, Key::SetupFrameSetUp, cx)))
                         }),
                 )
                 .when(Step::TryIt.completed(&config), |el| {
@@ -169,9 +213,9 @@ impl SetupAssistant {
                         "setup-ready-test",
                         Done,
                         if matches!(&self.try_state, TryState::Done(Ok(result)) if result.me == TryMe::Named) {
-                            "Test · recognised you as Me"
+                            i18n::t(Key::SetupFrameTestIdentified, cx)
                         } else {
-                            "Test · completed"
+                            i18n::t(Key::SetupFrameTestCompleted, cx)
                         },
                         cx,
                     ))
@@ -179,7 +223,7 @@ impl SetupAssistant {
         if !running || !self.recording_audio_answered() {
             status = status.child(kit::focus_target(self.step_link(
                 Step::Permissions,
-                "Set up",
+                Key::SetupSetUpAccess,
                 cx,
             )));
         }
@@ -191,30 +235,26 @@ impl SetupAssistant {
         {
             status = status.child(kit::focus_target(self.step_link(
                 Step::Models,
-                "Set up",
+                Key::SetupSetUpModels,
                 cx,
             )));
         }
         use broscribe_platform::StatusIconPlace::*;
         let place = crate::ui::status_icon_place(cx);
         let start = match place {
-            MenuBar => {
-                "Start a recording with Start recording in BroScribe's window, or from the BroScribe icon in the menu bar."
-            }
-            NotificationArea => {
-                "Start a recording with Start recording in BroScribe's window, or from the BroScribe icon in the notification area."
-            }
-            SystemTray => {
-                "Start a recording with Start recording in BroScribe's window, or from the BroScribe icon in the system tray."
-            }
-            NoTrayHost => {
-                "Start a recording with Start recording in BroScribe's window. Your desktop doesn't show tray icons."
-            }
+            MenuBar => i18n::t(Key::SetupFrameStartMenu, cx),
+            NotificationArea => i18n::t(Key::SetupFrameStartArea, cx),
+            SystemTray => i18n::t(Key::SetupFrameStartTray, cx),
+            NoTrayHost => i18n::t(Key::SetupFrameStartWindow, cx),
         };
         let mut how = kit::stack().child(text_line("setup-ready-record", Role::Label, start));
         if self.system_settings.host_platform() == HostPlatform::Windows {
             how = how
-                .child(text_line("setup-tray-tip", Role::Note, crate::ui::TRAY_TIP))
+                .child(text_line(
+                    "setup-tray-tip",
+                    Role::Note,
+                    i18n::t(Key::ShellTrayTip, cx),
+                ))
                 .children(self.system_settings_button(
                     "setup-open-taskbar-settings",
                     SettingsPane::Taskbar,
@@ -222,14 +262,14 @@ impl SetupAssistant {
                 ));
         }
         for (key, track) in [
-            ("microphone", "Microphone"),
-            ("system_audio", "System audio"),
+            ("microphone", Key::SettingsRecordingPermMicLabel),
+            ("system_audio", Key::SettingsRecordingPermSystemAudioLabel),
         ] {
             if self.permission_state(key) == Some("denied") {
                 status = status.child(kit::status_line(
                     format!("setup-ready-{key}"),
                     Attention,
-                    format!("{track} · denied"),
+                    i18n::fmt(Key::SetupFrameDenied, &[("track", i18n::t(track, cx))], cx),
                     cx,
                 ));
             }
@@ -250,9 +290,9 @@ impl SetupAssistant {
                     "setup-ready-detection",
                     Role::Label,
                     if policy == "auto" {
-                        "BroScribe also starts recording when a meeting app joins a call."
+                        i18n::t(Key::SetupFrameAutoRecord, cx)
                     } else {
-                        "BroScribe also asks to record when a meeting app joins a call."
+                        i18n::t(Key::SetupFrameAskRecord, cx)
                     },
                 ));
             }
@@ -263,7 +303,7 @@ impl SetupAssistant {
                 kit::inset_box("setup-ready-essentials", cx)
                     .child(crate::ui::heading(
                         "setup-ready-essentials-title",
-                        "Essentials",
+                        i18n::t(Key::SetupFrameEssentials, cx),
                     ))
                     .child(status),
             )
@@ -272,7 +312,7 @@ impl SetupAssistant {
                 kit::inset_box("setup-ready-how", cx)
                     .child(crate::ui::heading(
                         "setup-ready-how-title",
-                        "How to start recording",
+                        i18n::t(Key::SetupFrameHowToStart, cx),
                     ))
                     .child(how),
             )
@@ -287,9 +327,9 @@ impl SetupAssistant {
                 "setup-overview-intro",
                 Role::Label,
                 if finished {
-                    "Redo any step to change your setup."
+                    i18n::t(Key::SetupFrameRedoIntro, cx)
                 } else {
-                    "Some essential steps are unfinished. Choose Set up to return to one."
+                    i18n::t(Key::SetupFrameUnfinished, cx)
                 },
             ))
             .child(self.step_summary("setup-overview-essentials", false, cx))
@@ -298,17 +338,17 @@ impl SetupAssistant {
                 kit::inset_box("setup-overview-import", cx)
                     .child(crate::ui::heading(
                         "setup-overview-import-title",
-                        "Recordings you already have",
+                        i18n::t(Key::SetupFrameImportTitle, cx),
                     ))
                     .child(muted(
                         "setup-overview-import-help",
-                        "BroScribe transcribes imported recordings on this computer.",
+                        i18n::t(Key::SetupFrameImportHelp, cx),
                         cx,
                     ))
                     .child(kit::focus_target(
                         kit::design_button(
                             "setup-import-recordings",
-                            "Import recordings…",
+                            i18n::t(Key::SetupFrameImportRecordings, cx),
                             kit::ActionStyle::default(),
                             cx,
                             |this, _, cx| this.choose_recordings(cx),
@@ -320,15 +360,15 @@ impl SetupAssistant {
                 kit::inset_box("setup-overview-settings-card", cx)
                     .child(crate::ui::heading(
                         "setup-overview-settings",
-                        "Also in Settings",
+                        i18n::t(Key::SetupFrameAlsoSettings, cx),
                     ))
                     .child(
                         row().children(
                             [
-                                (SpeechAndVoices, "Add words…"),
-                                (Storage, "Open Storage settings"),
-                                (Calendars, "Connect an account…"),
-                                (AiTools, "Open AI tools settings"),
+                                (SpeechAndVoices, Key::SetupFrameOpenWords),
+                                (Storage, Key::RecordRecoveryStorage),
+                                (Calendars, Key::PeopleSectionConnect),
+                                (AiTools, Key::SetupFrameOpenAi),
                             ]
                             .map(|(page, label)| self.settings_link(page, label, cx)),
                         ),
@@ -343,9 +383,15 @@ impl SetupAssistant {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let (title, steps) = if recommended {
-            ("Recommended", &Step::DISPLAYED[ESSENTIAL_SETUP_COUNT..])
+            (
+                i18n::t(Key::SetupFrameRecommended, cx),
+                &Step::DISPLAYED[ESSENTIAL_SETUP_COUNT..],
+            )
         } else {
-            ("Essentials", &Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT])
+            (
+                i18n::t(Key::SetupFrameEssentials, cx),
+                &Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT],
+            )
         };
         let config = self.state.read(cx).config();
         kit::inset_box(id, cx)
@@ -365,14 +411,18 @@ impl SetupAssistant {
                         },
                         format!(
                             "{} · {}",
-                            step.title(),
-                            if completed { "done" } else { "not done" }
+                            step.title_in(i18n::locale(cx)),
+                            step_status(completed, cx)
                         ),
                         cx,
                     ))
                     .child(kit::focus_target(self.step_link(
                         step,
-                        if completed { "Redo" } else { "Set up" },
+                        if completed {
+                            Key::SetupFrameRedo
+                        } else {
+                            Key::SetupFrameSetUp
+                        },
                         cx,
                     )))
             }))
@@ -381,16 +431,24 @@ impl SetupAssistant {
     pub(in crate::views::setup) fn step_link(
         &self,
         step: Step,
-        label: &'static str,
+        key: Key,
         cx: &Context<Self>,
     ) -> Button {
+        let label = i18n::t(key, cx);
         Button::new(format!("setup-open-step-{}", step.id()))
             .label(label)
             .outline()
             .tab_stop(true)
-            .when(matches!(label, "Redo" | "Set up"), |button| {
-                button.accessibility_label(format!("{label} {}", step.title()))
-            })
+            .when(
+                matches!(key, Key::SetupFrameRedo | Key::SetupFrameSetUp),
+                |button| {
+                    button.accessibility_label(i18n::fmt(
+                        Key::SetupFrameStepLink,
+                        &[("action", label), ("step", step.title_in(i18n::locale(cx)))],
+                        cx,
+                    ))
+                },
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.request_departure(Departure::Step(step), window, cx);
             }))

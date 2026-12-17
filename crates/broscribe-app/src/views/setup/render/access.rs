@@ -12,20 +12,20 @@ impl SetupAssistant {
                 label: if matches!(status, AgentStartStatus::Outdated { .. }) {
                     i18n::t(Key::AgentRecoveryReinstall, cx)
                 } else {
-                    "Install and start"
+                    i18n::t(Key::SetupStepsInstall, cx)
                 },
                 disabled: self
                     .state
                     .read(cx)
                     .daemon()
                     .is_some_and(|daemon| daemon.read(cx).panel.recording.is_some())
-                    .then_some("Stop the active recording before installing BroScribe Agent."),
+                    .then_some(i18n::t(Key::SetupStepsInstallBusy, cx)),
                 run: Self::install_helper,
             }),
             AgentRecovery::Start | AgentRecovery::Retry => Some(StepAction {
                 id: "setup-start-agent",
                 label: if matches!(status, AgentStartStatus::Stopped | AgentStartStatus::Idle) {
-                    "Start"
+                    i18n::t(Key::SetupStepsStart, cx)
                 } else {
                     i18n::t(Key::SpeechRetry, cx)
                 },
@@ -40,21 +40,20 @@ impl SetupAssistant {
                     }
                 },
             }),
-            AgentRecovery::LoginItems => {
-                self.system_settings_label(SettingsPane::LoginItems)
-                    .map(|label| StepAction {
-                        id: "setup-open-login-items",
-                        label,
-                        disabled: None,
-                        run: |this, cx| {
-                            this.open_system_setup_settings(
-                                "setup-open-login-items".into(),
-                                SettingsPane::LoginItems,
-                                cx,
-                            );
-                        },
-                    })
-            }
+            AgentRecovery::LoginItems => self
+                .system_settings_label(SettingsPane::LoginItems, cx)
+                .map(|label| StepAction {
+                    id: "setup-open-login-items",
+                    label,
+                    disabled: None,
+                    run: |this, cx| {
+                        this.open_system_setup_settings(
+                            "setup-open-login-items".into(),
+                            SettingsPane::LoginItems,
+                            cx,
+                        );
+                    },
+                }),
         }
     }
 
@@ -63,8 +62,8 @@ impl SetupAssistant {
         let status = self.agent_status(cx);
         let busy = self.helper_install == HelperInstall::Running;
         let (kind, text) = match &status {
-            _ if busy => (Pending, "Installing and starting…".into()),
-            None => (Done, "Running".into()),
+            _ if busy => (Pending, i18n::t(Key::SetupStepsInstalling, cx).into()),
+            None => (Done, i18n::t(Key::SetupStepsRunning, cx).into()),
             Some(status) => (
                 if status.is_pending() {
                     Pending
@@ -84,13 +83,16 @@ impl SetupAssistant {
         };
         let mut body = kit::stack()
             .items_start()
-            .child(crate::ui::heading("setup-agent-heading", "BroScribe Agent"))
+            .child(crate::ui::heading(
+                "setup-agent-heading",
+                i18n::t(Key::SettingsAgentHeading, cx),
+            ))
             .child(kit::status_line("setup-agent-status", kind, text, cx));
         if status.is_some() {
             body = body.child(text_line(
                 "setup-agent-purpose",
                 Role::Label,
-                "Records meetings even while this window is closed, and starts when you log in.",
+                i18n::t(Key::SetupStepsAgentPurpose, cx),
             ));
         }
         if let HelperInstall::Failed(error) = &self.helper_install {
@@ -99,7 +101,7 @@ impl SetupAssistant {
                 Failed,
                 failure_text(
                     i18n::t(Key::FeedbackAgentInstallFailed, cx),
-                    &sentence(error),
+                    &sentence(&error.user_text_in(i18n::locale(cx))),
                     "",
                 ),
                 cx,
@@ -116,8 +118,12 @@ impl SetupAssistant {
             match status.recovery() {
                 Some(AgentRecovery::Setup | AgentRecovery::Reinstall) => {
                     if self.agent_location_advisory {
-                        body = body.child(kit::status_line("setup-agent-location", Attention,
-                            "Move BroScribe to Applications before installing BroScribe Agent, or it may stop working after a restart.", cx));
+                        body = body.child(kit::status_line(
+                            "setup-agent-location",
+                            Attention,
+                            i18n::t(Key::SetupStepsAgentLocation, cx),
+                            cx,
+                        ));
                     }
                 }
                 Some(AgentRecovery::LoginItems) => {
@@ -133,7 +139,7 @@ impl SetupAssistant {
         body.children(
             self.agent_start_error
                 .as_ref()
-                .map(|e| error_line("setup-agent-start-error", e.clone(), cx)),
+                .map(|e| error_line("setup-agent-start-error", e.text_in(i18n::locale(cx)), cx)),
         )
     }
 
@@ -142,17 +148,25 @@ impl SetupAssistant {
         let active = self.next_permission(cx);
         let running = self.agent_status(cx).is_none();
         let host = self.system_settings.host_platform();
-        let mut checklist = kit::stack().items_start()
-            .child(text_line("setup-intro", Role::Label,
-                "BroScribe needs these to record meetings. Each one is explained before your system asks."))
+        let mut checklist = kit::stack()
+            .items_start()
+            .child(text_line(
+                "setup-intro",
+                Role::Label,
+                i18n::t(Key::SetupStepsAccessIntro, cx),
+            ))
             .child(self.render_agent_access(cx));
         let audio_unsupported = self.permission_state("microphone") == Some("unsupported")
             && self.permission_state("system_audio") == Some("unsupported");
         if audio_unsupported && host != HostPlatform::MacOs {
-            checklist = checklist.child(text_line("setup-audio-not-needed", Role::Label, match host {
-                HostPlatform::Windows => "Windows doesn't ask desktop apps for permission to record, so there's nothing to allow here.",
-                _ => "Linux doesn't ask apps for permission to record, so there's nothing to allow here.",
-            }));
+            checklist = checklist.child(text_line(
+                "setup-audio-not-needed",
+                Role::Label,
+                match host {
+                    HostPlatform::Windows => i18n::t(Key::SetupStepsAccessWindows, cx),
+                    _ => i18n::t(Key::SetupStepsAccessLinux, cx),
+                },
+            ));
         } else {
             for (item, key, pane) in [
                 (
@@ -168,14 +182,17 @@ impl SetupAssistant {
             ] {
                 let state = self.permission_state(key);
                 let (kind, words) = if running {
-                    (permission_kind(state), permission_words(state))
+                    (
+                        permission_kind(state),
+                        permission_words_in(i18n::locale(cx), state),
+                    )
                 } else {
-                    (Pending, "Waiting for BroScribe Agent")
+                    (Pending, i18n::t(Key::SetupStepsWaiting, cx))
                 };
                 checklist = checklist
                     .child(crate::ui::heading(
                         format!("setup-{key}-heading"),
-                        item.title(),
+                        item.title_in(i18n::locale(cx)),
                     ))
                     .child(kit::status_without_wait_clock(
                         format!("setup-{key}-state"),
@@ -187,7 +204,7 @@ impl SetupAssistant {
                         el.child(text_line(
                             format!("setup-{key}-purpose"),
                             Role::Label,
-                            item.purpose(),
+                            item.purpose_in(i18n::locale(cx)),
                         ))
                     })
                     .children(self.permission_settings_line(key, pane, cx));
@@ -202,9 +219,9 @@ impl SetupAssistant {
                         .outline()
                         .tab_stop(true)
                         .label(if checking {
-                            "Listening…"
+                            i18n::t(Key::SetupStepsListening, cx)
                         } else {
-                            "Test the microphone"
+                            i18n::t(Key::SetupStepsMicTest, cx)
                         })
                         .disabled(checking)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -217,9 +234,7 @@ impl SetupAssistant {
         if let Some(outcome) = &self.mic_check {
             checklist =
                 checklist.child(outcome_line("mic-check-result", Role::Status, outcome, cx));
-            if matches!(outcome, Outcome::Err(_))
-                && self.permission_state("microphone") != Some("denied")
-            {
+            if !outcome.succeeded() && self.permission_state("microphone") != Some("denied") {
                 checklist = checklist.children(self.system_settings_button(
                     "setup-mic-test-settings",
                     SettingsPane::Microphone,
@@ -230,7 +245,7 @@ impl SetupAssistant {
         if running && let Some(Err(error)) = &self.permissions {
             checklist = checklist.child(kit::retry_line(
                 "setup-permissions-error",
-                error.clone(),
+                error.text_in(i18n::locale(cx)),
                 cx,
                 |this, _, cx| this.refresh_permissions(None, cx),
             ));
@@ -245,35 +260,44 @@ impl SetupAssistant {
         checklist = checklist
             .child(crate::ui::heading(
                 "setup-notifications-heading",
-                RecordingPermission::Notifications.title(),
+                RecordingPermission::Notifications.title_in(i18n::locale(cx)),
             ))
             .child(kit::status_without_wait_clock(
                 "setup-notifications-state",
                 permission_kind(notification),
-                permission_words(notification),
+                permission_words_in(i18n::locale(cx), notification),
                 cx,
             ))
             .when(active == Some(RecordingPermission::Notifications), |el| {
                 el.child(text_line(
                     "setup-notifications-purpose",
                     Role::Label,
-                    RecordingPermission::Notifications.purpose(),
+                    RecordingPermission::Notifications.purpose_in(i18n::locale(cx)),
                 ))
             });
         if notification == Some("denied") {
-            let place = if host == HostPlatform::Windows {
-                "notification area"
+            let message = if host == HostPlatform::Windows {
+                Key::SetupStepsNotificationsWindows
             } else {
-                "menu bar"
+                Key::SetupStepsNotificationsMenu
             };
-            checklist = checklist.child(kit::status_line("setup-notifications-off", Attention,
-                format!("Off · BroScribe asks in the recording controls and from its icon in the {place} instead."), cx))
-                .children(self.system_settings_button("setup-open-notification-settings", SettingsPane::Notifications, cx));
+            checklist = checklist
+                .child(kit::status_line(
+                    "setup-notifications-off",
+                    Attention,
+                    i18n::t(message, cx),
+                    cx,
+                ))
+                .children(self.system_settings_button(
+                    "setup-open-notification-settings",
+                    SettingsPane::Notifications,
+                    cx,
+                ));
         }
         checklist
             .child(crate::ui::heading(
                 "setup-meeting-names-heading",
-                RecordingPermission::MeetingNames.title(),
+                RecordingPermission::MeetingNames.title_in(i18n::locale(cx)),
             ))
             .child(kit::status_without_wait_clock(
                 "setup-accessibility-state",
@@ -283,11 +307,11 @@ impl SetupAssistant {
                     Pending
                 },
                 if self.accessibility_trusted {
-                    "Allowed"
+                    i18n::t(Key::SettingsRecordingPermAllowed, cx)
                 } else if self.accessibility_answered {
-                    "Not allowed"
+                    i18n::t(Key::SettingsRecordingPermNotAllowed, cx)
                 } else {
-                    "Not asked yet"
+                    i18n::t(Key::SettingsRecordingPermNotAsked, cx)
                 },
                 cx,
             ))
@@ -295,12 +319,12 @@ impl SetupAssistant {
                 el.child(text_line(
                     "setup-accessibility-note",
                     Role::Label,
-                    RecordingPermission::MeetingNames.purpose(),
+                    RecordingPermission::MeetingNames.purpose_in(i18n::locale(cx)),
                 ))
                 .child(kit::focus_target(
                     Button::new("setup-skip-meeting-names")
                         .outline()
-                        .label("Skip")
+                        .label(i18n::t(Key::ReviewSkip, cx))
                         .tab_stop(true)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.accessibility_answered = true;
@@ -324,13 +348,13 @@ impl SetupAssistant {
     fn recording_microphone(&self, cx: &Context<Self>) -> impl IntoElement {
         let pinned = self.state.read(cx).config().audio.pinned_mic.as_deref();
         let words = match &self.recording_devices {
-            None => "Looking for microphones…".into(),
+            None => i18n::t(Key::SettingsRecordingMicLoading, cx).into(),
             Some(Err(error)) => failure_text(
                 i18n::t(Key::FeedbackSettingsListMics, cx),
-                &sentence(error),
+                &sentence(&error.user_text_in(i18n::locale(cx))),
                 "",
             ),
-            Some(Ok(devices)) => active_microphone(devices, pinned),
+            Some(Ok(devices)) => active_microphone_in(i18n::locale(cx), devices, pinned),
         };
         kit::stack()
             .items_start()
@@ -338,21 +362,25 @@ impl SetupAssistant {
             .child(text_line(
                 "setup-recording-mic-settings",
                 Role::Label,
-                "Choose a microphone to use for future recordings.",
+                i18n::t(Key::SetupStepsMicIntro, cx),
             ))
             .child(self.settings_link(
                 crate::state::SettingsPage::Recording,
-                "Choose microphone…",
+                Key::SetupStepsMicChoose,
                 cx,
             ))
     }
 
-    fn system_settings_label(&self, pane: SettingsPane) -> Option<&'static str> {
+    fn system_settings_label(&self, pane: SettingsPane, cx: &App) -> Option<&'static str> {
         let label = match self.system_settings.host_platform() {
-            HostPlatform::MacOs if pane == SettingsPane::LoginItems => "Open Login Items",
-            HostPlatform::MacOs => "Open System Settings",
-            HostPlatform::Windows if pane == SettingsPane::Taskbar => "Open taskbar settings",
-            HostPlatform::Windows => "Open Windows Settings",
+            HostPlatform::MacOs if pane == SettingsPane::LoginItems => {
+                i18n::t(Key::AgentRecoveryLoginItems, cx)
+            }
+            HostPlatform::MacOs => i18n::t(Key::SettingsRecordingOpenSystemSettings, cx),
+            HostPlatform::Windows if pane == SettingsPane::Taskbar => {
+                i18n::t(Key::SetupStepsTaskbar, cx)
+            }
+            HostPlatform::Windows => i18n::t(Key::RecordRecoveryMicPrivacy, cx),
             HostPlatform::Linux => return None,
         };
         self.system_settings.supports(pane).then_some(label)
@@ -378,7 +406,7 @@ impl SetupAssistant {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let id = id.into();
-        let label = self.system_settings_label(pane)?;
+        let label = self.system_settings_label(pane, cx)?;
         let error_id = id.clone();
         Some(
             kit::stack()

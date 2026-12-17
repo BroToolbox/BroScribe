@@ -108,7 +108,8 @@ pub(crate) fn voice_label_in(locale: Locale, id: broscribe_core::SpeakerId) -> S
 }
 
 /// Numeric part only. Callers supply the localized voice similarity label.
-pub(crate) fn voice_score_number_in(locale: Locale, score: f32) -> String {
+pub(crate) fn voice_score_number_in(locale: Locale, score: impl Into<f64>) -> String {
+    let score = score.into();
     let score = format!("{score:.2}");
     match locale {
         Locale::EnUs => score,
@@ -230,7 +231,12 @@ fn language_names(code: &str) -> Option<(&'static str, Key)> {
 }
 
 pub(crate) fn language_autonym(tag: &str) -> &str {
-    language_names(tag).map_or(tag, |(autonym, _)| autonym)
+    language_names(tag)
+        .or_else(|| {
+            tag.split_once('-')
+                .and_then(|(base, _)| language_names(base))
+        })
+        .map_or(tag, |(autonym, _)| autonym)
 }
 
 pub(crate) fn language_label_in(locale: Locale, (autonym, key): (&str, Key)) -> String {
@@ -1252,6 +1258,7 @@ mod localized_tests {
         assert_eq!(language_display_name_in(fr, "yue-hant"), "yue-Hant");
         assert_eq!(language_display_name_in(pt, "und"), "und");
         assert_eq!(language_autonym("pt-BR"), "Português (Brasil)");
+        assert_eq!(language_autonym("fr-FR"), "Français");
     }
 
     #[test]

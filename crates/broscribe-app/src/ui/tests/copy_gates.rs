@@ -764,6 +764,51 @@ enum LocalizedScope {
 /// Sources governed by the default-deny UI string AST gate.
 /// Populated as views migrate in P0-3+.
 const LOCALIZED_SOURCES: &[LocalizedScope] = &[
+    // Keep CLI builders and reply parsing outside the strict UI scope.
+    LocalizedScope::Items(
+        "views/setup/mod.rs",
+        &[
+            "Step::title_in",
+            "SetupAssistant::new",
+            "SetupAssistant::voice_identity",
+            "SetupAssistant::save_retention_days",
+            "SetupAssistant::choose_recordings",
+            "SetupAssistant::import_manifest",
+            "RecordingPermission::title_in",
+            "RecordingPermission::purpose_in",
+            "Outcome::text_in",
+            "SetupCause::text_in",
+            "SetupCause::failure_in",
+            "PhraseComparison::details",
+            "meter_time_text",
+            "warning_text",
+            "enrolled_confirmation_line",
+            "speech_seconds",
+            "unconfirmed_lines",
+            "phrase_instruction",
+            "try_failure_in",
+            "reading_feedback_lines",
+            "me_fields",
+            "meeting_apps_notice_in",
+            "audio_check_measurements_in",
+            "setup_label_in",
+            "progress_failure",
+            "active_microphone_in",
+            "permission_words_in",
+            "microphone_instructions",
+            "system_audio_instructions",
+        ],
+    ),
+    LocalizedScope::WholeFile("views/setup/render/access.rs"),
+    LocalizedScope::WholeFile("views/setup/render/chrome.rs"),
+    LocalizedScope::WholeFile("views/setup/render/landing.rs"),
+    LocalizedScope::WholeFile("views/setup/render/mod.rs"),
+    LocalizedScope::WholeFile("views/setup/render/models.rs"),
+    LocalizedScope::WholeFile("views/setup/render/recommended.rs"),
+    LocalizedScope::WholeFile("views/setup/render/step.rs"),
+    LocalizedScope::WholeFile("views/setup/render/voice.rs"),
+    LocalizedScope::WholeFile("views/setup/window.rs"),
+    LocalizedScope::Items("model_catalog.rs", &["ModelsList::model_name_in"]),
     LocalizedScope::WholeFile("ui/keymap.rs"),
     LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
@@ -890,6 +935,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "start_recovery_button",
             "capture_access_warnings",
             "PendingElapsed::render",
+            "track_meter",
         ],
     ),
     LocalizedScope::Items(
@@ -1969,17 +2015,27 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             args([format!("Hardcoded expression")]);
         }
     "#;
+    let setup = "views/setup/render/voice.rs";
+    let voice = r#"
+        fn voice() {
+            StepAction { id: "voice-stop", label: "Hardcoded stop" };
+            error_line("voice-identity-save", "Hardcoded failure", cx);
+            ("voice-confirm", "Hardcoded confirmation");
+        }
+    "#;
     let findings = check_localized_scopes(
         &[
+            (setup.into(), voice.into()),
             (path.into(), source.into()),
             (generate.into(), controls.into()),
         ],
         &[
             LocalizedScope::WholeFile(path),
             LocalizedScope::WholeFile(generate),
+            LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 5, "{findings:?}");
+    assert_eq!(findings.len(), 8, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2143,7 +2199,25 @@ impl<'a> HardcodedUiVisitor<'a> {
                     && token.bytes().all(|b| {
                         b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
                     })));
-        if !Self::is_always_allowed_literal(value) && !machine_token {
+        // Wire values from permissions, detection policies, recording checks
+        // and model roles. None are the captions of the corresponding controls.
+        let setup_token = match self.path {
+            "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
+            "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
+                value,
+                "microphone"
+                    | "system_audio"
+                    | "granted"
+                    | "denied"
+                    | "unsupported"
+                    | "not_determined"
+                    | "auto"
+                    | "ask"
+            ),
+            "views/setup/render/models.rs" => value == "asr",
+            _ => false,
+        };
+        if !Self::is_always_allowed_literal(value) && !machine_token && !setup_token {
             self.flag_literal(line, value, kind);
         }
     }
@@ -2684,12 +2758,31 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         visit::visit_local(self, local);
     }
 
+    fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
+        // Setup callouts and confirmation actions pair an element ID with
+        // its icon or text. Keep checking every subsequent tuple member.
+        if self.path.starts_with("views/setup/render/")
+            && matches!(tuple.elems.first(), Some(Expr::Lit(l)) if matches!(&l.lit, Lit::Str(s)
+                if s.value().starts_with("setup-welcome-") || matches!(s.value().as_str(),
+                    "setup-model-privacy" | "setup-model-later" | "voice-retry-confirm" | "voice-confirm")))
+        {
+            for elem in tuple.elems.iter().skip(1) {
+                self.visit_expr(elem);
+            }
+            return;
+        }
+        visit::visit_expr_tuple(self, tuple);
+    }
+
     fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
         let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
         for field in &st.fields {
-            let is_allowed = (self.path.starts_with("views/review/")
-                && struct_name.as_deref() == Some("SampleKeyboard")
-                && matches!(&field.member, syn::Member::Named(id) if id == "context"))
+            let is_allowed = (self.path.starts_with("views/setup/render/")
+                && struct_name.as_deref() == Some("StepAction")
+                && matches!(&field.member, syn::Member::Named(id) if id == "id"))
+                || (self.path.starts_with("views/review/")
+                    && struct_name.as_deref() == Some("SampleKeyboard")
+                    && matches!(&field.member, syn::Member::Named(id) if id == "context"))
                 || (struct_name.as_deref() == Some("Shortcut")
                     && matches!(
                         &field.member,
@@ -2713,6 +2806,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
         // Only the patterns are protocol values. Check guards and bodies.
         if self.app_wide
+            || self.path == "views/setup/mod.rs"
             || expr_is_keystroke_key(&expr.expr)
             || expr_is_error_code(&expr.expr)
             || (self.path == "notify/words.rs"
@@ -2786,6 +2880,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             || (self.path == "views/actions/render.rs" && method == "person")
             || (self.path == "views/search/render.rs" && method == "failure")
             || (self.path == "views/generate.rs" && method == "live_id")
+            || (self.path.starts_with("views/setup/render/")
+                && matches!(
+                    method.as_str(),
+                    "open_system_setup_settings"
+                        | "settings_error_line"
+                        | "system_settings_button"
+                        | "step_summary"
+                        | "try_voice_status"
+                        | "group"
+                        | "group_hover"
+                ))
             || (self.path == "views/library/render.rs" && method == "clear_filters_button")
             || matches!(
                 method.as_str(),
@@ -2938,6 +3043,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let allow_idx = |idx: usize| -> bool {
             if idx == 0
                 && match path {
+                    path if path.starts_with("views/setup/render/") => matches!(
+                        last.as_deref(),
+                        Some(
+                            "error_line"
+                                | "outcome_line"
+                                | "level_meter"
+                                | "inset_box"
+                                | "speech_model_choices"
+                                | "transcript_box"
+                        )
+                    ),
                     "views/actions/render.rs" => matches!(
                         last.as_deref(),
                         Some(

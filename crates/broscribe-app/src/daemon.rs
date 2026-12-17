@@ -204,24 +204,15 @@ pub fn agent_error_text(error: &IpcError) -> String {
 
 /// A connection failed before the request was sent. Log only the method and
 /// error kind, since the system message may name a private file.
-pub(crate) fn connect_error_text_in(
-    locale: Locale,
-    method: &str,
-    error: &std::io::Error,
-) -> String {
+pub(crate) fn connect_failure(method: &str, error: &std::io::Error) -> Key {
     tracing::warn!(method, kind = ?error.kind(), "connecting to the agent failed");
-    i18n::t_in(locale, Key::AgentStatusStopped).to_owned()
+    Key::AgentStatusStopped
 }
 
-/// A failed call made without [`Transport`] in the setup assistant.
-pub(crate) fn call_error_text_in(locale: Locale, method: &str, error: CallError) -> String {
-    agent_failure_text_in(locale, method, &agent_call_error(error))
-}
-
-/// Log the method and code once, without the agent's message or payload.
-pub(crate) fn agent_failure_text_in(locale: Locale, method: &str, error: &IpcError) -> String {
+/// Log a direct Setup call once. Keep its error for display in the active language.
+pub(crate) fn agent_failure(method: &str, error: IpcError) -> IpcError {
     tracing::warn!(method, code = %error.code, "agent request failed");
-    agent_error_text_in(locale, error)
+    error
 }
 
 /// Maximum idle read-only IPC connections retained by [`SocketTransport`].
@@ -1505,14 +1496,15 @@ mod tests {
             "io",
             "/Users/synthetic-private/journal/s-zq3: No space left on device (os error 28)",
         ));
-        let text = call_error_text_in(Locale::EnUs, Call::KickQueue.method(), refused);
+        let error = agent_failure(Call::KickQueue.method(), agent_call_error(refused));
+        let text = agent_error_text_in(Locale::EnUs, &error);
         assert_eq!(text, "BroScribe couldn't read or write a file.");
         let gone = std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "/Users/synthetic-private/agent.sock: Permission denied (os error 13)",
         );
         assert_eq!(
-            connect_error_text_in(Locale::EnUs, Call::Ping.method(), &gone),
+            i18n::t_in(Locale::EnUs, connect_failure(Call::Ping.method(), &gone)),
             UNREACHABLE
         );
         let logged = log.text();
