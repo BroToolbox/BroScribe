@@ -43,9 +43,7 @@ use gpui::{
 };
 
 use crate::jobs::{ChildKind, failure_text, sentence};
-use crate::state::AppState;
-#[cfg(test)]
-use crate::state::Route;
+use crate::state::{AppState, Route};
 use crate::ui::kit;
 use crate::views::import_sheet::{ImportRuns, pick_import_paths};
 use crate::views::library::pages::{Load, SearchError, TranscriptError};
@@ -1905,7 +1903,8 @@ impl LibraryView {
 
     /// Opens a native path picker with `options` and routes chosen paths to
     /// the import sheet.
-    fn open_import_picker(&mut self, options: PathPromptOptions, cx: &mut Context<Self>) {
+    fn open_import_picker(&mut self, mut options: PathPromptOptions, cx: &mut Context<Self>) {
+        options.prompt = Some(crate::i18n::t(crate::i18n::Key::ShortcutsGroupImport, cx).into());
         let picked = pick_import_paths(options, cx);
         cx.spawn(async move |_, cx| match picked.await {
             Ok(Some(paths)) if !paths.is_empty() => {
@@ -1917,11 +1916,10 @@ impl LibraryView {
         .detach();
     }
 
-    /// Main "Import…" button: mixed picker when the platform supports it
-    /// (macOS), files-only otherwise (Windows, Linux).
+    /// Each visit starts with a meeting that will be saved to the library.
     fn choose_import(&mut self, cx: &mut Context<Self>) {
-        let options = import_main_options(cx.can_select_mixed_files_and_dirs());
-        self.open_import_picker(options, cx);
+        self.state
+            .update(cx, |state, cx| state.navigate(Route::Import, cx));
     }
 
     /// Files-only picker ([`ImportRecordings`]).
@@ -2806,6 +2804,7 @@ mod tests {
         let runs = cx.update(ImportRuns::global);
         state.update(cx, |s, cx| {
             let request = ImportRequest {
+                kind: broscribe_core::schema::ImportKind::Meeting,
                 path: "/synthetic/standup.m4a".into(),
                 handling: Handling::Copy,
                 language: None,
@@ -2936,6 +2935,7 @@ mod tests {
             };
             state.update(cx, |s, cx| {
                 let request = ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: path.into(),
                     handling: Handling::Copy,
                     language: None,
@@ -3109,6 +3109,7 @@ mod tests {
         state.update(cx, |state, cx| {
             let requests = (0..5)
                 .map(|i| ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: format!("/synthetic/standup-{i}.m4a").into(),
                     handling: Handling::Copy,
                     language: None,
@@ -3153,7 +3154,7 @@ mod tests {
             visual,
             "Meetings page",
             "library",
-            &["Import…", "Meetings"],
+            &["Import meeting…", "Meetings"],
         );
     }
 
@@ -3524,30 +3525,19 @@ mod tests {
     #[gpui::test]
     fn import_picker_options_with_mixed_platform_support(cx: &mut gpui::TestAppContext) {
         cx.set_can_select_mixed_files_and_dirs(true);
-        let (dir, _lib, state, window, view, _ids) = setup_library_test(cx, &[]);
+        let (_dir, _lib, state, window, view, _ids) = setup_library_test(cx, &[]);
         crate::test_support::open_meetings(&state, cx);
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.refresh().unwrap();
 
-        // Main "Import…" button keeps mixed files+folders when supported (macOS)
-        // and routes selected paths to the import sheet.
         let main_btn = vcx.debug_bounds("library-import-button").unwrap();
         vcx.simulate_click(main_btn.center(), gpui::Modifiers::none());
-        let chosen = dir.path().join("recording.m4a");
-        assert_eq!(
-            take_prompt_options(&mut vcx, Some(vec![chosen.clone()])),
-            (true, true, true, Some("Import".into()))
-        );
         assert_eq!(
             state.read_with(&vcx, |s, _| s.route().clone()),
-            Route::Meetings
+            Route::Import
         );
-        vcx.update(|_, cx| {
-            assert_eq!(
-                ImportRuns::global(cx).update(cx, |runs, _| runs.take_dialog_request()),
-                [chosen]
-            );
-        });
+        state.update(&mut vcx, |s, cx| s.navigate(Route::Meetings, cx));
+        vcx.run_until_parked();
 
         // Empty-state "Choose files…" button uses files-only options.
         let choose_btn = vcx.debug_bounds("library-choose").unwrap();
@@ -3608,15 +3598,6 @@ mod tests {
         let (_dir, _lib, _state, window, view, _ids) = setup_library_test(cx, &[]);
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.refresh().unwrap();
-
-        // Main "Import…" button switches to files-only on platforms where
-        // mixed selection is unsupported (Windows, Linux).
-        let main_btn = vcx.debug_bounds("library-import-button").unwrap();
-        vcx.simulate_click(main_btn.center(), gpui::Modifiers::none());
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (true, false, true, Some("Import".into()))
-        );
 
         // ImportRecordings opens files-only picker.
         vcx.update_window(window.into(), |_, window, cx| {

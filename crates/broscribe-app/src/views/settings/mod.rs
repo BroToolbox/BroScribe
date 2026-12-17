@@ -90,7 +90,7 @@ use speaker_grouping::SpeakerGroupingEditor;
 use speaker_naming::SpeakerNamingEditor;
 #[cfg(test)]
 pub(crate) use storage::{handling_choices, retention_choices};
-pub(crate) use storage::{recording_file_choices, recording_file_consequence, storage_section};
+pub(crate) use storage::{recording_file_choices, recording_file_consequence_in, storage_section};
 
 /// Roles shown in the Models section, in this order; other roles a model
 /// declares are listed after them.
@@ -8185,6 +8185,7 @@ mod tests {
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
         let _main = cx.add_empty_window();
         let request = crate::views::import_sheet::ImportRequest {
+            kind: broscribe_core::schema::ImportKind::Meeting,
             path: dir.path().join("synthetic.wav"),
             handling: Handling::Copy,
             language: None,
@@ -8230,6 +8231,7 @@ mod tests {
             settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         let runs = cx.update(ImportRuns::global);
         let request = crate::views::import_sheet::ImportRequest {
+            kind: broscribe_core::schema::ImportKind::Meeting,
             path: dir.path().join("synthetic.wav"),
             handling: Handling::Copy,
             language: None,

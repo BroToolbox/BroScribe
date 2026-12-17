@@ -340,7 +340,7 @@ pub struct MainWindow {
     search: crate::views::search::Surface,
     today: crate::views::today::Surface,
     live_page: Entity<crate::views::interim::LiveView>,
-    import_page: Entity<crate::views::interim::ImportView>,
+    import_page: Option<Entity<ImportSheet>>,
     dictation_page: Entity<crate::views::interim::DictationView>,
     settings: Option<Entity<crate::views::settings::SettingsView>>,
     settings_open: bool,
@@ -791,7 +791,7 @@ impl MainWindow {
             search: crate::views::search::Surface::new(&state, window, cx),
             today: crate::views::today::Surface::new(&state, window, cx),
             live_page: cx.new(|cx| crate::views::interim::LiveView::new(&recording_control, cx)),
-            import_page: cx.new(|cx| crate::views::interim::ImportView::new(library.clone(), cx)),
+            import_page: None,
             dictation_page: cx.new(crate::views::interim::DictationView::new),
             settings: None,
             settings_open: false,
@@ -894,7 +894,9 @@ impl MainWindow {
 
     #[cfg(test)]
     pub(crate) fn open_import_for_test(&self) -> Option<Entity<ImportSheet>> {
-        self.import.as_ref().and_then(|view| view.upgrade())
+        self.import_page
+            .clone()
+            .or_else(|| self.import.as_ref().and_then(|view| view.upgrade()))
     }
 
     pub(crate) fn settings_entity(&self) -> Option<Entity<crate::views::settings::SettingsView>> {
@@ -1019,7 +1021,7 @@ impl MainWindow {
                 return;
             }
         } else {
-            self.settings_open = true;
+            self.enter_settings(cx);
             settings.update(cx, |view, cx| {
                 view.on_enter_embedded(page, follow_up, focus_content, window, cx)
             });
@@ -1029,6 +1031,20 @@ impl MainWindow {
         self.sync_sidebar_targets(cx);
         self.update_window_title(window, cx);
         cx.notify();
+    }
+
+    fn enter_settings(&mut self, cx: &App) {
+        self.settings_open = true;
+        // Settings temporarily replaces the page without changing Route.
+        // Never keep a private transcription hidden behind it.
+        if self
+            .import_page
+            .as_ref()
+            .is_some_and(|page| page.read(cx).has_private_work())
+        {
+            self.import_page = None;
+            self.settings_return_focus = None;
+        }
     }
 
     pub(crate) fn open_settings_after_guard(
@@ -1042,7 +1058,7 @@ impl MainWindow {
         if self.settings_open {
             return;
         }
-        self.settings_open = true;
+        self.enter_settings(cx);
         if let Some(page) = self.settings.as_ref().map(|s| s.read(cx).current_page()) {
             self.reveal_settings_page_if_changed(page, window);
         }
@@ -1125,6 +1141,11 @@ impl MainWindow {
             settings.update(cx, |view, cx| view.on_leave_embedded(window, cx));
         }
         self.settings_open = false;
+        if self.import_page.is_none() && self.state.read(cx).route() == &Route::Import {
+            let page = cx.new(|cx| ImportSheet::page(self.state.clone(), window, cx));
+            self.settings_return_focus = Some(page.focus_handle(cx));
+            self.import_page = Some(page);
+        }
         self.last_settings_page = None;
         self.sidebar_open_narrow = false;
         let pending = self.pending_leave.take();
@@ -1179,6 +1200,10 @@ impl MainWindow {
             }
             PendingLeaveAction::Search => self.focus_toolbar_search(window, cx),
             PendingLeaveAction::Import { folder } => {
+                if let Some(page) = &self.import_page {
+                    page.update(cx, |form, cx| form.pick_command(folder, window, cx));
+                    return;
+                }
                 self.library.update(cx, |library, cx| {
                     if folder {
                         library.choose_folder(cx);
@@ -1266,6 +1291,11 @@ impl MainWindow {
             && window.has_active_dialog(cx)
         {
             form.update(cx, |form, cx| form.append_paths(paths, window, cx));
+        } else if let Some(page) = &self.import_page
+            && !self.settings_open
+            && !window.has_active_dialog(cx)
+        {
+            page.update(cx, |form, cx| form.append_paths(paths, window, cx));
         } else if !window.has_active_dialog(cx) {
             let state = self.state.clone();
             let form = cx.new(|cx| ImportSheet::new(state, paths, window, cx));
@@ -1278,7 +1308,7 @@ impl MainWindow {
                     let focus = form.read(cx).initial_focus(cx);
                     focus.focus(window, cx);
                 }
-                let title = form.read(cx).heading();
+                let title = form.read(cx).heading(cx);
                 // The design's Import dialog is 36 rem wide, so its text
                 // has room at every size (the window caps it).
                 dialog
@@ -1400,6 +1430,15 @@ impl MainWindow {
         self.activity.sync(&route, window, cx);
         self.search.sync(&route, window, cx);
         self.today.sync(&route, window, cx);
+        // Temporary transcripts belong to one visit. History stores the
+        // route, never the draft, result, or a reference to its directory.
+        self.import_page = (route == Route::Import).then(|| {
+            let page = cx.new(|cx| ImportSheet::page(state.clone(), window, cx));
+            if !keep_sidebar_focus && !self.settings_open {
+                page.focus_handle(cx).focus(window, cx);
+            }
+            page
+        });
         match route {
             Route::Meeting { id } => {
                 if !selecting && !keep_sidebar_focus && previous.is_some() && !self.settings_open {
@@ -2210,7 +2249,7 @@ impl MainWindow {
                     areas.push((
                         2,
                         self.content_focus.clone(),
-                        Some(self.import_page.focus_handle(cx)),
+                        self.import_page.as_ref().map(|page| page.focus_handle(cx)),
                     ));
                 }
                 Route::Dictation => {
@@ -2965,7 +3004,10 @@ impl MainWindow {
             Route::Identify { .. } => review::render_identify(self.review.as_ref()),
             Route::Activity => self.activity.render_page(),
             Route::Live => self.live_page.clone().into_any_element(),
-            Route::Import => self.import_page.clone().into_any_element(),
+            Route::Import => div()
+                .size_full()
+                .children(self.import_page.clone())
+                .into_any_element(),
             Route::Dictation => self.dictation_page.clone().into_any_element(),
         }
     }
@@ -10538,6 +10580,7 @@ mod tests {
         state.update(visual, |state, cx| {
             state.start_imports(
                 vec![ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: folder,
                     handling: broscribe_core::schema::Handling::Copy,
                     language: None,
@@ -10661,6 +10704,7 @@ mod tests {
         state.update(visual, |state, cx| {
             state.start_imports(
                 vec![ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
                     path: path.clone(),
                     handling: broscribe_core::schema::Handling::Copy,
                     language: None,
@@ -12038,7 +12082,7 @@ mod tests {
         kit::assert_tab_region(
             visual,
             "Transcribe a file",
-            "import-page",
+            "import-sheet-body",
             &["Choose files…", "Import folder…"],
         );
 
@@ -14761,7 +14805,8 @@ mod tests {
                 "views/settings/integrations.rs" => 1,
                 // Pause/Resume and Stop share the visor's inverse primary style.
                 "views/panel/view/render.rs" => 8,
-                "views/import_sheet.rs" => 1,
+                // One per state: submit, copy, confirm a save, or open a saved result.
+                "views/import_sheet/render.rs" => 4,
                 // Meeting shortcut help closes with one primary action.
                 "menu.rs" => 1,
                 // The run-options footer and own-voice chooser each confirm one action.
@@ -14806,7 +14851,10 @@ mod tests {
             );
             let primaries = production.matches("kit::primary(").count()
                 + production.matches("self::primary(").count()
-                + if name.starts_with("views/review/") || name.starts_with("views/setup/render/") {
+                + if name.starts_with("views/review/")
+                    || name.starts_with("views/setup/render/")
+                    || name == "views/import_sheet/render.rs"
+                {
                     production.matches("ActionVariant::Primary").count()
                 } else if name == "views/panel/view/render.rs" {
                     production.matches("ActionVariant::VisorPrimary").count()
@@ -16829,7 +16877,7 @@ impl TranscriptView {\n\
                 if matches!(
                     (path.as_str(), words.as_str()),
                     ("ui.rs", "a live {role:?} node needs a non-empty element id")
-                        | ("views/import_sheet.rs", "import-error-{field:?}")
+                        | ("views/import_sheet/render.rs", "import-error-{field:?}")
                         | ("views/panel/view/render.rs", "status-{:?}-{}-{}")
                 ) {
                     continue;

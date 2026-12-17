@@ -86,10 +86,6 @@ pub(crate) fn recording_file_consequence_in(locale: Locale, handling: Handling) 
     i18n::t_in(locale, key)
 }
 
-pub(crate) fn recording_file_consequence(handling: Handling) -> &'static str {
-    recording_file_consequence_in(Locale::EnUs, handling)
-}
-
 fn retention_consequence_in(locale: Locale, retention: Retention) -> String {
     match retention {
         Retention::KeepForever => {
@@ -716,11 +712,9 @@ pub(crate) fn recording_file_choices<V: 'static>(
         id,
         label,
     );
-    // Keep shared import-sheet choices in English to match `recording_file_consequence`
-    // while `import_sheet.rs` remains unlocalized.
     add_recording_file_options(
         group,
-        Locale::EnUs,
+        i18n::locale(cx),
         handling,
         allow_move,
         false,
@@ -1295,7 +1289,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn recording_file_choices_stay_english_under_fr_locale(cx: &mut TestAppContext) {
+    fn import_recording_file_choices_and_consequence_follow_the_locale(cx: &mut TestAppContext) {
         struct Probe;
         impl Render for Probe {
             fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1321,19 +1315,19 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("handling-copy")).1,
-                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingCopy)
+                i18n::t_in(Locale::FrFr, Key::SettingsStorageHandlingCopy)
             );
             assert_eq!(
                 tree.read(tree.find("handling-move")).1,
-                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingMove)
+                i18n::t_in(Locale::FrFr, Key::SettingsStorageHandlingMove)
             );
             assert_eq!(
                 tree.read(tree.find("handling-reference")).1,
-                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingReference)
+                i18n::t_in(Locale::FrFr, Key::SettingsStorageHandlingReference)
             );
             assert_eq!(
-                recording_file_consequence(Handling::Copy),
-                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingCopyConsequence)
+                recording_file_consequence_in(i18n::locale(cx), Handling::Copy),
+                i18n::t_in(Locale::FrFr, Key::SettingsStorageHandlingCopyConsequence)
             );
         });
     }

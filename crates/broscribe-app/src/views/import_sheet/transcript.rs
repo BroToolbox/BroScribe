@@ -42,6 +42,15 @@ impl TemporaryTranscript {
         request: &ImportRequest,
         kind: ImportKind,
     ) -> Result<Self, CliError> {
+        Self::transcribe_cancellable(cli, request, kind, Default::default())
+    }
+
+    pub(super) fn transcribe_cancellable(
+        cli: &CliRunner,
+        request: &ImportRequest,
+        kind: ImportKind,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, CliError> {
         if request.manifest || !request.path.is_file() {
             return Err(CliError::new(
                 "invalid_input",
@@ -63,10 +72,11 @@ impl TemporaryTranscript {
         )
         .map_err(|_| invalid_result())?;
         spec["out"] = json!(json_path(&out)?);
-        let receipt = cli.run_blocking_stdin(
+        let receipt = cli.run_blocking_cancellable_stdin(
             &request.media_args(kind, true),
             ChildKind::Command,
             spec.to_string().into_bytes(),
+            cancelled,
         )?;
         #[derive(Deserialize)]
         struct ResultFile {
@@ -102,13 +112,16 @@ impl TemporaryTranscript {
     }
 
     pub fn copy_text(&self, timestamps: bool) -> String {
+        self.lines(timestamps).join("\n")
+    }
+
+    pub(super) fn lines(&self, timestamps: bool) -> Vec<String> {
         transcript_lines(
             &self.meeting,
             &PeopleLookup::default(),
             timestamps,
             NameStyle::Plain,
         )
-        .join("\n")
     }
 
     pub fn export(
@@ -208,6 +221,7 @@ mod tests {
             }
         });
         let request = ImportRequest {
+            kind: broscribe_core::schema::ImportKind::Meeting,
             path: recording,
             handling: Handling::Move,
             language: None,

@@ -161,13 +161,10 @@ impl LibraryView {
                 .child(
                     Button::new("library-import-button")
                         .debug_selector(|| "library-import-button".into())
+                        .icon(crate::ui::icons::IMPORT)
                         .label(i18n::t_in(locale, Key::LibraryImportButton))
                         .ghost()
-                        .tooltip_with_action(
-                            i18n::t_in(locale, Key::LibraryImportTooltip),
-                            &ImportRecordings,
-                            None,
-                        )
+                        .tooltip(i18n::t_in(locale, Key::LibraryImportTooltip))
                         .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx)))
                         .into_native(),
                 )
@@ -809,10 +806,15 @@ impl LibraryView {
             .items_center()
             .gap(kit::SPACE_2)
             .child(
-                kit::status_line(("library-import", id), kind, run.words(), cx)
-                    .debug_selector(|| "library-import-run-status".into())
-                    .flex_grow(1.)
-                    .min_w_0(),
+                kit::status_line(
+                    ("library-import", id),
+                    kind,
+                    run.words(crate::i18n::locale(cx)),
+                    cx,
+                )
+                .debug_selector(|| "library-import-run-status".into())
+                .flex_grow(1.)
+                .min_w_0(),
             )
             .when(run.status == ImportRunStatus::Waiting, |row| {
                 row.child(
