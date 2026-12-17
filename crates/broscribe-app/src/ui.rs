@@ -206,6 +206,15 @@ struct HistoryEntry {
     list: Option<LibraryPlace>,
 }
 
+impl HistoryEntry {
+    fn people(person: Option<broscribe_core::PersonId>) -> Self {
+        Self {
+            route: Route::People { person },
+            list: None,
+        }
+    }
+}
+
 fn is_meeting_list(route: &Route) -> bool {
     matches!(route, Route::Meetings | Route::LibraryPerson { .. })
 }
@@ -1315,12 +1324,13 @@ impl MainWindow {
                 // A linked profile can already have returned to the list
                 // before the shell observes the route change.
                 if entry.route != route {
-                    push_history(&mut self.back, entry);
+                    remember_visit(&mut self.back, previous, entry);
+                    self.forward.clear();
                 } else if self.back.back().is_some_and(|last| last.route == route) {
-                    // The profile's own Back button just returned to this list.
+                    // The profile's Back button returned to this list. Keep
+                    // subsequent destinations just as the window's Back does.
                     self.back.pop_back();
                 }
-                self.forward.clear();
             }
         }
         if self.last_meetings_place.is_none() && matches!(route, Route::LibraryPerson { .. }) {
@@ -1911,26 +1921,20 @@ impl MainWindow {
             {
                 continue;
             }
-            // Going Back past the People list transfers its local Forward
-            // entry to this visit, behind the list on the window stack.
-            if !forward
-                && people_pane == Some(false)
-                && let Some(id) = self
-                    .people
-                    .as_ref()
-                    .and_then(|view| view.read(cx).selected_person())
-            {
-                push_history(
-                    destination,
-                    HistoryEntry {
-                        route: Route::People {
-                            person: Some(id.clone()),
-                        },
-                        list: None,
-                    },
-                );
+            if forward {
+                remember_visit(destination, &self.shown.route, current);
+            } else {
+                // Back past the list keeps its local Forward entry behind it.
+                if people_pane == Some(false)
+                    && let Some(id) = self
+                        .people
+                        .as_ref()
+                        .and_then(|view| view.read(cx).selected_person())
+                {
+                    push_history(destination, HistoryEntry::people(Some(id.clone())));
+                }
+                push_history(destination, current);
             }
-            push_history(destination, current);
             let route = entry.route.clone();
             self.history_target = Some(entry);
             self.go(route, cx);
@@ -1955,19 +1959,19 @@ impl MainWindow {
     }
 
     fn history_entry(&self, route: &Route, cx: &App) -> HistoryEntry {
-        let route = if matches!(route, Route::People { .. }) {
-            Route::People {
-                person: self
-                    .people
-                    .as_ref()
-                    .filter(|people| people.read(cx).detail_is_visible())
-                    .and_then(|people| people.read(cx).selected_person().cloned()),
-            }
-        } else {
-            route.clone()
-        };
-        let list = is_meeting_list(&route).then(|| self.library.read(cx).place(cx));
-        HistoryEntry { route, list }
+        if matches!(route, Route::People { .. }) {
+            let person = self
+                .people
+                .as_ref()
+                .filter(|people| people.read(cx).detail_is_visible())
+                .and_then(|people| people.read(cx).selected_person().cloned());
+            return HistoryEntry::people(person);
+        }
+        let list = is_meeting_list(route).then(|| self.library.read(cx).place(cx));
+        HistoryEntry {
+            route: route.clone(),
+            list,
+        }
     }
 
     fn show_sidebar(&self, narrow: bool) -> bool {
@@ -2980,6 +2984,17 @@ impl MainWindow {
             .into_any_element(),
         )
     }
+}
+
+/// A profile opened inside the list shares its route. When leaving it,
+/// remember both pages in Back order. A direct link has its own route.
+fn remember_visit(back: &mut VecDeque<HistoryEntry>, route: &Route, entry: HistoryEntry) {
+    if matches!(route, Route::People { person: None })
+        && matches!(entry.route, Route::People { person: Some(_) })
+    {
+        push_history(back, HistoryEntry::people(None));
+    }
+    push_history(back, entry);
 }
 
 fn push_history(history: &mut VecDeque<HistoryEntry>, entry: HistoryEntry) {
@@ -8404,6 +8419,22 @@ mod tests {
             main.read_with(visual, |m, cx| m.people_history_target(cx) == Some(true)
                 && m.history_destination(true, cx).is_none())
         );
+
+        // Leaving the local profile must keep the list just before it.
+        state.update(visual, |s, cx| s.navigate(Route::Actions, cx));
+        visual.run_until_parked();
+        click(visual, "history-back", Role::Button);
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).detail_is_visible()
+        }));
+        click(visual, "history-back", Role::Button);
+        assert_eq!(
+            state.read_with(visual, |s, _| s.route().clone()),
+            Route::people()
+        );
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).list_is_visible()
+        }));
     }
 
     #[gpui::test]
