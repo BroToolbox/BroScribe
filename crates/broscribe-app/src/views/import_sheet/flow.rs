@@ -45,6 +45,12 @@ impl ImportSheet {
     ) -> Self {
         let mut sheet = Self::new(state, vec![], window, cx);
         sheet.page = true;
+        // The list belongs to the page. A saved import can finish after
+        // “Transcribe another file” has replaced the draft.
+        cx.subscribe(&sheet.runs, |this, _, _: &ImportPublished, cx| {
+            this.load_recent(cx);
+        })
+        .detach();
         sheet.load_recent(cx);
         sheet
     }
@@ -275,7 +281,6 @@ impl ImportSheet {
                     self.flow = Flow::Submitted(id..=id);
                     self.body_scroll.set_offset(Default::default());
                     self.notice = None;
-                    self.load_recent(cx);
                     cx.notify();
                     return;
                 }
@@ -286,16 +291,7 @@ impl ImportSheet {
                 *action = ResultAction::Handling;
             }
             self.message(kit::StatusKind::Failed, failure, cx);
-        } else if let Flow::Submitted(ids) = &self.flow {
-            if !self
-                .runs
-                .read(cx)
-                .runs
-                .iter()
-                .any(|r| ids.contains(&r.id) && !r.status.is_finished())
-            {
-                self.load_recent(cx);
-            }
+        } else if matches!(self.flow, Flow::Submitted(_)) {
             cx.notify();
         }
     }

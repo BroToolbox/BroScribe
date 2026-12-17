@@ -434,6 +434,54 @@ fn import_kind_and_move_apply_only_to_raw_media_in_mixed_batches() {
 }
 
 #[gpui::test]
+fn import_finishing_after_reset_updates_the_list_without_replacing_the_draft(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, library, _) = fixtures::state_with_fake_cli(cx, dir.path(), |_, _| Ok(json!({})));
+    let (sheet, visual) = kit::root_window(cx, 880., 800., |w, cx| {
+        cx.new(|cx| ImportSheet::page(state, w, cx))
+    });
+    let first = dir.path().join("first.wav");
+    let next = dir.path().join("next.wav");
+    std::fs::write(&first, []).unwrap();
+    std::fs::write(&next, []).unwrap();
+    sheet.update_in(visual, |s, w, cx| s.append_paths(vec![first], w, cx));
+    visual.run_until_parked();
+    let (runs, id) = sheet.update_in(visual, |s, w, cx| {
+        let request = s.form(cx).validate().unwrap().remove(0);
+        let id = s.runs.update(cx, |runs, cx| {
+            runs.add(request, cx);
+            runs.start_next(cx).unwrap().0
+        });
+        s.reset(w, cx);
+        s.append_paths(vec![next.clone()], w, cx);
+        (s.runs.clone(), id)
+    });
+    visual.run_until_parked();
+    let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+    meeting.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+    library
+        .write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+    runs.update(visual, |runs, cx| {
+        let outcome = ImportOutcome(json!({"meeting_id": meeting.id}));
+        runs.finish(id, ImportRunStatus::Done(outcome), cx);
+    });
+    visual.run_until_parked();
+    sheet.read_with(visual, |s, _| {
+        assert_eq!(s.paths, [next]);
+        assert!(matches!(s.flow, Flow::Draft));
+        assert!(s.recent.iter().any(|hit| hit.meeting_id == meeting.id));
+    });
+}
+
+#[gpui::test]
 fn import_empty_page_uses_current_defaults_only_for_the_first_selection(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _, _) = fixtures::state(cx, dir.path());

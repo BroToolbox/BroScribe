@@ -1036,6 +1036,10 @@ struct GlobalImportRuns(Entity<ImportRuns>);
 
 impl Global for GlobalImportRuns {}
 
+struct ImportPublished;
+
+impl gpui::EventEmitter<ImportPublished> for ImportRuns {}
+
 impl ActivityProvider for ImportRuns {
     fn activity_items(&self) -> Vec<ActivityItem> {
         self.runs
@@ -1252,6 +1256,9 @@ impl ImportRuns {
         if let Some(run) = self.runs.iter_mut().find(|r| r.id == id) {
             run.status = status;
             run.finished_at = Some(broscribe_core::schema::now());
+            if matches!(&run.status, ImportRunStatus::Done(outcome) if outcome.has_successes()) {
+                cx.emit(ImportPublished);
+            }
             cx.notify();
         }
     }
