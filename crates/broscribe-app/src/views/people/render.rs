@@ -15,14 +15,6 @@ fn column(weight: f32) -> Div {
     div().flex_basis(gpui::px(0.)).flex_grow(weight).min_w_0()
 }
 
-fn contact_name(name: &str, is_self: bool, id: &PersonId, cx: &App) -> String {
-    if is_self && name.trim().is_empty() {
-        i18n::t(Key::PeopleListMe, cx).to_owned()
-    } else {
-        person_picker::display_name(name, is_self, id)
-    }
-}
-
 impl PeopleView {
     pub(super) fn contacts_import_control(
         &self,

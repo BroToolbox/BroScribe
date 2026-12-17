@@ -2086,7 +2086,7 @@ impl PeopleView {
                         cx.notify();
                     }
                 } else if this.embedded {
-                    // A visit outside People supersedes the local Forward entry.
+                    // The window owns any remaining history once we leave People.
                     this.single_forward = false;
                     if this.unnamed_draft(cx) {
                         this.editor = None;
@@ -3493,7 +3493,7 @@ impl PeopleView {
             return;
         };
         let id = detail.person.id.clone();
-        let name = display_name(&detail.person);
+        let name = display_name(&detail.person, cx);
         let is_self = detail.person.is_self;
         if !self.forgetting.insert(id.clone()) {
             return;
@@ -3922,7 +3922,7 @@ impl PeopleView {
     fn forget_spec(&self, kind: ForgetKind, detail: &PersonDetail, cx: &App) -> kit::ConfirmSpec {
         use crate::i18n::PluralKey;
         use kit::confirm_line as line;
-        let name = display_name(&detail.person);
+        let name = display_name(&detail.person, cx);
         let named = [("name", name.as_str())];
         let samples = detail.samples.len();
         let is_self = detail.person.is_self;
@@ -4077,8 +4077,16 @@ fn revisions(state: &Entity<AppState>, cx: &App) -> (u64, u64, u64) {
     )
 }
 
-fn display_name(person: &Person) -> String {
-    person_picker::display_name(&person.name, person.is_self, &person.id)
+fn contact_name(name: &str, is_self: bool, id: &PersonId, cx: &App) -> String {
+    if is_self && name.trim().is_empty() {
+        i18n::t(Key::PeopleListMe, cx).to_owned()
+    } else {
+        person_picker::display_name(name, is_self, id)
+    }
+}
+
+fn display_name(person: &Person, cx: &App) -> String {
+    contact_name(&person.name, person.is_self, &person.id, cx)
 }
 
 fn forget_message(
@@ -5584,41 +5592,38 @@ mod tests {
         for (id, title, action, lines) in [
             (
                 "person-forget-voice",
-                format!("Forget {}'s voice?", display_name(&person)),
+                format!("Forget {}'s voice?", person.name),
                 "Forget voice",
                 vec![
                     (
                         "forget-goes-speaker-data",
-                        format!("The voice data of speakers named {}", display_name(&person)),
+                        format!("The voice data of speakers named {}", person.name),
                     ),
                     (
                         "forget-changes-recognition",
                         format!(
                             "BroScribe stops recognizing or suggesting {} until you name them in a meeting again.",
-                            display_name(&person)
+                            person.name
                         ),
                     ),
                     (
                         "forget-stays-speaker-names",
-                        format!(
-                            "The name on every speaker already named {}",
-                            display_name(&person)
-                        ),
+                        format!("The name on every speaker already named {}", person.name),
                     ),
                 ],
             ),
             (
                 "person-forget",
-                format!("Forget {}?", display_name(&person)),
+                format!("Forget {}?", person.name),
                 "Forget person",
                 vec![
                     (
                         "forget-goes-person",
-                        format!("{} and their notes", display_name(&person)),
+                        format!("{} and their notes", person.name),
                     ),
                     (
                         "forget-changes-attendance",
-                        format!("{} leaves participant lists", display_name(&person)),
+                        format!("{} leaves participant lists", person.name),
                     ),
                     (
                         "forget-manual-actions",

@@ -341,6 +341,17 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    fn saving_name(&self, cx: &App) -> String {
+        let value = self.name.read(cx).value();
+        let name = value.trim();
+        if name.is_empty()
+            && let Some(before) = &self.baseline
+        {
+            return display_name(&before.person, cx);
+        }
+        name.to_owned()
+    }
+
     pub(super) fn form(&self, cx: &App) -> PersonForm {
         PersonForm {
             name: self.name.read(cx).value().to_string(),
@@ -564,7 +575,7 @@ impl PeopleView {
         }
         let cli = self.state.read(cx).cli().clone();
         let lib = self.state.read(cx).library().clone();
-        let saved_name = form.name.trim().to_owned();
+        let saved_name = editor.saving_name(cx);
         let generation = editor.generation;
         if let Some(editor) = self.editor.as_mut() {
             editor.saving = true;
@@ -1008,7 +1019,7 @@ impl PeopleView {
                     StatusKind::Pending,
                     i18n::fmt(
                         Key::PeopleEditSavingPerson,
-                        &[("name", editor.name.read(cx).value().trim())],
+                        &[("name", &editor.saving_name(cx))],
                         cx,
                     ),
                     cx,
@@ -1023,7 +1034,7 @@ impl PeopleView {
                     |baseline| {
                         i18n::fmt(
                             Key::PeopleEditDiscardEdits,
-                            &[("name", &display_name(&baseline.person))],
+                            &[("name", &display_name(&baseline.person, cx))],
                             cx,
                         )
                     },

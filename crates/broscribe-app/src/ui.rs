@@ -1316,6 +1316,9 @@ impl MainWindow {
                 // before the shell observes the route change.
                 if entry.route != route {
                     push_history(&mut self.back, entry);
+                } else if self.back.back().is_some_and(|last| last.route == route) {
+                    // The profile's own Back button just returned to this list.
+                    self.back.pop_back();
                 }
                 self.forward.clear();
             }
@@ -1423,7 +1426,8 @@ impl MainWindow {
                         view.request_selection(id, true, window, cx);
                     });
                 } else if let Some(people) = &self.people {
-                    let restored = traversing
+                    let from_profile = matches!(previous, Some(Route::People { person: Some(_) }));
+                    let restored = (traversing || from_profile)
                         && people.update(cx, |view, cx| view.restore_history_list(window, cx));
                     if !restored && !keep_sidebar_focus && previous.is_some() {
                         people.focus_handle(cx).focus(window, cx);
@@ -1870,7 +1874,8 @@ impl MainWindow {
     }
 
     fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.people_history_target(cx) == Some(!forward)
+        let people_pane = self.people_history_target(cx);
+        if people_pane == Some(!forward)
             && let Some(people) = &self.people
         {
             people.update(cx, |people, cx| {
@@ -1894,6 +1899,25 @@ impl MainWindow {
                 || entry.route == current.route
             {
                 continue;
+            }
+            // Going Back past the People list transfers its local Forward
+            // entry to this visit, behind the list on the window stack.
+            if !forward
+                && people_pane == Some(false)
+                && let Some(id) = self
+                    .people
+                    .as_ref()
+                    .and_then(|view| view.read(cx).selected_person())
+            {
+                push_history(
+                    destination,
+                    HistoryEntry {
+                        route: Route::People {
+                            person: Some(id.clone()),
+                        },
+                        list: None,
+                    },
+                );
             }
             push_history(destination, current);
             let route = entry.route.clone();
@@ -8323,6 +8347,21 @@ mod tests {
         let row = visual.debug_bounds("people-row-0").unwrap().center();
         visual.simulate_click(row, gpui::Modifiers::none());
         visual.run_until_parked();
+        click(visual, "person-back", Role::Button);
+
+        // Back across sections keeps both the list and the profile in order.
+        click(visual, "history-back", Role::Button);
+        click(visual, "history-forward", Role::Button);
+        assert!(main.read_with(visual, |m, cx| {
+            m.people.as_ref().unwrap().read(cx).list_is_visible()
+        }));
+        click(visual, "history-forward", Role::Button);
+        assert_eq!(
+            state.read_with(visual, |s, _| s.route().clone()),
+            Route::People {
+                person: Some(person.id.clone()),
+            }
+        );
         click(visual, "person-back", Role::Button);
 
         // A new destination replaces the local Forward entry.

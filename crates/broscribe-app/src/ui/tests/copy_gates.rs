@@ -767,13 +767,22 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/people/editor.rs",
         &[
+            "Editor::saving_name",
             "field_label",
             "field_list",
             "external_change_notice",
             "conflict_message",
         ],
     ),
-    LocalizedScope::Items("views/people/mod.rs", &["photo_message", "forget_message"]),
+    LocalizedScope::Items(
+        "views/people/mod.rs",
+        &[
+            "contact_name",
+            "display_name",
+            "photo_message",
+            "forget_message",
+        ],
+    ),
     LocalizedScope::Items(
         "views/people/own_voice.rs",
         &[
@@ -785,7 +794,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/people/render.rs",
         &[
-            "contact_name",
             "PeopleView::contacts_import_control",
             "PeopleView::add_button",
             "PeopleView::person_row",
