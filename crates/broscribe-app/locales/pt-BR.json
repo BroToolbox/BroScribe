@@ -2176,6 +2176,7 @@
   "meeting.failure.restore_text": "Não foi possível restaurar o texto original.",
   "meeting.failure.retention": "Não foi possível verificar a retenção da gravação. Tente de novo.",
   "meeting.failure.save_text": "Não foi possível salvar a alteração na transcrição.",
+  "meeting.failure.transcript_changed": "A transcrição mudou. Recarregue a reunião.",
   "meeting.failure.search": "Não foi possível verificar o destino da busca. Tente de novo.",
   "meeting.failure.split": "Não foi possível dividir a linha.",
   "meeting.failure.title_kept": "Seu título continua no campo.",

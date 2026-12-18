@@ -602,7 +602,7 @@ impl MeetingView {
                             ops::check_speaker_fence(&before, &fence)?;
                             if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
                                 return Err(Error::InvalidInput(
-                                    "the transcript changed; reload".into(),
+                                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
                                 ));
                             }
                             let edits = ops::plan_line_text_edits(&before, &segment_ids, &draft)?;
@@ -711,7 +711,7 @@ impl MeetingView {
                             ops::check_speaker_fence(&before, &fence)?;
                             if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
                                 return Err(Error::InvalidInput(
-                                    "the transcript changed; reload".into(),
+                                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
                                 ));
                             }
                             let fps = ops::line_restore_fingerprints(&before, &segment_ids);
@@ -1070,7 +1070,7 @@ impl MeetingView {
                             ops::check_speaker_fence(&before, &fence)?;
                             if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
                                 return Err(Error::InvalidInput(
-                                    "the transcript changed; reload".into(),
+                                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
                                 ));
                             }
                             let speaker_target = match target_speaker {
@@ -2556,13 +2556,16 @@ impl MeetingView {
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(kit::glyph(
-                            kit::StatusKind::Attention.glyph_path(),
-                            cx.theme().warning,
-                        ))
                         .child(
-                            text_line(("line-live-name", decision), Role::Note, caption)
-                                .text_role(TextRole::Caption),
+                            kit::status_line_role(
+                                ("line-live-name", decision),
+                                kit::StatusKind::Attention,
+                                Role::Note,
+                                caption,
+                                cx,
+                            )
+                            .text_color(cx.theme().foreground)
+                            .debug_selector(move || format!("line-live-name-{decision}")),
                         )
                         .children(name_action)
                         .child(
