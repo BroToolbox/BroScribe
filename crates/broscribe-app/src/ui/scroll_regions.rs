@@ -66,6 +66,7 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/export.rs", "render", "export-form", Tab("integ15_export_tab_reveals_all_selected_templates")),
     ("views/generate.rs", "credit_instructions", "credit-instructions-text", TextOnly("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport", "Custom instructions")),
     ("views/generate.rs", "open_options", "generate-options-dialog-body", Tab("r13_run_options_dialog_tab_reveals_every_option")),
+    ("views/generate.rs", "popover_form", "generate-options-popover-body", Tab("run_options_form_reveals_every_tab_stop")),
     ("views/import_sheet/render.rs", "result", "import-text", TextOnly("import_page_uses_one_private_result_for_copy_all_exports_and_save", "Transcript")),
     ("views/import_sheet/render.rs", "render", "import-sheet-body", Tab("integ15_import_tab_reveals_form_controls")),
     ("views/library/render.rs", "filters_button", "library-filter-fields", Tab("r13_meetings_filter_popover_tab_reveals_every_field")),

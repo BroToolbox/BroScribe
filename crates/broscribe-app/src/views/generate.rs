@@ -108,10 +108,6 @@ use crate::views::settings::{args, reload_config};
 /// How often the elapsed time of a queued or running job is repainted.
 pub const GENERATION_TICK: Duration = Duration::from_secs(1);
 
-/// Shown under a queued or running generation.
-pub const GENERATION_HINT: &str =
-    "Long meetings can take several minutes. You can leave this meeting; you will be notified.";
-
 // ---- pure helpers (tested) ----
 
 /// The meeting's enrichment job (one per meeting, keyed by its ID).
@@ -228,11 +224,15 @@ pub fn running_text(provider: &str, model: &str, elapsed_s: i64) -> String {
 
 /// The model a run uses as shown: the requested one, else the provider's
 /// configured model, else "provider default".
-pub fn run_model_label(config: &Config, provider: &str, requested: Option<&str>) -> String {
+fn run_model_label<'a>(
+    locale: Locale,
+    config: &'a Config,
+    provider: &str,
+    requested: Option<&'a str>,
+) -> &'a str {
     requested
         .or_else(|| configured_model(config, provider))
-        .unwrap_or("provider default")
-        .to_owned()
+        .unwrap_or_else(|| i18n::t_in(locale, Key::FeedbackGenerationDefault))
 }
 
 /// LLM providers generation may use: enabled and consented.
@@ -258,34 +258,16 @@ pub struct ListedModel {
 
 impl ListedModel {
     /// The name without the last-run hint.
-    pub fn label(&self) -> String {
-        let mut label = match &self.name {
+    fn label(&self, locale: Locale) -> String {
+        let label = match &self.name {
             Some(name) if name != &self.id => format!("{name} ({})", self.id),
             _ => self.id.clone(),
         };
         if self.default {
-            label.push_str(" — provider default");
+            i18n::fmt_in(locale, Key::GenerateListedDefault, &[("model", &label)])
+        } else {
+            label
         }
-        label
-    }
-
-    /// Visible text and accessible name, with the last-run hint (unless it
-    /// only repeats the ID).
-    pub fn option_text(&self) -> (String, String) {
-        let hint = self.resolved.as_deref().filter(|r| *r != self.id);
-        last_run_text(&self.label(), hint)
-    }
-}
-
-/// `label`, plus `— <resolved> (last run)` when known; the accessible name
-/// spells the hint out.
-pub fn last_run_text(label: &str, resolved: Option<&str>) -> (String, String) {
-    match resolved {
-        Some(model) => (
-            format!("{label} — {model} (last run)"),
-            format!("{label}; the last summary generated with it used model {model}"),
-        ),
-        None => (label.to_owned(), label.to_owned()),
     }
 }
 
@@ -361,10 +343,16 @@ fn configured_model<'a>(config: &'a Config, provider: &str) -> Option<&'a str> {
 /// The first model option: the configured model, else the provider's own
 /// default for CLI providers; `None` for HTTP providers without a model
 /// (they need one chosen).
-pub fn default_option(config: &Config, provider: &ProviderRow) -> Option<String> {
+fn default_option(locale: Locale, config: &Config, provider: &ProviderRow) -> Option<String> {
     match configured_model(config, &provider.id) {
-        Some(model) => Some(format!("Configured model ({model})")),
-        None if !provider.http => Some("Provider default".to_owned()),
+        Some(model) => Some(i18n::fmt_in(
+            locale,
+            Key::SettingsProvidersModelConfiguredOption,
+            &[("model", model)],
+        )),
+        None if !provider.http => {
+            Some(i18n::t_in(locale, Key::SettingsProvidersModelDefaultOption).to_owned())
+        }
         None => None,
     }
 }
@@ -387,26 +375,43 @@ pub fn default_resolved<'a>(
     }
 }
 
-/// An option's visible text and accessible name.
-pub type OptionText = (String, String);
-
-/// The model options before "Other…": the first option (if any), then each
-/// listed model, with last-run hints.
-pub fn model_option_texts(
+/// Model IDs stay stable. The picker exposes each last-run detail as its
+/// option's accessible description as well as a second line.
+fn model_options(
+    locale: Locale,
     config: &Config,
     provider: &ProviderRow,
     list: Option<&ModelList>,
-) -> (Option<OptionText>, Vec<OptionText>) {
-    let first = default_option(config, provider).map(|label| {
-        last_run_text(
-            &label,
-            list.and_then(|l| default_resolved(config, provider, l)),
+) -> Vec<OptionItem> {
+    let last_run = |model: &str| {
+        i18n::fmt_in(
+            locale,
+            Key::SettingsProvidersLastRunModel,
+            &[("model", model)],
         )
-    });
-    let listed = list
-        .map(|l| l.models.iter().map(ListedModel::option_text).collect())
-        .unwrap_or_default();
-    (first, listed)
+    };
+    let mut options = Vec::new();
+    if let Some(label) = default_option(locale, config, provider) {
+        let detail = list
+            .and_then(|list| default_resolved(config, provider, list))
+            .map(last_run);
+        options.push(OptionItem::new("default", label).detail(detail));
+    }
+    if let Some(list) = list {
+        options.extend(list.models.iter().map(|model| {
+            let detail = model
+                .resolved
+                .as_deref()
+                .filter(|value| *value != model.id)
+                .map(last_run);
+            OptionItem::new(format!("model:{}", model.id), model.label(locale)).detail(detail)
+        }));
+    }
+    options.push(OptionItem::new(
+        "other",
+        i18n::t_in(locale, Key::SettingsProvidersModelOtherOption),
+    ));
+    options
 }
 
 /// The model the run uses.
@@ -777,13 +782,30 @@ impl GeneratePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let other = cx.new(|cx| InputState::new(window, cx).placeholder("Model name"));
-        let placeholder = match target {
-            GenerationTarget::Summary => "Keep it short and focus on budget decisions",
-            GenerationTarget::Template { .. } => "Leave out the small talk",
+        let hint = match target {
+            GenerationTarget::Summary => Key::GenerateInstructionsHint,
+            GenerationTarget::Template { .. } => Key::GenerateExtraHint,
         };
-        let instructions = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder));
+        let other = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(Key::SettingsProvidersModelNameLabel, cx))
+        });
+        let instructions =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder(i18n::t(hint, cx)));
         let subscriptions = vec![
+            cx.observe_global_in::<i18n::ActiveLocale>(window, move |this, window, cx| {
+                this.other.update(cx, |input, cx| {
+                    input.set_placeholder(
+                        i18n::t(Key::SettingsProvidersModelNameLabel, cx),
+                        window,
+                        cx,
+                    )
+                });
+                this.instructions.input.update(cx, |input, cx| {
+                    input.set_placeholder(i18n::t(hint, cx), window, cx)
+                });
+                cx.notify();
+            }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
             }),
@@ -1186,7 +1208,8 @@ impl GeneratePanel {
                 this.preselect(cx);
                 if let Some(row) = this.selected_row() {
                     if this.choice == Some(ModelChoice::Default)
-                        && default_option(this.state.read(cx).config(), row).is_none()
+                        && default_option(i18n::locale(cx), this.state.read(cx).config(), row)
+                            .is_none()
                     {
                         this.choice = None;
                     }
@@ -1284,7 +1307,8 @@ impl GeneratePanel {
         if self.provider.as_deref() != Some(id.as_str()) {
             let revision = self.model_revisions(&id, cx);
             let config = self.state.read(cx).config();
-            self.choice = default_option(config, &row).map(|_| ModelChoice::Default);
+            self.choice =
+                default_option(i18n::locale(cx), config, &row).map(|_| ModelChoice::Default);
             self.pending_choice = preferred;
             self.other_error = None;
             self.preselected_other = None;
@@ -2070,10 +2094,12 @@ impl GeneratePanel {
                     .model
                     .clone()
                     .or_else(|| self.request.as_ref().and_then(|r| r.model.clone()));
-                let label = model
-                    .as_deref()
-                    .or_else(|| configured_model(self.state.read(cx).config(), &provider))
-                    .unwrap_or_else(|| i18n::t_in(locale, Key::FeedbackGenerationDefault));
+                let label = run_model_label(
+                    locale,
+                    self.state.read(cx).config(),
+                    &provider,
+                    model.as_deref(),
+                );
                 Some((
                     running_status_text_in(locale, &self.name(&provider, cx), label),
                     false,
@@ -2142,41 +2168,34 @@ gpui::actions!(generation_options, [SubmitGeneration]);
 
 pub(crate) const OPTIONS_CONTEXT: &str = "BroScribeGenerationOptions";
 
-fn destination(row: &ProviderRow) -> String {
+fn destination(locale: Locale, row: &ProviderRow) -> String {
     let name = row.origin.as_ref().map_or_else(
         || row.name.clone(),
         |origin| format!("{} ({origin})", row.name),
     );
-    let destination = match row.location {
-        ProviderLocation::Local => format!(
-            "Runs locally via {} (Local). Transcript text, notes and instructions stay on this computer.",
-            name
-        ),
-        ProviderLocation::Cloud => format!(
-            "Sends the transcript text, your notes and instructions to {} (Cloud).",
-            name
-        ),
-        ProviderLocation::Cli => format!(
-            "Sends the transcript text, your notes and instructions to {}. That tool may use its online service.",
-            name
-        ),
-        ProviderLocation::Unknown => format!(
-            "Sends the transcript text, your notes and instructions to {}. Its location is unknown.",
-            name
-        ),
+    let key = match row.location {
+        ProviderLocation::Local => Key::GenerateSentLocal,
+        ProviderLocation::Cloud => Key::GenerateSentCloud,
+        ProviderLocation::Cli => Key::GenerateSentCli,
+        ProviderLocation::Unknown => Key::GenerateSentUnknown,
     };
+    let destination = i18n::fmt_in(locale, key, &[("provider", &name)]);
     format!(
-        "{destination} Speakers are sent as numbers. Speaker names, audio and voice data stay on this computer."
+        "{destination} {}",
+        i18n::t_in(locale, Key::GenerateSentData)
     )
 }
 
-fn provider_option(row: &ProviderRow) -> OptionItem {
-    let location = match row.location {
-        ProviderLocation::Local => "Local",
-        ProviderLocation::Cloud => "Cloud",
-        ProviderLocation::Cli => "Command-line tool",
-        ProviderLocation::Unknown => "Location unknown",
-    };
+fn provider_option(locale: Locale, row: &ProviderRow) -> OptionItem {
+    let location = i18n::t_in(
+        locale,
+        match row.location {
+            ProviderLocation::Local => Key::GenerateLocal,
+            ProviderLocation::Cloud => Key::GenerateCloud,
+            ProviderLocation::Cli => Key::StartupStageCliLocation,
+            ProviderLocation::Unknown => Key::GenerateLocationUnknown,
+        },
+    );
     let destination = row.origin.as_deref().unwrap_or(location);
     OptionItem::new(&row.id, format!("{} · {destination}", row.name))
 }
@@ -2229,6 +2248,7 @@ impl GeneratePanel {
     }
 
     fn generation_fields(&self, provider_focus: Option<ProviderFocus>, cx: &Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
         let idle = !self.phase.in_flight();
         let rows = self.providers.as_ref().and_then(|v| v.as_ref().ok());
         // The design draws Provider and Model as dropdown selects, one
@@ -2237,8 +2257,11 @@ impl GeneratePanel {
         // counted and placed through `ui::select::option_row`.
         let provider = Picker::new(
             "generate-provider",
-            "Provider",
-            rows.into_iter().flatten().map(provider_option).collect(),
+            i18n::t(Key::SettingsProvidersDefaultProviderLabel, cx),
+            rows.into_iter()
+                .flatten()
+                .map(|row| provider_option(locale, row))
+                .collect(),
             self.provider.as_deref().unwrap_or_default(),
             cx,
             |this, id, _, cx| this.choose_provider(id.to_owned(), cx),
@@ -2250,51 +2273,25 @@ impl GeneratePanel {
         // so the control has the surface's width. Beside a 6 rem label the
         // provider's name was cut ("Local notes model · Command-li…") at
         // every text size.
-        let stacked = true;
         let field = |id, label, control: gpui::AnyElement| {
             div()
                 .w_full()
                 .flex()
+                .flex_col()
                 .gap_2()
-                .when_else(stacked, |row| row.flex_col(), |row| row.items_center())
-                .child(
-                    text_line(id, Role::Label, label)
-                        .when(!stacked, |label| label.w(rems(6.)))
-                        .flex_none(),
-                )
+                .child(text_line(id, Role::Label, label).flex_none())
                 .child(div().w_full().flex_1().min_w_0().child(control))
         };
         let mut form = kit::stack().w_full().min_w_0().child(field(
             "generate-provider-label",
-            "Provider",
+            i18n::t(Key::SettingsProvidersDefaultProviderLabel, cx),
             provider.into_any_element(),
         ));
         if let Some(row) = self.selected_row() {
             form = form.child(self.destination_line(row, cx));
             let list = self.model_list(cx);
             let config = self.state.read(cx).config();
-            let mut options = Vec::new();
-            if let Some(label) = default_option(config, row) {
-                options.push(
-                    OptionItem::new("default", label).detail(
-                        list.as_ref()
-                            .and_then(|list| default_resolved(config, row, list))
-                            .map(|model| format!("last run: {model}")),
-                    ),
-                );
-            }
-            if let Some(list) = &list {
-                options.extend(list.models.iter().map(|model| {
-                    OptionItem::new(format!("model:{}", model.id), model.label()).detail(
-                        model
-                            .resolved
-                            .as_ref()
-                            .filter(|value| *value != &model.id)
-                            .map(|value| format!("last run: {value}")),
-                    )
-                }));
-            }
-            options.push(OptionItem::new("other", "Other…"));
+            let options = model_options(locale, config, row, list.as_ref());
             let selected = match &self.choice {
                 Some(ModelChoice::Default) => "default".into(),
                 Some(ModelChoice::Other) => "other".into(),
@@ -2304,7 +2301,7 @@ impl GeneratePanel {
             let listing = self.models.loading && self.models.previous.is_none();
             let model = Picker::new(
                 "generate-model",
-                "Model",
+                i18n::t(Key::SettingsProvidersDefaultModelLabel, cx),
                 options,
                 if listing { String::new() } else { selected },
                 cx,
@@ -2320,38 +2317,30 @@ impl GeneratePanel {
             .placeholder(if listing {
                 i18n::t(Key::SettingsProvidersListingModels, cx)
             } else {
-                "Choose model"
+                i18n::t(Key::GenerateChooseModel, cx)
             })
             .disabled(!idle || listing);
-            form = form.child(field(
-                "generate-model-label",
-                "Model",
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .gap_2()
-                    .when_else(
-                        self.options_dialog,
-                        |row| row.flex_col().items_start(),
-                        |row| row.items_center(),
+            // The refresh action must not take space from the model name or
+            // the list of models, which uses the field's measured width.
+            form = form
+                .child(field(
+                    "generate-model-label",
+                    i18n::t(Key::SettingsProvidersDefaultModelLabel, cx),
+                    model.into_any_element(),
+                ))
+                .child(
+                    button(
+                        "models-refresh",
+                        i18n::t(Key::PeopleSectionRefresh, cx),
+                        idle && !self.models.loading,
+                        cx,
+                        |this, _, cx| this.refresh_models(cx),
                     )
-                    .child(div().w_full().flex_1().min_w_0().child(model))
-                    .child(
-                        button(
-                            "models-refresh",
-                            "Refresh",
-                            idle && !self.models.loading,
-                            cx,
-                            |this, _, cx| this.refresh_models(cx),
-                        )
-                        .ghost()
-                        .small()
-                        .icon(gpui::component::IconName::RefreshCw)
-                        .tooltip("Get the provider’s current model list"),
-                    )
-                    .into_any_element(),
-            ));
+                    .ghost()
+                    .small()
+                    .icon(gpui::component::IconName::RefreshCw)
+                    .tooltip(i18n::t(Key::GenerateRefreshHint, cx)),
+                );
             if self.models.loading {
                 form = form.child(status_line(
                     self.live_id("models-loading"),
@@ -2386,7 +2375,7 @@ impl GeneratePanel {
             if self.choice == Some(ModelChoice::Other) {
                 form = form.child(kit::field(
                     "model-other-label",
-                    "Model name",
+                    i18n::t(Key::SettingsProvidersModelNameLabel, cx),
                     None,
                     |label| Input::new(&self.other).aria_label(label).disabled(!idle),
                     cx,
@@ -2416,9 +2405,13 @@ impl GeneratePanel {
     }
 
     fn destination_line(&self, row: &ProviderRow, cx: &App) -> gpui::Stateful<Div> {
-        text_line("generate-destination", Role::Label, destination(row))
-            .text_role(TextRole::Caption)
-            .text_color(cx.theme().muted_foreground)
+        text_line(
+            "generate-destination",
+            Role::Label,
+            destination(i18n::locale(cx), row),
+        )
+        .text_role(TextRole::Caption)
+        .text_color(cx.theme().muted_foreground)
     }
 
     fn narrow_options(&self, window: &Window) -> bool {
@@ -2457,14 +2450,17 @@ impl GeneratePanel {
                     (window.rem_size() * 25.).min(window.viewport_size().width - gpui::px(24.));
                 // BroScribe's dialogs stand on the popover ground, not the desk.
                 let dialog = dialog.bg(cx.theme().popover);
-                let content = panel
-                    .update(cx, |panel, cx| panel.options_content(window, cx))
-                    .ok();
+                let Ok((body, actions)) =
+                    panel.update(cx, |panel, cx| panel.options_content(window, cx))
+                else {
+                    return dialog;
+                };
                 let close = close.clone();
                 dialog
                     .width(width)
                     .close_button(false)
-                    .scroll_body("generate-options-dialog-body", div().children(content))
+                    .scroll_body("generate-options-dialog-body", body)
+                    .footer(actions)
                     .on_close(move |_, _, cx| {
                         close
                             .update(cx, |panel, cx| {
@@ -2502,7 +2498,7 @@ impl GeneratePanel {
     fn settings_button(&self, cx: &Context<Self>) -> Button {
         button(
             "open-ai-providers",
-            "Set up AI providers",
+            i18n::t(Key::TemplatesSetup, cx),
             true,
             cx,
             |this, _, cx| {
@@ -2513,21 +2509,22 @@ impl GeneratePanel {
         .small()
     }
 
-    fn options_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Both surfaces pin actions below the scrolling form.
+    fn options_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Div, Div) {
         self.seed_other(window, cx);
         let (title, label, replace_note, no_provider) = match (&self.target, self.has_enrichment())
         {
             (GenerationTarget::Summary, false) => (
-                "Generate summary".to_owned(),
-                "Generate",
+                i18n::t(Key::ShortcutsLabelGenerateSummary, cx).to_owned(),
+                i18n::t(Key::GenerateSubmit, cx),
                 None,
-                "Turn on an AI provider to generate a summary.",
+                i18n::t(Key::GenerateEnable, cx),
             ),
             (GenerationTarget::Summary, true) => (
-                "Regenerate summary, decisions and action items".to_owned(),
-                "Regenerate",
-                Some("Replaces the summary. Action item statuses you set are kept."),
-                "Turn on an AI provider to generate a summary.",
+                i18n::t(Key::GenerateRegenerateTitle, cx).to_owned(),
+                i18n::t(Key::GenerateRegenerate, cx),
+                Some(i18n::t(Key::GenerateReplace, cx)),
+                i18n::t(Key::GenerateEnable, cx),
             ),
             (GenerationTarget::Template { name, .. }, has_result) => {
                 let label = i18n::t(
@@ -2546,11 +2543,16 @@ impl GeneratePanel {
                 )
             }
         };
-        let mut body = kit::stack()
-            .key_context(OPTIONS_CONTEXT)
-            .on_action(cx.listener(|this, _: &SubmitGeneration, window, cx| {
-                this.submit_options(window, cx);
-            }))
+        // Both layouts put the actions outside the scrolling form. Keep
+        // the submit shortcut active when focus moves to either button.
+        let submit_region = |region: Div, cx: &Context<Self>| {
+            region.key_context(OPTIONS_CONTEXT).on_action(cx.listener(
+                |this, _: &SubmitGeneration, window, cx| {
+                    this.submit_options(window, cx);
+                },
+            ))
+        };
+        let mut body = submit_region(kit::stack(), cx)
             // In a narrow panel the options are a toolkit dialog, which
             // takes its name from this heading; as a popover, its layer
             // names it.
@@ -2595,46 +2597,45 @@ impl GeneratePanel {
         .into_iter()
         .find(|row| row.keys == "secondary-enter" && row.action.partial_eq(&SubmitGeneration))
         .and_then(|row| row.keystroke(cx));
-        body.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
-                .child(
-                    button(
-                        "generation-cancel",
-                        "Cancel",
-                        true,
-                        cx,
-                        |this, window, cx| this.close_options(window, cx),
-                    )
-                    .ghost(),
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(
+                button(
+                    "generation-cancel",
+                    i18n::t(Key::CommonCancel, cx),
+                    true,
+                    cx,
+                    |this, window, cx| this.close_options(window, cx),
                 )
-                .child(
-                    kit::primary(
-                        button("generate", label, can_submit, cx, |this, window, cx| {
-                            this.submit_options(window, cx)
-                        }),
-                        !can_submit,
-                        cx,
-                    )
-                    .when_some(self.disabled_reason(cx), |button, reason| {
-                        kit::disable_with_reason(button, true, reason, cx)
+                .ghost(),
+            )
+            .child(
+                kit::primary(
+                    button("generate", label, can_submit, cx, |this, window, cx| {
+                        this.submit_options(window, cx)
                     }),
+                    !can_submit,
+                    cx,
                 )
-                .children(hint.map(|keystroke| {
-                    use gpui::base::TestTextExt as _;
-                    let label = gpui::component::kbd::Kbd::format(&keystroke);
-                    div()
-                        .flex_none()
-                        .self_center()
-                        .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground)
-                        .test_text(label.clone())
-                        .child(label)
-                })),
-        )
+                .when_some(self.disabled_reason(cx), |button, reason| {
+                    kit::disable_with_reason(button, true, reason, cx)
+                }),
+            )
+            .children(hint.map(|keystroke| {
+                use gpui::base::TestTextExt as _;
+                let label = gpui::component::kbd::Kbd::format(&keystroke);
+                div()
+                    .flex_none()
+                    .self_center()
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+                    .test_text(label.clone())
+                    .child(label)
+            }));
+        (body, submit_region(actions.flex_none(), cx))
     }
 
     fn provider_status(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
@@ -2743,7 +2744,14 @@ impl GeneratePanel {
             }))
             .content(kit::layered(
                 "generate-options-layer",
-                "Summary options",
+                i18n::t(
+                    if self.target == GenerationTarget::Summary {
+                        Key::GenerateSummaryOptions
+                    } else {
+                        Key::GenerateTemplateOptions
+                    },
+                    cx,
+                ),
                 move |popover, window, cx| {
                     entity
                         .update(cx, |this, cx| {
@@ -2759,12 +2767,28 @@ impl GeneratePanel {
                                     },
                                 ));
                             }
-                            this.options_content(window, cx)
+                            this.popover_form(window, cx)
                         })
                         .unwrap_or_else(|_| div())
                 },
             ))
             .into_any_element()
+    }
+
+    fn popover_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (body, actions) = self.options_content(window, cx);
+        // Reserve the popover padding, border and viewport margins.
+        let height = window.viewport_size().height - window.rem_size() * 2. - gpui::px(18.);
+        kit::stack()
+            .w_full()
+            .max_h(height.max(gpui::px(0.)))
+            .child(
+                kit::scroll_y("generate-options-popover-body")
+                    .min_h_0()
+                    .w_full()
+                    .child(body.w_full()),
+            )
+            .child(actions)
     }
 
     fn render_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -2797,20 +2821,24 @@ impl GeneratePanel {
             .children(self.restore_control(cx))
             .when(has_result, |row| {
                 row.child(
-                    button("overview-copy", "Copy", true, cx, |_, _, cx| {
-                        cx.emit(GenerateEvent::CopySummary)
-                    })
+                    button(
+                        "overview-copy",
+                        i18n::t(Key::MenuEditCopy, cx),
+                        true,
+                        cx,
+                        |_, _, cx| cx.emit(GenerateEvent::CopySummary),
+                    )
                     .ghost()
                     .small()
                     .icon(gpui::component::IconName::Copy)
-                    .accessibility_label("Copy the summary, decisions and action items"),
+                    .accessibility_label(i18n::t(Key::GenerateCopySummary, cx)),
                 )
             })
             .when(self.copied, |row| {
                 row.child(status_line(
                     "overview-copied",
                     StatusKind::Done,
-                    "Copied.",
+                    i18n::t(Key::TemplatesCopied, cx),
                     cx,
                 ))
             });
@@ -2821,23 +2849,53 @@ impl GeneratePanel {
                     text_line(
                         "summary-provider-needed",
                         Role::Status,
-                        "To regenerate, turn on an AI provider.",
+                        i18n::t(Key::GenerateEnableAgain, cx),
                     )
+                    .min_w_0()
+                    .max_w_full()
+                    .whitespace_normal()
                     .text_role(TextRole::Caption),
                 )
                 .child(self.settings_button(cx).link());
         } else {
             header = header.child(self.options_trigger(trigger, enabled, window, cx));
         }
-        let mut panel = kit::stack().min_w_0().w_full().child(header);
+        // Let long notices wrap to the card, including those inside a row
+        // of actions. A start-aligned stack measures them at natural width.
+        let mut panel = kit::stack()
+            .items_stretch()
+            .min_w_0()
+            .w_full()
+            .child(header);
         if has_result && self.stale {
-            panel = panel.child(div().flex().items_center().flex_wrap().gap_2()
-                .child(status_line("summary-stale", StatusKind::Attention,
-                    "Out of date: the transcript or its names changed after this summary was written.", cx))
-                .when(enabled, |row| row.child(
-                    button("stale-regenerate", "Regenerate…", true, cx, |this, window, cx| {
-                        this.open_options(OptionsAnchor::Stale, window, cx);
-                    }).link().small())));
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(status_line(
+                        "summary-stale",
+                        StatusKind::Attention,
+                        i18n::t(Key::GenerateStale, cx),
+                        cx,
+                    ))
+                    .when(enabled, |row| {
+                        row.child(
+                            button(
+                                "stale-regenerate",
+                                i18n::t(Key::MeetingAboutRegenerate, cx),
+                                true,
+                                cx,
+                                |this, window, cx| {
+                                    this.open_options(OptionsAnchor::Stale, window, cx);
+                                },
+                            )
+                            .link()
+                            .small(),
+                        )
+                    }),
+            );
         }
         if let Some(line) = self.render_status(cx) {
             panel = panel.child(line);
@@ -2849,13 +2907,23 @@ impl GeneratePanel {
             return panel;
         }
         if no_providers {
-            panel = panel.child(kit::empty_state("summary-no-provider-title", "Summaries need an AI provider",
-                text_line("providers-none", Role::Status, "Turn on an AI provider to write a summary, the decisions and the action items from your transcripts. Providers are off until you turn one on, and nothing is sent until you choose Generate summary."),
-                false, None, Some(self.settings_button(cx)), cx));
+            panel = panel.child(kit::empty_state(
+                "summary-no-provider-title",
+                i18n::t(Key::GenerateNeedsProvider, cx),
+                text_line(
+                    "providers-none",
+                    Role::Status,
+                    i18n::t(Key::GenerateProvidersOff, cx),
+                ),
+                false,
+                None,
+                Some(self.settings_button(cx)),
+                cx,
+            ));
         } else if let Some(row) = self.selected_row() {
             let mut primary = button(
                 "generate-summary",
-                "Generate summary",
+                i18n::t(Key::ShortcutsLabelGenerateSummary, cx),
                 self.can_generate(),
                 cx,
                 |this, window, cx| this.generate(window, cx),
@@ -2869,10 +2937,21 @@ impl GeneratePanel {
                     cx,
                 ));
             }
-            panel = panel.child(kit::empty_state("summary-empty", "No summary yet",
-                text_line("summary-empty-description", Role::Label,
-                    format!("{} can write a summary, the decisions and the action items from this transcript.", row.name)),
-                false, Some(primary), None, cx)).child(self.destination_line(row, cx));
+            panel = panel
+                .child(kit::empty_state(
+                    "summary-empty",
+                    i18n::t(Key::GenerateEmpty, cx),
+                    text_line(
+                        "summary-empty-description",
+                        Role::Label,
+                        i18n::fmt(Key::GenerateReady, &[("provider", &row.name)], cx),
+                    ),
+                    false,
+                    Some(primary),
+                    None,
+                    cx,
+                ))
+                .child(self.destination_line(row, cx));
         }
         panel
     }
@@ -3093,7 +3172,7 @@ impl GeneratePanel {
         let locale = i18n::locale(cx);
         let Some((mut text, error)) = self.status(cx) else {
             return self.edit_error.as_ref().map(|error| {
-                div().child(status_line(
+                div().w_full().child(status_line(
                     self.live_id("edit-error"),
                     StatusKind::Failed,
                     error.user_text_in(locale),
@@ -3115,6 +3194,8 @@ impl GeneratePanel {
         let theme = cx.theme();
         Some(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -3250,15 +3331,19 @@ impl GeneratePanel {
     /// (template).
     fn render_instructions(&self, idle: bool, cx: &Context<Self>) -> Option<Div> {
         let summary = self.target == GenerationTarget::Summary;
-        let title = if summary {
-            "Instructions"
-        } else {
-            "Extra instructions"
-        };
+        let locale = i18n::locale(cx);
+        let title = i18n::t_in(
+            locale,
+            if summary {
+                Key::SettingsTemplatesEditorBodyLabel
+            } else {
+                Key::GenerateExtra
+            },
+        );
         // A collapsed draft still applies. Keep that fact in the disclosure's title.
         let pending = !self.instructions.open && self.instructions_override(cx).is_some();
         let label = if pending {
-            format!("{title} · changed for this run")
+            i18n::fmt_in(locale, Key::GenerateChanged, &[("title", title)])
         } else {
             title.to_owned()
         };
@@ -3275,9 +3360,9 @@ impl GeneratePanel {
             return Some(el);
         }
         let help = if summary {
-            "What the summary should focus on. Changes apply to this run. Save as default keeps them for every summary. The summary keeps its structure."
+            i18n::t(Key::GenerateHelp, cx)
         } else {
-            "Added to the template's instructions for this run only."
+            i18n::t(Key::GenerateExtraHelp, cx)
         };
         el = el.child(crate::ui::kit::field(
             "instructions-label",
@@ -3305,35 +3390,50 @@ impl GeneratePanel {
                 text_line(
                     "instructions-count",
                     role,
-                    format!("{length} of 4,000 characters"),
+                    i18n::fmt_in(
+                        locale,
+                        Key::GenerateCharacters,
+                        &[
+                            ("n", &crate::ui::format::integer_in(locale, length)),
+                            (
+                                "limit",
+                                &crate::ui::format::integer_in(locale, INSTRUCTIONS_MAX_CHARS),
+                            ),
+                        ],
+                    ),
                 )
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground),
             )
             .child(
                 div().flex().flex_wrap().gap_2().children(
-                    ["Keep it short", "Focus on decisions", "List open questions"]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, example)| {
-                            button(
-                                ("instructions-example", ix),
-                                example,
-                                idle,
-                                cx,
-                                move |this, window, cx| {
-                                    this.add_instruction_example(example, window, cx)
-                                },
-                            )
-                            .ghost()
-                            .small()
-                        }),
+                    [
+                        Key::GenerateBrief,
+                        Key::GenerateDecisions,
+                        Key::GenerateQuestions,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, key)| {
+                        let example = i18n::t_in(locale, key);
+                        button(
+                            ("instructions-example", ix),
+                            example,
+                            idle,
+                            cx,
+                            move |this, window, cx| {
+                                this.add_instruction_example(example, window, cx)
+                            },
+                        )
+                        .ghost()
+                        .small()
+                    }),
                 ),
             );
         if summary {
             el = el.child(button(
                 "instructions-save",
-                "Save as default",
+                i18n::t(Key::GenerateSaveDefault, cx),
                 idle && !self.instructions.saving && length <= INSTRUCTIONS_MAX_CHARS,
                 cx,
                 |this, _, cx| this.save_instructions_default(cx),
@@ -3489,11 +3589,11 @@ mod tests {
 
         let mut config = Config::default();
         assert_eq!(
-            default_option(&config, &usable[0]).as_deref(),
+            default_option(Locale::EnUs, &config, &usable[0]).as_deref(),
             Some("Provider default")
         );
         // HTTP providers need a model: no default without a configured one.
-        assert_eq!(default_option(&config, &usable[1]), None);
+        assert_eq!(default_option(Locale::EnUs, &config, &usable[1]), None);
         let before = model_cache_key("ready", &config);
         config.providers.insert(
             "ready".into(),
@@ -3503,7 +3603,7 @@ mod tests {
             },
         );
         assert_eq!(
-            default_option(&config, &usable[0]).as_deref(),
+            default_option(Locale::EnUs, &config, &usable[0]).as_deref(),
             Some("Configured model (configured-x)")
         );
         assert_ne!(model_cache_key("ready", &config), before);
@@ -3518,7 +3618,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(list.source, "cli");
-        let labels: Vec<String> = list.models.iter().map(ListedModel::label).collect();
+        let labels: Vec<String> = list.models.iter().map(|m| m.label(Locale::EnUs)).collect();
         assert_eq!(labels, ["Alpha One (alpha-1) — provider default", "beta-2"]);
         assert!(parse_model_list(&json!({"provider": "ready"})).is_err());
 
@@ -3588,8 +3688,14 @@ mod tests {
             "Generating with Synthetic Agent · alpha-1 · 1:23"
         );
         let mut config = Config::default();
-        assert_eq!(run_model_label(&config, "ready", None), "provider default");
-        assert_eq!(run_model_label(&config, "ready", Some("beta-2")), "beta-2");
+        assert_eq!(
+            run_model_label(Locale::EnUs, &config, "ready", None),
+            "provider default"
+        );
+        assert_eq!(
+            run_model_label(Locale::EnUs, &config, "ready", Some("beta-2")),
+            "beta-2"
+        );
         config.providers.insert(
             "ready".into(),
             ProviderConfig {
@@ -3597,7 +3703,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(run_model_label(&config, "ready", None), "configured-x");
+        assert_eq!(
+            run_model_label(Locale::EnUs, &config, "ready", None),
+            "configured-x"
+        );
 
         // Instructions never reach argv.
         let (set, stdin) = save_instructions_command("Focus on the synthetic budget.");
@@ -3633,27 +3742,33 @@ mod tests {
 
         let ready = row("ready", "llm", true, true, false);
         let mut config = Config::default();
-        let (first, listed) = model_option_texts(&config, &ready, Some(&list));
-        let (text, aria) = first.unwrap();
-        assert_eq!(text, "Provider default — synthetic-medium-3 (last run)");
-        assert!(aria.contains("used model synthetic-medium-3"), "{aria}");
-        let texts: Vec<&str> = listed.iter().map(|(t, _)| t.as_str()).collect();
-        // A hint that only repeats the ID is not shown.
-        assert_eq!(
-            texts,
-            [
-                "large — synthetic-large-2 (last run)",
-                "small",
-                "exact-1",
-                "blank"
-            ]
-        );
-        assert_eq!(
-            listed[0].1,
-            "large; the last summary generated with it used model synthetic-large-2"
-        );
-        assert_eq!(listed[1].1, "small");
-
+        for (locale, hint) in [
+            (Locale::EnUs, "Last run: "),
+            (Locale::PtBr, "Última execução: "),
+            (Locale::FrFr, "Dernière exécution : "),
+        ] {
+            let options = model_options(locale, &config, &ready, Some(&list));
+            assert!(
+                options
+                    == [
+                        OptionItem::new(
+                            "default",
+                            i18n::t_in(locale, Key::SettingsProvidersModelDefaultOption)
+                        )
+                        .detail(Some(format!("{hint}synthetic-medium-3"))),
+                        OptionItem::new("model:large", "large")
+                            .detail(Some(format!("{hint}synthetic-large-2"))),
+                        OptionItem::new("model:small", "small"),
+                        // A hint that only repeats the ID is not shown.
+                        OptionItem::new("model:exact-1", "exact-1"),
+                        OptionItem::new("model:blank", "blank"),
+                        OptionItem::new(
+                            "other",
+                            i18n::t_in(locale, Key::SettingsProvidersModelOtherOption)
+                        ),
+                    ]
+            );
+        }
         // A configured model takes its listed entry's hint, not the default's.
         config.providers.insert(
             "ready".into(),
@@ -3662,18 +3777,19 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (first, _) = model_option_texts(&config, &ready, Some(&list));
-        assert_eq!(
-            first.unwrap().0,
-            "Configured model (large) — synthetic-large-2 (last run)"
+        let first =
+            |config: &Config, list| model_options(Locale::EnUs, config, &ready, list).remove(0);
+        assert!(
+            first(&config, Some(&list))
+                == OptionItem::new("default", "Configured model (large)")
+                    .detail(Some("Last run: synthetic-large-2".into()))
         );
         config.providers.get_mut("ready").unwrap().model = Some("unlisted".into());
-        let (first, _) = model_option_texts(&config, &ready, Some(&list));
-        assert_eq!(first.unwrap().0, "Configured model (unlisted)");
-        // Nothing listed yet: no hint.
-        let (first, listed) = model_option_texts(&Config::default(), &ready, None);
-        assert_eq!(first.unwrap().0, "Provider default");
-        assert!(listed.is_empty());
+        assert!(
+            first(&config, Some(&list))
+                == OptionItem::new("default", "Configured model (unlisted)")
+        );
+        assert!(first(&Config::default(), None) == OptionItem::new("default", "Provider default"));
     }
 
     /// In-process fake `broscribe` for generate tests: logs argv to `args.log`;
@@ -4289,8 +4405,12 @@ mod tests {
             let list = p.model_list(cx).unwrap();
             let row = p.row("agent-a").unwrap().clone();
             let config = p.state.read(cx).config().clone();
-            let (_, listed) = model_option_texts(&config, &row, Some(&list));
-            assert_eq!(listed[0].0, "alpha-1 — alpha-1-2026 (last run)");
+            let options = model_options(i18n::locale(cx), &config, &row, Some(&list));
+            assert!(options.iter().any(|option| {
+                *option
+                    == OptionItem::new("model:alpha-1", "alpha-1")
+                        .detail(Some("Last run: alpha-1-2026".into()))
+            }));
         });
         draw(&f, cx);
         // The summary names the provider and the reported model.
@@ -4532,6 +4652,30 @@ mod tests {
             (Role::Status, "To regenerate, turn on an AI provider.")
         );
 
+        f.panel.update(cx, |p, cx| p.summary_copied(cx));
+        for (locale, prompt) in [
+            (
+                Locale::PtBr,
+                "Para gerar novamente, ative um provedor de IA.",
+            ),
+            (
+                Locale::FrFr,
+                "Pour générer un nouveau résumé, activez un fournisseur d’IA.",
+            ),
+            (Locale::EnUs, "To regenerate, turn on an AI provider."),
+        ] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            let shown = render(cx);
+            assert_eq!(
+                node(&shown, "summary-provider-needed"),
+                (Role::Status, prompt)
+            );
+            assert_eq!(
+                node(&shown, "overview-copied").1,
+                i18n::t_in(locale, Key::TemplatesCopied)
+            );
+        }
+
         f.panel.update(cx, |p, cx| p.load_providers(cx));
         cx.run_until_parked();
         f.panel.update(cx, |p, _| p.provider = None);
@@ -4619,6 +4763,24 @@ mod tests {
                 .iter()
                 .any(|node| node.role() == Some(Role::RadioButton))
         );
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw(&mut visual);
+            let nodes = snapshots(&mut visual);
+            assert!(nodes.iter().any(|node| {
+                node.label()
+                    == Some(i18n::t_in(
+                        locale,
+                        Key::SettingsProvidersDefaultProviderLabel,
+                    ))
+                    && node.focused() == Some(true)
+            }));
+            assert!(nodes.iter().any(|node| {
+                node.label() == Some(i18n::t_in(locale, Key::SettingsProvidersDefaultModelLabel))
+                    && node.value()
+                        == Some(i18n::t_in(locale, Key::SettingsProvidersModelDefaultOption))
+            }));
+        }
         visual.simulate_keystrokes("escape");
         draw(&mut visual);
         assert!(f.panel.read_with(&visual, |p, _| p.options.is_none()));
@@ -4656,23 +4818,28 @@ mod tests {
         });
         crate::ui::kit::dialog_gate::click(visual, "regenerate", Role::Button);
         assert!(panel.read_with(visual, |panel, _| panel.options_dialog));
-        visual.update(|window, cx| {
-            let primary = crate::ui::kit::painted_primary_actions(window, cx);
-            let keys = if broscribe_platform_native::NativePlatform::host_platform()
-                == broscribe_platform::HostPlatform::MacOs
-            {
-                "cmd-enter"
-            } else {
-                "ctrl-enter"
-            };
-            let keys = gpui::component::kbd::Kbd::format(&gpui::Keystroke::parse(keys).unwrap());
-            assert!(primary.iter().any(|id| id == "generate"));
-            assert!(
-                gpui::base::test_support::texts(window)
-                    .iter()
-                    .any(|text| text.text() == keys)
-            );
-        });
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            crate::ui::kit::dialog_gate::draw(visual);
+            visual.update(|window, cx| {
+                let primary = crate::ui::kit::painted_primary_actions(window, cx);
+                let keys = if broscribe_platform_native::NativePlatform::host_platform()
+                    == broscribe_platform::HostPlatform::MacOs
+                {
+                    "cmd-enter"
+                } else {
+                    "ctrl-enter"
+                };
+                let keys =
+                    gpui::component::kbd::Kbd::format(&gpui::Keystroke::parse(keys).unwrap());
+                assert!(primary.iter().any(|id| id == "generate"));
+                assert!(
+                    gpui::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| text.text() == keys)
+                );
+            });
+        }
         crate::ui::kit::assert_tab_region_at_both_sizes(
             visual,
             "Run options",
@@ -4684,9 +4851,9 @@ mod tests {
     /// Round 14, part 4 (K4): in a wide window the run options open as a
     /// popover, where the provider's field sat beside a 6 rem label and its
     /// name was cut. Labels sit above their fields there too: the provider
-    /// field takes the popover's width, at both sizes.
+    /// and model fields take the popover's width at both sizes.
     #[gpui::test]
-    fn run_options_popover_gives_the_provider_its_width(cx: &mut TestAppContext) {
+    fn run_options_popover_fits_both_pickers_and_keeps_submit_visible(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::{click, draw};
         let f = open(cx);
         let (panel, visual) = crate::ui::kit::root_window(cx, 1440., 900., |window, cx| {
@@ -4711,27 +4878,94 @@ mod tests {
             draw(visual);
             assert!(panel.read_with(visual, |panel, _| panel.options.is_some()));
             assert!(!panel.read_with(visual, |panel, _| panel.options_dialog));
-            let (field, rem) = visual.update(|window, _| {
-                let field = gpui::base::test_support::snapshots(window)
+            visual.update(|window, _| {
+                let nodes = gpui::base::test_support::snapshots(window);
+                // The popover is 25 rem wide with 1 rem of padding each side.
+                for label in ["Provider", "Model"] {
+                    let field = nodes
+                        .iter()
+                        .find(|node| {
+                            node.label() == Some(label) && node.role() == Some(Role::ComboBox)
+                        })
+                        .expect("generation picker")
+                        .bounds();
+                    assert!(
+                        field.size.width >= window.rem_size() * 22.,
+                        "{size:?}: {label} is only {:?} wide",
+                        field.size.width
+                    );
+                }
+            });
+            // The translated destination and expanded instructions can
+            // outgrow even a wide window. Keep the submit action reachable.
+            click(visual, "instructions-toggle", Role::Button);
+            visual.update(|window, _| {
+                let submit = gpui::base::test_support::snapshots(window)
                     .into_iter()
                     .find(|node| {
-                        node.label() == Some("Provider")
-                            && node.role() == Some(gpui::Role::ComboBox)
+                        node.role() == Some(Role::Button)
+                            && node
+                                .path()
+                                .last()
+                                .is_some_and(|id| id.to_string() == "generate")
                     })
-                    .expect("the provider field is drawn")
+                    .expect("generate action")
                     .bounds();
-                (field, window.rem_size())
+                assert!(
+                    submit.bottom() <= window.viewport_size().height,
+                    "{size:?}: submit action ends at {:?}",
+                    submit.bottom()
+                );
             });
-            // The popover is 25 rem wide with 1 rem of padding each side.
-            assert!(
-                field.size.width >= rem * 22.,
-                "{size:?}: the provider field is {:?} wide ({:?} rem)",
-                field.size.width,
-                field.size.width / rem
-            );
+            assert!(crate::ui::kit::tab_to(visual, "Save as default"));
+            panel.update(visual, |p, _| p.instructions.open = false);
             visual.simulate_keystrokes("escape");
             draw(visual);
         }
+    }
+
+    // The nonmodal popover closes on focus out. Mount the same form by
+    // itself so the harness can leave and re-enter it for both Tab cycles.
+    #[gpui::test]
+    fn run_options_form_reveals_every_tab_stop(cx: &mut TestAppContext) {
+        struct Form(Entity<GeneratePanel>);
+        impl Render for Form {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(rems(25.)).p_4().child(
+                    self.0
+                        .update(cx, |panel, cx| panel.popover_form(window, cx)),
+                )
+            }
+        }
+        let f = open(cx);
+        let (_, visual) = crate::ui::kit::root_window(cx, 1440., 720., |window, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = GeneratePanel::new(
+                    f.app.clone(),
+                    f.s.meeting.clone(),
+                    GenerationTarget::Summary,
+                    window,
+                    cx,
+                );
+                panel.ensure_loaded(cx);
+                panel.toggle_instructions(window, cx);
+                panel
+            });
+            cx.new(|_| Form(panel))
+        });
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Expanded run options",
+            "generate-options-popover-body",
+            &[
+                "Provider",
+                "Model",
+                "Instructions",
+                "Save as default",
+                "Cancel",
+                "Generate",
+            ],
+        );
     }
 
     #[gpui::test]
@@ -4798,6 +5032,19 @@ mod tests {
                 });
             });
         });
+        for (locale, title) in [(Locale::PtBr, "Instruções"), (Locale::FrFr, "Instructions")] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw(&mut visual);
+            assert!(
+                snapshots(&mut visual)
+                    .iter()
+                    .any(|node| { node.label() == Some(title) && node.focused() == Some(true) })
+            );
+            assert_eq!(
+                panel.read_with(&visual, |p, cx| p.instructions_override(cx)),
+                Some("Synthetic one".into())
+            );
+        }
         visual.simulate_keystrokes("enter");
         assert!(enrich_calls(f.dir.path()).is_empty());
         let value = panel.read_with(&visual, |panel, cx| {
@@ -4913,25 +5160,40 @@ mod tests {
             {"id":"unknown","name":"Synthetic Unknown"}
         ]));
         for (row, (label, caption)) in rows.iter().zip([
-            ("Synthetic Local · Local", "Transcript text, notes and instructions stay on this computer."),
-            ("Synthetic Cloud · Cloud", "Sends the transcript text, your notes and instructions to Synthetic Cloud (Cloud)."),
-            ("Synthetic CLI · Command-line tool", "That tool may use its online service."),
-            ("Synthetic Unknown · Location unknown", "Its location is unknown."),
+            (
+                "Synthetic Local · Local",
+                "Synthetic Local runs on this computer.",
+            ),
+            (
+                "Synthetic Cloud · Cloud",
+                "Synthetic Cloud runs in the cloud.",
+            ),
+            (
+                "Synthetic CLI · Command-line tool",
+                "Synthetic CLI may use its online service.",
+            ),
+            (
+                "Synthetic Unknown · Location unknown",
+                "The location of Synthetic Unknown is unknown.",
+            ),
         ]) {
             use gpui::component::searchable_list::SearchableListItem as _;
-            assert_eq!(provider_option(row).title(), label);
-            let text = fixture.window.update(cx, |_, window, cx| {
-                fixture.panel.update(cx, |panel, cx| {
-                    panel.provider = Some(row.id.clone());
-                    panel.providers = Some(Ok(vec![row.clone()]));
-                    let (_, shown) = while_building(|| panel.options_content(window, cx));
-                    let (role, caption) = node(&shown, "generate-destination");
-                    assert_eq!(role, Role::Label);
-                    caption.to_owned()
+            assert_eq!(provider_option(Locale::EnUs, row).title(), label);
+            let text = fixture
+                .window
+                .update(cx, |_, window, cx| {
+                    fixture.panel.update(cx, |panel, cx| {
+                        panel.provider = Some(row.id.clone());
+                        panel.providers = Some(Ok(vec![row.clone()]));
+                        let (_, shown) = while_building(|| panel.options_content(window, cx));
+                        let (role, caption) = node(&shown, "generate-destination");
+                        assert_eq!(role, Role::Label);
+                        caption.to_owned()
+                    })
                 })
-            }).unwrap();
+                .unwrap();
             assert!(text.contains(caption), "{text}");
-            assert!(text.ends_with("Speakers are sent as numbers. Speaker names, audio and voice data stay on this computer."));
+            assert!(text.ends_with("It receives the transcript, timestamped notes, bookmarks, template text and applicable instructions. Speaker labels use numbers instead of names. Audio and voice data stay on this computer."));
         }
     }
 

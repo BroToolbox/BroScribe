@@ -1007,13 +1007,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "MeetingDeletion::words_in",
         ],
     ),
-    LocalizedScope::Items(
-        "views/generate.rs",
-        &[
-            "GeneratePanel::restore_control",
-            "GeneratePanel::cancel_control",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/generate.rs"),
     LocalizedScope::Items(
         "views/meeting/mod.rs",
         &[
@@ -1164,16 +1158,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::WholeFile("views/template_catalog.rs"),
-    LocalizedScope::Items(
-        "views/meeting/templates.rs",
-        &[
-            "TemplatesTab::render",
-            "TemplatesTab::render_result_actions",
-            "template_credit",
-            "Inline::spoken_in",
-            "result_number",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/meeting/templates.rs"),
     LocalizedScope::Items(
         "views/library/mod.rs",
         &["search_speaker_in", "search_failure_in", "summary_in"],
@@ -2092,6 +2077,8 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     for (path, label) in [
         (providers, "test"),
         (templates, "delete"),
+        (generate, "other"),
+        ("views/meeting/templates.rs", "template"),
         ("views/meeting/recording_actions.rs", "keep"),
         ("views/meeting/header.rs", "reprocess"),
         ("views/meeting/header.rs", "participant"),
@@ -2306,6 +2293,32 @@ impl<'a> HardcodedUiVisitor<'a> {
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
+            // Exact CLI, key binding, option and panel identifiers only.
+            "views/generate.rs" => {
+                generation_protocol_literal(value)
+                    || (kind == "hardcoded format template"
+                        && matches!(
+                            value,
+                            "model: " | "generate-summary- " | "generate-template- - "
+                        ))
+            }
+            // Document, link, list and table selectors from the Markdown renderer.
+            "views/meeting/templates.rs" => {
+                value == "template"
+                    || (kind == "hardcoded format template"
+                        && matches!(
+                            value,
+                            " -a- - "
+                                | " -li- - "
+                                | " -li-text- - "
+                                | " -li- - - "
+                                | " -tr- - "
+                                | " -th- - "
+                                | " -th-text- - "
+                                | " -td- - - "
+                                | " -td-text- - - "
+                        ))
+            }
             "views/meeting/recording_actions.rs" => recording_protocol_literal(value),
             // These fixed selectors identify controls in the meeting pane.
             "views/meeting/about.rs" => matches!(
@@ -2865,6 +2878,14 @@ fn control_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
+#[rustfmt::skip]
+fn generation_protocol_literal(value: &str) -> bool {
+    matches!(value, "--instructions-stdin" | "llm" | "none" | "consent_required"
+        | "BroScribeGenerationOptions" | "secondary-enter" | "default" | "other" | "model:"
+        | "providers-retry" | "generate-options" | "generate-options-layer" | "summary-no-provider-title"
+        | "summary-empty" | "credit-instructions-popover" | "credit-instructions-layer" | "credit-instructions-run")
+}
+
 // Deletion preview and retry wire values, CLI arguments and stable control IDs.
 #[rustfmt::skip]
 fn recording_protocol_literal(value: &str) -> bool {
@@ -3361,6 +3382,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         })) = call.args.first()
             && match self.path {
                 "views/meeting/recording_actions.rs" => recording_protocol_literal(&text.value()),
+                "views/generate.rs" => generation_protocol_literal(&text.value()),
+                "views/meeting/templates.rs" => text.value() == "template",
                 "views/meeting/header.rs" => text.value() == "reprocess",
                 "views/settings/providers.rs" | "views/settings/templates.rs" => {
                     settings_protocol_literal(self.path, &text.value(), "hardcoded UI string")
