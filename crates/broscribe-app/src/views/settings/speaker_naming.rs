@@ -4,18 +4,17 @@ use gpui::component::ActiveTheme as _;
 use gpui::component::input::{InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Styled as _, Subscription, Window, div, rems,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Styled as _, Subscription, Window, div, rems,
 };
 
 use super::{
-    ChoiceGroup, SettingsView, args, core_user_text_in, error_line, failure_text, kit, muted,
-    reload_config,
-    speaker_grouping::{parse_threshold, percent},
+    ChoiceGroup, SettingsView, args, core_user_text_in, error_line, kit, muted, reload_config,
+    speaker_grouping::{is_unedited_value, parse_percent, percent, percent_in},
 };
 use crate::i18n::{self, Key};
 use crate::jobs::ChildKind;
-use crate::ui::format::threshold_percent;
+use crate::ui::format::threshold_percent_in;
 
 const CONTROL: &str = "speaker-naming";
 
@@ -29,19 +28,18 @@ pub(super) struct SpeakerNamingEditor {
     lead: Entity<InputState>,
 }
 
-fn parse_percent(input: &str, label: &str) -> Result<Option<f32>, String> {
-    parse_threshold(input).map_err(|()| format!("Enter a percentage from 0 to 100 for {label}."))
-}
-
 impl SpeakerNamingEditor {
     pub(super) fn new(config: &Config, window: &mut Window, cx: &mut App) -> Self {
         let model = config.profile.speaker_embedding.clone();
         let saved = config.speaker_naming(&model);
-        let automatic =
-            cx.new(|cx| InputState::new(window, cx).default_value(percent(saved.auto_name)));
-        let suggest =
-            cx.new(|cx| InputState::new(window, cx).default_value(percent(saved.suggest)));
-        let lead = cx.new(|cx| InputState::new(window, cx).default_value(percent(saved.margin)));
+        let locale = i18n::locale(cx);
+        let automatic = cx.new(|cx| {
+            InputState::new(window, cx).default_value(percent_in(locale, saved.auto_name))
+        });
+        let suggest = cx
+            .new(|cx| InputState::new(window, cx).default_value(percent_in(locale, saved.suggest)));
+        let lead = cx
+            .new(|cx| InputState::new(window, cx).default_value(percent_in(locale, saved.margin)));
         Self {
             model,
             saved,
@@ -84,22 +82,56 @@ impl SpeakerNamingEditor {
 
     fn reset(&mut self, window: &mut Window, cx: &mut App) {
         self.custom_open = self.saved.preset == SpeakerNamingPreset::Custom;
-        for (field, score) in [
+        let locale = i18n::locale(cx);
+        for (field, score) in self.fields() {
+            field.update(cx, |input, cx| {
+                input.set_value(percent_in(locale, score), window, cx)
+            });
+        }
+    }
+
+    fn fields(&self) -> [(&Entity<InputState>, Option<f32>); 3] {
+        [
             (&self.automatic, self.saved.auto_name),
             (&self.suggest, self.saved.suggest),
             (&self.lead, self.saved.margin),
-        ] {
-            field.update(cx, |input, cx| input.set_value(percent(score), window, cx));
+        ]
+    }
+
+    pub(super) fn refresh_locale(&self, window: &mut Window, cx: &mut App) {
+        let locale = i18n::locale(cx);
+        for (field, score) in self.fields() {
+            let current = field.read(cx).value();
+            let localized = percent_in(locale, score);
+            if current.as_ref() != localized.as_str()
+                && is_unedited_value(&current, score)
+                && !field.focus_handle(cx).is_focused(window)
+            {
+                field.update(cx, |input, cx| input.set_value(localized, window, cx));
+            }
         }
     }
 
     fn custom(&self, cx: &App) -> Result<SpeakerNaming, String> {
-        SpeakerNaming::custom(
-            parse_percent(&self.automatic.read(cx).value(), "Name automatically at")?,
-            parse_percent(&self.suggest.read(cx).value(), "Suggest at")?,
-            parse_percent(&self.lead.read(cx).value(), "Minimum lead")?,
-        )
-        .map_err(|err| core_user_text_in(i18n::locale(cx), &err))
+        let locale = i18n::locale(cx);
+        let automatic = parse_percent(
+            locale,
+            &self.automatic.read(cx).value(),
+            Key::SettingsNamingAuto,
+        )?;
+        let suggest = parse_percent(
+            locale,
+            &self.suggest.read(cx).value(),
+            Key::SettingsNamingSuggest,
+        )?;
+        let lead = parse_percent(locale, &self.lead.read(cx).value(), Key::SettingsNamingLead)?;
+        if let (Some(auto), Some(floor)) = (automatic, suggest)
+            && floor > auto
+        {
+            return Err(i18n::t_in(locale, Key::SettingsNamingOrderError).to_owned());
+        }
+        SpeakerNaming::custom(automatic, suggest, lead)
+            .map_err(|err| core_user_text_in(locale, &err))
     }
 }
 
@@ -144,15 +176,10 @@ impl SettingsView {
                 }) {
                     view.state.update(cx, crate::state::AppState::kick_jobs);
                 }
-                view.finish_save(
+                view.finish_command_save(
                     CONTROL,
-                    result.map(|_| ()).map_err(|err| {
-                        failure_text(
-                            i18n::t(Key::FeedbackSettingsSpeakerNaming, cx),
-                            &err.user_text_in(i18n::locale(cx)),
-                            "",
-                        )
-                    }),
+                    Key::FeedbackSettingsSpeakerNaming,
+                    result.map(|_| ()),
                     cx,
                 );
             });
@@ -180,6 +207,8 @@ impl SettingsView {
     }
 
     pub(super) fn render_speaker_naming(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let title = i18n::t_in(locale, Key::SettingsNamingTitle);
         let editor = &self.speaker_naming;
         let busy = self.saving.contains(CONTROL);
         let selected = if editor.custom_open {
@@ -187,27 +216,35 @@ impl SettingsView {
         } else {
             editor.saved.preset
         };
-        let mut choices = ChoiceGroup::new(kit::stack(), CONTROL, "Speaker naming");
-        for (id, label, preset) in [
+        let mut choices = ChoiceGroup::new(kit::stack(), CONTROL, title);
+        for (id, label_key, preset) in [
             (
                 "speaker-naming-standard",
-                "Standard",
+                Key::SettingsSpeechGroupingStandard,
                 SpeakerNamingPreset::Standard,
             ),
             (
                 "speaker-naming-conservative",
-                "Conservative",
+                Key::SettingsSpeechGroupingConservative,
                 SpeakerNamingPreset::Conservative,
             ),
         ] {
             let Some(naming) = SpeakerNaming::named(&editor.model, preset) else {
                 continue;
             };
-            let automatic = threshold_percent(naming.auto_name.expect("preset automatic naming"));
-            let suggest = threshold_percent(naming.suggest.expect("preset suggestion"));
-            let lead = threshold_percent(naming.margin.expect("preset minimum lead"));
-            let facts = format!(
-                "Name automatically at {automatic}, suggest at {suggest}, minimum lead {lead}"
+            let label = i18n::t_in(locale, label_key);
+            let automatic =
+                threshold_percent_in(locale, naming.auto_name.expect("preset automatic naming"));
+            let suggest = threshold_percent_in(locale, naming.suggest.expect("preset suggestion"));
+            let lead = threshold_percent_in(locale, naming.margin.expect("preset minimum lead"));
+            let facts = i18n::fmt_in(
+                locale,
+                Key::SettingsNamingFacts,
+                &[
+                    ("automatic", &automatic),
+                    ("suggest", &suggest),
+                    ("lead", &lead),
+                ],
             );
             choices = choices.option(
                 kit::radio_option(
@@ -230,7 +267,7 @@ impl SettingsView {
         choices = choices.option(
             kit::radio_option(
                 "speaker-naming-custom",
-                "Custom",
+                i18n::t_in(locale, Key::SettingsSpeechGroupingCustom),
                 selected == SpeakerNamingPreset::Custom,
                 !busy,
                 cx,
@@ -245,10 +282,10 @@ impl SettingsView {
 
         kit::field_heading(
             "settings-speaker-naming-title",
-            "Speaker naming",
+            title,
             Some((
                 "settings-speaker-naming-note".into(),
-                "Controls when BroScribe names a matching voice or suggests a person. Changing it rechecks saved meetings.".into(),
+                i18n::t_in(locale, Key::SettingsNamingNote).into(),
             )),
             |_| choices,
             cx,
@@ -256,15 +293,28 @@ impl SettingsView {
         .when(editor.custom_open, |section| {
             let custom = editor.custom(cx);
             let fields = [
-                ("speaker-naming-auto-label", "Name automatically at (%)", &editor.automatic),
-                ("speaker-naming-suggest-label", "Suggest at (%)", &editor.suggest),
-                ("speaker-naming-lead-label", "Minimum lead (%)", &editor.lead),
+                (
+                    "speaker-naming-auto-label",
+                    Key::SettingsNamingAuto,
+                    &editor.automatic,
+                ),
+                (
+                    "speaker-naming-suggest-label",
+                    Key::SettingsNamingSuggest,
+                    &editor.suggest,
+                ),
+                (
+                    "speaker-naming-lead-label",
+                    Key::SettingsNamingLead,
+                    &editor.lead,
+                ),
             ];
             section.child(
                 kit::stack()
                     .id("speaker-naming-editor")
                     .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified()
+                        {
                             view.cancel_custom_speaker_naming(window, cx);
                             cx.stop_propagation();
                         }
@@ -275,33 +325,48 @@ impl SettingsView {
                     .p_3()
                     .child(muted(
                         "speaker-naming-custom-help",
-                        "Enter 0 to 100. Leave a field blank for no automatic names, no suggestion floor, or no required lead, respectively.",
+                        i18n::t_in(locale, Key::SettingsNamingHelp),
                         cx,
                     ))
                     .children(fields.into_iter().map(|(id, label, input)| {
                         kit::field(
                             id,
-                            label,
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsNamingPercent,
+                                &[("field", i18n::t_in(locale, label))],
+                            ),
                             None,
-                            |label| div().w_full().max_w(rems(10.)).child(Input::new(input).aria_label(label).disabled(busy)),
+                            |label| {
+                                div()
+                                    .w_full()
+                                    .max_w(rems(10.))
+                                    .child(Input::new(input).aria_label(label).disabled(busy))
+                            },
                             cx,
                         )
                     }))
-                    .child(div().flex().flex_wrap().gap(kit::CONTROL_GAP)
-                        .child(kit::button(
-                            "speaker-naming-save",
-                            "Save thresholds",
-                            !busy && custom.is_ok(),
-                            cx,
-                            |view: &mut SettingsView, _, cx| view.save_custom_speaker_naming(cx),
-                        ))
-                        .child(kit::button(
-                            "speaker-naming-cancel",
-                            "Cancel edits",
-                            !busy,
-                            cx,
-                            SettingsView::cancel_custom_speaker_naming,
-                        ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(kit::CONTROL_GAP)
+                            .child(kit::button(
+                                "speaker-naming-save",
+                                i18n::t_in(locale, Key::SettingsNamingSave),
+                                !busy && custom.is_ok(),
+                                cx,
+                                |view: &mut SettingsView, _, cx| {
+                                    view.save_custom_speaker_naming(cx)
+                                },
+                            ))
+                            .child(kit::button(
+                                "speaker-naming-cancel",
+                                i18n::t_in(locale, Key::SettingsNamingCancel),
+                                !busy,
+                                cx,
+                                SettingsView::cancel_custom_speaker_naming,
+                            )),
                     )
                     .when_some(custom.err(), |panel, error| {
                         panel.child(error_line("speaker-naming-validation", error, cx))
@@ -316,26 +381,56 @@ impl SettingsView {
 mod tests {
     use super::super::tests::{settings_root_window_with, synthetic_cli};
     use super::*;
+    use crate::i18n::Locale;
     use crate::state::SettingsPage;
-    use gpui::{Focusable as _, TestAppContext};
+    use gpui::TestAppContext;
 
     #[gpui::test]
     fn custom_naming_validates_and_escape_restores_the_active_preset(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = synthetic_cli(dir.path());
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        visual.simulate_resize(gpui::size(gpui::px(880.), gpui::px(1400.)));
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.set_page(SettingsPage::SpeechAndVoices, window, cx);
                 view.speaker_naming.custom_open = true;
                 view.speaker_naming.suggest.update(cx, |input, cx| {
-                    input.set_value("91", window, cx);
+                    input.set_value("91,25", window, cx);
                 });
                 assert!(view.speaker_naming.custom(cx).is_err());
                 cx.notify();
             });
         });
         visual.run_until_parked();
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                view.read(cx).page_scroll.scroll_to_top_of_item(
+                    super::super::SpeechAndVoicesCard::Speakers.scroll_index(),
+                );
+                window.refresh();
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let read = |id| tree.read(tree.find(id)).1;
+                assert_eq!(
+                    read("speaker-naming-validation"),
+                    i18n::t_in(locale, Key::SettingsNamingOrderError)
+                );
+                assert_eq!(
+                    read("speaker-naming-save"),
+                    i18n::t_in(locale, Key::SettingsNamingSave)
+                );
+                assert!(
+                    read("speaker-naming-standard-details")
+                        .contains(&threshold_percent_in(locale, 0.8))
+                );
+                assert_eq!(
+                    &*view.read(cx).speaker_naming.suggest.read(cx).value(),
+                    "91,25"
+                );
+            });
+        }
         visual.update(|window, cx| {
             window.draw(cx).clear(cx);
             let editor = &view.read(cx).speaker_naming;

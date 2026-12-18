@@ -40,7 +40,7 @@ pub(super) struct SpeakerGroupingEditor {
     in_flight_revision: Option<u64>,
     pending_saves: BTreeMap<String, (SpeakerGrouping, u64)>,
     last_dispatched: Option<SpeakerGrouping>,
-    drain_error: Option<String>,
+    drain_error: Option<super::setup::SetupCause>,
     unresolved_failure: bool,
     failed_revision: Option<u64>,
 }
@@ -215,7 +215,7 @@ pub(super) fn percent(score: Option<f32>) -> String {
     score.map_or_else(String::new, |value| (value * 100.0).to_string())
 }
 
-fn percent_in(locale: Locale, score: Option<f32>) -> String {
+pub(super) fn percent_in(locale: Locale, score: Option<f32>) -> String {
     let raw = percent(score);
     match locale {
         Locale::EnUs => raw,
@@ -223,7 +223,7 @@ fn percent_in(locale: Locale, score: Option<f32>) -> String {
     }
 }
 
-fn is_unedited_value(current: &str, saved: Option<f32>) -> bool {
+pub(super) fn is_unedited_value(current: &str, saved: Option<f32>) -> bool {
     let dot = percent(saved);
     current == dot || current == dot.replace('.', ",")
 }
@@ -269,7 +269,11 @@ pub(super) fn parse_threshold(input: &str) -> std::result::Result<Option<f32>, (
     Ok(Some(parsed))
 }
 
-fn parse_percent(locale: Locale, input: &str, field_key: Key) -> Result<Option<f32>, String> {
+pub(super) fn parse_percent(
+    locale: Locale,
+    input: &str,
+    field_key: Key,
+) -> Result<Option<f32>, String> {
     parse_threshold(input).map_err(|()| {
         i18n::fmt_in(
             locale,
@@ -314,14 +318,12 @@ impl SettingsView {
             self.speaker_grouping.drain_error = None;
         }
         self.setting_notices.remove(CONTROL);
-        self.localized_notices.remove(CONTROL);
     }
 
     pub(super) fn clear_speaker_grouping_unresolved_failure(&mut self, cx: &mut Context<Self>) {
         if !self.speaker_grouping.unresolved_failure
             && self.speaker_grouping.drain_error.is_none()
             && !self.setting_notices.contains_key(CONTROL)
-            && !self.localized_notices.contains_key(CONTROL)
         {
             return;
         }
@@ -339,8 +341,7 @@ impl SettingsView {
     ) {
         let had_failure = self.speaker_grouping.unresolved_failure
             || self.speaker_grouping.drain_error.is_some()
-            || self.setting_notices.contains_key(CONTROL)
-            || self.localized_notices.contains_key(CONTROL);
+            || self.setting_notices.contains_key(CONTROL);
         if had_failure {
             self.clear_speaker_grouping_failure_state();
         }
@@ -586,7 +587,7 @@ impl SettingsView {
 
     fn on_speaker_grouping_save_finished(
         &mut self,
-        result: Result<(), String>,
+        result: Result<(), super::setup::SetupCause>,
         cx: &mut Context<Self>,
     ) -> Option<(gpui::AnyWindowHandle, super::SettingsExit)> {
         let finished_same_model = self.speaker_grouping.same_model_in_flight();
@@ -633,7 +634,11 @@ impl SettingsView {
                 if self.speaker_grouping.saved.preset == SpeakerGroupingPreset::Custom {
                     self.speaker_grouping.custom_open = true;
                 }
-                if self.setting_notices.get(CONTROL).is_none_or(|n| !n.error) {
+                if self
+                    .setting_notices
+                    .get(CONTROL)
+                    .is_none_or(|n| !n.is_error())
+                {
                     self.finish_save_cause(CONTROL, Err(cause), cx);
                 }
                 if self.exit_on_speaker_grouping_save.take().is_some() {
@@ -674,7 +679,6 @@ impl SettingsView {
         let editor = &mut self.speaker_grouping;
         editor.reset(window, cx);
         self.setting_notices.remove(CONTROL);
-        self.localized_notices.remove(CONTROL);
         if !self.speaker_grouping_busy() {
             self.maybe_switch_library(cx);
         }
@@ -1531,7 +1535,12 @@ mod tests {
                     .insert(model_2.clone(), (SpeakerGrouping::CONSERVATIVE, 2));
                 view.exit_on_speaker_grouping_save = Some((window.window_handle(), fail_if_called));
                 view.library_switch = super::super::LibrarySwitch::Waiting(next_lib.clone());
-                view.on_speaker_grouping_save_finished(Err("synthetic write error".into()), cx)
+                view.on_speaker_grouping_save_finished(
+                    Err(super::super::setup::SetupCause::Label(
+                        Key::FeedbackCauseSettings,
+                    )),
+                    cx,
+                )
             });
             assert!(exit.is_none());
         });
@@ -1545,17 +1554,13 @@ mod tests {
             );
             let v = view_fail.read(cx);
             assert!(v.speaker_grouping_has_unresolved_failure());
-            assert!(
-                v.setting_notices
-                    .get(CONTROL)
-                    .is_some_and(|n| n.error && n.text.contains("synthetic write error"))
-            );
-            assert_eq!(
-                v.localized_notices.get(CONTROL),
-                Some(&super::super::SettingNoticeKind::SaveFailed(
-                    "synthetic write error".into()
-                ))
-            );
+            let notice = &v.setting_notices[CONTROL];
+            assert!(notice.is_error());
+            for locale in Locale::ALL {
+                let message = notice.text_in(locale);
+                assert!(message.contains(i18n::t_in(locale, Key::SettingsSaveFailed)));
+                assert!(message.contains(i18n::t_in(locale, Key::FeedbackCauseSettings)));
+            }
             assert!(matches!(
                 v.library_switch,
                 super::super::LibrarySwitch::Waiting(_)
@@ -1584,7 +1589,12 @@ mod tests {
                 assert!(v.begin_save(CONTROL, cx));
                 v.speaker_grouping.custom_open = false;
                 v.speaker_grouping.in_flight_model = Some(model.clone());
-                v.on_speaker_grouping_save_finished(Err("synthetic write error".into()), cx)
+                v.on_speaker_grouping_save_finished(
+                    Err(super::super::setup::SetupCause::Label(
+                        Key::FeedbackCauseSettings,
+                    )),
+                    cx,
+                )
             });
             assert!(exit.is_none());
             assert!(
@@ -1644,7 +1654,9 @@ mod tests {
                     assert!(v.begin_save(CONTROL, cx));
                     v.speaker_grouping.in_flight_model = Some(model2.clone());
                     v.on_speaker_grouping_save_finished(
-                        Err("synthetic read-only error".into()),
+                        Err(super::super::setup::SetupCause::Label(
+                            Key::FeedbackCauseSettings,
+                        )),
                         cx,
                     );
                     assert!(v.speaker_grouping_has_unresolved_failure());
@@ -1780,7 +1792,12 @@ mod tests {
                     super::super::LibrarySwitch::Waiting(dir3.path().join("other-lib-6"));
                 assert!(v.begin_save(CONTROL, cx));
                 v.speaker_grouping.in_flight_model = Some(model3.clone());
-                v.on_speaker_grouping_save_finished(Err("synthetic write failure".into()), cx);
+                v.on_speaker_grouping_save_finished(
+                    Err(super::super::setup::SetupCause::Label(
+                        Key::FeedbackCauseSettings,
+                    )),
+                    cx,
+                );
                 assert!(v.speaker_grouping_has_unresolved_failure());
             });
             view3
@@ -1827,7 +1844,9 @@ mod tests {
                     assert!(v.begin_save(CONTROL, cx));
                     v.speaker_grouping.in_flight_model = Some(model.clone());
                     v.on_speaker_grouping_save_finished(
-                        Err("synthetic read-only error".into()),
+                        Err(super::super::setup::SetupCause::Label(
+                            Key::FeedbackCauseSettings,
+                        )),
                         cx,
                     );
                 });
@@ -2053,7 +2072,12 @@ mod tests {
                 assert!(v.begin_save(CONTROL, cx));
                 v.speaker_grouping.in_flight_model = Some(model.clone());
                 v.speaker_grouping.in_flight_revision = Some(rev);
-                v.on_speaker_grouping_save_finished(Err("synthetic transient error".into()), cx);
+                v.on_speaker_grouping_save_finished(
+                    Err(super::super::setup::SetupCause::Label(
+                        Key::FeedbackCauseSettings,
+                    )),
+                    cx,
+                );
                 assert!(v.speaker_grouping_has_unresolved_failure());
                 assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
             });
@@ -2116,7 +2140,12 @@ mod tests {
                 assert!(v.begin_save(CONTROL, cx));
                 v.speaker_grouping.in_flight_model = Some(model.clone());
                 v.speaker_grouping.in_flight_revision = Some(rev);
-                v.on_speaker_grouping_save_finished(Err("synthetic transient error".into()), cx);
+                v.on_speaker_grouping_save_finished(
+                    Err(super::super::setup::SetupCause::Label(
+                        Key::FeedbackCauseSettings,
+                    )),
+                    cx,
+                );
                 assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
             });
         });
@@ -2149,7 +2178,12 @@ mod tests {
                 assert!(v.begin_save(CONTROL, cx));
                 v.speaker_grouping.in_flight_model = Some(model.clone());
                 v.speaker_grouping.in_flight_revision = Some(rev);
-                v.on_speaker_grouping_save_finished(Err("synthetic transient error".into()), cx);
+                v.on_speaker_grouping_save_finished(
+                    Err(super::super::setup::SetupCause::Label(
+                        Key::FeedbackCauseSettings,
+                    )),
+                    cx,
+                );
                 assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
             });
         });

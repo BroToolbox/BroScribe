@@ -77,7 +77,7 @@ impl SetupAssistant {
                 .children(self.language_error.as_ref().map(|e| {
                     error_line(
                         "setup-language-error",
-                        failure_text(i18n::t(Key::SettingsSaveFailed, cx), e, ""),
+                        e.failure_in(i18n::locale(cx), Key::SettingsSaveFailed),
                         cx,
                     )
                 }))

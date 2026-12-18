@@ -24,7 +24,7 @@ use crate::i18n::{self, Key, Locale};
 use crate::jobs::activity::{ActivityFeed, DownloadActivity};
 use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, sentence};
 use crate::state::AppState;
-use crate::ui::format::bytes;
+use crate::ui::format::bytes_in;
 use crate::ui::kit::StatusKind;
 use crate::views::settings::{SettingsView, outcome, role_label};
 use crate::views::setup::ModelDownloads;
@@ -275,34 +275,53 @@ impl ModelsList {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ProfileModelsError {
+    Unknown(String),
+    Missing,
+}
+
+impl ProfileModelsError {
+    pub(crate) fn text_in(&self, locale: Locale) -> String {
+        match self {
+            // The registry supplies details only in English.
+            Self::Unknown(detail) if locale == Locale::EnUs => failure_text(
+                i18n::t_in(locale, Key::SetupStepsModelsUnknown),
+                &sentence(detail),
+                "",
+            ),
+            Self::Unknown(_) => i18n::t_in(locale, Key::SetupStepsModelsUnknown).into(),
+            Self::Missing => i18n::t_in(locale, Key::SetupStepsModelsMissing).into(),
+        }
+    }
+}
+
 /// Shared fallible resolver of every model the active speech profile requires.
 pub(crate) fn required_profile_models(
     list: &ModelsList,
-) -> std::result::Result<Vec<&ModelRow>, String> {
-    let ids = list.profile_models.as_ref().map_err(|e| {
-        failure_text(
-            "Couldn't find the models needed for transcription.",
-            &sentence(e),
-            "",
-        )
-    })?;
+) -> std::result::Result<Vec<&ModelRow>, ProfileModelsError> {
+    let ids = list
+        .profile_models
+        .as_ref()
+        .map_err(|detail| ProfileModelsError::Unknown(detail.clone()))?;
     ids.iter()
         .map(|id| {
             list.rows
                 .iter()
                 .find(|row| &row.id == id)
-                .ok_or_else(|| "A required model is missing from the registry.".into())
+                .ok_or(ProfileModelsError::Missing)
         })
         .collect()
 }
 
-pub(crate) fn transcription_block(missing: &[&ModelRow]) -> Option<String> {
+pub(crate) fn transcription_block_in(locale: Locale, missing: &[&ModelRow]) -> Option<String> {
     (!missing.is_empty()).then(|| {
-        let count = missing.len();
-        let size = bytes(missing.iter().map(|row| row.bytes).sum());
-        format!(
-            "Transcription can’t run until {count} {} downloaded ({size}).",
-            if count == 1 { "model is" } else { "models are" }
+        let size = bytes_in(locale, missing.iter().map(|row| row.bytes).sum());
+        i18n::fmt_plural_in(
+            locale,
+            i18n::PluralKey::SettingsModelsTranscriptionBlock,
+            missing.len() as u64,
+            &[("size", &size)],
         )
     })
 }

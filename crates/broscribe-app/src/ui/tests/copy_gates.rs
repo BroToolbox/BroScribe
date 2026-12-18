@@ -809,7 +809,15 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/setup/render/step.rs"),
     LocalizedScope::WholeFile("views/setup/render/voice.rs"),
     LocalizedScope::WholeFile("views/setup/window.rs"),
-    LocalizedScope::Items("model_catalog.rs", &["ModelsList::model_name_in"]),
+    LocalizedScope::Items(
+        "model_catalog.rs",
+        &[
+            "ModelsList::model_name_in",
+            "ProfileModelsError::text_in",
+            "transcription_block_in",
+            "required_profile_models",
+        ],
+    ),
     LocalizedScope::WholeFile("ui/keymap.rs"),
     LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
@@ -1015,16 +1023,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "command_menu",
         ],
     ),
-    LocalizedScope::Items(
-        "views/settings/render.rs",
-        &[
-            "switch_with_words",
-            "switch_setting",
-            "pane_intro_in",
-            "settings_landmark_in",
-            "SettingsView::render_page_header",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/settings/render.rs"),
+    LocalizedScope::WholeFile("views/settings/speaker_naming.rs"),
     LocalizedScope::WholeFile("views/settings/render_maintenance.rs"),
     LocalizedScope::WholeFile("views/settings/maintenance.rs"),
     LocalizedScope::WholeFile("views/settings/uninstall.rs"),
@@ -1112,7 +1112,23 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "kept_recordings_change_in",
             "retention_rule_name_in",
             "open_retention_confirm_dialog",
+            "SettingsView::new_inner",
             "SettingsView::setting_notice",
+            "SettingNotice::text_in",
+            "BatchText::text_in",
+            "model_label",
+            "SettingsView::save_language",
+            "SettingsView::save_words",
+            "SettingsView::choose_library",
+            "SettingsView::confirm_library",
+            "SettingsView::select_library",
+            "SettingsView::cancel_library_switch",
+            "SettingsView::confirm_enrollment_delete",
+            "SettingsView::delete_enrollment",
+            "SettingsView::confirm_model_removal",
+            "SettingsView::request_model",
+            "SettingsView::next_model_download",
+            "SettingsView::pull_model",
             "SettingsView::set_page",
             "SettingsView::resolve_exit_draft",
             "SettingsView::save_summary_instructions",
@@ -2049,6 +2065,22 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             json!({"targets": ["Hardcoded nested text"]});
         }
     "#;
+    let models = "views/settings/render.rs";
+    let model_controls = r#"
+        fn models() {
+            let id = format!("model-{role}-{tag}");
+            let missing = state == "missing";
+            Button::new(id).label("Hardcoded download");
+            format!("Hardcoded model {name}");
+        }
+    "#;
+    let naming = "views/settings/speaker_naming.rs";
+    let naming_controls = r#"
+        fn naming() {
+            args(["settings", "speaker-naming", "standard"]);
+            text_line("speaker-naming-validation", Role::Alert, "Hardcoded validation");
+        }
+    "#;
     let agents = "views/settings/agents.rs";
     let agent_controls = r#"
         fn agents() {
@@ -2062,6 +2094,8 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             (maintenance.into(), maintenance_controls.into()),
             (update.into(), update_controls.into()),
             (calendars.into(), calendar_controls.into()),
+            (models.into(), model_controls.into()),
+            (naming.into(), naming_controls.into()),
             (agents.into(), agent_controls.into()),
             (panel.into(), recording.into()),
             (setup.into(), voice.into()),
@@ -2075,11 +2109,13 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             LocalizedScope::WholeFile(maintenance),
             LocalizedScope::WholeFile(update),
             LocalizedScope::WholeFile(calendars),
+            LocalizedScope::WholeFile(models),
+            LocalizedScope::WholeFile(naming),
             LocalizedScope::WholeFile(agents),
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 27, "{findings:?}");
+    assert_eq!(findings.len(), 30, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2249,7 +2285,69 @@ impl<'a> HardcodedUiVisitor<'a> {
             "views/settings/agents.rs" | "views/settings/integrations.rs" => {
                 settings_protocol_literal(self.path, value, kind)
             }
-            "views/settings/mod.rs" => control_id(value, "retention-confirm-"),
+            "views/settings/mod.rs" => {
+                control_id(value, "retention-confirm-")
+                    || matches!(
+                        value,
+                        "language"
+                            | "word-list"
+                            | "library"
+                            | "not_a_library"
+                            | "enrollment"
+                            | "enrollment-confirm"
+                            | "enrollment-confirm-changes"
+                            | "enrollment-confirm-question"
+                            | "enrollment-confirm-stays"
+                            | "enrollment-delete-yes"
+                            | "speaker_embedding"
+                            | "setup"
+                            | "voice"
+                            | "--delete-enrollment"
+                    )
+            }
+            "views/settings/speaker_naming.rs" => {
+                control_id(value, "speaker-naming-")
+                    || matches!(
+                        value,
+                        "settings"
+                            | "speaker-naming"
+                            | "standard"
+                            | "conservative"
+                            | "custom"
+                            | "--expected-model"
+                            | "--minimum-lead"
+                            | "--name-at"
+                            | "--suggest-at"
+                    )
+            }
+            "views/settings/render.rs" => {
+                matches!(
+                    value,
+                    "text_embedding"
+                        | "speaker_embedding"
+                        | "asr"
+                        | "missing"
+                        | "corrupt:"
+                        | "use"
+                        | "download"
+                        | "delete"
+                        | "orphan-remove"
+                        | "test-5s"
+                        | "filter-all"
+                        | "filter-recommended"
+                        | "search-off"
+                        | "settings-speaker-model"
+                ) || (kind == "hardcoded format template"
+                    && matches!(
+                        value,
+                        "speech-card- - "
+                            | "model- - "
+                            | " -details"
+                            | " -use"
+                            | " -delete"
+                            | " -row"
+                    ))
+            }
             "views/settings/render_maintenance.rs" => {
                 control_id(value, "settings-cleanup-")
                     || value == "settings-retention-copy"

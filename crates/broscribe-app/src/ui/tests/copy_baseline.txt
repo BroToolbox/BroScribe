@@ -10,7 +10,7 @@ launch.rs	14	74ed257a236dd613
 learning.rs	3	7f778162cca6e9f9
 lib.rs	1	d0aa3eeb9c1a56ce
 menu.rs	10	936f71a04dfbeb88
-model_catalog.rs	45	e42fa4b207fabec9
+model_catalog.rs	40	17b2eebcc2f916a6
 notify.rs	5	c629532258fd94f6
 readers.rs	1	7cfac34b12f51178
 state.rs	10	16a729f6d402fcc6
@@ -66,10 +66,8 @@ views/review/mod.rs	1	bcb41218168814e9
 views/search/mod.rs	1	912a021c90a85556
 views/search/read.rs	7	e41cb96d5b43e642
 views/search/render.rs	2	6e5c5f87778a35d8
-views/settings/mod.rs	85	5a3cf15f29bc45ac
+views/settings/mod.rs	38	f13192f15b4e952a
 views/settings/providers.rs	25	85626e3fe1518455
-views/settings/render.rs	75	28adaca646e9e987
-views/settings/speaker_naming.rs	21	f8073b9c5e9a5098
 views/settings/templates.rs	18	beebce18c3fccb12
 views/setup/mod.rs	61	5627007c64389722
 views/today/data.rs	16	f8669eeec2229346
