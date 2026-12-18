@@ -4891,8 +4891,7 @@ mod tests {
                         .bounds();
                     assert!(
                         field.size.width >= window.rem_size() * 22.,
-                        "{size:?}: {label} is only {:?} wide",
-                        field.size.width
+                        "{size:?} {label} picker is narrower than 22 rem"
                     );
                 }
             });
@@ -4913,8 +4912,7 @@ mod tests {
                     .bounds();
                 assert!(
                     submit.bottom() <= window.viewport_size().height,
-                    "{size:?}: submit action ends at {:?}",
-                    submit.bottom()
+                    "{size:?} submit button extends below the window"
                 );
             });
             assert!(crate::ui::kit::tab_to(visual, "Save as default"));
