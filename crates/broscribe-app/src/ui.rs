@@ -2820,7 +2820,14 @@ impl MainWindow {
             .flex_col()
             .gap(kit::SPACE_1)
             .bg(theme.background)
-            .px(kit::SPACE_4)
+            // Leave room for both Search and the in-window Menu on the navigation row.
+            .px(
+                if search_in_navigation && !crate::menu::has_global_menu_bar(self.host) {
+                    kit::SPACE_2
+                } else {
+                    kit::SPACE_4
+                },
+            )
             .py(kit::SPACE_1)
             .border_b_1()
             .border_color(theme.border)
@@ -6512,6 +6519,26 @@ mod tests {
                 widths[1],
                 widths[0]
             );
+        }
+
+        // At Largest the in-window menu used to wrap below Search in French,
+        // leaving too little room for the filters when the meeting list took focus.
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
+        visual.simulate_resize(size(px(880.), px(720.)));
+        for locale in crate::i18n::Locale::ALL {
+            visual.update(|_, cx| crate::i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            let title = visual.debug_bounds("toolbar-title").unwrap();
+            let search = visual.debug_bounds("toolbar-show-search").unwrap();
+            let menu = visual.debug_bounds("toolbar-more").unwrap();
+            let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+            assert!(title.right() <= search.left());
+            assert!(
+                search.center().y == menu.center().y,
+                "Menu wrapped ({locale:?})"
+            );
+            assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
         }
     }
 
