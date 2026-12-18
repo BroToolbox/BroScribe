@@ -3417,6 +3417,7 @@ mod tests {
 
     fn row(id: &str, purpose: &str, enabled: bool, consented: bool, http: bool) -> ProviderRow {
         ProviderRow {
+            vendor: None,
             id: id.into(),
             name: id.into(),
             purpose: Some(purpose.into()),

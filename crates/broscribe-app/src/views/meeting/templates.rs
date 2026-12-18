@@ -46,7 +46,9 @@ use crate::views::generate::{
     GenerateEvent, GeneratePanel, Phase, ProviderLookup, is_usable_provider, job_state,
     providers_fingerprint,
 };
-use crate::views::template_catalog::{list_failure_in, list_templates};
+use crate::views::template_catalog::{
+    display_description_in, display_name_in, list_failure_in, list_templates,
+};
 
 use super::credit_text;
 
@@ -65,7 +67,7 @@ pub struct TemplateRow {
 
 /// The current definitions in their order, then results whose definition
 /// is gone.
-pub fn template_rows(definitions: &[Template], meeting: &Meeting) -> Vec<TemplateRow> {
+fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) -> Vec<TemplateRow> {
     let result = |id: &str| {
         meeting
             .template_results
@@ -78,8 +80,8 @@ pub fn template_rows(definitions: &[Template], meeting: &Meeting) -> Vec<Templat
             let stored = result(&t.id);
             TemplateRow {
                 id: t.id.clone(),
-                name: t.name.clone(),
-                description: t.description.clone(),
+                name: display_name_in(locale, t).to_owned(),
+                description: display_description_in(locale, t).to_owned(),
                 defined: true,
                 stale: stored.is_some_and(|r| ops::template_is_stale(meeting, r)),
                 result: stored.cloned(),
@@ -251,7 +253,7 @@ impl TemplatesTab {
     }
 
     /// The rows shown: definitions and stored results.
-    pub fn rows(&self) -> Vec<TemplateRow> {
+    fn rows(&self, cx: &App) -> Vec<TemplateRow> {
         let Some((meeting, _)) = &self.meeting else {
             return Vec::new();
         };
@@ -259,7 +261,7 @@ impl TemplatesTab {
             Some(Ok(d)) => d.as_slice(),
             _ => &[],
         };
-        template_rows(definitions, meeting)
+        template_rows(i18n::locale(cx), definitions, meeting)
     }
 
     #[cfg(test)]
@@ -353,7 +355,7 @@ impl TemplatesTab {
     }
 
     fn sync_panels(&mut self, cx: &mut Context<Self>) {
-        for row in self.rows() {
+        for row in self.rows(cx) {
             if let Some(panel) = self.panels.get(&row.id) {
                 Self::sync_panel(
                     &panel.entity,
@@ -1788,6 +1790,22 @@ impl Render for TemplatesTab {
         if self.window.is_none() {
             self.window = Some(window.window_handle());
             self.subscriptions = vec![
+                cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
+                    // Update only the labels. Rebinding the meeting would also
+                    // re-evaluate the provider selection and job state.
+                    if let Some(Ok(definitions)) = &this.definitions {
+                        let locale = i18n::locale(cx);
+                        for template in definitions {
+                            if let Some(panel) = this.panels.get(&template.id) {
+                                panel.entity.update(cx, |p, cx| {
+                                    p.set_template_name(display_name_in(locale, template));
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                    cx.notify();
+                }),
                 cx.observe(&self.state, |this, state, cx| {
                     let config = state.read(cx).config();
                     let automatic = &config.templates.auto;
@@ -1927,7 +1945,7 @@ impl Render for TemplatesTab {
                 false
             }
         };
-        let rows = self.rows();
+        let rows = self.rows(cx);
         self.mount_rows(&rows, window, cx);
         self.refresh_parsed(&rows);
         for (ix, row) in rows.iter().enumerate() {
@@ -2630,7 +2648,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let rows = window.read_with(cx, |tab, _| tab.rows()).unwrap();
+        let rows = window.read_with(cx, |tab, cx| tab.rows(cx)).unwrap();
         let outline = rows.iter().position(|r| r.id == "meeting-outline").unwrap();
         let notes = rows.iter().position(|r| r.id == "meeting-notes").unwrap();
 
@@ -2821,7 +2839,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let rows = window.read_with(cx, |tab, _| tab.rows()).unwrap();
+        let rows = window.read_with(cx, |tab, cx| tab.rows(cx)).unwrap();
         let n = rows.iter().position(|r| r.id == "meeting-notes").unwrap();
 
         let tree = cx
@@ -3033,7 +3051,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let n = tab
-            .read_with(&cx, |tab, _| tab.rows())
+            .read_with(&cx, |tab, cx| tab.rows(cx))
             .iter()
             .position(|r| r.id == "meeting-notes")
             .unwrap();
@@ -3340,7 +3358,7 @@ mod tests {
         // same text, except for credits and AI captions in separate rows.
         assert_distinct(&named, &["template-credit-*", "template-ai-note-*"]);
         assert_eq!(node(&named, "templates-intro").0, Role::Label);
-        let rows = window.read_with(cx, |tab, _| tab.rows()).unwrap();
+        let rows = window.read_with(cx, |tab, cx| tab.rows(cx)).unwrap();
         for (ix, row) in rows.iter().enumerate() {
             if !row.description.is_empty() {
                 assert_eq!(
@@ -3439,8 +3457,8 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |tab, _, _| {
-                let rows = tab.rows();
+            .update(cx, |tab, _, cx| {
+                let rows = tab.rows(cx);
                 let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
                 assert_eq!(
                     ids,
@@ -3732,6 +3750,14 @@ mod tests {
         assert_eq!(run.name, "Run… Meeting outline");
         assert_eq!(run.description, "Run Meeting outline…");
         assert!(tree.all("generate-provider").is_empty());
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let tree = visual.update(a11y_tree::draw_and_read);
+            let name = tree.read(tree.find("template-run-meeting-outline")).1;
+            assert!(name.ends_with(i18n::t_in(locale, i18n::Key::TemplatesBuiltinOutline)));
+            assert_eq!(tree.read(tree.find("template-p-0-1")).1, "Send the agenda.");
+        }
         click(&mut visual, "template-toggle-0", Role::Button);
         assert_eq!(
             control(&mut visual, "template-toggle-0").expanded(),
@@ -4008,8 +4034,8 @@ mod tests {
             tree.read(tree.find("template-result-0")),
             ("Article", "Meeting notes result")
         );
-        let gone = tab.read_with(&visual, |tab, _| {
-            tab.rows()
+        let gone = tab.read_with(&visual, |tab, cx| {
+            tab.rows(cx)
                 .iter()
                 .position(|row| row.id == "synthetic-gone")
                 .unwrap()

@@ -2204,6 +2204,7 @@ pub struct ConfirmSpec {
     pub cancel_key: crate::i18n::Key,
     pub action: ConfirmLine,
     pub warning: Option<ConfirmLine>,
+    pub goes_key: crate::i18n::Key,
     pub goes: Vec<ConfirmLine>,
     pub changes: Vec<ConfirmLine>,
     pub stays: Vec<ConfirmLine>,
@@ -2241,6 +2242,7 @@ impl ConfirmSpec {
             cancel_key: crate::i18n::Key::CommonCancel,
             action,
             warning: None,
+            goes_key: crate::i18n::Key::ConfirmWhatGoes,
             goes: Vec::new(),
             changes: Vec::new(),
             stays: Vec::new(),
@@ -2400,7 +2402,7 @@ pub fn confirm_dialog(
         }
         let description = spec.description(crate::i18n::locale(cx));
         let consequences = !spec.refused();
-        let what_goes = crate::i18n::t(crate::i18n::Key::ConfirmWhatGoes, cx);
+        let what_goes = crate::i18n::t(spec.goes_key, cx);
         let what_changes = crate::i18n::t(crate::i18n::Key::ConfirmWhatChanges, cx);
         let what_stays = crate::i18n::t(crate::i18n::Key::ConfirmWhatStays, cx);
         let (warning, lists, caveat) = if consequences {

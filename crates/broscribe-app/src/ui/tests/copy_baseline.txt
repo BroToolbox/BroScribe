@@ -67,8 +67,6 @@ views/search/mod.rs	1	912a021c90a85556
 views/search/read.rs	7	e41cb96d5b43e642
 views/search/render.rs	2	6e5c5f87778a35d8
 views/settings/mod.rs	38	f13192f15b4e952a
-views/settings/providers.rs	25	85626e3fe1518455
-views/settings/templates.rs	18	beebce18c3fccb12
 views/setup/mod.rs	61	5627007c64389722
 views/today/data.rs	16	f8669eeec2229346
 views/today/mod.rs	11	7061162c2866b1e4

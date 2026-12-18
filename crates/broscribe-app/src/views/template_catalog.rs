@@ -4,6 +4,50 @@ use crate::i18n::{self, Key, Locale};
 use crate::jobs::{core_user_text_in, failure_text};
 use broscribe_core::templates::{self, Template};
 
+/// Only untouched, shipped definitions have localized display text. A user
+/// may have deliberately chosen the same name or description for a custom
+/// definition. Editor values and the baseline sent to the CLI stay literal.
+fn builtin_keys(template: &Template) -> Option<(Key, Key)> {
+    if !template.builtin || template.overridden {
+        return None;
+    }
+    Some(match template.id.as_str() {
+        "meeting-notes" => (
+            Key::TemplatesBuiltinNotes,
+            Key::TemplatesBuiltinNotesDescription,
+        ),
+        "meeting-outline" => (
+            Key::TemplatesBuiltinOutline,
+            Key::TemplatesBuiltinOutlineDescription,
+        ),
+        "follow-up-email" => (
+            Key::TemplatesBuiltinEmail,
+            Key::TemplatesBuiltinEmailDescription,
+        ),
+        "bant" => (
+            Key::TemplatesBuiltinBant,
+            Key::TemplatesBuiltinBantDescription,
+        ),
+        "meddic" => (
+            Key::TemplatesBuiltinMeddic,
+            Key::TemplatesBuiltinMeddicDescription,
+        ),
+        _ => return None,
+    })
+}
+
+pub(super) fn builtin_name_key(template: &Template) -> Option<Key> {
+    builtin_keys(template).map(|(name, _)| name)
+}
+
+pub(crate) fn display_name_in(locale: Locale, template: &Template) -> &str {
+    builtin_name_key(template).map_or(&template.name, |key| i18n::t_in(locale, key))
+}
+
+pub(crate) fn display_description_in(locale: Locale, template: &Template) -> &str {
+    builtin_keys(template).map_or(&template.description, |(_, key)| i18n::t_in(locale, key))
+}
+
 pub(super) fn list_templates(data_dir: &std::path::Path) -> broscribe_core::Result<Vec<Template>> {
     templates::list(data_dir)
         .inspect_err(|e| tracing::warn!(code = e.code(), "reading the templates"))

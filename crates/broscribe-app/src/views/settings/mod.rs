@@ -1644,7 +1644,7 @@ pub struct SettingsView {
     instructions_saving: bool,
     exit_on_summary_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
     exit_on_speaker_grouping_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
-    instructions_notice: Option<(String, bool)>,
+    instructions_notice: Option<std::result::Result<Key, CliError>>,
     /// Settings → Templates.
     templates: Entity<TemplatesSettings>,
     _subscriptions: Vec<Subscription>,
@@ -3709,8 +3709,8 @@ impl SettingsView {
             self.summary_instructions.read(cx).value().as_ref(),
         )
         .is_err();
-        let locale = crate::i18n::locale(cx);
         window.open_alert_dialog(cx, move |alert, window, cx| {
+            let locale = i18n::locale(cx);
             // BroScribe's dialogs stand on the popover ground, not the desk.
             let alert = alert.bg(cx.theme().popover);
             let discard = view.clone();
@@ -3733,6 +3733,7 @@ impl SettingsView {
                 .footer(
                     div()
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(kit::CONTROL_GAP)
                         .child(
@@ -3832,38 +3833,12 @@ impl SettingsView {
                     if result.is_err() && had_exit {
                         clear_pending_transitions(cx);
                     }
-                    let locale = crate::i18n::locale(cx);
                     this.instructions_notice = Some(match &result {
-                        Ok(_) if text.trim().is_empty() => (
-                            crate::i18n::t_in(
-                                locale,
-                                crate::i18n::Key::SettingsSummariesInstructionsCleared,
-                            )
-                            .to_owned(),
-                            false,
-                        ),
-                        Ok(_) => (
-                            crate::i18n::t_in(
-                                locale,
-                                crate::i18n::Key::SettingsSummariesInstructionsSaved,
-                            )
-                            .to_owned(),
-                            false,
-                        ),
-                        Err(e) => (
-                            failure_text(
-                                crate::i18n::t_in(
-                                    locale,
-                                    crate::i18n::Key::SettingsSummariesInstructionsSaveFailed,
-                                ),
-                                &e.user_text_in(i18n::locale(cx)),
-                                crate::i18n::t_in(
-                                    locale,
-                                    crate::i18n::Key::SettingsSummariesInstructionsTextKept,
-                                ),
-                            ),
-                            true,
-                        ),
+                        Ok(_) if text.trim().is_empty() => {
+                            Ok(Key::SettingsSummariesInstructionsCleared)
+                        }
+                        Ok(_) => Ok(Key::SettingsSummariesInstructionsSaved),
+                        Err(error) => Err(error.clone()),
                     });
                     cx.notify();
                     result
@@ -5231,6 +5206,29 @@ mod tests {
 
     use crate::state::Route;
 
+    /// Textarea placeholders stay on one line even when the value wraps.
+    pub(super) fn assert_hint_fits(window: &Window, text: &'static str) {
+        let field = gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| node.placeholder() == Some(text))
+            .expect("localized placeholder");
+        let width = window
+            .text_system()
+            .shape_line(
+                text.into(),
+                window.rem_size(),
+                &[window.text_style().to_run(text.len())],
+                None,
+            )
+            .width;
+        let padding = gpui::component::Size::default().input_px();
+        assert!(
+            width + padding * 2. <= field.bounds().size.width,
+            "hint width {width}, field {:?}",
+            field.bounds()
+        );
+    }
+
     /// Either an executable CLI path or an in-process fake handler for settings tests.
     #[derive(Clone)]
     pub(super) enum TestCli {
@@ -6154,9 +6152,17 @@ mod tests {
                 assert_eq!(names, expected);
                 assert_eq!(pane_list.role, "ListBox");
                 assert_eq!(pane_list.name, "Settings panes");
-                assert!(pane_list.children.iter().all(|index| tree.nodes[*index].role == "ListBoxOption"));
+                assert!(
+                    pane_list
+                        .children
+                        .iter()
+                        .all(|index| tree.nodes[*index].role == "ListBoxOption")
+                );
                 tree.assert_title("toolbar-title");
-                assert_eq!(tree.read(tree.find("toolbar-title")), ("Heading", page.title()));
+                assert_eq!(
+                    tree.read(tree.find("toolbar-title")),
+                    ("Heading", page.title())
+                );
                 tree.assert_heading(
                     match page {
                         SettingsPage::Calendars => "calendars-heading",
@@ -6178,7 +6184,10 @@ mod tests {
                 if page == SettingsPage::SummariesAndAi {
                     assert_eq!(
                         tree.read(tree.find("settings-providers-note")),
-                        ("Label", "An AI provider you turn on writes summaries, decisions and action items. BroScribe sends it the transcript text of those meetings, under your own plan and its terms. Audio and voice data are never sent. All providers are off until you turn one on."),
+                        (
+                            "Label",
+                            i18n::t_in(Locale::EnUs, Key::SettingsProvidersNote)
+                        ),
                     );
                 }
                 if page == SettingsPage::Recording {
@@ -6199,7 +6208,12 @@ mod tests {
                             "Open setup assistant",
                             "Third-party licenses",
                         ] {
-                            assert!(tree.nodes.iter().any(|node| node.role == "Button" && node.name == name), "{name}");
+                            assert!(
+                                tree.nodes
+                                    .iter()
+                                    .any(|node| node.role == "Button" && node.name == name),
+                                "{name}"
+                            );
                         }
                         assert!(tree.all("about-signing").is_empty());
                         assert!(tree.all("about-notarization").is_empty());
@@ -6208,14 +6222,27 @@ mod tests {
                     _ => None,
                 };
                 if let Some(name) = expected_action {
-                    assert!(tree.nodes.iter().any(|node| node.role == "Button" && node.name == name), "{name}");
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|node| node.role == "Button" && node.name == name),
+                        "{name}"
+                    );
                 }
                 if page == SettingsPage::SpeechAndVoices {
                     tree.assert_heading("settings-speaker-grouping-title", 3);
                     let choices = &tree.nodes[tree.find("speaker-grouping")];
                     assert_eq!(choices.name, "Speaker grouping");
-                    assert!(tree.nodes.iter().any(|node| node.name == "Suggest duplicates (%)"));
-                    assert!(tree.nodes.iter().any(|node| node.name == "Merge automatically (%)"));
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|node| node.name == "Suggest duplicates (%)")
+                    );
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|node| node.name == "Merge automatically (%)")
+                    );
                 }
                 if page == SettingsPage::SpeechModels {
                     tree.assert_heading("settings-models-role-asr", 3);
@@ -6223,8 +6250,17 @@ mod tests {
                         tree.read(tree.find("model-asr-synthetic-model-id-name")),
                         ("Label", "Synthetic model")
                     );
-                    assert!(tree.nodes.iter().any(|node| node.name == "Show details for Synthetic model"));
-                    assert!(!tree.nodes.iter().any(|node| node.name == "synthetic-model-id"));
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|node| node.name == "Show details for Synthetic model")
+                    );
+                    assert!(
+                        !tree
+                            .nodes
+                            .iter()
+                            .any(|node| node.name == "synthetic-model-id")
+                    );
                 }
             });
         }
@@ -6382,10 +6418,7 @@ mod tests {
                 "reading-size",
                 SettingNotice::Failure(Key::SettingsSaveFailed, cause),
             );
-            this.instructions_notice = Some((
-                "Couldn't save the instructions. Synthetic cause.".into(),
-                true,
-            ));
+            this.instructions_notice = Some(Err(crate::jobs::cancelled_error()));
         });
         assert_distinct(&failed, &[]);
         for (id, text) in [
@@ -6420,7 +6453,7 @@ mod tests {
             ),
             (
                 "settings-summary-instructions-notice",
-                "Couldn't save the instructions. Synthetic cause.",
+                "Couldn't save the instructions. It was canceled. Your text is kept.",
             ),
         ] {
             assert_eq!(node(&failed, id), (Role::Alert, text), "{id}");
@@ -6457,7 +6490,7 @@ mod tests {
             });
             this.setting_notices
                 .insert("enrollment", SettingNotice::ReadingsDeleted(1));
-            this.instructions_notice = Some(("Saved.".into(), false));
+            this.instructions_notice = Some(Ok(Key::SettingsSummariesInstructionsSaved));
         });
         for (id, text) in [
             (
@@ -9869,7 +9902,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
         window
             .update(cx, |this, window, cx| {
-                assert!(!this.instructions_notice.as_ref().unwrap().1);
+                assert!(matches!(
+                    this.instructions_notice,
+                    Some(Ok(Key::SettingsSummariesInstructionsSaved))
+                ));
                 this.summary_instructions
                     .update(cx, |i, cx| i.set_value(String::new(), window, cx));
                 this.save_summary_instructions(cx);
