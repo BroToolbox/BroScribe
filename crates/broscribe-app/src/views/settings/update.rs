@@ -61,7 +61,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, MenuKey};
 use crate::jobs::{ChildKind, CliError, CliRunner, failure_text};
 use crate::state::AppState;
 use crate::ui::kit::{self, ChoiceGroup, ConfirmSpec, StatusKind, confirm_line};
@@ -69,18 +69,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{text_line, title};
 use crate::ui_state::{self, SavedUpdateOffer, UpdateCheckAttempt};
 
-pub(crate) const RECORDING_HELD: &str =
-    "Recording is off until you keep or roll back the BroScribe update.";
 const ADMIN_COMMAND: &str = "broscribe update settings set --spec-stdin";
-const AUTO_LABEL: &str = "Check for updates automatically";
-const AUTO_HELP: &str = "Checks shortly after BroScribe starts if due, then every 6 hours. Downloading and installing always wait for you.";
-const CHANNEL_LABEL: &str = "Release channel";
-const CHANNEL_HELP: &str =
-    "Stable receives tested releases. Nightly receives early pre-releases from main.";
-const CHANNEL_PENDING_HELP: &str =
-    "Finish or discard the current update before changing the release channel.";
-const CHANNEL_CUSTOM_HELP: &str =
-    "A custom update source is configured. Change the channel with the CLI.";
 
 /// Built-in update release channels selectable in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,11 +88,14 @@ impl UpdateChannel {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Stable => "Stable",
-            Self::Nightly => "Nightly",
-        }
+    pub fn label_in(self, locale: Locale) -> &'static str {
+        i18n::t_in(
+            locale,
+            match self {
+                Self::Stable => Key::UpdateChannelStable,
+                Self::Nightly => Key::UpdateChannelNightly,
+            },
+        )
     }
 
     pub fn id(self) -> &'static str {
@@ -131,8 +123,16 @@ impl Release {
         })
     }
 
-    pub fn label(&self) -> String {
-        format!("{} (build {})", self.version, self.build)
+    pub fn label_in(&self, locale: Locale) -> String {
+        // Build numbers are identifiers. Never add locale-specific grouping.
+        i18n::fmt_in(
+            locale,
+            Key::UpdateReleaseBuild,
+            &[
+                ("version", &self.version),
+                ("build", &self.build.to_string()),
+            ],
+        )
     }
 }
 
@@ -167,10 +167,10 @@ impl Expectation {
         })
     }
 
-    fn signer_text(&self) -> String {
+    fn signer_text_in(&self, locale: Locale) -> String {
         match &self.signer.signer {
-            Some(signer) => format!("Signed by {signer}"),
-            None => "Verified against the signed release manifest".into(),
+            Some(signer) => i18n::fmt_in(locale, Key::UpdateReleaseSigned, &[("signer", signer)]),
+            None => i18n::t_in(locale, Key::UpdateReleaseVerified).into(),
         }
     }
 }
@@ -314,7 +314,7 @@ impl RunnerResult {
         };
         let mut text = match &self.outcome {
             RunnerOutcome::Installed(Some(release)) | RunnerOutcome::Restored(Some(release)) => {
-                i18n::fmt_in(locale, key, &[("release", &release.label())])
+                i18n::fmt_in(locale, key, &[("release", &release.label_in(locale))])
             }
             _ => i18n::t_in(locale, key).to_owned(),
         };
@@ -486,19 +486,17 @@ impl Step {
         matches!(self, Step::Check | Step::Download)
     }
 
-    fn running_text(self) -> &'static str {
+    fn running_key(self) -> Key {
         match self {
-            Step::Status => "Reading the update state…",
-            Step::Check => "Checking for updates…",
-            Step::Download => "Downloading…",
-            Step::Discard => "Removing the download…",
-            Step::Install => {
-                "Installing… Recording stays off until you keep this version or roll back."
-            }
-            Step::Confirm => "Keeping this version…",
-            Step::Rollback => "Restoring the previous version…",
-            Step::Recover => "Recovering…",
-            Step::SettingsSet { .. } | Step::ChannelSet { .. } => "Saving…",
+            Step::Status => Key::UpdateRunningStatus,
+            Step::Check => Key::UpdateRunningCheck,
+            Step::Download => Key::UpdateRunningDownload,
+            Step::Discard => Key::UpdateRunningDiscard,
+            Step::Install => Key::UpdateRunningInstall,
+            Step::Confirm => Key::UpdateRunningConfirm,
+            Step::Rollback => Key::UpdateRunningRollback,
+            Step::Recover => Key::UpdateRunningRecover,
+            Step::SettingsSet { .. } | Step::ChannelSet { .. } => Key::CommonSaving,
         }
     }
 }
@@ -520,89 +518,91 @@ impl Pending {
     }
 }
 
-fn architecture(target: &str) -> Option<&'static str> {
+fn architecture(target: &str) -> Option<Key> {
     match target.split('-').next()? {
-        "aarch64" if target.ends_with("-darwin") => Some("Apple silicon"),
-        "x86_64" if target.ends_with("-darwin") => Some("Intel Macs"),
-        "aarch64" => Some("ARM64"),
-        "x86_64" => Some("64-bit Intel and AMD"),
+        "aarch64" if target.ends_with("-darwin") => Some(Key::UpdateReleaseApple),
+        "x86_64" if target.ends_with("-darwin") => Some(Key::UpdateReleaseIntel),
+        "aarch64" => Some(Key::UpdateReleaseArm),
+        "x86_64" => Some(Key::UpdateReleaseX86),
         _ => None,
     }
 }
 
-fn replacement_spec(pending: &Pending) -> ConfirmSpec {
+fn replacement_spec_in(locale: Locale, pending: &Pending) -> ConfirmSpec {
     let (update, install) = match pending {
         Pending::Install(update) => (update, true),
         Pending::Rollback(update) => (update, false),
     };
     let from = Release::from(&update.from);
     let to = Release::from(&update.to);
-    let architecture_label = |release: &Release| {
-        if from.target != to.target {
-            architecture(&release.target).map_or(String::new(), |arch| format!(" for {arch}"))
+    let label = |release: &Release, show_build: bool| {
+        let version = if show_build {
+            release.label_in(locale)
         } else {
-            String::new()
+            release.version.clone()
+        };
+        if from.target != to.target
+            && let Some(key) = architecture(&release.target)
+        {
+            i18n::fmt_in(
+                locale,
+                Key::UpdateReleaseTarget,
+                &[
+                    ("release", &version),
+                    ("architecture", i18n::t_in(locale, key)),
+                ],
+            )
+        } else {
+            version
         }
     };
-    let title = if install {
-        let version = if from.version == to.version {
-            to.label()
-        } else {
-            to.version.clone()
-        };
-        format!("Install BroScribe {version}{}?", architecture_label(&to))
+    let (destination, replaced, title, action, warning, changes) = if install {
+        (
+            label(&to, from.version == to.version),
+            label(&from, true),
+            Key::UpdateConfirmInstall,
+            Key::UpdateConfirmRestart,
+            Key::UpdateConfirmInstallWarning,
+            Key::UpdateConfirmInstallChanges,
+        )
     } else {
-        format!(
-            "Roll back to BroScribe {}{}?",
-            from.label(),
-            architecture_label(&from)
+        (
+            label(&from, true),
+            label(&to, true),
+            Key::UpdateConfirmRollback,
+            Key::UpdateActionRollback,
+            Key::UpdateConfirmRollbackWarning,
+            Key::UpdateConfirmRollbackChanges,
         )
     };
     let mut spec = ConfirmSpec::new(
-        confirm_line("updates-confirm-title", title),
+        confirm_line(
+            "updates-confirm-title",
+            i18n::fmt_in(locale, title, &[("release", &destination)]),
+        ),
         "updates-confirm",
         "updates-confirm-actions",
         "updates-no",
-        confirm_line(
-            "updates-yes",
-            if install {
-                "Install and restart"
-            } else {
-                "Roll back"
-            },
-        ),
+        confirm_line("updates-yes", i18n::t_in(locale, action)),
     );
     spec.primary_action = true;
     spec.irreversible = false;
-    if install {
-        spec.warning = Some(confirm_line(
-            "updates-restart-warning",
-            "BroScribe and BroScribe Agent restart. Recording stays off until you keep the new version or roll back.",
-        ));
-        spec.changes.push(confirm_line(
-            "updates-replacement",
-            format!(
-                "Replaces {}{}. {}. The signature is checked again before anything is replaced.",
-                from.label(),
-                architecture_label(&from),
-                update.signer_text()
-            ),
-        ));
-    } else {
-        spec.warning = Some(confirm_line(
-            "updates-restart-warning",
-            "BroScribe Agent restarts on the previous version.",
-        ));
-        spec.changes.push(confirm_line(
-            "updates-replacement",
-            format!(
-                "Replaces {}{}. {}.",
-                to.label(),
-                architecture_label(&to),
-                update.signer_text()
-            ),
-        ));
-    }
+    spec.scroll_title = true;
+    spec.warning = Some(confirm_line(
+        "updates-restart-warning",
+        i18n::t_in(locale, warning),
+    ));
+    spec.changes.push(confirm_line(
+        "updates-replacement",
+        i18n::fmt_in(
+            locale,
+            changes,
+            &[
+                ("release", &replaced),
+                ("signature", &update.signer_text_in(locale)),
+            ],
+        ),
+    ));
     spec
 }
 
@@ -736,21 +736,21 @@ impl UpdateHold {
         }
     }
 
-    fn words(&self) -> String {
+    fn words_in(&self, locale: Locale) -> String {
         match self {
-            Self::Waiting(update) => format!(
-                "BroScribe {} is installed. Recording stays off until you keep it or roll back.",
-                update.version
+            Self::Waiting(update) => i18n::fmt_in(
+                locale,
+                Key::UpdateHoldWaiting,
+                &[("version", &update.version)],
             ),
-            Self::Interrupted(from) => format!(
-                "An update didn't finish. Recording stays off until BroScribe {} is restored.",
-                from.label()
+            Self::Interrupted(from) => i18n::fmt_in(
+                locale,
+                Key::UpdateHoldInterrupted,
+                &[("release", &from.label_in(locale))],
             ),
-            Self::Held { handed_off: true } => {
-                "An update is finishing. Recording stays off until it finishes.".into()
-            }
+            Self::Held { handed_off: true } => i18n::t_in(locale, Key::UpdateHoldFinishing).into(),
             Self::Held { handed_off: false } => {
-                "An update step didn't finish, so recording stays off.".into()
+                i18n::t_in(locale, Key::UpdateHoldIncomplete).into()
             }
         }
     }
@@ -1321,14 +1321,14 @@ impl CompletedCheck {
         status_failed: bool,
         notices: &Entity<UpdateNotices>,
         cx: &mut App,
-    ) -> Option<String> {
+    ) -> Option<StepMessage> {
         let message = if self.manual && !status_failed {
             match &self.outcome {
                 Some(AutoCheck::Checked(CheckResult::UpToDate { installed })) => {
-                    Some(format!("BroScribe {} is up to date.", installed.label()))
+                    Some(StepMessage::UpToDate(installed.clone()))
                 }
                 Some(AutoCheck::Checked(CheckResult::NoVerifiedUpdate)) => {
-                    Some("No verified update available.".into())
+                    Some(StepMessage::Success(Key::UpdateDoneNone))
                 }
                 _ => None,
             }
@@ -1359,7 +1359,9 @@ pub(crate) enum UpdatesPrivacyState {
 
 /// Recovery is cleared by an agent status change, independent of the UI language.
 enum StepMessage {
-    Success(String),
+    Success(Key),
+    UpToDate(Release),
+    Kept(String),
     Failed(Key),
     Refused(CliError),
     RecoveryAgentStopped,
@@ -1509,7 +1511,19 @@ impl UpdateView {
             return Some((true, refusal_text_in(locale, error)));
         }
         Some(match self.message.as_ref()? {
-            StepMessage::Success(text) => (false, text.clone()),
+            StepMessage::Success(key) => (false, i18n::t_in(locale, *key).to_owned()),
+            StepMessage::UpToDate(release) => (
+                false,
+                i18n::fmt_in(
+                    locale,
+                    Key::UpdateDoneCurrent,
+                    &[("release", &release.label_in(locale))],
+                ),
+            ),
+            StepMessage::Kept(version) => (
+                false,
+                i18n::fmt_in(locale, Key::UpdateDoneKeptVersion, &[("version", version)]),
+            ),
             StepMessage::Failed(key) => (true, i18n::t_in(locale, *key).to_owned()),
             StepMessage::Refused(error) => (true, refusal_text_in(locale, error)),
             StepMessage::RecoveryAgentStopped => (
@@ -1655,7 +1669,7 @@ impl UpdateView {
                 check.outcome = Some(AutoCheck::Failed(error));
             }
             if let Some(message) = check.finish(status_failed, &self.notices, cx) {
-                self.message = Some(StepMessage::Success(message));
+                self.message = Some(message);
             }
         } else if status_failed && self.notices.read(cx).verified_notice(cx).is_some() {
             ui_state::remember_update_notice(cx, |saved| {
@@ -1969,8 +1983,7 @@ impl UpdateView {
                         Some("no_verified_update" | "up_to_date")
                     );
                     if unavailable {
-                        self.message =
-                            Some(StepMessage::Success("No verified update available.".into()));
+                        self.message = Some(StepMessage::Success(Key::UpdateDoneNone));
                     }
                     self.notices.update(cx, |notices, cx| {
                         if !unavailable {
@@ -1991,16 +2004,11 @@ impl UpdateView {
                     } else {
                         Restart::Relaunch
                     });
-                    self.message = Some(StepMessage::Success(
-                        if handed_off {
-                            "Quit BroScribe so the update can replace it. Recording stays off \
-                             until you keep the new version or roll back."
-                        } else {
-                            "The new version is installed. Restart BroScribe, then keep it or \
-                             roll back. Recording stays off until then."
-                        }
-                        .into(),
-                    ));
+                    self.message = Some(StepMessage::Success(if handed_off {
+                        Key::UpdateDoneInstallQuit
+                    } else {
+                        Key::UpdateDoneInstallRestart
+                    }));
                 }
                 Step::Confirm => {
                     self.kept = true;
@@ -2013,24 +2021,19 @@ impl UpdateView {
                                 }
                                 _ => None,
                             });
-                    self.message = Some(StepMessage::Success(version.map_or_else(
-                        || "This version is kept. Recording is available again.".into(),
-                        |version| {
-                            format!("BroScribe {version} is kept. Recording is available again.")
-                        },
-                    )));
+                    self.message = Some(match version {
+                        Some(version) => StepMessage::Kept(version.to_owned()),
+                        None => StepMessage::Success(Key::UpdateDoneKept),
+                    });
                     self.restart = None;
                 }
                 Step::Rollback => {
                     self.restart = None;
-                    self.message = Some(StepMessage::Success(
-                        if value["state"] == "handed_off" {
-                            "Quit BroScribe so the previous version can be restored."
-                        } else {
-                            "The previous version is back. Restart BroScribe to use it."
-                        }
-                        .into(),
-                    ));
+                    self.message = Some(StepMessage::Success(if value["state"] == "handed_off" {
+                        Key::UpdateDoneRollbackQuit
+                    } else {
+                        Key::UpdateDoneRollbackRestart
+                    }));
                     if value["state"] == "handed_off" {
                         self.restart = Some(Restart::QuitForRunner);
                     } else {
@@ -2038,19 +2041,17 @@ impl UpdateView {
                     }
                 }
                 Step::Discard => {
-                    self.message = Some(StepMessage::Success("The download was removed.".into()));
+                    self.message = Some(StepMessage::Success(Key::UpdateDoneDiscard));
                 }
                 Step::Recover => {
                     self.message = Some(if value["admission"]["agent"] == "not_running" {
                         StepMessage::RecoveryAgentStopped
                     } else {
-                        StepMessage::Success("Recovery finished.".into())
+                        StepMessage::Success(Key::UpdateDoneRecover)
                     });
                 }
                 Step::SettingsSet { enabled, .. } => {
-                    self.message = Some(StepMessage::Success(
-                        "Automatic update preference saved.".into(),
-                    ));
+                    self.message = Some(StepMessage::Success(Key::UpdateDoneAutomatic));
                     if !enabled {
                         self.notices.update(cx, |notices, cx| {
                             notices.set_preferences(
@@ -2064,7 +2065,7 @@ impl UpdateView {
                     }
                 }
                 Step::ChannelSet { channel, .. } => {
-                    self.message = Some(StepMessage::Success("Release channel saved.".into()));
+                    self.message = Some(StepMessage::Success(Key::UpdateDoneChannel));
                     let enabled = self.snapshot.as_ref().is_none_or(|s| s.enabled);
                     self.notices.update(cx, |notices, cx| {
                         notices.set_preferences(
@@ -2291,7 +2292,7 @@ impl UpdateView {
             opener,
             window,
             cx,
-            move |_| Some(replacement_spec(&pending)),
+            move |cx| Some(replacement_spec_in(i18n::locale(cx), &pending)),
             move |_, cx| {
                 let _ = cancel.update(cx, |this, cx| this.cancel_pending(cx));
                 true
@@ -2319,7 +2320,14 @@ impl UpdateView {
         .clone();
         Button::new(id)
             .debug_selector(move || id.to_owned())
-            .label(if install { "Install" } else { "Roll back" })
+            .label(i18n::t(
+                if install {
+                    Key::UpdateActionInstall
+                } else {
+                    Key::UpdateActionRollback
+                },
+                cx,
+            ))
             .outline()
             .track_focus(&focus)
             .map(|button| kit::disable_with_reason(button, disabled, reason, cx))
@@ -2449,18 +2457,18 @@ impl Drop for UpdateView {
 }
 
 /// The download's fraction and its words.
-fn download_progress(bytes: u64, total: u64) -> (f32, String) {
+fn download_progress_in(locale: Locale, bytes: u64, total: u64) -> (f32, String) {
     let fraction = if total == 0 {
         0.0
     } else {
         (bytes as f64 / total as f64) as f32
     };
     let text = if total == 0 {
-        "Downloading…".to_owned()
+        i18n::t_in(locale, Key::UpdateRunningDownload).to_owned()
     } else {
-        let percent = crate::ui::format::progress_percent(f64::from(fraction))
+        let percent = crate::ui::format::progress_percent_in(locale, f64::from(fraction))
             .expect("a ratio between two byte counts is finite");
-        format!("Downloading · {percent}")
+        i18n::fmt_in(locale, Key::UpdateRunningProgress, &[("percent", &percent)])
     };
     (fraction, text)
 }
@@ -2487,13 +2495,13 @@ impl Part {
 }
 
 impl UpdateView {
-    fn release_notes(notes: Option<&str>) -> Part {
+    fn release_notes(locale: Locale, notes: Option<&str>) -> Part {
         Part::Node(
             text_line(
                 "updates-release-notes",
                 Role::Label,
                 notes
-                    .unwrap_or("Release notes aren't available for this update.")
+                    .unwrap_or_else(|| i18n::t_in(locale, Key::UpdateNotesMissing))
                     .to_owned(),
             )
             .text_role(TextRole::Body),
@@ -2505,48 +2513,62 @@ impl UpdateView {
             return Vec::new();
         };
         let notices = self.notices.read(cx);
+        let locale = i18n::locale(cx);
+        let auto_label = i18n::t_in(locale, Key::UpdateAutoLabel);
+        let channel_label = i18n::t_in(locale, Key::UpdateChannelLabel);
         let checked = notices
             .checked_at
             .as_ref()
-            .map(crate::ui::format::local_date_time)
-            .unwrap_or_else(|| "Not checked yet".into());
+            .map(|at| crate::ui::format::local_date_time_in(locale, at))
+            .unwrap_or_else(|| i18n::t_in(locale, Key::UpdateNeverChecked).into());
         let installed = snapshot
             .installed
             .as_ref()
-            .map(|release| format!("BroScribe {}", release.label()))
-            .unwrap_or_else(|| {
-                "This copy can't update itself (a development build or an unsupported location)."
-                    .into()
-            });
+            .map(|release| {
+                i18n::fmt_in(
+                    locale,
+                    Key::UpdateInstalled,
+                    &[("release", &release.label_in(locale))],
+                )
+            })
+            .unwrap_or_else(|| i18n::t_in(locale, Key::UpdateUnsupported).into());
         let idle = self.phase == Phase::Ready;
         let recording = self.recording(cx);
         let can_check =
             matches!(snapshot.state, UpdateState::Idle) && idle && !recording && !notices.holding();
         let mut parts = vec![
-            Part::Node(kit::fact_row("updates-version", "Version", installed, cx)),
+            Part::Node(kit::fact_row(
+                "updates-version",
+                i18n::t(Key::UpdateVersion, cx),
+                installed,
+                cx,
+            )),
             Part::control(
                 crate::views::settings::row()
                     .child(kit::fact_row(
                         "updates-last-checked",
-                        "Last checked",
+                        i18n::t(Key::UpdateLastChecked, cx),
                         checked,
                         cx,
                     ))
                     .child(kit::disable_with_reason(
-                        Button::new("updates-check")
-                            .debug_selector(|| "updates-check".into())
-                            .label("Check for updates")
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))),
+                        kit::wrapping_action(
+                            Button::new("updates-check")
+                                .debug_selector(|| "updates-check".into())
+                                .outline(),
+                            i18n::t_menu_in(locale, MenuKey::MenuUpdateCheck, false),
+                            kit::CONTROL_MD,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))),
                         !can_check,
                         if recording {
-                            "Finish recording before checking for updates."
+                            i18n::t(Key::UpdateWaitRecording, cx)
                         } else if !snapshot.configured {
-                            "Updates aren't set up for this copy."
+                            i18n::t(Key::UpdateWaitSetup, cx)
                         } else if !snapshot.enabled {
-                            "Turn on automatic checks to use this update source."
+                            i18n::t(Key::UpdateWaitAutomatic, cx)
                         } else {
-                            "Finish the current update step first."
+                            i18n::t(Key::UpdateWaitStep, cx)
                         },
                         cx,
                     )),
@@ -2558,14 +2580,19 @@ impl UpdateView {
                     .gap_1()
                     .child(
                         crate::views::settings::row()
-                            .child(text_line("updates-auto-label", Role::Label, AUTO_LABEL))
+                            .child(
+                                text_line("updates-auto-label", Role::Label, auto_label)
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .whitespace_normal(),
+                            )
                             .child(super::render::switch_with_words(
                                 "updates-auto-state",
-                                AUTO_LABEL,
+                                auto_label,
                                 snapshot.enabled,
                                 div().debug_selector(|| "updates-auto".into()).child(
                                     Switch::new("updates-auto")
-                                        .accessibility_label(AUTO_LABEL)
+                                        .accessibility_label(auto_label)
                                         .small()
                                         .checked(snapshot.enabled)
                                         .disabled(
@@ -2581,8 +2608,12 @@ impl UpdateView {
                             )),
                     )
                     .child(
-                        text_line("updates-auto-help", Role::Label, AUTO_HELP)
-                            .text_role(TextRole::Caption),
+                        text_line(
+                            "updates-auto-help",
+                            Role::Label,
+                            i18n::t_in(locale, Key::UpdateAutoHelp),
+                        )
+                        .text_role(TextRole::Caption),
                     ),
             ),
             Part::control({
@@ -2597,12 +2628,12 @@ impl UpdateView {
                 let mut group = ChoiceGroup::new(
                     kit::choice_row().debug_selector(|| "updates-channel".into()),
                     "updates-channel",
-                    CHANNEL_LABEL,
+                    channel_label,
                 );
                 for choice in UpdateChannel::ALL {
                     group = group.option(kit::radio_option(
                         choice.id(),
-                        choice.label(),
+                        choice.label_in(locale),
                         snapshot.channel == choice.as_str(),
                         can_change_channel,
                         cx,
@@ -2610,16 +2641,19 @@ impl UpdateView {
                     ));
                 }
                 let note = if !snapshot.built_in_source {
-                    CHANNEL_CUSTOM_HELP
+                    Key::UpdateChannelCustom
                 } else if pending_update {
-                    CHANNEL_PENDING_HELP
+                    Key::UpdateChannelPending
                 } else {
-                    CHANNEL_HELP
+                    Key::UpdateChannelHelp
                 };
                 kit::field_heading(
                     "updates-channel-title",
-                    CHANNEL_LABEL,
-                    Some(("updates-channel-help".into(), note.into())),
+                    channel_label,
+                    Some((
+                        "updates-channel-help".into(),
+                        i18n::t_in(locale, note).into(),
+                    )),
                     |_| group,
                     cx,
                 )
@@ -2629,17 +2663,21 @@ impl UpdateView {
             parts.push(Part::Node(kit::status_line(
                 "updates-last-check",
                 StatusKind::Failed,
-                last_check_failure_in(i18n::locale(cx), error),
+                last_check_failure_in(locale, error),
                 cx,
             )));
         }
         if !snapshot.configured {
-            parts.push(Part::Node(kit::status_line("updates-not-configured", StatusKind::Info,
-                "Updates aren't set up for this copy of BroScribe, so it can't check for new versions.", cx)));
+            parts.push(Part::Node(kit::status_line(
+                "updates-not-configured",
+                StatusKind::Info,
+                i18n::t(Key::UpdateNotConfigured, cx),
+                cx,
+            )));
             parts.push(Part::control(
                 kit::disclosure(
                     "updates-admin",
-                    "For administrators",
+                    i18n::t(Key::UpdateAdminLabel, cx),
                     self.admin_open,
                     cx,
                     |this, _, cx| {
@@ -2654,23 +2692,32 @@ impl UpdateView {
                 parts.push(Part::Node(text_line(
                     "updates-admin-help",
                     Role::Label,
-                    "Set the update feed and trusted release keys with this command.",
+                    i18n::t(Key::UpdateAdminHelp, cx),
                 )));
                 parts.push(Part::control(
                     crate::views::settings::row()
                         .child(
                             text_line("updates-admin-command", Role::Code, ADMIN_COMMAND)
+                                .min_w_0()
+                                .max_w_full()
+                                .whitespace_normal()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_role(TextRole::Mono),
                         )
                         .child(
-                            kit::button("updates-admin-copy", "Copy", true, cx, |this, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    ADMIN_COMMAND.into(),
-                                ));
-                                this.admin_copied = true;
-                                cx.notify();
-                            })
+                            kit::button(
+                                "updates-admin-copy",
+                                i18n::t(Key::MenuEditCopy, cx),
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        ADMIN_COMMAND.into(),
+                                    ));
+                                    this.admin_copied = true;
+                                    cx.notify();
+                                },
+                            )
                             .debug_selector(|| "updates-admin-copy".into())
                             .outline(),
                         ),
@@ -2679,7 +2726,7 @@ impl UpdateView {
                     parts.push(Part::Node(kit::status_line(
                         "updates-admin-copied",
                         StatusKind::Done,
-                        "Copied.",
+                        i18n::t(Key::TemplatesCopied, cx),
                         cx,
                     )));
                 }
@@ -2690,50 +2737,64 @@ impl UpdateView {
 
     fn hold_banner(&self, hold: &UpdateHold, id: &'static str, cx: &Context<Self>) -> Div {
         let idle = self.phase == Phase::Ready && !self.recording(cx);
-        kit::banner(id, StatusKind::Attention, Role::Status, hold.words(), cx).child(
-            crate::views::settings::row().map(|row| match hold {
-                UpdateHold::Waiting(_) => row
-                    .child(
+        kit::banner(
+            id,
+            StatusKind::Attention,
+            Role::Status,
+            hold.words_in(i18n::locale(cx)),
+            cx,
+        )
+        .child(
+            crate::views::settings::row()
+                .min_w_0()
+                .max_w_full()
+                .map(|row| match hold {
+                    UpdateHold::Waiting(_) => row
+                        .child(
+                            kit::button(
+                                "updates-keep",
+                                i18n::t(Key::UpdateActionKeep, cx),
+                                idle,
+                                cx,
+                                |this, _, cx| this.keep(cx),
+                            )
+                            .debug_selector(|| "updates-keep".into())
+                            .map(|button| kit::primary(button, !idle, cx)),
+                        )
+                        .child(self.replacement_button(
+                            false,
+                            if id == "main-update-hold" {
+                                "main-update-rollback"
+                            } else {
+                                "updates-rollback"
+                            },
+                            !idle,
+                            i18n::t(Key::UpdateWaitStep, cx),
+                            cx,
+                        )),
+                    UpdateHold::Interrupted(_) => row.child(
                         kit::button(
-                            "updates-keep",
-                            "Keep this version",
+                            "updates-recover",
+                            i18n::t(Key::UpdateActionRecover, cx),
                             idle,
                             cx,
-                            |this, _, cx| this.keep(cx),
+                            |this, _, cx| this.recover(cx),
                         )
-                        .debug_selector(|| "updates-keep".into())
                         .map(|button| kit::primary(button, !idle, cx)),
-                    )
-                    .child(self.replacement_button(
-                        false,
-                        if id == "main-update-hold" {
-                            "main-update-rollback"
-                        } else {
-                            "updates-rollback"
-                        },
-                        !idle,
-                        "Finish the current update step first.",
-                        cx,
-                    )),
-                UpdateHold::Interrupted(_) => row.child(
-                    kit::button("updates-recover", "Recover", idle, cx, |this, _, cx| {
-                        this.recover(cx)
-                    })
-                    .map(|button| kit::primary(button, !idle, cx)),
-                ),
-                UpdateHold::Held { handed_off: false } => row.child(
-                    kit::button(
-                        "updates-release",
-                        "Finish recovery",
-                        idle,
-                        cx,
-                        |this, _, cx| this.recover(cx),
-                    )
-                    .debug_selector(|| "updates-release".into())
-                    .outline(),
-                ),
-                UpdateHold::Held { handed_off: true } => row,
-            }),
+                    ),
+                    UpdateHold::Held { handed_off: false } => row.child(
+                        kit::button(
+                            "updates-release",
+                            i18n::t(Key::UpdateActionFinish, cx),
+                            idle,
+                            cx,
+                            |this, _, cx| this.recover(cx),
+                        )
+                        .debug_selector(|| "updates-release".into())
+                        .outline(),
+                    ),
+                    UpdateHold::Held { handed_off: true } => row,
+                }),
         )
     }
 
@@ -2760,23 +2821,26 @@ impl UpdateView {
     fn parts(&self, cx: &Context<Self>) -> Vec<Part> {
         use crate::ui::kit::{StatusKind, status_line, status_without_wait_clock};
         let busy = self.busy();
-        let mut parts = vec![Part::Node(title("updates-title", "Updates").aria_level(2))];
+        let locale = i18n::locale(cx);
+        let mut parts = vec![Part::Node(
+            title("updates-title", i18n::t(Key::SettingsPageUpdatesTitle, cx)).aria_level(2),
+        )];
         parts.extend(self.facts(cx));
         match (&self.phase, &self.pending) {
             (Phase::Loading, _) => parts.push(Part::Node(status_line(
                 "updates-status",
                 StatusKind::Pending,
-                "Reading the update state…",
+                i18n::t(Key::UpdateRunningStatus, cx),
                 cx,
             ))),
             (Phase::Running(step), _) => parts.push(Part::Node(status_line(
                 "updates-status",
                 StatusKind::Pending,
-                step.running_text(),
+                i18n::t_in(locale, step.running_key()),
                 cx,
             ))),
             (Phase::Downloading { bytes, total }, _) => {
-                let (fraction, label) = download_progress(*bytes, *total);
+                let (fraction, label) = download_progress_in(locale, *bytes, *total);
                 let status = if *total > 0 {
                     status_without_wait_clock(
                         "updates-status",
@@ -2798,7 +2862,7 @@ impl UpdateView {
             }
             (Phase::Ready | Phase::Confirming, _) => {}
         }
-        if let Some((error, text)) = self.message_in(i18n::locale(cx)) {
+        if let Some((error, text)) = self.message_in(locale) {
             parts.push(Part::Node(status_line(
                 "updates-message",
                 if error {
@@ -2813,19 +2877,19 @@ impl UpdateView {
         if self.cancellable() {
             parts.push(Part::control(
                 Button::new("updates-cancel")
-                    .label("Cancel")
+                    .label(i18n::t(Key::CommonCancel, cx))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             ));
         }
         if let Some(restart) = self.restart {
             parts.push(Part::control(match restart {
                 Restart::Relaunch => Button::new("updates-restart")
-                    .label("Restart BroScribe")
+                    .label(i18n::t(Key::UpdateActionRestart, cx))
                     .map(|button| {
                         crate::ui::kit::disable_with_reason(
                             button,
                             busy,
-                            "Another update action is already running.",
+                            i18n::t(Key::UpdateWaitBusy, cx),
                             cx,
                         )
                     })
@@ -2835,12 +2899,12 @@ impl UpdateView {
                         }
                     })),
                 Restart::QuitForRunner => Button::new("updates-quit")
-                    .label("Quit BroScribe")
+                    .label(i18n::t(Key::CommonQuitBroscribe, cx))
                     .map(|button| {
                         crate::ui::kit::disable_with_reason(
                             button,
                             busy,
-                            "Another update action is already running.",
+                            i18n::t(Key::UpdateWaitBusy, cx),
                             cx,
                         )
                     })
@@ -2862,17 +2926,13 @@ impl UpdateView {
             })
         };
         if let Some(runner) = &snapshot.runner {
-            parts.push(note(
-                "updates-runner",
-                Role::Status,
-                runner.text_in(i18n::locale(cx)),
-            ));
+            parts.push(note("updates-runner", Role::Status, runner.text_in(locale)));
         }
         if snapshot.handed_off {
             parts.push(note(
                 "updates-handed-off",
                 Role::Status,
-                "An update step is waiting for BroScribe to quit; it continues on its own.".into(),
+                i18n::t(Key::UpdateHandedOff, cx).into(),
             ));
         }
         let confirming = self.phase == Phase::Confirming;
@@ -2883,16 +2943,16 @@ impl UpdateView {
                 parts.push(note(
                     "updates-state",
                     Role::Alert,
-                    refusal_text_in(i18n::locale(cx), &CliError::new(code, message.clone())),
+                    refusal_text_in(locale, &CliError::new(code, message.clone())),
                 ));
                 parts.push(Part::control(
                     Button::new("updates-retry")
-                        .label("Try again")
+                        .label(i18n::t(Key::CommonTryAgain, cx))
                         .map(|button| {
                             crate::ui::kit::disable_with_reason(
                                 button,
                                 !idle,
-                                "Another update action is already running.",
+                                i18n::t(Key::UpdateWaitBusy, cx),
                                 cx,
                             )
                         })
@@ -2908,16 +2968,13 @@ impl UpdateView {
                             Key::UpdateOffer,
                             &[
                                 ("version", &offer.release.version),
-                                (
-                                    "size",
-                                    &crate::ui::format::bytes_in(i18n::locale(cx), offer.size),
-                                ),
+                                ("size", &crate::ui::format::bytes_in(locale, offer.size)),
                                 ("installed", &offer.installed.version),
                             ],
                             cx,
                         ),
                     ));
-                    parts.push(Self::release_notes(offer.localized_body(i18n::locale(cx))));
+                    parts.push(Self::release_notes(locale, offer.localized_body(locale)));
                     parts.push(Part::control(
                         Button::new("updates-download")
                             .label(i18n::t(Key::CommonDownload, cx))
@@ -2925,7 +2982,7 @@ impl UpdateView {
                                 crate::ui::kit::disable_with_reason(
                                     button,
                                     !idle || self.recording(cx),
-                                    "Another update action is already running.",
+                                    i18n::t(Key::UpdateWaitBusy, cx),
                                     cx,
                                 )
                             })
@@ -2937,9 +2994,10 @@ impl UpdateView {
                 parts.push(note(
                     "updates-state",
                     Role::Label,
-                    format!(
-                        "BroScribe {} is downloaded and verified.",
-                        Release::from(&update.to).label()
+                    i18n::fmt_in(
+                        locale,
+                        Key::UpdateStaged,
+                        &[("release", &Release::from(&update.to).label_in(locale))],
                     ),
                 ));
                 let notes = self
@@ -2948,8 +3006,8 @@ impl UpdateView {
                     .downloaded
                     .as_ref()
                     .filter(|offer| offer.release == Release::from(&update.to))
-                    .and_then(|offer| offer.localized_body(i18n::locale(cx)));
-                parts.push(Self::release_notes(notes));
+                    .and_then(|offer| offer.localized_body(locale));
+                parts.push(Self::release_notes(locale, notes));
                 parts.push(Part::control(
                     div()
                         .flex()
@@ -2963,37 +3021,38 @@ impl UpdateView {
                                 || snapshot.admission_held
                                 || self.recording(cx),
                             if snapshot.agent_running != Some(true) {
-                                "Start BroScribe Agent before installing the update."
+                                i18n::t(Key::UpdateWaitAgent, cx)
                             } else if snapshot.admission_held {
-                                "Finish recovery before installing the update."
+                                i18n::t(Key::UpdateWaitRecovery, cx)
                             } else if self.recording(cx) {
-                                "Finish recording before installing the update."
+                                i18n::t(Key::UpdateWaitInstall, cx)
                             } else {
-                                "Another update action is already running."
+                                i18n::t(Key::UpdateWaitBusy, cx)
                             },
                             cx,
                         ))
                         .child(
-                            Button::new("updates-discard")
-                                .label("Remove download")
-                                .map(|button| {
-                                    crate::ui::kit::disable_with_reason(
-                                        button,
-                                        !idle,
-                                        "Another update action is already running.",
-                                        cx,
-                                    )
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
+                            kit::wrapping_action(
+                                Button::new("updates-discard"),
+                                i18n::t_in(locale, Key::UpdateActionDiscard),
+                                kit::CONTROL_MD,
+                            )
+                            .map(|button| {
+                                crate::ui::kit::disable_with_reason(
+                                    button,
+                                    !idle,
+                                    i18n::t(Key::UpdateWaitBusy, cx),
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
                         ),
                 ));
                 if snapshot.agent_running != Some(true) {
                     parts.push(note(
                         "updates-agent-needed",
                         Role::Status,
-                        "BroScribe Agent must be running to install: it keeps recording off \
-                         while BroScribe is replaced."
-                            .into(),
+                        i18n::t_in(locale, Key::UpdateAgentNeeded).into(),
                     ));
                 }
             }
@@ -3023,7 +3082,7 @@ impl Render for UpdateView {
             .id("updates")
             .min_w_0()
             .role(Role::Group)
-            .aria_label("Update settings")
+            .aria_label(i18n::t(Key::UpdateSettings, cx))
             .flex()
             .flex_col()
             .gap(crate::ui::kit::SPACE_6)
@@ -3044,7 +3103,7 @@ pub(crate) struct UpdateBannerState {
     available: Option<Release>,
     hold: Option<UpdateHold>,
     enabled: bool,
-    pending: Option<&'static str>,
+    pending: Option<Key>,
     message: Option<(bool, String)>,
     /// The kept confirmation is all that is left: the person may close it.
     dismissible: bool,
@@ -3079,8 +3138,8 @@ impl UpdateView {
             });
         }
         let pending = match self.phase {
-            Phase::Running(step) => Some(step.running_text()),
-            Phase::Loading => Some(Step::Status.running_text()),
+            Phase::Running(step) => Some(step.running_key()),
+            Phase::Loading => Some(Step::Status.running_key()),
             _ => None,
         };
         let dismissible = hold.is_none() && self.kept && self.status_message.is_none();
@@ -3119,6 +3178,9 @@ impl UpdateView {
         .child(
             div()
                 .flex()
+                .flex_wrap()
+                .min_w_0()
+                .max_w_full()
                 .items_center()
                 .gap_2()
                 .child(
@@ -3180,25 +3242,33 @@ impl gpui::RenderOnce for UpdateBanner {
                         text,
                         cx,
                     );
-                    el.child(div().flex().items_center().gap_2().child(line).when(
-                        state.dismissible,
-                        |el| {
-                            el.child(
-                                Button::new("main-update-dismiss")
-                                    .debug_selector(|| "main-update-dismiss".into())
-                                    .label(i18n::t(Key::CommonDismiss, cx))
-                                    .tab_stop(true)
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_kept(cx))),
-                            )
-                        },
-                    ))
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(line)
+                            .when(state.dismissible, |el| {
+                                el.child(
+                                    Button::new("main-update-dismiss")
+                                        .debug_selector(|| "main-update-dismiss".into())
+                                        .label(i18n::t(Key::CommonDismiss, cx))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.dismiss_kept(cx)),
+                                        ),
+                                )
+                            }),
+                    )
                 })
-                .when_some(state.pending, |el, words| {
+                .when_some(state.pending, |el, key| {
                     el.child(kit::status_line(
                         "main-update-pending",
                         StatusKind::Pending,
-                        words,
+                        i18n::t(key, cx),
                         cx,
                     ))
                 })
@@ -4253,8 +4323,42 @@ mod tests {
     }
 
     #[test]
+    fn translated_replacements_keep_the_build_numbers_architectures_and_signer() {
+        let mut update = exact(10000, 10001);
+        update.to.target = "x86_64-apple-darwin".into();
+        let install = Pending::Install(update.clone());
+        let rollback = Pending::Rollback(update.clone());
+        for (locale, title, source, destination) in [
+            (
+                Locale::PtBr,
+                "Instalar o BroScribe 1.2.0 (compilação 10001) para Macs com processador Intel?",
+                "Macs com chip da Apple",
+                "Macs com processador Intel",
+            ),
+            (
+                Locale::FrFr,
+                "Installer BroScribe 1.2.0 (compilation 10001) pour Mac avec processeur Intel\u{00a0}?",
+                "Mac avec puce Apple",
+                "Mac avec processeur Intel",
+            ),
+        ] {
+            let spec = replacement_spec_in(locale, &install);
+            assert_eq!(spec.title.1.as_ref(), title);
+            assert!(spec.changes[0].1.contains("10000"));
+            assert!(spec.changes[0].1.contains(source));
+            assert!(spec.changes[0].1.contains("TEAMID1234"));
+            let spec = replacement_spec_in(locale, &rollback);
+            assert!(spec.title.1.contains("10000"));
+            assert!(spec.title.1.contains(source));
+            assert!(spec.changes[0].1.contains("10001"));
+            assert!(spec.changes[0].1.contains(destination));
+            assert!(spec.changes[0].1.contains("TEAMID1234"));
+        }
+    }
+
+    #[test]
     fn replacements_name_their_exact_target_and_signer() {
-        let install = replacement_spec(&Pending::Install(exact(10, 11)));
+        let install = replacement_spec_in(Locale::EnUs, &Pending::Install(exact(10, 11)));
         assert_eq!(
             install.title.1.as_ref(),
             "Install BroScribe 1.2.0 (build 11)?"
@@ -4265,7 +4369,7 @@ mod tests {
                 .1
                 .contains("Replaces 1.2.0 (build 10). Signed by TEAMID1234.")
         );
-        let rollback = replacement_spec(&Pending::Rollback(exact(10, 11)));
+        let rollback = replacement_spec_in(Locale::EnUs, &Pending::Rollback(exact(10, 11)));
         assert_eq!(
             rollback.title.1.as_ref(),
             "Roll back to BroScribe 1.2.0 (build 10)?"
@@ -6581,7 +6685,7 @@ exec sleep 60
                 );
 
                 this.request_install(cx);
-                let spec = replacement_spec(this.pending().unwrap());
+                let spec = replacement_spec_in(i18n::locale(cx), this.pending().unwrap());
                 assert_eq!(
                     spec.title.1.as_ref(),
                     "Install BroScribe 1.2.0 (build 11) for Intel Macs?"
@@ -6610,7 +6714,7 @@ exec sleep 60
                 let (_, role, running, _) = find(&shown, "updates-status");
                 assert_eq!(
                     (*role, running.as_str()),
-                    (Role::Status, Step::Install.running_text())
+                    (Role::Status, i18n::t(Step::Install.running_key(), cx))
                 );
                 assert!(shown.iter().all(|(id, ..)| id != "updates-confirm"));
             })
@@ -6635,7 +6739,7 @@ exec sleep 60
         window
             .update(cx, |this, _, cx| {
                 this.request_rollback(cx);
-                let spec = replacement_spec(this.pending().unwrap());
+                let spec = replacement_spec_in(i18n::locale(cx), this.pending().unwrap());
                 assert_eq!(
                     spec.title.1.as_ref(),
                     "Roll back to BroScribe 1.2.0 (build 10) for Apple silicon?"
@@ -6654,6 +6758,14 @@ exec sleep 60
                     (*role, status.as_str()),
                     (Role::Status, "Downloading · 50%")
                 );
+                for (locale, words) in [
+                    (Locale::PtBr, "Baixando · 50%"),
+                    (Locale::FrFr, "Téléchargement · 50\u{00a0}%"),
+                ] {
+                    i18n::apply_locale(locale, cx);
+                    assert_eq!(find(&nodes(this, cx), "updates-status").2, words);
+                }
+                i18n::apply_locale(Locale::EnUs, cx);
                 this.enter(Phase::Ready);
             })
             .unwrap();
@@ -6890,6 +7002,71 @@ exec sleep 60
     }
 
     #[gpui::test]
+    fn update_controls_and_hold_relabel_at_largest_without_another_status_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        set_pending(
+            dir.path(),
+            json!({"state":"awaiting_confirmation", "from":identity(10000), "to":identity(10001), "signer":signer()}),
+            "10001",
+        );
+        let (view, cx) = modal_window(cx, cli);
+        // The pane is normally inside the Settings scroller. Give its rows
+        // room vertically and constrain the width at the largest text size.
+        let width = gpui::px(880.);
+        cx.simulate_resize(gpui::size(width, gpui::px(2400.)));
+        let reads = ran(dir.path(), "update status");
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            let tree = cx.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                crate::ui::apply_reading_size(broscribe_core::config::ReadingSize::Largest, cx);
+                window.set_rem_size(cx.theme().font_size);
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            });
+            let label = i18n::t_in(locale, Key::UpdateAutoLabel);
+            assert_eq!(tree.read(tree.find("updates-auto")), ("Switch", label));
+            assert_eq!(tree.nodes[tree.find("updates-auto-label")].name, label);
+            assert!(
+                tree.nodes[tree.find("updates-auto-state")]
+                    .name
+                    .starts_with(label)
+            );
+            tree.assert_button_label(
+                "updates-check",
+                i18n::t_menu_in(locale, MenuKey::MenuUpdateCheck, false),
+            );
+            tree.assert_button_label("updates-keep", i18n::t_in(locale, Key::UpdateActionKeep));
+            tree.assert_button_label(
+                "updates-rollback",
+                i18n::t_in(locale, Key::UpdateActionRollback),
+            );
+            assert_eq!(
+                tree.nodes[tree.find("updates-hold")].name,
+                i18n::fmt_in(locale, Key::UpdateHoldWaiting, &[("version", "1.2.0")]),
+            );
+            for selector in [
+                "updates-check",
+                "updates-auto",
+                "updates-channel",
+                "updates-keep",
+                "updates-rollback",
+            ] {
+                let bounds = cx.debug_bounds(selector).unwrap();
+                assert!(
+                    bounds.left() >= gpui::px(0.) && bounds.right() <= width,
+                    "{locale:?} {selector} {bounds:?}"
+                );
+            }
+            assert!(view.read_with(cx, |view, cx| view.notices.read(cx).holding()));
+        }
+        assert_eq!(ran(dir.path(), "update status"), reads);
+        assert_eq!(ran(dir.path(), "update confirm"), 0);
+        assert_eq!(ran(dir.path(), "update rollback"), 0);
+    }
+
+    #[gpui::test]
     fn update_facts_automatic_switch_and_admin_command_are_actionable(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6942,13 +7119,27 @@ exec sleep 60
             tree.nodes[tree.find("updates-last-checked")].name,
             format!(
                 "Last checked: {}",
-                crate::ui::format::local_date_time(&checked_at)
+                crate::ui::format::local_date_time_in(Locale::EnUs, &checked_at)
             )
         );
         assert_eq!(
             tree.nodes[tree.find("updates-release-notes")].name,
             "Synthetic change in this release."
         );
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let tree = cx.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                draw_and_read(window, cx)
+            });
+            let checked = &tree.nodes[tree.find("updates-last-checked")].name;
+            assert!(checked.starts_with(i18n::t_in(locale, Key::UpdateLastChecked)));
+            assert!(checked.ends_with(&crate::ui::format::local_date_time_in(locale, &checked_at)));
+            assert_eq!(
+                tree.nodes[tree.find("updates-release-notes")].name,
+                "Synthetic change in this release."
+            );
+            assert_eq!(saved_attempt().at, checked_at.to_utc());
+        }
 
         set_step_error(dir.path(), "check", "network", "synthetic outage");
         view.update(cx, |this, cx| this.check_for_updates(cx));
@@ -6956,6 +7147,20 @@ exec sleep 60
         assert!(saved_attempt().failed);
         let tree = cx.update(draw_and_read);
         assert_eq!(tree.nodes[tree.find("updates-last-check")].role, "Alert");
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            let tree = cx.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                draw_and_read(window, cx)
+            });
+            let alert = &tree.nodes[tree.find("updates-last-check")];
+            assert_eq!(alert.role, "Alert");
+            assert!(
+                alert
+                    .name
+                    .starts_with(i18n::t_in(locale, Key::FeedbackSettingsUpdateCheck))
+            );
+        }
+        assert_eq!(ran(dir.path(), "update check"), 2);
 
         std::fs::write(&status, json!({"update": {"state": "off"}}).to_string()).unwrap();
         view.update(cx, |this, cx| this.refresh(cx));
@@ -6981,6 +7186,18 @@ exec sleep 60
                 .and_then(|item| item.text())
                 .as_deref(),
             Some(ADMIN_COMMAND)
+        );
+        let tree = cx.update(|window, cx| {
+            i18n::apply_locale(Locale::PtBr, cx);
+            draw_and_read(window, cx)
+        });
+        assert_eq!(
+            tree.nodes[tree.find("updates-admin-command")].name,
+            ADMIN_COMMAND
+        );
+        assert_eq!(
+            tree.nodes[tree.find("updates-admin-copied")].name,
+            i18n::t_in(Locale::PtBr, Key::TemplatesCopied)
         );
     }
 
@@ -7012,6 +7229,25 @@ exec sleep 60
             assert_eq!(dialog.name, title);
             assert!(tree.nodes[tree.find("updates-restart-warning")].role == "Alert");
             assert!(tree.find("updates-restart-warning") < tree.find("updates-replacement"));
+            let pending = view.read_with(cx, |view, _| view.pending().unwrap().clone());
+            for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+                let tree = cx.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    draw_and_read(window, cx)
+                });
+                let spec = replacement_spec_in(locale, &pending);
+                let dialog = tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.role == "AlertDialog")
+                    .unwrap();
+                assert_eq!(dialog.name, spec.title.1.as_ref());
+                assert!(dialog.description.contains("TEAMID1234"));
+                assert!(dialog.description.contains(spec.changes[0].1.as_ref()));
+                tree.assert_button_label("updates-yes", &spec.action.1);
+                tree.assert_button_label("updates-no", i18n::t_in(locale, Key::CommonCancel));
+                view.read_with(cx, |view, _| assert_eq!(view.pending(), Some(&pending)));
+            }
             cx.simulate_keystrokes("enter");
             cx.run_until_parked();
             assert_eq!(ran(dir.path(), "update install"), 0);
@@ -7117,6 +7353,26 @@ exec sleep 60
             "BroScribe 1.2.0 is kept. Recording is available again."
         );
         assert!(!cx.update(|_, cx| crate::menu::update_waiting(cx)));
+        assert_eq!(ran(dir.path(), "update confirm"), 1);
+        for (locale, expected) in [
+            (Locale::PtBr, "O BroScribe 1.2.0 foi mantido."),
+            (Locale::FrFr, "BroScribe 1.2.0 est conservé."),
+            (Locale::EnUs, "BroScribe 1.2.0 is kept."),
+        ] {
+            let tree = cx.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                draw_and_read(window, cx)
+            });
+            assert!(
+                tree.nodes[tree.find("main-update-message")]
+                    .name
+                    .starts_with(expected)
+            );
+            tree.assert_button_label(
+                "main-update-dismiss",
+                i18n::t_in(locale, Key::CommonDismiss),
+            );
+        }
         assert_eq!(ran(dir.path(), "update confirm"), 1);
 
         // The confirmation does not stay forever: Dismiss closes it.

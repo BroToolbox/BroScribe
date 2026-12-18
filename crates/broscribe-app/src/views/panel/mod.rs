@@ -11502,7 +11502,7 @@ mod tests {
 
     #[gpui::test]
     fn idle_recording_controls_explain_the_update_hold(cx: &mut TestAppContext) {
-        use crate::views::update::{RECORDING_HELD, UpdateNotices, parse_status};
+        use crate::views::update::{UpdateNotices, parse_status};
         let h = Harness::new(cx);
         h.event(cx, daemon_state(None, json!([]), json!([])));
         let held = parse_status(
@@ -11516,7 +11516,13 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("panel-update-hold")),
-            ("Status", RECORDING_HELD)
+            (
+                "Status",
+                crate::i18n::t_in(
+                    crate::i18n::Locale::EnUs,
+                    crate::i18n::Key::RecordUpdateHeld
+                )
+            )
         );
         assert_eq!(
             tree.read(tree.find("panel-open-updates")),

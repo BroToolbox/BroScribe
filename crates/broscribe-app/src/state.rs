@@ -697,7 +697,7 @@ impl AppState {
         let (tx, rx) = jobs::worker_channel();
         let failure_seq = Arc::new(AtomicU64::new(0));
         let activity = cx.new(|cx: &mut Context<ActivityFeed>| {
-            cx.observe_global::<i18n::ActiveLocale>(|feed, cx| feed.relabel_deletions(cx))
+            cx.observe_global::<i18n::ActiveLocale>(|feed, cx| feed.relabel_receipts(cx))
                 .detach();
             ActivityFeed::new(failure_seq.clone())
         });

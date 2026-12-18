@@ -29,7 +29,7 @@ impl TodayView {
         } else if !self.capture.connected {
             Some("BroScribe Agent is unavailable.".into())
         } else if update_waiting(cx) {
-            Some(crate::views::update::RECORDING_HELD.into())
+            Some(crate::i18n::t(crate::i18n::Key::RecordUpdateHeld, cx).into())
         } else if self.capture.live.is_some() {
             Some("A recording is already open.".into())
         } else if [
@@ -298,11 +298,11 @@ impl TodayView {
         if update_waiting(cx) && self.capture.connected {
             return blocked(
                 None,
-                crate::views::update::RECORDING_HELD.into(),
+                crate::i18n::t(crate::i18n::Key::RecordUpdateHeld, cx).into(),
                 Some(
                     visor_action(
                         "today-recover-updates",
-                        "Open update settings",
+                        crate::i18n::t(crate::i18n::Key::RecordRecoveryUpdates, cx),
                         true,
                         cx,
                         |view, _, cx| {

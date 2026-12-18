@@ -405,6 +405,13 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
 /// [`super::ActivityAnnouncements`] re-translates them live on locale switches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SemanticText {
+    Cleanup {
+        name: Option<String>,
+        words: String,
+    },
+    RemovalList {
+        damaged: bool,
+    },
     Static(Key),
     Title {
         key: Key,
@@ -458,6 +465,10 @@ impl SemanticText {
     pub(super) fn resolve(&self, locale: Locale) -> String {
         match self {
             Self::Static(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Cleanup { name, words } => {
+                super::cleanup::detail_in(words, name.as_deref(), locale)
+            }
+            Self::RemovalList { damaged } => super::cleanup::list_problem_in(*damaged, locale),
             Self::Title { key, title } => i18n::fmt_in(locale, *key, &[("title", title)]),
             Self::FolderConflict { folders } => i18n::fmt_in(
                 locale,
@@ -2144,7 +2155,11 @@ pub(super) fn rows_from(
                     }),
                     _ => None,
                 });
-            let heading = if import_failure.is_some() && !from_queue {
+            let removal = feed.cleanup_target(&item.id).is_some();
+            let list_problem = item.id == broscribe_core::activity::UNREADABLE_CLEANUP_LIST_ROW;
+            let heading = if removal || list_problem {
+                super::cleanup::heading_key(&item.label).map(SemanticText::Static)
+            } else if import_failure.is_some() && !from_queue {
                 Some(SemanticText::Static(
                     Key::FeedbackGenerationActivityImportFailed,
                 ))
@@ -2170,7 +2185,16 @@ pub(super) fn rows_from(
             } else {
                 None
             };
-            let failure_detail = if import_failure.is_some() {
+            let failure_detail = if list_problem {
+                Some(SemanticText::RemovalList {
+                    damaged: matches!(heading, Some(SemanticText::Static(Key::CleanupListDamaged))),
+                })
+            } else if removal {
+                Some(SemanticText::Cleanup {
+                    name: feed.cleanup_target_name(&item.id).map(str::to_owned),
+                    words: item.progress.words.clone(),
+                })
+            } else if import_failure.is_some() {
                 import_failure
             } else if let Some(download) = download {
                 Some(SemanticText::DownloadFailure(download.clone()))

@@ -2832,20 +2832,21 @@ impl MainWindow {
     }
 
     fn app_banners(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        // On a short desk, reserve the height of one large action and its
-        // focus ring for notices, and give the rest to the page below them.
-        let height = window.viewport_size().height;
-        let rem = window.rem_size();
-        let banner_height = if height < rem * 30. {
-            kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
-        } else {
-            height / 3.
-        };
         let (recording_banner, recording_controls) =
             self.recording_banners.read(cx).banner_presence(cx);
         let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
             .read(cx)
             .banner_state(cx);
+        // A pending update can block recording. Leave room for its wrapped
+        // explanation and recovery buttons even at the largest reading size.
+        // On short desks keep ordinary notices to one action and its focus ring.
+        let height = window.viewport_size().height;
+        let rem = window.rem_size();
+        let banner_height = if height < rem * 30. && update_banner.is_none() {
+            kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
+        } else {
+            height / 3.
+        };
         // Per the scroll-region rules, an area with controls never becomes a
         // stop itself; when banners are text-only, it is a named text region.
         let banner_controls = !self.recording_confirmation_results.is_empty()
@@ -10314,6 +10315,26 @@ mod tests {
                 assert!(tree.all("activity-jobs").is_empty());
             });
         }
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            state.update(visual, |state, cx| {
+                let mut config = state.config().clone();
+                config.app.language = broscribe_core::config::AppLanguage::Fixed(locale);
+                state.set_config(config, cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let key = if waiting {
+                    i18n::Key::CleanupWaitingJob
+                } else {
+                    i18n::Key::ActivityCleanupDeleted
+                };
+                assert_eq!(
+                    tree.read(tree.find("activity-feedback")),
+                    ("Status", i18n::t_in(locale, key))
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -16932,6 +16953,20 @@ impl TranscriptView {\n\
     }
 
     fn glossary_protocol_literal(path: &str, words: &str) -> bool {
+        // Match the CLI's earlier terminology on input only. Display text
+        // comes from the current glossary in the locale catalogues.
+        if (path == "views/activity/cleanup.rs"
+            && matches!(
+                words,
+                "needs readable voiceprints to plan a speaker recheck"
+                    | "need readable voiceprints to plan a speaker recheck"
+            ))
+            || (path == "views/settings/uninstall.rs"
+                && words
+                    == "The helper folder {path} is missing. Applying this plan clears the obsolete reference.")
+        {
+            return true;
+        }
         // Existing disk names, session purposes, setting IDs and CLI flags.
         (matches!(
             path,

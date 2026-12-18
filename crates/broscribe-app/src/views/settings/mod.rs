@@ -58,6 +58,7 @@ use crate::i18n::{self, Key, Locale};
 use crate::jobs::CliRunner;
 use crate::jobs::{ChildKind, CliError, WorkerState, core_user_text_in, failure_text};
 use crate::state::{AppState, OtherLibrary, SettingsPage, SummarySettingsSection};
+#[cfg(test)]
 use crate::ui::format::bytes;
 use crate::ui::kit::{self, StatusKind};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -99,12 +100,8 @@ pub(crate) use storage::{recording_file_choices, recording_file_consequence_in, 
 pub(crate) const MODEL_ROLES: [&str; 4] = ["vad", "asr", "diarization", "speaker_embedding"];
 pub(super) const SPEAKER_GROUPING_CONTROL: &str = "speaker-grouping";
 
-fn ssd_caveat() -> String {
-    ssd_caveat_for(NativePlatform::host_platform())
-}
-
-fn ssd_caveat_for(host: broscribe_platform::HostPlatform) -> String {
-    storage::ssd_caveat_for_in(crate::i18n::Locale::EnUs, host).to_owned()
+fn ssd_caveat_in(locale: Locale) -> &'static str {
+    storage::ssd_caveat_for_in(locale, NativePlatform::host_platform())
 }
 
 // ---------------------------------------------------------------------------
@@ -316,13 +313,33 @@ pub(crate) enum RetentionTrigger {
     DaysSave,
 }
 
-/// Status line shown under the retention group during or after a failed dry
-/// run (SET-01).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Retain the cause, not the language in which the check or save ran.
 pub(crate) enum RetentionStatus {
     Pending,
     Saving,
-    Failed(String),
+    CheckFailed(Key),
+    OtherLibrary(OtherLibrary),
+    SaveFailed(Box<broscribe_core::Error>),
+}
+
+impl RetentionStatus {
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Pending => i18n::t_in(locale, Key::SettingsStorageRetentionChecking).into(),
+            Self::Saving => i18n::t_in(locale, Key::CommonSaving).into(),
+            Self::CheckFailed(cause) => i18n::fmt_in(
+                locale,
+                Key::FeedbackSettingsRetentionPreview,
+                &[("cause", i18n::t_in(locale, *cause))],
+            ),
+            Self::OtherLibrary(other) => retention_other_library_line_in(locale, *other),
+            Self::SaveFailed(error) => failure_text(
+                i18n::t_in(locale, Key::FeedbackSettingsRetentionSave),
+                &core_user_text_in(locale, error),
+                "",
+            ),
+        }
+    }
 }
 
 /// Shown under the retention group when a save found other saved settings
@@ -447,10 +464,14 @@ pub(crate) struct RetentionPreview {
     /// Kept voice readings (`people/*/enrollment/*.wav`).
     voice_readings: u64,
     /// What the check could not prove, by name and reason.
-    waiting: Vec<String>,
+    waiting: Vec<RetentionWaiting>,
 }
 
 impl RetentionPreview {
+    fn waiting_in(&self, locale: Locale) -> impl Iterator<Item = String> + '_ {
+        self.waiting.iter().map(move |item| item.words_in(locale))
+    }
+
     fn meetings(&self) -> u64 {
         self.recordings.saturating_add(self.held)
     }
@@ -475,15 +496,14 @@ const UNEXPECTED_ANSWER: &str = "The check gave an unexpected answer";
 /// with every count, or the cause for the Failed line. A meeting or a
 /// person the check couldn't prove is listed by name, waiting for
 /// attention; it never fails the check.
-fn parse_retention_dry_run_in(
-    locale: Locale,
+fn parse_retention_dry_run(
     value: &Value,
     proposed: Retention,
-) -> std::result::Result<RetentionPreview, String> {
+) -> std::result::Result<RetentionPreview, Key> {
     if value["dry_run"].as_bool() != Some(true)
         || value["policy"].as_str() != Some(proposed.cli_value().as_str())
     {
-        return Err(i18n::t_in(locale, Key::FeedbackSettingsRetentionUnexpected).to_owned());
+        return Err(Key::FeedbackSettingsRetentionUnexpected);
     }
     let count = |key: &str| value[key].as_u64();
     let (
@@ -504,15 +524,12 @@ fn parse_retention_dry_run_in(
         count("unreadable_people"),
     )
     else {
-        return Err(i18n::t_in(locale, Key::FeedbackSettingsRetentionUnexpected).to_owned());
+        return Err(Key::FeedbackSettingsRetentionUnexpected);
     };
     let _ = unreadable_people;
-    let mut waiting = pending_retention_lines(value, false).collect::<Vec<_>>();
+    let mut waiting = pending_retention_items(value, false).collect::<Vec<_>>();
     if unreadable > 0 {
-        waiting.push(format!(
-            "{} couldn't be read.",
-            crate::ui::format::count(unreadable, "meeting folder", "meeting folders")
-        ));
+        waiting.push(RetentionWaiting::UnreadableFolders(unreadable));
     }
     Ok(RetentionPreview {
         recordings,
@@ -528,34 +545,86 @@ fn parse_retention_dry_run_in(
     })
 }
 
-fn pending_retention_lines(
+/// Keep the preview's evidence independent of the language in which it was read.
+/// Titles are library data. Only the CLI's summary and advice are translatable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetentionWaiting {
+    Pending {
+        title: Option<String>,
+        summary: String,
+        advice: Option<String>,
+    },
+    UnreadableFolders(u64),
+}
+
+impl RetentionWaiting {
+    fn words_in(&self, locale: Locale) -> String {
+        use crate::views::activity::removal_words_in;
+        match self {
+            Self::UnreadableFolders(count) => {
+                i18n::plural_in(locale, i18n::PluralKey::RetentionUnreadableFolders, *count)
+            }
+            Self::Pending {
+                title,
+                summary,
+                advice,
+            } => {
+                let name = title
+                    .as_deref()
+                    .unwrap_or_else(|| i18n::t_in(locale, Key::RetentionUntitled));
+                let summary = removal_words_in(summary, locale);
+                let words = if let Some(advice) = advice {
+                    let advice = removal_words_in(advice, locale);
+                    format!("{summary} {advice}")
+                } else {
+                    summary
+                };
+                i18n::fmt_in(
+                    locale,
+                    Key::RetentionItem,
+                    &[("name", name), ("words", &words)],
+                )
+            }
+        }
+    }
+}
+
+fn pending_retention_items(
     value: &Value,
     include_advice: bool,
-) -> impl Iterator<Item = String> + '_ {
+) -> impl Iterator<Item = RetentionWaiting> + '_ {
     value["pending"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(move |entry| {
-            let name = entry["title"]
+        .map(move |entry| RetentionWaiting::Pending {
+            title: entry["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or("An untitled item");
-            let summary = entry["summary"].as_str().unwrap_or_default();
-            match entry["advice"].as_str().filter(|_| include_advice) {
-                Some(advice) => format!("{name}: {summary} {advice}"),
-                None => format!("{name}: {summary}"),
-            }
+                .map(str::to_owned),
+            summary: entry["summary"].as_str().unwrap_or_default().to_owned(),
+            advice: entry["advice"]
+                .as_str()
+                .filter(|_| include_advice)
+                .map(str::to_owned),
         })
+}
+
+fn pending_retention_lines_in(
+    locale: Locale,
+    value: &Value,
+    include_advice: bool,
+) -> impl Iterator<Item = String> + '_ {
+    pending_retention_items(value, include_advice).map(move |item| item.words_in(locale))
 }
 
 /// The cause shown for a failed check, never a path or an ID: the CLI's own
 /// cause when it is a [`PreviewFailure`], else one for the error's code (the
 /// message itself is never shown).
-fn retention_check_cause_in(locale: Locale, err: &CliError) -> &'static str {
+fn retention_check_cause(err: &CliError) -> Key {
     // raw-text-allowed: read as a known PreviewFailure, never shown.
     let failure = PreviewFailure::from_text(err.message.trim());
-    let key = match (failure, err.code.as_str()) {
+    match (failure, err.code.as_str()) {
         (None, "spawn") => Key::FeedbackSettingsRetentionSpawn,
         (None, "cancelled") => Key::FeedbackSettingsRetentionCanceled,
         (None, "bad_output" | "output_too_large") => Key::FeedbackSettingsRetentionUnexpected,
@@ -574,8 +643,7 @@ fn retention_check_cause_in(locale: Locale, err: &CliError) -> &'static str {
                 PreviewFailure::Failed => Key::FeedbackSettingsRetentionFailed,
             }
         }
-    };
-    i18n::t_in(locale, key)
+    }
 }
 
 /// The confirmation's words for what `preview` deletes (SET-01).
@@ -587,92 +655,95 @@ struct RetentionConfirmText {
     recordings_kept: u64,
 }
 
-fn retention_confirm_text(preview: RetentionPreview) -> RetentionConfirmText {
+fn retention_confirm_text_in(locale: Locale, preview: &RetentionPreview) -> RetentionConfirmText {
+    use i18n::{PluralKey, fmt_in, plural_in, t_in};
+
     let meetings = preview.meetings();
     let mut goes = Vec::new();
     if meetings > 0 {
-        goes.push(format!(
-            "The recordings of {} already in your library ({})",
-            crate::ui::format::count(meetings, "meeting", "meetings"),
-            bytes(preview.meeting_bytes())
+        let meetings = plural_in(locale, PluralKey::SettingsRepairMeetings, meetings);
+        let size = crate::ui::format::bytes_in(locale, preview.meeting_bytes());
+        goes.push(fmt_in(
+            locale,
+            Key::RetentionExisting,
+            &[("meetings", &meetings), ("size", &size)],
         ));
-        let held = preview.held;
-        if held > 0 {
-            let recordings = crate::ui::format::count(held, "recording", "recordings");
-            goes.push(format!(
-                "Of those, {recordings} can go after processing finishes"
+        if preview.held > 0 {
+            let recordings = plural_in(locale, PluralKey::MaintenanceRecordings, preview.held);
+            goes.push(fmt_in(
+                locale,
+                Key::RetentionHeld,
+                &[("recordings", &recordings)],
             ));
         }
     }
     if preview.related_files > 0 {
-        goes.push(related_retention_files(preview.related_files));
+        goes.push(related_retention_files_in(locale, preview.related_files));
     }
-    goes.push("Later recordings, once they qualify".to_owned());
-    match preview.voice_readings {
-        0 => {}
-        1 => goes.push("Your kept voice reading".to_owned()),
-        n => goes.push(format!("Your {n} kept voice readings")),
+    goes.push(t_in(locale, Key::RetentionLater).to_owned());
+    if preview.voice_readings > 0 {
+        goes.push(plural_in(
+            locale,
+            PluralKey::RetentionReadings,
+            preview.voice_readings,
+        ));
     }
     let warning = if meetings > 0 {
-        "Without the audio you can't replay these meetings or transcribe them again with another model."
+        Key::RetentionWarningAudio
     } else if preview.related_files > 0 {
-        "This permanently removes related files from your library or this profile."
+        Key::RetentionWarningRelated
     } else {
         match preview.voice_readings {
-            0 if preview.waiting.is_empty() => {
-                "Some recordings will stay under a per-recording Keep override."
-            }
-            0 => {
-                "Some items couldn't be checked. A later pass may delete them if the problem clears."
-            }
-            1 => {
-                "Without it you can't replay the passage you read aloud or re-embed it with another speaker model."
-            }
-            _ => {
-                "Without them you can't replay the passages you read aloud or re-embed them with another speaker model."
-            }
+            0 if preview.waiting.is_empty() => Key::RetentionWarningKept,
+            0 => Key::RetentionWarningPending,
+            1 => Key::RetentionWarningReading,
+            _ => Key::RetentionWarningReadings,
         }
     };
     RetentionConfirmText {
-        warning,
+        warning: t_in(locale, warning),
         goes,
-        waiting: preview.waiting,
+        waiting: preview.waiting_in(locale).collect(),
         recordings_kept: preview.recordings_kept,
     }
 }
 
-fn kept_recordings_change(count: u64) -> String {
-    let recordings = crate::ui::format::count(count, "recording", "recordings");
-    format!(
-        "BroScribe will clear the scheduled deletion dates and save a Keep override for {recordings}. Future passes will skip them until you choose Stop keeping."
-    )
+fn kept_recordings_change_in(locale: Locale, count: u64) -> String {
+    let recordings = i18n::plural_in(locale, i18n::PluralKey::MaintenanceRecordings, count);
+    i18n::fmt_in(locale, Key::RetentionKeep, &[("recordings", &recordings)])
 }
 
-fn related_retention_files(n: u64) -> String {
-    format!(
-        "{} such as staged recordings or playback copies",
-        crate::ui::format::count(n, "related file", "related files")
-    )
+fn related_retention_files_in(locale: Locale, n: u64) -> String {
+    i18n::plural_in(locale, i18n::PluralKey::RetentionRelatedFiles, n)
 }
 
-fn retention_rule_name(rule: Retention) -> String {
-    match rule {
-        Retention::KeepForever => "Forever".into(),
+fn retention_rule_name_in(locale: Locale, rule: Retention) -> String {
+    let key = match rule {
+        Retention::KeepForever => Key::SettingsStorageRetentionForever,
         Retention::DeleteImmediately {
             wait_until_named: false,
-        } => "Until transcribed".into(),
+        } => Key::SettingsStorageRetentionImmediate,
         Retention::DeleteImmediately {
             wait_until_named: true,
-        } => "Until transcribed and every speaker is named".into(),
-        Retention::DeleteAfterDays { days } => format!(
-            "Delete after {}",
-            crate::ui::format::count(u64::from(days), "day", "days")
-        ),
-    }
+        } => Key::SettingsStorageRetentionNamed,
+        Retention::DeleteAfterDays { days } => {
+            let count = i18n::plural_in(
+                locale,
+                i18n::PluralKey::SettingsStorageRetentionDayCount,
+                u64::from(days),
+            );
+            return i18n::fmt_in(
+                locale,
+                Key::SettingsStorageRetentionDaysA11y,
+                &[("count", &count)],
+            );
+        }
+    };
+    i18n::t_in(locale, key).to_owned()
 }
 
 /// Told once a choice is saved; a failed save is the retention group's own
-/// line ([`RetentionStatus::Failed`]), beside the choice.
+/// line ([`RetentionStatus::SaveFailed`]), beside the choice.
 type RetentionSaved<V> = Rc<dyn Fn(&mut V, &mut Context<V>)>;
 
 /// One retention choice on its way to `config.toml` (SET-01).
@@ -820,10 +891,7 @@ fn start_retention_change<V: 'static>(
         return;
     }
     if let Some(other) = other_library {
-        guard(this).status = Some(RetentionStatus::Failed(retention_other_library_line_in(
-            i18n::locale(cx),
-            other,
-        )));
+        guard(this).status = Some(RetentionStatus::OtherLibrary(other));
         return;
     }
 
@@ -846,22 +914,15 @@ fn start_retention_change<V: 'static>(
             }
             guard(this).status = None;
             cx.notify();
-            let locale = i18n::locale(cx);
             let preview = outcome
                 .map_err(|err| {
                     // The code only: the message may name a path.
                     tracing::warn!(code = %err.code, "checking a retention policy failed");
-                    retention_check_cause_in(locale, &err).to_owned()
+                    retention_check_cause(&err)
                 })
-                .and_then(|value| parse_retention_dry_run_in(locale, &value, request.proposed));
+                .and_then(|value| parse_retention_dry_run(&value, request.proposed));
             match preview {
-                Err(cause) => {
-                    guard(this).status = Some(RetentionStatus::Failed(i18n::fmt_in(
-                        locale,
-                        Key::FeedbackSettingsRetentionPreview,
-                        &[("cause", &cause)],
-                    )))
-                }
+                Err(cause) => guard(this).status = Some(RetentionStatus::CheckFailed(cause)),
                 Ok(preview) if preview.needs_no_confirmation() => {
                     guard(this).status = Some(RetentionStatus::Saving);
                     save_retention_change(
@@ -992,10 +1053,7 @@ fn save_retention_change<V: 'static>(
                     let guard = request.guard;
                     if guard(this).generation == generation {
                         guard(this).status =
-                            Some(RetentionStatus::Failed(retention_other_library_line_in(
-                                i18n::locale(cx),
-                                OtherLibrary::AgentElsewhere,
-                            )));
+                            Some(RetentionStatus::OtherLibrary(OtherLibrary::AgentElsewhere));
                     }
                     cx.notify();
                 }
@@ -1005,11 +1063,7 @@ fn save_retention_change<V: 'static>(
                     tracing::warn!(code = e.code(), "saving the retention choice");
                     let guard = request.guard;
                     if guard(this).generation == generation {
-                        guard(this).status = Some(RetentionStatus::Failed(failure_text(
-                            i18n::t(Key::FeedbackSettingsRetentionSave, cx),
-                            &core_user_text_in(i18n::locale(cx), &e),
-                            "",
-                        )));
+                        guard(this).status = Some(RetentionStatus::SaveFailed(Box::new(e)));
                     }
                     cx.notify();
                 }
@@ -1030,15 +1084,17 @@ fn open_retention_confirm_dialog<V: 'static>(
     cx: &mut App,
 ) {
     use kit::confirm_line as line;
-    let text = retention_confirm_text(preview);
-    let rule = retention_rule_name(request.proposed);
+    let proposed = request.proposed;
     let wait_until_named = matches!(
-        request.proposed,
+        proposed,
         Retention::DeleteImmediately {
             wait_until_named: true
         }
     );
     let hours = broscribe_core::retention::SWEEP_INTERVAL.as_secs() / 3600;
+    let minutes = broscribe_core::retention::DISMISS_GRACE
+        .num_minutes()
+        .unsigned_abs();
     let acted = Rc::new(Cell::new(false));
     let cancel_view = view.clone();
     let cancel_request = request.clone();
@@ -1047,13 +1103,17 @@ fn open_retention_confirm_dialog<V: 'static>(
         trigger_focus,
         window,
         cx,
-        move |_| {
+        move |cx| {
+            let locale = i18n::locale(cx);
+            let text = retention_confirm_text_in(locale, &preview);
+            let rule = retention_rule_name_in(locale, proposed);
+            let t = |key| i18n::t_in(locale, key);
             let mut spec = kit::ConfirmSpec::new(
-                line("retention-confirm-title", "Save this retention rule?"),
+                line("retention-confirm-title", t(Key::RetentionTitle)),
                 "retention-confirm-body",
                 "retention-confirm-footer",
                 "retention-confirm-cancel",
-                line("retention-confirm-delete", "Save rule"),
+                line("retention-confirm-delete", t(Key::RetentionSave)),
             );
             spec.headings = [
                 "retention-confirm-goes-heading",
@@ -1063,66 +1123,59 @@ fn open_retention_confirm_dialog<V: 'static>(
             spec.warning = Some(line("retention-confirm-warning", text.warning));
             spec.goes = text
                 .goes
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(ix, words)| line(("retention-confirm-goes", ix), words.clone()))
+                .map(|(ix, words)| line(("retention-confirm-goes", ix), words))
                 .collect();
             spec.stays = vec![
                 line(
                     ("retention-confirm-stays", 0usize),
-                    "Transcripts, summaries, names and voice data",
+                    t(Key::RetentionStaysText),
                 ),
                 line(
                     ("retention-confirm-stays", 1usize),
-                    "Files left in place at import",
+                    t(Key::RetentionStaysOriginals),
                 ),
                 line(
                     ("retention-confirm-stays", 2usize),
-                    "Recordings made before you updated BroScribe",
+                    t(Key::RetentionStaysOlder),
                 ),
             ];
             spec.changes = vec![line(
                 "retention-confirm-rule",
-                format!("New rule is “{rule}”."),
+                i18n::fmt_in(locale, Key::RetentionRule, &[("rule", &rule)]),
             )];
             if wait_until_named {
                 spec.changes.push(line(
                     "retention-confirm-dismissed",
-                    "Speakers dismissed from review count as named after 10 minutes.",
+                    i18n::plural_in(locale, i18n::PluralKey::RetentionDismissed, minutes),
                 ));
             }
             spec.changes.extend([
-                line(
-                    "retention-confirm-scope",
-                    broscribe_core::ledger::older::SCOPE_WORDS,
-                ),
+                line("retention-confirm-scope", t(Key::RetentionScope)),
                 line(
                     "retention-confirm-schedule",
-                    format!("BroScribe checks the rule at startup and about every {hours} hours."),
+                    i18n::plural_in(locale, i18n::PluralKey::RetentionSchedule, hours),
                 ),
             ]);
             if text.recordings_kept > 0 {
                 spec.changes.push(line(
                     "retention-confirm-kept",
-                    kept_recordings_change(text.recordings_kept),
+                    kept_recordings_change_in(locale, text.recordings_kept),
                 ));
             }
             if !text.waiting.is_empty() {
-                spec.changes.push(line(
-                    "retention-confirm-pending",
-                    "A pass removes an eligible item only when it can safely remove everything that \
-                     belongs to it. Activity shows items a removal pass leaves pending, with details \
-                     and Try again.",
-                ));
+                spec.changes
+                    .push(line("retention-confirm-pending", t(Key::RetentionPending)));
                 spec.changes
                     .extend(text.waiting.iter().enumerate().map(|(ix, words)| {
                         line(
                             ("retention-confirm-waiting", ix),
-                            format!("Couldn't be checked — {words}"),
+                            i18n::fmt_in(locale, Key::RetentionWaiting, &[("words", words)]),
                         )
                     }));
             }
-            spec.caveat = Some(line("retention-confirm-ssd-caveat", ssd_caveat()));
+            spec.caveat = Some(line("retention-confirm-ssd-caveat", ssd_caveat_in(locale)));
             spec.irreversible_id = "retention-confirm-irreversible";
             Some(spec)
         },
@@ -5221,7 +5274,7 @@ mod tests {
             (HostPlatform::Windows, "File History or synced backups"),
             (HostPlatform::Linux, "your backups"),
         ] {
-            let words = ssd_caveat_for(host);
+            let words = storage::ssd_caveat_for_in(Locale::EnUs, host);
             assert!(
                 words.ends_with(&format!("Copies may remain in {backup}.")),
                 "{words}"
@@ -7519,7 +7572,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
         let preview = serde_json::json!({
-            "ready": true, "confirmation": "synthetic-preview", "manual_steps": [], "steps": []
+            "ready": true, "confirmation": "synthetic-preview", "manual_steps": [
+                "Review BroScribe’s permissions in System Settings › Privacy & Security."
+            ], "steps": [{
+                "action": "Remove library", "path": "/synthetic/library", "status": "skipped"
+            }]
         });
         let cli = {
             let log = log.clone();
@@ -7545,6 +7602,35 @@ mod tests {
         });
         vcx.run_until_parked();
         assert!(has_dialog(vcx));
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            let t = |key| i18n::t_in(locale, key);
+            assert_eq!(
+                button_label(vcx, "uninstall-confirm").as_deref(),
+                Some(t(Key::UninstallConfirm))
+            );
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            let dialog = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "AlertDialog")
+                .unwrap();
+            assert_eq!(dialog.name, t(Key::UninstallTitle));
+            let kept = format!("{} (/synthetic/library)", t(Key::UninstallKeepLibrary));
+            for text in [kept.as_str(), t(Key::UninstallPermissions)] {
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|n| n.name.contains(text) || n.description.contains(text)),
+                    "missing uninstall detail in {locale:?}"
+                );
+            }
+            assert_eq!(
+                cli_log(dir.path()).matches("uninstall --dry-run").count(),
+                1
+            );
+        }
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(!has_dialog(vcx));
@@ -9993,7 +10079,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             .unwrap()
         };
         assert_eq!(
-            parse_retention_dry_run_in(Locale::EnUs, &full("processed"), PROCESSED),
+            parse_retention_dry_run(&full("processed"), PROCESSED),
             Ok(RetentionPreview {
                 recordings: 2,
                 recordings_kept: 0,
@@ -10005,16 +10091,15 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 waiting: Vec::new(),
             })
         );
-        let unexpected = Err(UNEXPECTED_ANSWER.to_owned());
+        let unexpected = Err(Key::FeedbackSettingsRetentionUnexpected);
         // An answer about another policy proves nothing about this one.
         assert_eq!(
-            parse_retention_dry_run_in(Locale::EnUs, &full("keep"), PROCESSED),
+            parse_retention_dry_run(&full("keep"), PROCESSED),
             unexpected
         );
         // Neither does the legacy `deleted` list, a real run or a missing count.
         assert_eq!(
-            parse_retention_dry_run_in(
-                Locale::EnUs,
+            parse_retention_dry_run(
                 &serde_json::json!({"dry_run": true, "policy": "processed", "deleted": []}),
                 PROCESSED
             ),
@@ -10022,10 +10107,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
         let mut not_dry = full("processed");
         not_dry["dry_run"] = false.into();
-        assert_eq!(
-            parse_retention_dry_run_in(Locale::EnUs, &not_dry, PROCESSED),
-            unexpected
-        );
+        assert_eq!(parse_retention_dry_run(&not_dry, PROCESSED), unexpected);
         for key in [
             "recordings",
             "bytes",
@@ -10038,7 +10120,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let mut partial = full("processed");
             partial.as_object_mut().unwrap().remove(key);
             assert_eq!(
-                parse_retention_dry_run_in(Locale::EnUs, &partial, PROCESSED),
+                parse_retention_dry_run(&partial, PROCESSED),
                 unexpected,
                 "{key}"
             );
@@ -10053,21 +10135,120 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             "advice": broscribe_core::cleanup::ADVICE,
         }]);
         pending["unreadable"] = 1.into();
-        let parsed = parse_retention_dry_run_in(Locale::EnUs, &pending, PROCESSED).unwrap();
+        let parsed = parse_retention_dry_run(&pending, PROCESSED).unwrap();
         assert_eq!(parsed.recordings, 2);
         assert_eq!(
-            parsed.waiting,
+            parsed.waiting_in(Locale::EnUs).collect::<Vec<_>>(),
             [
                 "Synthetic sync: 1 item is damaged.",
                 "1 meeting folder couldn't be read.",
             ]
         );
         // Nothing goes but something waits: still confirmed, by name.
-        let text = retention_confirm_text(RetentionPreview {
-            waiting: vec!["Synthetic sync: 1 item is damaged.".into()],
+        let preview = RetentionPreview {
+            waiting: pending_retention_items(&pending, false).collect(),
             ..RetentionPreview::default()
-        });
+        };
+        assert!(!preview.needs_no_confirmation());
+        let text = retention_confirm_text_in(Locale::EnUs, &preview);
         assert_eq!(text.waiting, ["Synthetic sync: 1 item is damaged."]);
+    }
+
+    #[test]
+    fn retention_waiting_lines_localize_reasons_and_advice_separately() {
+        use crate::views::activity::removal_words_in;
+        use broscribe_core::cleanup::ADVICE;
+
+        let summary = "1 item is damaged.";
+        let pending = serde_json::json!({"pending": [
+            {"title": "   ", "summary": summary, "advice": ADVICE},
+            {"title": "Orbit {words}", "summary": summary},
+        ]});
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let reason = removal_words_in(summary, locale);
+            let advice = removal_words_in(ADVICE, locale);
+            if locale != Locale::EnUs {
+                assert_ne!(reason, summary);
+                assert_ne!(advice, ADVICE);
+            }
+            let unnamed = i18n::t_in(locale, Key::RetentionUntitled);
+            let colon = if locale == Locale::FrFr { " : " } else { ": " };
+            let short = pending_retention_lines_in(locale, &pending, false).collect::<Vec<_>>();
+            let full = pending_retention_lines_in(locale, &pending, true).collect::<Vec<_>>();
+            assert_eq!(short[0], format!("{unnamed}{colon}{reason}"));
+            assert_eq!(full[0], format!("{} {advice}", short[0]));
+            assert_eq!(full[1], format!("Orbit {{words}}{colon}{reason}"));
+            assert_eq!(short[1], full[1]);
+        }
+    }
+
+    #[gpui::test]
+    fn retention_dialog_tracks_locale_without_rechecking_or_saving(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply: Value =
+            serde_json::from_str(&dry_run_reply(deletes(1, 2_500_000), 2)).unwrap();
+        reply["pending"] = serde_json::json!([{"summary":"1 item is damaged."}]);
+        reply["recording_files"] = 3.into();
+        reply["recordings_left_in_place"] = 2.into();
+        let cli = retention_cli(dir.path(), &reply.to_string(), false);
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let data = state.read_with(vcx, |state, _| state.paths().data_dir.clone());
+        choose(vcx, &view, PROCESSED_AND_NAMED, RetentionTrigger::Named);
+        vcx.run_until_parked();
+
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            assert!(has_dialog(vcx));
+            let t = |key| i18n::t_in(locale, key);
+            assert_eq!(
+                button_label(vcx, "retention-confirm-delete").as_deref(),
+                Some(t(Key::RetentionSave))
+            );
+            assert_eq!(
+                button_label(vcx, "retention-confirm-cancel").as_deref(),
+                Some(t(Key::CommonCancel))
+            );
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            let dialog = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "AlertDialog")
+                .unwrap();
+            assert_eq!(dialog.name, t(Key::RetentionTitle));
+            let expected = [
+                t(Key::RetentionWarningAudio).to_owned(),
+                t(Key::SettingsStorageRetentionNamed).to_owned(),
+                t(Key::RetentionScope).to_owned(),
+                t(Key::RetentionStaysOlder).to_owned(),
+                t(Key::RetentionPending).to_owned(),
+                t(Key::RetentionUntitled).to_owned(),
+                crate::views::activity::removal_words_in("1 item is damaged.", locale),
+                i18n::plural_in(locale, i18n::PluralKey::RetentionUnreadableFolders, 2),
+                i18n::plural_in(locale, i18n::PluralKey::RetentionDismissed, 10),
+                i18n::plural_in(locale, i18n::PluralKey::RetentionSchedule, 6),
+                crate::ui::format::bytes_in(locale, 2_500_000),
+                related_retention_files_in(locale, 2),
+                kept_recordings_change_in(locale, 2),
+                ssd_caveat_in(locale).to_owned(),
+            ];
+            for text in expected {
+                assert!(
+                    dialog.description.contains(&text),
+                    "{locale:?}: missing {text:?} in {:?}",
+                    dialog.description
+                );
+            }
+            assert_eq!(dry_runs(dir.path()), 1);
+            assert_eq!(saved_retention(&data), Retention::KeepForever);
+        }
+        click_button(vcx, "retention-confirm-cancel");
+        assert!(!has_dialog(vcx));
+        assert_eq!(saved_retention(&data), Retention::KeepForever);
+    }
+
+    fn retention_check_cause_in(locale: Locale, err: &CliError) -> &'static str {
+        i18n::t_in(locale, retention_check_cause(err))
     }
 
     #[test]
@@ -10139,6 +10320,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
 
     #[test]
     fn retention_confirmation_words_count_held_recordings_and_the_voice_reading() {
+        let retention_confirm_text = |preview| retention_confirm_text_in(Locale::EnUs, &preview);
         let text = retention_confirm_text(RetentionPreview {
             recordings_kept: 0,
             recordings: 2,
@@ -10277,8 +10459,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
 
             let line = format!("Couldn't save the retention choice. {cause}");
             assert_eq!(
-                view.read_with(vcx, |view, _| view.retention.status().cloned()),
-                Some(RetentionStatus::Failed(line.clone()))
+                view.read_with(vcx, |view, _| view
+                    .retention
+                    .status()
+                    .map(|status| status.text_in(Locale::EnUs))),
+                Some(line.clone())
             );
             let spoken = spoken_now(vcx);
             assert!(
@@ -10305,6 +10490,20 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                     assert!(!text.contains(raw), "{raw} rendered: {text}");
                 }
             }
+            for locale in [Locale::PtBr, Locale::FrFr] {
+                vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+                vcx.run_until_parked();
+                let prefix = i18n::t_in(locale, Key::FeedbackSettingsRetentionSave);
+                assert!(spoken_now(vcx).iter().any(|(id, role, text)| {
+                    id == "storage-retention-status"
+                        && *role == Role::Alert
+                        && text.starts_with(prefix)
+                        && !text.contains(cause)
+                        && !text.contains(&data)
+                        && !text.contains("zq7-private")
+                }));
+            }
+            vcx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
             if malformed {
                 assert!(
                     std::fs::read_to_string(&config)
@@ -10378,7 +10577,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_retention(PROCESSED, RetentionTrigger::Immediate, window, cx);
-                assert_eq!(this.retention.status(), Some(&RetentionStatus::Pending));
+                assert!(matches!(
+                    this.retention.status(),
+                    Some(RetentionStatus::Pending)
+                ));
             });
         });
         assert_eq!(
@@ -10414,7 +10616,13 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     /// Opens Settings on a synthetic CLI answering every dry run with
     /// `reply` (exit 1 when `fail`), chooses `processed-and-named` and
     /// returns what the retention status line says once the answer is in.
-    fn failed_check_line(cx: &mut TestAppContext, dir: &Path, reply: &str, fail: bool) -> String {
+    fn failed_check_line(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        reply: &str,
+        fail: bool,
+        cause: Key,
+    ) -> String {
         let cli = retention_cli(dir, reply, fail);
         let (state, view, vcx) = settings_root_window_with(cx, dir, Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
@@ -10431,6 +10639,25 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             .map(|(_, _, text)| text.clone())
             .collect();
         assert_eq!(lines.len(), 1, "expected one Failed Alert line: {spoken:?}");
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            let expected = i18n::fmt_in(
+                locale,
+                Key::FeedbackSettingsRetentionPreview,
+                &[("cause", i18n::t_in(locale, cause))],
+            );
+            assert!(
+                spoken_now(vcx)
+                    .iter()
+                    .any(|(id, role, text)| id == "storage-retention-status"
+                        && *role == Role::Alert
+                        && *text == expected),
+                "retained failure did not follow {locale:?}"
+            );
+            assert_eq!(dry_runs(dir), 1);
+            assert_eq!(saved_retention(&data_dir), Retention::KeepForever);
+        }
         lines[0].clone()
     }
 
@@ -10442,7 +10669,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 cx,
                 dir.path(),
                 r#"{"error":{"code":"io","message":"Library folder is unreadable"}}"#,
-                true
+                true,
+                Key::FeedbackSettingsRetentionLibrary,
             ),
             "Couldn't check which recordings this deletes. Library folder is unreadable. \
              Nothing changed."
@@ -10457,6 +10685,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             dir.path(),
             r#"{"error":{"code":"schema","message":"/synthetic/library/people/p-c3c3c3/voiceprints.json: expected value"}}"#,
             true,
+            Key::FeedbackSettingsRetentionDamaged,
         );
         assert_eq!(
             line,
@@ -10533,7 +10762,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 cx,
                 dir.path(),
                 &dry_run_reply(deletes(0, 0), 0).replace("@POLICY@", "keep"),
-                false
+                false,
+                Key::FeedbackSettingsRetentionUnexpected,
             ),
             "Couldn't check which recordings this deletes. The check gave an unexpected \
              answer. Nothing changed."
@@ -10544,7 +10774,13 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn retention_check_with_a_legacy_answer_fails(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            failed_check_line(cx, dir.path(), r#"{"dry_run":true,"deleted":[]}"#, false),
+            failed_check_line(
+                cx,
+                dir.path(),
+                r#"{"dry_run":true,"deleted":[]}"#,
+                false,
+                Key::FeedbackSettingsRetentionUnexpected
+            ),
             "Couldn't check which recordings this deletes. The check gave an unexpected \
              answer. Nothing changed."
         );
@@ -10780,7 +11016,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             has_spoken(Role::Label, "Files left in place at import"),
             "{spoken:?}"
         );
-        assert!(has_spoken(Role::Label, &ssd_caveat()), "{spoken:?}");
+        assert!(
+            has_spoken(Role::Label, ssd_caveat_in(Locale::EnUs)),
+            "{spoken:?}"
+        );
         assert!(
             has_spoken(Role::Label, "This can't be undone."),
             "{spoken:?}"
@@ -11073,7 +11312,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 // The library choice is saved while the check runs.
                 this.library_chosen(switched, other.clone(), cx);
                 assert_eq!(this.library_switch, LibrarySwitch::Waiting(other.clone()));
-                assert_eq!(this.retention.status(), None);
+                assert!(this.retention.status().is_none());
             });
         });
         vcx.run_until_parked();
@@ -11090,8 +11329,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert!(!has_dialog(vcx));
         assert_eq!(dry_runs(dir.path()), 1);
         assert_eq!(saved_retention(&data_dir), Retention::KeepForever);
-        let status = view.read_with(vcx, |this, _| this.retention.status().cloned());
-        assert_eq!(status, Some(RetentionStatus::Failed(SWITCH_PENDING.into())));
+        let status = view.read_with(vcx, |this, _| {
+            this.retention
+                .status()
+                .map(|status| status.text_in(Locale::EnUs))
+        });
+        assert_eq!(status, Some(SWITCH_PENDING.into()));
     }
 
     #[gpui::test]
@@ -11106,7 +11349,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             view.update(cx, |this, cx| {
                 this.set_retention(PROCESSED, RetentionTrigger::Immediate, window, cx);
                 this.open_setup(window, cx);
-                assert_eq!(this.retention.status(), None);
+                assert!(this.retention.status().is_none());
             });
         });
         vcx.run_until_parked();
@@ -11375,11 +11618,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert!(!has_dialog(vcx));
         assert_eq!(saved_retention(&data_dir), Retention::KeepForever);
         assert_eq!(dry_runs(dir.path()), 1);
-        let status = view.read_with(vcx, |this, _| this.retention.status().cloned());
-        assert_eq!(
-            status,
-            Some(RetentionStatus::Failed(AGENT_ELSEWHERE.into()))
-        );
+        let status = view.read_with(vcx, |this, _| {
+            this.retention
+                .status()
+                .map(|status| status.text_in(Locale::EnUs))
+        });
+        assert_eq!(status, Some(AGENT_ELSEWHERE.into()));
     }
 
     #[gpui::test]
@@ -11424,8 +11668,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert_eq!(radio_checked(vcx, "retention-keep"), Some(true));
         assert_eq!(dry_runs(dir.path()), 1);
         assert_eq!(
-            view.read_with(vcx, |this, _| this.retention.status().cloned()),
-            Some(RetentionStatus::Failed(AGENT_ELSEWHERE.into()))
+            view.read_with(vcx, |this, _| this
+                .retention
+                .status()
+                .map(|status| status.text_in(Locale::EnUs))),
+            Some(AGENT_ELSEWHERE.into())
         );
         let spoken = spoken_now(vcx);
         assert!(
@@ -11510,10 +11757,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
         assert_eq!(radio_checked(vcx, "retention-keep"), Some(true));
         assert!(!view.read_with(vcx, |this, _| this.retention.changed_elsewhere()));
-        assert_eq!(
-            view.read_with(vcx, |this, _| this.retention.status().cloned()),
-            None
-        );
+        assert!(view.read_with(vcx, |this, _| this.retention.status().is_none()));
         assert!(!has_dialog(vcx));
     }
 
