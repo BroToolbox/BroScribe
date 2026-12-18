@@ -6522,36 +6522,39 @@ mod tests {
         visual.simulate_resize(size(px(1440.), px(900.)));
 
         let check_placeholder = |visual: &mut gpui::VisualTestContext| {
-            visual.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                let field = gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| node.placeholder() == Some(TOOLBAR_SEARCH_LABEL))
-                    .expect("search field is visible");
-                let run = gpui::TextRun {
-                    len: TOOLBAR_SEARCH_LABEL.len(),
-                    font: gpui::font(cx.theme().font_family.clone()),
-                    color: cx.theme().muted_foreground,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let width = window
-                    .text_system()
-                    .shape_line(
-                        TOOLBAR_SEARCH_LABEL.into(),
-                        window.rem_size() * 0.875,
-                        &[run],
-                        None,
-                    )
-                    .width;
-                assert!(
-                    field.bounds().size.width >= width,
-                    "{field:?}, text width {width}"
-                );
-            });
+            for locale in i18n::Locale::ALL {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let hint = i18n::t_in(locale, Key::ShellSearchPlaceholder);
+                    window.draw(cx).clear(cx);
+                    let field = gpui::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|node| node.placeholder() == Some(hint))
+                        .expect("search field is visible");
+                    let run = gpui::TextRun {
+                        len: hint.len(),
+                        font: gpui::font(cx.theme().font_family.clone()),
+                        color: cx.theme().muted_foreground,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let width = window
+                        .text_system()
+                        .shape_line(hint.into(), window.rem_size() * 0.875, &[run], None)
+                        .width;
+                    assert!(
+                        width <= field.bounds().size.width,
+                        "the toolbar must fit the whole search prompt ({locale:?})"
+                    );
+                });
+            }
         };
         check_placeholder(visual);
+        visual.simulate_resize(size(px(880.), px(720.)));
+        check_placeholder(visual);
+        visual.simulate_resize(size(px(1440.), px(900.)));
 
         let saved = save_reading_size(&data, ReadingSize::Largest);
         state.update(visual, |state, cx| state.set_config(saved, cx));
@@ -6567,6 +6570,8 @@ mod tests {
 
         visual.simulate_click(search.center(), Default::default());
         visual.run_until_parked();
+        check_placeholder(visual);
+        visual.simulate_resize(size(px(880.), px(720.)));
         check_placeholder(visual);
         visual.update(|window, cx| {
             assert!(
@@ -17620,7 +17625,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                 gpui::base::test_support::snapshots(window)
                     .into_iter()
                     .any(|node| {
-                        node.placeholder() == Some("Rechercher dans les échanges, personnes, tags")
+                        node.placeholder() == Some("Chercher un mot, un nom ou un tag")
                     })
             );
         });

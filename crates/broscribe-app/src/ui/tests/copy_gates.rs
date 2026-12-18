@@ -1136,18 +1136,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "AboutView::render",
         ],
     ),
-    LocalizedScope::Items("views/search/read.rs", &["IndexFailure::user_text_in"]),
-    LocalizedScope::Items(
-        "views/search/render.rs",
-        &[
-            "Moment::speaker",
-            "SearchView::status",
-            "SearchView::failure",
-            "SearchView::meeting",
-            "SearchView::action_row",
-            "title",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/search/mod.rs"),
+    LocalizedScope::WholeFile("views/search/read.rs"),
+    LocalizedScope::WholeFile("views/search/render.rs"),
+    LocalizedScope::WholeFile("views/search/shell.rs"),
     LocalizedScope::WholeFile("views/template_catalog.rs"),
     LocalizedScope::WholeFile("views/meeting/templates.rs"),
     LocalizedScope::Items(
@@ -2083,6 +2075,10 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/meeting/saved_transcript.rs", "marker"),
         ("views/meeting/speakers.rs", "SpeakerList"),
         ("views/person_picker.rs", "ArrowUp ArrowDown Enter Escape"),
+        ("views/search/mod.rs", "home"),
+        ("views/search/read.rs", "no text vectors yet"),
+        ("views/search/read.rs", "cancelled"),
+        ("views/search/render.rs", "search-people"),
         ("jobs.rs", "the transcript changed; reload"),
     ] {
         let snippet = format!(
@@ -3224,11 +3220,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&method.attrs) {
             return;
         }
-        if self.path == "ui/sidebar.rs"
-            && matches!(
-                method.sig.ident.to_string().as_str(),
-                "id" | "icon_selector"
-            )
+        if (self.path == "ui/sidebar.rs" && method.sig.ident == "icon_selector")
+            || (matches!(self.path, "ui/sidebar.rs" | "views/search/render.rs")
+                && method.sig.ident == "id")
         {
             return;
         }
@@ -3264,6 +3258,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         | "open_scope"
                 )
             })
+        {
+            self.visit_allowlisted_string_expr(&init.expr);
+            return;
+        }
+        if self.path == "views/search/render.rs"
+            && pat_ident_name(&local.pat).as_deref() == Some("id")
+            && let Some(init) = &local.init
         {
             self.visit_allowlisted_string_expr(&init.expr);
             return;
@@ -3392,6 +3393,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     | "views/settings/integrations.rs"
             )
             || self.path.starts_with("views/panel/")
+            || (self.path == "views/search/read.rs"
+                && path_last(&expr.expr).as_deref() == Some("note"))
+            || (self.path == "views/search/mod.rs"
+                && matches!(expr.expr.as_ref(), Expr::Tuple(pair)
+                    if pair.elems.first().and_then(path_last).as_deref() == Some("direction")))
             || expr_is_keystroke_key(&expr.expr)
             || expr_is_error_code(&expr.expr)
             || (self.path == "notify/words.rs"
@@ -3439,6 +3445,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 || (self.path == "views/meeting/speakers.rs"
                     && path_last(&expr.left).as_deref() == Some("key")
                     && string_value(&expr.right).as_deref() == Some("pagedown"))
+                || (self.path == "views/search/mod.rs"
+                    && path_last(&expr.left).as_deref() == Some("direction")
+                    && string_value(&expr.right).as_deref() == Some("home"))
+                || (self.path == "views/search/read.rs"
+                    && matches!(expr.left.as_ref(), Expr::Field(f)
+                        if matches!(&f.member, syn::Member::Named(n) if n == "code"))
+                    && string_value(&expr.right).as_deref() == Some("cancelled"))
             {
                 self.visit_expr(&expr.left);
                 return;
@@ -3512,7 +3525,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && method == "render"
                 && path_last(&call.receiver).as_deref() == Some("popover"))
             || (self.path == "views/actions/render.rs" && method == "person")
-            || (self.path == "views/search/render.rs" && method == "failure")
+            || (self.path == "views/search/render.rs"
+                && matches!(method.as_str(), "failure" | "action_row" | "aria_keyshortcuts"))
+            // Search matches CLI fallback notes but displays only a local key.
+            || (self.path == "views/search/read.rs"
+                && method == "contains"
+                && path_last(&call.receiver).as_deref() == Some("note"))
             || (self.path == "views/generate.rs" && method == "live_id")
             || ((speaker || transcript || self.path == "views/person_picker.rs")
                 && method == "aria_keyshortcuts")
@@ -3829,7 +3847,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "views/actions/mod.rs" => tail.as_deref() == Some("DateField::range"),
                     "views/search/render.rs" => matches!(
                         tail.as_deref(),
-                        Some("kit::desk_card" | "kit::notice_line" | "kit::meeting_row")
+                        Some(
+                            "kit::desk_card"
+                                | "kit::notice_line"
+                                | "kit::meeting_row"
+                                | "kit::empty_state"
+                                | "kit::virtual_list"
+                                | "kit::person_avatar"
+                                | "group_heading"
+                        )
                     ),
                     "views/library/render.rs" => {
                         matches!(tail.as_deref(), Some("kit::list_row" | "kit::empty_state"))

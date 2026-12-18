@@ -539,16 +539,37 @@ mod tests {
 
     #[test]
     fn transcript_fallback_reasons_are_safe() {
-        let off =
-            "keyword search only: semantic search is unavailable (semantic search is turned off)";
-        assert_eq!(
-            MatchMode::from_reply(SearchMode::Keyword, Some(off)),
-            MatchMode::Keyword(Key::SearchDisabled)
-        );
-        let note = "keyword search only: the text model could not embed the query (/private/data)";
-        assert_eq!(
-            MatchMode::from_reply(SearchMode::Keyword, Some(note)),
-            MatchMode::Keyword(Key::SearchModelFailed)
-        );
+        for (reason, key) in [
+            (
+                "semantic search is unavailable (semantic search is turned off)",
+                Key::SearchDisabled,
+            ),
+            (
+                "no text vectors yet (run `broscribe index rebuild`)",
+                Key::SearchNeedsIndex,
+            ),
+            (
+                "semantic search is unavailable (provider example is not enabled; enable it and accept its consent text first)",
+                Key::SearchNeedsConsent,
+            ),
+            (
+                "semantic search is unavailable (model missing: /private/data)",
+                Key::SearchNeedsDownload,
+            ),
+            (
+                "the text model could not embed the query (/private/data)",
+                Key::SearchModelFailed,
+            ),
+            (
+                "unexpected service response (/private/data)",
+                Key::SearchUnavailable,
+            ),
+        ] {
+            let note = format!("keyword search only: {reason}");
+            assert_eq!(
+                MatchMode::from_reply(SearchMode::Keyword, Some(&note)),
+                MatchMode::Keyword(key)
+            );
+        }
     }
 }

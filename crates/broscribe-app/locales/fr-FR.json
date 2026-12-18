@@ -3522,7 +3522,7 @@
   "shell.sidebar.hide": "Masquer la barre latérale",
   "shell.sidebar.show": "Afficher la barre latérale",
   "shell.toolbar.aria": "Contrôles BroScribe",
-  "shell.search.placeholder": "Rechercher dans les échanges, personnes, tags",
+  "shell.search.placeholder": "Chercher un mot, un nom ou un tag",
   "shell.search.meetings_tooltip": "Rechercher des réunions",
   "shell.main_menu.button": "Menu",
   "shell.main_menu.aria": "Menu principal",

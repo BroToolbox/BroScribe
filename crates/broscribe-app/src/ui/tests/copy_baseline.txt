@@ -51,9 +51,6 @@ views/review/focus/waveform.rs	1	0c3a70cf5d0a60c3
 views/review/identity_checks.rs	6	a09c3f55c81577bc
 views/review/live_conflicts.rs	1	cf8a3e52e41f6498
 views/review/mod.rs	1	bcb41218168814e9
-views/search/mod.rs	1	912a021c90a85556
-views/search/read.rs	7	e41cb96d5b43e642
-views/search/render.rs	2	6e5c5f87778a35d8
 views/settings/mod.rs	38	f13192f15b4e952a
 views/setup/mod.rs	61	5627007c64389722
 views/today/data.rs	16	f8669eeec2229346

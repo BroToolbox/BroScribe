@@ -383,7 +383,9 @@ impl SearchView {
                                 hue: person.hue,
                             }
                         };
-                        let who = if person.is_self {
+                        let who = if person.is_self && person.name.trim().is_empty() {
+                            i18n::t(Key::PeopleListMe, cx).to_owned()
+                        } else if person.is_self {
                             i18n::fmt(Key::SearchYou, &[("name", &person.name)], cx)
                         } else {
                             person.name.clone()
