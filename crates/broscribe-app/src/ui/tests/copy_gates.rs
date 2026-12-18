@@ -1142,10 +1142,9 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/search/shell.rs"),
     LocalizedScope::WholeFile("views/template_catalog.rs"),
     LocalizedScope::WholeFile("views/meeting/templates.rs"),
-    LocalizedScope::Items(
-        "views/library/mod.rs",
-        &["search_speaker_in", "search_failure_in", "summary_in"],
-    ),
+    LocalizedScope::WholeFile("views/library/mod.rs"),
+    LocalizedScope::WholeFile("views/library/pages.rs"),
+    LocalizedScope::WholeFile("views/library/render.rs"),
     LocalizedScope::Items(
         "views/delete_meeting.rs",
         &[
@@ -1179,20 +1178,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "left_reason_in",
             "copy_details",
             "show_folder",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/library/render.rs",
-        &[
-            "row_flag",
-            "LibraryView::filter_tokens",
-            "LibraryView::empty_state",
-            "LibraryView::index_attention",
-            "LibraryView::render_meeting",
-            "LibraryView::render_now",
-            "LibraryView::import_split_button",
-            "LibraryView::waiting_section",
-            "waiting_phase_badge_and_status",
         ],
     ),
     LocalizedScope::WholeFile("views/actions/render.rs"),
@@ -2079,6 +2064,12 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/search/read.rs", "no text vectors yet"),
         ("views/search/read.rs", "cancelled"),
         ("views/search/render.rs", "search-people"),
+        ("views/library/mod.rs", "week"),
+        ("views/library/pages.rs", "search"),
+        ("views/library/pages.rs", "query"),
+        ("views/library/render.rs", "oldest"),
+        ("views/library/render.rs", "person"),
+        ("views/library/render.rs", "library-search-error"),
         ("jobs.rs", "the transcript changed; reload"),
     ] {
         let snippet = format!(
@@ -2294,6 +2285,7 @@ impl<'a> HardcodedUiVisitor<'a> {
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
+            path if path.starts_with("views/library/") => library_protocol_literal(path, value),
             // Exact CLI, key binding, option and panel identifiers only.
             "views/generate.rs" => {
                 generation_protocol_literal(value)
@@ -2767,18 +2759,21 @@ impl<'a> HardcodedUiVisitor<'a> {
                 TokenTree::Group(g) => self.flag_token_stream_strings(&g.stream(), kind),
                 TokenTree::Literal(lit) => {
                     if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
-                        // Only the keys of the attribution and speaker-confirmation payloads.
-                        if self.path == "views/meeting/mod.rs"
-                            && kind == "hardcoded string in macro `json`!"
+                        // Only keys in the CLI payloads, never the values.
+                        if kind == "hardcoded string in macro `json`!"
                             && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
                             && matches!(
-                                s.value().as_str(),
-                                "fingerprints"
-                                    | "fence"
-                                    | "meeting_id"
-                                    | "speaker_id"
-                                    | "person_id"
-                                    | "model"
+                                (self.path, s.value().as_str()),
+                                ("views/library/pages.rs", "query" | "person")
+                                    | (
+                                        "views/meeting/mod.rs",
+                                        "fingerprints"
+                                            | "fence"
+                                            | "meeting_id"
+                                            | "speaker_id"
+                                            | "person_id"
+                                            | "model"
+                                    )
                             )
                         {
                             continue;
@@ -2901,6 +2896,21 @@ fn expr_is_error_code(expr: &Expr) -> bool {
 
 fn control_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+}
+
+// Exact date, picker and command values, never the translated captions.
+#[rustfmt::skip]
+fn library_protocol_literal(path: &str, value: &str) -> bool {
+    match path {
+        "views/library/mod.rs" => matches!(value, "start_failed" | "index_repair" | "%Y"
+            | "today" | "week" | "month" | "year"),
+        "views/library/pages.rs" => matches!(value, "index_repair" | "library_changed" | "recording:"
+            | "search" | "--query-stdin" | "--mode" | "auto" | "--page-size" | "--cursor" | "--app"
+            | "--source" | "recorded" | "imported" | "--since" | "--until" | "--needs-names" | "--has-summary"),
+        "views/library/render.rs" => matches!(value, "custom" | "recorded" | "imported" | "oldest"
+            | "newest" | "index_repair" | "clear-library-filters"),
+        _ => false,
+    }
 }
 
 #[rustfmt::skip]
@@ -3308,6 +3318,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "sort-action-owner" | "sort-action-due"
                 ) | ("views/meeting/mod.rs", "voice-review-other")
                     | (
+                        "views/library/render.rs",
+                        "person" | "tag" | "app" | "source" | "date" | "count"
+                    )
+                    | (
                         "views/panel/view/render.rs",
                         "track-explanation" | "recording-details-scroll" | "live-page-scroll"
                     )
@@ -3493,6 +3507,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         })) = call.args.first()
             && match self.path {
                 "views/meeting/recording_actions.rs" => recording_protocol_literal(&text.value()),
+                path if path.starts_with("views/library/") => {
+                    library_protocol_literal(path, &text.value())
+                }
                 "views/generate.rs" => generation_protocol_literal(&text.value()),
                 "views/meeting/templates.rs" => text.value() == "template",
                 "views/meeting/header.rs" => text.value() == "reprocess",
@@ -3658,8 +3675,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 | "views/settings/maintenance.rs"
                 | "views/settings/uninstall.rs"
                 | "views/activity/actions.rs"
+                | "views/library/mod.rs"
         ) && last.as_deref() == Some("args")
-            && (self.path != "views/meeting/mod.rs" || tail.as_deref() == Some("settings::args"))
+            && (!matches!(self.path, "views/meeting/mod.rs" | "views/library/mod.rs")
+                || tail.as_deref() == Some("settings::args"))
             && call.args.len() == 1
             && let Expr::Array(argv) = &call.args[0]
         {
@@ -3754,6 +3773,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         let path = self.path;
         let allow_idx = |idx: usize| -> bool {
+            if path == "views/library/render.rs"
+                && matches!(
+                    (tail.as_deref(), idx),
+                    (Some("kit::virtual_rows"), 1) | (Some("kit::retry_line_with_id"), 0 | 1)
+                )
+            {
+                return true;
+            }
             if idx == 1
                 && matches!(
                     (path, last.as_deref()),
@@ -3844,7 +3871,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                                 | "virtual_list"
                         )
                     ),
-                    "views/actions/mod.rs" => tail.as_deref() == Some("DateField::range"),
+                    "views/actions/mod.rs" | "views/library/mod.rs" => {
+                        tail.as_deref() == Some("DateField::range")
+                    }
                     "views/search/render.rs" => matches!(
                         tail.as_deref(),
                         Some(
@@ -3858,7 +3887,18 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         )
                     ),
                     "views/library/render.rs" => {
-                        matches!(tail.as_deref(), Some("kit::list_row" | "kit::empty_state"))
+                        matches!(
+                            tail.as_deref(),
+                            Some(
+                                "kit::list_row"
+                                    | "kit::empty_state"
+                                    | "Popover::new"
+                                    | "kit::layered"
+                                    | "labelled_picker"
+                                    | "removal_result::show_folder"
+                                    | "removal_result::copy_details"
+                            )
+                        )
                     }
                     "views/today/render/library.rs" => matches!(
                         last.as_deref(),

@@ -875,6 +875,12 @@ impl MainWindow {
         &self.actions
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_recorder_connected(&self, cx: &mut App) {
+        self.recording_control
+            .update(cx, |control, cx| control.mark_connected(cx));
+    }
+
     /// The embedded Library list.
     #[cfg(test)]
     pub(crate) fn library_view(&self) -> &Entity<LibraryView> {
@@ -2836,12 +2842,15 @@ impl MainWindow {
         let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
             .read(cx)
             .banner_state(cx);
-        // A pending update can block recording. Leave room for its wrapped
-        // explanation and recovery buttons even at the largest reading size.
+        // A pending update can block recording and a missing index can hide
+        // meetings. Leave room for the explanation and action to wrap together.
         // On short desks keep ordinary notices to one action and its focus ring.
         let height = window.viewport_size().height;
         let rem = window.rem_size();
-        let banner_height = if height < rem * 30. && update_banner.is_none() {
+        let banner_height = if height < rem * 30.
+            && update_banner.is_none()
+            && !self.library_index_banner.has_controls()
+        {
             kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
         } else {
             height / 3.
@@ -6366,10 +6375,7 @@ mod tests {
         let window = cx.add_window(|window, cx| MainWindow::new(state, deps, window, cx));
         cx.run_until_parked();
         window
-            .update(cx, |view, _, cx| {
-                view.recording_control
-                    .update(cx, |control, cx| control.mark_connected(cx));
-            })
+            .update(cx, |view, _, cx| view.mark_recorder_connected(cx))
             .unwrap();
         let painted = cx
             .update_window(window.into(), |_, window, cx| {

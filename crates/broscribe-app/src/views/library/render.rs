@@ -554,7 +554,14 @@ impl LibraryView {
                     .child(self.filter_checks(cx))
             })
             .when(narrow && self.embedded, |bar| {
-                bar.child(self.search_control(false, cx))
+                // Let the field share a row with Filters at 880 px and Largest.
+                // Sort can wrap without pushing the first control above the viewport.
+                bar.child(
+                    self.search_control(false, cx)
+                        .flex_1()
+                        .flex_basis(rems(11.5))
+                        .min_w_0(),
+                )
             })
             .child(self.sort_picker(cx).ml_auto())
     }
@@ -1120,6 +1127,7 @@ impl LibraryView {
                 cx,
                 |this, _, cx| this.repair_index(cx),
             )
+            .debug_selector(|| "library-index-repair".into())
             .ghost(),
         )
     }
@@ -2041,6 +2049,14 @@ impl Render for LibraryView {
             None
         };
         let narrow = window.viewport_size().width < window.rem_size() * INLINE_FILTERS_MIN_WIDTH.0;
+        // A row of filter chips adds height above the results. At large text
+        // use the chips' spacing so focusing the list keeps search in view.
+        let tokens = self.filter_tokens(cx);
+        let row_gap = if self.embedded && compact_rows(window) && tokens.is_some() {
+            kit::SPACE_1
+        } else {
+            kit::SPACE_2
+        };
         let empty_header = (self.embedded && empty_library).then(|| {
             div()
                 .flex()
@@ -2064,9 +2080,9 @@ impl Render for LibraryView {
                 .aria_label(i18n::t_in(locale, Key::LibraryListControlsAria))
                 .flex()
                 .flex_col()
-                .gap(kit::SPACE_2)
-                .child(self.filter_bar(narrow, cx))
-                .children(self.filter_tokens(cx).map(|tokens| {
+                .gap(row_gap)
+                .child(self.filter_bar(narrow, cx).gap_y(row_gap))
+                .children(tokens.map(|tokens| {
                     kit::ScrollArea::from_div(tokens).max_h(window.viewport_size().height * 0.18)
                 }))
                 .child(
@@ -2075,7 +2091,7 @@ impl Render for LibraryView {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(kit::SPACE_2)
+                        .gap(row_gap)
                         .children(summary_words.map(|words| {
                             text_line("library-summary", Role::Status, words)
                                 .text_role(TextRole::Label)
@@ -2113,7 +2129,7 @@ impl Render for LibraryView {
             .flex_col()
             .flex_1()
             .size_full()
-            .gap(kit::SPACE_2)
+            .gap(row_gap)
             .p(if self.embedded && !narrow {
                 kit::DESK_PADDING
             } else {
