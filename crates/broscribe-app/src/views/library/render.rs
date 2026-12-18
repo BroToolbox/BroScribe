@@ -821,7 +821,9 @@ impl LibraryView {
         let open = match &run.status {
             ImportRunStatus::Done(outcome) => {
                 let name_fallback = (!run.is_manifest()).then_some(name.as_str());
-                let meetings = outcome.meetings(name_fallback).collect::<Vec<_>>();
+                let meetings = outcome
+                    .meetings_in(i18n::locale(cx), name_fallback)
+                    .collect::<Vec<_>>();
                 match meetings.as_slice() {
                     [] => None,
                     [(meeting, title)] => {

@@ -1,7 +1,8 @@
 //! Exercise the real controls and CLI boundary with synthetic, private files.
 use super::*;
 use crate::views::person_picker::fixtures;
-use broscribe_core::schema::{Meeting, Segment, Source, now};
+use broscribe_core::SpeakerId;
+use broscribe_core::schema::{Meeting, Segment, Source, Speaker, now};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -39,6 +40,17 @@ fn prepare(spec: &Value, kind: ImportKind) -> Value {
             words: vec![],
             speech_overlap: vec![],
         });
+    }
+    if kind.is_meeting() {
+        let voice = SpeakerId::new(1).unwrap();
+        let mic = SpeakerId::new(2).unwrap();
+        m.speakers = vec![Speaker::new(voice, "track"), Speaker::new(mic, "mic")];
+        m.segments.truncate(4);
+        m.segments[0].speaker = Some(voice);
+        m.segments[0].text = "Voice 2: {name}".into();
+        m.segments[2].speech_overlap.push([2., 3.]);
+        m.segments[3].track = "mic".into();
+        m.segments[3].speaker = Some(mic);
     }
     let file = json!({"meeting":m,"sha256":"abc","bytes":42});
     std::fs::write(spec["out"].as_str().unwrap(), file.to_string()).unwrap();
@@ -197,6 +209,48 @@ fn import_cancel_late_receipt_and_dismissal_cannot_repopulate_the_page(cx: &mut 
     visual.run_until_parked();
     let path = outputs.lock().unwrap().last().unwrap().clone();
     assert!(path.exists());
+    // Only the generated labels change. Even text that looks like a
+    // speaker prefix, and the complete plain-text copy, stay literal.
+    for locale in Locale::ALL {
+        visual.update(|_, cx| i18n::apply_locale(locale, cx));
+        visual.update(|window, cx| {
+            let tree = ui::a11y_tree::draw_and_read(window, cx);
+            let voice = |number| ui::format::voice_number_in(locale, number);
+            let mic = i18n::fmt_in(locale, Key::MeetingVoiceMic, &[("voice", &voice(2))]);
+            for (name, words) in [
+                (voice(1).as_str(), "Voice 2: {name}"),
+                (
+                    i18n::t_in(locale, Key::MeetingVoiceUnknown),
+                    "Synthetic line 1",
+                ),
+                (
+                    i18n::t_in(locale, Key::MeetingVoiceOverlap),
+                    "Synthetic line 2",
+                ),
+                (&mic, "Synthetic line 3"),
+            ] {
+                let expected = i18n::fmt_in(
+                    locale,
+                    Key::RetentionItem,
+                    &[("name", name), ("words", words)],
+                );
+                assert!(tree.nodes.iter().any(|node| node.name == expected));
+            }
+        });
+    }
+    sheet.update(visual, |s, cx| {
+        s.copy_result(cx);
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert!(
+            copied
+                == concat!(
+                    "[00:00:00] Voice 1: Voice 2: {name}\n",
+                    "[00:00:01] Unknown: Synthetic line 1\n",
+                    "[00:00:02] Overlapping speech: Synthetic line 2\n",
+                    "[00:00:03] Voice 2 (mic): Synthetic line 3",
+                )
+        );
+    });
     for option in [
         ResultAction::Formats,
         ResultAction::Handling,

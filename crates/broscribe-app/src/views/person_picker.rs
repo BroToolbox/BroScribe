@@ -275,10 +275,14 @@ fn build_index(mut people: Vec<PickerPerson>) -> PeopleIndex {
     }
 }
 
-/// Every registered person, ready to search (reads the disk: background
-/// executor). Empty without an index.
-pub fn load_people(lib: &Library) -> Result<PeopleIndex> {
-    load_people_excluding(lib, None, Locale::EnUs)
+/// Read the directory on the background executor, before assigning display names.
+pub(super) fn read_people(lib: &Library) -> Result<Vec<PersonSummary>> {
+    let root = lib.root();
+    match Index::open_readonly(root) {
+        Ok(index) => index.list_people(),
+        Err(Error::NotFound(_)) if !Index::path(root).exists() => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 fn load_people_excluding(
@@ -286,12 +290,7 @@ fn load_people_excluding(
     excluded: Option<&PersonId>,
     locale: Locale,
 ) -> Result<PeopleIndex> {
-    let root = lib.root();
-    let mut summaries = match Index::open_readonly(root) {
-        Ok(index) => index.list_people()?,
-        Err(Error::NotFound(_)) if !Index::path(root).exists() => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let mut summaries = read_people(lib)?;
     if let Some(excluded) = excluded {
         summaries.retain(|person| &person.id != excluded);
     }

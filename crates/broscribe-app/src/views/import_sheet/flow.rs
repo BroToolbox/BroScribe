@@ -12,7 +12,7 @@ pub(super) enum Flow {
     Result {
         transcript: Arc<TemporaryTranscript>,
         request: Box<ImportRequest>,
-        lines: Vec<String>,
+        lines: Vec<transcript::ResultLine>,
         first: usize,
         action: ResultAction,
     },
@@ -119,7 +119,7 @@ impl ImportSheet {
         let task = cx.background_executor().spawn(async move {
             let transcript =
                 TemporaryTranscript::transcribe_cancellable(&cli, &request, request.kind, cancel)?;
-            let lines = transcript.lines(true);
+            let lines = transcript.lines();
             Ok::<_, CliError>(Flow::Result {
                 transcript: Arc::new(transcript),
                 request: Box::new(request),
@@ -150,10 +150,12 @@ impl ImportSheet {
     }
 
     pub(super) fn copy_result(&mut self, cx: &mut Context<Self>) {
-        if let Flow::Result { lines, .. } = &self.flow
+        if let Flow::Result {
+            transcript, lines, ..
+        } = &self.flow
             && !lines.is_empty()
         {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(transcript.copy_text(true)));
             self.message(kit::StatusKind::Done, Key::ImportCopied, cx);
         }
     }
@@ -277,7 +279,7 @@ impl ImportSheet {
                 Some(ImportRunStatus::Done(outcome)) if outcome.0["already_exists"] == true => {
                     Key::ImportDuplicate
                 }
-                Some(ImportRunStatus::Done(outcome)) if outcome.meetings(None).next().is_some() => {
+                Some(ImportRunStatus::Done(outcome)) if outcome.meeting_rows().next().is_some() => {
                     self.flow = Flow::Submitted(id..=id);
                     self.body_scroll.set_offset(Default::default());
                     self.notice = None;

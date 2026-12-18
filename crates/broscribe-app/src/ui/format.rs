@@ -378,7 +378,7 @@ pub(crate) fn month_day_year(locale: Locale, day: NaiveDate) -> String {
 }
 
 /// Localized time: 12-hour with `U+00A0` NBSP in `en-US`, 24-hour in `pt-BR`/`fr-FR`.
-pub(crate) fn time_in<Tz: chrono::TimeZone>(locale: Locale, at: &DateTime<Tz>) -> String {
+pub(crate) fn time_in(locale: Locale, at: &impl Timelike) -> String {
     match locale {
         Locale::EnUs => {
             let (is_pm, hour12) = at.hour12();
@@ -387,6 +387,18 @@ pub(crate) fn time_in<Tz: chrono::TimeZone>(locale: Locale, at: &DateTime<Tz>) -
         }
         Locale::PtBr | Locale::FrFr => format!("{:02}:{:02}", at.hour(), at.minute()),
     }
+}
+
+/// A date and wall-clock time as entered, without interpreting a time zone.
+pub(crate) fn calendar_date_time_in(locale: Locale, value: chrono::NaiveDateTime) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::FormatDateCommaTime,
+        &[
+            ("date", &month_day_year(locale, value.date())),
+            ("time", &time_in(locale, &value)),
+        ],
+    )
 }
 
 /// Localized time in the local timezone.

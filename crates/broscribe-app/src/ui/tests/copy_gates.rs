@@ -889,22 +889,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     ),
     LocalizedScope::WholeFile("views/import_sheet/render.rs"),
     LocalizedScope::WholeFile("views/import_sheet/flow.rs"),
-    LocalizedScope::Items(
-        "views/import_sheet.rs",
-        &[
-            "ImportForm::validate_in",
-            "ImportSheet::new",
-            "ImportSheet::heading",
-            "ImportSheet::pick",
-            "ImportSheet::pick_command",
-            "ImportSheet::prompt_paths",
-            "ImportSheet::append_paths",
-            "ImportSheet::cancel_shortcut",
-            "ImportSheet::cancel",
-            "ParticipantList::update_query",
-            "ParticipantList::render_item",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/import_sheet.rs"),
+    LocalizedScope::WholeFile("views/import_sheet/transcript.rs"),
     LocalizedScope::WholeFile("views/settings/about_page.rs"),
     LocalizedScope::WholeFile("views/settings/agents.rs"),
     LocalizedScope::WholeFile("views/settings/integrations.rs"),
@@ -2064,6 +2050,13 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/search/read.rs", "no text vectors yet"),
         ("views/search/read.rs", "cancelled"),
         ("views/search/render.rs", "search-people"),
+        ("views/import_sheet.rs", "reference"),
+        ("views/import_sheet.rs", "title"),
+        ("views/import_sheet/transcript.rs", "import"),
+        (
+            "views/import_sheet/transcript.rs",
+            "Could not read the temporary transcript.",
+        ),
         ("views/library/mod.rs", "week"),
         ("views/library/pages.rs", "search"),
         ("views/library/pages.rs", "query"),
@@ -2285,6 +2278,9 @@ impl<'a> HardcodedUiVisitor<'a> {
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
+            "views/import_sheet.rs" | "views/import_sheet/transcript.rs" => {
+                import_protocol_literal(self.path, value, kind)
+            }
             path if path.starts_with("views/library/") => library_protocol_literal(path, value),
             // Exact CLI, key binding, option and panel identifiers only.
             "views/generate.rs" => {
@@ -2764,7 +2760,12 @@ impl<'a> HardcodedUiVisitor<'a> {
                             && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
                             && matches!(
                                 (self.path, s.value().as_str()),
-                                ("views/library/pages.rs", "query" | "person")
+                                ("views/import_sheet.rs", "path" | "title" | "participants")
+                                    | (
+                                        "views/import_sheet/transcript.rs",
+                                        "transcript" | "out" | "format" | "timestamps" | "path"
+                                    )
+                                    | ("views/library/pages.rs", "query" | "person")
                                     | (
                                         "views/meeting/mod.rs",
                                         "fingerprints"
@@ -2896,6 +2897,27 @@ fn expr_is_error_code(expr: &Expr) -> bool {
 
 fn control_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+}
+
+// Import arguments, file formats, activity IDs and exact matches against CLI notes.
+#[rustfmt::skip]
+fn import_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
+    match path {
+        "views/import_sheet/transcript.rs" => matches!(value, "import" | "--spec-stdin"
+            | "save-transcript" | "export-transcript" | "--handling" | "transcript.json" | "broscribe-"),
+        "views/import_sheet.rs" => matches!(value,
+            "%Y-%m-%d" | "%Y-%m-%d %H:%M" | "copy" | "reference" | "move"
+            | "import" | "imported" | "show" | "--handling" | "--transcribe-only" | "--kind"
+            | "other-audio" | "--lang" | "--auto-language" | "--date" | "--spec-stdin"
+            | "mp4" | "mov" | "m4v" | "mkv" | "webm" | "json" | "\"format\""
+            | "decode" | "reembed_meetings" | "reembed_unavailable" | "--lang "
+            | "failed" | "issues" | "deleted" | "no_usable_speech" | "missing" | "closing" | "bad_path"
+            | "its recording is not available to re-embed, so it was not resolved" | "meeting "
+            | "hints changed in another manifest" | "the hint evidence of this batch kept changing"
+            | "Entry " | " was copied into the library from BroScribe storage."
+        ) || (kind == "hardcoded format template" && matches!(value, "import-sheet: " | "“ ” is not an email address")),
+        _ => false,
+    }
 }
 
 // Exact date, picker and command values, never the translated captions.
@@ -3506,6 +3528,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             ..
         })) = call.args.first()
             && match self.path {
+                "views/import_sheet.rs" | "views/import_sheet/transcript.rs" => {
+                    import_protocol_literal(self.path, &text.value(), "hardcoded UI string")
+                }
                 "views/meeting/recording_actions.rs" => recording_protocol_literal(&text.value()),
                 path if path.starts_with("views/library/") => {
                     library_protocol_literal(path, &text.value())
@@ -3653,6 +3678,37 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
 
+        // Picker and parser diagnostics. The form translates the failure by field.
+        if self.path == "views/import_sheet.rs"
+            && last.as_deref() == Some("Err")
+            && call.args.len() == 1
+            && matches!(
+                string_value(&call.args[0]).as_deref(),
+                Some(
+                    "Couldn’t open the file picker."
+                        | "missing “>” after the email"
+                        | "nothing may follow “<email>”"
+                        | "missing “<” before the email"
+                        | "give a name, an email or both"
+                )
+            )
+        {
+            return;
+        }
+        // Temporary transcript failures are mapped to localized keys before display.
+        if self.path == "views/import_sheet/transcript.rs"
+            && tail.as_deref() == Some("CliError::new")
+            && call.args.len() == 2
+            && matches!(
+                string_value(&call.args[0]).as_deref(),
+                Some("io" | "invalid_input" | "invalid_output")
+            )
+        {
+            if !is_str_literal(&call.args[1]) {
+                self.visit_expr(&call.args[1]);
+            }
+            return;
+        }
         // These fallback diagnostics are never used as UI text.
         if matches!(
             self.path,

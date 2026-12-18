@@ -2722,6 +2722,7 @@
   "feedback.import.kept_file": "BroScribe a conservé le fichier déplacé dans le dossier de la bibliothèque pour éviter toute perte. Déplacez-le hors de ce dossier avant de masquer cet élément.",
   "feedback.import.managed": "Le fichier a été copié dans la bibliothèque depuis l’espace de stockage de BroScribe.",
   "feedback.import.meetings": "Importation de réunions",
+  "feedback.import.meeting_number": "Réunion {n}",
   "feedback.import.meetings_done": "Importation des réunions terminée",
   "feedback.import.missing": {
     "one": "L’enregistrement est introuvable. Remettez le fichier audio à son emplacement d’origine avant de relancer ce manifeste.",
@@ -4072,6 +4073,7 @@
   "import.language": "Langue",
   "import.storage": "Fichier de l’enregistrement",
   "import.participants": "Participants",
+  "import.participant_example": "Nom <alex@example.com>",
   "import.add_name": "Ajouter « {name} »",
   "import.participants_hint": "Pour chaque enregistrement, les participants aident à identifier les intervenants sans jamais confirmer une voix.",
   "import.add_participants": "Ajouter des participants",
