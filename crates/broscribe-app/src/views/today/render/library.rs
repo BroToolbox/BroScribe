@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::i18n::{self, Key, PluralKey};
+use crate::i18n::{self, Key, Locale, MenuKey, PluralKey};
 use crate::ui::kit::Button;
 use broscribe_core::schema::{ProcessingStatus, Source};
 use chrono::Local;
@@ -20,10 +20,9 @@ use crate::ui::kit::{
 };
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, format};
+use crate::views::actions::data::meeting_title;
 use crate::views::today::TodayView;
-use crate::views::today::data::{
-    IndexProblem, NEEDS_LIMIT, Recent, ReviewDestination, meeting_title, plural,
-};
+use crate::views::today::data::{IndexProblem, NEEDS_LIMIT, Recent, ReviewDestination};
 
 impl TodayView {
     fn prompt_rows(&self, cx: &Context<Self>) -> Vec<Div> {
@@ -85,7 +84,26 @@ impl TodayView {
         rows
     }
 
+    // Both Retry and Needs you use Activity's published title. Its English
+    // fallback can also be a real title, so require evidence from Recent.
+    pub(super) fn activity_title<'a>(
+        &self,
+        id: &broscribe_core::MeetingId,
+        title: &'a str,
+        locale: Locale,
+    ) -> &'a str {
+        let untitled = title == i18n::t_in(Locale::EnUs, Key::CommonUntitledMeeting)
+            && self.rows.as_ref().is_some_and(|rows| {
+                rows.recent
+                    .iter()
+                    .any(|r| &r.hit.meeting_id == id && r.hit.title.is_none())
+            });
+        meeting_title((!untitled).then_some(title), locale)
+    }
+
     pub(super) fn needs(&self, cx: &Context<Self>) -> Option<Div> {
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
         let mut rows = self.prompt_rows(cx);
         let mut seen = BTreeSet::new();
         let failed = self
@@ -103,7 +121,10 @@ impl TodayView {
                             .suppressed_recording_meetings
                             .contains(&entry.meeting_id))
             })
-            .map(|entry| (&entry.meeting_id, entry.title.as_str(), entry.save_failed));
+            .map(|entry| {
+                let title = self.activity_title(&entry.meeting_id, &entry.title, locale);
+                (&entry.meeting_id, title, entry.save_failed)
+            });
         let recent_failed = self
             .rows
             .iter()
@@ -127,7 +148,7 @@ impl TodayView {
             .map(|recent| {
                 (
                     &recent.hit.meeting_id,
-                    meeting_title(recent.hit.title.as_deref()),
+                    meeting_title(recent.hit.title.as_deref(), locale),
                     false,
                 )
             });
@@ -138,7 +159,7 @@ impl TodayView {
             let id = id.clone();
             let button = kit::design_button(
                 format!("today-failed-open-{id}"),
-                "Open meeting",
+                t(Key::ActionsOpenMeeting),
                 small(),
                 cx,
                 {
@@ -146,16 +167,24 @@ impl TodayView {
                     move |view, _, cx| view.open_meeting(id.clone(), cx)
                 },
             )
-            .accessibility_label(format!("Open meeting {title}"))
+            .accessibility_label(i18n::fmt_in(
+                locale,
+                Key::ActivityActionOpenMeetingA11y,
+                &[("title", title)],
+            ))
             .tooltip(title);
             rows.push(need(
                 format!("today-failed-{id}"),
                 FlagKind::Failed,
-                if save_failed {
-                    format!("Check the recording for “{title}”")
-                } else {
-                    format!("Couldn’t transcribe “{title}”")
-                },
+                i18n::fmt_in(
+                    locale,
+                    if save_failed {
+                        Key::TodayNeedsCheckRecording
+                    } else {
+                        Key::TodayNeedsFailed
+                    },
+                    &[("title", title)],
+                ),
                 None,
                 [kit::focus_target(button).into_any_element()],
                 cx,
@@ -165,16 +194,23 @@ impl TodayView {
         }
 
         let update = match &self.update {
-            UpdateMenu::Available(version) => {
-                Some((format!("BroScribe {version} is available"), "Review update"))
-            }
-            UpdateMenu::Finish(version) if self.capture.live.is_some() => Some((
-                format!("Keep BroScribe {version} or roll back"),
-                "Open update settings",
+            UpdateMenu::Available(version) => Some((
+                i18n::fmt_menu(
+                    MenuKey::NotifyUpdateAvailableTitle,
+                    false,
+                    &[("version", version)],
+                    cx,
+                ),
+                t(Key::TodayNeedsReviewUpdate),
             )),
-            UpdateMenu::Recover if self.capture.live.is_some() => {
-                Some(("An update needs attention".into(), "Open update settings"))
-            }
+            UpdateMenu::Finish(version) if self.capture.live.is_some() => Some((
+                i18n::fmt_in(locale, Key::TodayNeedsFinishUpdate, &[("version", version)]),
+                t(Key::RecordRecoveryUpdates),
+            )),
+            UpdateMenu::Recover if self.capture.live.is_some() => Some((
+                t(Key::TodayNeedsUpdate).to_owned(),
+                t(Key::RecordRecoveryUpdates),
+            )),
             _ => None,
         };
         if let Some((title, action)) = update {
@@ -199,8 +235,14 @@ impl TodayView {
             && let Some(library) = &self.rows
         {
             for (i, review) in library.review.iter().enumerate() {
-                let destination = review.destination.clone();
-                let label = destination.label();
+                let (title, detail, destination) = review.display_in(locale);
+                let label = match destination {
+                    ReviewDestination::Identify(_) => {
+                        i18n::t_menu_in(locale, MenuKey::MenuMeetingNameVoices, false)
+                    }
+                    ReviewDestination::Review => t(Key::PeopleSectionReview),
+                    ReviewDestination::Duplicates => t(Key::TodayNeedsReviewDuplicates),
+                };
                 let button = kit::design_button(
                     ("today-review-action", i),
                     label,
@@ -218,23 +260,27 @@ impl TodayView {
                         });
                     },
                 )
-                .accessibility_label(format!("{label} · {}", review.title));
+                .accessibility_label(format!("{label} · {title}"));
                 rows.push(need(
                     ("today-review-row", i),
                     FlagKind::Attention,
-                    review.title.clone(),
-                    review.detail.clone(),
+                    title,
+                    detail,
                     [kit::focus_target(button).into_any_element()],
                     cx,
                 ));
             }
         }
 
-        let caption = count.map(|count| format!("{} waiting in Review", plural(count, "decision")));
+        let caption = count
+            .map(|count| i18n::plural_in(locale, PluralKey::TodayNeedsDecisions, count as u64));
         let open = count.map(|_| {
-            kit::text_action("today-open-review", "Open Review", cx, |view, _, cx| {
-                view.state.update(cx, |state, cx| state.open_review(cx))
-            })
+            kit::text_action(
+                "today-open-review",
+                t(Key::PeopleSectionReview),
+                cx,
+                |view, _, cx| view.state.update(cx, |state, cx| state.open_review(cx)),
+            )
             .map(kit::focus_target)
             .into_any_element()
         });
@@ -248,15 +294,21 @@ impl TodayView {
         {
             return None;
         }
-        let mut section = section("today-needs", "Needs you", caption, open, cx);
+        let mut section = section(
+            "today-needs",
+            t(Key::ActivityGroupNeedsYou),
+            caption,
+            open,
+            cx,
+        );
         let loaded = self.rows.is_some() && self.review_count.is_some();
         if rows.is_empty() && self.review_error.is_none() {
             let text = if count.is_some() {
-                "Speaker decisions are waiting in Review."
+                t(Key::TodayNeedsSpeakers)
             } else if loaded {
-                "Nothing needs you right now."
+                t(Key::TodayNeedsEmpty)
             } else {
-                "Checking for decisions…"
+                t(Key::TodayNeedsChecking)
             };
             section = section.child(
                 kit::desk_card("today-needs-note", cx)
@@ -267,7 +319,7 @@ impl TodayView {
             section = section.child(
                 kit::desk_card("today-needs-list", cx)
                     .role(Role::List)
-                    .aria_label("Decisions that need you")
+                    .aria_label(t(Key::TodayNeedsList))
                     .children(rows.into_iter().take(NEEDS_LIMIT).enumerate().map(
                         |(index, need)| {
                             row(("today-need-row", index), index != 0, cx)
@@ -281,7 +333,7 @@ impl TodayView {
             kit::status_line(
                 "today-review-status",
                 StatusKind::Failed,
-                message.words_in(crate::i18n::locale(cx)),
+                message.words_in(locale),
                 cx,
             )
         })))
@@ -438,11 +490,7 @@ impl TodayView {
                 view.save_action(shown.as_ref(), edit.clone(), false, cx)
             }));
         let meeting = item.meeting_id.clone().map(|id| {
-            let title = item
-                .meeting_title
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| i18n::t(Key::CommonUntitledMeeting, cx));
+            let title = meeting_title(item.meeting_title.as_deref(), locale);
             kit::design_button(
                 ("today-action-meeting", i),
                 title.to_owned(),
@@ -478,8 +526,15 @@ impl TodayView {
                             .flex_wrap()
                             .items_center()
                             .gap(kit::SPACE_2)
-                            .when_some(item.owner.as_ref(), |row, owner| {
-                                row.child(caption(("today-action-owner", i), owner.clone(), cx))
+                            .when_some(item.owner.as_deref(), |row, owner| {
+                                let label = self
+                                    .rows
+                                    .as_ref()
+                                    .zip(item.owner_person_id.as_ref())
+                                    .map_or(owner, |(rows, id)| {
+                                        rows.names.display(id, owner, locale)
+                                    });
+                                row.child(caption(("today-action-owner", i), label.to_owned(), cx))
                             })
                             .children(item.due.map(|date| {
                                 let overdue = date < today;
@@ -510,45 +565,48 @@ impl TodayView {
     }
 
     pub(super) fn recent(&self, empty: bool, cx: &Context<Self>) -> Div {
+        let t = |key| i18n::t(key, cx);
         let all = (!empty).then(|| {
-            kit::text_action("today-all-meetings", "All meetings", cx, |view, _, cx| {
-                view.navigate(Route::Meetings, cx);
-            })
+            kit::text_action(
+                "today-all-meetings",
+                t(Key::TodayRecentAll),
+                cx,
+                |view, _, cx| {
+                    view.navigate(Route::Meetings, cx);
+                },
+            )
             .map(kit::focus_target)
             .into_any_element()
         });
-        let section = section("today-recent", "Recent", None, all, cx);
+        let section = section("today-recent", t(Key::TodayRecentTitle), None, all, cx);
         if empty {
             let start = self.start_button("today-empty-start", ActionVariant::Primary, cx);
             let import = kit::design_button(
                 "today-empty-import",
-                "Import a recording…",
+                t(Key::TodayRecentImport),
                 ActionStyle::default(),
                 cx,
                 |_, window, cx| {
                     window.dispatch_action(Box::new(crate::views::library::ImportRecordings), cx)
                 },
             );
-            return section.child(kit::desk_card("today-empty-card", cx).child(kit::empty_state(
-                "today-empty-title", "No meetings yet", body("today-empty-description",
-                    "Record a call or import an existing recording. You can also drop files or folders on this window."),
-                true, Some(start), Some(import), cx,
-            )));
+            return section.child(
+                kit::desk_card("today-empty-card", cx).child(kit::empty_state(
+                    "today-empty-title",
+                    t(Key::LibraryEmptyTitle),
+                    body("today-empty-description", t(Key::TodayRecentEmpty)),
+                    true,
+                    Some(start),
+                    Some(import),
+                    cx,
+                )),
+            );
         }
         if let Some(problem) = self.index_problem {
             let (label, words) = match problem {
-                IndexProblem::Missing => (
-                    "Rebuild index",
-                    "The library index is missing. Your meetings are safe in their folders.",
-                ),
-                IndexProblem::NeedsRepair => (
-                    "Repair index",
-                    "The library index needs repair. Your meetings are safe in their folders.",
-                ),
-                IndexProblem::Unreadable => (
-                    "Rebuild index",
-                    "Couldn’t read the library index. Rebuild it from your library files.",
-                ),
+                IndexProblem::Missing => (Key::LibraryIndexRebuild, Key::LibraryIndexMissing),
+                IndexProblem::NeedsRepair => (Key::LibraryIndexRepair, Key::LibraryIndexDamaged),
+                IndexProblem::Unreadable => (Key::LibraryIndexRebuild, Key::TodayRecentUnreadable),
             };
             return section
                 .child(
@@ -556,12 +614,12 @@ impl TodayView {
                         "today-index-attention",
                         StatusKind::Attention,
                         Role::Status,
-                        words,
+                        t(words),
                         cx,
                     )
                     .child(kit::focus_target(kit::button(
                         "today-index-repair",
-                        label,
+                        t(label),
                         !self
                             .index_repair
                             .as_ref()
@@ -590,7 +648,7 @@ impl TodayView {
             None => kit::status_line(
                 "today-library-loading",
                 StatusKind::Pending,
-                "Reading recent meetings…",
+                t(Key::TodayRecentLoading),
                 cx,
             )
             .into_any_element(),
@@ -600,26 +658,30 @@ impl TodayView {
     fn recent_card(&self, recent: &Recent, cx: &Context<Self>) -> Button {
         let hit = &recent.hit;
         let id = hit.meeting_id.clone();
-        let source = hit.app.as_deref().unwrap_or(match hit.source {
-            Source::Import => "Imported",
-            Source::Recording => "Recording",
+        let locale = i18n::locale(cx);
+        let source = hit.app.as_deref().unwrap_or_else(|| {
+            i18n::t_in(
+                locale,
+                match hit.source {
+                    Source::Import => Key::MeetingImported,
+                    Source::Recording => Key::MeetingRecorded,
+                },
+            )
         });
-        let length = format::length(hit.duration_s);
         let facts = format!(
-            "{} · {length} · {source}",
-            format::local_date_time(&hit.started_at)
+            "{} · {} · {source}",
+            format::local_date_time_in(locale, &hit.started_at),
+            format::length_in(locale, hit.duration_s)
         );
         let spoken_facts = format!(
-            "{} · {length} · {source}",
-            format::spoken_date_time(&hit.started_at)
+            "{} · {} · {source}",
+            format::spoken_date_time_in(locale, &hit.started_at),
+            format::spoken_length_in(locale, hit.duration_s)
         );
-        let preview = recent.preview.as_ref().map(|(summary, text)| {
-            if *summary {
-                format!("Summary · {text}")
-            } else {
-                format!("“{text}”")
-            }
-        });
+        let preview = recent
+            .preview
+            .as_ref()
+            .map(|preview| preview.text_in(locale));
         let people: Vec<_> = hit
             .row
             .participants
@@ -636,9 +698,18 @@ impl TodayView {
             })
             .collect();
         let flag = match hit.processing_status {
-            ProcessingStatus::Queued => Some((FlagKind::Pending, "Processing".into())),
-            ProcessingStatus::Analyzed => Some((FlagKind::Pending, "Identifying speakers".into())),
-            ProcessingStatus::Failed => Some((FlagKind::Failed, "Couldn’t transcribe".into())),
+            ProcessingStatus::Queued => Some((
+                FlagKind::Pending,
+                i18n::t_in(locale, Key::TodayRecentProcessing).to_owned(),
+            )),
+            ProcessingStatus::Analyzed => Some((
+                FlagKind::Pending,
+                i18n::t_in(locale, Key::MeetingIdentifying).to_owned(),
+            )),
+            ProcessingStatus::Failed => Some((
+                FlagKind::Failed,
+                i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned(),
+            )),
             ProcessingStatus::Done => {
                 hit.row
                     .unnamed_voice_count
@@ -646,7 +717,11 @@ impl TodayView {
                     .map(|count| {
                         (
                             FlagKind::Attention,
-                            broscribe_core::ops::speakers_to_check(count as usize),
+                            i18n::plural_in(
+                                locale,
+                                PluralKey::LibraryListSpeakersToCheck,
+                                count.into(),
+                            ),
                         )
                     })
             }
@@ -655,7 +730,7 @@ impl TodayView {
         kit::meeting_card(
             format!("today-recent-card-{id}"),
             kit::MeetingCard {
-                title: meeting_title(hit.title.as_deref()),
+                title: meeting_title(hit.title.as_deref(), locale),
                 facts: &facts,
                 spoken_facts: &spoken_facts,
                 preview: preview.as_deref(),

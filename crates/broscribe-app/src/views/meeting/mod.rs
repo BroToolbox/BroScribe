@@ -122,7 +122,7 @@ use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text, meeting_
 use crate::state::{AppState, Route};
 use crate::ui::format::{length_in, spoken_length_in, spoken_position_in};
 #[cfg(test)]
-use crate::ui::format::{local_date_time, spoken_date_time};
+use crate::ui::format::{local_date_time_in, spoken_date_time_in};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{Spoken as _, format_clock, text_line};
 use crate::views::delete_meeting::{DeleteEvent, DeleteMeetingPrompt};
@@ -699,6 +699,23 @@ pub(crate) fn shown_title_in(locale: Locale, title: Option<&str>) -> String {
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
         .to_owned()
+}
+
+/// Today shows a plain-text excerpt of the same summary as Overview.
+pub(super) fn summary_line_in(
+    locale: Locale,
+    meeting: &Meeting,
+    people: &PeopleLookup,
+    enrichment: &Enrichment,
+    line: &str,
+) -> String {
+    ResultNames {
+        locale,
+        meeting,
+        people,
+        line_people: &enrichment.line_people,
+    }
+    .text(line)
 }
 
 /// Resolve only references in generated prose. A stored name or sentence can
@@ -6793,8 +6810,8 @@ impl MeetingView {
             result,
             provider,
             (
-                &local_date_time(&result.created_at),
-                &spoken_date_time(&result.created_at),
+                &local_date_time_in(i18n::locale(cx), &result.created_at),
+                &spoken_date_time_in(i18n::locale(cx), &result.created_at),
             ),
         ))
     }

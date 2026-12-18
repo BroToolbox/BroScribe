@@ -335,8 +335,8 @@ const DISMISSED_ROW: &str = "review-dismissed";
 /// The queue, checks and merge previews carry display strings. Only the
 /// unnamed self profile should be relabeled when the app language changes.
 #[derive(Default)]
-struct ReviewNames {
-    unnamed_self: Option<PersonId>,
+pub(super) struct ReviewNames {
+    pub(super) unnamed_self: Option<PersonId>,
 }
 
 impl ReviewNames {
@@ -353,7 +353,7 @@ impl ReviewNames {
         Ok(Self { unnamed_self })
     }
 
-    fn label(&self, id: &PersonId, name: &str) -> PersonLabel {
+    pub(super) fn label(&self, id: &PersonId, name: &str) -> PersonLabel {
         if self.unnamed_self.as_ref() == Some(id) {
             PersonLabel::Me
         } else {
@@ -377,7 +377,7 @@ impl ReviewNames {
         }
     }
 
-    fn display<'a>(&self, id: &PersonId, name: &'a str, locale: Locale) -> &'a str {
+    pub(super) fn display<'a>(&self, id: &PersonId, name: &'a str, locale: Locale) -> &'a str {
         if self.unnamed_self.as_ref() == Some(id) {
             i18n::t_in(locale, Key::PeopleListMe)
         } else {

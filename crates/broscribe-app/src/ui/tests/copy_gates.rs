@@ -1128,33 +1128,19 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/actions/mod.rs"),
     LocalizedScope::WholeFile("views/actions/editor.rs"),
     LocalizedScope::WholeFile("views/actions/filter_picker.rs"),
-    LocalizedScope::Items(
-        "views/actions/data.rs",
-        &[
-            "Catalog::read",
-            "meeting_title",
-            "failure_key",
-            "published_warning",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/actions/data.rs"),
     LocalizedScope::WholeFile("views/meeting/recording_actions.rs"),
     LocalizedScope::WholeFile("views/meeting/header.rs"),
     LocalizedScope::WholeFile("views/meeting/overview.rs"),
     LocalizedScope::WholeFile("views/meeting/about.rs"),
     LocalizedScope::WholeFile("views/meeting/render.rs"),
+    LocalizedScope::WholeFile("ui/kit/surfaces.rs"),
+    LocalizedScope::WholeFile("views/today/data.rs"),
     LocalizedScope::WholeFile("views/today/mod.rs"),
     LocalizedScope::WholeFile("views/today/render.rs"),
     LocalizedScope::WholeFile("views/today/render/next.rs"),
     LocalizedScope::WholeFile("views/today/render/now.rs"),
-    LocalizedScope::Items(
-        "views/today/render/library.rs",
-        &[
-            "TodayView::prompt_rows",
-            "TodayView::actions",
-            "TodayView::action_row",
-            "TodayView::due_today",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/today/render/library.rs"),
     LocalizedScope::WholeFile("views/person_picker.rs"),
     LocalizedScope::Items(
         "views/speaker_review.rs",
@@ -1863,8 +1849,21 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
 fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     let next = "views/today/render/next.rs";
     let now = "views/today/render/now.rs";
+    let library = "views/today/render/library.rs";
+    let actions = "views/actions/data.rs";
     let leaks = check_localized_scopes(
         &[
+            (library.into(),r#"fn ui() {
+                kit::meeting_card(format!("today-recent-card-{id}"),card,cx,open);
+                caption((id,"context"), "Visible detail",cx);
+                self.start_button("today-empty-start", "Visible start",cx);
+            }"#.into()),
+            (actions.into(),r#"fn edit() {
+                let _ = Error::Service {code: "action_changed", message:"The action changed.".into()};
+                let _ = Error::InvalidInput("Missing action meeting.".into());
+                button.label("The action changed.");
+                button.label("Missing action meeting.");
+            }"#.into()),
             (
                 next.into(),
                 r#"fn ui() {
@@ -1883,15 +1882,28 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             ),
         ],
         &[
+            LocalizedScope::WholeFile(library),
+            LocalizedScope::WholeFile(actions),
             LocalizedScope::WholeFile(next),
             LocalizedScope::WholeFile(now),
         ],
     );
-    assert_eq!(leaks.len(), 4, "{leaks:?}");
+    assert_eq!(leaks.len(), 8, "{leaks:?}");
     assert!(
-        leaks.iter().all(|finding| finding.contains("Visible ")),
+        leaks
+            .iter()
+            .all(|finding| finding.contains("Visible ") || finding.starts_with(actions)),
         "{leaks:?}"
     );
+    for diagnostic in ["The action changed.", "Missing action meeting."] {
+        assert_eq!(
+            leaks
+                .iter()
+                .filter(|finding| finding.contains(diagnostic))
+                .count(),
+            1
+        );
+    }
     let overview = "views/meeting/overview.rs";
     let controls = r#"
         fn ui() {
@@ -2498,6 +2510,14 @@ impl<'a> HardcodedUiVisitor<'a> {
     fn visit_allowlisted_string_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)) => {}
+            Expr::Tuple(tuple)
+                if tuple.elems.len() == 2
+                    && path_last(&tuple.elems[0]).as_deref() == Some("id")
+                    && matches!(
+                        (self.path, string_value(&tuple.elems[1]).as_deref()),
+                        ("views/today/render/library.rs", Some("context"))
+                            | ("ui/kit/surfaces.rs", Some("caption"))
+                    ) => {}
             Expr::Tuple(tuple) if !tuple.elems.is_empty() => {
                 self.visit_allowlisted_string_expr(&tuple.elems[0]);
                 for elem in tuple.elems.iter().skip(1) {
@@ -3085,12 +3105,16 @@ fn meeting_constant(path: &str, item: &syn::ItemConst) -> bool {
 
 // These service refusals are classified by code before rendering.
 #[rustfmt::skip]
-fn meeting_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
+fn protocol_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
     let Some("Service" | "Marker" | "SampleKeyboard") = owner else { return false };
     let syn::Member::Named(name) = &field.member else { return false };
     let Some(value) = string_value(&field.expr) else { return false };
     matches!((path, owner, name.to_string().as_str(), value.as_str()),
-        ("views/meeting/history.rs", Some("Service"), "code", "meeting_edit_changed")
+        ("views/actions/data.rs", Some("Service"), "code", "actions_index_missing" | "action_changed")
+        | ("views/actions/data.rs", Some("Service"), "message",
+            "The library index is missing or incomplete." | "The action changed."
+            | "This action item changed. Check its current status and try again.")
+        | ("views/meeting/history.rs", Some("Service"), "code", "meeting_edit_changed")
         | ("views/meeting/history.rs", Some("Service"), "message", "The edited value changed.")
         | ("views/meeting/mod.rs", Some("Service"), "code",
             "review_suggestion_changed" | "review_profile_changed" | "identity_edit_changed")
@@ -3372,7 +3396,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
         let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
         for field in &st.fields {
-            if meeting_field(self.path, struct_name.as_deref(), field) {
+            if protocol_field(self.path, struct_name.as_deref(), field) {
                 continue;
             }
             let panel_id = self.path.starts_with("views/panel/")
@@ -3668,6 +3692,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && ((method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))
                     || (method == "render" && matches!(call.receiver.as_ref(), Expr::Field(f)
                         if matches!(&f.member, syn::Member::Named(n) if n == "policy_popover")))))
+            || (self.path == "views/today/render/library.rs"
+                && (method == "start_button"
+                    || (method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))))
             || (self.path == "views/today/render/now.rs" && matches!(method.as_str(), "recording_button" | "start_button"))
             || (self.path == "views/library/render.rs" && method == "clear_filters_button")
             || matches!(
@@ -3912,6 +3939,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             }
             if idx == 0
                 && match path {
+                    "views/actions/data.rs" => {
+                        tail.as_deref() == Some("Error::InvalidInput")
+                            && call.args.first().and_then(string_value).as_deref()
+                                == Some("Missing action meeting.")
+                    }
                     // Only the ID argument, never the document name, title or field label.
                     "views/about.rs" => {
                         matches!(
@@ -4033,7 +4065,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     }
                     "views/today/render/library.rs" => matches!(
                         last.as_deref(),
-                        Some("need" | "notice_line" | "desk_card" | "row" | "body" | "caption")
+                        Some(
+                            "need"
+                                | "notice_line"
+                                | "desk_card"
+                                | "row"
+                                | "body"
+                                | "caption"
+                                | "empty_state"
+                                | "meeting_card"
+                        )
                     ),
                     _ => false,
                 }

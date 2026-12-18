@@ -1,15 +1,20 @@
 //! Bounded library reads and display data for Today.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::{
     ActionItem, ActionQuery, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery,
 };
-use broscribe_core::render::{PeopleLookup, substitute_speakers};
-use broscribe_core::schema::ActionStatus;
+use broscribe_core::render::PeopleLookup;
+use broscribe_core::schema::{ActionStatus, Meeting};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
+
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::views::actions::data::meeting_title;
+use crate::views::meeting::{PersonLabel, summary_line_in};
+use crate::views::review::ReviewNames;
 
 pub(super) const RECENT_LIMIT: usize = 6;
 pub(super) const NEEDS_LIMIT: usize = 4;
@@ -23,6 +28,7 @@ pub(super) struct LibraryRows {
     pub actions: ActionPreview,
     pub action_error: bool,
     pub review: Vec<ReviewNeed>,
+    pub names: ReviewNames,
 }
 
 #[derive(Default)]
@@ -49,41 +55,146 @@ impl IndexProblem {
 
 pub(super) struct Recent {
     pub hit: MeetingHit,
-    pub preview: Option<(bool, String)>,
+    pub preview: Option<Preview>,
     pub recording_session: Option<String>,
 }
 
-pub(super) struct ReviewNeed {
-    pub title: String,
-    pub detail: Option<String>,
-    pub destination: ReviewDestination,
+pub(super) enum Preview {
+    Summary(HashMap<Locale, String>),
+    Transcript(String),
 }
 
-#[derive(Clone)]
+impl Preview {
+    fn read(meeting: &Meeting, people: &PeopleLookup) -> Option<Self> {
+        if let Some(enrichment) = &meeting.enrichment
+            && let Some(first) = enrichment
+                .summary
+                .lines()
+                .find(|line| !line.trim().is_empty())
+        {
+            // Cache at most six short excerpts per language. Never retain the
+            // meeting or people directory just to relabel speaker references.
+            let lines = Locale::ALL.map(|locale| {
+                let text = summary_line_in(locale, meeting, people, enrichment, first);
+                (locale, preview(&text))
+            });
+            return Some(Self::Summary(HashMap::from(lines)));
+        }
+        meeting
+            .segments
+            .iter()
+            .find(|line| !line.text.trim().is_empty())
+            .map(|line| Self::Transcript(preview(&line.text)))
+    }
+
+    pub fn text_in(&self, locale: Locale) -> String {
+        let (key, text) = match self {
+            Self::Summary(lines) => (Key::TodayRecentSummary, &lines[&locale]),
+            Self::Transcript(text) => (Key::LibraryRowQuote, text),
+        };
+        i18n::fmt_in(locale, key, &[("text", text)])
+    }
+}
+
+pub(super) enum ReviewNeed {
+    Suggestion {
+        id: MeetingId,
+        title: Option<String>,
+        name: PersonLabel,
+    },
+    Speakers {
+        id: MeetingId,
+        title: Option<String>,
+        count: usize,
+    },
+    Conflicts(usize),
+    Live,
+    Identity {
+        name: PersonLabel,
+        meetings: usize,
+        samples: usize,
+    },
+    Duplicates {
+        names: [PersonLabel; 2],
+        meetings: usize,
+    },
+}
+
 pub(super) enum ReviewDestination {
     Identify(MeetingId),
     Review,
     Duplicates,
 }
 
-impl ReviewDestination {
-    pub fn label(&self) -> &'static str {
+impl ReviewNeed {
+    pub fn display_in(&self, locale: Locale) -> (String, Option<String>, ReviewDestination) {
+        use ReviewDestination::{Duplicates, Identify, Review};
+        let count = |key, n: usize| i18n::plural_in(locale, key, n as u64);
+        let meetings = |n| count(PluralKey::LibraryListMeetingCount, n);
         match self {
-            Self::Identify(_) => "Name voices",
-            Self::Review => "Open Review",
-            Self::Duplicates => "Review duplicates",
+            Self::Suggestion { id, title, name } => (
+                match name {
+                    PersonLabel::Me => i18n::t_in(locale, Key::ReviewIsSelf).to_owned(),
+                    PersonLabel::Name(name) => {
+                        i18n::fmt_in(locale, Key::ReviewIsName, &[("name", name)])
+                    }
+                },
+                Some(meeting_title(title.as_deref(), locale).to_owned()),
+                Identify(id.clone()),
+            ),
+            Self::Speakers {
+                id,
+                title,
+                count: n,
+            } => (
+                count(PluralKey::LibraryListSpeakersToCheck, *n),
+                Some(meeting_title(title.as_deref(), locale).to_owned()),
+                Identify(id.clone()),
+            ),
+            Self::Conflicts(n) => (count(PluralKey::TodayNeedsConflicts, *n), None, Review),
+            Self::Live => (
+                i18n::t_in(locale, Key::TodayNeedsLive).to_owned(),
+                None,
+                Review,
+            ),
+            Self::Identity {
+                name,
+                meetings: m,
+                samples: s,
+            } => {
+                let samples = |n| count(PluralKey::ForgetSamples, n);
+                let detail = match (*m, *s) {
+                    (m, 0) => meetings(m),
+                    (0, s) => samples(s),
+                    (m, s) => format!("{} · {}", meetings(m), samples(s)),
+                };
+                let label = match name {
+                    PersonLabel::Me => i18n::t_in(locale, Key::ReviewMyProfile),
+                    PersonLabel::Name(name) => name,
+                };
+                (
+                    i18n::fmt_in(locale, Key::TodayNeedsIdentity, &[("name", label)]),
+                    Some(detail),
+                    Review,
+                )
+            }
+            Self::Duplicates {
+                names: [first, second],
+                meetings: n,
+            } => (
+                i18n::fmt_in(
+                    locale,
+                    Key::TodayNeedsDuplicates,
+                    &[
+                        ("first", first.text_in(locale)),
+                        ("second", second.text_in(locale)),
+                    ],
+                ),
+                Some(meetings(*n)),
+                Duplicates,
+            ),
         }
     }
-}
-
-pub(super) fn meeting_title(title: Option<&str>) -> &str {
-    title
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or("Untitled meeting")
-}
-
-pub(super) fn plural(count: usize, singular: &str) -> String {
-    format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
 }
 
 impl LibraryRows {
@@ -116,7 +227,14 @@ impl LibraryRows {
         };
         let index = index.with_review_config(config);
         let hits = recent_hits(&index).map_err(IndexProblem::unreadable)?;
-        let people = PeopleLookup::new(lib.list_people().unwrap_or_default());
+        let profiles = lib.list_people().unwrap_or_default();
+        let names = ReviewNames {
+            unnamed_self: profiles
+                .iter()
+                .find(|p| p.is_self && p.name.trim().is_empty())
+                .map(|p| p.id.clone()),
+        };
+        let people = PeopleLookup::new(profiles);
         let recent = hits
             .into_iter()
             .map(|hit| {
@@ -125,27 +243,9 @@ impl LibraryRows {
                     .as_ref()
                     .and_then(broscribe_core::lifecycle::recording_session)
                     .map(str::to_owned);
-                let preview = loaded.and_then(|meeting| {
-                    let summary = meeting.enrichment.as_ref().and_then(|enrichment| {
-                        let first = enrichment
-                            .summary
-                            .lines()
-                            .find(|line| !line.trim().is_empty())?;
-                        Some(substitute_speakers(
-                            &meeting,
-                            &enrichment.line_people,
-                            first,
-                            &people,
-                        ))
-                    });
-                    summary.map(|text| (true, preview(&text))).or_else(|| {
-                        meeting
-                            .segments
-                            .iter()
-                            .find(|line| !line.text.trim().is_empty())
-                            .map(|line| (false, preview(&line.text)))
-                    })
-                });
+                let preview = loaded
+                    .as_ref()
+                    .and_then(|meeting| Preview::read(meeting, &people));
                 Recent {
                     hit,
                     preview,
@@ -155,7 +255,8 @@ impl LibraryRows {
             .collect();
         let action_error = actions.is_err();
         let review = if include_review {
-            ops::review_work(lib, config).map_or_else(|_| Vec::new(), review_needs)
+            ops::review_work(lib, config)
+                .map_or_else(|_| Vec::new(), |work| review_needs(work, &names))
         } else {
             Vec::new()
         };
@@ -164,6 +265,7 @@ impl LibraryRows {
             actions: actions.unwrap_or_default(),
             action_error,
             review,
+            names,
         })
     }
 }
@@ -256,80 +358,64 @@ fn read_actions(lib: &Library, index: &Index) -> Result<ActionPreview> {
     }
 }
 
-fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
-    let mut suggestions = Vec::new();
+fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {
+    let mut rows = Vec::new();
     let mut conflicts = 0;
-    let mut voices = BTreeMap::<MeetingId, (&str, usize)>::new();
+    let mut voices = BTreeMap::<MeetingId, (&Option<String>, usize)>::new();
     for entry in &work.queue.entries {
         if !entry.is_actionable() {
             continue;
         }
         let item = &entry.item;
-        let title = meeting_title(item.meeting_title.as_deref());
         if entry.identity_conflict.is_some() {
             conflicts += 1;
-        } else if let Some(name) = &item.suggested_name {
-            suggestions.push(ReviewNeed {
-                title: format!("Is this {name}?"),
-                detail: Some(title.to_owned()),
-                destination: ReviewDestination::Identify(item.meeting_id.clone()),
+        } else if rows.is_empty()
+            && let (Some(id), Some(name)) = (&item.suggested_person_id, &item.suggested_name)
+        {
+            rows.push(ReviewNeed::Suggestion {
+                id: item.meeting_id.clone(),
+                title: item.meeting_title.clone(),
+                name: names.label(id, name),
             });
         }
         if entry.needs_name() {
             voices
                 .entry(item.meeting_id.clone())
-                .or_insert((title, 0))
+                .or_insert((&item.meeting_title, 0))
                 .1 += 1;
         }
     }
-    let mut rows = Vec::new();
-    rows.extend(suggestions.into_iter().take(1));
-    rows.extend(
-        voices
-            .into_iter()
-            .take(1)
-            .map(|(id, (title, count))| ReviewNeed {
-                title: broscribe_core::ops::speakers_to_check(count),
-                detail: Some(title.to_owned()),
-                destination: ReviewDestination::Identify(id),
-            }),
-    );
-    if conflicts > 0 {
-        rows.push(ReviewNeed {
-            title: format!("Conflicting names for {}", plural(conflicts, "speaker")),
-            detail: None,
-            destination: ReviewDestination::Review,
+    if let Some((id, (title, count))) = voices.into_iter().next() {
+        rows.push(ReviewNeed::Speakers {
+            id,
+            title: title.clone(),
+            count,
         });
     }
+    if conflicts > 0 {
+        rows.push(ReviewNeed::Conflicts(conflicts));
+    }
     if !work.live.is_empty() {
-        rows.push(ReviewNeed {
-            title: "Names from recordings need a check".into(),
-            detail: None,
-            destination: ReviewDestination::Review,
-        });
+        rows.push(ReviewNeed::Live);
     }
     if let Ok(checks) = work.identity_checks
         && let Some(check) = checks.groups.first()
     {
-        let detail = match (check.meeting_count, check.sample_outlier_indices.len()) {
-            (0, s) if s > 0 => plural(s, "voice sample"),
-            (m, 0) => plural(m, "meeting"),
-            (m, s) => format!("{} · {}", plural(m, "meeting"), plural(s, "voice sample")),
-        };
-        rows.push(ReviewNeed {
-            title: format!("Double-check {}", check.person_name),
-            detail: Some(detail),
-            destination: ReviewDestination::Review,
+        rows.push(ReviewNeed::Identity {
+            name: names.label(&check.person_id, &check.person_name),
+            meetings: check.meeting_count,
+            samples: check.sample_outlier_indices.len(),
         });
     }
     if let Ok(duplicates) = work.duplicates
         && let Some(duplicate) = duplicates.first()
     {
-        let [first, second] = &duplicate.names;
-        rows.push(ReviewNeed {
-            title: format!("{first} and {second} may be one person"),
-            detail: Some(plural(duplicate.meeting_count, "meeting")),
-            destination: ReviewDestination::Duplicates,
+        rows.push(ReviewNeed::Duplicates {
+            names: [
+                names.label(&duplicate.pair.0, &duplicate.names[0]),
+                names.label(&duplicate.pair.1, &duplicate.names[1]),
+            ],
+            meetings: duplicate.meeting_count,
         });
     }
     rows

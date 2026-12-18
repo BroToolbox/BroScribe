@@ -187,7 +187,9 @@ impl TodayView {
                     {
                         published_titles_by_session
                             .entry(session.as_str())
-                            .or_insert(meeting.title.as_str());
+                            .or_insert_with(|| {
+                                self.activity_title(&meeting.id, &meeting.title, locale)
+                            });
                     }
                 }
             }

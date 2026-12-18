@@ -111,7 +111,7 @@ pub(super) fn week_end(today: NaiveDate) -> NaiveDate {
     today + Days::new(6 - u64::from(today.weekday().num_days_from_monday()))
 }
 
-pub(super) fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
+pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
     title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| i18n::t_in(locale, CopyKey::CommonUntitledMeeting))
