@@ -1242,6 +1242,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     ),
     LocalizedScope::WholeFile("views/meeting/recording_actions.rs"),
     LocalizedScope::WholeFile("views/meeting/header.rs"),
+    LocalizedScope::WholeFile("views/meeting/overview.rs"),
     LocalizedScope::WholeFile("views/meeting/about.rs"),
     LocalizedScope::WholeFile("views/meeting/render.rs"),
     LocalizedScope::Items(
@@ -1970,6 +1971,26 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
 
 #[test]
 fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
+    let overview = "views/meeting/overview.rs";
+    let controls = r#"
+        fn ui() {
+            let _ = ("sort-action-due", "Visible heading", label);
+            result_document("summary", 0, "Visible title", blocks, open, cx);
+            kit::layered("action-editor-layer", "Visible layer", build);
+            DateField::single("action-due-date", "Visible field", "Visible hint", window, cx);
+            timestamp(("action-at", ix), at, cx);
+            self.edit_line(target, ("action-status", ix), cx);
+            Popover::new(format!("action-editor-{}", id));
+        }"#;
+    let leaks = check_localized_scopes(
+        &[(overview.into(), controls.into())],
+        &[LocalizedScope::WholeFile(overview)],
+    );
+    assert_eq!(leaks.len(), 5, "{leaks:?}");
+    assert!(
+        leaks.iter().all(|finding| finding.contains("Visible ")),
+        "{leaks:?}"
+    );
     let path = "views/review/render/row.rs";
     let source = r#"
         fn row() {
@@ -2074,6 +2095,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/meeting/recording_actions.rs", "keep"),
         ("views/meeting/header.rs", "reprocess"),
         ("views/meeting/header.rs", "participant"),
+        ("views/meeting/overview.rs", "summary"),
     ] {
         let snippet = format!(r#"fn ui() {{ Button::new("id").label("{label}"); }}"#);
         let leaks = check_localized_scopes(
@@ -3169,11 +3191,20 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
-        // Setup callouts and confirmation actions pair an element ID with
-        // its icon or text. Keep checking every subsequent tuple member.
-        if self.path == "views/panel/view/render.rs"
-            && matches!(tuple.elems.first(), Some(Expr::Lit(l)) if matches!(&l.lit, Lit::Str(s)
-                if matches!(s.value().as_str(),"track-explanation"|"recording-details-scroll"|"live-page-scroll")))
+        // A control's ID may precede its name and sort hint. Check the
+        // remaining members even when the first is a known selector.
+        if let Some(Expr::Lit(l)) = tuple.elems.first()
+            && let Lit::Str(s) = &l.lit
+            && matches!(
+                (self.path, s.value().as_str()),
+                (
+                    "views/meeting/overview.rs",
+                    "sort-action-owner" | "sort-action-due"
+                ) | (
+                    "views/panel/view/render.rs",
+                    "track-explanation" | "recording-details-scroll" | "live-page-scroll"
+                )
+            )
         {
             for elem in tuple.elems.iter().skip(1) {
                 self.visit_expr(elem);
@@ -3404,6 +3435,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
             || (method == "join" && receiver_looks_like_path(&call.receiver));
         let allow_arg1 = (review && method == "identity_play")
+            || (self.path == "views/meeting/overview.rs" && method == "edit_line")
             || matches!(method.as_str(), "binding_for" | "hold_banner");
         let allow_arg2 = method == "tooltip_with_action";
         let allow_icon_path = method == "path"
@@ -3560,6 +3592,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             }
             if idx == 0
                 && match path {
+                    // Only the ID argument, never the document name, title or field label.
+                    "views/meeting/overview.rs" => {
+                        matches!(
+                            last.as_deref(),
+                            Some("result_document" | "timestamp" | "layered")
+                        ) || matches!(tail.as_deref(), Some("Popover::new" | "DateField::single"))
+                    }
                     "views/settings/agents.rs" => {
                         matches!(last.as_deref(), Some("lines_el" | "switch_with_words"))
                             || tail.as_deref() == Some("SelectableText::new")

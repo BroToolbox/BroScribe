@@ -4965,8 +4965,6 @@ pub(crate) fn timer_line(
 }
 
 pub use format::format_clock;
-#[cfg(test)]
-use format::spoken_duration;
 pub(crate) use format::spoken_seconds;
 
 /// A level-two section heading named by its text.
@@ -13625,8 +13623,14 @@ mod tests {
         assert_eq!(spoken_seconds(0), "0 seconds");
         assert_eq!(spoken_seconds(1), "1 second");
         assert_eq!(spoken_seconds(8), "8 seconds");
-        assert_eq!(spoken_duration(83), "1 minute 23 seconds");
-        assert_eq!(spoken_duration(3725), "1 hour 2 minutes 5 seconds");
+        assert_eq!(
+            format::spoken_duration_in(Locale::EnUs, 83),
+            "1 minute 23 seconds"
+        );
+        assert_eq!(
+            format::spoken_duration_in(Locale::EnUs, 3725),
+            "1 hour 2 minutes 5 seconds"
+        );
     }
 
     #[gpui::test]

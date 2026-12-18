@@ -73,30 +73,9 @@ fn date(day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-/// A due date is a calendar day, already in the user's local calendar.
-pub(crate) fn due(day: NaiveDate, today: NaiveDate, overdue: bool) -> (String, String) {
-    let (shown, spoken) = if today.succ_opt() == Some(day) {
-        ("Tomorrow".to_owned(), "tomorrow".to_owned())
-    } else {
-        (date(day, today), spoken_day(day, today))
-    };
-    let suffix = if overdue { ", overdue" } else { "" };
-    (shown, format!("Due {spoken}{suffix}"))
-}
-
-#[cfg(test)]
-pub(crate) fn spoken_estimate(seconds: f64) -> String {
-    match broscribe_core::display_units::estimated_seconds(seconds) {
-        0 => "under 1 minute".to_owned(),
-        seconds => format!("about {}", spoken_duration(seconds)),
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn spoken_length(seconds: f64) -> String {
-    spoken_duration(broscribe_core::display_units::displayed_length_seconds(
-        seconds,
-    ))
+    spoken_length_in(Locale::EnUs, seconds)
 }
 
 /// Voice numbers identify a speaker within a meeting. Keep the digits stable
@@ -144,10 +123,6 @@ fn clock_seconds(seconds: f64) -> u64 {
     } else {
         0
     }
-}
-
-pub(crate) fn spoken_position(seconds: f64) -> String {
-    spoken_duration(clock_seconds(seconds))
 }
 
 pub(crate) fn plural<'a>(count: u64, one: &'a str, many: &'a str) -> &'a str {
@@ -274,27 +249,6 @@ pub(crate) fn language_display_name_in(locale: Locale, tag: &str) -> String {
 /// Spoken countdown value in seconds (`"1 second"`, `"8 seconds"`).
 pub(crate) fn spoken_seconds(seconds: u64) -> String {
     format!("{seconds} {}", plural(seconds, "second", "seconds"))
-}
-
-/// Spoken elapsed duration in words (`"45 seconds"`, `"1 minute 23 seconds"`).
-pub(crate) fn spoken_duration(seconds: u64) -> String {
-    let hours = seconds / 3600;
-    let minutes = (seconds / 60) % 60;
-    let secs = seconds % 60;
-    let mut parts = Vec::new();
-    if hours > 0 {
-        parts.push(format!("{hours} {}", plural(hours, "hour", "hours")));
-    }
-    if minutes > 0 {
-        parts.push(format!(
-            "{minutes} {}",
-            plural(minutes, "minute", "minutes")
-        ));
-    }
-    if secs > 0 || parts.is_empty() {
-        parts.push(spoken_seconds(secs));
-    }
-    parts.join(" ")
 }
 
 const fn weekday_index(day: Weekday) -> usize {
@@ -471,8 +425,20 @@ fn date_for_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+/// The full calendar date for date pickers and deadlines outside this year.
+pub(crate) fn calendar_day_in(locale: Locale, day: NaiveDate) -> String {
+    let wd = full_weekday(locale, day.weekday());
+    let m = full_month(locale, day.month0() as usize);
+    let d = day.day();
+    let y = day.year();
+    match locale {
+        Locale::EnUs => format!("{wd}, {m} {d}, {y}"),
+        Locale::PtBr => format!("{wd}, {d} de {m} de {y}"),
+        Locale::FrFr => format!("{wd} {d} {m} {y}"),
+    }
+}
+
 /// Localized spoken relative/weekday date.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_day_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {
     if day == today {
         i18n::t_in(locale, Key::FormatTodayLower).to_owned()
@@ -481,15 +447,7 @@ pub(crate) fn spoken_day_in(locale: Locale, day: NaiveDate, today: NaiveDate) ->
     } else if day.year() == today.year() {
         today_banner_date_in(locale, day)
     } else {
-        let wd = full_weekday(locale, day.weekday());
-        let m = full_month(locale, day.month0() as usize);
-        let d = day.day();
-        let y = day.year();
-        match locale {
-            Locale::EnUs => format!("{wd}, {m} {d}, {y}"),
-            Locale::PtBr => format!("{wd}, {d} de {m} de {y}"),
-            Locale::FrFr => format!("{wd} {d} {m} {y}"),
-        }
+        calendar_day_in(locale, day)
     }
 }
 
@@ -573,7 +531,7 @@ pub(crate) fn date_heading_in(locale: Locale, day: NaiveDate, today: NaiveDate) 
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// A due date is a calendar day, already in the user's local calendar.
 pub(crate) fn due_in(
     locale: Locale,
     day: NaiveDate,
@@ -654,7 +612,6 @@ pub(crate) fn spoken_seconds_in(locale: Locale, seconds: u64) -> String {
     i18n::plural_in(locale, PluralKey::FormatSeconds, seconds)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_duration_in(locale: Locale, seconds: u64) -> String {
     let hours = seconds / 3600;
     let minutes = (seconds / 60) % 60;
@@ -691,7 +648,6 @@ pub(crate) fn spoken_estimate_in(locale: Locale, seconds: f64) -> String {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_position_in(locale: Locale, seconds: f64) -> String {
     spoken_duration_in(locale, clock_seconds(seconds))
 }
@@ -771,7 +727,8 @@ mod tests {
     #[test]
     fn due_dates_follow_the_calendar_and_speak_overdue() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-        let due_on = |iso: &str, overdue| due(iso.parse().unwrap(), today, overdue);
+        let due_on =
+            |iso: &str, overdue| due_in(Locale::EnUs, iso.parse().unwrap(), today, overdue);
         assert_eq!(
             due_on("2026-12-31", false),
             ("Today".into(), "Due today".into())
@@ -782,24 +739,27 @@ mod tests {
         );
         assert_eq!(
             due_on("2027-01-02", false),
-            ("2 Jan 2027".into(), "Due Saturday 2 January 2027".into())
+            ("Jan 2, 2027".into(), "Due Saturday, January 2, 2027".into())
         );
         assert_eq!(
             due_on("2026-12-29", true),
             (
-                "Tue 29 Dec".into(),
-                "Due Tuesday 29 December, overdue".into()
+                "Tue, Dec 29".into(),
+                "Due Tuesday, December 29, overdue".into()
             )
         );
     }
 
     #[test]
     fn spoken_positions_match_the_clock_precision() {
-        assert_eq!(spoken_position(3.9), "3 seconds");
-        assert_eq!(spoken_position(61.9), "1 minute 1 second");
-        assert_eq!(spoken_position(3723.), "1 hour 2 minutes 3 seconds");
-        assert_eq!(spoken_position(f64::INFINITY), "0 seconds");
-        assert_eq!(spoken_position(-1.), "0 seconds");
+        assert_eq!(spoken_position_in(Locale::EnUs, 3.9), "3 seconds");
+        assert_eq!(spoken_position_in(Locale::EnUs, 61.9), "1 minute 1 second");
+        assert_eq!(
+            spoken_position_in(Locale::EnUs, 3723.),
+            "1 hour 2 minutes 3 seconds"
+        );
+        assert_eq!(spoken_position_in(Locale::EnUs, f64::INFINITY), "0 seconds");
+        assert_eq!(spoken_position_in(Locale::EnUs, -1.), "0 seconds");
     }
 
     #[test]
@@ -919,7 +879,7 @@ mod prop_tests {
         #[test]
         fn prop_format_clock_and_spoken_position_match_precision(secs in any_f64_special()) {
             let clock = format_clock(secs);
-            let spoken = spoken_position(secs);
+            let spoken = spoken_position_in(Locale::EnUs, secs);
             prop_assert!(!clock.is_empty() && !spoken.is_empty());
             let t = clock_seconds(secs);
             let parts: Vec<&str> = clock.split(':').collect();
@@ -941,7 +901,7 @@ mod prop_tests {
         #[test]
         fn prop_spoken_length_and_estimate_never_panic_and_match_units(secs in any_f64_special()) {
             let len_s = spoken_length(secs);
-            let est_s = spoken_estimate(secs);
+            let est_s = spoken_estimate_in(Locale::EnUs, secs);
             prop_assert!(!len_s.is_empty());
             prop_assert!(!est_s.is_empty());
             if broscribe_core::display_units::estimated_seconds(secs) == 0 {
@@ -960,7 +920,7 @@ mod prop_tests {
             let short = date(day, today);
             let spoken = spoken_day(day, today);
             let heading = date_heading_in(Locale::EnUs, day, today);
-            let (due_shown, due_spoken) = due(day, today, overdue);
+            let (due_shown, due_spoken) = due_in(Locale::EnUs, day, today, overdue);
 
             prop_assert!(!short.is_empty() && !spoken.is_empty() && !heading.is_empty());
             prop_assert!(due_spoken.starts_with("Due "));

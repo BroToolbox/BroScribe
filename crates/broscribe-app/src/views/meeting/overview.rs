@@ -2,7 +2,7 @@
 
 use super::templates::{ResultBlock, markdown_blocks, result_document};
 use super::*;
-use crate::ui::format::due;
+use crate::ui::format::{due_in, integer_in};
 use crate::ui::kit::{Checkbox, DateField};
 use crate::ui::rich_text::OpenLink;
 use gpui::FocusHandle;
@@ -22,12 +22,12 @@ enum SortColumn {
 }
 
 impl SortColumn {
-    fn direction(self, descending: bool) -> &'static str {
+    fn direction(self, descending: bool) -> Key {
         match (self, descending) {
-            (Self::Owner, false) => "A to Z",
-            (Self::Owner, true) => "Z to A",
-            (Self::Due, false) => "Soonest first",
-            (Self::Due, true) => "Latest first",
+            (Self::Owner, false) => Key::MeetingActionByName,
+            (Self::Owner, true) => Key::MeetingActionReverseName,
+            (Self::Due, false) => Key::MeetingActionSoonest,
+            (Self::Due, true) => Key::MeetingActionLatest,
         }
     }
 }
@@ -56,17 +56,18 @@ pub(super) struct Overview {
 }
 
 impl Overview {
-    pub(super) fn update(&mut self, data: &MeetingData) {
+    pub(super) fn update(&mut self, data: &MeetingData, locale: Locale) {
         let Some(result) = &data.meeting.enrichment else {
             self.summary = None;
             return;
         };
-        let source = substitute_speakers(
-            &data.meeting,
-            &result.line_people,
-            &result.summary,
-            &data.people,
-        );
+        let source = ResultNames {
+            locale,
+            meeting: &data.meeting,
+            people: &data.people,
+            line_people: &result.line_people,
+        }
+        .text(&result.summary);
         if !self.summary.as_ref().is_some_and(|(old, _)| old == &source) {
             let blocks = markdown_blocks(&source);
             self.summary = Some((source, blocks));
@@ -78,8 +79,8 @@ impl Overview {
         self.sort = Some((column, descending));
     }
 
-    fn rows(&self, data: &MeetingData) -> Vec<ActionRow> {
-        let mut rows = action_rows(&data.meeting, &data.people);
+    fn rows(&self, data: &MeetingData, locale: Locale) -> Vec<ActionRow> {
+        let mut rows = action_rows_in(locale, &data.meeting, &data.people);
         if let Some((column, descending)) = self.sort {
             rows.sort_by(|a, b| {
                 let order = match column {
@@ -115,15 +116,21 @@ impl MeetingView {
                 document = document.child(text_line(
                     "summary-no-text",
                     Role::Label,
-                    "The provider returned no summary text for this meeting.",
+                    i18n::t(Key::MeetingOverviewNoSummary, cx),
                 ));
             } else {
                 let templates = self.templates.downgrade();
                 let open: OpenLink = Rc::new(move |url, _, cx| {
                     templates.update(cx, |tab, cx| tab.open_link(url, cx)).ok();
                 });
-                document =
-                    document.children(result_document("summary", 0, "Summary", blocks, open, cx));
+                document = document.children(result_document(
+                    "summary",
+                    0,
+                    i18n::t(Key::MeetingAboutSummary, cx),
+                    blocks,
+                    open,
+                    cx,
+                ));
             }
             summary = summary.child(kit::as_ai_result(
                 document.children(self.generate.read(cx).summary_credit(cx)),
@@ -142,23 +149,31 @@ impl MeetingView {
         if result.decisions.is_empty() {
             return None;
         }
-        let lp = &result.line_people;
+        let locale = i18n::locale(cx);
+        let names = ResultNames {
+            locale,
+            meeting: &data.meeting,
+            people: &data.people,
+            line_people: &result.line_people,
+        };
         let items = result.decisions.iter().enumerate().map(|(ix, decision)| {
             let at = decision.at_s;
-            let text = substitute_speakers(&data.meeting, lp, &decision.text, &data.people);
-            let who = enrichment_who(
-                &data.meeting,
-                lp,
-                decision.by_speaker,
-                decision.by_name.as_deref(),
-                &data.people,
-            );
-            let time = spoken_position(at);
+            let text = names.text(&decision.text);
+            let who = names.who(decision.by_speaker, decision.by_name.as_deref());
+            let time = spoken_position_in(locale, at);
             let sentence = crate::jobs::sentence(&text);
-            let name = who.as_ref().map_or_else(
-                || format!("{sentence} At {time}."),
-                |who| format!("{sentence} Decided by {who} at {time}."),
-            );
+            let name = match &who {
+                Some(who) => i18n::fmt(
+                    Key::MeetingOverviewDecisionByAt,
+                    &[("sentence", &sentence), ("name", who), ("time", &time)],
+                    cx,
+                ),
+                None => i18n::fmt(
+                    Key::MeetingOverviewDecisionAt,
+                    &[("sentence", &sentence), ("time", &time)],
+                    cx,
+                ),
+            };
             div()
                 .id(("decision", ix))
                 .spoken(Role::ListItem, name)
@@ -191,7 +206,7 @@ impl MeetingView {
                             text_line(
                                 ("decision-author", ix),
                                 Role::Label,
-                                format!("Decided by {name} ·"),
+                                i18n::fmt(Key::MeetingOverviewDecidedBy, &[("name", &name)], cx),
                             )
                             .min_w_0()
                         }))
@@ -203,7 +218,7 @@ impl MeetingView {
                 kit::stack()
                     .id("decisions")
                     .role(Role::List)
-                    .aria_label("Decisions list")
+                    .aria_label(i18n::t(Key::MeetingOverviewDecisions, cx))
                     .w_full()
                     .min_w_0()
                     .gap(kit::SPACE_3)
@@ -224,19 +239,27 @@ impl MeetingView {
     }
 
     fn action_sort(&self, column: SortColumn, stacked: bool, cx: &Context<Self>) -> Button {
-        let (id, field) = match column {
-            SortColumn::Owner => ("sort-action-owner", "Owner"),
-            SortColumn::Due => ("sort-action-due", "Due"),
+        let (id, field, sort) = match column {
+            SortColumn::Owner => (
+                "sort-action-owner",
+                Key::ActionsOwner,
+                Key::MeetingActionSortOwner,
+            ),
+            SortColumn::Due => (
+                "sort-action-due",
+                Key::MeetingActionDue,
+                Key::MeetingActionSortDue,
+            ),
         };
         let active = self
             .overview
             .sort
             .filter(|(selected, _)| *selected == column);
-        let name = format!("Sort by {field}");
-        let help = active.map_or_else(
-            || name.clone(),
-            |(_, descending)| format!("{} · press again to reverse", column.direction(descending)),
-        );
+        let field = i18n::t(field, cx);
+        let name = i18n::t(sort, cx);
+        let help = active.map_or(name, |(_, descending)| {
+            i18n::t(column.direction(descending), cx)
+        });
         button(id, "", true, cx, move |this: &mut Self, _, cx| {
             this.overview.sort_by(column);
             cx.notify();
@@ -269,7 +292,8 @@ impl MeetingView {
         wide: bool,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        let rows = self.overview.rows(data);
+        let locale = i18n::locale(cx);
+        let rows = self.overview.rows(data, locale);
         let detached_editor = self.overview.action_editor.as_ref().and_then(|editor| {
             (matches!(editor.kind, ActionEditorKind::Due(_))
                 && !rows.iter().any(|row| row.id == editor.id))
@@ -282,7 +306,7 @@ impl MeetingView {
         let due_date = |row: &ActionRow| {
             row.due.map(|day| {
                 let overdue = row.open && day < today;
-                let (shown, spoken) = due(day, today, overdue);
+                let (shown, spoken) = due_in(locale, day, today, overdue);
                 (shown, spoken, overdue)
             })
         };
@@ -293,7 +317,7 @@ impl MeetingView {
                 .min_w_0()
                 .gap_0()
                 .role(Role::List)
-                .aria_label("Action items list")
+                .aria_label(i18n::t(Key::MeetingActionList, cx))
                 .children(rows.iter().enumerate().map(|(ix, row)| {
                     let mut caption = div()
                         .flex()
@@ -309,7 +333,7 @@ impl MeetingView {
                         ));
                     }
                     if let Some((shown, spoken, overdue)) = due_date(row) {
-                        let shown = format!("Due {shown}");
+                        let shown = i18n::fmt(Key::FormatDueOn, &[("date", &shown)], cx);
                         caption = caption
                             .child(
                                 div()
@@ -317,7 +341,9 @@ impl MeetingView {
                                     .spoken(Role::Label, spoken)
                                     .child(shown),
                             )
-                            .when(overdue, |el| el.child(attention_badge("Overdue", cx)));
+                            .when(overdue, |el| {
+                                el.child(attention_badge(i18n::t(Key::ActionsOverdue, cx), cx))
+                            });
                     }
                     caption = caption.child(kit::focus_target(timestamp(
                         ("action-at", ix),
@@ -334,7 +360,11 @@ impl MeetingView {
                             row.border_t_1().border_color(cx.theme().border)
                         })
                         .role(Role::ListItem)
-                        .aria_label(format!("Action {}", ix + 1))
+                        .aria_label(i18n::fmt(
+                            Key::MeetingActionNumber,
+                            &[("number", &integer_in(locale, ix + 1))],
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -356,7 +386,7 @@ impl MeetingView {
                         )
                         .child(caption.pl(kit::CONTROL_SM).max_w_full())
                         .opens_context_menu(
-                            Self::action_menu_name(row),
+                            Self::action_menu_name(row, cx),
                             Self::action_menu_builder(row, self.busy.is_none(), cx),
                         )
                 }));
@@ -379,20 +409,20 @@ impl MeetingView {
                                 SortColumn::Due,
                                 true,
                                 cx,
-                            )))
-                            .when_some(self.overview.sort, |sort, (column, descending)| {
-                                let words = format!(
-                                    "{} · press again to reverse",
-                                    column.direction(descending)
-                                );
-                                sort.child(
-                                    text_line("action-sort-direction", Role::Label, words.clone())
-                                        .text_role(TextRole::Caption)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .test_text(words),
-                                )
-                            }),
+                            ))),
                     )
+                    .when_some(self.overview.sort, |sort, (column, descending)| {
+                        let words = i18n::t(column.direction(descending), cx);
+                        sort.child(
+                            text_line("action-sort-direction", Role::Label, words)
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground)
+                                .test_text(words),
+                        )
+                    })
                     .child(list)
                     .children(detached_editor),
             );
@@ -405,7 +435,11 @@ impl MeetingView {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(text_line(("action-column", ix), Role::Label, *name))
+                        .child(text_line(
+                            ("action-column", ix),
+                            Role::Label,
+                            i18n::t(*name, cx),
+                        ))
                         .when(ix == 2, |el| {
                             el.child(self.action_sort(SortColumn::Owner, false, cx))
                         })
@@ -423,7 +457,7 @@ impl MeetingView {
         let table = Table::new()
             .w_full()
             .min_w_0()
-            .accessibility_label("Action items")
+            .accessibility_label(i18n::t(Key::MeetingAboutActions, cx))
             .child(header)
             .children(rows.iter().enumerate().map(|(ix, row)| {
                 let due_date = due_date(row);
@@ -435,15 +469,17 @@ impl MeetingView {
                                 .spoken(Role::Label, spoken)
                                 .child(shown),
                         )
-                        .when(overdue, |el| el.child(attention_badge("Overdue", cx))),
+                        .when(overdue, |el| {
+                            el.child(attention_badge(i18n::t(Key::ActionsOverdue, cx), cx))
+                        }),
                     None => kit::stack().child(text_line(
                         ("action-due", ix),
                         Role::Label,
-                        "No due date",
+                        i18n::t(Key::ActionsNoDue, cx),
                     )),
                 };
                 let owner = if row.owner.is_empty() {
-                    "No owner"
+                    i18n::t(Key::ActionsNoOwner, cx)
                 } else {
                     &row.owner
                 };
@@ -461,7 +497,7 @@ impl MeetingView {
                             self.action_text(ix, row, cx)
                                 .id(("action-context", ix))
                                 .opens_context_menu(
-                                    Self::action_menu_name(row),
+                                    Self::action_menu_name(row, cx),
                                     Self::action_menu_builder(row, self.busy.is_none(), cx),
                                 ),
                         ),
@@ -503,8 +539,8 @@ impl MeetingView {
     }
 
     /// The action's options menu, named as its options button is.
-    fn action_menu_name(row: &ActionRow) -> String {
-        format!("Options for {}", row.action)
+    fn action_menu_name(row: &ActionRow, cx: &App) -> String {
+        i18n::fmt(Key::ActionsOptions, &[("text", &row.action)], cx)
     }
 
     fn action_menu_builder(
@@ -514,13 +550,12 @@ impl MeetingView {
     ) -> impl Fn(kit::MenuItems, &mut Window, &mut App) -> kit::MenuItems + 'static + use<> {
         let view = cx.weak_entity();
         let row = row.clone();
-        move |menu, _, _| {
-            let item = |label: &str, status| {
+        move |menu, _, cx| {
+            let item = |key, status| {
                 let id = row.id.clone();
                 let shown = row.status_version;
                 let view = view.clone();
-                let label = SharedString::from(label.to_owned());
-                kit::MenuItem::new(label)
+                kit::MenuItem::new(i18n::t(key, cx))
                     .disabled(!enabled)
                     .on_click(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
@@ -528,11 +563,11 @@ impl MeetingView {
                         });
                     })
             };
-            let edit = |label, owner| {
+            let edit = |key, owner| {
                 let id = row.id.clone();
                 let view = view.clone();
                 let due = row.due;
-                kit::MenuItem::new(label)
+                kit::MenuItem::new(i18n::t(key, cx))
                     .disabled(!enabled)
                     .on_click(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
@@ -544,19 +579,20 @@ impl MeetingView {
             menu.width(gpui::rems(16.))
                 .when(!row.dropped, |menu| {
                     menu.item(if row.done {
-                        item("Reopen", ActionStatus::Open).icon(IconName::Undo)
+                        item(Key::MeetingActionReopen, ActionStatus::Open).icon(IconName::Undo)
                     } else {
-                        item("Mark as done", ActionStatus::Done).icon(IconName::Check)
+                        item(Key::MeetingActionMarkDone, ActionStatus::Done).icon(IconName::Check)
                     })
                 })
-                .item(edit("Change owner…", true).icon(IconName::User))
-                .item(edit("Change due date…", false).icon(IconName::Calendar))
+                .item(edit(Key::MeetingActionChangeOwner, true).icon(IconName::User))
+                .item(edit(Key::MeetingActionChangeDue, false).icon(IconName::Calendar))
                 .when(at.is_finite() && at > 0., |menu| {
                     let view = view.clone();
                     menu.item(
-                        kit::MenuItem::new(format!(
-                            "Show in transcript at {}",
-                            crate::views::generate::elapsed_text(at as i64)
+                        kit::MenuItem::new(i18n::fmt(
+                            Key::MeetingActionShowTranscript,
+                            &[("time", &crate::views::generate::elapsed_text(at as i64))],
+                            cx,
                         ))
                         .on_click(move |window, cx| {
                             let _ =
@@ -566,20 +602,21 @@ impl MeetingView {
                 })
                 .separator()
                 .item(if row.dropped {
-                    item("Restore", ActionStatus::Open).icon(IconName::Undo)
+                    item(Key::ActionsRestore, ActionStatus::Open).icon(IconName::Undo)
                 } else {
-                    item("Drop", ActionStatus::Dropped).icon(IconName::Minus)
+                    item(Key::ActionsDrop, ActionStatus::Dropped).icon(IconName::Minus)
                 })
         }
     }
 
     fn action_controls(&self, row: &ActionRow, cx: &Context<Self>) -> AnyElement {
+        let name = Self::action_menu_name(row, cx);
         let trigger = Button::new(SharedString::from(format!("action-menu-{}", row.id)))
             .icon(IconName::Ellipsis)
             .ghost()
             .small()
-            .tooltip("Action options")
-            .accessibility_label(format!("Options for {}", row.action));
+            .tooltip(i18n::t(Key::ActionsOptionsLabel, cx))
+            .accessibility_label(name.clone());
         // The handle focus goes back to from the editor the menu opens.
         let opener = self
             .overview
@@ -595,7 +632,7 @@ impl MeetingView {
         else {
             return trigger
                 .opens_menu(
-                    Self::action_menu_name(row),
+                    name,
                     Self::action_menu_builder(row, self.busy.is_none(), cx),
                 )
                 .align_end()
@@ -603,9 +640,9 @@ impl MeetingView {
                 .when_some(opener, |menu, focus| menu.opener(&focus))
                 .into_any_element();
         };
-        let date_focus = match &editor.kind {
-            ActionEditorKind::Due(field) => Some(field.read(cx).focus_handle(cx)),
-            ActionEditorKind::Owner(..) => None,
+        let editor_focus = match &editor.kind {
+            ActionEditorKind::Due(field) => field.read(cx).focus_handle(cx),
+            ActionEditorKind::Owner(picker, _) => picker.read(cx).search_focus(cx),
         };
         let trigger = trigger.when_some(opener, |trigger, focus| trigger.track_focus(&focus));
         let view = cx.weak_entity();
@@ -617,12 +654,12 @@ impl MeetingView {
         Popover::new(format!("action-editor-{}", row.id))
             .trigger(trigger)
             .open(true)
-            .when_some(date_focus, |popover, focus| popover.track_focus(&focus))
+            .track_focus(&editor_focus)
             .overlay_closable(false)
             .on_open_change(close)
             .content(kit::layered(
                 "action-editor-layer",
-                "Owner or due date",
+                i18n::t(Key::MeetingActionEditor, cx),
                 move |_, _, cx| {
                     view.update(cx, |this, cx| this.action_editor_panel(cx))
                         .unwrap_or_else(|_| div())
@@ -657,7 +694,8 @@ impl MeetingView {
             let shown_owner = ops::ActionOwnerExpectation::capture(meeting, action);
             let state = self.state.clone();
             let picker = cx.new(|cx| {
-                let mut picker = PersonPicker::new(state, "Action owner", window, cx);
+                let mut picker =
+                    PersonPicker::new(state, i18n::t(Key::MeetingActionOwner, cx), window, cx);
                 picker.set_existing_only();
                 picker.constrain_results();
                 picker
@@ -698,8 +736,13 @@ impl MeetingView {
         } else {
             self.about_expansion.open(about::Section::Actions);
             let field = cx.new(|cx| {
-                let mut field =
-                    DateField::single("action-due-date", "Due date", "Choose a date", window, cx);
+                let mut field = DateField::single(
+                    "action-due-date",
+                    i18n::t(Key::ActionsDue, cx),
+                    i18n::t(Key::MeetingActionChooseDate, cx),
+                    window,
+                    cx,
+                );
                 field.set_date(Date::Single(due), window, cx);
                 field
             });
@@ -723,6 +766,24 @@ impl MeetingView {
         cx.notify();
     }
 
+    pub(super) fn relabel_action_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.overview.action_editor else {
+            return;
+        };
+        match &editor.kind {
+            ActionEditorKind::Owner(picker, _) => picker.update(cx, |picker, cx| {
+                picker.set_label(i18n::t(Key::MeetingActionOwner, cx), cx);
+            }),
+            ActionEditorKind::Due(field) => field.update(cx, |field, cx| {
+                field.relabel(
+                    i18n::t(Key::ActionsDue, cx),
+                    i18n::t(Key::MeetingActionChooseDate, cx),
+                    cx,
+                );
+            }),
+        }
+    }
+
     fn action_editor_panel(&self, cx: &Context<Self>) -> Div {
         let Some(editor) = &self.overview.action_editor else {
             return div();
@@ -734,7 +795,7 @@ impl MeetingView {
                 panel = panel.child(person.clone()).child(
                     button(
                         "action-clear-owner",
-                        "Clear owner",
+                        i18n::t(Key::MeetingActionClearOwner, cx),
                         true,
                         cx,
                         move |this, window, cx| {
@@ -756,7 +817,11 @@ impl MeetingView {
             ActionEditorKind::Due(field) => {
                 let field = field.clone();
                 panel = panel
-                    .child(text_line("action-due-label", Role::Label, "Due date"))
+                    .child(text_line(
+                        "action-due-label",
+                        Role::Label,
+                        i18n::t(Key::ActionsDue, cx),
+                    ))
                     .child(field.clone())
                     .children(self.edit_line(
                         &EditTarget::Action(id.clone()),
@@ -766,7 +831,7 @@ impl MeetingView {
                     .child(kit::confirm_actions(
                         button(
                             "action-cancel-due",
-                            "Cancel",
+                            i18n::t(Key::CommonCancel, cx),
                             true,
                             cx,
                             |this, window, cx| {
@@ -776,7 +841,7 @@ impl MeetingView {
                         .outline(),
                         button(
                             "action-save-due",
-                            "Save",
+                            i18n::t(Key::ActionsSave, cx),
                             true,
                             cx,
                             move |this, window, cx| {
@@ -894,9 +959,13 @@ impl MeetingView {
             .checked(row.done)
             .disabled(pending || row.dropped)
             .when(row.dropped, |checkbox| {
-                checkbox.tooltip("Restore the action to mark it done.")
+                checkbox.tooltip(i18n::t(Key::MeetingActionRestoreFirst, cx))
             })
-            .accessibility_label(format!("Done: {}", row.action))
+            .accessibility_label(i18n::fmt(
+                Key::ActionsDoneNamed,
+                &[("text", &row.action)],
+                cx,
+            ))
             .on_change(cx.listener(move |this, checked, window, cx| {
                 let status = if *checked {
                     ActionStatus::Done
@@ -909,9 +978,9 @@ impl MeetingView {
 
     fn action_text(&self, ix: usize, row: &ActionRow, cx: &Context<Self>) -> Div {
         let spoken = if row.stale {
-            format!("{}, not in the latest summary", row.action)
+            i18n::fmt(Key::MeetingActionStaleNamed, &[("text", &row.action)], cx)
         } else if row.dropped {
-            format!("{}, dropped", row.action)
+            i18n::fmt(Key::MeetingActionDroppedNamed, &[("text", &row.action)], cx)
         } else {
             row.action.clone()
         };
@@ -935,12 +1004,16 @@ impl MeetingView {
             .when(row.stale, |el| {
                 el.child(kit::badge(
                     kit::BadgeTone::Outline,
-                    "Not in latest summary",
+                    i18n::t(Key::ActionsStale, cx),
                     cx,
                 ))
             })
             .when(row.dropped, |el| {
-                el.child(kit::badge(kit::BadgeTone::Outline, "Dropped", cx))
+                el.child(kit::badge(
+                    kit::BadgeTone::Outline,
+                    i18n::t(Key::MeetingActionDropped, cx),
+                    cx,
+                ))
             })
             .when(
                 self.overview
@@ -969,7 +1042,11 @@ fn timestamp(id: impl Into<ElementId>, at: f64, cx: &Context<MeetingView>) -> Bu
     .link()
     .small()
     .map(tabular)
-    .tooltip(format!("Show in transcript at {}", spoken_position(at)))
+    .tooltip(i18n::fmt(
+        Key::MeetingActionShowTranscript,
+        &[("time", &spoken_position_in(i18n::locale(cx), at))],
+        cx,
+    ))
 }
 
 pub(super) fn topics(result: &Enrichment, cx: &App) -> Option<Div> {
@@ -981,7 +1058,7 @@ pub(super) fn topics(result: &Enrichment, cx: &App) -> Option<Div> {
             div()
                 .id("overview-topic-list")
                 .role(Role::List)
-                .aria_label("Topics list")
+                .aria_label(i18n::t(Key::MeetingOverviewTopics, cx))
                 .flex()
                 .flex_wrap()
                 .gap_2()
@@ -1244,6 +1321,32 @@ mod tests {
                 );
             });
         }
+        visual.simulate_resize(gpui::size(px(880.), px(720.)));
+        for (locale, latest) in [
+            (Locale::PtBr, "Prazos mais distantes primeiro"),
+            (Locale::FrFr, "Les plus tardives d’abord"),
+        ] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            let tree = visual.update(draw_and_read);
+            tree.assert_button_label("sort-action-owner", i18n::t_in(locale, Key::ActionsOwner));
+            assert!(
+                tree.read(tree.find("action-sort-direction"))
+                    .1
+                    .starts_with(latest)
+            );
+            let hint = visual.update(|window, _| {
+                gpui::base::test_support::texts(window)
+                    .iter()
+                    .find(|text| text.visible() && text.text().starts_with(latest))
+                    .expect("visible sort direction")
+                    .bounds()
+            });
+            let card = visual.debug_bounds("meeting-about").unwrap();
+            assert!(
+                hint.left() >= card.left() && hint.right() <= card.right(),
+                "{locale:?}: {hint:?} outside {card:?}"
+            );
+        }
     }
 
     #[gpui::test]
@@ -1326,6 +1429,19 @@ mod tests {
             tree.read(tree.find("overview-topic-list")),
             ("List", "Topics list")
         );
+        for (locale, decided, topics) in [
+            (Locale::FrFr, "Décision de Liro Sample", "Liste des sujets"),
+            (Locale::PtBr, "Decisão de Liro Sample", "Lista de assuntos"),
+        ] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            let tree = visual.update(draw_and_read);
+            let decision = tree.read(tree.find("decision-0")).1;
+            assert!(decision.contains(decided) && decision.contains("Ship the beta"));
+            assert!(decision.contains(&spoken_position_in(locale, 0.)));
+            assert_eq!(tree.read(tree.find("overview-topic-list")).1, topics);
+            assert_eq!(tree.read(tree.find("overview-topic-1")).1, "Release notes");
+        }
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         click(&mut visual, "credit-instructions", Role::Link);
         let tree = visual.update(draw_and_read);
         assert_eq!(
@@ -1748,7 +1864,7 @@ mod tests {
         let tree = visual.update(draw_and_read);
         assert_eq!(
             tree.read(tree.find("action-due-date-button")),
-            ("Button", "Due date, Saturday 1 January 2000"),
+            ("Button", "Due date, Saturday, January 1, 2000"),
         );
         enter(&mut visual);
         let tree = visual.update(draw_and_read);
@@ -1758,11 +1874,24 @@ mod tests {
         );
         assert_eq!(
             tree.read(tree.find("action-due-date-day-2000-01-01")),
-            ("Button", "Saturday 1 January 2000, chosen"),
+            ("Button", "Saturday, January 1, 2000, chosen"),
         );
         visual.simulate_keystrokes("right");
         draw(&mut visual);
         enter(&mut visual);
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            let tree = visual.update(draw_and_read);
+            assert!(
+                tree.read(tree.find("action-due-date-button"))
+                    .1
+                    .starts_with(i18n::t_in(locale, Key::ActionsDue))
+            );
+            assert_eq!(
+                tree.read(tree.find("action-save-due")).1,
+                i18n::t_in(locale, Key::ActionsSave)
+            );
+        }
         click(&mut visual, "action-save-due", Role::Button);
         visual.run_until_parked();
         let meeting = lib.load_meeting(&fixture.meeting).unwrap();
@@ -1825,6 +1954,37 @@ mod tests {
         };
         for owner in [false, true] {
             open(&mut visual, owner);
+            if owner {
+                let picker = handle
+                    .update(&mut visual, |view, _, _| {
+                        let ActionEditorKind::Owner(picker, _) =
+                            &view.overview.action_editor.as_ref().unwrap().kind
+                        else {
+                            unreachable!()
+                        };
+                        picker.clone()
+                    })
+                    .unwrap();
+                visual.update(|window, cx| {
+                    assert!(
+                        picker.read(cx).search_focused(window, cx),
+                        "owner search focused on open"
+                    );
+                    picker.update(cx, |picker, cx| picker.set_query("Synthetic", window, cx))
+                });
+                for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+                    visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                    let tree = visual.update(draw_and_read);
+                    assert_eq!(
+                        tree.read(tree.find("person-picker")).1,
+                        i18n::t_in(locale, Key::MeetingActionOwner)
+                    );
+                    visual.update(|window, cx| {
+                        assert_eq!(picker.read(cx).query(), "Synthetic");
+                        assert!(picker.read(cx).search_focused(window, cx));
+                    });
+                }
+            }
             visual.simulate_keystrokes("escape");
             closed_on_opener(&mut visual);
         }
@@ -1986,7 +2146,7 @@ mod tests {
         );
         assert_eq!(
             tree.read(tree.find("action-due-0")),
-            ("Label", "Due Saturday 1 January 2000, overdue")
+            ("Label", "Due Saturday, January 1, 2000, overdue")
         );
         let checkbox = |visual: &mut VisualTestContext, id: &str| {
             visual.update(|window, _| {
@@ -2190,7 +2350,7 @@ mod tests {
             .update(&mut visual, |view, _, cx| {
                 let mut data = view.data.take().unwrap();
                 data.meeting.enrichment = Some(result());
-                view.overview.update(&data);
+                view.overview.update(&data, i18n::locale(cx));
                 view.data = Some(data);
                 cx.notify();
             })

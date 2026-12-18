@@ -19,7 +19,7 @@
 //! of its own: the popover is its frame.
 
 use crate::i18n::{self, Key, t};
-use crate::ui::format::{full_month, full_weekday, short_month, short_weekday};
+use crate::ui::format::{calendar_day_in, full_month, month_day_year, short_month, short_weekday};
 use std::rc::Rc;
 
 use chrono::{Datelike as _, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime};
@@ -47,19 +47,6 @@ const DAY_GAP: Rems = SPACE_HALF;
 /// rems, so it grows with the text and its header spans the grid at every
 /// size.
 const CALENDAR_WIDTH: Rems = rems(7. * DAY.0 + 6. * DAY_GAP.0);
-
-/// How a day is read: its weekday, day, month and year.
-fn day_name(day: NaiveDate, cx: &App) -> String {
-    let locale = i18n::locale(cx);
-    let weekday = full_weekday(locale, day.weekday());
-    let month = full_month(locale, day.month0() as usize);
-    let date = day.day();
-    let year = day.year();
-    match locale {
-        i18n::Locale::PtBr => format!("{weekday}, {date} de {month} de {year}"),
-        _ => format!("{weekday} {date} {month} {year}"),
-    }
-}
 
 fn month_name(month: u32, cx: &App) -> &'static str {
     full_month(i18n::locale(cx), month.clamp(1, 12) as usize - 1)
@@ -492,6 +479,7 @@ impl DateField {
             (Some(_), Some(_)) => self
                 .date_time_value(cx)
                 .map(|value| value.format(&self.format).to_string().into()),
+            (None, Some(day)) if !self.range => Some(month_day_year(i18n::locale(cx), day).into()),
             _ => date.format(&self.format),
         }
     }
@@ -733,7 +721,7 @@ impl DateField {
                     let disabled = state
                         .disabled_matcher_ref()
                         .is_some_and(|matcher| matcher.matched(&day));
-                    let mut words = vec![day_name(day, cx)];
+                    let mut words = vec![calendar_day_in(i18n::locale(cx), day)];
                     if day == today {
                         words.push(t(Key::FormatTodayLower, cx).into());
                     }
@@ -848,7 +836,9 @@ impl Render for DateField {
             t(Key::CalendarEmpty, cx)
         };
         let spoken_day = match self.applied {
-            Date::Single(Some(day)) if self.time.is_none() => Some(day_name(day, cx)),
+            Date::Single(Some(day)) if self.time.is_none() => {
+                Some(calendar_day_in(i18n::locale(cx), day))
+            }
             _ => None,
         };
         let value = spoken_day.as_deref().or(shown.as_deref()).unwrap_or(empty);
@@ -1002,7 +992,7 @@ mod tests {
 
     /// How a day is read: its weekday, day, month and year.
     fn day_name(date: NaiveDate) -> String {
-        date.format("%A %-d %B %Y").to_string()
+        date.format("%A, %B %-d, %Y").to_string()
     }
 
     fn month_days(today: NaiveDate) -> Vec<NaiveDate> {
