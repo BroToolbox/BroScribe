@@ -58,8 +58,6 @@ use crate::i18n::{self, Key, Locale};
 use crate::jobs::CliRunner;
 use crate::jobs::{ChildKind, CliError, WorkerState, core_user_text_in, failure_text};
 use crate::state::{AppState, OtherLibrary, SettingsPage, SummarySettingsSection};
-#[cfg(test)]
-use crate::ui::format::bytes;
 use crate::ui::kit::{self, StatusKind};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, heading, text_line, title};
@@ -129,16 +127,13 @@ fn try_edit_config<T>(
     Config::update(data_dir, edit).map(|(config, value)| (config.into_effective(data_dir), value))
 }
 
-fn try_update_config_cause<T: Send + 'static>(
+pub(super) fn try_update_config_cause<T: Send + 'static>(
     state: &Entity<AppState>,
     edit: impl FnOnce(&mut Config) -> Result<T> + Send + 'static,
     cx: &mut App,
-) -> Task<std::result::Result<T, String>> {
+) -> Task<std::result::Result<T, setup::SetupCause>> {
     let save = try_update_config_result(state, edit, cx);
-    cx.spawn(async move |cx| {
-        save.await
-            .map_err(|e| cx.update(|cx| core_user_text_in(i18n::locale(cx), &e)))
-    })
+    cx.spawn(async move |_| save.await.map_err(setup::SetupCause::core))
 }
 
 /// Keep the failure available for views that relabel it when the language changes.
@@ -171,7 +166,7 @@ pub(super) fn save_preferred_language(
     state: &Entity<AppState>,
     action: crate::ui::preferred_languages::PreferredLanguageAction,
     cx: &mut App,
-) -> Task<std::result::Result<(), String>> {
+) -> Task<std::result::Result<(), setup::SetupCause>> {
     use crate::ui::preferred_languages::{
         PreferredLanguageAction, apply_preferred_language_action,
     };
@@ -190,11 +185,9 @@ pub(super) fn save_preferred_language(
         },
         cx,
     );
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_| {
         if task.await? {
-            return Err(cx.update(|cx| {
-                crate::i18n::t(crate::i18n::Key::PreferredLanguagesKeepOne, cx).to_owned()
-            }));
+            return Err(setup::SetupCause::Label(Key::PreferredLanguagesKeepOne));
         }
         Ok(())
     })
@@ -202,14 +195,13 @@ pub(super) fn save_preferred_language(
 
 /// [`try_edit_config`] on the background executor, then hands the saved config
 /// to [`AppState`] (which drops it if a newer revision is already applied).
-/// Resolves to the failure line on failure ("Couldn't save the settings.
-/// {Cause}."), the error itself going to the log.
+/// Keep the safe cause for the active language, logging only the error code.
 pub(crate) fn update_config(
     state: &Entity<AppState>,
     edit: impl FnOnce(&mut Config) + Send + 'static,
     cx: &mut App,
-) -> Task<std::result::Result<(), String>> {
-    try_update_config(
+) -> Task<std::result::Result<(), setup::SetupCause>> {
+    try_update_config_cause(
         state,
         move |config| {
             edit(config);
@@ -217,20 +209,6 @@ pub(crate) fn update_config(
         },
         cx,
     )
-}
-
-/// Fallible counterpart of [`update_config`] for callers that validate before saving.
-pub(crate) fn try_update_config(
-    state: &Entity<AppState>,
-    edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
-    cx: &mut App,
-) -> Task<std::result::Result<(), String>> {
-    let task = try_update_config_cause(state, edit, cx);
-    cx.spawn(async move |cx| {
-        task.await.map_err(|cause| {
-            cx.update(|cx| failure_text(i18n::t(Key::SettingsSaveFailed, cx), &cause, ""))
-        })
-    })
 }
 
 /// Re-reads `config.toml` (after a CLI child changed it) into [`AppState`]
@@ -256,7 +234,7 @@ pub(crate) fn mark_step(
     state: &Entity<AppState>,
     step: &'static str,
     cx: &mut App,
-) -> Task<std::result::Result<(), String>> {
+) -> Task<std::result::Result<(), setup::SetupCause>> {
     update_config(
         state,
         move |c| {
@@ -1267,7 +1245,7 @@ pub(crate) fn row() -> Div {
 
 pub(crate) use crate::model_catalog::{
     ModelRow, ModelsList, PullCancel, PullState, hotword_note, model_state_label,
-    parse_models_list, required_profile_models, spawn_pull, transcription_block,
+    parse_models_list, required_profile_models, spawn_pull, transcription_block_in,
 };
 #[cfg(test)]
 pub(crate) use crate::model_catalog::{
@@ -1275,17 +1253,13 @@ pub(crate) use crate::model_catalog::{
 };
 
 /// “Couldn't open that folder as a library. {Cause}.” (SET-64, WRT-08).
-fn library_open_failure_in(locale: Locale, cause: &str) -> String {
+#[cfg(test)]
+pub(crate) fn library_open_failure(cause: &str) -> String {
     failure_text(
-        i18n::t_in(locale, Key::FeedbackSettingsLibraryOpen),
+        i18n::t_in(Locale::EnUs, Key::FeedbackSettingsLibraryOpen),
         cause,
         "",
     )
-}
-
-#[cfg(test)]
-pub(crate) fn library_open_failure(cause: &str) -> String {
-    library_open_failure_in(Locale::EnUs, cause)
 }
 
 /// Only an empty folder or a recognizable library can be opened for writing.
@@ -1389,19 +1363,55 @@ fn folder_picker_accepts_folders_with_only_os_metadata_files() {
 // The view
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-struct Notice {
-    text: String,
-    error: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SettingNotice {
+    Done(Key),
+    Failed(Key),
+    Failure(Key, setup::SetupCause),
+    ReadingsDeleted(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SettingNoticeKind {
-    SaveFailed(String),
-    OpenSetupFailed,
-    WordsEmpty,
-    WordsSaved,
-    WordsSaveFailed(setup::SetupCause),
+impl SettingNotice {
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Failure(..))
+    }
+
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Done(key) | Self::Failed(key) => i18n::t_in(locale, *key).into(),
+            Self::Failure(key, cause) => cause.failure_in(locale, *key),
+            Self::ReadingsDeleted(0) => i18n::t_in(locale, Key::SettingsModelsNoReading).into(),
+            Self::ReadingsDeleted(n) => {
+                i18n::plural_in(locale, i18n::PluralKey::SettingsModelsReadingsDeleted, *n)
+            }
+        }
+    }
+}
+
+enum BatchText {
+    Label(Key),
+    Stopped(Option<String>),
+    Refresh(CliError),
+    Profile(crate::model_catalog::ProfileModelsError),
+}
+
+impl BatchText {
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Label(key) => i18n::t_in(locale, *key).into(),
+            Self::Stopped(name) => i18n::fmt_in(
+                locale,
+                Key::FeedbackSettingsDownloadStopped,
+                &[("name", model_label(locale, name.as_deref()))],
+            ),
+            Self::Refresh(error) => error.user_text_in(locale),
+            Self::Profile(error) => error.text_in(locale),
+        }
+    }
+}
+
+fn model_label(locale: Locale, name: Option<&str>) -> &str {
+    name.unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel))
 }
 
 struct BatchDownload {
@@ -1418,7 +1428,7 @@ struct ModelsModel {
     details: Option<String>,
     row_focus: RefCell<BTreeMap<String, FocusHandle>>,
     batch: Option<BatchDownload>,
-    batch_status: Option<(String, StatusKind, String)>,
+    batch_status: Option<(String, StatusKind, BatchText)>,
     seen_profile_fingerprint: String,
     seen_text_embedding: String,
 }
@@ -1429,7 +1439,7 @@ struct EnrollmentModel {
     files: Vec<(PathBuf, u64)>,
     saved: bool,
     details: bool,
-    error: Option<String>,
+    error: Option<SettingNotice>,
     deleting: bool,
 }
 
@@ -1564,8 +1574,7 @@ pub struct SettingsView {
     speaker_grouping: SpeakerGroupingEditor,
     speaker_naming: SpeakerNamingEditor,
     failed_language_add: Option<String>,
-    setting_notices: std::collections::BTreeMap<&'static str, Notice>,
-    localized_notices: BTreeMap<&'static str, SettingNoticeKind>,
+    setting_notices: BTreeMap<&'static str, SettingNotice>,
     saving: std::collections::BTreeSet<&'static str>,
     summary_section_focus: [FocusHandle; 3],
     window_page: Option<SettingsPage>,
@@ -1670,13 +1679,13 @@ impl SettingsView {
         let seen_language = language_text(&config);
         let language = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Automatic")
+                .placeholder(i18n::t(Key::SelectLanguageAutomatic, cx))
                 .default_value(seen_language.clone())
         });
         let seen_retention_days = retention_days_text(&config);
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Days")
+                .placeholder(i18n::t(Key::SetupDaysHint, cx))
                 .default_value(seen_retention_days.clone())
         });
         let people_revision = state.read(cx).people_revision();
@@ -1914,8 +1923,7 @@ impl SettingsView {
             speaker_grouping,
             speaker_naming,
             failed_language_add: None,
-            setting_notices: std::collections::BTreeMap::new(),
-            localized_notices: BTreeMap::new(),
+            setting_notices: BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
             summary_section_focus: std::array::from_fn(|_| cx.focus_handle()),
             window_page: None,
@@ -2012,7 +2020,7 @@ impl SettingsView {
                     let c = catalog.read(cx);
                     (
                         c.loading(),
-                        c.error().map(|error| error.user_text_in(i18n::locale(cx))),
+                        c.error().cloned(),
                         c.revision(),
                         c.list_matches_profile(&profile),
                         c.list().all_profile_models_installed(),
@@ -2028,7 +2036,8 @@ impl SettingsView {
                     && let Some(err) = error
                 {
                     this.clear_batch(cx);
-                    this.models.batch_status = Some((fp, StatusKind::Failed, err));
+                    this.models.batch_status =
+                        Some((fp, StatusKind::Failed, BatchText::Refresh(err)));
                     cx.notify();
                     return;
                 }
@@ -2067,11 +2076,8 @@ impl SettingsView {
                     {
                         if all_installed {
                             this.clear_batch(cx);
-                            this.models.batch_status = Some((
-                                fp,
-                                StatusKind::Done,
-                                crate::i18n::t(crate::i18n::Key::SpeechReady, cx).into(),
-                            ));
+                            this.models.batch_status =
+                                Some((fp, StatusKind::Done, BatchText::Label(Key::SpeechReady)));
                         } else {
                             let next = {
                                 let c = catalog.read(cx);
@@ -2116,7 +2122,8 @@ impl SettingsView {
                                 }
                                 Err(err) => {
                                     this.clear_batch(cx);
-                                    this.models.batch_status = Some((fp, StatusKind::Failed, err));
+                                    this.models.batch_status =
+                                        Some((fp, StatusKind::Failed, BatchText::Profile(err)));
                                 }
                             }
                         }
@@ -2167,7 +2174,16 @@ impl SettingsView {
                     this.summary_instructions.update(cx, |input, cx| {
                         input.set_placeholder(instructions_placeholder, window, cx);
                     });
+                    for (field, hint) in [
+                        (&this.language, Key::SelectLanguageAutomatic),
+                        (&this.retention_days, Key::SetupDaysHint),
+                    ] {
+                        field.update(cx, |input, cx| {
+                            input.set_placeholder(i18n::t(hint, cx), window, cx)
+                        });
+                    }
                     this.speaker_grouping.refresh_locale(window, cx);
+                    this.speaker_naming.refresh_locale(window, cx);
                     cx.notify();
                 }),
             );
@@ -2183,14 +2199,9 @@ impl SettingsView {
     fn report_setting(
         &mut self,
         control: &'static str,
-        result: std::result::Result<String, String>,
+        notice: SettingNotice,
         cx: &mut Context<Self>,
     ) {
-        self.localized_notices.remove(control);
-        let notice = match result {
-            Ok(text) => Notice { text, error: false },
-            Err(text) => Notice { text, error: true },
-        };
         self.setting_notices.insert(control, notice);
         cx.notify();
     }
@@ -2205,47 +2216,8 @@ impl SettingsView {
                 cx,
             ));
         }
-        if let Some(kind) = self.localized_notices.get(control) {
-            let (kind_status, text) = match kind {
-                SettingNoticeKind::SaveFailed(cause) => (
-                    StatusKind::Failed,
-                    failure_text(
-                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsSaveFailed),
-                        cause,
-                        "",
-                    ),
-                ),
-                SettingNoticeKind::OpenSetupFailed => (
-                    StatusKind::Failed,
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsGeneralSetupOpenFailed)
-                        .to_owned(),
-                ),
-                SettingNoticeKind::WordsEmpty => (
-                    StatusKind::Failed,
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordEmpty).to_owned(),
-                ),
-                SettingNoticeKind::WordsSaved => (
-                    StatusKind::Done,
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordSaved).to_owned(),
-                ),
-                SettingNoticeKind::WordsSaveFailed(cause) => (
-                    StatusKind::Failed,
-                    failure_text(
-                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordSaveFailed),
-                        &cause.text_in(locale),
-                        "",
-                    ),
-                ),
-            };
-            return Some(kit::status_line(
-                format!("status-{control}"),
-                kind_status,
-                text,
-                cx,
-            ));
-        }
         let notice = self.setting_notices.get(control)?;
-        if !notice.error
+        if !notice.is_error()
             && matches!(
                 control,
                 "language"
@@ -2270,12 +2242,12 @@ impl SettingsView {
         }
         Some(kit::status_line(
             format!("status-{control}"),
-            if notice.error {
+            if notice.is_error() {
                 StatusKind::Failed
             } else {
                 StatusKind::Done
             },
-            notice.text.clone(),
+            notice.text_in(locale),
             cx,
         ))
     }
@@ -2285,42 +2257,42 @@ impl SettingsView {
             return false;
         }
         self.setting_notices.remove(control);
-        self.localized_notices.remove(control);
         cx.notify();
         true
     }
 
-    fn finish_save(
+    fn finish_command_save(
         &mut self,
         control: &'static str,
-        result: Result<(), String>,
+        key: Key,
+        result: std::result::Result<(), CliError>,
         cx: &mut Context<Self>,
     ) {
-        self.saving.remove(control);
-        if let Err(error) = result {
-            self.report_setting(control, Err(error), cx);
-        } else {
-            cx.notify();
-        }
+        self.finish_save(control, key, result.map_err(setup::SetupCause::Command), cx);
     }
 
     fn finish_save_cause(
         &mut self,
         control: &'static str,
-        result: std::result::Result<(), String>,
+        result: std::result::Result<(), setup::SetupCause>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_save(control, Key::SettingsSaveFailed, result, cx);
+    }
+
+    fn finish_save(
+        &mut self,
+        control: &'static str,
+        key: Key,
+        result: std::result::Result<(), setup::SetupCause>,
         cx: &mut Context<Self>,
     ) {
         self.saving.remove(control);
         if let Err(cause) = result {
-            let text = failure_text(i18n::t(Key::SettingsSaveFailed, cx), &cause, "");
             self.setting_notices
-                .insert(control, Notice { text, error: true });
-            self.localized_notices
-                .insert(control, SettingNoticeKind::SaveFailed(cause));
-            cx.notify();
-        } else {
-            cx.notify();
+                .insert(control, SettingNotice::Failure(key, cause));
         }
+        cx.notify();
     }
 
     fn apply_setting(
@@ -2795,11 +2767,9 @@ impl SettingsView {
                 tracing::error!(%error, "cannot open the setup assistant");
                 self.report_setting(
                     "setup",
-                    Err(i18n::t(Key::SettingsGeneralSetupOpenFailed, cx).into()),
+                    SettingNotice::Failed(Key::SettingsGeneralSetupOpenFailed),
                     cx,
                 );
-                self.localized_notices
-                    .insert("setup", SettingNoticeKind::OpenSetupFailed);
                 return;
             }
         };
@@ -2934,14 +2904,10 @@ impl SettingsView {
                 let _ = this.update(cx, |this, cx| {
                     this.report_setting(
                         "system-checks",
-                        Err(failure_text(
-                            crate::i18n::t_in(
-                                crate::i18n::locale(cx),
-                                crate::i18n::Key::SettingsRecordingOpenSystemSettingsFailed,
-                            ),
-                            &core_user_text_in(i18n::locale(cx), &e),
-                            "",
-                        )),
+                        SettingNotice::Failure(
+                            Key::SettingsRecordingOpenSystemSettingsFailed,
+                            setup::SetupCause::core(e),
+                        ),
                         cx,
                     )
                 });
@@ -3110,8 +3076,10 @@ impl SettingsView {
         let text = self.words.read(cx).value().to_string();
         let Some(task) = setup::save_word_list(&self.state, &text, cx) else {
             self.saving.remove("word-list");
-            self.localized_notices
-                .insert("word-list", SettingNoticeKind::WordsEmpty);
+            self.setting_notices.insert(
+                "word-list",
+                SettingNotice::Failed(Key::SettingsSpeechWordEmpty),
+            );
             cx.notify();
             return;
         };
@@ -3127,12 +3095,16 @@ impl SettingsView {
                                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
                         }
                         reload_config(&this.state, cx).detach();
-                        this.localized_notices
-                            .insert("word-list", SettingNoticeKind::WordsSaved);
+                        this.setting_notices.insert(
+                            "word-list",
+                            SettingNotice::Done(Key::SettingsSpeechWordSaved),
+                        );
                     }
                     Err(cause) => {
-                        this.localized_notices
-                            .insert("word-list", SettingNoticeKind::WordsSaveFailed(cause));
+                        this.setting_notices.insert(
+                            "word-list",
+                            SettingNotice::Failure(Key::SettingsSpeechWordSaveFailed, cause),
+                        );
                     }
                 }
                 cx.notify();
@@ -3149,7 +3121,7 @@ impl SettingsView {
         if !text.is_empty() && !valid_language_tag(&text) {
             self.report_setting(
                 "language",
-                Err("Enter a language tag such as en or pt-BR.".into()),
+                SettingNotice::Failed(Key::SettingsModelsLanguageTag),
                 cx,
             );
             return;
@@ -3167,7 +3139,7 @@ impl SettingsView {
                     this.language
                         .update(cx, |input, cx| input.set_value(saved, window, cx));
                 }
-                this.finish_save("language", result, cx);
+                this.finish_save_cause("language", result, cx);
             });
         })
         .detach();
@@ -3178,7 +3150,7 @@ impl SettingsView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Use this library".into()),
+            prompt: Some(i18n::t(Key::SettingsLibraryUse, cx).into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -3199,35 +3171,38 @@ impl SettingsView {
             return;
         }
         let label = folder_name(&path);
-        let mut spec = kit::ConfirmSpec::new(
-            kit::confirm_line(
-                "library-switch-title",
-                format!("Switch to the library in “{label}”?"),
-            ),
-            "library-switch-dialog",
-            "library-switch-actions",
-            "library-switch-cancel",
-            kit::confirm_line("library-switch-confirm", "Switch and restart"),
-        );
-        spec.primary_action = true;
-        spec.irreversible = false;
-        spec.changes = vec![kit::confirm_line(
-            "library-switch-change",
-            "BroScribe restarts after recording and background jobs finish. Choose an existing BroScribe library or an empty folder to create one. Your saved Keep recordings policy applies there.",
-        )];
-        spec.stays = vec![kit::confirm_line(
-            "library-switch-stays",
-            format!(
-                "Your current library stays in {}. Files stay in their existing folders.",
-                current.display()
-            ),
-        )];
+        let current = current.display().to_string();
         let settings = cx.weak_entity();
         kit::confirm_dialog(
             self.library_change_focus.clone(),
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                let mut spec = kit::ConfirmSpec::new(
+                    kit::confirm_line(
+                        "library-switch-title",
+                        i18n::fmt(Key::SettingsLibraryTitle, &[("label", &label)], cx),
+                    ),
+                    "library-switch-dialog",
+                    "library-switch-actions",
+                    "library-switch-cancel",
+                    kit::confirm_line(
+                        "library-switch-confirm",
+                        i18n::t(Key::SettingsLibraryConfirm, cx),
+                    ),
+                );
+                spec.primary_action = true;
+                spec.irreversible = false;
+                spec.changes = vec![kit::confirm_line(
+                    "library-switch-change",
+                    i18n::t(Key::SettingsLibraryChanges, cx),
+                )];
+                spec.stays = vec![kit::confirm_line(
+                    "library-switch-stays",
+                    i18n::fmt(Key::SettingsLibraryStays, &[("folder", &current)], cx),
+                )];
+                Some(spec)
+            },
             |_, _| true,
             move |_, cx| {
                 let _ = settings.update(cx, |this, cx| this.select_library(path.clone(), cx));
@@ -3278,7 +3253,11 @@ impl SettingsView {
             return;
         }
         if self.state.read(cx).library().root() == path {
-            self.report_setting("library", Ok("That library is already open.".into()), cx);
+            self.report_setting(
+                "library",
+                SettingNotice::Done(Key::SettingsLibraryAlreadyOpen),
+                cx,
+            );
             return;
         }
         if self.has_unsaved_edits(cx)
@@ -3287,7 +3266,7 @@ impl SettingsView {
         {
             self.report_setting(
                 "library",
-                Err(i18n::t(Key::FeedbackSettingsExitDrafts, cx).into()),
+                SettingNotice::Failed(Key::FeedbackSettingsExitDrafts),
                 cx,
             );
             return;
@@ -3318,10 +3297,14 @@ impl SettingsView {
                     tracing::warn!(code = e.code(), "opening the chosen library");
                     this.report_setting(
                         "library",
-                        Err(library_open_failure_in(
-                            i18n::locale(cx),
-                            &core_user_text_in(i18n::locale(cx), &e),
-                        )),
+                        SettingNotice::Failure(
+                            Key::FeedbackSettingsLibraryOpen,
+                            if e.code() == "not_a_library" {
+                                setup::SetupCause::Label(Key::SettingsLibraryNotLibrary)
+                            } else {
+                                setup::SetupCause::core(e)
+                            },
+                        ),
                         cx,
                     )
                 }
@@ -3396,11 +3379,19 @@ impl SettingsView {
                 Ok(()) => {
                     this.library_switch = LibrarySwitch::Idle;
                     this.retention.invalidate();
-                    this.report_setting("library", Ok("Library switch cancelled.".into()), cx);
+                    this.report_setting(
+                        "library",
+                        SettingNotice::Done(Key::SettingsLibraryCanceled),
+                        cx,
+                    );
                 }
                 Err(error) => {
                     this.library_switch = LibrarySwitch::Waiting(path);
-                    this.report_setting("library", Err(error), cx);
+                    this.report_setting(
+                        "library",
+                        SettingNotice::Failure(Key::SettingsSaveFailed, error),
+                        cx,
+                    );
                 }
             });
         })
@@ -3623,11 +3614,7 @@ impl SettingsView {
             }
             _ => self.report_setting(
                 "retention-days",
-                Err(crate::i18n::t_in(
-                    crate::i18n::locale(cx),
-                    crate::i18n::Key::SettingsStorageRetentionDaysInvalid,
-                )
-                .to_owned()),
+                SettingNotice::Failed(Key::SettingsStorageRetentionDaysInvalid),
                 cx,
             ),
         }
@@ -4006,7 +3993,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> bool {
         let catalog = self.state.read(cx).model_catalog().clone();
-        let name = catalog.read(cx).list().model_name(&id);
+        let name = catalog
+            .read(cx)
+            .list()
+            .registry_name(&id)
+            .map(str::to_owned);
         let on_done = for_batch.then(|| {
             let view = cx.weak_entity();
             let batch_fp = self
@@ -4041,7 +4032,7 @@ impl SettingsView {
                             } else {
                                 StatusKind::Failed
                             },
-                            i18n::fmt(Key::FeedbackSettingsDownloadStopped, &[("name", &name)], cx),
+                            BatchText::Stopped(name),
                         ));
                         cx.notify();
                     }
@@ -4117,7 +4108,7 @@ impl SettingsView {
                     row.platform_supported,
                     row.installed(),
                     row.license_verified,
-                    c.list().model_name(&id),
+                    c.list().registry_name(&id).map(str::to_owned),
                     row.license.clone(),
                 )
             })
@@ -4142,66 +4133,81 @@ impl SettingsView {
             self.start_model_action(id, role, installed, false, from_batch, cx);
             return;
         }
-        let mut spec = if speaker {
-            kit::ConfirmSpec::new(
-                kit::confirm_line("speaker-switch-title", format!("Switch to {name}?")),
-                "speaker-switch-confirm",
-                "speaker-switch-actions",
-                "speaker-switch-cancel",
-                kit::confirm_line(
-                    "speaker-switch-accept",
-                    if installed {
-                        "Switch model"
-                    } else {
-                        "Download and switch"
-                    },
-                ),
-            )
-        } else {
-            kit::ConfirmSpec::new(
-                kit::confirm_line("license-title", "Use a model with an unverified licence?"),
-                "license-confirm",
-                "license-actions",
-                "license-cancel",
-                kit::confirm_line(
-                    "license-accept",
-                    if role.is_some() && installed {
-                        "Use anyway"
-                    } else {
-                        "Download anyway"
-                    },
-                ),
-            )
-        };
-        spec.primary_action = true;
-        spec.irreversible = false;
-        if speaker {
-            let config = self.state.read(cx).config();
-            let mut effect = String::from(
-                "BroScribe rechecks saved voices and speaker matches where audio is available.",
-            );
-            if config.thresholds(&id).is_none() {
-                effect.push_str(
-                    " Until the model is calibrated, BroScribe only suggests speaker names.",
-                );
-            }
-            spec.warning = Some(kit::confirm_line("speaker-switch-effect", effect));
-        }
-        if !verified {
-            spec.caveat = Some(kit::confirm_line(
-                "license-confirm-question",
-                format!(
-                    "BroScribe hasn’t verified the licence of {name} ({license}). Check its terms before you use it."
-                ),
-            ));
-        }
+        let uncalibrated = speaker && self.state.read(cx).config().thresholds(&id).is_none();
+        let use_installed = role.is_some() && installed;
         let cancel = cx.weak_entity();
         let accept = cancel.clone();
         kit::confirm_dialog(
             opener,
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                let name = model_label(i18n::locale(cx), name.as_deref());
+                let mut spec = if speaker {
+                    kit::ConfirmSpec::new(
+                        kit::confirm_line(
+                            "speaker-switch-title",
+                            i18n::fmt(Key::SettingsModelsSwitchTitle, &[("name", name)], cx),
+                        ),
+                        "speaker-switch-confirm",
+                        "speaker-switch-actions",
+                        "speaker-switch-cancel",
+                        kit::confirm_line(
+                            "speaker-switch-accept",
+                            i18n::t(
+                                if installed {
+                                    Key::SettingsModelsSwitch
+                                } else {
+                                    Key::SettingsModelsDownloadSwitch
+                                },
+                                cx,
+                            ),
+                        ),
+                    )
+                } else {
+                    kit::ConfirmSpec::new(
+                        kit::confirm_line(
+                            "license-title",
+                            i18n::t(Key::SettingsModelsLicenseTitle, cx),
+                        ),
+                        "license-confirm",
+                        "license-actions",
+                        "license-cancel",
+                        kit::confirm_line(
+                            "license-accept",
+                            i18n::t(
+                                if use_installed {
+                                    Key::SettingsModelsUseAnyway
+                                } else {
+                                    Key::SettingsModelsDownloadAnyway
+                                },
+                                cx,
+                            ),
+                        ),
+                    )
+                };
+                spec.primary_action = true;
+                spec.irreversible = false;
+                if speaker {
+                    let mut effect = i18n::t(Key::SettingsModelsSwitchEffect, cx).to_owned();
+                    if uncalibrated {
+                        effect.push(' ');
+                        effect.push_str(i18n::t(Key::SettingsModelsUncalibrated, cx));
+                    }
+                    spec.warning = Some(kit::confirm_line("speaker-switch-effect", effect));
+                }
+                if !verified {
+                    spec.caveat = Some(kit::confirm_line(
+                        "license-confirm-question",
+                        i18n::fmt(
+                            Key::SettingsModelsLicenseWarning,
+                            &[("name", name), ("license", &license)],
+                            cx,
+                        ),
+                    ));
+                }
+                Some(spec)
+            },
             move |_, cx| {
                 if from_batch {
                     let _ = cancel.update(cx, |this, cx| {
@@ -4221,7 +4227,7 @@ impl SettingsView {
                         this.models.batch_status = Some((
                             fp,
                             StatusKind::Info,
-                            i18n::t(Key::FeedbackSettingsDownloadCanceled, cx).into(),
+                            BatchText::Label(Key::FeedbackSettingsDownloadCanceled),
                         ));
                         cx.notify();
                     });
@@ -4338,14 +4344,15 @@ impl SettingsView {
                     self.models.batch_status = Some((
                         current_fp,
                         StatusKind::Done,
-                        "All models in use are downloaded.".into(),
+                        BatchText::Label(Key::SpeechReady),
                     ));
                 }
                 cx.notify();
             }
             Err(err) => {
                 self.clear_batch(cx);
-                self.models.batch_status = Some((current_fp, StatusKind::Failed, err));
+                self.models.batch_status =
+                    Some((current_fp, StatusKind::Failed, BatchText::Profile(err)));
                 cx.notify();
             }
         }
@@ -4365,26 +4372,36 @@ impl SettingsView {
             .model_catalog()
             .read(cx)
             .list()
-            .model_name(&id);
-        let mut spec = kit::ConfirmSpec::new(
-            kit::confirm_line("remove-model-title", format!("Delete {name}?")),
-            "remove-model-confirm",
-            "remove-model-actions",
-            "remove-model-cancel",
-            kit::confirm_line("remove-model-accept", "Delete model"),
-        );
-        spec.irreversible = false;
-        spec.success_focus = Some(details_focus);
-        spec.caveat = Some(kit::confirm_line(
-            "remove-model-caveat",
-            "Deletes the downloaded files. You can download this model again.",
-        ));
+            .registry_name(&id)
+            .map(str::to_owned);
         let settings = cx.weak_entity();
         kit::confirm_dialog(
             opener,
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                let name = model_label(i18n::locale(cx), name.as_deref());
+                let mut spec = kit::ConfirmSpec::new(
+                    kit::confirm_line(
+                        "remove-model-title",
+                        i18n::fmt(Key::SettingsModelsRemoveTitle, &[("name", name)], cx),
+                    ),
+                    "remove-model-confirm",
+                    "remove-model-actions",
+                    "remove-model-cancel",
+                    kit::confirm_line(
+                        "remove-model-accept",
+                        i18n::t(Key::SettingsModelsRemove, cx),
+                    ),
+                );
+                spec.irreversible = false;
+                spec.success_focus = Some(details_focus.clone());
+                spec.caveat = Some(kit::confirm_line(
+                    "remove-model-caveat",
+                    i18n::t(Key::SettingsModelsRemoveCaveat, cx),
+                ));
+                Some(spec)
+            },
             |_, _| true,
             move |_, cx| {
                 let _ = settings.update(cx, |this, cx| this.remove_model(id.clone(), cx));
@@ -4429,10 +4446,9 @@ impl SettingsView {
                     }
                     Err(e) => {
                         tracing::warn!(code = e.code(), "reading the enrollment recordings");
-                        this.enrollment.error = Some(failure_text(
-                            i18n::t(Key::FeedbackSettingsReadingCheck, cx),
-                            &core_user_text_in(i18n::locale(cx), &e),
-                            "",
+                        this.enrollment.error = Some(SettingNotice::Failure(
+                            Key::FeedbackSettingsReadingCheck,
+                            setup::SetupCause::core(e),
                         ))
                     }
                 }
@@ -4454,26 +4470,32 @@ impl SettingsView {
             opener,
             window,
             cx,
-            |_| {
+            |cx| {
                 use kit::confirm_line as line;
                 let mut spec = kit::ConfirmSpec::new(
-                    line("enrollment-confirm", "Delete your voice reading?"),
+                    line(
+                        "enrollment-confirm",
+                        i18n::t(Key::SettingsModelsReadingTitle, cx),
+                    ),
                     "enrollment-confirm-body",
                     "enrollment-confirm-footer",
                     "enrollment-delete-no",
-                    line("enrollment-delete-yes", "Delete voice reading"),
+                    line(
+                        "enrollment-delete-yes",
+                        i18n::t(Key::SettingsModelsDeleteReading, cx),
+                    ),
                 );
                 spec.goes = vec![line(
                     "enrollment-confirm-question",
-                    "The kept voice reading.",
+                    i18n::t(Key::SettingsModelsReadingGoes, cx),
                 )];
                 spec.changes = vec![line(
                     "enrollment-confirm-changes",
-                    "The reading, so BroScribe can't learn your voice again from it if you change speaker models",
+                    i18n::t(Key::SettingsModelsReadingChanges, cx),
                 )];
                 spec.stays = vec![line(
                     "enrollment-confirm-stays",
-                    "Your saved voice: BroScribe still recognises you",
+                    i18n::t(Key::SettingsModelsReadingStays, cx),
                 )];
                 Some(spec)
             },
@@ -4483,8 +4505,11 @@ impl SettingsView {
                     if this.enrollment.files == files && !this.enrollment.deleting {
                         this.delete_enrollment(cx);
                     } else {
-                        let text = i18n::t(Key::FeedbackSettingsReadingChanged, cx);
-                        this.report_setting("enrollment", Err(text.into()), cx);
+                        this.report_setting(
+                            "enrollment",
+                            SettingNotice::Failed(Key::FeedbackSettingsReadingChanged),
+                            cx,
+                        );
                     }
                 });
                 true
@@ -4506,19 +4531,12 @@ impl SettingsView {
                 this.enrollment.deleting = false;
                 let message = match result {
                     Ok(v) => {
-                        let count = v["deleted_files"].as_u64().unwrap_or(0);
-                        let deleted = match count {
-                            0 => "There was no voice reading to delete.".to_owned(),
-                            1 => "Deleted your voice reading.".to_owned(),
-                            _ => format!("Deleted {count} voice readings."),
-                        };
-                        Ok(format!("{deleted} BroScribe still recognises your voice."))
+                        SettingNotice::ReadingsDeleted(v["deleted_files"].as_u64().unwrap_or(0))
                     }
-                    Err(e) => Err(failure_text(
-                        i18n::t(Key::FeedbackSettingsReadingDelete, cx),
-                        &e.user_text_in(i18n::locale(cx)),
-                        "",
-                    )),
+                    Err(e) => SettingNotice::Failure(
+                        Key::FeedbackSettingsReadingDelete,
+                        setup::SetupCause::Command(e),
+                    ),
                 };
                 this.report_setting("enrollment", message, cx);
                 this.load_enrollment(cx);
@@ -5749,8 +5767,8 @@ mod tests {
         });
         visual.run_until_parked();
         view.read_with(visual, |view, _| {
-            assert!(view.setting_notices["language"].error);
-            assert!(view.setting_notices["reading-size"].error);
+            assert!(view.setting_notices["language"].is_error());
+            assert!(view.setting_notices["reading-size"].is_error());
             assert!(view.saving.is_empty());
         });
     }
@@ -6317,7 +6335,7 @@ mod tests {
                 "settings-enrollment-state",
                 "Looking for your voice reading…",
             ),
-            ("model-asr-synthetic-asr-state", "Cancelling the download…"),
+            ("model-asr-synthetic-asr-state", "Canceling the download…"),
         ] {
             assert_eq!(node(&waiting, id), (Role::Status, text), "{id}");
         }
@@ -6355,14 +6373,14 @@ mod tests {
                 );
             });
             this.enrollment.loaded = true;
-            this.enrollment.error =
-                Some("Couldn't check for your voice reading. Synthetic cause.".into());
+            let cause = setup::SetupCause::Label(Key::FeedbackCauseCanceled);
+            this.enrollment.error = Some(SettingNotice::Failure(
+                Key::FeedbackSettingsReadingCheck,
+                cause.clone(),
+            ));
             this.setting_notices.insert(
                 "reading-size",
-                Notice {
-                    text: "Couldn't change the reading size. Synthetic cause.".into(),
-                    error: true,
-                },
+                SettingNotice::Failure(Key::SettingsSaveFailed, cause),
             );
             this.instructions_notice = Some((
                 "Couldn't save the instructions. Synthetic cause.".into(),
@@ -6394,11 +6412,11 @@ mod tests {
             ),
             (
                 "settings-enrollment-state",
-                "Couldn't check for your voice reading. Synthetic cause.",
+                "Couldn't check for your voice reading. It was canceled.",
             ),
             (
                 "status-reading-size",
-                "Couldn't change the reading size. Synthetic cause.",
+                "Couldn't save the settings. It was canceled.",
             ),
             (
                 "settings-summary-instructions-notice",
@@ -6437,13 +6455,8 @@ mod tests {
             catalog.update(cx, |c, _| {
                 *c.doctor_mut_for_tests() = Some(Ok(serde_json::json!({"ok": true, "models": []})));
             });
-            this.setting_notices.insert(
-                "retention",
-                Notice {
-                    text: "Retention saved.".into(),
-                    error: false,
-                },
-            );
+            this.setting_notices
+                .insert("enrollment", SettingNotice::ReadingsDeleted(1));
             this.instructions_notice = Some(("Saved.".into(), false));
         });
         for (id, text) in [
@@ -6455,7 +6468,10 @@ mod tests {
                 "settings-models-verified",
                 "All models in use are downloaded and intact.",
             ),
-            ("status-retention", "Retention saved."),
+            (
+                "status-enrollment",
+                "Deleted your voice reading. BroScribe still recognizes your voice.",
+            ),
             ("settings-summary-instructions-notice", "Saved."),
         ] {
             assert_eq!(node(&done, id), (Role::Status, text), "{id}");
@@ -6485,14 +6501,14 @@ mod tests {
         assert_eq!(required.len(), 1);
         assert_eq!(list.model_name(&required[0].id), "Acorn");
         assert_eq!(
-            transcription_block(&required).as_deref(),
+            transcription_block_in(Locale::EnUs, &required).as_deref(),
             Some("Transcription can’t run until 1 model is downloaded (1.0 MB).")
         );
         assert_eq!(
             model_state_label("corrupt: checksum", crate::i18n::Locale::EnUs),
             "Damaged. Download again."
         );
-        assert!(transcription_block(&[]).is_none());
+        assert!(transcription_block_in(Locale::EnUs, &[]).is_none());
     }
 
     #[test]
@@ -6610,11 +6626,8 @@ mod tests {
                     .config()
                     .profile
                     .speech_profile_fingerprint();
-                view.models.batch_status = Some((
-                    fp,
-                    StatusKind::Done,
-                    "All models in use are downloaded.".into(),
-                ));
+                view.models.batch_status =
+                    Some((fp, StatusKind::Done, BatchText::Label(Key::SpeechReady)));
                 cx.notify();
             })
             .unwrap();
@@ -6834,6 +6847,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn speech_model_warning_uses_the_summary_card_width(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, window) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(880.), px(720.)));
+        window
+            .update(&mut visual, |this, window, cx| {
+                this.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                let list = parse_models_list(&serde_json::json!({
+                    "models": [{"id":"birch","roles":["vad"],"state":"missing","bytes":12_000_000}],
+                    "profile_models":["birch"]
+                }));
+                let catalog = this.state.read(cx).model_catalog().clone();
+                catalog.update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            })
+            .unwrap();
+        let scroll = window
+            .update(&mut visual, |view, _, _| view.page_scroll.clone())
+            .unwrap();
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            for locale in Locale::ALL {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    crate::ui::apply_reading_size(size, cx);
+                    window.set_rem_size(cx.theme().font_size);
+                    window.draw(cx).clear(cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    tree.find("transcription-download-all");
+                    assert_eq!(
+                        tree.read(tree.find("settings-active-asr-name")).1,
+                        i18n::t_in(locale, Key::SetupUnnamedModel)
+                    );
+                });
+                let warning = visual.debug_bounds("transcription-blocked").unwrap();
+                let card = scroll
+                    .bounds_for_item(SpeechAndVoicesCard::ModelStatus.scroll_index())
+                    .unwrap();
+                assert!(
+                    warning.size.width > card.size.width * 0.7,
+                    "{size:?} {locale:?} {warning:?} vs {card:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
     fn advanced_model_progress_has_a_named_percentage(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (_, window) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
@@ -6850,19 +6909,32 @@ mod tests {
                     .insert("acorn".into(), PullState::Running(Some(42)));
             });
         }).unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("pull-asr-acorn")).1,
-                "Downloading Acorn: 42%"
-            );
-            assert_eq!(tree.read(tree.find("pull-cancel-asr-acorn")).1, "Cancel");
-            assert_eq!(
-                tree.read(tree.find("model-asr-acorn-size")).1,
-                bytes(3_456_789)
-            );
-        })
-        .unwrap();
+        for locale in Locale::ALL {
+            cx.update_window(window.into(), |_, window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("pull-asr-acorn")).1,
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsModelsDownloadProgress,
+                        &[
+                            ("model", "Acorn"),
+                            ("percent", &crate::ui::format::percent_in(locale, 42))
+                        ]
+                    )
+                );
+                assert_eq!(
+                    tree.read(tree.find("pull-cancel-asr-acorn")).1,
+                    i18n::t_in(locale, Key::CommonCancel)
+                );
+                assert_eq!(
+                    tree.read(tree.find("model-asr-acorn-size")).1,
+                    crate::ui::format::bytes_in(locale, 3_456_789)
+                );
+            })
+            .unwrap();
+        }
     }
 
     #[gpui::test]
@@ -6995,7 +7067,17 @@ mod tests {
             assert!(matches!(&catalog.pulls()["beech"], PullState::Failed(_)));
             let (_, kind, words) = this.models.batch_status.as_ref().unwrap();
             assert_eq!(*kind, StatusKind::Failed);
-            assert!(words.contains("Models already downloaded are kept."));
+            for locale in Locale::ALL {
+                let name = catalog.list().model_name_in(locale, "beech");
+                assert_eq!(
+                    words.text_in(locale),
+                    i18n::fmt_in(
+                        locale,
+                        Key::FeedbackSettingsDownloadStopped,
+                        &[("name", &name)]
+                    )
+                );
+            }
         });
     }
 
@@ -7497,17 +7579,31 @@ mod tests {
                 );
             })
         });
-        draw_twice(vcx);
-        vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(tree.nodes.iter().any(|node| node.role == "AlertDialog"
-                && node.name == "Use a model with an unverified licence?"));
-            assert!(
-                gpui::base::test_support::snapshots(window)
-                    .iter()
-                    .any(|node| node.label() == Some("Cancel") && node.focused() == Some(true))
-            );
-        });
+        for locale in Locale::ALL {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw_twice(vcx);
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(tree.nodes.iter().any(|node| node.role == "AlertDialog"
+                    && node.name == i18n::t_in(locale, Key::SettingsModelsLicenseTitle)));
+                assert_eq!(
+                    tree.read(tree.find("license-confirm-question")).1,
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsModelsLicenseWarning,
+                        &[("name", "Acorn"), ("license", "Unknown licence")]
+                    )
+                );
+                assert_eq!(
+                    tree.read(tree.find("license-accept")).1,
+                    i18n::t_in(locale, Key::SettingsModelsDownloadAnyway)
+                );
+                assert!(gpui::base::test_support::snapshots(window).iter().any(
+                    |node| node.label() == Some(i18n::t_in(locale, Key::CommonCancel))
+                        && node.focused() == Some(true)
+                ));
+            });
+        }
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(!cli_log(dir.path()).contains("models pull acorn"));
@@ -7553,12 +7649,29 @@ mod tests {
             });
         });
         assert!(has_dialog(vcx));
-        assert!(
-            spoken_now(vcx)
-                .iter()
-                .any(|(id, _, name)| id == "library-switch-change"
-                    && name.contains("Keep recordings policy"))
-        );
+        for locale in Locale::ALL {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            let words = spoken_now(vcx);
+            assert!(
+                words
+                    .iter()
+                    .any(|(id, _, name)| id == "library-switch-change"
+                        && name == i18n::t_in(locale, Key::SettingsLibraryChanges))
+            );
+            assert!(
+                words
+                    .iter()
+                    .any(|(id, _, name)| id == "library-switch-stays"
+                        && name.contains(root.to_string_lossy().as_ref()))
+            );
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("library-switch-confirm")).1,
+                    i18n::t_in(locale, Key::SettingsLibraryConfirm)
+                );
+            });
+        }
         assert!(!other.exists());
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
@@ -8357,7 +8470,7 @@ mod tests {
         assert!(cx.windows().contains(&handle));
         settings.read_with(cx, |this, _| {
             assert_eq!(this.library_switch, LibrarySwitch::Idle);
-            assert!(this.setting_notices["library"].error);
+            assert!(this.setting_notices["library"].is_error());
         });
 
         let state = settings.read_with(cx, |this, _| this.state.clone());
@@ -12152,7 +12265,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
             let (_, kind, words) = this.models.batch_status.as_ref().unwrap();
             assert_eq!(*kind, StatusKind::Failed);
-            assert!(!words.is_empty(), "failure status must carry user text");
+            assert!(
+                !words.text_in(Locale::EnUs).is_empty(),
+                "failure status must carry user text"
+            );
         });
     }
 
@@ -12255,7 +12371,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 this.models.batch_status = Some((
                     fp.clone(),
                     StatusKind::Done,
-                    "All models in use are downloaded.".into(),
+                    BatchText::Label(Key::SpeechReady),
                 ));
                 cx.notify();
             });
@@ -13436,8 +13552,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             });
             // Astra Minor #4: setup failure notice renders on About Hero.
             view.update(cx, |this, cx| {
-                this.localized_notices
-                    .insert("setup", SettingNoticeKind::OpenSetupFailed);
+                this.setting_notices.insert(
+                    "setup",
+                    SettingNotice::Failed(Key::SettingsGeneralSetupOpenFailed),
+                );
                 this.about_reader = Arc::new(FakeAboutReader::new(facts.clone()));
                 cx.notify();
             });

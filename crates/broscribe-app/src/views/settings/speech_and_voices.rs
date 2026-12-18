@@ -73,7 +73,11 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let state = self.state.read(cx);
         let asr_id = state.config().profile.asr.clone();
-        let asr_name = state.model_catalog().read(cx).list().model_name(&asr_id);
+        let asr_name = state
+            .model_catalog()
+            .read(cx)
+            .list()
+            .model_name_in(locale, &asr_id);
         let card = settings_group(cx)
             .child(
                 div()

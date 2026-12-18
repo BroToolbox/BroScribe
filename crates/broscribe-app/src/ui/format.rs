@@ -162,12 +162,6 @@ pub(crate) fn percent(value: u8) -> String {
     format!("{value}%")
 }
 
-/// A configured similarity threshold displayed as a percentage in Settings.
-pub(crate) fn threshold_percent(fraction: f32) -> String {
-    let number = format!("{:.2}", fraction * 100.0);
-    format!("{}%", number.trim_end_matches('0').trim_end_matches('.'))
-}
-
 pub(crate) fn seconds(value: u64) -> String {
     format!("{value} s")
 }
@@ -1020,7 +1014,7 @@ mod prop_tests {
                     prop_assert_eq!(progress_percent_in(Locale::EnUs, fraction), Some(format!("{pct}%")));
                 }
             }
-            let tp = threshold_percent(thresh);
+            let tp = threshold_percent_in(Locale::EnUs, thresh);
             prop_assert!(tp.ends_with('%'));
         }
 

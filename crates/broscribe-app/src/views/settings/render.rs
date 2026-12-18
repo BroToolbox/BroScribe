@@ -3,32 +3,34 @@
 use super::*;
 use crate::i18n::{self, Key};
 
+fn download_progress_in(locale: i18n::Locale, model: &str, percent: &str) -> String {
+    i18n::fmt_in(
+        locale,
+        Key::SettingsModelsDownloadProgress,
+        &[("model", model), ("percent", percent)],
+    )
+}
+
 impl SettingsView {
     // ---- rendering ----
 
     fn library_switch_status(&self, cx: &App) -> Option<Stateful<Div>> {
         let text = match &self.library_switch {
             LibrarySwitch::Idle => return None,
-            LibrarySwitch::Opening => {
-                "Opening the selected library. You can quit when it finishes.".into()
-            }
+            LibrarySwitch::Opening => i18n::t(Key::SettingsModelsLibraryOpening, cx).to_owned(),
             LibrarySwitch::Cancelling => {
-                "Cancelling the library switch. You can quit when it finishes.".into()
+                i18n::t(Key::SettingsModelsLibraryCanceling, cx).to_owned()
             }
             LibrarySwitch::Waiting(path) => {
-                let name = folder_name(path);
-                if self.has_unsaved_edits(cx)
+                let key = if self.has_unsaved_edits(cx)
                     || self.speaker_grouping_has_unresolved_failure()
                     || super::other_window_drafts(cx)
                 {
-                    format!(
-                        "Save or discard your edits in People, Settings or Recording controls to finish switching to “{name}”. Keep Settings open."
-                    )
+                    Key::SettingsModelsLibraryEdits
                 } else {
-                    format!(
-                        "Switches to “{name}” when recording and background jobs finish. Keep Settings open."
-                    )
-                }
+                    Key::SettingsModelsLibraryWaiting
+                };
+                i18n::fmt(key, &[("name", &folder_name(path))], cx)
             }
         };
         Some(kit::status_line(
@@ -91,19 +93,31 @@ impl SettingsView {
                     )
                 })
         };
-        let picker = self.render_language_picker_control("Meeting language".into(), cx);
+        let heading = i18n::t(Key::SettingsSpeechLanguageHeading, cx);
+        let picker = self.render_language_picker_control(heading.into(), cx);
         kit::field(
-            "settings-language-title", "Meeting language",
-            Some(("settings-language-note".into(),
-                "Used when a recording or import doesn't name its language, and to choose the passage you read in Your voice.".into())),
-            move |_| row()
-                .child(div().min_w_0().w(gpui::rems(18.)).child(picker)),
+            "settings-language-title",
+            heading,
+            Some((
+                "settings-language-note".into(),
+                i18n::t(Key::SettingsSpeechLanguageNote, cx).into(),
+            )),
+            move |_| row().child(div().min_w_0().w(gpui::rems(18.)).child(picker)),
             cx,
-        ).children(warning_desc.map(|(model, lang)| kit::status_line(
-            "settings-language-support", StatusKind::Attention,
-            format!("{model} doesn't list {lang}. Choose a multilingual speech model under Transcription."),
-            cx,
-        ))).children(self.setting_notice("language", cx))
+        )
+        .children(warning_desc.map(|(model, lang)| {
+            kit::status_line(
+                "settings-language-support",
+                StatusKind::Attention,
+                i18n::fmt(
+                    Key::SettingsSpeechLanguageSupport,
+                    &[("model", &model), ("language", &lang)],
+                    cx,
+                ),
+                cx,
+            )
+        }))
+        .children(self.setting_notice("language", cx))
     }
 
     pub(super) fn use_vertical_fields(&self, cx: &App) -> bool {
@@ -117,7 +131,7 @@ impl SettingsView {
     fn render_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
         kit::section(
             "settings-general",
-            "General",
+            i18n::t(Key::SettingsPageGeneralTitle, cx),
             true,
             div()
                 .flex()
@@ -155,6 +169,7 @@ impl SettingsView {
     }
 
     pub(super) fn render_speech_model_status(&self, cx: &mut Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
         let m = &self.models;
         let state = self.state.read(cx);
         let profile = &state.config().profile;
@@ -177,7 +192,7 @@ impl SettingsView {
             .filter(|(fp, kind, _)| {
                 *fp == current_fp && (*kind != StatusKind::Done || confirmed_ready)
             })
-            .map(|(_, kind, text)| (*kind, text.clone()));
+            .map(|(_, kind, text)| (*kind, text.text_in(locale)));
         let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
         let on_models_page = self.window_page == Some(SettingsPage::SpeechModels);
         let visible_asr_cards = if on_models_page {
@@ -220,38 +235,40 @@ impl SettingsView {
                 }
                 Some((
                     id.clone(),
-                    catalog.list().model_name(id),
+                    catalog.list().model_name_in(locale, id),
                     pull_state.clone(),
                 ))
             })
             .collect();
+        // In the Speech and voices card a content-sized status line can
+        // collapse to the width of its icon. Give the text the whole row.
         kit::stack()
             .w_full()
+            .items_stretch()
             .when_some(
                 setup_downloads.percent_for_speech_profile(profile),
                 |group, percent| {
                     group.child(kit::status_line(
                         "settings-setup-download",
                         StatusKind::Pending,
-                        format!(
-                            "Downloading speech models · {}",
-                            crate::ui::format::percent(percent)
+                        i18n::fmt_in(
+                            locale,
+                            Key::SettingsModelsSetupProgress,
+                            &[("percent", &crate::ui::format::percent_in(locale, percent))],
                         ),
                         cx,
                     ))
                 },
             )
-            .when_some(transcription_block(&missing), |group, words| {
+            .when_some(transcription_block_in(locale, &missing), |group, words| {
                 group
-                    .child(kit::status_line(
-                        "transcription-blocked",
-                        StatusKind::Attention,
-                        words,
-                        cx,
-                    ))
+                    .child(
+                        kit::status_line("transcription-blocked", StatusKind::Attention, words, cx)
+                            .debug_selector(|| "transcription-blocked".into()),
+                    )
                     .child(
                         Button::new("transcription-download-all")
-                            .label("Download all")
+                            .label(i18n::t_in(locale, Key::SettingsModelsDownloadAll))
                             .map(|button| kit::primary(button, catalog.loading() || running, cx))
                             .self_start()
                             .track_focus(&self.download_all_focus)
@@ -265,34 +282,40 @@ impl SettingsView {
                 group.children(active_pulls.into_iter().map(|(id, name, state)| {
                     let progress = match state {
                         PullState::Running(pct) => pct,
-                        PullState::Cancelling => None,
                         _ => None,
                     };
+                    let words = match progress {
+                        Some(pct) => download_progress_in(
+                            locale,
+                            &name,
+                            &crate::ui::format::percent_in(locale, pct),
+                        ),
+                        None if state == PullState::Cancelling => {
+                            format!(
+                                "{name} · {}",
+                                i18n::t_in(locale, Key::SpeechCancellingDownload)
+                            )
+                        }
+                        None => i18n::fmt_in(locale, Key::SpeechDownloading, &[("model", &name)]),
+                    };
                     kit::stack()
+                        .items_stretch()
                         .child(kit::status_line(
                             "transcription-download-progress",
                             StatusKind::Pending,
-                            progress.map_or_else(
-                                || format!("Downloading {name}…"),
-                                |pct| {
-                                    format!(
-                                        "Downloading {name}: {}",
-                                        crate::ui::format::percent(pct)
-                                    )
-                                },
-                            ),
+                            words.clone(),
                             cx,
                         ))
                         .children(progress.map(|pct| {
                             kit::progress(
                                 "transcription-progress-bar",
-                                format!("Downloading {name}: {}", crate::ui::format::percent(pct)),
+                                words,
                                 f32::from(pct) / 100.,
                             )
                         }))
                         .child(
                             Button::new("transcription-download-cancel")
-                                .label("Cancel")
+                                .label(i18n::t_in(locale, Key::CommonCancel))
                                 .small()
                                 .self_start()
                                 .disabled(state == PullState::Cancelling)
@@ -314,14 +337,12 @@ impl SettingsView {
                 group.child(kit::status_line(
                     "transcription-models-ready",
                     StatusKind::Done,
-                    crate::i18n::t(crate::i18n::Key::SpeechReady, cx),
+                    i18n::t_in(locale, Key::SpeechReady),
                     cx,
                 ))
             })
             .when_some(
-                catalog
-                    .error()
-                    .map(|error| error.user_text_in(i18n::locale(cx))),
+                catalog.error().map(|error| error.user_text_in(locale)),
                 |group, cause| {
                     group.child(kit::retry_line(
                         "speech-model-list-error",
@@ -391,8 +412,9 @@ impl SettingsView {
         }
         details.push(crate::ui::format::bytes_in(locale, model.bytes));
         details.push(model.state_label(locale).into());
-        let mut option = crate::ui::select::OptionItem::new(&model.id, list.model_name(&model.id))
-            .detail(Some(details.join(" · ")));
+        let mut option =
+            crate::ui::select::OptionItem::new(&model.id, list.model_name_in(locale, &model.id))
+                .detail(Some(details.join(" · ")));
         option.disabled = !model.platform_supported;
         option
     }
@@ -472,7 +494,7 @@ impl SettingsView {
                 .child(
                     muted(
                         "settings-speech-models-help",
-                        "Every speech model runs on this computer.",
+                        i18n::t(Key::SettingsModelsLocalSpeech, cx),
                         cx,
                     )
                     .text_role(TextRole::Body),
@@ -499,6 +521,7 @@ impl SettingsView {
         role: &str,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        let locale = i18n::locale(cx);
         let catalog = self.state.read(cx).model_catalog().read(cx);
         let pending = catalog.using().filter(|(target, _)| target == role);
         if pending.is_none() && !catalog.outcomes().keys().any(|(target, _)| target == role) {
@@ -506,15 +529,24 @@ impl SettingsView {
         }
         let mut group = kit::stack().w_full().gap_1();
         if let Some((_, id)) = pending {
-            let name = catalog.list().model_name(id);
+            let name = catalog.list().model_name_in(locale, id);
             let pull = catalog.pulls().get(id);
             let words = match pull {
-                Some(PullState::Running(Some(pct))) => {
-                    format!("Downloading {name} · {}", crate::ui::format::percent(*pct))
+                Some(PullState::Running(Some(pct))) => i18n::fmt_in(
+                    locale,
+                    Key::SpeechDownloadProgress,
+                    &[
+                        ("model", &name),
+                        ("percent", &crate::ui::format::percent_in(locale, *pct)),
+                    ],
+                ),
+                Some(PullState::Running(None)) => {
+                    i18n::fmt_in(locale, Key::SpeechDownloading, &[("model", &name)])
                 }
-                Some(PullState::Running(None)) => format!("Downloading {name}…"),
-                Some(PullState::Cancelling) => "Cancelling the download…".into(),
-                _ => format!("Switching to {name}…"),
+                Some(PullState::Cancelling) => {
+                    i18n::t_in(locale, Key::SpeechCancellingDownload).to_owned()
+                }
+                _ => i18n::fmt_in(locale, Key::SpeechSwitching, &[("model", &name)]),
             };
             group = group.child(kit::status_line(
                 format!("{role}-model-switching"),
@@ -526,7 +558,7 @@ impl SettingsView {
                 let id = id.clone();
                 group = group.child(
                     Button::new(format!("{role}-model-switch-cancel"))
-                        .label("Cancel")
+                        .label(i18n::t_in(locale, Key::CommonCancel))
                         .small()
                         .on_click(cx.listener(move |this, _, _, cx| this.cancel_pull(&id, cx))),
                 );
@@ -540,7 +572,7 @@ impl SettingsView {
                 group = group.child(kit::status_line(
                     format!("{role}-model-failure-{id}"),
                     StatusKind::Failed,
-                    error.words_in(i18n::locale(cx)),
+                    error.words_in(locale),
                     cx,
                 ));
             }
@@ -559,7 +591,7 @@ impl SettingsView {
             .w_full()
             .child(kit::disclosure(
                 "settings-models-advanced",
-                "All models",
+                i18n::t(Key::SettingsModelsAll, cx),
                 self.models.advanced,
                 cx,
                 |this, _, cx| {
@@ -573,12 +605,11 @@ impl SettingsView {
     }
 
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
         let (error, loading, loaded, doctor_running, doctor, list) = {
             let catalog = self.state.read(cx).model_catalog().read(cx);
             (
-                catalog
-                    .error()
-                    .map(|error| error.user_text_in(i18n::locale(cx))),
+                catalog.error().map(|error| error.user_text_in(locale)),
                 catalog.loading(),
                 catalog.loaded(),
                 catalog.doctor_running(),
@@ -604,7 +635,7 @@ impl SettingsView {
             .debug_selector(|| "model-catalog".to_owned())
             .child(muted(
                 "settings-models-note",
-                "Models run locally. Downloads are verified.",
+                i18n::t_in(locale, Key::SettingsModelsNote),
                 cx,
             ));
         if let Some(e) = &error {
@@ -668,25 +699,31 @@ impl SettingsView {
             .child(self.render_models_disk_footer(&list, cx));
         el = el.child(
             row().mt_2().child(
-                Button::new("models-doctor")
-                    .label(if doctor_running {
-                        "Verifying…"
-                    } else {
-                        "Check downloaded models"
-                    })
-                    .map(|button| {
-                        crate::ui::kit::disable_with_reason(
-                            button,
-                            doctor_running || self.model_actions_busy(cx),
-                            if doctor_running {
-                                "BroScribe is checking the installed models."
-                            } else {
-                                "Wait for the current model action to finish."
-                            },
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_doctor(cx))),
+                kit::wrapping_action(
+                    Button::new("models-doctor"),
+                    i18n::t_in(
+                        locale,
+                        if doctor_running {
+                            Key::SettingsModelsVerifying
+                        } else {
+                            Key::SettingsModelsVerify
+                        },
+                    ),
+                    kit::CONTROL_MD,
+                )
+                .map(|button| {
+                    crate::ui::kit::disable_with_reason(
+                        button,
+                        doctor_running || self.model_actions_busy(cx),
+                        if doctor_running {
+                            i18n::t_in(locale, Key::SettingsModelsVerifyBusy)
+                        } else {
+                            i18n::t_in(locale, Key::SpeechModelsBusyWait)
+                        },
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_doctor(cx))),
             ),
         );
         match &doctor {
@@ -696,14 +733,14 @@ impl SettingsView {
                     kit::status_line(
                         "settings-models-verified",
                         StatusKind::Done,
-                        "All models in use are downloaded and intact.",
+                        i18n::t_in(locale, Key::SettingsModelsVerifyOk),
                         cx,
                     )
                 } else {
                     kit::status_line(
                         "settings-models-verified",
                         StatusKind::Failed,
-                        "Some models in use are missing or damaged.",
+                        i18n::t_in(locale, Key::SettingsModelsVerifyFailed),
                         cx,
                     )
                 });
@@ -711,13 +748,25 @@ impl SettingsView {
                     for (i, r) in rows.iter().enumerate() {
                         el = el.child(muted(
                             ("settings-models-verified-row", i),
-                            format!(
-                                "{}: {}",
-                                list.model_name(r["id"].as_str().unwrap_or_default()),
-                                model_state_label(
-                                    r["state"].as_str().unwrap_or_default(),
-                                    i18n::locale(cx)
-                                )
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsModelsVerificationResult,
+                                &[
+                                    (
+                                        "model",
+                                        &list.model_name_in(
+                                            locale,
+                                            r["id"].as_str().unwrap_or_default(),
+                                        ),
+                                    ),
+                                    (
+                                        "state",
+                                        model_state_label(
+                                            r["state"].as_str().unwrap_or_default(),
+                                            locale,
+                                        ),
+                                    ),
+                                ],
                             ),
                             cx,
                         ));
@@ -728,10 +777,7 @@ impl SettingsView {
                 el = el.child(kit::status_line(
                     "settings-models-verified",
                     StatusKind::Failed,
-                    crate::model_catalog::verify_failure_in(
-                        i18n::locale(cx),
-                        &e.user_text_in(i18n::locale(cx)),
-                    ),
+                    crate::model_catalog::verify_failure_in(locale, &e.user_text_in(locale)),
                     cx,
                 ))
             }
@@ -769,9 +815,10 @@ impl SettingsView {
     }
 
     fn model_row(&self, r: &ModelRow, role: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
         let catalog = self.state.read(cx).model_catalog().read(cx);
         let active = r.active_for.iter().any(|a| a == role);
-        let name = catalog.list().model_name(&r.id);
+        let name = catalog.list().model_name_in(locale, &r.id);
         let pull = catalog.pulls().get(&r.id);
         let running = pull.is_some_and(PullState::in_progress);
         let key = format!("model-{role}-{}", r.id);
@@ -782,12 +829,12 @@ impl SettingsView {
         let details_focus = self.model_row_focus(format!("{key}-details"), cx);
         if let Some(PullState::Running(pct)) = pull {
             if let Some(pct) = pct {
-                let pct_text = crate::ui::format::percent(*pct);
+                let pct_text = crate::ui::format::percent_in(locale, *pct);
                 state = state
                     .child(
                         kit::progress(
                             format!("pull-{role}-{}", r.id),
-                            format!("Downloading {name}: {pct_text}"),
+                            download_progress_in(locale, &name, &pct_text),
                             f32::from(*pct) / 100.,
                         )
                         .max_w(gpui::rems(5.)),
@@ -797,7 +844,7 @@ impl SettingsView {
                 state = state.child(kit::status_line(
                     format!("{key}-starting"),
                     StatusKind::Pending,
-                    "Starting…",
+                    i18n::t_in(locale, Key::SpeechModelsStarting),
                     cx,
                 ));
             }
@@ -805,21 +852,21 @@ impl SettingsView {
             actions = actions.child(
                 Button::new(format!("pull-cancel-{role}-{}", r.id))
                     .small()
-                    .label("Cancel")
+                    .label(i18n::t_in(locale, Key::CommonCancel))
                     .on_click(cx.listener(move |this, _, _, cx| this.cancel_pull(&id, cx))),
             );
         } else if matches!(pull, Some(PullState::Cancelling)) {
             state = state.child(kit::status_line(
                 format!("{key}-state"),
                 StatusKind::Pending,
-                "Cancelling the download…",
+                i18n::t_in(locale, Key::SpeechCancellingDownload),
                 cx,
             ));
         } else if catalog.removing() == Some(r.id.as_str()) {
             state = state.child(kit::status_line(
                 format!("{key}-state"),
                 StatusKind::Pending,
-                "Deleting…",
+                i18n::t_in(locale, Key::SpeechModelsDeleting),
                 cx,
             ));
         } else {
@@ -840,7 +887,7 @@ impl SettingsView {
             } else if r.state == "missing" && r.has_model_files {
                 i18n::t(Key::SpeechModelsIncompleteDownload, cx)
             } else {
-                r.state_label(i18n::locale(cx))
+                r.state_label(locale)
             };
             if !(active && r.installed() && r.platform_supported && !r.is_built_in) {
                 state = state.child(muted(format!("{key}-state"), label, cx));
@@ -849,41 +896,49 @@ impl SettingsView {
             if r.platform_supported && (needs_download || (!active && role_usable(role))) {
                 let id = r.id.clone();
                 let use_for = (!active && role_usable(role)).then(|| role.to_owned());
-                let action = match (
+                let (label, spoken) = match (
                     r.is_built_in || r.installed(),
                     use_for.is_some(),
                     r.state.starts_with("corrupt:"),
                 ) {
-                    (true, _, _) => "Use",
-                    (false, true, _) => "Download and use",
-                    (false, false, true) => "Download again",
-                    _ => "Download",
+                    (true, _, _) => (Key::SpeechModelsUse, Key::SpeechModelsUseModel),
+                    (false, true, _) => (
+                        Key::SettingsModelsDownloadUse,
+                        Key::SettingsModelsDownloadUseModel,
+                    ),
+                    (false, false, true) => (
+                        Key::SpeechModelsDownloadAgain,
+                        Key::SettingsModelsDownloadAgainModel,
+                    ),
+                    _ => (Key::CommonDownload, Key::SpeechModelsDownloadModel),
                 };
                 let opener = self.model_row_focus(format!("{key}-use"), cx);
                 actions = actions.child(
-                    Button::new(format!("{key}-action"))
-                        .small()
-                        .label(action)
-                        .accessibility_label(format!("{action} {name}"))
-                        .track_focus(&opener)
-                        .map(|button| {
-                            kit::disable_with_reason(
-                                button,
-                                busy,
-                                "Wait for the current model action to finish.",
-                                cx,
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_model(
-                                id.clone(),
-                                use_for.clone(),
-                                false,
-                                opener.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
+                    kit::wrapping_action(
+                        Button::new(format!("{key}-action")).small(),
+                        i18n::t_in(locale, label),
+                        kit::CONTROL_SM,
+                    )
+                    .accessibility_label(i18n::fmt_in(locale, spoken, &[("model", &name)]))
+                    .track_focus(&opener)
+                    .map(|button| {
+                        kit::disable_with_reason(
+                            button,
+                            busy,
+                            i18n::t_in(locale, Key::SpeechModelsBusyWait),
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.request_model(
+                            id.clone(),
+                            use_for.clone(),
+                            false,
+                            opener.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
                 );
             }
             if !r.is_built_in && r.has_model_files && r.active_for.is_empty() {
@@ -894,14 +949,18 @@ impl SettingsView {
                     Button::new(format!("{key}-remove"))
                         .ghost()
                         .small()
-                        .label("Delete")
-                        .accessibility_label(format!("Delete {name}"))
+                        .label(i18n::t_in(locale, Key::SpeechModelsDelete))
+                        .accessibility_label(i18n::fmt_in(
+                            locale,
+                            Key::SpeechModelsDeleteModel,
+                            &[("model", &name)],
+                        ))
                         .track_focus(&opener)
                         .map(|button| {
                             kit::disable_with_reason(
                                 button,
                                 busy,
-                                "Wait for the current model action to finish.",
+                                i18n::t_in(locale, Key::SpeechModelsBusyWait),
                                 cx,
                             )
                         })
@@ -926,14 +985,22 @@ impl SettingsView {
                 .icon(gpui::assets::IconName::Info)
                 .aria_expanded(details)
                 .track_focus(&details_focus)
-                .tooltip(if details {
-                    "Hide model details"
-                } else {
-                    "Show model details"
-                })
-                .accessibility_label(format!(
-                    "{} details for {name}",
-                    if details { "Hide" } else { "Show" }
+                .tooltip(i18n::t_in(
+                    locale,
+                    if details {
+                        Key::SettingsModelsHide
+                    } else {
+                        Key::SettingsModelsShow
+                    },
+                ))
+                .accessibility_label(i18n::fmt_in(
+                    locale,
+                    if details {
+                        Key::SettingsModelsHideFor
+                    } else {
+                        Key::SettingsModelsShowFor
+                    },
+                    &[("model", &name)],
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.models.details = (!details).then(|| detail_key.clone());
@@ -956,7 +1023,7 @@ impl SettingsView {
             .when(!r.license_verified, |element| {
                 element.child(muted(
                     format!("{key}-unverified"),
-                    "Licence not verified",
+                    i18n::t_in(locale, Key::SettingsModelsUnverified),
                     cx,
                 ))
             });
@@ -973,7 +1040,7 @@ impl SettingsView {
             .child(state.when(!r.is_built_in, |state| {
                 state.child(muted(
                     format!("model-{role}-{}-size", r.id),
-                    crate::ui::format::bytes_in(i18n::locale(cx), r.bytes),
+                    crate::ui::format::bytes_in(locale, r.bytes),
                     cx,
                 ))
             }))
@@ -990,13 +1057,18 @@ impl SettingsView {
                         .min_w_0()
                         .text_role(TextRole::Mono)
                         .font_family(cx.theme().mono_font_family.clone())
-                        .truncate(),
+                        .truncate()
+                        .tooltip(kit::title_tooltip(r.id.clone())),
                 );
                 if !r.download_hosts.is_empty() {
                     info = info.child(
                         muted(
                             format!("{key}-host"),
-                            format!("Source · {}", r.download_hosts.join(", ")),
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsModelsSource,
+                                &[("hosts", &r.download_hosts.join(", "))],
+                            ),
                             cx,
                         )
                         .w_full()
@@ -1008,7 +1080,11 @@ impl SettingsView {
                     info = info.child(
                         muted(
                             format!("{key}-licence"),
-                            format!("Licence · {}", r.license),
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsModelsLicense,
+                                &[("license", &r.license)],
+                            ),
                             cx,
                         )
                         .w_full()
@@ -1020,7 +1096,7 @@ impl SettingsView {
                     let languages = r
                         .languages
                         .iter()
-                        .map(|lang| crate::ui::format::language_name_in(i18n::locale(cx), lang))
+                        .map(|lang| crate::ui::format::language_name_in(locale, lang))
                         .collect::<Vec<_>>()
                         .join(", ");
                     info = info.child(muted(format!("{key}-languages"), languages, cx).w_full());
@@ -1029,9 +1105,7 @@ impl SettingsView {
             })
             .when_some(
                 match pull {
-                    Some(PullState::Failed(e)) => {
-                        Some((StatusKind::Failed, e.words_in(i18n::locale(cx))))
-                    }
+                    Some(PullState::Failed(e)) => Some((StatusKind::Failed, e.words_in(locale))),
                     Some(PullState::Cancelled) => Some((
                         StatusKind::Done,
                         i18n::t(Key::SpeechCancelled, cx).to_owned(),
@@ -1069,7 +1143,7 @@ impl SettingsView {
     pub(super) fn render_speaker_model_row(&self, cx: &mut Context<Self>) -> Div {
         self.render_local_model_picker(
             "settings-speaker-model",
-            "Speaker recognition model",
+            i18n::t(Key::SettingsModelsSpeakerModel, cx),
             "speaker_embedding",
             &self
                 .state
@@ -1091,87 +1165,117 @@ impl SettingsView {
     }
 
     pub(super) fn render_your_voice_reading(&self, cx: &mut Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
         let e = &self.enrollment;
         let bytes: u64 = e.files.iter().map(|(_, b)| b).sum();
-        let mut el = kit::stack()
-            .w_full()
-            .child(heading("settings-enrollment-heading", "Your voice reading"))
-            .child(muted(
-                "settings-enrollment-note",
-                "The text you read aloud in setup is kept with your person, so BroScribe can learn your voice again if you change the speaker recognition model.",
-                cx,
-            ))
-            .child(Button::new("settings-voice-record")
-                .label(if e.saved { "Record your voice again" } else { "Record your voice" })
-                .self_start()
-                .on_click(cx.listener(|this, _, window, cx| this.open_setup_step(Step::Voice, window, cx))))
-            .child(kit::disclosure("settings-voice-details", "More about the readings", e.details, cx,
-                |this, _, cx| {
-                    this.enrollment.details = !this.enrollment.details;
-                    cx.notify();
-                }))
-            .when(e.details, |el| el.child(muted("settings-voice-retention",
-                "Recording again, forgetting your voice or choosing Until transcribed removes the saved reading. BroScribe deletes the short confirmation and practice recordings after use.", cx)));
+        let mut el =
+            kit::stack()
+                .w_full()
+                .child(heading(
+                    "settings-enrollment-heading",
+                    i18n::t_in(locale, Key::PeopleSectionEnrollment),
+                ))
+                .child(muted(
+                    "settings-enrollment-note",
+                    i18n::t_in(locale, Key::SettingsModelsReadingNote),
+                    cx,
+                ))
+                .child(
+                    kit::wrapping_action(
+                        Button::new("settings-voice-record"),
+                        i18n::t_in(
+                            locale,
+                            if e.saved {
+                                Key::SetupVoiceRecordAgain
+                            } else {
+                                Key::SettingsModelsRecord
+                            },
+                        ),
+                        kit::CONTROL_MD,
+                    )
+                    .self_start()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_setup_step(Step::Voice, window, cx)
+                    })),
+                )
+                .child(kit::disclosure(
+                    "settings-voice-details",
+                    i18n::t_in(locale, Key::SettingsModelsMoreReadings),
+                    e.details,
+                    cx,
+                    |this, _, cx| {
+                        this.enrollment.details = !this.enrollment.details;
+                        cx.notify();
+                    },
+                ))
+                .when(e.details, |el| {
+                    el.child(muted(
+                        "settings-voice-retention",
+                        i18n::t_in(locale, Key::SettingsModelsReadingRetention),
+                        cx,
+                    ))
+                });
         if let Some(err) = &e.error {
             el = el.child(kit::status_line(
                 "settings-enrollment-state",
                 StatusKind::Failed,
-                err.clone(),
+                err.text_in(locale),
                 cx,
             ));
         } else if !e.loaded {
             el = el.child(kit::status_line(
                 "settings-enrollment-state",
                 StatusKind::Pending,
-                "Looking for your voice reading…",
+                i18n::t_in(locale, Key::SettingsModelsCheckingReading),
                 cx,
             ));
         } else if e.files.is_empty() {
             el = el.child(muted(
                 "settings-enrollment-state",
                 if e.saved {
-                    "Your voice is saved. No voice reading is kept."
+                    i18n::t_in(locale, Key::SettingsModelsReadingRemoved)
                 } else {
-                    "Not recorded yet"
+                    i18n::t_in(locale, Key::SettingsModelsNotRecorded)
                 },
                 cx,
             ));
         } else {
-            let count = e.files.len() as u64;
-            let reading = if count == 1 {
-                "Voice reading kept".to_owned()
-            } else {
-                format!("{count} voice readings kept")
-            };
+            let reading = i18n::plural_in(
+                locale,
+                i18n::PluralKey::SettingsModelsReadingsKept,
+                e.files.len() as u64,
+            );
             el = el.child(text_line(
                 "settings-enrollment-state",
                 Role::Label,
-                format!(
-                    "{reading} · {}",
-                    crate::ui::format::bytes_in(i18n::locale(cx), bytes)
-                ),
+                format!("{reading} · {}", crate::ui::format::bytes_in(locale, bytes)),
             ));
             el = el.child(
-                Button::new("enrollment-delete")
-                    .label(if e.deleting {
-                        "Deleting…"
-                    } else {
-                        "Delete voice reading"
-                    })
-                    .outline()
-                    .self_start()
-                    .track_focus(&self.enrollment_delete_focus)
-                    .map(|button| {
-                        crate::ui::kit::disable_with_reason(
-                            button,
-                            e.deleting,
-                            "BroScribe is deleting the kept reading.",
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_enrollment_delete(window, cx);
-                    })),
+                kit::wrapping_action(
+                    Button::new("enrollment-delete").outline(),
+                    i18n::t_in(
+                        locale,
+                        if e.deleting {
+                            Key::SpeechModelsDeleting
+                        } else {
+                            Key::SettingsModelsDeleteReading
+                        },
+                    ),
+                    kit::CONTROL_MD,
+                )
+                .self_start()
+                .track_focus(&self.enrollment_delete_focus)
+                .map(|button| {
+                    crate::ui::kit::disable_with_reason(
+                        button,
+                        e.deleting,
+                        i18n::t_in(locale, Key::SettingsModelsDeletingReading),
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_enrollment_delete(window, cx);
+                })),
             );
         }
         el.children(self.setting_notice("enrollment", cx))
@@ -1186,6 +1290,7 @@ impl SettingsView {
     fn render_search_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::select::{OptionItem, Picker};
         use broscribe_core::config::{TEXT_EMBEDDING_OFF, is_text_embedding_off};
+        let locale = i18n::locale(cx);
         let state = self.state.read(cx);
         let config = state.config();
         let catalog = state.model_catalog().read(cx);
@@ -1200,13 +1305,7 @@ impl SettingsView {
         let mut options: Vec<_> = local
             .iter()
             .map(|row| {
-                Self::local_model_option(
-                    catalog.list(),
-                    row,
-                    "text_embedding",
-                    None,
-                    i18n::locale(cx),
-                )
+                Self::local_model_option(catalog.list(), row, "text_embedding", None, locale)
             })
             .collect();
         let mut active_value = if is_text_embedding_off(active) {
@@ -1257,13 +1356,16 @@ impl SettingsView {
         let download_focus = focus.clone();
         kit::stack()
             .w_full()
-            .child(heading("settings-search-model", "Search by meaning"))
+            .child(heading(
+                "settings-search-model",
+                i18n::t_in(locale, Key::SettingsSpeechSearchTitle),
+            ))
             .child(kit::field_row(
                 "settings-search-by-meaning",
-                "Search by meaning",
+                i18n::t_in(locale, Key::SettingsSpeechSearchTitle),
                 Some((
                     "settings-search-description".into(),
-                    "Finds meetings by what was meant. Keyword search always works.".into(),
+                    i18n::t_in(locale, Key::SettingsModelsSearchDescription).into(),
                 )),
                 self.use_vertical_fields(cx),
                 |label| {
@@ -1336,7 +1438,7 @@ impl SettingsView {
             .when(remote_active, |group| {
                 group.child(muted(
                     "search-provider-privacy",
-                    "Transcript text is sent to that server to build the search index.",
+                    i18n::t_in(locale, Key::SettingsModelsSearchPrivacy),
                     cx,
                 ))
             })
@@ -1350,7 +1452,7 @@ impl SettingsView {
                 }),
                 |group, row| {
                     let id = row.id.clone();
-                    let name = catalog.list().model_name(&id);
+                    let name = catalog.list().model_name_in(locale, &id);
                     let downloading = catalog.pulls().get(&id).is_some_and(PullState::in_progress);
                     let cancel = id.clone();
                     group
@@ -1361,10 +1463,7 @@ impl SettingsView {
                                 Key::SpeechModelsSearchNeeded,
                                 &[
                                     ("name", &name),
-                                    (
-                                        "size",
-                                        &crate::ui::format::bytes_in(i18n::locale(cx), row.bytes),
-                                    ),
+                                    ("size", &crate::ui::format::bytes_in(locale, row.bytes)),
                                 ],
                                 cx,
                             ),
@@ -1422,7 +1521,7 @@ impl SettingsView {
                     group.child(kit::status_line(
                         "search-model-pending",
                         StatusKind::Pending,
-                        "Refreshing search…",
+                        i18n::t_in(locale, Key::SettingsModelsRefreshSearch),
                         cx,
                     ))
                 },
@@ -1861,9 +1960,13 @@ impl SettingsView {
                             crate::i18n::Key::SettingsTitle,
                         ),
                     ))
-                    .child(Button::new("open-setup").label("Setup assistant").on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_setup(window, cx)),
-                    )),
+                    .child(
+                        Button::new("open-setup")
+                            .label(i18n::t(Key::SettingsGeneralSetupLabel, cx))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_setup(window, cx)
+                            })),
+                    ),
             )
             .children(self.setting_notice("retention", cx))
             .children(self.library_switch_status(cx))
@@ -1871,7 +1974,10 @@ impl SettingsView {
             .child(heading("settings-storage", "Storage & retention").mt_3())
             .child(storage)
             .child(self.render_models(cx))
-            .child(heading("settings-privacy", "Privacy"))
+            .child(heading(
+                "settings-privacy",
+                i18n::t(Key::SettingsPagePrivacyTitle, cx),
+            ))
             .child(self.render_privacy(cx))
             .child(self.render_your_voice(cx))
             .child(self.providers.clone())

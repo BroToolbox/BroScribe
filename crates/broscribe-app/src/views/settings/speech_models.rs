@@ -421,7 +421,7 @@ impl SettingsView {
         locale: i18n::Locale,
         cx: &mut Context<Self>,
     ) -> Div {
-        let name = list.model_name(active_asr);
+        let name = list.model_name_in(locale, active_asr);
         let mut facts = Vec::new();
         if let Some(row) = active_row {
             if row.bytes > 0 {
@@ -805,7 +805,7 @@ impl SettingsView {
                 if !is_asr || visible_ids.contains(&id.as_str()) {
                     continue;
                 }
-                let name = list.model_name(id);
+                let name = list.model_name_in(i18n::locale(cx), id);
                 match state {
                     PullState::Failed(msg) => {
                         items.push(
@@ -855,7 +855,7 @@ impl SettingsView {
         locale: i18n::Locale,
         cx: &mut Context<Self>,
     ) -> Div {
-        let name = list.model_name(&row.id);
+        let name = list.model_name_in(locale, &row.id);
         let in_use = row.id == active_asr;
         let corrupt = row.is_corrupt();
         let incomplete = row.is_incomplete();
@@ -1535,13 +1535,17 @@ impl SettingsView {
                 cx,
             ));
 
-        if let Some(err) = &list.orphaned_models_error {
-            group = group.child(kit::status_line(
-                "settings-orphaned-models-error",
-                StatusKind::Attention,
-                err.clone(),
-                cx,
-            ));
+        // The CLI diagnostic may include a private directory path.
+        if list.orphaned_models_error.is_some() {
+            group = group.child(
+                kit::status_line(
+                    "settings-orphaned-models-error",
+                    StatusKind::Attention,
+                    i18n::t(Key::SpeechModelsOrphansFailed, cx),
+                    cx,
+                )
+                .w_full(),
+            );
         }
 
         for (index, orphan) in list.orphaned_models.iter().enumerate() {
@@ -1657,6 +1661,9 @@ impl SettingsView {
                 i18n::fmt(Key::SpeechModelsDiskUsage, &[("size", &size_str)], cx)
             };
             muted("settings-models-disk-usage", disk_text, cx)
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
         });
         let models_dir = list.models_dir.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
@@ -1697,25 +1704,34 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = i18n::fmt(Key::SpeechModelsOrphanDeleteTitle, &[("id", &id)], cx);
-        let caveat = i18n::t(Key::SpeechModelsOrphanDeleteCaveat, cx);
-        let accept = i18n::t(Key::SpeechModelsOrphanDeleteAccept, cx);
-        let mut spec = kit::ConfirmSpec::new(
-            kit::confirm_line("remove-orphan-title", title),
-            "remove-orphan-confirm",
-            "remove-orphan-actions",
-            "remove-orphan-cancel",
-            kit::confirm_line("remove-orphan-accept", accept),
-        );
-        spec.irreversible = true;
-        spec.success_focus = Some(fallback_focus);
-        spec.caveat = Some(kit::confirm_line("remove-orphan-caveat", caveat));
         let settings = cx.weak_entity();
+        let folder = id.clone();
         kit::confirm_dialog(
             opener,
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                let mut spec = kit::ConfirmSpec::new(
+                    kit::confirm_line(
+                        "remove-orphan-title",
+                        i18n::fmt(Key::SpeechModelsOrphanDeleteTitle, &[("id", &folder)], cx),
+                    ),
+                    "remove-orphan-confirm",
+                    "remove-orphan-actions",
+                    "remove-orphan-cancel",
+                    kit::confirm_line(
+                        "remove-orphan-accept",
+                        i18n::t(Key::SpeechModelsOrphanDeleteAccept, cx),
+                    ),
+                );
+                spec.irreversible = true;
+                spec.success_focus = Some(fallback_focus.clone());
+                spec.caveat = Some(kit::confirm_line(
+                    "remove-orphan-caveat",
+                    i18n::t(Key::SpeechModelsOrphanDeleteCaveat, cx),
+                ));
+                Some(spec)
+            },
             |_, _| true,
             move |_, cx| {
                 let _ = settings.update(cx, |this, cx| this.remove_model(id.clone(), cx));
@@ -2094,6 +2110,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn unused_folder_scan_failure_hides_the_diagnostic_in_every_language(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = TestCli::fake(|req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(serde_json::json!({
+                    "models": [],
+                    "orphaned_models": [],
+                    "orphaned_models_error": "Access denied: /synthetic/private/models"
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SpeechModels, window, cx);
+                this.models.advanced = true;
+            });
+        });
+        vcx.run_until_parked();
+        for locale in Locale::ALL {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw_twice(vcx);
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(!tree.nodes.iter().any(|n| n.name.contains("/synthetic/")));
+                assert_eq!(
+                    tree.read(tree.find("settings-orphaned-models-error")).1,
+                    i18n::t_in(locale, Key::SpeechModelsOrphansFailed)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn p5_4_helper_categories_builtin_vad_live_readonly_search_off_and_orphans(
         cx: &mut TestAppContext,
     ) {
@@ -2233,14 +2284,31 @@ mod tests {
         });
         draw_twice(vcx);
         click_button(vcx, "orphan-remove-retired-whisper-base");
-        vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(tree.nodes.iter().any(|n| {
-                n.role == "AlertDialog"
-                    && n.name.contains("retired-whisper-base")
-                    && !n.name.contains("Unnamed model")
-            }));
-        });
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw_twice(vcx);
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let title = i18n::fmt_in(
+                    locale,
+                    Key::SpeechModelsOrphanDeleteTitle,
+                    &[("id", "retired-whisper-base")],
+                );
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|n| n.role == "AlertDialog" && n.name == title)
+                );
+                assert_eq!(
+                    tree.read(tree.find("remove-orphan-caveat")).1,
+                    i18n::t_in(locale, Key::SpeechModelsOrphanDeleteCaveat)
+                );
+                assert_eq!(
+                    tree.read(tree.find("remove-orphan-accept")).1,
+                    i18n::t_in(locale, Key::SpeechModelsOrphanDeleteAccept)
+                );
+            });
+        }
         // Escape closes the orphan confirmation without deleting.
         vcx.simulate_keystrokes("escape");
         draw_twice(vcx);
@@ -2540,7 +2608,7 @@ mod tests {
             assert!(
                 tree.nodes
                     .iter()
-                    .any(|n| { n.role == "AlertDialog" && n.name.contains("unverified licence") }),
+                    .any(|n| { n.role == "AlertDialog" && n.name.contains("unverified license") }),
                 "unverified-license Use must open confirmation dialog"
             );
         });

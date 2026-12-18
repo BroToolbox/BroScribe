@@ -563,7 +563,7 @@ async fn confirm_and_save_models_completion(
                 });
                 match save_task.await {
                     Ok(()) => None,
-                    Err(err) => Some((fingerprint, Outcome::Err(err))),
+                    Err(err) => Some((fingerprint, Outcome::Failure(Key::SettingsSaveFailed, err))),
                 }
             } else {
                 None
@@ -2441,7 +2441,7 @@ impl SetupCause {
         Self::Label(io_cause_key(&error))
     }
 
-    fn core(error: broscribe_core::Error) -> Self {
+    pub(crate) fn core(error: broscribe_core::Error) -> Self {
         match error {
             broscribe_core::Error::Io { source, .. } => Self::io(source),
             error => Self::Command(CliError::from_core(&error)),
@@ -2456,7 +2456,7 @@ impl SetupCause {
         }
     }
 
-    fn failure_in(&self, locale: Locale, what: Key) -> String {
+    pub(crate) fn failure_in(&self, locale: Locale, what: Key) -> String {
         failure_text(
             i18n::t_in(locale, what),
             &sentence(&self.text_in(locale)),
@@ -2470,12 +2470,11 @@ enum Outcome {
     Done(Key),
     WordsAdded(u64),
     NoAudio(HostPlatform),
-    ProgressFailed(String),
-    ModelsUnknown(String),
+    ProgressFailed(SetupCause),
+    Models(crate::model_catalog::ProfileModelsError),
     Invalid(Key),
     Failure(Key, SetupCause),
     Microphone(HostPlatform, SetupCause),
-    Err(String),
 }
 
 impl Outcome {
@@ -2492,16 +2491,16 @@ impl Outcome {
                 "",
                 microphone_instructions(locale, *host),
             ),
-            Self::ProgressFailed(cause) => progress_failure(locale, cause),
-            Self::ModelsUnknown(detail) if locale == Locale::EnUs => detail.clone(),
-            Self::ModelsUnknown(_) => i18n::t_in(locale, Key::SetupStepsModelsUnknown).into(),
+            Self::ProgressFailed(cause) => {
+                progress_failure(locale, &cause.failure_in(locale, Key::SettingsSaveFailed))
+            }
+            Self::Models(error) => error.text_in(locale),
             Self::Failure(key, cause) => cause.failure_in(locale, *key),
             Self::Microphone(host, cause) => failure_text(
                 i18n::t_in(locale, Key::FeedbackAgentMicrophone),
                 &cause.text_in(locale),
                 microphone_instructions(locale, *host),
             ),
-            Self::Err(cause) => cause.clone(),
         }
     }
 }
@@ -2509,13 +2508,7 @@ impl Outcome {
 // Render the same registry failure on the step, during a download, or after
 // saving a changed profile. Only the English CLI supplies the detailed cause.
 fn setup_models(list: &crate::model_catalog::ModelsList) -> Result<Vec<&ModelRow>, Outcome> {
-    required_profile_models(list).map_err(|detail| {
-        if list.profile_models.is_err() {
-            Outcome::ModelsUnknown(detail)
-        } else {
-            Outcome::Invalid(Key::SetupStepsModelsMissing)
-        }
-    })
+    required_profile_models(list).map_err(Outcome::Models)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2655,7 +2648,7 @@ pub struct SetupAssistant {
     last_auto_preselect_attempt: Option<(Vec<String>, String)>,
     last_effective_passage_lang: Option<String>,
     progress_error: Option<Outcome>,
-    language_error: Option<String>,
+    language_error: Option<SetupCause>,
     capture_error: Option<Outcome>,
     settings_error: Option<ElementId>,
     agent_start_error: Option<Outcome>,
@@ -3261,7 +3254,7 @@ impl SetupAssistant {
     /// on the step with its error.
     fn advance_after(
         &mut self,
-        progress: Task<std::result::Result<(), String>>,
+        progress: Task<std::result::Result<(), SetupCause>>,
         close: bool,
         cx: &mut Context<Self>,
     ) {
@@ -3515,7 +3508,7 @@ impl SetupAssistant {
             };
             let saved = cx.update(|cx| {
                 let data_dir = state.read(cx).paths().data_dir.clone();
-                super::settings::try_update_config(
+                super::settings::try_update_config_cause(
                     &state,
                     move |c| {
                         if c.preferred_languages().is_empty() {
@@ -6063,7 +6056,7 @@ impl SetupAssistant {
         );
     }
 
-    fn report(&mut self, task: Task<Result<(), String>>, cx: &mut Context<Self>) {
+    fn report(&mut self, task: Task<Result<(), SetupCause>>, cx: &mut Context<Self>) {
         let step = self.step;
         let generation = self.advance_generation;
         cx.spawn(async move |this, cx| {
@@ -6074,7 +6067,7 @@ impl SetupAssistant {
                 }
                 match result {
                     Err(e) if matches!(step, Step::Words | Step::Storage | Step::Existing) => {
-                        this.legacy_outcome = Some(Outcome::Err(e));
+                        this.legacy_outcome = Some(Outcome::Failure(Key::SettingsSaveFailed, e));
                     }
                     Err(e) => this.progress_error = Some(Outcome::ProgressFailed(e)),
                     Ok(()) => {}
@@ -9163,7 +9156,14 @@ mod tests {
             ))
         );
         cx.update(gpui::init);
-        let text = progress_failure(Locale::EnUs, "Synthetic failure.");
+        let progress = Outcome::ProgressFailed(SetupCause::Label(Key::FeedbackCauseSettings));
+        let text = progress.text_in(Locale::EnUs);
+        for locale in Locale::ALL {
+            let line = progress.text_in(locale);
+            assert!(line.contains(i18n::t_in(locale, Key::FeedbackCauseSettings)));
+            assert!(line.contains(i18n::t_in(locale, Key::SettingsSaveFailed)));
+            assert!(line.contains(i18n::t_in(locale, Key::FeedbackAgentProgressFailed)));
+        }
         let failure = cx.update(|cx| a11y_name(&error_line("setup-message", text.clone(), cx)));
         assert_eq!(
             failure,
@@ -9192,7 +9192,7 @@ mod tests {
                 for step in Step::ALL {
                     {
                         this.step = step;
-                        this.progress_error = Some(Outcome::Err(text.clone()));
+                        this.progress_error = Some(progress.clone());
                         let (_, named) =
                             spoken_log::while_building(|| Render::render(this, window, cx));
                         let ids: BTreeSet<&str> =
@@ -12502,12 +12502,11 @@ mod tests {
                     policy: Some("ask".into()),
                     installed: Some(true),
                 }]));
-                view.policy_errors.insert(
-                    "mock".into(),
-                    Outcome::Err("Synthetic policy failure.".into()),
-                );
-                view.progress_error =
-                    Some(Outcome::ProgressFailed("Synthetic write failure.".into()));
+                view.policy_errors
+                    .insert("mock".into(), Outcome::Invalid(Key::FeedbackCauseCanceled));
+                view.progress_error = Some(Outcome::ProgressFailed(SetupCause::Label(
+                    Key::FeedbackCauseSettings,
+                )));
                 view
             });
             visual.simulate_resize(gpui::size(px(800.), px(900.)));
@@ -12536,7 +12535,10 @@ mod tests {
                 before(&tree, "detect-mock", "detect-error-mock");
                 assert_eq!(
                     tree.read(tree.find("detect-error-mock")),
-                    ("Alert", "Synthetic policy failure.")
+                    (
+                        "Alert",
+                        i18n::t_in(Locale::EnUs, Key::FeedbackCauseCanceled)
+                    )
                 );
                 let footer = tree.subtree(tree.find("setup-footer"));
                 assert!(footer.contains(&tree.find("setup-message")));
@@ -12916,7 +12918,13 @@ mod tests {
         let downloads = state.read_with(cx, |s, _| s.model_downloads().clone());
         for expected in [false, true] {
             downloads.update(cx, |d, cx| {
-                d.completion_save_error = Some((fp.clone(), Outcome::Err("Couldn’t save.".into())));
+                d.completion_save_error = Some((
+                    fp.clone(),
+                    Outcome::Failure(
+                        Key::SettingsSaveFailed,
+                        SetupCause::Label(Key::FeedbackCauseSettings),
+                    ),
+                ));
                 assert!(d.retry_save_completion(state.clone(), fp.clone(), cx));
                 assert!(!d.retry_save_completion(state.clone(), fp.clone(), cx));
             });
@@ -13269,8 +13277,13 @@ mod tests {
                 .model_downloads()
                 .clone()
                 .update(cx, |d, cx| {
-                    d.completion_save_error =
-                        Some((fp.clone(), Outcome::Err("Couldn't write config.".into())));
+                    d.completion_save_error = Some((
+                        fp.clone(),
+                        Outcome::Failure(
+                            Key::SettingsSaveFailed,
+                            SetupCause::Label(Key::FeedbackCauseSettings),
+                        ),
+                    ));
                     d.set_linux_ocr_status_for_test(
                         DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new(
                             "OCR",
