@@ -1019,7 +1019,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         &[
             "credit_text",
             "MeetingEditKind::label_in",
-            "MenuReason::text_in",
+            "MeetingCause::message_in",
             "command_menu",
         ],
     ),
@@ -1236,7 +1236,14 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "published_warning",
         ],
     ),
-    LocalizedScope::Items("views/meeting/header.rs", &["MeetingView::new_action"]),
+    LocalizedScope::WholeFile("views/meeting/recording_actions.rs"),
+    LocalizedScope::Items(
+        "views/meeting/header.rs",
+        &[
+            "MeetingView::new_action",
+            "MeetingView::queue_transcription",
+        ],
+    ),
     LocalizedScope::Items(
         "views/today/render/library.rs",
         &[
@@ -2061,7 +2068,11 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             Button::new("template-save").label("Hardcoded save");
         }
     "#;
-    for (path, label) in [(providers, "test"), (templates, "delete")] {
+    for (path, label) in [
+        (providers, "test"),
+        (templates, "delete"),
+        ("views/meeting/recording_actions.rs", "keep"),
+    ] {
         let snippet = format!(r#"fn ui() {{ Button::new("id").label("{label}"); }}"#);
         let leaks = check_localized_scopes(
             &[(path.into(), snippet)],
@@ -2271,6 +2282,17 @@ impl<'a> HardcodedUiVisitor<'a> {
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
+            "views/meeting/recording_actions.rs" => recording_protocol_literal(value),
+            "views/meeting/header.rs" => matches!(
+                value,
+                "reprocess"
+                    | "--queue"
+                    | "--asr-only"
+                    | "--profile"
+                    | "--expect-speech-profile"
+                    | "--expect-retention"
+                    | "--expect-search"
+            ),
             "views/template_catalog.rs" => matches!(
                 value,
                 "meeting-notes" | "meeting-outline" | "follow-up-email" | "meddic" | "bant"
@@ -2767,6 +2789,17 @@ fn control_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
+// Deletion preview and retry wire values, CLI arguments and stable control IDs.
+#[rustfmt::skip]
+fn recording_protocol_literal(value: &str) -> bool {
+    matches!(value, "legacy_recording_kept" | "legacy_audio" | "already_absent" | "cannot_inspect" | "override"
+        | "keep" | "deleted" | "library_busy" | "delete_now" | "available" | "retention" | "delete-now"
+        | "--dry-run" | "--record-refusal" | "--yes" | "--expected-recording" | "models" | "list"
+        | "details-delete-recording" | "popover-keep-recording" | "details-keep-recording"
+        | "more-recording-retention" | "meeting-recording-retention" | "popover-retention-write"
+        | "popover-delete-recording" | "--from-other-profile" | "confirm_recording" | "cleanup_not_pending")
+}
+
 // The maintenance report is a projection of CLI JSON. Keep the vocabulary
 // explicit so adjacent text, including expressions in json!(), is checked.
 #[rustfmt::skip]
@@ -3235,16 +3268,19 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let method = call.method.to_string();
         // A protocol verb in a visible button label is still UI copy.
         if matches!(
-            self.path,
-            "views/settings/providers.rs" | "views/settings/templates.rs"
-        ) && matches!(
             method.as_str(),
             "label" | "accessibility_label" | "aria_label" | "placeholder"
         ) && let Some(Expr::Lit(syn::ExprLit {
             lit: Lit::Str(text),
             ..
         })) = call.args.first()
-            && settings_protocol_literal(self.path, &text.value(), "hardcoded UI string")
+            && match self.path {
+                "views/meeting/recording_actions.rs" => recording_protocol_literal(&text.value()),
+                "views/settings/providers.rs" | "views/settings/templates.rs" => {
+                    settings_protocol_literal(self.path, &text.value(), "hardcoded UI string")
+                }
+                _ => false,
+            }
         {
             self.flag_literal(
                 text.span().start().line,

@@ -261,33 +261,21 @@ fn replay_status(redo: bool) -> Key {
     }
 }
 
-fn replay_stale(redo: bool, cx: &App) -> Notice {
-    Notice::Error(
-        i18n::t(
-            if redo {
-                Key::MeetingFailureRedoStale
-            } else {
-                Key::MeetingFailureUndoStale
-            },
-            cx,
-        )
-        .to_owned(),
-    )
+fn replay_stale(redo: bool) -> Notice {
+    Notice::Failure(if redo {
+        Key::MeetingFailureRedoStale
+    } else {
+        Key::MeetingFailureUndoStale
+    })
 }
 
-fn replay_failed(redo: bool, error: &Error, cx: &App) -> Notice {
-    Notice::Error(failure_text(
-        i18n::t(
-            if redo {
-                Key::MeetingFailureRedo
-            } else {
-                Key::MeetingFailureUndo
-            },
-            cx,
-        ),
-        &meeting_user_text_in(i18n::locale(cx), error),
-        "",
-    ))
+fn replay_failed(redo: bool, error: &Error) -> Notice {
+    let action = if redo {
+        Key::MeetingFailureRedo
+    } else {
+        Key::MeetingFailureUndo
+    };
+    Notice::FailedWithCause(Some(action), MeetingCause::from_core(error))
 }
 
 impl MeetingView {
@@ -297,7 +285,7 @@ impl MeetingView {
         target: EditTarget,
         scope: Scope,
         kind: MeetingEditKind,
-        wait: &'static str,
+        wait: Key,
         window: &Window,
         cx: &mut Context<Self>,
         work: impl FnOnce(&Library, Scope) -> Result<(T, Option<FieldEdit>)> + Send + 'static,
@@ -363,7 +351,7 @@ impl MeetingView {
                 let id = self.meeting_id.clone();
                 self.run_write_then(
                     EditTarget::Speaker(naming.speaker_id),
-                    i18n::t(Key::MeetingWaitSave, cx),
+                    Key::MeetingWaitSave,
                     window,
                     cx,
                     move |lib| {
@@ -400,7 +388,7 @@ impl MeetingView {
         );
         self.run_write_then(
             step.target.clone(),
-            i18n::t(Key::MeetingWaitSave, cx),
+            Key::MeetingWaitSave,
             window,
             cx,
             move |lib| {
@@ -462,7 +450,7 @@ impl MeetingView {
                         if vector_err.is_some() || recheck {
                             view.finish_vector_refresh(vector_err, SavedEdit::Message(base), cx)
                         } else {
-                            Notice::Info(i18n::t(base, cx).to_owned())
+                            Notice::Done(base)
                         }
                     }
                     Err(error)
@@ -471,14 +459,14 @@ impl MeetingView {
                             "meeting_edit_changed" | "identity_edit_changed"
                         ) =>
                     {
-                        replay_stale(redo, cx)
+                        replay_stale(redo)
                     }
                     Err(error) => {
                         if let Some(notice) = Notice::published_action_warning(&error, cx) {
                             return notice;
                         }
                         from.push(step);
-                        replay_failed(redo, &error, cx)
+                        replay_failed(redo, &error)
                     }
                 }
             },
@@ -489,7 +477,6 @@ impl MeetingView {
         &mut self,
         redo: bool,
         result: Result<Recording>,
-        cx: &App,
     ) -> Notice {
         let (from, to) = if redo {
             (&mut self.redo_edits, &mut self.undo_edits)
@@ -501,13 +488,13 @@ impl MeetingView {
                 let mut step = from.pop().expect("recording edit being replayed");
                 step.operation = Operation::RecordingKeep(Box::new(recording));
                 to.push(step);
-                Notice::Info(i18n::t(replay_status(redo), cx).into())
+                Notice::Done(replay_status(redo))
             }
             Err(error) if error.code() == "meeting_edit_changed" => {
                 from.pop();
-                replay_stale(redo, cx)
+                replay_stale(redo)
             }
-            Err(error) => replay_failed(redo, &error, cx),
+            Err(error) => replay_failed(redo, &error),
         }
     }
 

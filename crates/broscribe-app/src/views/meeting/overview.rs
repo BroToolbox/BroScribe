@@ -858,7 +858,7 @@ impl MeetingView {
         let id = self.meeting_id.clone();
         self.run_write_then(
             EditTarget::Action(action.clone()),
-            "Wait until the action item is saved.",
+            Key::MeetingWaitAction,
             window,
             cx,
             move |lib| {
@@ -1981,7 +1981,7 @@ mod tests {
         assert_eq!(checked(&mut visual, "action-done-a2"), Some(true));
         handle
             .update(&mut visual, |view, _, cx| {
-                view.busy = Some((EditTarget::Action("a1".into()), "Saving…"));
+                view.busy = Some((EditTarget::Action("a1".into()), Key::ReviewSaving));
                 cx.notify();
             })
             .unwrap();

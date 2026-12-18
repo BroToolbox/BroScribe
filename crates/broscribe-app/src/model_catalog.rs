@@ -180,10 +180,6 @@ struct DoctorStateSnapshot {
 impl ModelsList {
     /// The name model `id` is shown by: the description of the profile whose
     /// speech model it is ("Parakeet TDT 0.6B v3") if its registry name is missing.
-    pub(crate) fn model_name(&self, id: &str) -> String {
-        self.model_name_in(Locale::EnUs, id)
-    }
-
     pub(crate) fn model_name_in(&self, locale: Locale, id: &str) -> String {
         self.registry_name(id)
             .unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel))

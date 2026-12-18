@@ -321,7 +321,7 @@ pub struct MainWindow {
     library: Entity<LibraryView>,
     meeting: Option<(MeetingId, Entity<MeetingView>)>,
     retry_confirmations: VecDeque<(MeetingId, Option<serde_json::Value>, RetryConfirmationScope)>,
-    recording_confirmation_results: VecDeque<(String, MeetingWriteResult)>,
+    recording_confirmation_results: VecDeque<MeetingWriteResult>,
     meeting_subscriptions: Option<[Subscription; 2]>,
     library_index_banner: crate::views::library::IndexBannerState,
     imports: Entity<ImportRuns>,
@@ -1456,13 +1456,12 @@ impl MainWindow {
                                 cx.notify();
                             }
                         }),
-                        cx.subscribe_in(&view, window, |this, view, result, _, cx| {
-                            let view = view.read(cx);
+                        cx.subscribe_in(&view, window, |this, _, result, _, cx| {
                             // A confirmation for this same meeting can clear
                             // its inline recording result before the next opens.
                             if !this.retry_confirmations.is_empty() {
                                 this.recording_confirmation_results
-                                    .push_back((view.window_title(cx), result.clone()));
+                                    .push_back(result.clone());
                                 cx.notify();
                             }
                         }),
@@ -2875,7 +2874,10 @@ impl MainWindow {
             .max_h(banner_height)
             .when_some(
                 self.recording_confirmation_results.front().cloned(),
-                |shell, (title, result)| {
+                |shell, result| {
+                    let locale = i18n::locale(cx);
+                    let title =
+                        crate::views::meeting::shown_title_in(locale, result.title.as_deref());
                     let dismiss = Button::new("dismiss-meeting-write-result")
                         .label(i18n::t(Key::CommonDismiss, cx))
                         .ghost()
@@ -2896,7 +2898,7 @@ impl MainWindow {
                         "meeting-write-result",
                         result.kind,
                         title,
-                        result.words,
+                        (result.words)(locale),
                         std::iter::once(dismiss.into_any_element()).chain(copy),
                         cx,
                     ))
@@ -8854,11 +8856,7 @@ mod tests {
             let view = main.read(cx).meeting_view().unwrap().clone();
             view.update(cx, |view, cx| {
                 view.set_recording_confirmation_test_busy(false, cx);
-                cx.emit(MeetingWriteResult {
-                    kind: kit::StatusKind::Failed,
-                    words: "The recording deletion could not be saved.".into(),
-                    details: Some("Synthetic recording cleanup details".into()),
-                });
+                view.emit_test_recording_result(cx);
             });
         });
         visual.run_until_parked();
@@ -8874,15 +8872,20 @@ mod tests {
         });
         kit::dialog_gate::click(visual, "delete-recording-cancel", Role::Button);
         visual.run_until_parked();
-        visual.update(|window, cx| {
-            let tree = a11y_tree::draw_and_read(window, cx);
-            let words = tree.read(tree.find("meeting-write-result")).1;
-            assert!(words.contains("Lunar planning"), "{words}");
-            assert!(
-                words.contains("The recording deletion could not be saved."),
-                "{words}"
-            );
-        });
+        for locale in [i18n::Locale::EnUs, i18n::Locale::PtBr, i18n::Locale::FrFr] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let words = tree.read(tree.find("meeting-write-result")).1;
+                assert!(words.contains("Lunar planning"), "{words}");
+                assert!(
+                    words.contains(i18n::t_in(locale, Key::MaintenanceSavedOverride)),
+                    "{words}"
+                );
+                assert!(!words.contains("/synthetic/"));
+            });
+        }
         kit::dialog_gate::click(visual, "copy-meeting-write-result", Role::Button);
         visual.update(|_, cx| {
             assert_eq!(
@@ -9014,15 +9017,20 @@ mod tests {
             let started = state.read_with(visual, |s, _| {
                 s.library().load_meeting(id).unwrap().started_at
             });
-            let local = started.with_timezone(&chrono::Local);
-            let expected = format!(
-                "Delete the recording of “Recording from {}”?",
-                local.format("%b %-d, %Y at %H:%M")
-            );
-            visual.update(|window, cx| {
-                let tree = a11y_tree::draw_and_read(window, cx);
-                assert_eq!(tree.read(tree.find("delete-recording-title")).1, expected);
-            });
+            for locale in [i18n::Locale::EnUs, i18n::Locale::PtBr, i18n::Locale::FrFr] {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                visual.run_until_parked();
+                let name = crate::ui::format::recording_from_in(locale, &started);
+                let expected = i18n::fmt_in(
+                    locale,
+                    Key::MeetingRecordingDeleteNamed,
+                    &[("meeting", &name)],
+                );
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(tree.read(tree.find("delete-recording-title")).1, expected);
+                });
+            }
         });
     }
 
@@ -9576,12 +9584,14 @@ mod tests {
         let activity = state.read_with(visual, |state, _| state.activity().clone());
         activity.update(visual, |feed, cx| {
             for name in ["Planning", "Check-in"] {
-                feed.removal_completed(
-                    format!("Retention · {name}"),
-                    crate::views::removal_result::LeftInPlace {
-                        words: format!("These items were left in place. {name}.wav."),
-                        details: format!("/synthetic/{name}.wav"),
-                        folder: None,
+                feed.maintenance_removal_completed(
+                    format!("/synthetic/{name}.wav"),
+                    None,
+                    move |_| {
+                        (
+                            format!("Retention · {name}"),
+                            format!("These items were left in place. {name}.wav."),
+                        )
                     },
                     cx,
                 );

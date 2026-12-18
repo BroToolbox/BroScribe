@@ -1524,7 +1524,7 @@ fn unavailable_reason(
             |meeting| {
                 meeting
                     .recording_keep_reason
-                    .map(|reason| reason.text_in(locale))
+                    .map(|reason| i18n::t_in(locale, reason))
             },
         );
     } else if is(&RevealRecording)

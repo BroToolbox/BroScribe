@@ -42,11 +42,10 @@ views/library/mod.rs	10	fe1335b599195a6f
 views/library/pages.rs	7	30d63e82913816da
 views/library/render.rs	15	2d582a0bfb8d50db
 views/meeting/about.rs	2	09d176aa27b9c424
-views/meeting/header.rs	37	0671a06c58805083
+views/meeting/header.rs	34	01b65c9426a03f6e
 views/meeting/history.rs	1	e3b65dcccae8caa9
 views/meeting/mod.rs	20	6d20a5f6992a6ead
-views/meeting/overview.rs	52	fb9fedd48d27bba7
-views/meeting/recording_actions.rs	99	115105a0793f10e8
+views/meeting/overview.rs	51	6e39795d89f10b00
 views/meeting/render.rs	14	b023e9ab20406041
 views/meeting/saved_transcript.rs	11	8e0df95095966dcb
 views/meeting/speakers.rs	3	9f311522a31b0ec4

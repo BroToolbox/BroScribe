@@ -16,26 +16,13 @@ pub(crate) struct LeftInPlace {
 
 impl LeftInPlace {
     pub(crate) fn read(report: &Value) -> Option<Self> {
-        Self::read_with_tense(report, false, false, Locale::EnUs)
+        Self::read_in(report, Locale::EnUs)
     }
 
     pub(crate) fn read_in(report: &Value, locale: Locale) -> Option<Self> {
-        Self::read_with_tense(report, false, false, locale)
-    }
-
-    pub(crate) fn recording_preview(report: &Value, audio_stays: bool) -> Option<Self> {
-        Self::read_with_tense(report, true, audio_stays, Locale::EnUs)
-    }
-
-    fn read_with_tense(
-        report: &Value,
-        preview: bool,
-        audio_stays: bool,
-        locale: Locale,
-    ) -> Option<Self> {
         let (items, has_legacy_audio) = Self::items(report)?;
         Some(Self {
-            words: Self::describe_in(&items, has_legacy_audio, preview, audio_stays, locale),
+            words: Self::words_in(&items, has_legacy_audio, locale),
             details: Self::details(report, &items),
             folder: Self::folder(report, &items, has_legacy_audio),
         })
@@ -96,7 +83,7 @@ impl LeftInPlace {
         Self::describe_in(items, has_legacy_audio, true, false, locale)
     }
 
-    fn describe_in(
+    pub(super) fn describe_in(
         items: &[LeftItem],
         has_legacy_audio: bool,
         preview: bool,
