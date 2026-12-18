@@ -193,15 +193,21 @@ impl ImportSheet {
             .iter()
             .filter(|e| matches!(e.field, Field::Participant(_)))
             .filter_map(|e| self.field_error(e.field, cx));
-        let tokens = self
-            .participants
-            .read(cx)
-            .selection()
+        let selected = self.participants.read(cx).selection();
+        let tokens = selected
             .iter()
             .map(|(index, person)| {
                 let index = *index;
                 let combo = self.participants.clone();
-                let label = person.value.clone();
+                let mut label = person.token_in(i18n::locale(cx));
+                // Only qualify the generated label. A literal name stays as entered.
+                if matches!(person.label, ParticipantLabel::UnnamedSelf)
+                    && selected
+                        .iter()
+                        .any(|(i, other)| *i != index && other.value.eq_ignore_ascii_case(&label))
+                {
+                    label = i18n::fmt(Key::SearchYou, &[("name", &label)], cx);
+                }
                 Button::new(("import-participant-token", index.row))
                     .xsmall()
                     .outline()
@@ -280,7 +286,7 @@ impl ImportSheet {
             |time| {
                 i18n::fmt(
                     Key::ImportDateModified,
-                    &[("date", &default_date(time))],
+                    &[("date", &file_date_in(i18n::locale(cx), time))],
                     cx,
                 )
             },
@@ -661,12 +667,13 @@ impl ImportSheet {
 
     fn result(
         &self,
-        lines: &[String],
+        lines: &[transcript::ResultLine],
         first: usize,
         action: ResultAction,
         cx: &Context<Self>,
     ) -> Div {
         const PAGE: usize = 24;
+        let locale = i18n::locale(cx);
         let end = (first + PAGE).min(lines.len());
         let busy = matches!(
             action,
@@ -797,9 +804,9 @@ impl ImportSheet {
                             i18n::fmt(
                                 Key::ImportLines,
                                 &[
-                                    ("first", &(first + 1).to_string()),
-                                    ("last", &end.to_string()),
-                                    ("total", &lines.len().to_string()),
+                                    ("first", &ui::format::integer_in(locale, first + 1)),
+                                    ("last", &ui::format::integer_in(locale, end)),
+                                    ("total", &ui::format::integer_in(locale, lines.len())),
                                 ],
                                 cx,
                             ),
@@ -820,34 +827,23 @@ impl ImportSheet {
         }
         let mut text = column();
         for (index, line) in lines[first..end].iter().enumerate() {
-            if let Some((stamp, words)) = line
-                .strip_prefix('[')
-                .and_then(|line| line.split_once("] "))
-            {
-                text = text.child(
-                    div()
-                        .flex()
-                        .gap(kit::SPACE_2)
-                        .child(
-                            text_line(("import-timestamp", index), Role::Label, stamp.to_owned())
-                                .text_role(TextRole::Mono)
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            text_line(("import-line", index), Role::Label, words.to_owned())
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_role(TextRole::Body),
-                        ),
-                );
-            } else {
-                text = text.child(
-                    text_line(("import-line", index), Role::Label, line.clone())
-                        .whitespace_normal()
-                        .text_role(TextRole::Body),
-                );
-            }
+            text = text.child(
+                div()
+                    .flex()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        text_line(("import-timestamp", index), Role::Label, line.timestamp())
+                            .text_role(TextRole::Mono)
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        text_line(("import-line", index), Role::Label, line.words_in(locale))
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_role(TextRole::Body),
+                    ),
+            );
         }
         content.child(
             kit::scroll_y("import-text")
@@ -872,7 +868,7 @@ impl ImportSheet {
                 ImportRunStatus::Failed(_) => (StatusKind::Failed, t(Key::ImportFailed, cx)),
                 ImportRunStatus::Done(outcome) => {
                     if open.is_none() {
-                        open = outcome.meetings(None).next().map(|(id, _)| id);
+                        open = outcome.meeting_rows().next().map(|(id, _)| id);
                     }
                     if run.failed() || run.unfinished() {
                         (StatusKind::Attention, t(Key::ImportPartial, cx))

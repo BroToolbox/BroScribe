@@ -53,7 +53,7 @@ use crate::jobs::{ChildKind, CliError, unsendable_path};
 use crate::state::AppState;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{self, text_line};
-use crate::views::person_picker::{PeopleIndex, load_people, search};
+use crate::views::person_picker::{PeopleIndex, index_people, read_people, search};
 
 // ---- form model (pure, unit-tested) ----
 
@@ -183,7 +183,7 @@ pub fn is_language_tag(tag: &str) -> bool {
 /// RFC 3339.
 pub fn is_import_date(s: &str) -> bool {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
-        || NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").is_ok()
+        || NaiveDateTime::parse_from_str(s, DATE_INPUT).is_ok()
         || DateTime::parse_from_rfc3339(s).is_ok()
 }
 
@@ -195,11 +195,10 @@ pub fn default_title(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The default date: the file's modification time, local, `YYYY-MM-DD HH:MM`.
-pub fn default_date(modified: SystemTime) -> String {
-    DateTime::<Local>::from(modified)
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
+/// The modification time is a hint only. The import receives a date only
+/// if the user picks one, formatted independently of the current language.
+fn file_date_in(locale: Locale, modified: SystemTime) -> String {
+    ui::format::calendar_date_time_in(locale, DateTime::<Local>::from(modified).naive_local())
 }
 
 pub fn handling_arg(handling: Handling) -> &'static str {
@@ -451,7 +450,7 @@ impl ImportOutcome {
     }
 
     fn has_successes(&self) -> bool {
-        self.0["resolved"].as_u64().unwrap_or_default() > 0 || self.meetings(None).next().is_some()
+        self.0["resolved"].as_u64().unwrap_or_default() > 0 || self.meeting_rows().next().is_some()
     }
 
     fn busy(&self) -> u64 {
@@ -549,16 +548,21 @@ impl ImportOutcome {
         self.busy() > 0 || self.rerun_requested() || self.reembedding_is_blocked()
     }
 
-    pub fn meetings<'a>(
-        &'a self,
-        single_file_name: Option<&'a str>,
-    ) -> impl Iterator<Item = (MeetingId, String)> + 'a {
+    fn meeting_rows(&self) -> impl Iterator<Item = (MeetingId, &serde_json::Value)> {
         std::iter::once(&self.0)
             .chain(self.0["imported"].as_array().into_iter().flatten())
             .filter_map(|value| {
                 let meeting = MeetingId::parse(value["meeting_id"].as_str()?).ok()?;
                 Some((meeting, value))
             })
+    }
+
+    pub fn meetings_in<'a>(
+        &'a self,
+        locale: Locale,
+        single_file_name: Option<&'a str>,
+    ) -> impl Iterator<Item = (MeetingId, String)> + 'a {
+        self.meeting_rows()
             .enumerate()
             .map(move |(index, (meeting, value))| {
                 let label = value["title"]
@@ -571,7 +575,13 @@ impl ImportOutcome {
                             .map(|path| file_label(Path::new(path)))
                     })
                     .or_else(|| single_file_name.filter(|_| index == 0).map(str::to_owned))
-                    .unwrap_or_else(|| format!("Meeting {}", index + 1));
+                    .unwrap_or_else(|| {
+                        i18n::fmt_in(
+                            locale,
+                            Key::FeedbackImportMeetingNumber,
+                            &[("n", &ui::format::integer_in(locale, index + 1))],
+                        )
+                    });
                 (meeting, label)
             })
     }
@@ -1059,7 +1069,7 @@ impl ActivityProvider for ImportRuns {
                 let mut related_meetings = Vec::new();
                 if let ImportRunStatus::Done(outcome) = &run.status {
                     let name = (!run.is_manifest()).then(|| file_label(&run.path));
-                    let mut meetings = outcome.meetings(name.as_deref());
+                    let mut meetings = outcome.meetings_in(self.locale, name.as_deref());
                     if let Some((id, title)) = meetings.next() {
                         actions.push(ActivityAction::cli(
                             ActivityVerb::Open,
@@ -1384,21 +1394,53 @@ impl AppState {
 
 // ---- the sheet ----
 
-const PARTICIPANT_HELP: &str = "Ana Example <ana@example.com>";
+#[derive(Clone)]
+enum ParticipantLabel {
+    Person(SharedString),
+    UnnamedSelf,
+    Add(String),
+    Invalid,
+}
 
 #[derive(Clone)]
 struct ParticipantOption {
-    label: SharedString,
+    label: ParticipantLabel,
     email: Option<String>,
+    /// Canonical import argument, independent of the language of the picker.
     value: String,
-    invalid: bool,
+}
+
+impl ParticipantOption {
+    fn label_in(&self, locale: Locale) -> SharedString {
+        match &self.label {
+            ParticipantLabel::Person(name) => name.clone(),
+            ParticipantLabel::UnnamedSelf => i18n::t_in(locale, Key::PeopleListMe).into(),
+            ParticipantLabel::Add(name) => {
+                i18n::fmt_in(locale, Key::ImportAddName, &[("name", name)]).into()
+            }
+            ParticipantLabel::Invalid => i18n::t_in(locale, Key::ImportParticipantExample).into(),
+        }
+    }
+
+    fn token_in(&self, locale: Locale) -> String {
+        if matches!(self.label, ParticipantLabel::UnnamedSelf) {
+            ParticipantSpec {
+                name: Some(self.label_in(locale).to_string()),
+                email: self.email.clone(),
+            }
+            .to_arg()
+        } else {
+            self.value.clone()
+        }
+    }
 }
 
 impl SearchableListItem for ParticipantOption {
     type Value = String;
 
     fn title(&self) -> SharedString {
-        self.label.clone()
+        // The combobox uses a custom trigger. The list and tokens render their own labels.
+        self.value.clone().into()
     }
 
     fn value(&self) -> &String {
@@ -1406,7 +1448,7 @@ impl SearchableListItem for ParticipantOption {
     }
 
     fn disabled(&self) -> bool {
-        self.invalid
+        matches!(self.label, ParticipantLabel::Invalid)
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -1414,7 +1456,7 @@ impl SearchableListItem for ParticipantOption {
             .flex()
             .flex_col()
             .min_w_0()
-            .child(div().truncate().child(self.label.clone()))
+            .child(div().truncate().child(self.label_in(i18n::locale(cx))))
             .when_some(self.email.clone(), |row, email| {
                 row.child(
                     div()
@@ -1429,52 +1471,69 @@ impl SearchableListItem for ParticipantOption {
 
 #[derive(Default)]
 struct ParticipantList {
-    locale: Option<Locale>,
     people: PeopleIndex,
+    unnamed_self: Option<usize>,
     shown: Vec<ParticipantOption>,
 }
 
 impl ParticipantList {
-    fn update_query(&mut self, query: &str) {
-        let matches = search(&self.people, query);
-        self.shown = matches
-            .shown
+    fn load(library: &broscribe_core::Library) -> broscribe_core::Result<Self> {
+        let people = read_people(library)?;
+        // index_people keeps the directory order. A saved name such as "Me"
+        // is literal, even if it matches the fallback.
+        let unnamed_self = people
             .iter()
-            .map(|&index| {
+            .position(|person| person.is_self && person.name.trim().is_empty());
+        Ok(Self {
+            people: index_people(people),
+            unnamed_self,
+            shown: Vec::new(),
+        })
+    }
+
+    fn update_query(&mut self, query: &str) {
+        let text = query.trim();
+        let mut matches = search(&self.people, query).shown;
+        let offer_typed = matches.is_empty() && !text.is_empty();
+        // Only a complete localized fallback suggests the self profile.
+        // Keep Add available when the directory itself had no match.
+        if let Some(index) = self.unnamed_self
+            && Locale::ALL
+                .into_iter()
+                .any(|locale| text.eq_ignore_ascii_case(i18n::t_in(locale, Key::PeopleListMe)))
+            && !matches.contains(&index)
+        {
+            matches.push(index);
+        }
+        self.shown = matches
+            .into_iter()
+            .map(|index| {
                 let person = &self.people[index];
                 let email = person.emails.first().cloned();
                 ParticipantOption {
-                    label: person.name.clone().into(),
+                    label: if Some(index) == self.unnamed_self {
+                        ParticipantLabel::UnnamedSelf
+                    } else {
+                        ParticipantLabel::Person(person.name.clone().into())
+                    },
                     value: ParticipantSpec {
                         name: Some(person.name.clone()),
                         email: email.clone(),
                     }
                     .to_arg(),
                     email,
-                    invalid: false,
                 }
             })
             .collect();
-        if self.shown.is_empty() && !query.trim().is_empty() {
-            let text = query.trim();
-            self.shown.push(match parse_participant(text) {
-                Ok(Some(person)) => ParticipantOption {
-                    label: i18n::fmt_in(
-                        self.locale.unwrap_or(Locale::EnUs),
-                        Key::ImportAddName,
-                        &[("name", text)],
-                    )
-                    .into(),
-                    value: person.to_arg(),
-                    email: None,
-                    invalid: false,
-                },
-                _ => ParticipantOption {
-                    label: PARTICIPANT_HELP.into(),
-                    value: String::new(),
-                    email: None,
-                    invalid: true,
-                },
+        if offer_typed {
+            let (label, value) = match parse_participant(text) {
+                Ok(Some(person)) => (ParticipantLabel::Add(text.to_owned()), person.to_arg()),
+                _ => (ParticipantLabel::Invalid, String::new()),
+            };
+            self.shown.push(ParticipantOption {
+                label,
+                value,
+                email: None,
             });
         }
     }
@@ -1502,8 +1561,7 @@ impl SearchableListDelegate for ParticipantList {
             .map(IndexPath::new)
     }
 
-    fn perform_search(&mut self, query: &str, _: &mut Window, cx: &mut App) -> Task<()> {
-        self.locale = Some(i18n::locale(cx));
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
         self.update_query(query);
         Task::ready(())
     }
@@ -1518,7 +1576,7 @@ impl SearchableListDelegate for ParticipantList {
     ) -> Option<gpui::AnyElement> {
         Some(crate::ui::select::option_row(
             crate::ui::select::OptionRow {
-                label: item.label.clone(),
+                label: item.label_in(i18n::locale(cx)),
                 detail: item.email.clone().map(Into::into),
                 checked,
                 place: (ix.row, self.shown.len()),
@@ -1539,7 +1597,7 @@ impl SearchableListDelegate for ParticipantList {
         for change in changes {
             match *change {
                 SearchableListChange::Select { index } => {
-                    if let Some(item) = self.item(index).filter(|item| !item.invalid).cloned()
+                    if let Some(item) = self.item(index).filter(|item| !item.disabled()).cloned()
                         && !selection
                             .iter()
                             .any(|(_, selected)| selected.value == item.value)
@@ -1676,7 +1734,6 @@ impl ImportSheet {
                 "import-date",
                 i18n::t(Key::ImportDate, cx),
                 i18n::t(Key::ImportFileDate, cx),
-                DATE_INPUT,
                 window,
                 cx,
             )
@@ -1691,17 +1748,12 @@ impl ImportSheet {
         let library = state.read(cx).library().clone();
         let read = cx
             .background_executor()
-            .spawn(async move { load_people(&library) });
+            .spawn(async move { ParticipantList::load(&library) });
         let participant_state = participants.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let Ok(people) = read.await else { return };
+            let Ok(mut options) = read.await else { return };
             let _ = cx.update(|window, cx| {
                 participant_state.update(cx, |picker, cx| {
-                    let mut options = ParticipantList {
-                        people,
-                        locale: Some(i18n::locale(cx)),
-                        ..ParticipantList::default()
-                    };
                     options.update_query(&picker.query(cx));
                     picker.set_items(options, window, cx);
                     cx.notify();
@@ -2289,13 +2341,13 @@ mod tests {
         use gpui::component::searchable_list::SearchableListChange;
         let dir = tempfile::tempdir().unwrap();
         let (_, lib, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
-        let mut list = ParticipantList {
-            people: load_people(&lib).unwrap(),
-            ..Default::default()
-        };
+        let mut list = ParticipantList::load(&lib).unwrap();
         let mut selected = Vec::new();
         list.update_query("ze");
-        assert_eq!(list.shown[0].label.as_ref(), "José Pereira");
+        assert_eq!(
+            list.shown[0].label_in(Locale::EnUs).as_ref(),
+            "José Pereira"
+        );
         list.on_will_change(
             &mut selected,
             &[SearchableListChange::Select {
@@ -2304,7 +2356,7 @@ mod tests {
         );
         list.update_query("Carla Nova <carla@example.org>");
         assert_eq!(
-            list.shown[0].label.as_ref(),
+            list.shown[0].label_in(Locale::EnUs).as_ref(),
             "Add “Carla Nova <carla@example.org>”"
         );
         list.on_will_change(
@@ -2322,10 +2374,105 @@ mod tests {
             }],
         );
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].1.label.as_ref(), "José Pereira");
-        list.update_query("Carla Nova <invalid>");
-        assert!(list.shown[0].disabled());
-        assert_eq!(list.shown[0].label.as_ref(), PARTICIPANT_HELP);
+        assert_eq!(
+            selected[0].1.label_in(Locale::EnUs).as_ref(),
+            "José Pereira"
+        );
+        // A partial match on the French fallback "Moi" must not turn a
+        // typed participant into the unnamed self profile.
+        list.update_query("Mo");
+        list.on_will_change(
+            &mut selected,
+            &[SearchableListChange::Select {
+                index: IndexPath::new(0),
+            }],
+        );
+        assert!(selected.len() == 2 && selected[1].1.value == "Mo");
+        for locale in Locale::ALL {
+            assert!(selected[1].1.token_in(locale) == "Mo");
+            list.update_query("Carla Nova <invalid>");
+            assert!(list.shown[0].disabled());
+            assert!(
+                list.shown[0].label_in(locale) == i18n::t_in(locale, Key::ImportParticipantExample)
+            );
+            let name = i18n::t_in(locale, Key::PeopleListMe);
+            list.update_query(name);
+            assert!(
+                list.shown[0].value == "Me" && list.shown[0].label_in(locale).as_ref() == name,
+                "unnamed self ({locale:?})"
+            );
+            if locale != Locale::EnUs {
+                assert!(list.shown.iter().any(
+                    |item| item.value == name && matches!(item.label, ParticipantLabel::Add(_))
+                ));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn import_participant_search_and_tokens_follow_the_language_without_editing_the_draft(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (sheet, visual) = kit::root_window(cx, 1200., 1050., |window, cx| {
+            cx.new(|cx| ImportSheet::new(state, vec![file], window, cx))
+        });
+        visual.run_until_parked();
+        let picker = sheet.read_with(visual, |sheet, _| sheet.participants.clone());
+        picker.update_in(visual, |picker, window, cx| {
+            picker.set_selected_values(&["Me".to_owned()], window, cx);
+        });
+        picker.update_in(visual, |picker, window, cx| picker.focus(window, cx));
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        let query = "Mo";
+        picker.update_in(visual, |picker, window, cx| {
+            picker.set_query(query, window, cx)
+        });
+        visual.run_until_parked();
+        for locale in Locale::ALL {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = ui::a11y_tree::draw_and_read(window, cx);
+                let add = i18n::fmt_in(locale, Key::ImportAddName, &[("name", query)]);
+                let me = i18n::t_in(locale, Key::PeopleListMe);
+                let remove = i18n::fmt_in(locale, Key::ImportRemove, &[("name", me)]);
+                assert!(
+                    tree.nodes.iter().any(|node| node.name == add),
+                    "add ({locale:?})"
+                );
+                assert!(
+                    tree.nodes.iter().any(|node| node.name == remove),
+                    "token ({locale:?})"
+                );
+                assert!(picker.read(cx).query(cx) == query);
+                assert!(sheet.read(cx).form(cx).participants == ["Me"]);
+            });
+        }
+
+        // Case alone cannot distinguish the literal "moi" from the self
+        // profile when a screen reader announces the removal buttons.
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        picker.update_in(visual, |picker, window, cx| {
+            picker.set_query("moi", window, cx);
+        });
+        visual.run_until_parked();
+        picker.update_in(visual, |picker, window, cx| {
+            picker.set_selected_indices([IndexPath::new(0), IndexPath::new(1)], window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = ui::a11y_tree::draw_and_read(window, cx);
+            assert!(sheet.read(cx).form(cx).participants == ["Me", "moi"]);
+            for label in ["Retirer moi", "Retirer Moi (vous)"] {
+                assert!(tree.nodes.iter().filter(|node| node.name == label).count() == 1);
+            }
+        });
     }
 
     #[gpui::test]
@@ -3448,9 +3595,12 @@ mod tests {
             "Weekly sync"
         );
         assert_eq!(default_title(Path::new("/rec/notes")), "notes");
-        let date =
-            default_date(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * 365));
-        assert!(is_import_date(&date), "{date}");
+        let local = NaiveDate::from_ymd_opt(2026, 11, 13)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let modified = local.and_local_timezone(Local).earliest().unwrap().into();
+        assert_eq!(file_date_in(Locale::FrFr, modified), "13 nov. 2026, 14:30");
     }
 
     #[test]
@@ -3484,7 +3634,7 @@ mod tests {
             "notes": ["--lang en has no effect on recognition"]
         }));
         assert_eq!(
-            success.meetings(None).next().unwrap().0.as_str(),
+            success.meeting_rows().next().unwrap().0.as_str(),
             "m-00000a"
         );
         assert_eq!(
@@ -3496,6 +3646,16 @@ mod tests {
             missing_title.words(Locale::EnUs, "standup.wav"),
             "Imported “standup.wav”"
         );
+        for (locale, title) in [
+            (Locale::EnUs, "Meeting 1"),
+            (Locale::PtBr, "Reunião 1"),
+            (Locale::FrFr, "Réunion 1"),
+        ] {
+            assert_eq!(
+                missing_title.meetings_in(locale, None).next().unwrap().1,
+                title
+            );
+        }
         let existing =
             ImportOutcome(serde_json::json!({"meeting_id": "m-00000a", "already_exists": true}));
         assert_eq!(
@@ -3503,8 +3663,8 @@ mod tests {
             "standup.wav is already in the library."
         );
         assert_eq!(
-            existing.meetings(None).next().map(|(id, _)| id),
-            success.meetings(None).next().map(|(id, _)| id)
+            existing.meeting_rows().next().map(|(id, _)| id),
+            success.meeting_rows().next().map(|(id, _)| id)
         );
         let folder = ImportOutcome(serde_json::json!({
             "imported": [
@@ -3521,7 +3681,7 @@ mod tests {
         );
         assert_eq!(
             folder
-                .meetings(None)
+                .meetings_in(Locale::EnUs, None)
                 .map(|(id, title)| (id.to_string(), title))
                 .collect::<Vec<_>>(),
             [
@@ -3664,10 +3824,31 @@ mod tests {
                 picker.set_date_time(Some(picked), window, cx)
             });
         });
-        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
-        let (name, drawn) = read(visual);
-        assert_eq!(name, "Date, 2026-11-13 08:05");
-        assert_eq!(drawn, "2026-11-13 08:05");
+        for (locale, expected, spoken) in [
+            (
+                Locale::EnUs,
+                "Nov 13, 2026, 8:05 AM",
+                "Date, Friday, November 13, 2026 at 8:05 AM",
+            ),
+            (
+                Locale::PtBr,
+                "13 de nov. de 2026, 08:05",
+                "Data, sexta-feira, 13 de novembro de 2026 às 08:05",
+            ),
+            (
+                Locale::FrFr,
+                "13 nov. 2026, 08:05",
+                "Date, vendredi 13 novembre 2026 à 08:05",
+            ),
+        ] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            let (name, drawn) = read(visual);
+            assert_eq!(drawn, expected);
+            assert_eq!(name, spoken);
+            sheet.read_with(visual, |sheet, cx| {
+                assert_eq!(sheet.form(cx).date, "2026-11-13 08:05");
+            });
+        }
     }
 
     #[gpui::test]

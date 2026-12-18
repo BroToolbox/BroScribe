@@ -2,9 +2,11 @@
 //! background executor. Only the small receipt crosses the stdout budget.
 
 use super::{Handling, ImportKind, ImportOutcome, ImportRequest, handling_arg};
+use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, CliError, CliRunner};
+use crate::ui::format::voice_label_in;
 use broscribe_core::export::{ExportFormat, transcript_lines};
-use broscribe_core::render::{NameStyle, PeopleLookup};
+use broscribe_core::render::{self, NameStyle, PeopleLookup, Turn};
 use broscribe_core::schema::Meeting;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +19,46 @@ pub struct TemporaryTranscript {
     directory: tempfile::TempDir,
     source: PathBuf,
     meeting: Meeting,
+}
+
+/// Keep the words separate from generated labels. Only the visible page
+/// needs translating, and Copy always uses the original plain-text format.
+pub(super) struct ResultLine {
+    turn: Turn,
+    meeting: bool,
+    microphone: bool,
+}
+
+impl ResultLine {
+    pub(super) fn timestamp(&self) -> String {
+        render::format_hms(self.turn.start)
+    }
+
+    pub(super) fn words_in(&self, locale: Locale) -> String {
+        let turn = &self.turn;
+        if !self.meeting {
+            return turn.text.clone();
+        }
+        let name = if turn.person_id.is_some() {
+            NameStyle::Plain.apply(&turn.name)
+        } else if turn.overlapping_speech {
+            i18n::t_in(locale, Key::MeetingVoiceOverlap).to_owned()
+        } else if let Some(id) = turn.speaker {
+            let voice = voice_label_in(locale, id);
+            if self.microphone {
+                i18n::fmt_in(locale, Key::MeetingVoiceMic, &[("voice", &voice)])
+            } else {
+                voice
+            }
+        } else {
+            i18n::t_in(locale, Key::MeetingVoiceUnknown).to_owned()
+        };
+        i18n::fmt_in(
+            locale,
+            Key::RetentionItem,
+            &[("name", &name), ("words", &turn.text)],
+        )
+    }
 }
 
 fn io_error(_: std::io::Error) -> CliError {
@@ -112,16 +154,27 @@ impl TemporaryTranscript {
     }
 
     pub fn copy_text(&self, timestamps: bool) -> String {
-        self.lines(timestamps).join("\n")
-    }
-
-    pub(super) fn lines(&self, timestamps: bool) -> Vec<String> {
         transcript_lines(
             &self.meeting,
             &PeopleLookup::default(),
             timestamps,
             NameStyle::Plain,
         )
+        .join("\n")
+    }
+
+    pub(super) fn lines(&self) -> Vec<ResultLine> {
+        let attribution = broscribe_core::ops::effective_attribution(&self.meeting);
+        render::transcript_turns(&self.meeting, &attribution, &PeopleLookup::default())
+            .into_iter()
+            .map(|turn| ResultLine {
+                meeting: self.meeting.import_kind.is_meeting(),
+                microphone: turn
+                    .speaker
+                    .is_some_and(|id| render::is_unnamed_microphone(&self.meeting, id)),
+                turn,
+            })
+            .collect()
     }
 
     pub fn export(

@@ -2722,6 +2722,7 @@
   "feedback.import.kept_file": "O BroScribe manteve o arquivo movido na pasta da biblioteca para evitar a perda de dados. Mova o arquivo para fora dessa pasta antes de dispensar este item.",
   "feedback.import.managed": "O arquivo foi copiado do armazenamento do BroScribe para a biblioteca.",
   "feedback.import.meetings": "Importando reuniões",
+  "feedback.import.meeting_number": "Reunião {n}",
   "feedback.import.meetings_done": "Importação de reuniões concluída",
   "feedback.import.missing": {
     "one": "A gravação não foi encontrada. Recoloque o arquivo de áudio no local original antes de executar o manifesto novamente.",
@@ -4072,6 +4073,7 @@
   "import.language": "Idioma",
   "import.storage": "Arquivo da gravação",
   "import.participants": "Participantes",
+  "import.participant_example": "Nome <alex@example.com>",
   "import.add_name": "Adicionar “{name}”",
   "import.participants_hint": "Quem participou de cada gravação. Ajuda a identificar falantes, mas nunca confirma uma voz.",
   "import.add_participants": "Adicionar participantes",

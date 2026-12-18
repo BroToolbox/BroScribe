@@ -2776,6 +2776,7 @@
   "feedback.import.kept_file": "BroScribe kept the moved file in the library folder so nothing was lost. Move it out of the library folder before dismissing this item.",
   "feedback.import.managed": "Copied into the library from BroScribe storage.",
   "feedback.import.meetings": "Importing meetings",
+  "feedback.import.meeting_number": "Meeting {n}",
   "feedback.import.meetings_done": "Meeting import complete",
   "feedback.import.missing": {
     "one": "The recording is missing. Put the audio file back where it was before running this manifest again.",
@@ -4282,6 +4283,7 @@
   "import.language": "Language",
   "import.storage": "Recording file",
   "import.participants": "Participants",
+  "import.participant_example": "Name <alex@example.com>",
   "import.add_name": "Add “{name}”",
   "import.participants_hint": "Who attended. Applied to every recording. It helps name speakers but never confirms a voice.",
   "import.add_participants": "Add participants",

@@ -94,7 +94,6 @@ pub(crate) struct DateField {
     name: SharedString,
     /// Shown, and spoken after the name, while the field is empty.
     placeholder: SharedString,
-    format: SharedString,
     range: bool,
     presets: Option<Presets>,
     calendar: Entity<CalendarState>,
@@ -176,9 +175,6 @@ impl DateField {
             id: id.into(),
             name: name.into(),
             placeholder: placeholder.into(),
-            // A range's days as the toolkit's picker showed them; a field
-            // with a time takes its format from its view.
-            format: "%Y/%m/%d".into(),
             range,
             presets: None,
             calendar,
@@ -215,20 +211,15 @@ impl DateField {
         Self::new(id, name, placeholder, false, false, window, cx)
     }
 
-    /// A field for one day and a time of day (to the minute), shown in
-    /// `format` (the form the view reads back).
+    /// A field for one day and a local time of day (to the minute).
     pub(crate) fn date_time(
         id: impl Into<SharedString>,
         name: impl Into<SharedString>,
         placeholder: impl Into<SharedString>,
-        format: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self {
-            format: format.into(),
-            ..Self::new(id, name, placeholder, false, true, window, cx)
-        }
+        Self::new(id, name, placeholder, false, true, window, cx)
     }
 
     /// Keep the selection and keyboard focus across a language change.
@@ -476,11 +467,11 @@ impl DateField {
             return None;
         }
         match (&self.time, date.start()) {
-            (Some(_), Some(_)) => self
-                .date_time_value(cx)
-                .map(|value| value.format(&self.format).to_string().into()),
+            (Some(_), Some(_)) => self.date_time_value(cx).map(|value| {
+                crate::ui::format::calendar_date_time_in(i18n::locale(cx), value).into()
+            }),
             (None, Some(day)) if !self.range => Some(month_day_year(i18n::locale(cx), day).into()),
-            _ => date.format(&self.format),
+            _ => date.format("%Y/%m/%d"),
         }
     }
 }
@@ -836,8 +827,19 @@ impl Render for DateField {
             t(Key::CalendarEmpty, cx)
         };
         let spoken_day = match self.applied {
-            Date::Single(Some(day)) if self.time.is_none() => {
-                Some(calendar_day_in(i18n::locale(cx), day))
+            Date::Single(Some(day)) => {
+                let locale = i18n::locale(cx);
+                let date = calendar_day_in(locale, day);
+                Some(if let Some(time) = &self.time {
+                    let clock = crate::ui::format::time_in(locale, &time.read(cx).time());
+                    i18n::fmt_in(
+                        locale,
+                        Key::FormatDateAtTime,
+                        &[("date", &date), ("time", &clock)],
+                    )
+                } else {
+                    date
+                })
             }
             _ => None,
         };
@@ -968,16 +970,8 @@ mod tests {
     /// The import's Date field: one day and a time.
     fn date_time(cx: &mut gpui::TestAppContext) -> (Entity<Probe>, &mut VisualTestContext) {
         kit::root_window(cx, 1440., 900., |window, cx| {
-            let field = cx.new(|cx| {
-                DateField::date_time(
-                    "probe-date",
-                    "Date",
-                    "Not set",
-                    "%Y-%m-%d %H:%M",
-                    window,
-                    cx,
-                )
-            });
+            let field =
+                cx.new(|cx| DateField::date_time("probe-date", "Date", "Not set", window, cx));
             cx.new(|_| Probe { field })
         })
     }
