@@ -24,10 +24,6 @@ pub(crate) fn recording_from(at: &DateTime<FixedOffset>) -> String {
     )
 }
 
-pub fn local_time(at: &DateTime<FixedOffset>) -> String {
-    at.with_timezone(&Local).format("%H:%M").to_string()
-}
-
 pub(crate) fn spoken_date_time(at: &DateTime<FixedOffset>) -> String {
     let local = at.with_timezone(&Local);
     spoken_date_time_on(&local, Local::now().date_naive())
@@ -125,16 +121,8 @@ fn clock_seconds(seconds: f64) -> u64 {
     }
 }
 
-pub(crate) fn plural<'a>(count: u64, one: &'a str, many: &'a str) -> &'a str {
-    if count == 1 { one } else { many }
-}
-
 pub(crate) fn percent(value: u8) -> String {
     format!("{value}%")
-}
-
-pub(crate) fn seconds(value: u64) -> String {
-    format!("{value} s")
 }
 
 pub(crate) fn progress_value(fraction: f64) -> Option<u8> {
@@ -244,11 +232,6 @@ pub(crate) fn language_display_name_in(locale: Locale, tag: &str) -> String {
         return format!("{base_name} ({canonical})");
     }
     canonical
-}
-
-/// Spoken countdown value in seconds (`"1 second"`, `"8 seconds"`).
-pub(crate) fn spoken_seconds(seconds: u64) -> String {
-    format!("{seconds} {}", plural(seconds, "second", "seconds"))
 }
 
 const fn weekday_index(day: Weekday) -> usize {
@@ -501,7 +484,6 @@ pub fn local_date_time_in(locale: Locale, at: &DateTime<FixedOffset>) -> String 
     date_time_in(locale, &at.with_timezone(&Local), Local::now().date_naive())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_date_time_on_in<Tz: chrono::TimeZone>(
     locale: Locale,
     at: &DateTime<Tz>,
@@ -516,7 +498,6 @@ pub(crate) fn spoken_date_time_on_in<Tz: chrono::TimeZone>(
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_date_time_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
     let local = at.with_timezone(&Local);
     spoken_date_time_on_in(locale, &local, Local::now().date_naive())
@@ -791,10 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_and_progress_follow_the_desktop_copy() {
-        assert_eq!(plural(0, "event", "events"), "events");
-        assert_eq!(plural(1, "event", "events"), "event");
-        assert_eq!(plural(2, "event", "events"), "events");
+    fn progress_follows_the_desktop_copy() {
         assert_eq!(
             progress_percent_in(Locale::EnUs, 0.425).as_deref(),
             Some("43%")
@@ -877,14 +855,11 @@ mod prop_tests {
         #![proptest_config(prop_config(4000))]
 
         #[test]
-        fn prop_plural_and_spoken_seconds_follow_singular_for_one_only(n in any::<u64>()) {
-            let w = plural(n, "item", "items");
+        fn prop_english_spoken_seconds_use_singular_for_one_only(n in any::<u64>()) {
             if n == 1 {
-                prop_assert_eq!(w, "item");
-                prop_assert_eq!(spoken_seconds(n), "1 second");
+                prop_assert_eq!(spoken_seconds_in(Locale::EnUs, n), "1 second");
             } else {
-                prop_assert_eq!(w, "items");
-                prop_assert_eq!(spoken_seconds(n), format!("{n} seconds"));
+                prop_assert_eq!(spoken_seconds_in(Locale::EnUs, n), format!("{} seconds", count_in(Locale::EnUs, n)));
             }
         }
 

@@ -19,9 +19,11 @@ mod cases {
     use serde_json::{Value, json};
 
     use super::super::{
-        Calendar, Capture, LibraryRows, RecordingCommand, Saving, SavingPhase, TodayView,
+        Calendar, Capture, Feedback, LibraryRows, Live, RecordingCommand, Saving, SavingPhase,
+        TodayView,
     };
     use crate::daemon::{DaemonClient, EventStream, Transport};
+    use crate::i18n::{self, Key, Locale};
     use crate::state::{AppState, Route};
     use crate::ui::a11y_tree;
 
@@ -218,6 +220,52 @@ mod cases {
             assert!(tree.all("today-needs").is_empty());
             assert!(tree.all("today-actions").is_empty());
             assert!(tree.all("today-start").is_empty());
+            for (locale, ready, connect) in [
+                (
+                    Locale::FrFr,
+                    "Prêt à enregistrer",
+                    "Connecter un calendrier",
+                ),
+                (Locale::PtBr, "Pronto para gravar", "Conectar um calendário"),
+            ] {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.read(tree.find("today-capture-visor"))
+                        .1
+                        .starts_with(ready)
+                );
+                assert!(tree.read(tree.find("today-connect-calendar")).1 == connect);
+            }
+        });
+
+        // A new automatic-stop generation can arrive while Keep is in flight.
+        view.update(visual, |view, cx| {
+            view.capture.live = Some(Live {
+                id: "orbit".into(),
+                title: None,
+                status: broscribe_ipc::RecordingStatus::Recording,
+                auto_stop: None,
+            });
+            view.recording_feedback.insert(
+                "orbit".into(),
+                Feedback::AgentFailed(
+                    Key::FeedbackTodayKeep,
+                    IpcError::new(
+                        "stale_binding",
+                        "automatic stop changed meanwhile; read it again",
+                    ),
+                ),
+            );
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            for locale in Locale::ALL {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let (_, refusal) = tree.read(tree.find("today-recording-feedback-orbit"));
+                assert!(refusal.ends_with(i18n::t_in(locale, Key::FeedbackAgentStaleBinding)));
+            }
         });
     }
 
@@ -896,6 +944,14 @@ mod cases {
         fn call(&self, call: Call) -> Result<Value, IpcError> {
             let value = match &call {
                 Call::CalendarUpcoming { .. } => serde_json::to_value(&self.agenda).unwrap(),
+                // A call can be detected between opening the chooser and saving.
+                Call::CalendarPolicyOverride {
+                    policy: super::super::EventRecordingPolicy::Auto,
+                    ..
+                } => {
+                    self.calls.lock().unwrap().push(call);
+                    return Err(IpcError::new("already_detected", "/synthetic/private"));
+                }
                 // This hold is silent at save time. The next agenda can already differ.
                 Call::CalendarPolicyOverride { .. } => {
                     json!({"policy_label": "Won’t record automatically"})
@@ -1076,6 +1132,33 @@ mod cases {
         assert_actions(visual, false);
         send(visual, Event::State(Box::new(report.clone())));
         assert_actions(visual, true);
+        // No new daemon state arrives when the language changes.
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            visual.update(|_, cx| {
+                i18n::apply_locale(locale, cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let title = i18n::t_in(locale, Key::CommonUntitledMeeting);
+                let saved = tree.read(tree.find("today-saving-visor-saved")).1;
+                assert!(saved.starts_with(i18n::t_in(locale, Key::PanelLiveSaved)));
+                assert!(saved.ends_with(title));
+                assert!(
+                    tree.read(tree.find("today-open-saved-saved")).1
+                        == i18n::fmt_in(locale, Key::ActionsOpenNamed, &[("meeting", title)])
+                );
+                assert!(
+                    tree.read(tree.find("today-saving-visor-final-save"))
+                        .1
+                        .contains("Published workshop title")
+                );
+                assert!(
+                    tree.read(tree.find("today-copy-conflict-failed")).1
+                        == i18n::t_in(locale, Key::CommonCopyDetails)
+                );
+            });
+        }
         visual.update(|_, cx| {
             crate::ui::theme::apply_display_preferences(
                 broscribe_platform::DisplayPreferences {
@@ -1150,7 +1233,7 @@ mod cases {
                     event_id: Some(event_id.clone()),
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),
-                    end: now + TimeDelta::hours(2),
+                    end: now + TimeDelta::hours(27),
                     join_links: vec![],
                     app: None,
                     meeting_app_detected: false,
@@ -1204,6 +1287,34 @@ mod cases {
             );
             assert!(view.read(cx).policy_popover.is_open(cx));
         });
+        for (locale, title, policy) in [
+            (
+                Locale::PtBr,
+                "Quando Workshop planning começar",
+                "Regra de gravação não confirmada",
+            ),
+            (
+                Locale::FrFr,
+                "Au début de Workshop planning",
+                "Règle d’enregistrement non confirmée",
+            ),
+        ] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(view.read(cx).policy_popover.is_open(cx));
+                assert!(tree.read(tree.find("today-policy-options")).1 == title);
+                // Across midnight the spoken range must include both dates.
+                let event = &agent.agenda.events[0];
+                let end = crate::ui::format::spoken_date_time_in(locale, &event.end.fixed_offset());
+                assert!(tree.read(tree.find("today-next-time")).1.ends_with(&end));
+                assert!(tree.read(tree.find("today-next-policy")).1 == policy);
+                assert!(
+                    tree.read(tree.find("today-policy-option-auto")).1
+                        == i18n::t_in(locale, Key::SettingsRecordingPolicyAuto)
+                );
+            });
+        }
         press(visual, "escape");
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -1222,18 +1333,20 @@ mod cases {
         press(visual, "down");
         visual.run_until_parked();
         visual.update(|window, cx| {
+            i18n::apply_locale(Locale::FrFr, cx);
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("today-next-policy")),
-                ("Label", "Recording policy unconfirmed")
+            assert!(
+                tree.read(tree.find("today-next-policy")).1
+                    == "Règle d’enregistrement non confirmée"
             );
-            assert_eq!(
-                view.read(cx)
-                    .policy_feedback
-                    .as_ref()
-                    .map(|(_, _, words)| words.as_str()),
-                Some("Recording preference saved.")
-            );
+            for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.read(tree.find("today-policy-feedback")).1
+                        == i18n::t_in(locale, Key::TodayPolicySaved)
+                );
+            }
         });
         let calls = agent.calls.lock().unwrap();
         assert!(
@@ -1322,11 +1435,20 @@ mod cases {
             let tree = a11y_tree::draw_and_read(window, cx);
             let auto = &tree.nodes[tree.find("today-policy-option-auto")];
             assert!(auto.actions.iter().any(|action| action == "Click"));
-            assert!(
-                tree.nodes
-                    .iter()
-                    .any(|node| node.name.contains("set to Ask me in Recording settings"))
-            );
+            for (locale, policy) in [
+                (Locale::FrFr, "Confirmation avant l’enregistrement"),
+                (Locale::PtBr, "Vai perguntar antes de gravar"),
+                (Locale::EnUs, "Will ask before recording"),
+            ] {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(tree.read(tree.find("today-next-policy")).1 == policy);
+                assert!(
+                    tree.read(tree.find("today-policy-cap"))
+                        .1
+                        .contains(i18n::t_in(locale, Key::SettingsRecordingPolicyAsk))
+                );
+            }
             let dump = window.debug_a11y_tree_json().unwrap();
             let raw: Value = serde_json::from_str(&dump).unwrap();
             let ask = raw["nodes"]
@@ -1385,6 +1507,105 @@ mod cases {
                 ..
             }
         )));
+        for reason in [Key::TodayPolicyDetected, Key::TodayPolicyMissing] {
+            if reason == Key::TodayPolicyMissing {
+                visual.update(|window, cx| {
+                    view.read(cx).policy_opener.clone().focus(window, cx);
+                });
+                // The event can start before its save returns. When the
+                // refusal arrives, its card can no longer carry the alert.
+                view.update(visual, |view, cx| {
+                    let Calendar::Current(calendar) = &mut view.calendar else {
+                        panic!("agenda missing")
+                    };
+                    calendar.events[0].start = Utc::now() - TimeDelta::seconds(1);
+                    view.policy_feedback =
+                        Some((event_id.clone(), Feedback::Pending(Key::TodayPolicySaving)));
+                    cx.notify();
+                });
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                view.update(visual, |view, cx| {
+                    view.policy_feedback = Some((
+                        event_id.clone(),
+                        Feedback::AgentFailed(
+                            Key::FeedbackTodayPolicy,
+                            IpcError::new("not_found", "/synthetic/private"),
+                        ),
+                    ));
+                    cx.notify();
+                });
+            }
+            for locale in Locale::ALL {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(tree.all("today-policy-feedback").len(), 1);
+                    if reason == Key::TodayPolicyMissing {
+                        assert!(view.read(cx).next_focus.is_focused(window));
+                    }
+                    let (_, refusal) = tree.read(tree.find("today-policy-feedback"));
+                    assert!(refusal.starts_with(i18n::t_in(locale, Key::FeedbackTodayPolicy)));
+                    assert!(refusal.ends_with(i18n::t_in(locale, reason)));
+                    assert!(!refusal.contains("/synthetic"));
+                });
+            }
+        }
+
+        visual.run_until_parked();
+        let alert = visual.debug_bounds("today-policy-feedback").unwrap();
+        let page = visual.debug_bounds("today-page").unwrap();
+        assert!(alert.top() >= page.top() && alert.bottom() <= page.bottom());
+
+        // A failed refresh must not replace the refusal with a calendar error.
+        view.update(visual, |view, cx| {
+            view.calendar = Calendar::Unavailable(Key::TodayCalendarFailed);
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            for locale in Locale::ALL {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.all("today-policy-feedback").len(), 1);
+                let (_, status) = tree.read(tree.find("today-calendar-status"));
+                assert!(status == i18n::t_in(locale, Key::TodayCalendarFailed));
+                assert!(view.read(cx).next_focus.is_focused(window));
+            }
+        });
+
+        // The next event reuses the button. The old alert must not steal its focus.
+        view.update(visual, |view, cx| {
+            let mut next = agent.agenda.clone();
+            next.events[0].event_id = Some("b".repeat(64));
+            view.calendar = Calendar::Current(next);
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            view.read(cx).policy_opener.clone().focus(window, cx);
+            window.draw(cx).clear(cx);
+            assert!(view.read(cx).policy_opener.is_focused(window));
+        });
+        // Cancelling the replacement's menu does not make the older
+        // refusal relevant again when the replacement starts.
+        press(visual, "enter");
+        visual.run_until_parked();
+        assert!(view.read_with(visual, |view, cx| view.policy_popover.is_open(cx)));
+        press(visual, "escape");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(view.read(cx).policy_opener.is_focused(window));
+            view.update(cx, |view, cx| {
+                let Calendar::Current(calendar) = &mut view.calendar else {
+                    panic!("agenda missing")
+                };
+                calendar.events[0].event_id = Some("c".repeat(64));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(
+                view.read(cx).policy_opener.is_focused(window),
+                "focus left the replacement event"
+            );
+        });
     }
 
     #[gpui::test]

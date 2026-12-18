@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_integrations::calendar::upcoming::UpcomingCalendar;
-use broscribe_ipc::{AutoStopStatus, Call, CaptureAccess, Event, RecordingStatus, RequestId};
+use broscribe_ipc::{
+    AutoStopStatus, Call, CaptureAccess, Event, IpcError, RecordingStatus, RequestId,
+};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, ScrollHandle,
     Subscription, Task, Window,
 };
 
-use self::data::{IndexProblem, LibraryRows, meeting_title};
+use self::data::{IndexProblem, LibraryRows};
 use crate::daemon::{DaemonClient, DaemonEvent, agent_error_text_in};
+use crate::i18n::{self, Key, Locale};
 use crate::launch::{AgentStartStatus, AgentStarter};
 use crate::menu::UpdateMenu;
 use crate::notify::NotificationHost;
@@ -70,6 +73,12 @@ enum SavingPhase {
     Saved,
 }
 
+fn capture_title(locale: Locale, title: Option<&str>) -> &str {
+    title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
+}
+
 impl Capture {
     fn read(
         daemon: &DaemonClient,
@@ -77,9 +86,9 @@ impl Capture {
         authorized: bool,
         pending_recordings: Option<&[crate::views::activity::PendingRecordingRow]>,
         local_worker_job_running: bool,
-        locale: crate::i18n::Locale,
+        locale: Locale,
     ) -> Self {
-        use crate::i18n::{self, Key, PluralKey};
+        use crate::i18n::PluralKey;
         use crate::views::activity::PendingPhase;
         use SavingPhase as Phase;
         use broscribe_ipc::StoppedRecordingState;
@@ -251,7 +260,7 @@ impl Capture {
                     };
                     Some(Saving {
                         id: recording.session_id.clone(),
-                        title: meeting_title(recording.title.as_deref()).into(),
+                        title: capture_title(locale, recording.title.as_deref()).to_owned(),
                         phase,
                         status,
                         detail,
@@ -277,7 +286,7 @@ impl Capture {
                 let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
                 rows.push(Saving {
                     id: issue.session_id.clone(),
-                    title: meeting_title(None).into(),
+                    title: i18n::t_in(locale, Key::CommonUntitledMeeting).to_owned(),
                     phase: Phase::LibraryBlocked { unknown },
                     status: i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
                     detail: Some(panel::library_blocked_text_in(unknown, locale).to_owned()),
@@ -295,9 +304,9 @@ impl Capture {
             }
             Some(Saving {
                 id: recording.session_id.clone(),
-                title: meeting_title(recording.title.as_deref()).into(),
+                title: capture_title(locale, recording.title.as_deref()).to_owned(),
                 phase: Phase::Saved,
-                status: "Saved".into(),
+                status: i18n::t_in(locale, Key::PanelLiveSaved).to_owned(),
                 detail: None,
                 conflict_paths: None,
                 meeting: Some(meeting),
@@ -343,7 +352,58 @@ enum Calendar {
     #[default]
     Loading,
     Current(UpcomingCalendar),
-    Unavailable(String),
+    Unavailable(Key),
+    Failed(IpcError),
+}
+
+// The agenda and command results can outlive a language change. Keep the
+// outcome with its target, and format only when its status line is drawn.
+enum Feedback {
+    Pending(Key),
+    Done(Key),
+    AgentFailed(Key, IpcError),
+    RepairFailed(crate::jobs::CliError),
+}
+
+impl Feedback {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    fn line(&self, id: impl Into<gpui::ElementId>, cx: &App) -> gpui::Stateful<gpui::Div> {
+        let locale = i18n::locale(cx);
+        let (kind, words) = match self {
+            Self::Pending(key) => (StatusKind::Pending, i18n::t_in(locale, *key).to_owned()),
+            Self::Done(key) => (StatusKind::Done, i18n::t_in(locale, *key).to_owned()),
+            Self::AgentFailed(action, error) => {
+                let cause = match (*action, error.code.as_str()) {
+                    (Key::FeedbackTodayPolicy, "not_found") => {
+                        i18n::t_in(locale, Key::TodayPolicyMissing).to_owned()
+                    }
+                    (Key::FeedbackTodayPolicy, "already_detected") => {
+                        i18n::t_in(locale, Key::TodayPolicyDetected).to_owned()
+                    }
+                    (_, "stale_session" | "stale_binding" | "not_retryable") => {
+                        panel::control_error_in(locale, error)
+                    }
+                    _ => agent_error_text_in(locale, error),
+                };
+                (
+                    StatusKind::Failed,
+                    crate::jobs::failure_text(i18n::t_in(locale, *action), &cause, ""),
+                )
+            }
+            Self::RepairFailed(error) => (
+                StatusKind::Failed,
+                crate::jobs::failure_text(
+                    i18n::t_in(locale, Key::FeedbackTodayIndex),
+                    &error.user_text_in(locale),
+                    "",
+                ),
+            ),
+        };
+        crate::ui::kit::status_line(id, kind, words, cx)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -400,22 +460,21 @@ pub(crate) struct TodayView {
     rows: Option<LibraryRows>,
     action_write: Option<Task<()>>,
     action_undo: Option<super::actions::data::Edit>,
-    action_feedback: Option<(StatusKind, crate::i18n::Key)>,
+    action_feedback: Option<(StatusKind, Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
     index_problem: Option<IndexProblem>,
-    index_repair: Option<(StatusKind, String)>,
+    index_repair: Option<Feedback>,
     calendar: Calendar,
     calendar_read: Option<Task<()>>,
     calendar_tick: Option<Task<()>>,
-    policy_pending: bool,
     policy_target: Option<String>,
     next_focus: FocusHandle,
-    policy_feedback: Option<(String, StatusKind, String)>,
+    policy_feedback: Option<(String, Feedback)>,
     policy_opener: FocusHandle,
     policy_popover: KitPopover,
     recording_pending: HashSet<String>,
-    recording_feedback: HashMap<String, String>,
+    recording_feedback: HashMap<String, Feedback>,
     scroll: ScrollHandle,
     active: bool,
     layout: render::Layout,
@@ -434,6 +493,9 @@ impl TodayView {
         let today_activity = crate::views::activity::today_activity_snapshot(state.read(cx), cx);
         let local_worker_job_running = Self::local_worker_running(state.read(cx));
         let mut subscriptions = vec![
+            // Recompute the localized cached saving rows from the same
+            // snapshots. A language change never polls or writes the agenda.
+            cx.observe_global::<i18n::ActiveLocale>(|view: &mut Self, cx| view.sync_activity(cx)),
             cx.observe(&activity, |view: &mut Self, _, cx| {
                 view.sync_activity(cx);
             }),
@@ -490,7 +552,6 @@ impl TodayView {
             calendar: Calendar::default(),
             calendar_read: None,
             calendar_tick: None,
-            policy_pending: false,
             policy_target: None,
             next_focus: cx.focus_handle(),
             policy_feedback: None,
@@ -522,6 +583,9 @@ impl TodayView {
                 self.policy_popover.dismiss(window, cx);
             }
             self.policy_target = None;
+            if matches!(self.policy_feedback, Some((_, Feedback::AgentFailed(..)))) {
+                self.policy_feedback = None;
+            }
             self.grace_tick = None;
             self.calendar_tick = None;
             self.calendar_read = None;
@@ -641,7 +705,7 @@ impl TodayView {
             .read(cx)
             .daemon_activity()
             .is_some();
-        let locale = crate::i18n::locale(cx);
+        let locale = i18n::locale(cx);
         let pending = authorized.then_some(self.today_activity.pending_recordings.as_slice());
         let capture = self
             .daemon
@@ -659,7 +723,7 @@ impl TodayView {
         let reconnected = capture.connected && !self.capture.connected;
         if !capture.connected && self.capture.connected {
             self.calendar_read = None;
-            self.calendar = Calendar::Unavailable("Calendar needs BroScribe Agent.".into());
+            self.calendar = Calendar::Unavailable(Key::TodayCalendarAgent);
         }
         let update = self.updates.read(cx).menu_state(capture.live.is_some());
         if self.capture != capture || self.update != update {
@@ -680,7 +744,6 @@ impl TodayView {
     }
 
     fn has_action_warning(&self) -> bool {
-        use crate::i18n::Key;
         matches!(
             self.action_feedback,
             Some((_, Key::ActionsSavedPending | Key::ActionsSyncUncertain))
@@ -753,10 +816,7 @@ impl TodayView {
                     Ok(rows) => {
                         // Opening the index can itself repair pending manual actions.
                         if !rows.action_error
-                            && matches!(
-                                view.action_feedback,
-                                Some((_, crate::i18n::Key::ActionsSavedPending))
-                            )
+                            && matches!(view.action_feedback, Some((_, Key::ActionsSavedPending)))
                         {
                             view.action_feedback = None;
                         }
@@ -781,7 +841,6 @@ impl TodayView {
         cx: &mut Context<Self>,
     ) {
         use super::actions::data;
-        use crate::i18n::Key;
         if !self.active || self.action_write.is_some() {
             return;
         }
@@ -864,25 +923,20 @@ impl TodayView {
         let Some(problem) = self.index_problem else {
             return;
         };
-        if self
-            .index_repair
-            .as_ref()
-            .is_some_and(|(status, _)| *status == StatusKind::Pending)
-        {
+        if self.index_repair.as_ref().is_some_and(Feedback::pending) {
             return;
         }
-        let args: &[&str] = match problem {
+        let args = match problem {
             IndexProblem::Missing | IndexProblem::NeedsRepair => {
-                &["library", "repair", "--only", "index", "--yes"]
+                crate::views::settings::args(["library", "repair", "--only", "index", "--yes"])
             }
-            IndexProblem::Unreadable => &["index", "rebuild"],
+            IndexProblem::Unreadable => crate::views::settings::args(["index", "rebuild"]),
         };
-        self.index_repair = Some((StatusKind::Pending, "Repairing the library index…".into()));
-        let task = self.state.read(cx).run_cli(
-            args.iter().map(|&arg| arg.into()).collect(),
-            crate::jobs::ChildKind::Command,
-            cx,
-        );
+        self.index_repair = Some(Feedback::Pending(Key::TodayRepairing));
+        let task = self
+            .state
+            .read(cx)
+            .run_cli(args, crate::jobs::ChildKind::Command, cx);
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = task.await;
@@ -892,14 +946,7 @@ impl TodayView {
                         view.state.update(cx, |state, cx| state.refresh_all(cx));
                         None
                     }
-                    Err(error) => Some((
-                        StatusKind::Failed,
-                        crate::jobs::failure_text(
-                            crate::i18n::t(crate::i18n::Key::FeedbackTodayIndex, cx),
-                            &error.user_text_in(crate::i18n::locale(cx)),
-                            "",
-                        ),
-                    )),
+                    Err(error) => Some(Feedback::RepairFailed(error)),
                 };
                 cx.notify();
             });
@@ -907,8 +954,14 @@ impl TodayView {
         .detach();
     }
 
+    fn policy_pending(&self) -> bool {
+        self.policy_feedback
+            .as_ref()
+            .is_some_and(|(_, status)| status.pending())
+    }
+
     fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
-        if self.calendar_read.is_some() || self.policy_pending {
+        if self.calendar_read.is_some() || self.policy_pending() {
             return;
         }
         let Some(daemon) = self
@@ -918,7 +971,7 @@ impl TodayView {
             .filter(|d| d.connected)
         else {
             if matches!(self.calendar, Calendar::Loading) {
-                self.calendar = Calendar::Unavailable("Calendar needs BroScribe Agent.".into());
+                self.calendar = Calendar::Unavailable(Key::TodayCalendarAgent);
                 cx.notify();
             }
             return;
@@ -938,12 +991,11 @@ impl TodayView {
                 view.calendar = match value {
                     Ok(value) => serde_json::from_value::<UpcomingCalendar>(value)
                         .map(Calendar::Current)
-                        .unwrap_or_else(|_| {
-                            Calendar::Unavailable("Couldn’t read upcoming events.".into())
-                        }),
-                    Err(error) => {
-                        Calendar::Unavailable(agent_error_text_in(crate::i18n::locale(cx), &error))
+                        .unwrap_or_else(|_| Calendar::Unavailable(Key::TodayCalendarFailed)),
+                    Err(error) if error.code == "library_changed" => {
+                        Calendar::Unavailable(Key::TodayCalendarOtherLibrary)
                     }
+                    Err(error) => Calendar::Failed(error),
                 };
                 cx.notify();
             });
@@ -954,7 +1006,7 @@ impl TodayView {
         let Calendar::Current(calendar) = &self.calendar else {
             return;
         };
-        if self.policy_pending
+        if self.policy_pending()
             || !calendar.events.iter().any(|event| {
                 event.event_id.as_deref() == Some(&id)
                     && event.start > chrono::Utc::now()
@@ -967,12 +1019,7 @@ impl TodayView {
             return;
         };
         self.calendar_read = None;
-        self.policy_pending = true;
-        self.policy_feedback = Some((
-            id.clone(),
-            StatusKind::Pending,
-            "Saving recording policy…".into(),
-        ));
+        self.policy_feedback = Some((id.clone(), Feedback::Pending(Key::TodayPolicySaving)));
         let write = daemon.read(cx).request(
             Call::CalendarPolicyOverride {
                 event_id: id.clone(),
@@ -984,23 +1031,12 @@ impl TodayView {
         cx.spawn(async move |view, cx| {
             let result = write.await;
             let _ = view.update(cx, |view, cx| {
-                view.policy_pending = false;
-                let (kind, text) = match result {
-                    // Only the refreshed agenda can describe the current mic hold.
-                    Ok(_) => (
-                        StatusKind::Done,
-                        crate::i18n::t(crate::i18n::Key::TodayPolicySaved, cx).to_owned(),
-                    ),
-                    Err(error) => (
-                        StatusKind::Failed,
-                        crate::jobs::failure_text(
-                            crate::i18n::t(crate::i18n::Key::FeedbackTodayPolicy, cx),
-                            &agent_error_text_in(crate::i18n::locale(cx), &error),
-                            "",
-                        ),
-                    ),
+                // Only the refreshed agenda can describe the current mic hold.
+                let feedback = match result {
+                    Ok(_) => Feedback::Done(Key::TodayPolicySaved),
+                    Err(error) => Feedback::AgentFailed(Key::FeedbackTodayPolicy, error),
                 };
-                view.policy_feedback = Some((id, kind, text));
+                view.policy_feedback = Some((id, feedback));
                 if view.active {
                     view.refresh_calendar(cx);
                 }
@@ -1057,7 +1093,7 @@ impl TodayView {
                     authorized,
                     pending,
                     self.local_worker_job_running,
-                    crate::i18n::locale(cx),
+                    i18n::locale(cx),
                 );
                 if !capture.saved_session_actions
                     || !capture.saving.iter().any(|row| {
@@ -1082,25 +1118,13 @@ impl TodayView {
             let _ = view.update(cx, |view, cx| {
                 view.recording_pending.remove(&id);
                 if let Err(error) = result {
-                    let prefix = match command {
-                        RecordingCommand::Stop => {
-                            crate::i18n::t(crate::i18n::Key::FeedbackTodayStop, cx)
-                        }
-                        RecordingCommand::Keep(_) => {
-                            crate::i18n::t(crate::i18n::Key::FeedbackTodayKeep, cx)
-                        }
-                        RecordingCommand::Retry => {
-                            crate::i18n::t(crate::i18n::Key::FeedbackTodayRetry, cx)
-                        }
+                    let action = match command {
+                        RecordingCommand::Stop => Key::FeedbackTodayStop,
+                        RecordingCommand::Keep(_) => Key::FeedbackTodayKeep,
+                        RecordingCommand::Retry => Key::FeedbackTodayRetry,
                     };
-                    view.recording_feedback.insert(
-                        id,
-                        crate::jobs::failure_text(
-                            prefix,
-                            &agent_error_text_in(crate::i18n::locale(cx), &error),
-                            "",
-                        ),
-                    );
+                    view.recording_feedback
+                        .insert(id, Feedback::AgentFailed(action, error));
                 }
                 cx.notify();
             });
@@ -1126,7 +1150,7 @@ impl TodayView {
             authorized,
             None,
             self.local_worker_job_running,
-            crate::i18n::locale(cx),
+            i18n::locale(cx),
         );
         if capture.saved_session_actions
             && capture

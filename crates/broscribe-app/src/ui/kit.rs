@@ -3184,21 +3184,22 @@ pub fn visor_status(
     cx: &App,
 ) -> Div {
     let title = title.unwrap_or_else(|| {
-        match face {
-            Face::Logo => "BroScribe",
-            Face::Ready => "Ready to record",
-            Face::CantRecord => "Can’t record",
-            Face::Recording => "Recording",
-            Face::Dictating => "Dictating",
-            Face::Paused => "Paused",
-            Face::Waiting => "Waiting",
-            Face::Working => "Transcribing",
-            Face::Attention => "Needs attention",
-            Face::Failed => "Recording failed",
-            Face::Saved => "Recording saved",
-            Face::Sleep => "Not recording",
-        }
-        .into()
+        use crate::i18n::{self, Key};
+        let key = match face {
+            Face::Logo => Key::SettingsAboutAppName,
+            Face::Ready => Key::VisorReady,
+            Face::CantRecord => Key::VisorCantRecord,
+            Face::Recording => Key::RecordStatusRecording,
+            Face::Dictating => Key::VisorDictating,
+            Face::Paused => Key::RecordStatusPaused,
+            Face::Waiting => Key::LibraryWaitingHeading,
+            Face::Working => Key::RecordSavingTranscribing,
+            Face::Attention => Key::ActivityBadgeAttention,
+            Face::Failed => Key::VisorFailed,
+            Face::Saved => Key::NotifySaveSaved,
+            Face::Sleep => Key::TrayStatusNotRecording,
+        };
+        i18n::t(key, cx).into()
     });
     let label = description
         .as_ref()

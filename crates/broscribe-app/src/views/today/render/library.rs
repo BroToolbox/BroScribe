@@ -565,14 +565,16 @@ impl TodayView {
                         !self
                             .index_repair
                             .as_ref()
-                            .is_some_and(|(status, _)| *status == StatusKind::Pending),
+                            .is_some_and(|feedback| feedback.pending()),
                         cx,
                         |view, _, cx| view.repair_index(cx),
                     ))),
                 )
-                .children(self.index_repair.as_ref().map(|(status, words)| {
-                    kit::status_line("today-index-repair-status", *status, words.clone(), cx)
-                }));
+                .children(
+                    self.index_repair
+                        .as_ref()
+                        .map(|feedback| feedback.line("today-index-repair-status", cx)),
+                );
         }
         section.child(match &self.rows {
             Some(rows) => div()

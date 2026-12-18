@@ -931,6 +931,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "start_recovery_button",
             "capture_access_warnings",
             "PendingElapsed::render",
+            "visor_status",
             "track_meter",
         ],
     ),
@@ -1141,6 +1142,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/meeting/overview.rs"),
     LocalizedScope::WholeFile("views/meeting/about.rs"),
     LocalizedScope::WholeFile("views/meeting/render.rs"),
+    LocalizedScope::WholeFile("views/today/mod.rs"),
+    LocalizedScope::WholeFile("views/today/render.rs"),
+    LocalizedScope::WholeFile("views/today/render/next.rs"),
+    LocalizedScope::WholeFile("views/today/render/now.rs"),
     LocalizedScope::Items(
         "views/today/render/library.rs",
         &[
@@ -1856,6 +1861,37 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
 
 #[test]
 fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
+    let next = "views/today/render/next.rs";
+    let now = "views/today/render/now.rs";
+    let leaks = check_localized_scopes(
+        &[
+            (
+                next.into(),
+                r#"fn ui() {
+                let _ = ("auto", "Visible choice", policy);
+                caption(("today-later-policy", i), "Visible policy", cx);
+            }"#
+                .into(),
+            ),
+            (
+                now.into(),
+                r#"fn ui() {
+                visor_action(format!("today-controls-{id}"), "Visible action", cx);
+                self.recording_button("today-stop", "Visible stop", cx);
+            }"#
+                .into(),
+            ),
+        ],
+        &[
+            LocalizedScope::WholeFile(next),
+            LocalizedScope::WholeFile(now),
+        ],
+    );
+    assert_eq!(leaks.len(), 4, "{leaks:?}");
+    assert!(
+        leaks.iter().all(|finding| finding.contains("Visible ")),
+        "{leaks:?}"
+    );
     let overview = "views/meeting/overview.rs";
     let controls = r#"
         fn ui() {
@@ -3257,8 +3293,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             self.visit_allowlisted_string_expr(&init.expr);
             return;
         }
-        if self.path == "views/search/render.rs"
-            && pat_ident_name(&local.pat).as_deref() == Some("id")
+        if matches!(
+            self.path,
+            "views/search/render.rs" | "views/today/render/now.rs"
+        ) && pat_ident_name(&local.pat).as_deref() == Some("id")
             && let Some(init) = &local.init
         {
             self.visit_allowlisted_string_expr(&init.expr);
@@ -3302,6 +3340,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "views/meeting/overview.rs",
                     "sort-action-owner" | "sort-action-due"
                 ) | ("views/meeting/mod.rs", "voice-review-other")
+                    | ("views/today/render/next.rs", "auto" | "ask" | "never")
                     | (
                         "views/library/render.rs",
                         "person" | "tag" | "app" | "source" | "date" | "count"
@@ -3383,6 +3422,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             || matches!(
                 self.path,
                 "views/setup/mod.rs"
+                    | "views/today/mod.rs"
                     | "views/settings/maintenance.rs"
                     | "views/settings/update.rs"
                     | "views/settings/uninstall.rs"
@@ -3440,11 +3480,24 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
         if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
-            if (self.path == "views/delete_meeting.rs"
+            if (self.path == "views/today/render/now.rs"
                 && matches!(
-                    string_value(&expr.right).as_deref(),
-                    Some("deleted" | "dismissed" | "cleanup_pending" | "library_busy")
+                    (
+                        path_last(&expr.left).as_deref(),
+                        string_value(&expr.right).as_deref()
+                    ),
+                    (Some("record"), Some("record"))
+                        | (Some("retry"), Some("retry"))
+                        | (Some("flag"), Some("--session"))
                 ))
+                || (self.path == "views/today/mod.rs"
+                    && matches!(expr.left.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "code"))
+                    && string_value(&expr.right).as_deref() == Some("library_changed"))
+                || (self.path == "views/delete_meeting.rs"
+                    && matches!(
+                        string_value(&expr.right).as_deref(),
+                        Some("deleted" | "dismissed" | "cleanup_pending" | "library_busy")
+                    ))
                 || (self.path == "views/removal_result.rs"
                     && string_value(&expr.right).as_deref() == Some("wav"))
                 || (self.path == "views/meeting/history.rs"
@@ -3611,6 +3664,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         | "group"
                         | "group_hover"
                 ))
+            || (self.path == "views/today/render/next.rs"
+                && ((method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))
+                    || (method == "render" && matches!(call.receiver.as_ref(), Expr::Field(f)
+                        if matches!(&f.member, syn::Member::Named(n) if n == "policy_popover")))))
+            || (self.path == "views/today/render/now.rs" && matches!(method.as_str(), "recording_button" | "start_button"))
             || (self.path == "views/library/render.rs" && method == "clear_filters_button")
             || matches!(
                 method.as_str(),
@@ -3713,6 +3771,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let command = match self.path {
             "views/meeting/mod.rs"
             | "views/library/mod.rs"
+            | "views/today/mod.rs"
             | "views/about.rs"
             | "views/delete_meeting.rs"
             | "views/export.rs" => tail.as_deref() == Some("settings::args"),
@@ -3955,6 +4014,22 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                                     | "removal_result::copy_details"
                             )
                         )
+                    }
+                    "views/today/render/next.rs" => matches!(
+                        last.as_deref(),
+                        Some(
+                            "desk_card"
+                                | "body"
+                                | "person_chip"
+                                | "row"
+                                | "label"
+                                | "caption"
+                                | "policy_line"
+                                | "event_date"
+                        )
+                    ),
+                    "views/today/render/now.rs" => {
+                        matches!(last.as_deref(), Some("visor_status" | "visor_action"))
                     }
                     "views/today/render/library.rs" => matches!(
                         last.as_deref(),
