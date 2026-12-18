@@ -565,17 +565,20 @@ impl MeetingView {
                 .flex_col()
                 .gap_2()
                 .child(
-                    crate::ui::heading("meeting-needs-review", "Needs review")
-                        .track_focus(&self.review_focus.clone().tab_index(-1)),
+                    crate::ui::heading(
+                        "meeting-needs-review",
+                        i18n::t(Key::MeetingReviewHeading, cx),
+                    )
+                    .track_focus(&self.review_focus.clone().tab_index(-1)),
                 )
                 .when(self.new_review_notes > 0, |section| {
                     section.child(kit::status_line(
                         ("overview-new-review-notes", self.review_announcement),
                         StatusKind::Info,
-                        crate::ui::format::count(
+                        i18n::plural(
+                            i18n::PluralKey::MeetingReviewNewNotes,
                             self.new_review_notes as u64,
-                            "new review note",
-                            "new review notes",
+                            cx,
                         ),
                         cx,
                     ))
@@ -624,7 +627,7 @@ impl MeetingView {
                                     .child(
                                         button(
                                             ("check-review-note", index),
-                                            "Mark as checked",
+                                            i18n::t(Key::MeetingReviewCheck, cx),
                                             self.busy.is_none(),
                                             cx,
                                             move |this, window, cx| {
@@ -813,7 +816,7 @@ impl MeetingView {
                         notices.child(kit::notice_line(
                             "meeting-ai-stale",
                             StatusKind::Attention,
-                            "AI results are out of date.",
+                            i18n::t(Key::MeetingAiStale, cx),
                             "",
                             None,
                             cx,
@@ -854,7 +857,7 @@ impl MeetingView {
             })
             .child(self.transcript_tools(cx))
             .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
-                let detail = meeting_user_text_in(i18n::locale(cx), error);
+                let detail = error.message_in(i18n::locale(cx), None);
                 tools.child(
                     div()
                         .id("transcript-vector-refresh-banner")
@@ -917,46 +920,46 @@ impl MeetingView {
 
     fn setup_tip(&self, index: usize, cx: &Context<Self>) -> Div {
         use crate::state::{AppEvent, SettingsPage};
-        let (id, text, label, page) = if index == 0 {
+        let (id, text, label, dismiss, open) = if index == 0 {
             (
                 "setup-words-tip",
-                "Names or terms transcribed wrong? Add them so the speech model listens for them.",
-                "Add words…",
-                SettingsPage::SpeechAndVoices,
+                Key::MeetingTipWords,
+                Key::SetupFrameOpenWords,
+                Key::MeetingTipDismissWords,
+                AppEvent::OpenWordList,
             )
         } else {
             (
                 "setup-calendars-tip",
-                "Fill participants from your calendar",
-                "Connect calendars…",
-                SettingsPage::Calendars,
+                Key::MeetingTipCalendar,
+                Key::MeetingTipConnect,
+                Key::MeetingTipDismissCalendar,
+                AppEvent::OpenSettings(Some(SettingsPage::Calendars)),
             )
         };
-        kit::banner(id, kit::StatusKind::Pending, Role::Note, text, cx).child(
+        kit::banner(
+            id,
+            kit::StatusKind::Pending,
+            Role::Note,
+            i18n::t(text, cx),
+            cx,
+        )
+        .child(
             crate::views::settings::row()
+                .max_w_full()
                 .child(
                     Button::new((id, 0usize))
-                        .label(label)
+                        .label(i18n::t(label, cx))
                         .outline()
                         .tab_stop(true)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.update(cx, |_, cx| {
-                                cx.emit(if index == 0 {
-                                    AppEvent::OpenWordList
-                                } else {
-                                    AppEvent::OpenSettings(Some(page))
-                                })
-                            })
+                            this.state.update(cx, |_, cx| cx.emit(open.clone()))
                         })),
                 )
                 .child(
                     Button::new((id, 1usize))
-                        .label("Dismiss")
-                        .accessibility_label(if index == 0 {
-                            "Dismiss word list tip"
-                        } else {
-                            "Dismiss calendar tip"
-                        })
+                        .label(i18n::t(Key::CommonDismiss, cx))
+                        .accessibility_label(i18n::t(dismiss, cx))
                         .ghost()
                         .tab_stop(true)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1082,7 +1085,7 @@ impl Render for MeetingView {
                             {
                                 i18n::t(Key::MeetingLineControlClick, cx)
                             } else {
-                                "Shift+F10"
+                                i18n::t(Key::MeetingLineMenuShortcut, cx)
                             };
                             let edits = if data.meeting.import_kind.is_meeting() {
                                 i18n::t(Key::MeetingLineEditKeys, cx)

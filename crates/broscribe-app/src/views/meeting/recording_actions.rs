@@ -795,6 +795,13 @@ impl MeetingView {
             "left_in_place_details": "Synthetic recording cleanup details",
         });
         self.emit_write_result(&delete_recording_notice(&reply), cx);
+        self.emit_write_result(
+            &Notice::Saved {
+                edit: SavedEdit::Message(Key::MeetingEditUndone),
+                refresh_failed: false,
+            },
+            cx,
+        );
     }
 
     pub(super) fn recording_request_block(&self, data: &MeetingData, cx: &App) -> Option<Key> {
@@ -1843,11 +1850,7 @@ impl MeetingView {
                 )
                 && matches!(
                     self.edit_status.get(&EditTarget::Recording),
-                    Some(
-                        Notice::Info(_)
-                            | Notice::Done(_)
-                            | Notice::Recording(RecordingResult::StoppedKeeping(_))
-                    )
+                    Some(Notice::Done(_) | Notice::Recording(RecordingResult::StoppedKeeping(_)))
                 )
         });
         match undo {
@@ -1907,6 +1910,8 @@ impl MeetingView {
         div()
             .flex()
             .flex_wrap()
+            .min_w_0()
+            .max_w_full()
             .items_center()
             .gap(kit::SPACE_2)
             .child(
@@ -1915,6 +1920,10 @@ impl MeetingView {
                     Role::Label,
                     i18n::fmt(Key::MeetingHeaderRecording, &[("reason", &reason)], cx),
                 )
+                .debug_selector(|| "meeting-recording-retention-label".into())
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground),
             )

@@ -867,8 +867,8 @@ impl MeetingView {
                 })
             },
             move |view, result, window, cx| {
-                let notice = Notice::action_result(result, "Action updated.", cx);
-                if !matches!(notice, Notice::Error(_))
+                let notice = Notice::action_result(result, Key::ActionsUpdated);
+                if notice.kind() != StatusKind::Failed
                     && view
                         .overview
                         .action_editor
@@ -1380,7 +1380,13 @@ mod tests {
         );
         handle
             .update(cx, |view, _, _| {
-                assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("This action item changed")));
+                let notice = view.last_notice().unwrap();
+                assert_eq!(notice.kind(), StatusKind::Failed);
+                assert!(
+                    notice
+                        .text_in(Locale::EnUs, None, None, None)
+                        .contains("This action item changed")
+                );
                 assert!(view.undo_edits.is_empty());
             })
             .unwrap();
@@ -1517,7 +1523,7 @@ mod tests {
                     panic!("due date editor")
                 };
                 assert_eq!(field.read(cx).date(cx).start(), Some(due));
-                assert!(matches!(view.last_notice(), Some(Notice::Error(_))));
+                assert_eq!(view.last_notice().unwrap().kind(), StatusKind::Failed);
                 let data = view.data.as_ref().unwrap();
                 assert!(view.overview_actions(data, true, cx).is_some());
             })
@@ -1565,10 +1571,18 @@ mod tests {
         cx.run_until_parked();
         let meeting = lib.load_meeting(&fixture.meeting).unwrap();
         assert_eq!(meeting.enrichment.unwrap().actions[0].due, Some(newer));
-        handle.update(cx, |view, _, _| {
-            assert!(view.overview.action_editor.is_some());
-            assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("due date changed")));
-        }).unwrap();
+        handle
+            .update(cx, |view, _, _| {
+                assert!(view.overview.action_editor.is_some());
+                let notice = view.last_notice().unwrap();
+                assert_eq!(notice.kind(), StatusKind::Failed);
+                assert!(
+                    notice
+                        .text_in(Locale::EnUs, None, None, None)
+                        .contains("due date changed")
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -1635,7 +1649,13 @@ mod tests {
             );
             view.read_with(visual, |view, _| {
                 assert!(view.overview.action_editor.is_some());
-                assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("owner changed")));
+                let notice = view.last_notice().unwrap();
+                assert_eq!(notice.kind(), StatusKind::Failed);
+                assert!(
+                    notice
+                        .text_in(Locale::EnUs, None, None, None)
+                        .contains("owner changed")
+                );
             });
         }
         draw(visual);
@@ -1689,10 +1709,18 @@ mod tests {
                 meeting.enrichment.unwrap().actions[0].owner_name.as_deref(),
                 Some("Synthetic Alex")
             );
-            handle.update(cx, |view, _, _| {
-                assert!(view.overview.action_editor.is_some());
-                assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("owner changed")));
-            }).unwrap();
+            handle
+                .update(cx, |view, _, _| {
+                    assert!(view.overview.action_editor.is_some());
+                    let notice = view.last_notice().unwrap();
+                    assert_eq!(notice.kind(), StatusKind::Failed);
+                    assert!(
+                        notice
+                            .text_in(Locale::EnUs, None, None, None)
+                            .contains("owner changed")
+                    );
+                })
+                .unwrap();
         }
     }
 

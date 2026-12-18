@@ -390,9 +390,9 @@ impl MeetingView {
                 kit::fact_row_mono(
                     ("meeting-recording-file", index),
                     if index == 0 {
-                        "Recording file"
+                        i18n::t_in(locale, Key::ImportStorage)
                     } else {
-                        "Recording source"
+                        i18n::t_in(locale, Key::MeetingRecordingSource)
                     },
                     path.display().to_string(),
                     cx,

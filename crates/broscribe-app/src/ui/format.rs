@@ -154,10 +154,6 @@ pub(crate) fn plural<'a>(count: u64, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
 }
 
-pub(crate) fn count(count: u64, one: &str, many: &str) -> String {
-    format!("{count} {}", plural(count, one, many))
-}
-
 pub(crate) fn percent(value: u8) -> String {
     format!("{value}%")
 }
@@ -909,15 +905,13 @@ mod prop_tests {
         #![proptest_config(prop_config(4000))]
 
         #[test]
-        fn prop_plural_and_count_follow_singular_for_one_only(n in any::<u64>()) {
+        fn prop_plural_and_spoken_seconds_follow_singular_for_one_only(n in any::<u64>()) {
             let w = plural(n, "item", "items");
             if n == 1 {
                 prop_assert_eq!(w, "item");
-                prop_assert_eq!(count(n, "item", "items"), "1 item");
                 prop_assert_eq!(spoken_seconds(n), "1 second");
             } else {
                 prop_assert_eq!(w, "items");
-                prop_assert_eq!(count(n, "item", "items"), format!("{n} items"));
                 prop_assert_eq!(spoken_seconds(n), format!("{n} seconds"));
             }
         }
