@@ -116,7 +116,10 @@ mod cases {
         config.set_review_min_speech_s(2.0).unwrap();
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
         assert_eq!(rows.review.len(), 1);
-        assert_eq!(rows.review[0].title, "1 speaker to check");
+        assert_eq!(
+            rows.review[0].display_in(Locale::EnUs).0,
+            "1 speaker to check"
+        );
         for recent in &rows.recent {
             assert_eq!(recent.hit.row.unnamed_voice_count, Some(1));
             assert_eq!(recent.hit.row.short_voice_count, Some(0));
@@ -333,34 +336,34 @@ mod cases {
             state.update(visual, |state, cx| state.refresh_all(cx));
             visual.run_until_parked();
         };
-        let assert_index_problem = |visual: &mut VisualTestContext, words: &str, action: &str| {
-            visual.update(|window, cx| {
-                let tree = a11y_tree::draw_and_read(window, cx);
-                assert!(tree.all("today-empty-title").is_empty());
-                assert_eq!(
-                    tree.read(tree.find("today-index-attention")),
-                    ("Status", words)
-                );
-                assert_eq!(
-                    tree.read(tree.find("today-index-repair")),
-                    ("Button", action)
-                );
-            });
+        let assert_index_problem = |visual: &mut VisualTestContext, words: Key, action: Key| {
+            for locale in Locale::ALL {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    assert!(tree.all("today-empty-title").is_empty());
+                    assert!(
+                        tree.read(tree.find("today-index-attention"))
+                            == ("Status", i18n::t(words, cx)),
+                        "index warning ({locale:?})"
+                    );
+                    assert!(
+                        tree.read(tree.find("today-index-repair"))
+                            == ("Button", i18n::t(action, cx)),
+                        "index action ({locale:?})"
+                    );
+                });
+            }
         };
         refresh(visual);
-        assert_index_problem(
-            visual,
-            "The library index needs repair. Your meetings are safe in their folders.",
-            "Repair index",
-        );
+        assert_index_problem(visual, Key::LibraryIndexDamaged, Key::LibraryIndexRepair);
         let index = Index::path(library.root());
         std::fs::remove_file(&index).unwrap();
         refresh(visual);
-        assert_index_problem(
-            visual,
-            "The library index is missing. Your meetings are safe in their folders.",
-            "Rebuild index",
-        );
+        assert_index_problem(visual, Key::LibraryIndexMissing, Key::LibraryIndexRebuild);
+        visual.update(|_, cx| {
+            i18n::apply_locale(Locale::EnUs, cx);
+        });
         view.update(visual, |view, cx| view.repair_index(cx));
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -374,11 +377,7 @@ mod cases {
 
         std::fs::write(&index, b"synthetic corrupt index").unwrap();
         refresh(visual);
-        assert_index_problem(
-            visual,
-            "Couldn’t read the library index. Rebuild it from your library files.",
-            "Rebuild index",
-        );
+        assert_index_problem(visual, Key::TodayRecentUnreadable, Key::LibraryIndexRebuild);
         assert!(library.load_meeting(&meeting.id).is_ok());
         std::fs::remove_file(&index).unwrap();
         library.write(|tx| Index::rebuild(tx)).unwrap();
@@ -386,7 +385,8 @@ mod cases {
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("today-index-attention").is_empty());
-            tree.find(&format!("today-recent-card-{}", meeting.id));
+            let card = &tree.nodes[tree.find(&format!("today-recent-card-{}", meeting.id))];
+            assert!(card.name.contains(i18n::t(Key::MeetingImported, cx)));
         });
     }
 
@@ -684,9 +684,9 @@ mod cases {
             Ok(())
         })
         .unwrap();
-        let mut me = Person::new(PersonId::random(), "Arden Example");
+        let mut me = Person::new(PersonId::random(), "");
         me.is_self = true;
-        let guest = Person::new(PersonId::random(), "Robin Example");
+        let guest = Person::new(PersonId::random(), "Me");
         let now = Utc::now();
         let id = MeetingId::parse("m-7635ab").unwrap();
         let mut meeting = Meeting::new(id, Source::Import, now.fixed_offset());
@@ -721,10 +721,11 @@ mod cases {
             serde_json::from_value(json!({
                 "provider": "synthetic",
                 "created_at": now,
+                "line_people": {"P1": me.id},
                 "actions": (0..3).map(|i| json!({
                     "id": format!("fixture-{i}"),
                     "text": format!("Prepare the observing plan for station {i}"),
-                    "owner_name": me.name,
+                    "owner_name": "P1",
                     "due": format!("2050-01-0{}", i + 1),
                 })).collect::<Vec<_>>(),
             }))
@@ -765,9 +766,9 @@ mod cases {
         assert_eq!(
             rows.review
                 .iter()
-                .map(|r| r.title.as_str())
+                .map(|r| r.display_in(Locale::EnUs).0)
                 .collect::<Vec<_>>(),
-            vec!["Is this Robin Example?", "2 speakers to check"]
+            vec!["Is this Me?", "2 speakers to check"]
         );
         assert_eq!(rows.recent[0].hit.row.unnamed_voice_count, Some(2));
         assert_eq!(
@@ -833,6 +834,24 @@ mod cases {
             page.contains(&title.origin) && title.bottom() <= page.bottom(),
             "Recent title {title:?} must scroll into the Today viewport {page:?}"
         );
+        // A saved name of “Me” and the implicit profile label are independent.
+        for (locale, question, owner) in [
+            (Locale::PtBr, "É Me?", "Eu"),
+            (Locale::FrFr, "Est-ce Me ?", "Moi"),
+        ] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.read(tree.find("today-review-row-0")).1 == question,
+                    "literal name ({locale:?})"
+                );
+                assert!(
+                    tree.read(tree.find("today-action-owner-0")).1 == owner,
+                    "self owner ({locale:?})"
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -884,19 +903,23 @@ mod cases {
         use broscribe_core::index::Index;
         use broscribe_core::schema::{Meeting, Source};
 
-        const EXCERPT: &str = "The observing schedule includes several independent calibration passes for every telescope in the northern hemisphere. Volunteers will compare measurements at sunrise and send the resulting charts.";
+        const EXCERPT: &str = "The observing schedule includes independent calibration passes for every telescope in the northern hemisphere. Volunteers will compare measurements at sunrise and send the resulting charts.";
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
         let library = state.read_with(cx, |state, _| state.library().clone());
         let now = Utc::now().fixed_offset();
-        let mut meeting = Meeting::new(MeetingId::parse("m-7855ab").unwrap(), Source::Import, now);
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-7855ab").unwrap(),
+            Source::Recording,
+            now,
+        );
         meeting.title = Some("Synthetic observatory report".into());
         meeting.enrichment = Some(
             serde_json::from_value(json!({
                 "provider": "synthetic",
                 "created_at": now,
-                "summary": EXCERPT,
+                "summary": format!("Voice 1 · {{{{P1}}}} · {EXCERPT}"),
             }))
             .unwrap(),
         );
@@ -915,24 +938,42 @@ mod cases {
         visual.simulate_resize(gpui::size(1440., 900.).map(gpui::px));
         visual.run_until_parked();
         for reading in [ReadingSize::Standard, ReadingSize::Largest] {
-            let (max_height, description) = visual.update(|window, cx| {
-                crate::ui::apply_reading_size(reading, cx);
-                let rem = gpui::Pixels::from(16.) * reading.scale();
-                window.set_rem_size(rem);
-                let tree = a11y_tree::draw_and_read(window, cx);
-                let card = &tree.nodes[tree.find("today-recent-card-m-7855ab")];
-                assert!(card.name.starts_with("Open Synthetic observatory report"));
-                assert_eq!(window.rem_size(), rem);
-                (rem * 2.5, card.description.clone())
-            });
-            let preview = visual
-                .debug_bounds("today-recent-card-m-7855ab-preview")
-                .unwrap();
-            assert!(
-                preview.size.height <= max_height,
-                "{reading:?}: Recent preview {preview:?} exceeds two Body lines ({max_height})"
-            );
-            assert_eq!(description, format!("Summary · {EXCERPT}"));
+            for (locale, open, summary, unknown) in [
+                (Locale::EnUs, "Open", "Summary", "Unknown"),
+                (Locale::PtBr, "Abrir", "Resumo", "Desconhecido"),
+                (Locale::FrFr, "Ouvrir", "Résumé", "Inconnu"),
+            ] {
+                let max_height = visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    crate::ui::apply_reading_size(reading, cx);
+                    let rem = gpui::Pixels::from(16.) * reading.scale();
+                    window.set_rem_size(rem);
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let card = &tree.nodes[tree.find("today-recent-card-m-7855ab")];
+                    assert!(
+                        card.name
+                            .starts_with(&format!("{open} Synthetic observatory report")),
+                        "open ({locale:?})"
+                    );
+                    assert!(
+                        card.name.contains(i18n::t(Key::MeetingRecorded, cx)),
+                        "source ({locale:?})"
+                    );
+                    assert!(
+                        card.description == format!("{summary} · Voice 1 · {unknown} · {EXCERPT}"),
+                        "summary ({locale:?})"
+                    );
+                    assert_eq!(window.rem_size(), rem);
+                    rem * 2.5
+                });
+                let preview = visual
+                    .debug_bounds("today-recent-card-m-7855ab-preview")
+                    .unwrap();
+                assert!(
+                    preview.size.height <= max_height,
+                    "more than two lines ({locale:?}, {reading:?})"
+                );
+            }
         }
     }
 
@@ -973,6 +1014,8 @@ mod cases {
             ActivityState, ActivityVerb, FINAL_SAVE_FAILED,
         };
 
+        use broscribe_core::schema::{Meeting, Source};
+
         cx.update(|cx| {
             crate::ui::theme::init(cx);
             crate::ui::theme::apply_theme_choice(broscribe_core::config::ThemeChoice::Light, cx);
@@ -982,6 +1025,16 @@ mod cases {
         let state = state(cx, dir.path());
         let meeting = MeetingId::parse("m-22bc04").unwrap();
         let now = Utc::now();
+        // The published recording has no title. Activity supplies an English
+        // fallback, while the journal still has its original title.
+        let published = Meeting::new(meeting.clone(), Source::Recording, now.fixed_offset());
+        let library = state.read_with(cx, |state, _| state.library().clone());
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&published)?;
+            tx.save_meeting(&published)?;
+            index.upsert_meeting(tx, &published)
+        })
+        .unwrap();
         let mut report: DaemonState = serde_json::from_value(json!({
             "pid": 123,
             "version": "synthetic",
@@ -1051,7 +1104,7 @@ mod cases {
                         label: FINAL_SAVE_FAILED.into(),
                         meeting: Some(ActivityMeeting {
                             id: meeting.clone(),
-                            title: "Published workshop title".into(),
+                            title: "Untitled meeting".into(),
                         }),
                         target: None,
                         state: ActivityState::Failed,
@@ -1087,7 +1140,7 @@ mod cases {
                 let (_, saved) = tree.read(tree.find("today-saving-visor-final-save"));
                 let open = tree
                     .assert_button_label(&format!("today-failed-open-{meeting}"), "Open meeting");
-                assert_eq!(open.description, "Published workshop title");
+                assert!(open.description == "Untitled meeting");
                 let title = if present {
                     &open.description
                 } else {
@@ -1148,10 +1201,16 @@ mod cases {
                     tree.read(tree.find("today-open-saved-saved")).1
                         == i18n::fmt_in(locale, Key::ActionsOpenNamed, &[("meeting", title)])
                 );
+                let open = &tree.nodes[tree.find(&format!("today-failed-open-{meeting}"))];
+                assert!(
+                    open.description == title,
+                    "published title in Needs you ({locale:?})"
+                );
                 assert!(
                     tree.read(tree.find("today-saving-visor-final-save"))
                         .1
-                        .contains("Published workshop title")
+                        .contains(title),
+                    "published title on Retry ({locale:?})"
                 );
                 assert!(
                     tree.read(tree.find("today-copy-conflict-failed")).1
@@ -1630,7 +1689,8 @@ mod cases {
                     label: "Transcribing".into(),
                     meeting: Some(ActivityMeeting {
                         id: id.clone(),
-                        title: "Workshop planning".into(),
+                        // Without a matching index row this may be a literal title.
+                        title: "Untitled meeting".into(),
                     }),
                     target: None,
                     state: ActivityState::Failed,
@@ -1659,11 +1719,7 @@ mod cases {
             view.review_count = Some(5);
             view.rows = Some(LibraryRows {
                 review: (0..5)
-                    .map(|i| super::super::data::ReviewNeed {
-                        title: format!("Check voice {i}"),
-                        detail: None,
-                        destination: super::super::data::ReviewDestination::Review,
-                    })
+                    .map(|i| super::super::data::ReviewNeed::Conflicts(i + 1))
                     .collect(),
                 ..LibraryRows::default()
             });
@@ -1680,7 +1736,7 @@ mod cases {
             }
             assert!(tree.all("today-need-row-4").is_empty());
             let open = tree.assert_button_label(&format!("today-failed-open-{id}"), "Open meeting");
-            assert_eq!(open.description, "Workshop planning");
+            assert!(open.description == "Untitled meeting");
             let caption = tree
                 .nodes
                 .iter()
@@ -1688,9 +1744,28 @@ mod cases {
                 .unwrap();
             assert_eq!(caption.role, "Label");
             window.focus_next(cx); // Open Review
-            window.focus_next(cx); // Open Workshop planning
+            window.focus_next(cx); // Open the failed meeting
             window.draw(cx).clear(cx);
         });
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                tree.assert_button_label(
+                    &format!("today-failed-open-{id}"),
+                    i18n::t(Key::ActionsOpenMeeting, cx),
+                );
+                tree.assert_button_label(
+                    "today-open-review",
+                    i18n::t(Key::PeopleSectionReview, cx),
+                );
+                let (_, failure) = tree.read(tree.find(&format!("today-failed-{id}")));
+                assert!(
+                    failure.contains("Untitled meeting") && !failure.contains("transcribe"),
+                    "failure ({locale:?})"
+                );
+            });
+        }
         press(visual, "enter");
         state.read_with(visual, |state, _| {
             assert_eq!(state.route(), &Route::Meeting { id });
@@ -2655,7 +2730,11 @@ mod cases {
         .unwrap();
 
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
-        let review_titles: Vec<&str> = rows.review.iter().map(|r| r.title.as_str()).collect();
+        let review_titles: Vec<_> = rows
+            .review
+            .iter()
+            .map(|r| r.display_in(Locale::EnUs).0)
+            .collect();
         assert_eq!(
             review_titles,
             vec!["2 speakers to check", "Conflicting names for 1 speaker"]

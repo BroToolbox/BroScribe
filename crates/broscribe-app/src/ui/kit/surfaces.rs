@@ -338,7 +338,10 @@ pub fn meeting_card<V: 'static>(
     activate: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> Button {
     let id = id.into();
-    let mut name = vec![format!("Open {}", card.title), card.spoken_facts.to_owned()];
+    let mut name = vec![
+        i18n::fmt(i18n::Key::TodayRecentOpen, &[("title", card.title)], cx),
+        card.spoken_facts.to_owned(),
+    ];
     name.extend(
         card.people
             .iter()

@@ -16,7 +16,7 @@ readers.rs	1	7cfac34b12f51178
 state.rs	10	16a729f6d402fcc6
 ui/assets.rs	12	c3fa27826df4e109
 ui/fonts.rs	2	b75ecdb4f29cd618
-ui/format.rs	217	266bde4598ff7de3
+ui/format.rs	212	628f77c0dc4a1d9e
 ui/kit.rs	9	701f2b08157a1da5
 ui/kit/date_field.rs	1	17aec9e4a1a2b107
 ui/kit/focus_scroll.rs	5	b3141f58c2c1f70a
@@ -24,12 +24,10 @@ ui/kit/layers.rs	3	1448c2028adcdf6d
 ui/kit/list_tab.rs	8	42706ab0f288dbb7
 ui/kit/menu.rs	3	874c9b16c76c5a45
 ui/kit/people.rs	2	a198af3bc85ada45
-ui/kit/surfaces.rs	2	5fbdfad5d97788a1
 ui/select.rs	6	b7477a2ad18974e8
 ui/theme.rs	4	bc2f98b933c8d760
 ui/type_scale.rs	1	6322a6db1f0abaad
 ui_state.rs	29	8bae9b68b761f588
-views/actions/data.rs	4	61a799a3a0358f3c
 views/activity/actions.rs	7	80ff3fc51b28e3bd
 views/activity/model.rs	37	fb55775055df7a6c
 views/mod.rs	1	77c6c1e2a3ba9de7
@@ -44,5 +42,3 @@ views/review/live_conflicts.rs	1	cf8a3e52e41f6498
 views/review/mod.rs	1	bcb41218168814e9
 views/settings/mod.rs	38	f13192f15b4e952a
 views/setup/mod.rs	61	5627007c64389722
-views/today/data.rs	16	f8669eeec2229346
-views/today/render/library.rs	37	2a2cf856b14cead3

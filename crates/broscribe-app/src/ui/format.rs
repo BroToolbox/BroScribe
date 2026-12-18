@@ -13,48 +13,11 @@ pub fn local_date(at: &DateTime<FixedOffset>) -> String {
     )
 }
 
-pub fn local_date_time(at: &DateTime<FixedOffset>) -> String {
-    date_time(&at.with_timezone(&Local), Local::now().date_naive())
-}
-
 pub(crate) fn recording_from(at: &DateTime<FixedOffset>) -> String {
     format!(
         "Recording from {}",
         at.with_timezone(&Local).format("%b %-d, %Y at %H:%M")
     )
-}
-
-pub(crate) fn spoken_date_time(at: &DateTime<FixedOffset>) -> String {
-    let local = at.with_timezone(&Local);
-    spoken_date_time_on(&local, Local::now().date_naive())
-}
-
-fn spoken_date_time_on<Tz: chrono::TimeZone>(at: &DateTime<Tz>, today: NaiveDate) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    format!(
-        "{} at {}",
-        spoken_day(at.date_naive(), today),
-        at.format("%H:%M")
-    )
-}
-
-fn spoken_day(day: NaiveDate, today: NaiveDate) -> String {
-    if day == today || today.pred_opt() == Some(day) {
-        date(day, today).to_ascii_lowercase()
-    } else if day.year() == today.year() {
-        day.format("%A %-d %B").to_string()
-    } else {
-        day.format("%A %-d %B %Y").to_string()
-    }
-}
-
-fn date_time<Tz: chrono::TimeZone>(at: &DateTime<Tz>, today: NaiveDate) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    format!("{}, {}", date(at.date_naive(), today), at.format("%H:%M"))
 }
 
 fn date(day: NaiveDate, today: NaiveDate) -> String {
@@ -708,11 +671,26 @@ mod tests {
     #[test]
     fn local_dates_use_relative_days_and_include_a_different_year() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
-        let show = |iso| date_time(&DateTime::parse_from_rfc3339(iso).unwrap(), today);
-        assert_eq!(show("2026-11-22T10:30:00+01:00"), "Today, 10:30");
-        assert_eq!(show("2026-11-21T08:00:00+01:00"), "Yesterday, 08:00");
-        assert_eq!(show("2026-11-19T08:37:00+01:00"), "Thu 19 Nov, 08:37");
-        assert_eq!(show("2025-11-19T08:37:00+01:00"), "19 Nov 2025, 08:37");
+        let show = |iso| {
+            date_time_in(
+                Locale::EnUs,
+                &DateTime::parse_from_rfc3339(iso).unwrap(),
+                today,
+            )
+        };
+        assert_eq!(show("2026-11-22T10:30:00+01:00"), "Today, 10:30\u{00a0}AM");
+        assert_eq!(
+            show("2026-11-21T08:00:00+01:00"),
+            "Yesterday, 8:00\u{00a0}AM"
+        );
+        assert_eq!(
+            show("2026-11-19T08:37:00+01:00"),
+            "Thu, Nov 19, 8:37\u{00a0}AM"
+        );
+        assert_eq!(
+            show("2025-11-19T08:37:00+01:00"),
+            "Nov 19, 2025, 8:37\u{00a0}AM"
+        );
         assert_eq!(spoken_length(427.), "7 minutes");
         assert_eq!(spoken_length(3900.), "1 hour 5 minutes");
     }
@@ -758,16 +736,28 @@ mod tests {
     #[test]
     fn spoken_dates_name_the_day_and_time() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
-        let speak = |iso| spoken_date_time_on(&DateTime::parse_from_rfc3339(iso).unwrap(), today);
-        assert_eq!(speak("2026-11-22T10:30:00+01:00"), "today at 10:30");
-        assert_eq!(speak("2026-11-21T08:00:00+01:00"), "yesterday at 08:00");
+        let speak = |iso| {
+            spoken_date_time_on_in(
+                Locale::EnUs,
+                &DateTime::parse_from_rfc3339(iso).unwrap(),
+                today,
+            )
+        };
+        assert_eq!(
+            speak("2026-11-22T10:30:00+01:00"),
+            "today at 10:30\u{00a0}AM"
+        );
+        assert_eq!(
+            speak("2026-11-21T08:00:00+01:00"),
+            "yesterday at 8:00\u{00a0}AM"
+        );
         assert_eq!(
             speak("2026-11-19T08:37:00+01:00"),
-            "Thursday 19 November at 08:37"
+            "Thursday, November 19 at 8:37\u{00a0}AM"
         );
         assert_eq!(
             speak("2025-11-19T08:37:00+01:00"),
-            "Wednesday 19 November 2025 at 08:37"
+            "Wednesday, November 19, 2025 at 8:37\u{00a0}AM"
         );
     }
 
@@ -905,7 +895,7 @@ mod prop_tests {
             overdue in any::<bool>(),
         ) {
             let short = date(day, today);
-            let spoken = spoken_day(day, today);
+            let spoken = spoken_day_in(Locale::EnUs, day, today);
             let heading = date_heading_in(Locale::EnUs, day, today);
             let (due_shown, due_spoken) = due_in(Locale::EnUs, day, today, overdue);
 
