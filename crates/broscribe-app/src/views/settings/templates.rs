@@ -23,7 +23,7 @@ use gpui::{
 };
 
 use crate::i18n::{self, Key, Locale};
-use crate::jobs::{ChildKind, core_user_text_in, failure_text};
+use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text};
 use crate::state::{AppEvent, AppState, SummarySettingsSection};
 use crate::ui::Spoken as _;
 use crate::ui::format::integer_in;
@@ -32,7 +32,10 @@ use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::views::settings::render::{settings_card, settings_card_row};
 use crate::views::settings::{args, muted, reload_config};
-use crate::views::template_catalog::{list_failure_in, list_templates};
+use crate::views::setup::SetupCause;
+use crate::views::template_catalog::{
+    builtin_name_key, display_description_in, display_name_in, list_failure_in, list_templates,
+};
 
 /// `{"name","description","body"[,"baseline"]}`: what `templates new | edit
 /// <id> --stdin` reads. `baseline` (edit only) is the definition the editor
@@ -127,7 +130,7 @@ struct Editor {
     name: Entity<InputState>,
     description: Entity<InputState>,
     body: Entity<TextareaState>,
-    error: Option<String>,
+    error: Option<Feedback>,
     conflict: Option<Conflict>,
     initial: Draft,
     advanced: bool,
@@ -166,13 +169,71 @@ pub enum Conflict {
     Deleted,
 }
 
-/// What a save found and did.
-/// "Couldn't save {template}. {Cause}." and, while the editor still holds
-/// the draft (`kept`), "Your text is kept." (WRT-08, SET-64).
-pub fn save_failure(name: &str, cause: &str, kept: bool) -> String {
-    save_failure_in(Locale::EnUs, name, cause, kept)
+/// Keep the display name for a receipt even after the definition disappears.
+/// Never retain the instructions for that purpose.
+enum TemplateName {
+    Builtin(Key),
+    Literal(String),
 }
 
+impl From<&Template> for TemplateName {
+    fn from(template: &Template) -> Self {
+        builtin_name_key(template)
+            .map_or_else(|| Self::Literal(template.name.clone()), Self::Builtin)
+    }
+}
+
+impl TemplateName {
+    fn text_in(&self, locale: Locale) -> &str {
+        match self {
+            Self::Builtin(key) => i18n::t_in(locale, *key),
+            Self::Literal(name) => name,
+        }
+    }
+}
+
+enum Feedback {
+    Label(Key),
+    InvalidId(Error),
+    OverLimit,
+    Named(Key, TemplateName, Option<CliError>),
+    SaveFailed {
+        name: String,
+        cause: SetupCause,
+        kept: bool,
+    },
+}
+
+impl Feedback {
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Label(key) => i18n::t_in(locale, *key).into(),
+            Self::InvalidId(error) => failure_text(
+                i18n::t_in(locale, Key::SettingsTemplatesErrIdInvalid),
+                &core_user_text_in(locale, error),
+                "",
+            ),
+            Self::OverLimit => i18n::fmt_in(
+                locale,
+                Key::SettingsTemplatesErrBodyTooLong,
+                &[("limit", &integer_in(locale, templates::BODY_MAX_CHARS))],
+            ),
+            Self::Named(key, name, error) => {
+                let message = i18n::fmt_in(locale, *key, &[("name", name.text_in(locale))]);
+                match error {
+                    Some(error) => failure_text(&message, &error.user_text_in(locale), ""),
+                    None => message,
+                }
+            }
+            Self::SaveFailed { name, cause, kept } => {
+                save_failure_in(locale, name, &cause.text_in(locale), *kept)
+            }
+        }
+    }
+}
+
+/// "Couldn't save {template}. {Cause}." and, while the editor still holds
+/// the draft (`kept`), "Your text is kept." (WRT-08, SET-64).
 pub fn save_failure_in(locale: Locale, name: &str, cause: &str, kept: bool) -> String {
     failure_text(
         &i18n::fmt_in(locale, Key::SettingsTemplatesSaveFailed, &[("name", name)]),
@@ -186,10 +247,9 @@ pub fn save_failure_in(locale: Locale, name: &str, cause: &str, kept: bool) -> S
 }
 
 enum SaveOutcome {
-    Saved(std::result::Result<serde_json::Value, crate::jobs::CliError>),
+    Saved(serde_json::Value),
     Conflict(Conflict),
-    /// Refused as changed, and what is defined now could not be read.
-    Unreadable,
+    Failed(SetupCause),
 }
 
 pub struct TemplatesSettings {
@@ -205,13 +265,13 @@ pub struct TemplatesSettings {
     reset_focus: HashMap<String, FocusHandle>,
     delete_focus: HashMap<String, FocusHandle>,
     new_focus: FocusHandle,
-    row_status: HashMap<String, (StatusKind, String)>,
+    row_status: HashMap<String, (StatusKind, Feedback)>,
     editor_modal: Option<gpui::AnyWindowHandle>,
     discard_prompt: bool,
     providers: Option<Entity<super::providers::ProvidersView>>,
     providers_changed: Option<Subscription>,
     busy: bool,
-    notice: Option<(String, bool)>,
+    notice: Option<(Feedback, bool)>,
 }
 
 fn is_save_shortcut(event: &gpui::KeyDownEvent, cx: &gpui::App) -> bool {
@@ -261,18 +321,8 @@ impl TemplatesSettings {
     }
 
     #[cfg(test)]
-    pub(crate) fn notice(&self) -> Option<&(String, bool)> {
-        self.notice.as_ref()
-    }
-
-    #[cfg(test)]
     pub(crate) fn editing(&self) -> Option<Option<&str>> {
         self.editor.as_ref().map(|e| e.existing.as_deref())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn editor_error(&self) -> Option<&str> {
-        self.editor.as_ref().and_then(|e| e.error.as_deref())
     }
 
     /// The outside change a save of the open editor ran into, if any.
@@ -376,6 +426,32 @@ impl TemplatesSettings {
             .map(|field| cx.observe(field, |_, _, cx| cx.refresh_windows()))
             .collect::<Vec<_>>();
         changes.push(cx.observe(&body, |_, _, cx| cx.refresh_windows()));
+        changes.push(
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                if let Some(editor) = &this.editor {
+                    for (field, key) in [
+                        (&editor.id, Key::SettingsTemplatesEditorIdPlaceholder),
+                        (&editor.name, Key::SettingsTemplatesEditorNamePlaceholder),
+                        (
+                            &editor.description,
+                            Key::SettingsTemplatesEditorDescriptionPlaceholder,
+                        ),
+                    ] {
+                        field.update(cx, |input, cx| {
+                            input.set_placeholder(i18n::t(key, cx), window, cx)
+                        });
+                    }
+                    editor.body.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            i18n::t(Key::SettingsTemplatesEditorBodyPlaceholder, cx),
+                            window,
+                            cx,
+                        )
+                    });
+                }
+                cx.notify();
+            }),
+        );
         self.editor_generation += 1;
         self.editor = Some(Editor {
             existing,
@@ -439,17 +515,6 @@ impl TemplatesSettings {
         {
             return;
         }
-        let locale = i18n::locale(cx);
-        let title = editor.baseline.as_ref().map_or_else(
-            || i18n::t_in(locale, Key::SettingsTemplatesEditorNewHeading).to_owned(),
-            |template| {
-                i18n::fmt_in(
-                    locale,
-                    Key::SettingsTemplatesEditorEditHeading,
-                    &[("name", &template.name)],
-                )
-            },
-        );
         let name = editor.name.clone();
         let initial_focus = std::cell::Cell::new(true);
         let view = cx.weak_entity();
@@ -461,17 +526,25 @@ impl TemplatesSettings {
             if initial_focus.replace(false) {
                 name.focus_handle(cx).focus(window, cx);
             }
+            let locale = i18n::locale(cx);
+            let mut title = i18n::t_in(locale, Key::SettingsTemplatesEditorNewHeading).to_owned();
             let content = view
                 .update(cx, |this, cx| {
-                    this.editor
-                        .as_ref()
-                        .map(|editor| this.render_editor(editor, cx).into_any_element())
+                    let editor = this.editor.as_ref()?;
+                    if let Some(template) = &editor.baseline {
+                        title = i18n::fmt_in(
+                            locale,
+                            Key::SettingsTemplatesEditorEditHeading,
+                            &[("name", display_name_in(locale, template))],
+                        );
+                    }
+                    Some(this.render_editor(editor, cx).into_any_element())
                 })
                 .ok()
                 .flatten();
             let cancel = view.clone();
             dialog
-                .title(kit::dialog_heading("template-editor-title", title.clone()))
+                .title(kit::dialog_heading("template-editor-title", title))
                 .width(window.rem_size() * 40.)
                 .entrance(gpui::component::dialog::DialogEntrance::None)
                 .overlay_closable(false)
@@ -531,15 +604,7 @@ impl TemplatesSettings {
             self.editor_modal = None;
             return true;
         }
-        let locale = i18n::locale(cx);
-        let title = match &editor.baseline {
-            Some(template) => i18n::fmt_in(
-                locale,
-                Key::SettingsTemplatesDiscardTitleNamed,
-                &[("name", &template.name)],
-            ),
-            None => i18n::t_in(locale, Key::SettingsTemplatesDiscardTitleUnnamed).to_owned(),
-        };
+        let name = editor.baseline.as_ref().map(TemplateName::from);
         let opener = window
             .focused(cx)
             .unwrap_or_else(|| editor.name.focus_handle(cx));
@@ -551,9 +616,20 @@ impl TemplatesSettings {
             opener,
             window,
             cx,
-            move |_| {
+            move |cx| {
+                let locale = i18n::locale(cx);
+                let title = match &name {
+                    Some(name) => i18n::fmt_in(
+                        locale,
+                        Key::SettingsTemplatesDiscardTitleNamed,
+                        &[("name", name.text_in(locale))],
+                    ),
+                    None => {
+                        i18n::t_in(locale, Key::SettingsTemplatesDiscardTitleUnnamed).to_owned()
+                    }
+                };
                 let mut spec = kit::ConfirmSpec::new(
-                    kit::confirm_line("template-discard-title", title.clone()),
+                    kit::confirm_line("template-discard-title", title),
                     "template-discard",
                     "template-discard-actions",
                     "template-discard-cancel",
@@ -683,40 +759,31 @@ impl TemplatesSettings {
         if self.busy {
             return;
         }
-        let locale = i18n::locale(cx);
         let draft = editor.draft(cx);
         let id = self.editor_id(editor, &draft);
         let name = draft.name.trim().to_owned();
         let description = draft.description.trim();
         let body = draft.body.as_str();
         let error = if let Err(e) = templates::validate_id(&id) {
-            Some(failure_text(
-                i18n::t_in(locale, Key::SettingsTemplatesErrIdInvalid),
-                &core_user_text_in(locale, &e),
-                "",
-            ))
+            Some(Feedback::InvalidId(e))
         } else if name.is_empty() {
-            Some(i18n::t_in(locale, Key::SettingsTemplatesErrNameEmpty).to_owned())
+            Some(Feedback::Label(Key::SettingsTemplatesErrNameEmpty))
         } else if body.trim().is_empty() {
-            Some(i18n::t_in(locale, Key::SettingsTemplatesErrBodyEmpty).to_owned())
+            Some(Feedback::Label(Key::SettingsTemplatesErrBodyEmpty))
         } else if body.chars().count() > templates::BODY_MAX_CHARS {
-            let limit = integer_in(locale, templates::BODY_MAX_CHARS);
-            Some(i18n::fmt_in(
-                locale,
-                Key::SettingsTemplatesErrBodyTooLong,
-                &[("limit", &limit)],
-            ))
+            Some(Feedback::OverLimit)
         } else {
             None
         };
         let generation = editor.generation;
         let baseline = editor.baseline.clone();
         let command = save_template_args(&id, editor.existing.is_some());
+        let invalid = error.is_some();
         if let Some(editor) = &mut self.editor {
-            editor.error = error.clone();
+            editor.error = error;
             editor.conflict = None;
         }
-        if error.is_some() {
+        if invalid {
             cx.notify();
             return;
         }
@@ -734,11 +801,14 @@ impl TemplatesSettings {
                         Err(Error::NotFound(_)) => SaveOutcome::Conflict(Conflict::Deleted),
                         Err(e) => {
                             tracing::warn!(code = e.code(), "reading a template after a conflict");
-                            SaveOutcome::Unreadable
+                            SaveOutcome::Failed(SetupCause::Label(
+                                Key::SettingsTemplatesChangedElsewhereUnreadable,
+                            ))
                         }
                     }
                 }
-                result => SaveOutcome::Saved(result),
+                Ok(reply) => SaveOutcome::Saved(reply),
+                Err(error) => SaveOutcome::Failed(SetupCause::Command(error)),
             }
         });
         self.busy = true;
@@ -757,9 +827,8 @@ impl TemplatesSettings {
                         .map(|e| e.draft(cx));
                     let unchanged = now.as_ref() == Some(&draft);
                     let editor = this.editor.as_mut().filter(|e| e.generation == generation);
-                    let locale = i18n::locale(cx);
                     match (outcome, editor) {
-                        (SaveOutcome::Saved(Ok(reply)), Some(editor)) if !unchanged => {
+                        (SaveOutcome::Saved(reply), Some(editor)) if !unchanged => {
                             // Typed on during the save: the draft stays, now an
                             // edit of the version saved (a new template given
                             // another ID meanwhile is still a new one).
@@ -773,40 +842,26 @@ impl TemplatesSettings {
                                 editor.baseline = Some(saved);
                             }
                             this.notice = Some((
-                                i18n::fmt_in(
-                                    locale,
+                                Feedback::Named(
                                     Key::SettingsTemplatesSavedWhileEditing,
-                                    &[("name", &name)],
+                                    TemplateName::Literal(name),
+                                    None,
                                 ),
                                 false,
                             ));
                         }
-                        (SaveOutcome::Saved(Ok(_)), editor) => {
+                        (SaveOutcome::Saved(_), editor) => {
                             if editor.is_some() {
                                 this.editor = None;
                                 close = this.editor_modal.take();
                             }
                             this.notice = Some((
-                                i18n::fmt_in(
-                                    locale,
+                                Feedback::Named(
                                     Key::SettingsTemplatesSavedNotice,
-                                    &[("name", &name)],
+                                    TemplateName::Literal(name),
+                                    None,
                                 ),
                                 false,
-                            ));
-                        }
-                        (SaveOutcome::Saved(Err(e)), Some(editor)) => {
-                            editor.error = Some(save_failure_in(
-                                locale,
-                                &name,
-                                &e.user_text_in(locale),
-                                true,
-                            ));
-                        }
-                        (SaveOutcome::Saved(Err(e)), None) => {
-                            this.notice = Some((
-                                save_failure_in(locale, &name, &e.user_text_in(locale), false),
-                                true,
                             ));
                         }
                         (SaveOutcome::Conflict(conflict), Some(editor)) => {
@@ -814,39 +869,27 @@ impl TemplatesSettings {
                         }
                         (SaveOutcome::Conflict(_), None) => {
                             this.notice = Some((
-                                save_failure_in(
-                                    locale,
-                                    &name,
-                                    i18n::t_in(locale, Key::SettingsTemplatesChangedElsewhereShort),
-                                    false,
-                                ),
-                                true,
-                            ));
-                        }
-                        (SaveOutcome::Unreadable, Some(editor)) => {
-                            editor.error = Some(save_failure_in(
-                                locale,
-                                &name,
-                                i18n::t_in(
-                                    locale,
-                                    Key::SettingsTemplatesChangedElsewhereUnreadable,
-                                ),
-                                true,
-                            ));
-                        }
-                        (SaveOutcome::Unreadable, None) => {
-                            this.notice = Some((
-                                save_failure_in(
-                                    locale,
-                                    &name,
-                                    i18n::t_in(
-                                        locale,
-                                        Key::SettingsTemplatesChangedElsewhereUnreadable,
+                                Feedback::SaveFailed {
+                                    name,
+                                    cause: SetupCause::Label(
+                                        Key::SettingsTemplatesChangedElsewhereShort,
                                     ),
-                                    false,
-                                ),
+                                    kept: false,
+                                },
                                 true,
                             ));
+                        }
+                        (SaveOutcome::Failed(cause), editor) => {
+                            let message = Feedback::SaveFailed {
+                                name,
+                                cause,
+                                kept: editor.is_some(),
+                            };
+                            if let Some(editor) = editor {
+                                editor.error = Some(message);
+                            } else {
+                                this.notice = Some((message, true));
+                            }
                         }
                     }
                     // The list shows what is defined now (a save or an outside change).
@@ -904,35 +947,30 @@ impl TemplatesSettings {
         }
     }
 
-    /// Runs a write without stdin, then reloads the list and the config.
-    /// `failed` is the failure's first sentence ("Couldn't delete Meeting
-    /// notes.").
     fn row_busy(&self, id: &str) -> bool {
         self.row_status
             .get(id)
             .is_some_and(|(kind, _)| *kind == StatusKind::Pending)
     }
 
+    /// Runs a write without stdin, then reloads the list and the config.
     fn run_write(
         &mut self,
         id: &str,
         command: Vec<OsString>,
-        done: String,
-        failed: String,
+        name: TemplateName,
+        done: Key,
+        failed: Key,
         cx: &mut Context<Self>,
     ) {
         if self.row_busy(id) {
             return;
         }
-        let locale = i18n::locale(cx);
         let task = self.state.read(cx).run_cli(command, ChildKind::Command, cx);
         let id = id.to_owned();
         self.row_status.insert(
             id.clone(),
-            (
-                StatusKind::Pending,
-                i18n::t_in(locale, Key::CommonSaving).into(),
-            ),
+            (StatusKind::Pending, Feedback::Label(Key::CommonSaving)),
         );
         cx.notify();
         let state = self.state.clone();
@@ -943,11 +981,8 @@ impl TemplatesSettings {
                 this.row_status.insert(
                     id,
                     match result {
-                        Ok(_) => (StatusKind::Done, done),
-                        Err(e) => (
-                            StatusKind::Failed,
-                            failure_text(&failed, &e.user_text_in(locale), ""),
-                        ),
+                        Ok(_) => (StatusKind::Done, Feedback::Named(done, name, None)),
+                        Err(e) => (StatusKind::Failed, Feedback::Named(failed, name, Some(e))),
                     },
                 );
                 this.load(cx);
@@ -965,7 +1000,6 @@ impl TemplatesSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let locale = i18n::locale(cx);
         let Some(template) = self
             .template(id)
             .filter(|t| !self.row_busy(id) && if reset { t.overridden } else { !t.builtin })
@@ -973,19 +1007,7 @@ impl TemplatesSettings {
         else {
             return;
         };
-        let title = if reset {
-            i18n::fmt_in(
-                locale,
-                Key::SettingsTemplatesResetTitle,
-                &[("name", &template.name)],
-            )
-        } else {
-            i18n::fmt_in(
-                locale,
-                Key::SettingsTemplatesDeleteTitle,
-                &[("name", &template.name)],
-            )
-        };
+        let name = TemplateName::from(&template);
         let edit_id = if reset {
             Some(id)
         } else {
@@ -1004,9 +1026,19 @@ impl TemplatesSettings {
             opener,
             window,
             cx,
-            move |_| {
+            move |cx| {
+                let locale = i18n::locale(cx);
+                let title = i18n::fmt_in(
+                    locale,
+                    if reset {
+                        Key::SettingsTemplatesResetTitle
+                    } else {
+                        Key::SettingsTemplatesDeleteTitle
+                    },
+                    &[("name", name.text_in(locale))],
+                );
                 let mut spec = kit::ConfirmSpec::new(
-                    kit::confirm_line("template-delete-title", title.clone()),
+                    kit::confirm_line("template-delete-title", title),
                     "template-delete-body",
                     "template-delete-footer",
                     "template-delete-cancel",
@@ -1051,33 +1083,25 @@ impl TemplatesSettings {
     }
 
     fn remove_definition(&mut self, shown: &Template, reset: bool, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
-        let Template { id, name, .. } = shown;
+        let id = &shown.id;
         let expected = broscribe_core::confirmation::digest(shown).expect("a template serializes");
         let (command, done, failed) = if reset {
             (
                 CONFIRM_RESET_VERB,
-                i18n::fmt_in(
-                    locale,
-                    Key::SettingsTemplatesResetBuiltinDone,
-                    &[("name", name)],
-                ),
-                i18n::fmt_in(locale, Key::SettingsTemplatesResetFailed, &[("name", name)]),
+                Key::SettingsTemplatesResetBuiltinDone,
+                Key::SettingsTemplatesResetFailed,
             )
         } else {
             (
                 CONFIRM_DELETE_VERB,
-                i18n::fmt_in(locale, Key::SettingsTemplatesDeleteDone, &[("name", name)]),
-                i18n::fmt_in(
-                    locale,
-                    Key::SettingsTemplatesDeleteFailed,
-                    &[("name", name)],
-                ),
+                Key::SettingsTemplatesDeleteDone,
+                Key::SettingsTemplatesDeleteFailed,
             )
         };
         self.run_write(
             id,
             remove_template_args(command, id, &expected),
+            TemplateName::from(shown),
             done,
             failed,
             cx,
@@ -1085,29 +1109,19 @@ impl TemplatesSettings {
     }
 
     pub fn set_auto(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        let locale = i18n::locale(cx);
-        let name = self.template(id).map_or(id, |t| t.name.as_str()).to_owned();
+        let name = self
+            .template(id)
+            .map_or_else(|| TemplateName::Literal(id.to_owned()), TemplateName::from);
         self.run_write(
             id,
             auto_args(id, on),
+            name,
             if on {
-                i18n::fmt_in(
-                    locale,
-                    Key::SettingsTemplatesAutoEnabledNotice,
-                    &[("name", &name)],
-                )
+                Key::SettingsTemplatesAutoEnabledNotice
             } else {
-                i18n::fmt_in(
-                    locale,
-                    Key::SettingsTemplatesAutoDisabledNotice,
-                    &[("name", &name)],
-                )
+                Key::SettingsTemplatesAutoDisabledNotice
             },
-            i18n::fmt_in(
-                locale,
-                Key::SettingsTemplatesAutoToggleFailed,
-                &[("name", &name)],
-            ),
+            Key::SettingsTemplatesAutoToggleFailed,
             cx,
         );
     }
@@ -1212,12 +1226,15 @@ impl TemplatesSettings {
                 }
             }));
         if let Some(error) = &editor.error {
-            el = el.child(kit::status_line(
-                "template-editor-error",
-                StatusKind::Failed,
-                error.clone(),
-                cx,
-            ));
+            el = el.child(
+                kit::status_line(
+                    "template-editor-error",
+                    StatusKind::Failed,
+                    error.text_in(locale),
+                    cx,
+                )
+                .w_full(),
+            );
         }
         if let Some(conflict) = &editor.conflict {
             let (text, keep, take) = match conflict {
@@ -1225,7 +1242,7 @@ impl TemplatesSettings {
                     i18n::fmt_in(
                         locale,
                         Key::SettingsTemplatesConflictChangedElsewhere,
-                        &[("name", &current.name)],
+                        &[("name", display_name_in(locale, current))],
                     ),
                     i18n::t_in(locale, Key::SettingsTemplatesConflictKeepMine),
                     i18n::t_in(locale, Key::SettingsTemplatesConflictTakeTheirs),
@@ -1240,6 +1257,8 @@ impl TemplatesSettings {
                 div()
                     .flex()
                     .flex_col()
+                    .w_full()
+                    .min_w_0()
                     .gap_1()
                     .child(kit::status_line(
                         "template-editor-conflict",
@@ -1250,6 +1269,7 @@ impl TemplatesSettings {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(button(
                                 "template-keep-mine",
@@ -1352,15 +1372,17 @@ impl Render for TemplatesSettings {
                         cx,
                     )
                     .child(
-                        kit::Button::new("templates-open-automatic-settings")
-                            .label(action_label)
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |_, cx| {
-                                    cx.emit(AppEvent::OpenSummarySettings(section))
-                                })
-                            })),
+                        kit::wrapping_action(
+                            kit::Button::new("templates-open-automatic-settings")
+                                .outline()
+                                .small(),
+                            action_label,
+                            kit::CONTROL_SM,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state
+                                .update(cx, |_, cx| cx.emit(AppEvent::OpenSummarySettings(section)))
+                        })),
                     ),
                 )
             })
@@ -1374,6 +1396,7 @@ impl Render for TemplatesSettings {
                     .gap(kit::SPACE_3)
                     .child(
                         kit::stack()
+                            .items_stretch()
                             .flex_1()
                             .min_w(gpui::rems(14.))
                             .gap(kit::SPACE_HALF)
@@ -1412,7 +1435,7 @@ impl Render for TemplatesSettings {
                 } else {
                     StatusKind::Done
                 },
-                text.clone(),
+                text.text_in(locale),
                 cx,
             ));
         }
@@ -1449,6 +1472,8 @@ impl Render for TemplatesSettings {
             )));
         }
         for (ix, t) in list.iter().enumerate() {
+            let name = display_name_in(locale, t);
+            let description = display_description_in(locale, t);
             let auto = self.is_auto(&t.id, cx);
             let idle = !self.row_busy(&t.id)
                 && (!self.busy
@@ -1500,7 +1525,7 @@ impl Render for TemplatesSettings {
             let actions = div()
                 .flex()
                 .flex_wrap()
-                .flex_none()
+                .max_w_full()
                 .items_center()
                 .justify_end()
                 .gap(kit::SPACE_1)
@@ -1519,7 +1544,7 @@ impl Render for TemplatesSettings {
                     .accessibility_label(i18n::fmt_in(
                         locale,
                         Key::SettingsTemplatesEditA11y,
-                        &[("name", &t.name)],
+                        &[("name", name)],
                     ))
                     .ghost()
                     .small(),
@@ -1539,7 +1564,7 @@ impl Render for TemplatesSettings {
                     .accessibility_label(i18n::fmt_in(
                         locale,
                         Key::SettingsTemplatesDuplicateA11y,
-                        &[("name", &t.name)],
+                        &[("name", name)],
                     ))
                     .ghost()
                     .small(),
@@ -1566,7 +1591,7 @@ impl Render for TemplatesSettings {
                         .accessibility_label(i18n::fmt_in(
                             locale,
                             Key::SettingsTemplatesResetA11y,
-                            &[("name", &t.name)],
+                            &[("name", name)],
                         ))
                         .ghost()
                         .small(),
@@ -1594,7 +1619,7 @@ impl Render for TemplatesSettings {
                         .accessibility_label(i18n::fmt_in(
                             locale,
                             Key::SettingsTemplatesDeleteA11y,
-                            &[("name", &t.name)],
+                            &[("name", name)],
                         ))
                         .danger()
                         .outline()
@@ -1606,7 +1631,7 @@ impl Render for TemplatesSettings {
                 .accessibility_label(i18n::fmt_in(
                     locale,
                     Key::SettingsTemplatesAutoCheckboxAria,
-                    &[("name", &t.name)],
+                    &[("name", name)],
                 ))
                 .checked(auto)
                 .disabled(!idle)
@@ -1616,12 +1641,12 @@ impl Render for TemplatesSettings {
             card = card.child(
                 settings_card_row(ix != 0, cx)
                     .id(("settings-template", ix))
-                    .tooltip(kit::title_tooltip(t.name.clone()))
+                    .tooltip(kit::title_tooltip(name.to_owned()))
                     .role(Role::Group)
                     .aria_label(SharedString::from(i18n::fmt_in(
                         locale,
                         Key::SettingsTemplatesRowAria,
-                        &[("name", &t.name)],
+                        &[("name", name)],
                     )))
                     .gap(kit::SPACE_1)
                     .child(
@@ -1633,18 +1658,20 @@ impl Render for TemplatesSettings {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .flex_1()
                                     .min_w(gpui::rems(11.))
+                                    .max_w_full()
                                     .child(
                                         text_line(
                                             format!("template-{ix}-name"),
                                             Role::Label,
-                                            t.name.clone(),
+                                            name.to_owned(),
                                         )
-                                        .truncate()
-                                        .flex_1()
+                                        .whitespace_normal()
+                                        .max_w_full()
                                         .min_w_0()
                                         .text_role(TextRole::Label),
                                     )
@@ -1656,24 +1683,24 @@ impl Render for TemplatesSettings {
                             )
                             .child(actions),
                     )
-                    .children((!t.description.is_empty()).then(|| {
+                    .children((!description.is_empty()).then(|| {
                         use gpui::base::TestTextExt as _;
                         muted(
                             format!("template-{ix}-description"),
-                            t.description.clone(),
+                            description.to_owned(),
                             cx,
                         )
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
-                        .test_text(t.description.clone())
+                        .test_text(description.to_owned())
                     }))
                     .child(automatic)
                     .children(self.row_status.get(&t.id).map(|(kind, message)| {
                         kit::status_line(
                             format!("template-row-result-{}", t.id),
                             *kind,
-                            message.clone(),
+                            message.text_in(locale),
                             cx,
                         )
                     })),
@@ -1687,7 +1714,7 @@ impl Render for TemplatesSettings {
             kit::status_line(
                 format!("template-row-result-{id}"),
                 *kind,
-                words.clone(),
+                words.text_in(locale),
                 cx,
             )
         }))
@@ -1731,6 +1758,58 @@ mod tests {
         assert_eq!(duplicate_id("bant", &taken), "bant-copy-2");
         assert_eq!(duplicate_id("meddic", &taken), "meddic-copy");
         assert!(duplicate_id(&"x".repeat(40), &[]).len() <= 40);
+    }
+
+    #[gpui::test]
+    fn builtin_labels_never_replace_literal_definitions_or_draft_values(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let original = templates::get(&data_dir, "meeting-notes").unwrap();
+        let window = cx.add_window(move |_, cx| TemplatesSettings::new(state, cx));
+        cx.run_until_parked();
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        window
+            .update(cx, |t, window, cx| {
+                t.edit(&original.id, window, cx);
+                assert!(!t.has_unsaved_edits(cx));
+                let editor = t.editor.as_ref().unwrap();
+                let draft = editor.draft(cx);
+                assert_eq!(draft.name, original.name);
+                assert_eq!(draft.description, original.description);
+                assert_eq!(draft.body, original.body);
+                assert_eq!(editor.baseline.as_ref(), Some(&original));
+                t.save(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            log(dir.path(), "stdin.log").trim_end().as_bytes(),
+            template_stdin(
+                &original.name,
+                &original.description,
+                &original.body,
+                Some(&original)
+            )
+        );
+
+        for id in ["custom-notes", original.id.as_str()] {
+            let custom = templates::save_user(
+                &data_dir,
+                id,
+                &original.name,
+                &original.description,
+                "Synthetic.",
+            )
+            .unwrap();
+            for locale in Locale::ALL {
+                assert_eq!(display_name_in(locale, &custom), original.name);
+                assert_eq!(
+                    display_description_in(locale, &custom),
+                    original.description
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -1829,21 +1908,39 @@ mod tests {
             })
         };
         open(&mut visual);
-        draw(&mut visual);
-        visual.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(
-                tree.nodes
-                    .iter()
-                    .any(|node| node.name == "Reset “Acorn recap” to the built-in text?")
-            );
-            tree.find("template-reset-changes");
-            assert!(
-                tree.read(tree.find("template-delete-stays"))
-                    .1
-                    .contains("Results it already produced")
-            );
-        });
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw(&mut visual);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let title = i18n::fmt_in(
+                    locale,
+                    Key::SettingsTemplatesResetTitle,
+                    &[("name", "Acorn recap")],
+                );
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.role == "AlertDialog" && node.name == title)
+                );
+                for (id, key) in [
+                    (
+                        "template-reset-changes",
+                        Key::SettingsTemplatesResetStaysItem,
+                    ),
+                    (
+                        "template-delete-stays",
+                        Key::SettingsTemplatesDeleteStaysItem,
+                    ),
+                    (
+                        "template-delete-confirm",
+                        Key::SettingsTemplatesResetConfirm,
+                    ),
+                ] {
+                    assert_eq!(tree.read(tree.find(id)).1, i18n::t_in(locale, key));
+                }
+            });
+        }
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         assert!(!log(dir.path(), "args.log").contains("templates reset bant"));
@@ -1879,8 +1976,8 @@ mod tests {
                 // New: invalid input is refused before anything runs.
                 t.new_template(window, cx);
                 t.save(cx);
-                assert!(t.editor_error().is_some());
                 let editor = t.editor.as_ref().unwrap();
+                assert!(editor.error.is_some());
                 let (id, name, body) =
                     (editor.id.clone(), editor.name.clone(), editor.body.clone());
                 id.update(cx, |i, cx| i.set_value("synthetic-new", window, cx));
@@ -1943,6 +2040,26 @@ mod tests {
             .update(cx, |t, _, cx| t.set_auto("bant", true, cx))
             .unwrap();
         cx.run_until_parked();
+        // The receipt follows the language without running the command again
+        // or replacing the user's overridden name with the built-in label.
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            window
+                .update(cx, |t, window, cx| {
+                    let (_, named) =
+                        crate::ui::spoken_log::while_building(|| Render::render(t, window, cx));
+                    let expected = i18n::fmt_in(
+                        locale,
+                        Key::SettingsTemplatesAutoEnabledNotice,
+                        &[("name", "BANT, mine")],
+                    );
+                    assert_eq!(
+                        crate::ui::spoken_log::node(&named, "template-row-result-bant"),
+                        (Role::Status, expected.as_str())
+                    );
+                })
+                .unwrap();
+        }
         let commands: Vec<String> = log(dir.path(), "args.log")
             .lines()
             .filter_map(|l| l.split(" --json ").nth(1).map(str::to_owned))
@@ -1959,7 +2076,13 @@ mod tests {
                 .iter()
                 .any(|c| c.starts_with("templates reset bant --expect "))
         );
-        assert!(commands.contains(&"templates auto add bant".to_owned()));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| *c == "templates auto add bant")
+                .count(),
+            1
+        );
     }
 
     /// R13B-1 and section K: in the mounted editor at Largest in a 960×640
@@ -2066,6 +2189,17 @@ mod tests {
                 );
             }
         });
+        kit::resize(visual, 880., 720.);
+        for locale in Locale::ALL {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            kit::dialog_gate::draw(visual);
+            visual.update(|window, _| {
+                super::super::tests::assert_hint_fits(
+                    window,
+                    i18n::t_in(locale, Key::SettingsTemplatesEditorBodyPlaceholder),
+                )
+            });
+        }
     }
 
     #[gpui::test]
@@ -2129,6 +2263,20 @@ mod tests {
                 "2 / 8,000"
             );
         });
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        draw(&mut visual);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("template-editor-title")).1,
+                i18n::t_in(Locale::FrFr, Key::SettingsTemplatesEditorNewHeading)
+            );
+            let draft = view.read(cx).editor.as_ref().unwrap().draft(cx);
+            assert_eq!(
+                (draft.name.as_str(), draft.body.as_str()),
+                ("Réunion Notes", "Aç")
+            );
+        });
         view.update(&mut visual, |this, cx| this.save(cx));
         visual.run_until_parked();
         assert!(log(dir.path(), "args.log").contains("templates new reunion-notes --stdin"));
@@ -2181,41 +2329,68 @@ mod tests {
         let (view, visual) = kit::root_window(cx, 420., 1800., |_, cx| {
             cx.new(|cx| TemplatesSettings::new(app, cx))
         });
-        let descriptions = view.read_with(visual, |view, _| {
-            view.templates()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.name == "Meeting outline" || t.id == "bant")
-                .map(|(index, t)| (index, t.name.clone(), t.description.clone()))
-                .collect::<Vec<_>>()
+        let rows = view.update(visual, |view, cx| {
+            // Mount just these rows in the isolated card. The surrounding
+            // Settings page normally supplies the scroll container.
+            let list = view.templates.as_mut().unwrap().as_mut().unwrap();
+            list.retain(|t| matches!(t.id.as_str(), "meeting-outline" | "bant"));
+            cx.notify();
+            [
+                (
+                    "meeting-outline",
+                    Key::TemplatesBuiltinOutline,
+                    Key::TemplatesBuiltinOutlineDescription,
+                ),
+                (
+                    "bant",
+                    Key::TemplatesBuiltinBant,
+                    Key::TemplatesBuiltinBantDescription,
+                ),
+            ]
+            .map(|(id, name, description)| {
+                (
+                    list.iter().position(|t| t.id == id).unwrap(),
+                    name,
+                    description,
+                )
+            })
         });
-        assert_eq!(descriptions.len(), 2);
-
         kit::use_text_size(visual, ReadingSize::Largest);
-        visual.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            let texts = gpui::base::test_support::texts(window);
-            for (index, name, description) in &descriptions {
-                let id = format!("template-{index}-description");
-                assert_eq!(tree.read(tree.find(&id)), ("Label", description.as_str()));
-                let text = texts
-                    .iter()
-                    .find(|text| text.text() == description)
-                    .expect("the full description is drawn");
-                assert!(
-                    text.visible() && text.bounds().size.height > window.rem_size(),
-                    "{text:?} in a {:?} viewport",
-                    window.viewport_size()
-                );
-                assert_eq!(
-                    tree.read(tree.find(&format!("template-duplicate-{index}"))),
-                    ("Button", format!("Duplicate {name}").as_str())
-                );
-            }
-        });
+        for locale in Locale::ALL {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let texts = gpui::base::test_support::texts(window);
+                for (index, name, description) in rows {
+                    let name = i18n::t_in(locale, name);
+                    let description = i18n::t_in(locale, description);
+                    let id = format!("template-{index}-description");
+                    assert_eq!(tree.read(tree.find(&id)), ("Label", description));
+                    let text = texts
+                        .iter()
+                        .find(|text| text.text() == description)
+                        .expect("the full description is drawn");
+                    assert!(
+                        text.visible() && text.bounds().size.height > window.rem_size(),
+                        "{locale:?} {id} {:?} visible={}",
+                        text.bounds(),
+                        text.visible()
+                    );
+                    assert_eq!(
+                        tree.read(tree.find(&format!("template-duplicate-{index}"))),
+                        (
+                            "Button",
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsTemplatesDuplicateA11y,
+                                &[("name", name)]
+                            )
+                            .as_str()
+                        )
+                    );
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -2281,16 +2456,31 @@ mod tests {
         );
 
         let done = named(cx, &|t| {
-            t.notice = Some(("Synthetic retro runs only on request.".into(), false))
+            t.notice = Some((
+                Feedback::Named(
+                    Key::SettingsTemplatesAutoDisabledNotice,
+                    TemplateName::Literal("Synthetic retro".into()),
+                    None,
+                ),
+                false,
+            ))
         });
         assert_eq!(
             node(&done, "templates-settings-notice"),
             (Role::Status, "Synthetic retro runs only on request.")
         );
-        let failed = named(cx, &|t| t.notice = Some(("synthetic failure".into(), true)));
+        let failed = named(cx, &|t| {
+            t.notice = Some((
+                Feedback::Label(Key::SettingsTemplatesChangedElsewhereShort),
+                true,
+            ))
+        });
         assert_eq!(
             node(&failed, "templates-settings-notice"),
-            (Role::Alert, "synthetic failure")
+            (
+                Role::Alert,
+                i18n::t_in(Locale::EnUs, Key::SettingsTemplatesChangedElsewhereShort)
+            )
         );
 
         window
@@ -2304,7 +2494,8 @@ mod tests {
         assert_eq!(node(&editing, "template-name-label"), (Role::Label, "Name"));
         assert_eq!(node(&editing, "template-editor-note").0, Role::Label);
         let refused = named(cx, &|t| {
-            t.editor.as_mut().unwrap().error = Some("Give the template a name.".into())
+            t.editor.as_mut().unwrap().error =
+                Some(Feedback::Label(Key::SettingsTemplatesErrNameEmpty))
         });
         assert_eq!(
             node(&refused, "template-editor-error"),
@@ -2511,9 +2702,10 @@ mod tests {
             .update(cx, |t, _, cx| {
                 assert_eq!(t.editing(), Some(None), "the newer editor stays open");
                 assert_eq!(editor_body(t, cx), "A newer synthetic draft.");
-                assert!(t.editor_error().is_none() && t.editor_conflict().is_none());
-                let (text, error) = t.notice().unwrap();
-                assert!(!error && text.starts_with("Saved "), "{text}");
+                let editor = t.editor.as_ref().unwrap();
+                assert!(editor.error.is_none() && editor.conflict.is_none());
+                let (message, error) = t.notice.as_ref().unwrap();
+                assert!(!error && message.text_in(Locale::EnUs).starts_with("Saved "));
             })
             .unwrap();
     }
@@ -2563,9 +2755,10 @@ mod tests {
                     "the draft stays"
                 );
                 assert_eq!(editor_body(t, cx), "Second synthetic draft.");
-                assert!(t.editor_error().is_none() && t.editor_conflict().is_none());
-                let (text, error) = t.notice().unwrap();
-                assert!(!error && text.starts_with("Saved "), "{text}");
+                let editor = t.editor.as_ref().unwrap();
+                assert!(editor.error.is_none() && editor.conflict.is_none());
+                let (message, error) = t.notice.as_ref().unwrap();
+                assert!(!error && message.text_in(Locale::EnUs).starts_with("Saved "));
                 t.save(cx);
             })
             .unwrap();

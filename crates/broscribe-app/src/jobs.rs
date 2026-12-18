@@ -1492,7 +1492,7 @@ fn identity_cause(locale: Locale, code: &str) -> Option<Key> {
 const LIBRARY_SOURCE_REFUSED: &str = "it is inside the library folder, in a folder the \
      library manages; move it out of the library folder before importing it";
 
-fn known_refusal(message: &str) -> Option<Key> {
+pub(crate) fn known_refusal(message: &str) -> Option<Key> {
     use broscribe_core::publication;
     let message = message.trim();
     let message = message

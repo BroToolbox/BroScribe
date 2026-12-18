@@ -16955,12 +16955,13 @@ impl TranscriptView {\n\
     fn glossary_protocol_literal(path: &str, words: &str) -> bool {
         // Match the CLI's earlier terminology on input only. Display text
         // comes from the current glossary in the locale catalogues.
-        if (path == "views/activity/cleanup.rs"
-            && matches!(
-                words,
-                "needs readable voiceprints to plan a speaker recheck"
-                    | "need readable voiceprints to plan a speaker recheck"
-            ))
+        if (path == "views/settings/providers.rs" && words == "vendor")
+            || (path == "views/activity/cleanup.rs"
+                && matches!(
+                    words,
+                    "needs readable voiceprints to plan a speaker recheck"
+                        | "need readable voiceprints to plan a speaker recheck"
+                ))
             || (path == "views/settings/uninstall.rs"
                 && words
                     == "The helper folder {path} is missing. Applying this plan clears the obsolete reference.")

@@ -7916,7 +7916,7 @@ mod tests {
         providers.read_with(cx, |p, _| {
             assert_eq!(
                 p.result(AGENT, crate::views::providers::ProviderControl::Consent),
-                Some(&Ok("Enabled.".to_owned()))
+                Some(Ok("Enabled.".to_owned()))
             );
         });
         // Still the same assistant, step, input and route.

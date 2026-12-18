@@ -1134,51 +1134,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "SettingsView::save_summary_instructions",
         ],
     ),
-    LocalizedScope::Items(
-        "views/settings/providers.rs",
-        &[
-            "ProvidersView::render",
-            "ProvidersView::render_default_summary_card",
-            "ProvidersView::provider_row",
-            "ProvidersView::show_terms",
-            "ProvidersView::ask_to_remove_key",
-            "ProvidersView::open_http_form",
-            "ProvidersView::save_http_form",
-            "ProvidersView::prefer",
-            "ProvidersView::accept_consent",
-            "ProvidersView::save_api_key",
-            "ProvidersView::set_default_model",
-            "ProvidersView::open_other_model",
-            "ProvidersView::submit_other_model",
-            "ProvidersView::control_line",
-            "ProviderOp::waiting",
-            "ProviderOp::failed",
-            "key_store_note",
-            "masked_key_input",
-            "set_key_command",
-            "Tested::failure",
-            "test_failure_cause",
-            "provider_summary",
-            "list_failure",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/settings/templates.rs",
-        &[
-            "TemplatesSettings::render",
-            "TemplatesSettings::render_editor",
-            "TemplatesSettings::open_editor",
-            "TemplatesSettings::mount_editor",
-            "TemplatesSettings::request_editor_close",
-            "TemplatesSettings::duplicate",
-            "TemplatesSettings::save",
-            "TemplatesSettings::run_write",
-            "TemplatesSettings::confirm_template_change",
-            "TemplatesSettings::remove_definition",
-            "TemplatesSettings::set_auto",
-            "save_failure_in",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/settings/providers.rs"),
+    LocalizedScope::WholeFile("views/settings/templates.rs"),
     LocalizedScope::Items(
         "views/about.rs",
         &[
@@ -1202,7 +1159,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "title",
         ],
     ),
-    LocalizedScope::Items("views/template_catalog.rs", &["list_failure_in"]),
+    LocalizedScope::WholeFile("views/template_catalog.rs"),
     LocalizedScope::Items(
         "views/meeting/templates.rs",
         &[
@@ -2089,6 +2046,34 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             switch_with_words("agents-mcp-state", "Hardcoded switch", enabled, control, cx);
         }
     "#;
+    let providers = "views/settings/providers.rs";
+    let provider_controls = r#"
+        fn providers() {
+            args(["providers", "enable", id, "--accept"]);
+            let refusal = raw.strip_prefix("invalid input: ");
+            kit::confirm_line("provider-terms-text", "Hardcoded terms");
+        }
+    "#;
+    let templates = "views/settings/templates.rs";
+    let template_controls = r#"
+        fn templates() {
+            args(["templates", "edit", id, "--stdin"]);
+            Button::new("template-save").label("Hardcoded save");
+        }
+    "#;
+    for (path, label) in [(providers, "test"), (templates, "delete")] {
+        let snippet = format!(r#"fn ui() {{ Button::new("id").label("{label}"); }}"#);
+        let leaks = check_localized_scopes(
+            &[(path.into(), snippet)],
+            &[LocalizedScope::WholeFile(path)],
+        );
+        assert!(
+            leaks
+                .iter()
+                .any(|finding| finding.ends_with(&format!(r#""{label}""#))),
+            "{leaks:?}"
+        );
+    }
     let findings = check_localized_scopes(
         &[
             (maintenance.into(), maintenance_controls.into()),
@@ -2097,6 +2082,8 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             (models.into(), model_controls.into()),
             (naming.into(), naming_controls.into()),
             (agents.into(), agent_controls.into()),
+            (providers.into(), provider_controls.into()),
+            (templates.into(), template_controls.into()),
             (panel.into(), recording.into()),
             (setup.into(), voice.into()),
             (path.into(), source.into()),
@@ -2112,10 +2099,12 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             LocalizedScope::WholeFile(models),
             LocalizedScope::WholeFile(naming),
             LocalizedScope::WholeFile(agents),
+            LocalizedScope::WholeFile(providers),
+            LocalizedScope::WholeFile(templates),
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 30, "{findings:?}");
+    assert_eq!(findings.len(), 32, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2282,9 +2271,14 @@ impl<'a> HardcodedUiVisitor<'a> {
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
-            "views/settings/agents.rs" | "views/settings/integrations.rs" => {
-                settings_protocol_literal(self.path, value, kind)
-            }
+            "views/template_catalog.rs" => matches!(
+                value,
+                "meeting-notes" | "meeting-outline" | "follow-up-email" | "meddic" | "bant"
+            ),
+            "views/settings/agents.rs"
+            | "views/settings/integrations.rs"
+            | "views/settings/providers.rs"
+            | "views/settings/templates.rs" => settings_protocol_literal(self.path, value, kind),
             "views/settings/mod.rs" => {
                 control_id(value, "retention-confirm-")
                     || matches!(
@@ -2824,10 +2818,26 @@ fn update_protocol_literal(value: &str) -> bool {
             | "cancelled" | "handed_off" | "not_running" | "recording_active")
 }
 
-// Machine values in the two Settings views that also appear in Setup. Keep this
-// list exact: a label in the same expression still goes through the copy gate.
+// Match only the wire values and control IDs in each Settings view.
+// A label in the same expression still goes through the copy gate.
 #[rustfmt::skip]
 fn settings_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
+    if path == "views/settings/providers.rs" {
+        return matches!(value, "agy-cli" | "gemini-cli" | " broscribe:default" | " broscribe:other"
+            | "llm" | "text_embedding" | "none" | "providers" | "list" | "prefer" | "models"
+            | "configure" | "enable" | "disable" | "test" | "set-key" | "delete-key" | "set-model"
+            | "--model" | "--default" | "--base-url" | "--expect-origin" | "--accept"
+            | "openai-compatible-http" | "local" | "cloud" | "cli"
+            | "model" | "message" | "detail" | "inference" | "inference error: " | " returned "
+            | "an unusable reply (" | "a vector of 0 values" | "internal" | "invalid_input" | "invalid input: "
+            | "consent_required" | "consent required: " | "the provider server changed; review its consent again")
+            || (kind == "hardcoded format template" && matches!(value, "provider-consent-result- " | "provider-key-result- " | "provider-result- "));
+    }
+    if path == "views/settings/templates.rs" {
+        return matches!(value, "id" | "name" | "description" | "body" | "template_changed" | "already_exists"
+            | "templates" | "edit" | "new" | "--stdin" | "auto" | "add" | "remove" | "--expect" | "template" | "reset" | "delete")
+            || (kind == "hardcoded format template" && matches!(value," -copy" | " -copy- "));
+    }
     let agents = path == "views/settings/agents.rs";
     if kind == "hardcoded string in macro `json`!" {
         return if agents {
@@ -3223,6 +3233,25 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
+        // A protocol verb in a visible button label is still UI copy.
+        if matches!(
+            self.path,
+            "views/settings/providers.rs" | "views/settings/templates.rs"
+        ) && matches!(
+            method.as_str(),
+            "label" | "accessibility_label" | "aria_label" | "placeholder"
+        ) && let Some(Expr::Lit(syn::ExprLit {
+            lit: Lit::Str(text),
+            ..
+        })) = call.args.first()
+            && settings_protocol_literal(self.path, &text.value(), "hardcoded UI string")
+        {
+            self.flag_literal(
+                text.span().start().line,
+                &text.value(),
+                "hardcoded UI string",
+            );
+        }
         // Review's private helpers take an element ID first. The second
         // argument of identity_play is the playback key, never its caption.
         let review = self.path.starts_with("views/review/");

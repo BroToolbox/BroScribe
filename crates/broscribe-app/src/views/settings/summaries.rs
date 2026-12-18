@@ -190,14 +190,21 @@ impl SettingsView {
                         muted("summary-instructions-count", count_text, cx)
                     }),
             )
-            .when_some(self.instructions_notice.clone(), |el, (text, error)| {
+            .when_some(self.instructions_notice.as_ref(), |el, outcome| {
+                let (kind, text) = match outcome {
+                    Ok(key) => (StatusKind::Done, i18n::t_in(locale, *key).to_owned()),
+                    Err(error) => (
+                        StatusKind::Failed,
+                        crate::jobs::failure_text(
+                            i18n::t_in(locale, Key::SettingsSummariesInstructionsSaveFailed),
+                            &error.user_text_in(locale),
+                            i18n::t_in(locale, Key::SettingsSummariesInstructionsTextKept),
+                        ),
+                    ),
+                };
                 el.child(kit::status_line(
                     "settings-summary-instructions-notice",
-                    if error {
-                        StatusKind::Failed
-                    } else {
-                        StatusKind::Done
-                    },
+                    kind,
                     text,
                     cx,
                 ))
@@ -260,6 +267,8 @@ mod tests {
                 this.set_page(SettingsPage::SummariesAndAi, window, cx);
             });
         });
+        crate::ui::kit::resize(visual, 880., 720.);
+        crate::ui::kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
             visual.update(|window, cx| {
                 i18n::apply_locale(locale, cx);
@@ -270,13 +279,7 @@ mod tests {
                 let expected_placeholder =
                     i18n::t_in(locale, Key::SettingsSummariesInstructionsPlaceholder);
                 window.draw(cx).clear(cx);
-                let snapshots = gpui::base::test_support::snapshots(window);
-                assert!(
-                    snapshots
-                        .iter()
-                        .any(|n| n.placeholder() == Some(expected_placeholder)),
-                    "expected live-updated summary instructions placeholder {expected_placeholder:?}"
-                );
+                super::super::tests::assert_hint_fits(window, expected_placeholder);
             });
         }
         visual.update(|window, cx| {
@@ -286,6 +289,15 @@ mod tests {
             });
         });
         visual.run_until_parked();
+
+        visual.update(|_, cx| {
+            view.update(cx, |this, _| {
+                this.instructions_notice = Some(Err(crate::jobs::CliError::new(
+                    "spawn",
+                    "/synthetic/private",
+                )));
+            })
+        });
 
         for (locale, expected_count, expected_bulk, expected_dialog) in [
             (
@@ -319,6 +331,15 @@ mod tests {
                         .any(|n| n.role == "Button" && n.name == expected_bulk),
                     "expected localized bulk button {expected_bulk:?}"
                 );
+                let notice = tree
+                    .read(tree.find("settings-summary-instructions-notice"))
+                    .1;
+                assert!(notice.starts_with(i18n::t_in(
+                    locale,
+                    Key::SettingsSummariesInstructionsSaveFailed
+                )));
+                assert!(notice.contains(i18n::t_in(locale, Key::FeedbackCauseToolFailed)));
+                assert!(!notice.contains("/synthetic"));
                 view.update(cx, |this, cx| {
                     assert!(!this.should_close(
                         window,
@@ -330,6 +351,19 @@ mod tests {
                 assert_eq!(
                     dialog_tree.read(dialog_tree.find("summary-instructions-save-title")),
                     ("Heading", expected_dialog)
+                );
+                i18n::apply_locale(Locale::EnUs, cx);
+                window.refresh();
+                let dialog_tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    dialog_tree
+                        .read(dialog_tree.find("summary-instructions-save-title"))
+                        .1,
+                    i18n::t_in(Locale::EnUs, Key::SettingsSummariesDraftDialogTitle)
+                );
+                assert_eq!(
+                    view.read(cx).summary_instructions.read(cx).value().as_ref(),
+                    "Éco"
                 );
             });
             visual.simulate_keystrokes("escape");

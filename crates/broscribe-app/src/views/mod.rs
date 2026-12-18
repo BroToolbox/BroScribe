@@ -284,7 +284,8 @@ mod error_copy_tests {
             format!("Couldn't export. {STOPPED} Choose another folder and try again.")
         );
         // "Failed: {e}" (template save; SET-64 adds "Your text is kept.")
-        let template = super::templates::save_failure(
+        let template = super::templates::save_failure_in(
+            crate::i18n::Locale::EnUs,
             "Meeting notes",
             &CliError::new("spawn", "/synthetic/broscribe: not found").user_text(),
             true,
