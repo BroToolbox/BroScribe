@@ -1,6 +1,6 @@
 //! The meeting's AI results and the speaker recap that is available before generation.
 
-use super::templates::{ResultBlock, markdown_blocks, result_document};
+use super::templates::{ParsedResult, result_document};
 use super::*;
 use crate::ui::format::{due_in, integer_in};
 use crate::ui::kit::{Checkbox, DateField};
@@ -47,7 +47,7 @@ struct ActionEditor {
 
 #[derive(Default)]
 pub(super) struct Overview {
-    summary: Option<(String, Vec<ResultBlock>)>,
+    summary: Option<ParsedResult>,
     sort: Option<(SortColumn, bool)>,
     action_editor: Option<ActionEditor>,
     /// The options button the last action editor opened from, by action:
@@ -61,16 +61,18 @@ impl Overview {
             self.summary = None;
             return;
         };
-        let source = ResultNames {
+        let names = ResultNames {
             locale,
             meeting: &data.meeting,
             people: &data.people,
             line_people: &result.line_people,
-        }
-        .text(&result.summary);
-        if !self.summary.as_ref().is_some_and(|(old, _)| old == &source) {
-            let blocks = markdown_blocks(&source);
-            self.summary = Some((source, blocks));
+        };
+        if !self
+            .summary
+            .as_ref()
+            .is_some_and(|old| old.matches(&result.summary, &names))
+        {
+            self.summary = Some(ParsedResult::new(&result.summary, &names));
         }
     }
 
@@ -105,7 +107,8 @@ impl MeetingView {
         let mut summary = kit::stack().w_full().when(generation_below, |summary| {
             summary.child(self.generate.clone())
         });
-        if let Some((_, blocks)) = &self.overview.summary {
+        if let Some(parsed) = &self.overview.summary {
+            let blocks = &parsed.blocks;
             let mut document = kit::stack()
                 .id("summary-reading")
                 .debug_selector(|| "summary-reading".into())

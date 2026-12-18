@@ -13,7 +13,7 @@ use broscribe_core::MeetingId;
 use broscribe_core::export::ExportFormat;
 use broscribe_core::ops;
 use broscribe_core::queue::JobState;
-use broscribe_core::render::{PeopleLookup, template_result_md};
+use broscribe_core::render::{NameStyle, PeopleLookup, map_placeholders, template_result_md};
 use broscribe_core::schema::{Meeting, TemplateResult};
 use broscribe_core::templates::Template;
 use broscribe_platform::system::check_web_url;
@@ -50,7 +50,7 @@ use crate::views::template_catalog::{
     display_description_in, display_name_in, list_failure_in, list_templates,
 };
 
-use super::credit_text;
+use super::{ResultNames, credit_text};
 
 /// One row of the Templates tab.
 #[derive(Clone, Debug, PartialEq)]
@@ -147,10 +147,8 @@ pub struct TemplatesTab {
     /// The Templates tab is shown.
     visible: bool,
     embedded: bool,
-    /// Each open result's blocks, with the Markdown (names substituted) they
-    /// were parsed from: a frame parses again only a result whose Markdown
-    /// changed, never one redrawn for something else (playback ticks).
-    parsed: HashMap<String, (String, Rc<Vec<ResultBlock>>)>,
+    /// Reuse open result blocks across redraws, including playback ticks.
+    parsed: HashMap<String, ParsedResult>,
     scroll: ScrollHandle,
 }
 
@@ -416,7 +414,7 @@ impl TemplatesTab {
             .update(cx, |_, cx| cx.emit(AppEvent::OpenSummarySettings(section)));
     }
 
-    /// The result as shown and copied: Markdown with names substituted.
+    /// The clipboard uses the same Markdown as export, regardless of app language.
     pub fn result_markdown(&self, id: &str) -> Option<String> {
         let (meeting, people) = self.meeting.as_ref()?;
         let result = meeting
@@ -471,24 +469,35 @@ impl TemplatesTab {
     /// The blocks of each open result as parsed from its current Markdown,
     /// parsing only those whose Markdown changed; closed results are
     /// forgotten.
-    fn refresh_parsed(&mut self, rows: &[TemplateRow]) {
-        let open: Vec<String> = rows
+    fn refresh_parsed(&mut self, rows: &[TemplateRow], locale: Locale) {
+        let Some((meeting, people)) = &self.meeting else {
+            return;
+        };
+        let open: Vec<_> = rows
             .iter()
-            .filter(|row| row.result.is_some() && self.is_open(&row.id))
-            .map(|row| row.id.clone())
+            .filter_map(|row| row.result.as_ref())
+            .filter(|result| self.is_open(&result.template_id))
             .collect();
-        self.parsed.retain(|id, _| open.contains(id));
-        for id in open {
-            let source = self.result_markdown(&id).unwrap_or_default();
-            if self
+        self.parsed
+            .retain(|id, _| open.iter().any(|result| &result.template_id == id));
+        for result in open {
+            let names = ResultNames {
+                locale,
+                meeting,
+                people,
+                line_people: &result.line_people,
+            };
+            let source = result.markdown.trim();
+            if !self
                 .parsed
-                .get(&id)
-                .is_some_and(|(parsed, _)| *parsed == source)
+                .get(&result.template_id)
+                .is_some_and(|old| old.matches(source, &names))
             {
-                continue;
+                self.parsed.insert(
+                    result.template_id.clone(),
+                    ParsedResult::new(source, &names),
+                );
             }
-            let blocks = Rc::new(markdown_blocks(&source));
-            self.parsed.insert(id, (source, blocks));
         }
     }
 
@@ -817,7 +826,7 @@ impl TemplatesTab {
         let blocks = self
             .parsed
             .get(&row.id)
-            .map(|(_, blocks)| blocks.clone())
+            .map(|parsed| parsed.blocks.clone())
             .unwrap_or_default();
         let tab = cx.entity().downgrade();
         let open: OpenLink = Rc::new(move |url, _, cx| {
@@ -1062,14 +1071,70 @@ type Definitions = HashMap<String, String>;
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`markdown_blocks`] parsed on this thread.
+    /// How many times [`parse_blocks`] parsed on this thread.
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many times [`markdown_blocks`] has parsed on this thread.
+/// How many times [`parse_blocks`] has parsed on this thread.
 #[cfg(test)]
 pub(crate) fn parse_count() -> usize {
     PARSES.with(std::cell::Cell::get)
+}
+
+/// Parse generated Markdown before resolving references. Names are literal
+/// in prose and code alike, and never become part of a link destination.
+/// Cache only the labels used by this result so unrelated edits cost no parse.
+pub(super) struct ParsedResult {
+    source: String,
+    labels: HashMap<String, String>,
+    pub(super) blocks: Rc<Vec<ResultBlock>>,
+}
+
+impl ParsedResult {
+    pub(super) fn matches(&self, source: &str, names: &ResultNames<'_>) -> bool {
+        self.source == source
+            && self
+                .labels
+                .iter()
+                .all(|(key, shown)| names.reference(key).as_ref() == Some(shown))
+    }
+
+    pub(super) fn new(source: &str, names: &ResultNames<'_>) -> Self {
+        let mut labels = HashMap::new();
+        let blocks = parse_blocks(source, |key| {
+            let name = names.reference(key)?;
+            let shown = NameStyle::Plain.apply(&name);
+            labels.insert(key.to_owned(), name);
+            Some(shown)
+        });
+        Self {
+            source: source.to_owned(),
+            labels,
+            blocks: Rc::new(blocks),
+        }
+    }
+}
+
+fn replace_references(node: &mut mdast::Node, resolve: &mut impl FnMut(&str) -> Option<String>) {
+    use mdast::Node;
+    let text = match node {
+        Node::Text(text) => &mut text.value,
+        Node::InlineCode(code) => &mut code.value,
+        Node::Code(code) => &mut code.value,
+        Node::Image(image) => &mut image.alt,
+        Node::ImageReference(image) => &mut image.alt,
+        _ => {
+            if let Some(children) = node.children_mut() {
+                for child in children {
+                    replace_references(child, resolve);
+                }
+            }
+            return;
+        }
+    };
+    if text.contains("{{") {
+        *text = map_placeholders(text, resolve);
+    }
 }
 
 /// A template result's Markdown as the blocks [`TemplatesTab`] draws, one
@@ -1084,11 +1149,14 @@ pub(crate) fn parse_count() -> usize {
 /// block tree `TextView` draws) was not used: it always parses math, drops
 /// inline tags it does not know and leaves reference links without their
 /// address (docs/ux-catalog/7-questions.md D32).
-pub fn markdown_blocks(source: &str) -> Vec<ResultBlock> {
+fn parse_blocks(source: &str, mut resolve: impl FnMut(&str) -> Option<String>) -> Vec<ResultBlock> {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
     match markdown::to_mdast(source, &markdown::ParseOptions::gfm()) {
-        Ok(root) => {
+        Ok(mut root) => {
+            if source.contains("{{") {
+                replace_references(&mut root, &mut resolve);
+            }
             let mut definitions = Definitions::new();
             collect_definitions(&root, &mut definitions);
             let mut blocks = Vec::new();
@@ -1947,7 +2015,7 @@ impl Render for TemplatesTab {
         };
         let rows = self.rows(cx);
         self.mount_rows(&rows, window, cx);
-        self.refresh_parsed(&rows);
+        self.refresh_parsed(&rows, i18n::locale(cx));
         for (ix, row) in rows.iter().enumerate() {
             if let Some(panel) = self
                 .panels
@@ -1975,6 +2043,10 @@ mod tests {
     use crate::views::template_catalog::test_support::{fake_cli, log};
     use broscribe_core::{Error, Library, templates};
     use std::sync::Arc;
+
+    fn markdown_blocks(source: &str) -> Vec<ResultBlock> {
+        parse_blocks(source, |_| None)
+    }
 
     fn result(id: &str, name: &str, markdown: &str) -> TemplateResult {
         serde_json::from_value(json!({
@@ -3442,6 +3514,8 @@ mod tests {
 
     #[gpui::test]
     fn tab_lists_definitions_and_results_of_deleted_templates(cx: &mut TestAppContext) {
+        use broscribe_core::{PersonId, schema::Person};
+
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
@@ -3522,17 +3596,34 @@ mod tests {
         let mut meeting = lib.load_meeting(&s.meeting).unwrap();
         let mut current = meeting.template_result("synthetic-gone").unwrap().clone();
         current.created_at += chrono::Duration::seconds(1);
+        let literal = Person::new(PersonId::random(), "**Alex**");
+        current.line_people.insert("P1".into(), literal.id.clone());
+        current.markdown = "{{P1}} · {{P2}} · {{S27}} · Voice 27 · `{{P1}}`".into();
         meeting.publish_template_result(current);
         window
             .update(cx, |tab, _, cx| {
-                tab.set_meeting(meeting, PeopleLookup::default(), cx)
+                tab.set_meeting(meeting, PeopleLookup::new([literal]), cx)
             })
             .unwrap();
         cx.run_until_parked();
-        for (locale, expected) in [
-            (Locale::EnUs, "Restore previous result"),
-            (Locale::PtBr, "Restaurar resultado anterior"),
-            (Locale::FrFr, "Restaurer le résultat précédent"),
+        // The open result keeps its own attribution and literal Markdown names.
+        // Only generated labels change language. Copy still uses the export form.
+        for (locale, expected, labels) in [
+            (
+                Locale::EnUs,
+                "Restore previous result",
+                "Unknown · Voice 27",
+            ),
+            (
+                Locale::PtBr,
+                "Restaurar resultado anterior",
+                "Desconhecido · Voz 27",
+            ),
+            (
+                Locale::FrFr,
+                "Restaurer le résultat précédent",
+                "Inconnu · Voix 27",
+            ),
         ] {
             cx.update(|cx| i18n::apply_locale(locale, cx));
             cx.run_until_parked();
@@ -3540,9 +3631,20 @@ mod tests {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 let restore = tree.find("generate-template-synthetic-gone-restore");
                 assert_eq!(tree.read(restore).1, expected);
+                assert_eq!(
+                    tree.read(tree.find("template-p-6-0")).1,
+                    format!("**Alex** · {labels} · Voice 27 · **Alex**")
+                );
             })
             .unwrap();
         }
+        window
+            .update(cx, |tab, _, cx| tab.copy("synthetic-gone", cx))
+            .unwrap();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(r"\*\*Alex\*\* · Unknown · Voice 27 · Voice 27 · `\*\*Alex\*\*`")
+        );
     }
 
     #[gpui::test]
@@ -3850,11 +3952,11 @@ mod tests {
         let tree = visual.update(a11y_tree::draw_and_read);
         let (role, destination) = tree.read(tree.find("generate-destination"));
         assert_eq!(role, "Label");
-        assert!(destination.contains(
-            "Sends the transcript text, your notes and instructions to Synthetic Agent."
-        ));
-        assert!(
-            destination.ends_with("Speaker names, audio and voice data stay on this computer.")
+        assert_eq!(
+            destination,
+            "The location of Synthetic Agent is unknown. It receives the transcript, timestamped \
+             notes, bookmarks, template text and applicable instructions. Speaker labels use \
+             numbers instead of names. Audio and voice data stay on this computer."
         );
         stale_only_once(&mut visual);
         assert_eq!(
@@ -3901,7 +4003,7 @@ mod tests {
             });
         });
         draw(&mut visual);
-        count(&mut visual, "Status", "3600 of 4,000 characters");
+        count(&mut visual, "Status", "3,600 of 4,000 characters");
         visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.instructions_input().update(cx, |input, cx| {

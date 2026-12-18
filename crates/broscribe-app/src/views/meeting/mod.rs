@@ -740,16 +740,18 @@ impl ResultNames<'_> {
         }
     }
 
+    fn reference(&self, inner: &str) -> Option<String> {
+        if let Ok(id) = SpeakerId::parse(inner) {
+            Some(self.speaker(id))
+        } else if is_line_label(inner) {
+            Some(self.person(self.line_people.get(inner)))
+        } else {
+            Some(self.person(Some(&PersonId::parse(inner).ok()?)))
+        }
+    }
+
     fn text(&self, text: &str) -> String {
-        map_placeholders(text, |inner| {
-            if let Ok(id) = SpeakerId::parse(inner) {
-                Some(self.speaker(id))
-            } else if is_line_label(inner) {
-                Some(self.person(self.line_people.get(inner)))
-            } else {
-                Some(self.person(Some(&PersonId::parse(inner).ok()?)))
-            }
-        })
+        map_placeholders(text, |inner| self.reference(inner))
     }
 
     fn who(&self, speaker: Option<SpeakerId>, name: Option<&str>) -> Option<String> {

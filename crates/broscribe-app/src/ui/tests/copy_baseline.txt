@@ -35,7 +35,6 @@ views/activity/actions.rs	7	80ff3fc51b28e3bd
 views/activity/model.rs	37	fb55775055df7a6c
 views/delete_meeting.rs	7	3cc1c9a27a47da70
 views/export.rs	2	01ac64be84e841db
-views/generate.rs	69	d703fa6e00e4d07a
 views/import_sheet.rs	41	a8c85896b7b9d942
 views/import_sheet/transcript.rs	16	4424096df2cc2105
 views/library/mod.rs	10	fe1335b599195a6f
@@ -45,7 +44,6 @@ views/meeting/history.rs	1	e3b65dcccae8caa9
 views/meeting/mod.rs	13	13294521239d3b1a
 views/meeting/saved_transcript.rs	11	8e0df95095966dcb
 views/meeting/speakers.rs	3	9f311522a31b0ec4
-views/meeting/templates.rs	11	d4e7ce70addb55bb
 views/mod.rs	1	77c6c1e2a3ba9de7
 views/people/editor.rs	6	a9525f0b57c31e6e
 views/people/mod.rs	14	7c11123f2723c049
