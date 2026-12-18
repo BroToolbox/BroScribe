@@ -697,6 +697,8 @@ struct FilterChoices {
     apps: Vec<String>,
     app_names: BTreeMap<String, String>,
     people: Vec<OptionItem>,
+    // Index into this snapshot only. A saved name such as "Me" stays literal.
+    unnamed_self: Option<usize>,
     tags: Vec<(String, u32)>,
 }
 
@@ -713,8 +715,11 @@ impl FilterChoices {
             }
             Err(e) => return Err(e),
         };
-        let people = index
-            .list_people()?
+        let people = index.list_people()?;
+        let unnamed_self = people
+            .iter()
+            .position(|p| p.is_self && p.name.trim().is_empty());
+        let people = people
             .into_iter()
             .map(|person| {
                 OptionItem::new(person.id.to_string(), person.name)
@@ -726,8 +731,15 @@ impl FilterChoices {
             apps: index.meeting_apps()?,
             app_names,
             people,
+            unnamed_self,
             tags: index.meeting_tags()?,
         })
+    }
+
+    fn relabel_self(&mut self, locale: Locale) {
+        if let Some(index) = self.unnamed_self {
+            self.people[index].label = i18n::t_in(locale, Key::PeopleListMe).into();
+        }
     }
 
     fn tag_options(&self, locale: Locale) -> Vec<OptionItem> {
@@ -926,8 +938,9 @@ impl LibraryView {
         let activity = state.read(cx).activity().clone();
         let mut subscriptions = vec![
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                let locale = i18n::locale(cx);
+                this.choices.relabel_self(locale);
                 this.date_picker.update(cx, |picker, cx| {
-                    let locale = i18n::locale(cx);
                     picker.relabel_range(
                         i18n::t_in(locale, Key::LibraryFilterRange),
                         i18n::t_in(locale, Key::LibraryFilterDates),
@@ -1697,7 +1710,8 @@ impl LibraryView {
                     return;
                 }
                 match result {
-                    Ok(choices) => {
+                    Ok(mut choices) => {
+                        choices.relabel_self(i18n::locale(cx));
                         if this.choices != choices {
                             this.choices = choices;
                             cx.notify();
@@ -2142,10 +2156,7 @@ impl LibraryView {
         self.index_repair = Some(IndexRepair::Pending);
         cx.notify();
         let task = self.state.read(cx).run_cli(
-            ["library", "repair", "--only", "index", "--yes"]
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            crate::views::settings::args(["library", "repair", "--only", "index", "--yes"]),
             ChildKind::Command,
             cx,
         );
@@ -2316,6 +2327,9 @@ mod tests {
         let (_dir, lib, state, window, view, ids) = setup_library_test(cx, &["Synthetic sync"]);
         let id = &ids[0];
         let person_id = broscribe_core::PersonId::random();
+        let mut me = broscribe_core::schema::Person::new(broscribe_core::PersonId::random(), "");
+        me.is_self = true;
+        me.aliases.push("Orbit".into());
         let mut meeting = lib.load_meeting(id).unwrap();
         meeting.app = Some("teams".into());
         meeting.tags = vec!["synthetic".into()];
@@ -2331,6 +2345,8 @@ mod tests {
             let mut person = broscribe_core::schema::Person::new(person_id.clone(), "Évora Sample");
             person.aliases.push("Tavi".into());
             person.emails.push("tavi@example.invalid".into());
+            tx.save_person(&me)?;
+            index.upsert_person(tx, &me)?;
             tx.save_person(&person)?;
             index.upsert_person(tx, &person)?;
             tx.save_meeting(&meeting)?;
@@ -2343,11 +2359,24 @@ mod tests {
             .update(cx, |view, _, cx| {
                 let index = Index::open_readonly(lib.root()).unwrap();
                 let people: Vec<PersonSummary> = index.list_people().unwrap();
-                assert_eq!(people[0].id, person_id);
+                assert!(people.iter().any(|entry| entry.id == person_id));
                 assert_eq!(index.meeting_tags().unwrap(), [("synthetic".into(), 1)]);
                 assert_eq!(view.choices.app_name("teams"), "Microsoft Teams");
                 assert_eq!(view.choices.app_name("quartz"), "Quartz");
-                let person = &view.choices.people[0];
+                let person = view
+                    .choices
+                    .people
+                    .iter()
+                    .find(|p| p.value == person_id.as_str())
+                    .unwrap();
+                let own = view
+                    .choices
+                    .people
+                    .iter()
+                    .find(|p| p.value == me.id.as_str())
+                    .unwrap();
+                assert!(own.matches("orbit"));
+                assert!(own.label.as_ref() == "Me", "unnamed profile needs a label");
                 assert!(person.matches("evora tavi"));
                 assert!(person.matches("example.invalid"));
                 assert_eq!(person.value, person_id.as_str());
@@ -2419,18 +2448,20 @@ mod tests {
         });
         visual.simulate_keystrokes("escape");
         let generation = state.read_with(&visual, |s, _| s.search().generation());
-        for (locale, person, date, tag) in [
+        for (locale, person, date, tag, myself) in [
             (
                 Locale::PtBr,
                 "Remover filtro Pessoa: Évora Sample",
                 "Data: Hoje",
                 "synthetic, 1 reunião",
+                "Eu",
             ),
             (
                 Locale::FrFr,
                 "Supprimer le filtre Personne : Évora Sample",
                 "Date : Aujourd’hui",
                 "synthetic, 1 réunion",
+                "Moi",
             ),
         ] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
@@ -2447,6 +2478,7 @@ mod tests {
                     view.read(cx).choices.tag_options(locale)[0].label.as_ref(),
                     tag
                 );
+                assert!(view.read(cx).choices.person_name(me.id.as_str()) == myself);
                 assert_eq!(state.read(cx).search().generation(), generation);
             });
         }
@@ -2560,16 +2592,11 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn largest_meetings_shows_the_first_complete_row_below_the_filters(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn largest_meetings_window<'a>(
+        state: &Entity<AppState>,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<LibraryView>, &'a mut gpui::VisualTestContext) {
         use broscribe_core::config::{Config, ReadingSize};
-        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
-        use gpui::component::Root;
-        use std::sync::Arc;
-
-        let (_dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic workshop"]);
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         std::fs::create_dir_all(&data_dir).unwrap();
         let (config, ()) = Config::update(&data_dir, |config| {
@@ -2578,29 +2605,29 @@ mod tests {
         })
         .unwrap();
         state.update(cx, |state, cx| state.set_config(config, cx));
-        crate::test_support::open_meetings(&state, cx);
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let main = cx.new(|cx| {
-                crate::ui::MainWindow::new(
-                    state.clone(),
-                    crate::views::setup::SetupDeps {
-                        mic: Arc::new(FakeMicCapture::new(16_000)),
-                        system: Arc::new(FakeSystemInfo::default()),
-                    },
-                    window,
-                    cx,
-                )
-            });
-            Root::new(main, window, cx)
+        crate::test_support::open_meetings(state, cx);
+        let (main, visual) = crate::ui::u56_tests::root_shell(state, cx);
+        // Keep the unrelated recorder-offline banner out of these measurements.
+        let library = visual.update(|_, cx| {
+            main.update(cx, |main, cx| {
+                main.mark_recorder_connected(cx);
+                main.library_view().clone()
+            })
         });
+        visual.run_until_parked();
+        assert_eq!(visual.update(|window, _| window.rem_size()), px(32.));
+        (library, visual)
+    }
+
+    #[gpui::test]
+    fn largest_meetings_shows_the_first_complete_row_below_the_filters(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic workshop"]);
+        let (library, visual) = largest_meetings_window(&state, cx);
         visual.simulate_resize(size(1440., 900.).map(px));
         visual.run_until_parked();
         visual.refresh().unwrap();
-        assert_eq!(
-            visual.update(|window, _| window.rem_size()),
-            Pixels::from(32.)
-        );
-
         let filters = visual.debug_bounds("library-open-filters").unwrap();
         let sort = visual.debug_bounds("library-sort-control").unwrap();
         let search = visual.debug_bounds("library-search-control").unwrap();
@@ -2612,6 +2639,43 @@ mod tests {
         assert!(search.top() < sort.bottom() && sort.top() < search.bottom());
         assert!(bar.bottom() <= viewport.top());
         assert!(viewport.top() <= row.top() && row.bottom() <= viewport.bottom());
+        visual.simulate_resize(size(880., 720.).map(px));
+        for source in [None, Some(Source::Import)] {
+            if source.is_some() {
+                visual.update(|_, cx| {
+                    library.update(cx, |view, cx| {
+                        view.filters.source = source;
+                        view.search_now(cx);
+                    })
+                });
+                visual.run_until_parked();
+            }
+            for locale in Locale::ALL {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    library.update(cx, |view, cx| view.focus_list(window, cx));
+                });
+                visual.run_until_parked();
+                visual.refresh().unwrap();
+                let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+                let filters = visual.debug_bounds("library-open-filters").unwrap();
+                let search = visual.debug_bounds("library-search-control").unwrap();
+                let sort = visual.debug_bounds("library-sort-control").unwrap();
+                let viewport = visual.debug_bounds("library-meetings-viewport").unwrap();
+                let row = visual.debug_bounds("library-meeting-1").unwrap();
+                assert!(
+                    toolbar.bottom() <= filters.top() && toolbar.bottom() <= search.top(),
+                    "Filters and search must clear the toolbar ({locale:?}, {source:?})"
+                );
+                assert!(
+                    filters.right() <= search.left(),
+                    "Filters and search must fit side by side ({locale:?})"
+                );
+                assert!(search.bottom() <= sort.top());
+                assert!(sort.bottom() <= viewport.top());
+                assert!(viewport.top() <= row.top() && row.bottom() <= viewport.bottom());
+            }
+        }
     }
 
     #[gpui::test]
@@ -3985,6 +4049,26 @@ mod tests {
             assert!(search.error().is_none());
             assert!(search.results().is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn missing_index_shows_rebuild_without_scrolling_at_largest(cx: &mut gpui::TestAppContext) {
+        let (_dir, lib, state, _, _, _) = setup_library_test(cx, &["Synthetic orbit"]);
+        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        state.update(cx, |state, cx| state.rerun_search(cx));
+        let (_, visual) = largest_meetings_window(&state, cx);
+        visual.simulate_resize(size(880., 720.).map(px));
+        for locale in Locale::ALL {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            let banners = visual.debug_bounds("app-banners").unwrap();
+            let button = visual.debug_bounds("library-index-repair").unwrap();
+            assert!(
+                banners.top() <= button.top() && button.bottom() <= banners.bottom(),
+                "Rebuild must fit in the banner ({locale:?})"
+            );
+        }
     }
 
     #[gpui::test]

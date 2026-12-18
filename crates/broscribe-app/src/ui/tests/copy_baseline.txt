@@ -37,9 +37,6 @@ views/delete_meeting.rs	7	3cc1c9a27a47da70
 views/export.rs	2	01ac64be84e841db
 views/import_sheet.rs	41	a8c85896b7b9d942
 views/import_sheet/transcript.rs	16	4424096df2cc2105
-views/library/mod.rs	10	fe1335b599195a6f
-views/library/pages.rs	7	30d63e82913816da
-views/library/render.rs	15	2d582a0bfb8d50db
 views/mod.rs	1	77c6c1e2a3ba9de7
 views/people/editor.rs	6	a9525f0b57c31e6e
 views/people/mod.rs	14	7c11123f2723c049
