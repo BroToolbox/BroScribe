@@ -1326,7 +1326,7 @@ pub fn disclosure<V: 'static>(
     disclosure_button(id, title.clone(), open, cx, toggle).label(title)
 }
 
-fn disclosure_button<V: 'static>(
+pub(crate) fn disclosure_button<V: 'static>(
     id: impl Into<ElementId>,
     name: SharedString,
     open: bool,

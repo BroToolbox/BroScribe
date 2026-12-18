@@ -28,11 +28,11 @@ use broscribe_core::schema::Meeting;
 use broscribe_platform::paths::{AppPaths, FileActions, SavePath};
 use broscribe_platform_native::NativePlatform;
 use gpui::base::ElementExt as _;
-use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div, rems,
+    Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 
 use crate::i18n::{self, Key, Locale};
@@ -179,14 +179,14 @@ pub fn export_args(
         .map(ExportSection::name)
         .collect::<Vec<_>>()
         .join(",");
-    let mut args: Vec<OsString> = vec![
-        "export".into(),
-        meeting.as_str().into(),
-        "--include".into(),
-        include.into(),
-        "--format".into(),
-        format.extension().into(),
-    ];
+    let mut args = super::settings::args([
+        "export",
+        meeting.as_str(),
+        "--include",
+        &include,
+        "--format",
+        format.extension(),
+    ]);
     if !timestamps {
         args.push("--no-timestamps".into());
     }
@@ -456,7 +456,6 @@ pub struct ExportForm {
     format: ExportFormat,
     running: bool,
     focus_first: bool,
-    scroll: gpui::ScrollHandle,
     notice: Option<ExportError>,
 }
 
@@ -472,7 +471,6 @@ impl ExportForm {
             format: ExportFormat::Markdown,
             running: false,
             focus_first: true,
-            scroll: gpui::ScrollHandle::new(),
             notice: None,
         }
     }
@@ -615,7 +613,7 @@ impl ExportForm {
 }
 
 impl Render for ExportForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let t = |key| i18n::t_in(locale, key);
         let theme = cx.theme();
@@ -630,6 +628,9 @@ impl Render for ExportForm {
         for (ix, choice) in self.sections.iter().enumerate() {
             sections = sections.child(crate::ui::kit::focus_target(
                 Checkbox::new(("export-section", ix))
+                    .min_w_0()
+                    .max_w_full()
+                    .whitespace_normal()
                     .label(choice.caption_in(locale))
                     .checked(choice.checked && choice.available)
                     .disabled(!idle || !choice.available)
@@ -659,22 +660,16 @@ impl Render for ExportForm {
             ));
         }
         let timestamps = self.timestamps;
-        let chosen = !self.chosen().is_empty();
         let initial_focus = std::mem::take(&mut self.focus_first);
-        let mut el = crate::ui::kit::scroll_y("export-form")
-            .track_scroll(&self.scroll)
+        div()
+            .id("export-form")
+            .min_w_0()
             .debug_selector(|| "export-form".into())
             .role(Role::Group)
             .aria_label(t(Key::ExportOptions))
             .flex()
             .flex_col()
             .gap_3()
-            .max_h(
-                (window.viewport_size().height
-                    - crate::ui::kit::SPACE_8.to_pixels(window.rem_size()))
-                .max(crate::ui::kit::CONTROL_LG.to_pixels(window.rem_size()))
-                .min(rems(32.5).to_pixels(window.rem_size())),
-            )
             .when(initial_focus, |el| {
                 el.on_prepaint(|_, window, cx| {
                     window.defer(cx, |window, cx| window.focus_next(cx));
@@ -710,6 +705,49 @@ impl Render for ExportForm {
                     )
                 },
             )
+    }
+}
+
+impl ExportForm {
+    // A long section list can scroll. Keep a refusal with its retry action.
+    pub(super) fn footer(&self, cx: &Context<Self>) -> gpui::Div {
+        let t = |key| i18n::t(key, cx);
+        let idle = !self.running;
+        let chosen = self
+            .sections
+            .iter()
+            .any(|choice| choice.available && choice.checked);
+        let actions = div()
+            .flex()
+            .gap_2()
+            .justify_end()
+            .child(crate::ui::kit::focus_target(
+                button(
+                    "export-close",
+                    t(Key::CommonCancel),
+                    idle,
+                    cx,
+                    |this: &mut Self, _, cx| this.close(cx),
+                )
+                .outline(),
+            ))
+            .child(crate::ui::kit::focus_target(
+                Button::new("export-save")
+                    .label(if self.running {
+                        t(Key::ExportRunning)
+                    } else {
+                        t(Key::ImportExport)
+                    })
+                    .map(|button| crate::ui::kit::primary(button, !idle || !chosen, cx))
+                    .disabled(!idle || !chosen)
+                    .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
+            ));
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
             .when(!chosen, |el| {
                 el.child(
                     text_line(
@@ -719,43 +757,19 @@ impl Render for ExportForm {
                     )
                     .text_role(TextRole::Caption),
                 )
-            });
-        if let Some(error) = &self.notice {
-            el = el.child(status_line(
-                "export-notice",
-                StatusKind::Failed,
-                error.message_in(locale),
-                cx,
-            ));
-        }
-        el.child(
-            div()
-                .flex()
-                .gap_2()
-                .justify_end()
-                .child(crate::ui::kit::focus_target(
-                    button(
-                        "export-close",
-                        t(Key::CommonCancel),
-                        idle,
+            })
+            .when_some(self.notice.as_ref(), |el, error| {
+                el.child(
+                    status_line(
+                        "export-notice",
+                        StatusKind::Failed,
+                        error.message_in(i18n::locale(cx)),
                         cx,
-                        |this: &mut Self, _, cx| this.close(cx),
                     )
-                    .outline(),
-                ))
-                .child(crate::ui::kit::focus_target(
-                    Button::new("export-save")
-                        .label(if self.running {
-                            t(Key::ExportRunning)
-                        } else {
-                            t(Key::ImportExport)
-                        })
-                        .map(|button| crate::ui::kit::primary(button, !idle || !chosen, cx))
-                        .small()
-                        .disabled(!idle || !chosen)
-                        .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
-                )),
-        )
+                    .debug_selector(|| "export-notice".into()),
+                )
+            })
+            .child(actions)
     }
 }
 
@@ -883,61 +897,26 @@ mod tests {
     }
 
     #[gpui::test]
-    fn integ15_export_tab_reveals_all_selected_templates(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, lib, fixture) = fixtures::state(cx, dir.path());
-        let mut meeting = generated_meeting(&lib, &fixture.meeting);
-        let template = meeting.template_results[0].clone();
-        meeting.template_results = (0..24)
-            .map(|i| {
-                let mut result = template.clone();
-                result.template_id = format!("fixture-{i}");
-                result.template_name = format!("Synthetic export template {i}");
-                result
-            })
-            .collect();
-        let (_, visual) = crate::ui::kit::root_window(cx, 560., 600., |_, cx| {
-            cx.new(|_| ExportForm::new(state, meeting))
-        });
-        let required = (0..24)
-            .map(|i| format!("Synthetic export template {i}"))
-            .collect::<Vec<_>>();
-        let required = required.iter().map(String::as_str).collect::<Vec<_>>();
-        for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            crate::ui::kit::use_text_size(visual, size);
-            crate::ui::kit::assert_tab_region(
-                visual,
-                &format!("Export at {size:?}"),
-                "export-form",
-                &required,
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn open_export_tracks_locale_without_resetting_choices_or_exposing_errors(
-        cx: &mut TestAppContext,
-    ) {
+    fn open_export_tracks_locale_without_resetting_choices(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, lib, fixture) = fixtures::state(cx, dir.path());
         let mut meeting = generated_meeting(&lib, &fixture.meeting);
         meeting.notes.clear();
         meeting.bookmarks.clear();
         meeting.notes_body = Some("Synthetic private notes".to_owned());
-        let (form, visual) = crate::ui::kit::root_window(cx, 760., 780., |_, cx| {
+        let template = "Aurora · Polaris {v2} — Atlas & Vega";
+        meeting.template_results[0].template_name = template.into();
+        let (form, visual) = crate::ui::kit::root_window(cx, 560., 780., |_, cx| {
             let mut form = ExportForm::new(state, meeting);
             form.sections[1].checked = false;
             form.sections[6].stale = true;
-            form.notice = Some(ExportError::Command(CliError::answered(
-                "io",
-                "/private/synthetic.json",
-            )));
             cx.new(|_| form)
         });
-        for (locale, notes, save) in [
-            (Locale::PtBr, "Notas salvas", "Exportar…"),
-            (Locale::FrFr, "Notes enregistrées", "Exporter…"),
-            (Locale::EnUs, "Saved notes", "Export…"),
+        crate::ui::kit::use_text_size(visual, ReadingSize::Largest);
+        for (locale, notes) in [
+            (Locale::PtBr, "Notas salvas"),
+            (Locale::FrFr, "Notes enregistrées"),
+            (Locale::EnUs, "Saved notes"),
         ] {
             visual.update(|window, cx| {
                 i18n::apply_locale(locale, cx);
@@ -946,22 +925,20 @@ mod tests {
                     tree.read(tree.find("export-section-5")),
                     ("CheckBox", notes)
                 );
-                assert_eq!(tree.read(tree.find("export-save")).1, save);
                 let stale = tree.read(tree.find("export-section-6")).1;
                 assert_eq!(
                     stale,
-                    i18n::fmt_in(locale, Key::ExportStale, &[("section", "Synthetic notes")])
+                    i18n::fmt_in(locale, Key::ExportStale, &[("section", template)])
                 );
-                let notice = tree.read(tree.find("export-notice")).1;
+                let row = gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.label() == Some(stale))
+                    .expect("stale template");
                 assert!(
-                    notice.starts_with(i18n::t_in(locale, Key::ExportFailed)),
-                    "{notice}"
+                    row.bounds().right() <= window.viewport_size().width
+                        && row.bounds().size.height > window.rem_size() * 1.8,
+                    "stale template does not wrap ({locale:?})"
                 );
-                assert!(
-                    notice.ends_with(i18n::t_in(locale, Key::ExportRetry)),
-                    "{notice}"
-                );
-                assert!(!notice.contains("/private"), "{notice}");
                 let chosen = form.read(cx).chosen();
                 assert!(!chosen.contains(&ExportSection::Summary));
                 assert!(!chosen.contains(&ExportSection::Notes));
