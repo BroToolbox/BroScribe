@@ -228,7 +228,7 @@ fn line_label_name(
 
 /// `text` with each `{{inner}}` that `f` maps replaced by its value; other
 /// text (including unmapped braces) is kept verbatim.
-pub(crate) fn map_placeholders(text: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
+pub fn map_placeholders(text: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("{{") {

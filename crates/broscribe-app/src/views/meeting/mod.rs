@@ -86,7 +86,9 @@ use broscribe_core::queue::CONFIRM_KIND;
 #[cfg(test)]
 use broscribe_core::queue::PLAYBACK_KIND;
 use broscribe_core::queue::{JobId, JobState, Queue};
-use broscribe_core::render::{NameStyle, PeopleLookup, enrichment_who, substitute_speakers};
+use broscribe_core::render::{
+    NameStyle, PeopleLookup, is_line_label, is_unnamed_microphone, map_placeholders,
+};
 use broscribe_core::schema::{
     ActionStatus, Assignment, Enrichment, GroupOrigin, Meeting, ProcessingStatus, RecordingState,
     ReviewNote, ReviewSource,
@@ -118,7 +120,7 @@ use serde_json::json;
 use crate::generation::GenerationTarget;
 use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text, meeting_user_text_in};
 use crate::state::{AppState, Route};
-use crate::ui::format::{length_in, spoken_length_in, spoken_position, spoken_position_in};
+use crate::ui::format::{length_in, spoken_length_in, spoken_position_in};
 #[cfg(test)]
 use crate::ui::format::{local_date_time, spoken_date_time};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
@@ -699,13 +701,77 @@ pub(crate) fn shown_title_in(locale: Locale, title: Option<&str>) -> String {
         .to_owned()
 }
 
+/// Resolve only references in generated prose. A stored name or sentence can
+/// itself say "Me", "Unknown" or "Voice 1" and must stay exactly as written.
+struct ResultNames<'a> {
+    locale: Locale,
+    meeting: &'a Meeting,
+    people: &'a PeopleLookup,
+    line_people: &'a BTreeMap<String, PersonId>,
+}
+
+impl ResultNames<'_> {
+    fn person(&self, id: Option<&PersonId>) -> String {
+        id.and_then(|id| person_name_in(self.locale, self.people, id))
+            .unwrap_or_else(|| i18n::t_in(self.locale, Key::MeetingVoiceUnknown))
+            .to_owned()
+    }
+
+    fn speaker(&self, id: SpeakerId) -> String {
+        if !self.meeting.import_kind.is_meeting() {
+            return String::new();
+        }
+        let id = ops::effective_speaker(self.meeting, id);
+        if let Some(name) = self
+            .meeting
+            .speaker(id)
+            .and_then(|speaker| speaker.named_person())
+            .and_then(|id| person_name_in(self.locale, self.people, id))
+        {
+            name.to_owned()
+        } else if is_unnamed_microphone(self.meeting, id) {
+            i18n::fmt_in(
+                self.locale,
+                Key::MeetingVoiceMic,
+                &[("voice", i18n::t_in(self.locale, Key::MeetingVoiceUnknown))],
+            )
+        } else {
+            voice_label_in(self.locale, id)
+        }
+    }
+
+    fn text(&self, text: &str) -> String {
+        map_placeholders(text, |inner| {
+            if let Ok(id) = SpeakerId::parse(inner) {
+                Some(self.speaker(id))
+            } else if is_line_label(inner) {
+                Some(self.person(self.line_people.get(inner)))
+            } else {
+                Some(self.person(Some(&PersonId::parse(inner).ok()?)))
+            }
+        })
+    }
+
+    fn who(&self, speaker: Option<SpeakerId>, name: Option<&str>) -> Option<String> {
+        if let Some(id) = speaker {
+            return Some(self.speaker(id));
+        }
+        let name = name.map(str::trim).filter(|n| !n.is_empty())?;
+        Some(if is_line_label(name) {
+            self.person(self.line_people.get(name))
+        } else {
+            self.text(name)
+        })
+    }
+}
+
 /// The Actions table's columns and fixed widths (`None`: takes the rest).
-pub const ACTION_COLUMNS: [(&str, Option<f32>); 5] = [
-    ("Done", Some(2.5)),
-    ("Action", None),
-    ("Owner", Some(9.)),
-    ("Due", Some(7.)),
-    ("Said at", Some(6.5)),
+const ACTION_COLUMNS: [(Key, Option<f32>); 5] = [
+    (Key::MeetingActionDone, Some(2.5)),
+    (Key::ActionsShort, None),
+    (Key::ActionsOwner, Some(9.)),
+    (Key::MeetingActionDue, Some(7.)),
+    (Key::MeetingActionSaidAt, Some(6.5)),
 ];
 
 /// One row of the Actions table, as shown.
@@ -727,11 +793,16 @@ pub struct ActionRow {
 /// The enrichment's actions as table rows: names substituted through the
 /// enrichment's line attribution; a status the latest summary no longer
 /// produced is marked.
-pub fn action_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<ActionRow> {
+fn action_rows_in(locale: Locale, meeting: &Meeting, people: &PeopleLookup) -> Vec<ActionRow> {
     let Some(enrichment) = &meeting.enrichment else {
         return Vec::new();
     };
-    let lp = &enrichment.line_people;
+    let names = ResultNames {
+        locale,
+        meeting,
+        people,
+        line_people: &enrichment.line_people,
+    };
     enrichment
         .actions
         .iter()
@@ -740,15 +811,10 @@ pub fn action_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<ActionRow> {
             status_version: action.into(),
             stale: action.stale,
             dropped: action.status == ActionStatus::Dropped,
-            action: substitute_speakers(meeting, lp, &action.text, people),
-            owner: enrichment_who(
-                meeting,
-                lp,
-                action.owner_speaker,
-                action.owner_name.as_deref(),
-                people,
-            )
-            .unwrap_or_default(),
+            action: names.text(&action.text),
+            owner: names
+                .who(action.owner_speaker, action.owner_name.as_deref())
+                .unwrap_or_default(),
             due: action.due,
             open: action.status == ActionStatus::Open,
             at_s: action.at_s,
@@ -2779,6 +2845,10 @@ impl MeetingView {
                 if let Some((input, _)) = &this.rename {
                     update(input, Key::MeetingHeaderTitle);
                 }
+                this.relabel_action_editor(cx);
+                if let Some(data) = &this.data {
+                    this.overview.update(data, i18n::locale(cx));
+                }
                 if this.find_open {
                     this.update_find(cx);
                 } else {
@@ -3528,7 +3598,7 @@ impl MeetingView {
                 .picker
                 .update(cx, |picker, cx| picker.set_voice_target(voice, cx));
         }
-        self.overview.update(&data);
+        self.overview.update(&data, i18n::locale(cx));
         self.generate.update(cx, |g, cx| {
             g.set_summary(data.meeting.enrichment.as_ref(), cx);
             g.set_can_restore(data.meeting.previous_enrichment.is_some(), cx);
@@ -7241,6 +7311,52 @@ mod tests {
     }
 
     #[test]
+    fn enrichment_references_follow_the_language_without_translating_names_or_prose() {
+        let mut m = meeting();
+        m.speakers[1].track = "mic".into();
+        let mut me = Person::new(PersonId::random(), "");
+        me.is_self = true;
+        let literal = Person::new(PersonId::random(), "Voice 1 {{S1}}");
+        let text = format!(
+            "Voice 1 · {{{{S1}}}} · {{{{S2}}}} · {{{{P1}}}} · {{{{P2}}}} · {{{{{}}}}} · {{{{X}}}}",
+            literal.id
+        );
+        let line_people = BTreeMap::from([("P1".into(), me.id.clone())]);
+        let people = PeopleLookup::new([me, literal]);
+        for (locale, expected) in [
+            (
+                Locale::EnUs,
+                "Voice 1 · Voice 1 · Unknown (mic) · Me · Unknown · Voice 1 {{S1}} · {{X}}",
+            ),
+            (
+                Locale::PtBr,
+                "Voice 1 · Voz 1 · Desconhecido (microfone) · Eu · Desconhecido · Voice 1 {{S1}} · {{X}}",
+            ),
+            (
+                Locale::FrFr,
+                "Voice 1 · Voix 1 · Inconnu (micro) · Moi · Inconnu · Voice 1 {{S1}} · {{X}}",
+            ),
+        ] {
+            let names = ResultNames {
+                locale,
+                meeting: &m,
+                people: &people,
+                line_people: &line_people,
+            };
+            assert_eq!(names.text(&text), expected);
+            assert_eq!(
+                names.who(None, Some("P1")).as_deref(),
+                Some(i18n::t_in(locale, Key::PeopleListMe))
+            );
+            assert_eq!(
+                names.who(Some(sid(1)), Some("P1")),
+                Some(voice_label_in(locale, sid(1)))
+            );
+            assert_eq!(names.who(None, Some("Me")).as_deref(), Some("Me"));
+        }
+    }
+
+    #[test]
     fn enrichment_substitutes_names_and_action_status_persists() {
         let mut m = meeting();
         let person = Person::new(PersonId::random(), "Synthetic Alex");
@@ -7259,15 +7375,16 @@ mod tests {
         let data = load_meeting_data(&lib, &m.id, dir.path()).unwrap();
         let enrichment = data.meeting.enrichment.as_ref().unwrap();
         assert_eq!(
-            substitute_speakers(
-                &data.meeting,
-                &enrichment.line_people,
-                &enrichment.summary,
-                &data.people
-            ),
+            ResultNames {
+                locale: Locale::EnUs,
+                meeting: &data.meeting,
+                people: &data.people,
+                line_people: &enrichment.line_people
+            }
+            .text(&enrichment.summary),
             "Synthetic Alex led."
         );
-        let rows = action_rows(&data.meeting, &data.people);
+        let rows = action_rows_in(Locale::EnUs, &data.meeting, &data.people);
         assert!(!rows[0].stale);
         assert!(!rows[0].dropped);
         assert!(!rows[0].done);
@@ -7278,7 +7395,7 @@ mod tests {
         let data = load_meeting_data(&lib, &m.id, dir.path()).unwrap();
         // The Actions tab's table: Status, Action, Owner, Due, At.
         assert_eq!(
-            action_rows(&data.meeting, &data.people),
+            action_rows_in(Locale::EnUs, &data.meeting, &data.people),
             [ActionRow {
                 id: "a1".into(),
                 status_version: (&data.meeting.enrichment.as_ref().unwrap().actions[0]).into(),
@@ -7293,7 +7410,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            ACTION_COLUMNS.map(|(name, _)| name),
+            ACTION_COLUMNS.map(|(key, _)| i18n::t_in(Locale::EnUs, key)),
             ["Done", "Action", "Owner", "Due", "Said at"]
         );
         assert_eq!(
@@ -10844,7 +10961,10 @@ mod tests {
             "Previous sample · Voice 1",
             "Next sample · Voice 1",
             "Play the line at 00:00:35: Voice 1 from this meeting",
-            &format!("Show in transcript: Voice 1 at {}", spoken_position(35.)),
+            &format!(
+                "Show in transcript: Voice 1 at {}",
+                spoken_position_in(Locale::EnUs, 35.)
+            ),
             "Play José Pereira's voice, a saved sample of their known voice",
             "Play Ana Silva's voice, a saved sample of their known voice",
             "Name as José Pereira: name Voice 1 as José Pereira",
@@ -11594,7 +11714,10 @@ mod tests {
         assert!(tree.all("voice-review-name-0").is_empty());
         assert_eq!(
             tree.read(tree.find("voice-review-show-1")).1,
-            format!("Show in transcript: Voice 1 at {}", spoken_position(5.)),
+            format!(
+                "Show in transcript: Voice 1 at {}",
+                spoken_position_in(Locale::EnUs, 5.)
+            ),
         );
     }
 
@@ -11699,7 +11822,10 @@ mod tests {
         assert!(tree.all("voice-review-play-line-1").is_empty());
         assert_eq!(
             tree.read(tree.find("voice-review-show-1")).1,
-            format!("Show in transcript: Voice 1 at {}", spoken_position(25.)),
+            format!(
+                "Show in transcript: Voice 1 at {}",
+                spoken_position_in(Locale::EnUs, 25.)
+            ),
         );
     }
 
@@ -14224,7 +14350,8 @@ mod lane_tests {
         window
             .update(&mut visual, |view, window, cx| {
                 let data = view.data.as_ref().unwrap();
-                let shown = action_rows(&data.meeting, &data.people)[0].status_version;
+                let shown =
+                    action_rows_in(Locale::EnUs, &data.meeting, &data.people)[0].status_version;
                 view.set_action_status("a1".into(), shown, ActionStatus::Done, window, cx);
             })
             .unwrap();
