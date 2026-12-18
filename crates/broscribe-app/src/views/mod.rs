@@ -209,12 +209,15 @@ mod error_copy_tests {
                           "asr": "parakeet-tdt-0.6b-v3"}],
         }));
         assert_eq!(
-            list.model_name("parakeet-tdt-0.6b-v3"),
+            list.model_name_in(crate::i18n::Locale::EnUs, "parakeet-tdt-0.6b-v3"),
             "Parakeet TDT 0.6B v3"
         );
-        assert_eq!(list.model_name("silero-vad"), "Silero VAD");
+        assert_eq!(
+            list.model_name_in(crate::i18n::Locale::EnUs, "silero-vad"),
+            "Silero VAD"
+        );
         let download = super::settings::download_failure(
-            &list.model_name("parakeet-tdt-0.6b-v3"),
+            &list.model_name_in(crate::i18n::Locale::EnUs, "parakeet-tdt-0.6b-v3"),
             &CliError::answered("io", "checksum mismatch for /synthetic/models/x.onnx"),
         );
         assert_eq!(

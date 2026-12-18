@@ -3,7 +3,7 @@
 use super::*;
 use crate::i18n::{self, Key, MenuKey};
 use crate::state::{AppEvent, SettingsPage};
-use crate::ui::format::local_date_time;
+use crate::views::removal_result::LeftInPlace;
 use broscribe_core::cleanup::PendingEntry;
 use broscribe_core::config::Retention;
 use broscribe_core::confirmation::Preview;
@@ -30,14 +30,10 @@ impl TranscriptionMode {
         }
     }
 
-    fn effect(self) -> &'static str {
+    fn effect(self) -> Key {
         match self {
-            Self::WordsOnly => {
-                "BroScribe will recognise the words again and keep the speaker groups."
-            }
-            Self::Full => {
-                "Microphone and system audio need echo cancellation. BroScribe will recognise the words and identify speakers again. Speaker groups may change. Confirmed names carry over when they can be matched without conflict. Other names may need review."
-            }
+            Self::WordsOnly => Key::MeetingReprocessWordsOnly,
+            Self::Full => Key::MeetingReprocessFull,
         }
     }
 }
@@ -45,7 +41,7 @@ impl TranscriptionMode {
 #[derive(Clone)]
 struct TranscriptionConfirmation {
     profile: Option<String>,
-    name: String,
+    name: Option<String>,
     expected_profile: String,
     search: Preview<Option<String>>,
     mode: TranscriptionMode,
@@ -154,115 +150,149 @@ pub(super) fn retention_description(
     })
 }
 
-fn sweep_timing() -> String {
+fn sweep_timing(locale: Locale) -> String {
     let hours = retention::SWEEP_INTERVAL.as_secs() / 3600;
-    format!("within about {hours} hours while BroScribe Agent is running")
+    i18n::fmt_in(
+        locale,
+        Key::MeetingRetentionTiming,
+        &[("hours", &crate::ui::format::count_in(locale, hours))],
+    )
 }
 
-fn stop_keeping_confirmation(effect: &ops::StopKeepingEffect) -> kit::ConfirmSpec {
+fn stop_keeping_confirmation(locale: Locale, effect: &ops::StopKeepingEffect) -> kit::ConfirmSpec {
     let mut spec = kit::ConfirmSpec::new(
-        kit::confirm_line("stop-keeping-title", "Stop keeping this recording?"),
+        kit::confirm_line(
+            "stop-keeping-title",
+            i18n::t_in(locale, Key::MeetingRetentionStopTitle),
+        ),
         "stop-keeping-body",
         "stop-keeping-footer",
         "stop-keeping-cancel",
-        kit::confirm_line("stop-keeping-confirm", "Stop keeping"),
+        kit::confirm_line(
+            "stop-keeping-confirm",
+            i18n::t_in(locale, Key::MeetingStopKeeping),
+        ),
     );
     spec.irreversible = false;
-    spec.goes.push(kit::confirm_line(
+    let after = policy_effect(
+        locale,
+        &effect.status,
+        effect.policy,
+        broscribe_core::schema::now(),
+    );
+    spec.changes.push(kit::confirm_line(
         "stop-keeping-effect",
-        format!(
-            "If you stop keeping it, Storage settings apply again. {}",
-            policy_effect(&effect.status, effect.policy, broscribe_core::schema::now())
+        i18n::fmt_in(
+            locale,
+            Key::MeetingRetentionStopEffect,
+            &[("after", &after)],
         ),
     ));
     spec.stays.push(kit::confirm_line(
         "stop-keeping-stays",
-        "The transcript, names, bookmarks, notes and any summaries stay.",
+        i18n::t_in(locale, Key::MeetingRetentionStays),
     ));
     spec
 }
 
 fn policy_effect(
+    locale: Locale,
     status: &RetentionStatus,
     policy: Retention,
     now: DateTime<FixedOffset>,
 ) -> String {
+    let text = |key| i18n::t_in(locale, key).to_owned();
     if status.verdict == Verdict::Keep(KeepReason::Legacy) {
-        return "BroScribe keeps recordings made by older versions.".into();
+        return text(Key::MeetingRetentionLegacy);
     }
     if status.verdict.is_delete() {
-        return format!(
-            "This recording is due for deletion. BroScribe can delete it {}.",
-            sweep_timing()
+        return i18n::fmt_in(
+            locale,
+            Key::MeetingRetentionDue,
+            &[("timing", &sweep_timing(locale))],
         );
     }
     let schedule = match policy {
-        Retention::KeepForever => "Your Storage settings keep recordings indefinitely.".into(),
-        Retention::DeleteImmediately { wait_until_named: true } => {
-            "The recording becomes eligible for deletion when transcription is complete and speaker review is settled.".into()
-        }
-        Retention::DeleteImmediately { wait_until_named: false } => {
-            "The recording becomes eligible for deletion when transcription is complete.".into()
-        }
+        Retention::KeepForever => text(Key::MeetingRetentionForever),
+        Retention::DeleteImmediately { wait_until_named } => text(if wait_until_named {
+            Key::MeetingRetentionAfterReview
+        } else {
+            Key::MeetingRetentionAfterTranscription
+        }),
         Retention::DeleteAfterDays { .. } => status.due_at.map_or_else(
-            || "This recording has no deletion date under the current policy.".into(),
+            || text(Key::MeetingRetentionNoDate),
             |date| {
-                let date_text = local_date_time(&date);
-                if date <= now {
-                    format!("The deletion date was {date_text}.")
+                let key = if date <= now {
+                    Key::MeetingRetentionDatePast
                 } else {
-                    format!("The deletion date is {date_text}.")
-                }
+                    Key::MeetingRetentionDateFuture
+                };
+                i18n::fmt_in(
+                    locale,
+                    key,
+                    &[(
+                        "date",
+                        &crate::ui::format::local_date_time_in(locale, &date),
+                    )],
+                )
             },
         ),
     };
     if policy == Retention::KeepForever {
         schedule
     } else if matches!(status.verdict, Verdict::Keep(KeepReason::LiveJobs)) {
-        format!(
-            "Background work must finish before the recording can be deleted. {schedule} Once it’s eligible, BroScribe can delete it {}.",
-            sweep_timing()
+        i18n::fmt_in(
+            locale,
+            Key::MeetingRetentionBusy,
+            &[("schedule", &schedule), ("timing", &sweep_timing(locale))],
         )
     } else if matches!(status.verdict, Verdict::Keep(KeepReason::NotProcessed))
         && matches!(policy, Retention::DeleteAfterDays { .. })
     {
-        format!("Transcription must finish before the recording can be deleted. {schedule}")
+        i18n::fmt_in(
+            locale,
+            Key::MeetingRetentionProcessing,
+            &[("schedule", &schedule)],
+        )
     } else {
         schedule
     }
 }
 
 fn recording_retention_explanation(
+    locale: Locale,
     data: &MeetingData,
     config: &Config,
     other_profile: bool,
 ) -> String {
     if let Some(pending) = &data.retention_pending {
+        use crate::views::activity::removal_words_in;
         if !data.retention_pending_saved {
-            return format!(
-                "{} Choose Delete recording to review a new request.",
-                pending.summary()
+            return i18n::fmt_in(
+                locale,
+                Key::MeetingRetentionNewRequest,
+                &[("summary", &removal_words_in(&pending.summary(), locale))],
             );
         }
         if other_profile {
-            return pending.other_profile_message();
+            return removal_words_in(&pending.other_profile_message(), locale);
         }
         if pending.needs_confirmation() {
-            return pending.advice.clone();
+            return removal_words_in(&pending.advice, locale);
         }
-        return pending.message();
+        return removal_words_in(&pending.message(), locale);
     }
     if !matches!(data.audio, AudioSource::Available { .. }) {
-        return "The transcript, names, bookmarks, notes and any summaries stay when audio is unavailable.".into();
+        return i18n::t_in(locale, Key::MeetingRetentionUnavailable).into();
     }
     if is_referenced(data) {
-        return "BroScribe uses the original file in its own folder. Storage settings apply to recordings in the library.".into();
+        return i18n::t_in(locale, Key::MeetingRetentionReference).into();
     }
     if data.recording_legacy {
         return format!(
             "{} {}",
-            broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE,
-            broscribe_core::ledger::older::SCOPE_WORDS
+            i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace),
+            i18n::t_in(locale, Key::RetentionScope)
         );
     }
     let now = broscribe_core::schema::now();
@@ -273,10 +303,8 @@ fn recording_retention_explanation(
             now,
             data.recording_in_use,
         );
-        let after = policy_effect(&without_keep, config.retention, now);
-        return format!(
-            "This recording is kept. If you stop keeping it, Storage settings apply again. {after}"
-        );
+        let after = policy_effect(locale, &without_keep, config.retention, now);
+        return i18n::fmt_in(locale, Key::MeetingRetentionKept, &[("after", &after)]);
     }
     let status = retention::explain(&data.meeting, config, now, data.recording_in_use);
     if data
@@ -286,15 +314,45 @@ fn recording_retention_explanation(
         .is_some_and(|recording| recording.retention_override == Some(RetentionOverride::DeleteNow))
         && !matches!(status.verdict, Verdict::Delete(_))
     {
-        return format!(
-            "You scheduled this recording for deletion. Once transcription and any work using the audio are finished, BroScribe can delete it {}.",
-            sweep_timing()
+        return i18n::fmt_in(
+            locale,
+            Key::MeetingRetentionScheduled,
+            &[("timing", &sweep_timing(locale))],
         );
     }
-    format!(
-        "{} The transcript, names, bookmarks, notes and any summaries stay when the audio is deleted.",
-        policy_effect(&status, config.retention, now)
-    )
+    let effect = policy_effect(locale, &status, config.retention, now);
+    i18n::fmt_in(locale, Key::MeetingRetentionPolicy, &[("effect", &effect)])
+}
+
+// These are individual file labels. Copy details still uses the original
+// paths and the command's diagnostic wording.
+fn recovery_reason(reason: broscribe_core::cleanup::Doubt) -> Key {
+    use broscribe_core::cleanup::Doubt::*;
+    match reason {
+        Unreadable => Key::MeetingRecoveryUnreadable,
+        Damaged => Key::MeetingRecoveryDamaged,
+        OwnerUnknown => Key::MeetingRecoveryOwner,
+        InUse | LegacyJobInUse => Key::MeetingRecoveryInUse,
+        NotRegular => Key::MeetingRecoveryType,
+        OnlyCopy => Key::MeetingRecoveryOnlyCopy,
+        NotRemoved => Key::MeetingRecoveryNotRemoved,
+        NotUpdated => Key::MeetingRecoveryNotUpdated,
+        UnlistedRecording => Key::MeetingRecoveryUnlisted,
+        Waiting => Key::MeetingRecoveryWaiting,
+        RecordingInUse => Key::MeetingRecoveryUnsaved,
+        LegacyRecordingInUse => Key::MeetingRecoveryRecording,
+        RestoreProfile => Key::MeetingRecoveryProfile,
+        RestoreVoiceprints => Key::MeetingRecoveryVoice,
+        RestoreMeeting => Key::MeetingRecoveryMeeting,
+        DuplicateMeeting => Key::MeetingRecoveryDuplicate,
+        RestoreRemovalRecord => Key::MeetingRecoveryRemoval,
+        RestoreLedger => Key::MeetingRecoveryLedger,
+        Legacy | LegacyMarkerRead => Key::MeetingRecoveryLegacy,
+        RetainedCapture => Key::MeetingRecoveryRetained,
+        LegacyCapture => Key::MeetingRecoveryOld,
+        ConfirmDiscard => Key::MeetingRecoveryNewConfirmation,
+        OtherProfile => Key::MeetingRecoveryOtherProfile,
+    }
 }
 
 fn recording_file_facts(data: &MeetingData, cx: &App) -> Option<String> {
@@ -312,30 +370,211 @@ fn recording_file_facts(data: &MeetingData, cx: &App) -> Option<String> {
     Some(format!("{name} · {size} · {location}"))
 }
 
-fn retention_label(consequence: &ReprocessRetention) -> Option<String> {
-    Some(match consequence {
-        ReprocessRetention::Unavailable | ReprocessRetention::Reference | ReprocessRetention::Legacy => return None,
-        ReprocessRetention::DeleteOnCompletion =>
-            "Your recording retention settings can delete this recording when transcription finishes.".into(),
-        ReprocessRetention::DeleteAfterReview =>
-            "Your recording retention settings can delete this recording once transcription finishes and speaker review is settled.".into(),
-        ReprocessRetention::DeleteFrom(due) =>
-            format!("Your recording retention settings can delete this recording from {}.", local_date_time(due)),
-        ReprocessRetention::Keep => "Your current recording retention settings keep this recording.".into(),
-    })
+fn retention_label(consequence: &ReprocessRetention, locale: Locale) -> Option<String> {
+    let key = match consequence {
+        ReprocessRetention::Unavailable
+        | ReprocessRetention::Reference
+        | ReprocessRetention::Legacy => return None,
+        ReprocessRetention::DeleteOnCompletion => Key::MeetingReprocessDeleteOnCompletion,
+        ReprocessRetention::DeleteAfterReview => Key::MeetingReprocessDeleteAfterReview,
+        ReprocessRetention::DeleteFrom(due) => {
+            let date = crate::ui::format::local_date_time_in(locale, due);
+            return Some(i18n::fmt_in(
+                locale,
+                Key::MeetingReprocessDeleteFrom,
+                &[("date", &date)],
+            ));
+        }
+        ReprocessRetention::Keep => Key::MeetingReprocessKeep,
+    };
+    Some(i18n::t_in(locale, key).to_owned())
 }
 
-fn preview_meeting_name(plan: &serde_json::Value) -> Option<String> {
-    if let Some(title) = plan["meeting_title"]
-        .as_str()
-        .filter(|title| !title.trim().is_empty())
-    {
-        return Some(title.to_owned());
+#[derive(Clone)]
+enum RecordingName {
+    Title(Option<String>),
+    Date(DateTime<FixedOffset>),
+}
+
+impl RecordingName {
+    fn from_plan(plan: &serde_json::Value) -> Option<Self> {
+        if let Some(title) = plan["meeting_title"]
+            .as_str()
+            .filter(|title| !title.trim().is_empty())
+        {
+            return Some(Self::Title(Some(title.to_owned())));
+        }
+        let started = DateTime::parse_from_rfc3339(plan["meeting_started_at"].as_str()?).ok()?;
+        Some(Self::Date(started))
     }
-    plan["meeting_started_at"]
-        .as_str()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|started| crate::ui::format::recording_from(&started))
+
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Title(title) => shown_title_in(locale, title.as_deref()),
+            Self::Date(at) => crate::ui::format::recording_from_in(locale, at),
+        }
+    }
+}
+
+/// Keep only the display fields of the preview. The approval fence is bound
+/// separately to the action and never derived from translated text.
+struct RecordingPlan {
+    name: Option<RecordingName>,
+    blocked: Option<String>,
+    audio_stays: bool,
+    items: Option<u64>,
+    legacy: bool,
+    already_absent: bool,
+    changed: bool,
+    moved: bool,
+    left: Option<(Vec<broscribe_core::cleanup::LeftItem>, bool)>,
+}
+
+impl RecordingPlan {
+    fn read(plan: &serde_json::Value) -> Self {
+        let audio_stays = plan["audio_stays"] == true;
+        let left = LeftInPlace::items(plan);
+        let legacy = plan.get("legacy_recording_kept").map_or_else(
+            || {
+                audio_stays
+                    && plan["left_in_place"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| item["reason"] == "legacy_audio")
+                    })
+            },
+            serde_json::Value::is_string,
+        );
+        Self {
+            name: RecordingName::from_plan(plan),
+            blocked: plan["delete_blocked"].as_str().map(str::to_owned),
+            audio_stays,
+            items: plan["items_to_remove"].as_u64(),
+            legacy,
+            already_absent: plan["recording_outcome"] == "already_absent",
+            changed: plan["preview_changed"] == true,
+            moved: plan["moved_original"] == true,
+            left,
+        }
+    }
+
+    fn spec_in(&self, locale: Locale) -> kit::ConfirmSpec {
+        let text = |key| i18n::t_in(locale, key);
+        let just_keep = self.audio_stays && self.items == Some(0) && !self.legacy;
+        let (plain, named, action) = if just_keep {
+            (
+                Key::MeetingRecordingKeepTitle,
+                Key::MeetingRecordingKeepNamed,
+                Key::ActivityActionKeepRecording,
+            )
+        } else if self.audio_stays {
+            (
+                Key::MeetingRecordingCleanTitle,
+                Key::MeetingRecordingCleanNamed,
+                Key::MeetingRecordingConfirmCleanup,
+            )
+        } else {
+            (
+                Key::MeetingRecordingDeleteTitle,
+                Key::MeetingRecordingDeleteNamed,
+                Key::MeetingDeleteRecording,
+            )
+        };
+        let question = match &self.name {
+            Some(name) => i18n::fmt_in(locale, named, &[("meeting", &name.text_in(locale))]),
+            None => text(plain).into(),
+        };
+        let mut spec = kit::ConfirmSpec::new(
+            kit::confirm_line("delete-recording-title", question),
+            "delete-recording-body",
+            "delete-recording-footer",
+            "delete-recording-cancel",
+            kit::confirm_line("delete-recording-confirm", text(action)),
+        );
+        spec.scroll_title = true;
+        spec.irreversible = !just_keep && self.blocked.is_none();
+        spec.primary_action = just_keep;
+        if let Some(words) = &self.blocked {
+            // The CLI has no separate reason code. Only translate known refusals.
+            let reason = [
+                Key::MeetingRecordingBlockTranscription,
+                Key::MeetingRecordingBlockJob,
+                Key::MeetingRecordingBlockPending,
+                Key::MeetingRecordingBlockLive,
+                Key::MeetingRecordingBlockFolder,
+            ]
+            .into_iter()
+            .find(|key| words == i18n::t_in(Locale::EnUs, *key))
+            .map_or(words.as_str(), text);
+            spec.title.1 = text(Key::MeetingRecordingBlocked).into();
+            spec.cancel_key = Key::CommonClose;
+            spec.action_visible = false;
+            spec.status = Some((
+                kit::confirm_line("delete-recording-blocked", reason.to_owned()),
+                StatusKind::Failed,
+            ));
+        } else {
+            if self.changed {
+                spec.status = Some((
+                    kit::confirm_line(
+                        "delete-recording-plan-changed",
+                        text(Key::MeetingRecordingPlanChanged),
+                    ),
+                    StatusKind::Attention,
+                ));
+            }
+            let removes = if self.audio_stays {
+                match self.items {
+                    Some(0) => None,
+                    Some(count) => Some(i18n::plural_in(
+                        locale,
+                        i18n::PluralKey::MeetingRecordingRelated,
+                        count,
+                    )),
+                    None => Some(text(Key::MeetingRecordingCopies).to_owned()),
+                }
+            } else {
+                Some(
+                    text(if self.already_absent {
+                        Key::MeetingRecordingAlreadyAbsent
+                    } else {
+                        Key::MeetingRecordingPermanent
+                    })
+                    .to_owned(),
+                )
+            };
+            if let Some(words) = removes {
+                spec.goes
+                    .push(kit::confirm_line("delete-recording-removes", words));
+            }
+            if let Some((items, legacy)) = &self.left {
+                spec.stays.push(kit::confirm_line(
+                    "delete-recording-retained",
+                    LeftInPlace::describe_in(items, *legacy, true, self.audio_stays, locale),
+                ));
+            } else if self.audio_stays {
+                spec.stays.push(kit::confirm_line(
+                    "delete-recording-effect",
+                    text(Key::MeetingRecordingFileStays),
+                ));
+            }
+            if self.audio_stays && !self.legacy {
+                spec.changes.push(kit::confirm_line(
+                    "delete-recording-keep-override",
+                    text(Key::MeetingRecordingSaveKeep),
+                ));
+            }
+            if self.moved {
+                spec.warning = Some(kit::confirm_line(
+                    "delete-recording-only-copy",
+                    text(Key::MeetingRecordingOnlyCopy),
+                ));
+            }
+        }
+        spec.stays.push(kit::confirm_line(
+            "delete-recording-keeps",
+            text(Key::MeetingRecordingStays),
+        ));
+        spec
+    }
 }
 
 fn plan_has_dialog(plan: &serde_json::Value) -> bool {
@@ -345,50 +584,164 @@ fn plan_has_dialog(plan: &serde_json::Value) -> bool {
             && plan["reason"].as_str() == Some("override"))
 }
 
-/// Reports the primary recording's result and any related items kept.
-#[cfg(test)]
-fn delete_recording_notice(reply: &serde_json::Value) -> Notice {
-    delete_recording_notice_in(Locale::EnUs, reply)
+/// Retain the operands of a recording receipt. Support details and folder paths
+/// stay verbatim, while visible words follow the language of the open meeting.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RecordingResult {
+    StoppedKeeping(Box<ops::StopKeepingEffect>),
+    Pending {
+        lead: Key,
+        summary: String,
+        advice: String,
+    },
+    Interrupted {
+        reason: Key,
+        present: bool,
+    },
+    Left {
+        items: Vec<broscribe_core::cleanup::LeftItem>,
+        legacy: bool,
+        deleted: Option<Key>,
+        kept: bool,
+        details: String,
+        folder: Option<PathBuf>,
+    },
+    Cleanup {
+        reply: serde_json::Value,
+        details: Option<String>,
+        done: bool,
+    },
 }
 
-fn delete_recording_notice_in(locale: Locale, reply: &serde_json::Value) -> Notice {
+impl RecordingResult {
+    pub(super) fn kind(&self) -> StatusKind {
+        match self {
+            Self::StoppedKeeping(_) | Self::Left { .. } => StatusKind::Done,
+            Self::Cleanup {
+                details: Some(_), ..
+            }
+            | Self::Cleanup { done: true, .. } => StatusKind::Done,
+            _ => StatusKind::Failed,
+        }
+    }
+
+    pub(super) fn details(&self) -> Option<(&str, Option<&PathBuf>)> {
+        match self {
+            Self::Left {
+                details, folder, ..
+            } => Some((details, folder.as_ref())),
+            Self::Cleanup {
+                details: Some(details),
+                ..
+            } => Some((details, None)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn text_in(&self, locale: Locale) -> String {
+        let text = |key| i18n::t_in(locale, key);
+        match self {
+            Self::StoppedKeeping(effect) => {
+                let key = if effect.status.verdict == Verdict::Keep(KeepReason::Legacy) {
+                    Key::MeetingRecordingCleared
+                } else {
+                    Key::MeetingRecordingResumed
+                };
+                let timing = policy_effect(
+                    locale,
+                    &effect.status,
+                    effect.policy,
+                    broscribe_core::schema::now(),
+                );
+                i18n::fmt_in(locale, key, &[("timing", &timing)])
+            }
+            Self::Pending {
+                lead,
+                summary,
+                advice,
+            } => {
+                use crate::views::activity::removal_words_in;
+                [
+                    text(*lead).into(),
+                    removal_words_in(summary, locale),
+                    removal_words_in(advice, locale),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+            }
+            Self::Interrupted { reason, present } => {
+                let message = i18n::fmt_in(
+                    locale,
+                    Key::MeetingRecordingStop,
+                    &[("reason", text(*reason))],
+                );
+                if *present {
+                    format!("{} {message}", text(Key::MeetingRecordingPresent))
+                } else {
+                    message
+                }
+            }
+            Self::Left {
+                items,
+                legacy,
+                deleted,
+                kept,
+                ..
+            } => {
+                let words = LeftInPlace::words_in(items, *legacy, locale);
+                if let Some(done) = deleted {
+                    format!("{} {words}", text(*done))
+                } else if *kept {
+                    format!("{words} {}", text(Key::MaintenanceSavedOverride))
+                } else {
+                    words
+                }
+            }
+            Self::Cleanup { reply, .. } => {
+                crate::views::activity::cleanup_feedback_in(reply, locale).1
+            }
+        }
+    }
+}
+
+fn recording_left(reply: &serde_json::Value, deleted: Option<Key>) -> Option<RecordingResult> {
+    let (items, legacy) = LeftInPlace::items(reply)?;
+    Some(RecordingResult::Left {
+        details: LeftInPlace::details(reply, &items),
+        folder: LeftInPlace::folder(reply, &items, legacy),
+        items,
+        legacy,
+        deleted,
+        kept: reply["retention_override"] == "keep",
+    })
+}
+
+fn delete_recording_notice(reply: &serde_json::Value) -> Notice {
     let deleted = reply["deleted"] == true || reply["state"] == "deleted";
+    let removed = reply["files_removed"].as_u64().unwrap_or_default() > 0;
     let done = if reply["recording_outcome"] == "already_absent" {
-        if reply["files_removed"].as_u64().unwrap_or_default() > 0 {
-            "The recording file was already absent. Remaining copies were deleted; the transcript and speakers remain."
+        if removed {
+            Key::MeetingRecordingAbsentCopies
         } else {
-            "The recording file was already absent. The transcript and speakers remain."
+            Key::MeetingRecordingAbsent
         }
     } else {
-        "Recording deleted. The transcript and speakers remain."
+        Key::MeetingRecordingDeleted
     };
     let pending = &reply["pending"];
-    let started =
-        pending["untouched"] == false || reply["files_removed"].as_u64().unwrap_or_default() > 0;
-    let advice = pending["advice"].as_str().unwrap_or_default();
-    let interrupted = "The recording isn’t fully deleted.";
-    if let Some(result) = crate::views::removal_result::LeftInPlace::read(reply)
-        && pending.is_null()
+    if pending.is_null()
+        && let Some(left) = recording_left(reply, deleted.then_some(done))
     {
-        let words = if deleted {
-            format!("{done} {}", result.words)
-        } else if reply["retention_override"] == "keep" {
-            format!("{} {}", result.words, retention::RETAINED_RECORDING_SAVED)
-        } else {
-            result.words
-        };
-        Notice::RemovalResult {
-            words,
-            details: result.details,
-            folder: result.folder,
-        }
+        Notice::Recording(left)
     } else if deleted {
-        Notice::Info(done.into())
+        Notice::Done(done)
     } else if pending.is_object() {
-        let lead = if pending["untouched"] == true && !started {
-            i18n::t_in(locale, Key::MeetingFailureNothingDeleted)
+        let lead = if pending["untouched"] == true && !removed {
+            Key::MeetingFailureNothingDeleted
         } else {
-            interrupted
+            Key::MeetingRecordingPartial
         };
         let summary = reply["pending_summary"]
             .as_str()
@@ -399,72 +752,80 @@ fn delete_recording_notice_in(locale: Locale, reply: &serde_json::Value) -> Noti
                     .map(|entry| entry.summary())
             })
             .unwrap_or_default();
-        Notice::RecordingDeletionPending(format!("{lead} {summary} {advice}").trim_end().into())
+        Notice::Recording(RecordingResult::Pending {
+            lead,
+            summary,
+            advice: pending["advice"].as_str().unwrap_or_default().into(),
+        })
     } else if let Ok(stop) =
         serde_json::from_value::<retention::Interruption>(reply["interruption"].clone())
     {
+        use retention::StopReason;
         let reason = match stop.reason {
-            retention::StopReason::TargetChanged => "the recording changed after confirmation",
-            _ => stop.reason.words(),
+            StopReason::TargetChanged => Key::MeetingRecordingStopChanged,
+            StopReason::PolicyChanged => Key::MeetingRecordingStopPolicy,
+            StopReason::PendingWriteFailed => Key::MeetingRecordingStopPending,
+            StopReason::ProgressWriteFailed => Key::MeetingRecordingStopProgress,
+            StopReason::Failed { code, .. } if code == "library_busy" => {
+                Key::MeetingRecordingStopBusy
+            }
+            StopReason::Failed { .. } => Key::MeetingRecordingStopFailed,
         };
-        let message = format!("Deletion stopped because {reason}. Try Delete recording again.");
-        if reply["recording_present"] == true {
-            Notice::Error(format!("The recording is still present. {message}"))
-        } else {
-            Notice::Error(message)
-        }
+        Notice::Recording(RecordingResult::Interrupted {
+            reason,
+            present: reply["recording_present"] == true,
+        })
     } else if reply["retention_error"].is_object() {
-        Notice::Error("The recording is still present. Check Activity and try again.".into())
+        Notice::Failure(Key::MeetingRecordingCheckActivity)
     } else if reply["retention_override"].as_str() == Some("delete_now") {
-        Notice::Info("Deletion requested. The recording is still present.".into())
+        Notice::Done(Key::MeetingRecordingRequested)
     } else if reply["recording_state"] == "available" {
-        Notice::Error("BroScribe couldn’t confirm deletion. Try again.".into())
+        Notice::Failure(Key::MeetingRecordingUnconfirmed)
     } else {
-        Notice::Info("The recording is already deleted or missing.".into())
+        Notice::Done(Key::MeetingRecordingGone)
     }
 }
 
 impl MeetingView {
-    pub(super) fn recording_request_block(
-        &self,
-        data: &MeetingData,
-        cx: &App,
-    ) -> Option<&'static str> {
+    #[cfg(test)]
+    pub(crate) fn emit_test_recording_result(&self, cx: &mut Context<Self>) {
+        let reply = serde_json::json!({
+            "retention_override": "keep",
+            "left_in_place": [{"path": "/synthetic/audio.wav", "reason": "changed"}],
+            "left_in_place_details": "Synthetic recording cleanup details",
+        });
+        self.emit_write_result(&delete_recording_notice(&reply), cx);
+    }
+
+    pub(super) fn recording_request_block(&self, data: &MeetingData, cx: &App) -> Option<Key> {
         let entry = data
             .retention_pending
             .as_ref()
             .filter(|_| data.retention_pending_saved)?;
         if entry.check_profile(self.state.read(cx).library()).is_err() {
-            Some(broscribe_core::cleanup::OTHER_PROFILE)
+            Some(Key::MenuReasonKeepOtherProfile)
         } else {
-            (!entry.untouched).then_some("This removal already started. Choose Try again.")
+            (!entry.untouched).then_some(Key::MenuReasonKeepRemovalStarted)
         }
     }
 
-    pub(super) fn recording_keep_reason(&self, data: &MeetingData, cx: &App) -> Option<MenuReason> {
-        use crate::i18n::Key;
+    pub(super) fn recording_keep_reason(&self, data: &MeetingData, cx: &App) -> Option<Key> {
         if let Some(reason) = self.recording_request_block(data, cx) {
-            Some(MenuReason::Key(
-                if reason == broscribe_core::cleanup::OTHER_PROFILE {
-                    Key::MenuReasonKeepOtherProfile
-                } else {
-                    Key::MenuReasonKeepRemovalStarted
-                },
-            ))
+            Some(reason)
         } else if is_referenced(data) {
-            Some(MenuReason::Key(Key::MenuReasonKeepOutsideLibrary))
+            Some(Key::MenuReasonKeepOutsideLibrary)
         } else if data.failed_missing_recording {
-            Some(MenuReason::Key(Key::MenuReasonKeepMissingRecording))
+            Some(Key::MenuReasonKeepMissingRecording)
         } else if !can_manage_recording(data) {
-            Some(MenuReason::Key(Key::MenuReasonKeepNoRecording))
+            Some(Key::MenuReasonKeepNoRecording)
         } else if data.meeting.recording.as_ref().is_some_and(|recording| {
             recording.retention_override == Some(RetentionOverride::DeleteNow)
         }) {
-            Some(MenuReason::Key(Key::MenuReasonKeepScheduledDeletion))
+            Some(Key::MenuReasonKeepScheduledDeletion)
         } else if self.dialog_open() {
-            Some(MenuReason::Key(Key::MenuReasonKeepCloseDialog))
+            Some(Key::MenuReasonKeepCloseDialog)
         } else {
-            self.busy.as_ref().map(|(_, wait)| MenuReason::Busy(wait))
+            self.busy.as_ref().map(|(_, wait)| *wait)
         }
     }
 
@@ -501,8 +862,7 @@ impl MeetingView {
     ) {
         self.dismiss_recording_retention(window, cx);
         let opener = request.opener.clone();
-        let spec = stop_keeping_confirmation(&effect);
-        request.approved = Some(effect);
+        request.approved = Some(effect.clone());
         self.recording_options_open = true;
         cx.notify();
         let cancel = cx.weak_entity();
@@ -511,7 +871,7 @@ impl MeetingView {
             opener,
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| Some(stop_keeping_confirmation(i18n::locale(cx), &effect)),
             move |_, cx| {
                 let _ = cancel.update(cx, |view, cx| {
                     view.recording_options_open = false;
@@ -578,7 +938,7 @@ impl MeetingView {
         let redo = request.redo;
         self.run_write_then_maybe(
             EditTarget::Recording,
-            "Wait until the retention choice is saved.",
+            Key::MeetingWaitKeep,
             window,
             cx,
             move |lib| {
@@ -608,41 +968,33 @@ impl MeetingView {
                     }
                     Ok(ops::RecordingKeepOutcome::Changed(edit, effect)) => {
                         if let Some(redo) = redo {
-                            view.finish_recording_keep_replay(redo, Ok(edit.recording), cx)
+                            view.finish_recording_keep_replay(redo, Ok(edit.recording))
                         } else {
-                            let (kind, message) = if let Some(effect) = effect {
-                                let timing = policy_effect(
-                                    &effect.status,
-                                    effect.policy,
-                                    broscribe_core::schema::now(),
-                                );
+                            let (kind, notice) = if let Some(effect) = effect {
                                 (
                                     MeetingEditKind::StopKeeping,
-                                    if effect.status.verdict == Verdict::Keep(KeepReason::Legacy) {
-                                        format!("Keep choice cleared. {timing}")
-                                    } else {
-                                        format!("Storage settings apply again. {timing}")
-                                    },
+                                    Notice::Recording(RecordingResult::StoppedKeeping(Box::new(
+                                        effect,
+                                    ))),
                                 )
                             } else {
                                 (
                                     MeetingEditKind::KeepRecording,
-                                    "Kept. Storage settings won’t delete this recording.".into(),
+                                    Notice::Done(Key::MeetingRecordingKept),
                                 )
                             };
                             view.remember_recording_keep(kind, edit.recording);
-                            Notice::Info(message)
+                            notice
                         }
                     }
                     Err(error) => {
                         if let Some(redo) = redo {
-                            view.finish_recording_keep_replay(redo, Err(error), cx)
+                            view.finish_recording_keep_replay(redo, Err(error))
                         } else {
-                            Notice::Error(failure_text(
-                                i18n::t(Key::MeetingFailureKeep, cx),
-                                &meeting_user_text_in(i18n::locale(cx), &error),
-                                "",
-                            ))
+                            Notice::FailedWithCause(
+                                Some(Key::MeetingFailureKeep),
+                                MeetingCause::from_core(&error),
+                            )
                         }
                     }
                 };
@@ -703,7 +1055,7 @@ impl MeetingView {
                             data.retention_pending_saved = pending.preview_only;
                             data.retention_pending = Some(pending);
                             view.recording_action_error(
-                                i18n::t(Key::MeetingFailureNothingDeleted, cx),
+                                Notice::Failure(Key::MeetingFailureNothingDeleted),
                                 cx,
                             );
                             if !view.recording_retention_open(cx) {
@@ -713,7 +1065,7 @@ impl MeetingView {
                             view.reload(window, cx);
                         } else {
                             view.recording_action_error(
-                                "The recording can’t be deleted now. Nothing was deleted.",
+                                Notice::Failure(Key::MeetingRecordingRefused),
                                 cx,
                             );
                         }
@@ -722,10 +1074,9 @@ impl MeetingView {
                     Err(error) => {
                         view.recording_options_open = false;
                         view.recording_action_error(
-                            &failure_text(
-                                i18n::t(Key::MeetingFailureDeleteCheck, cx),
-                                &error.user_text_in(i18n::locale(cx)),
-                                i18n::t(Key::MeetingFailureNothingDeleted, cx),
+                            Notice::FailedWithCause(
+                                Some(Key::MeetingFailureDeleteCheck),
+                                MeetingCause::Command(error),
                             ),
                             cx,
                         );
@@ -759,10 +1110,7 @@ impl MeetingView {
             self.edit_status.remove(&EditTarget::Recording);
             self.show_delete_recording_confirmation(opener, plan, window, cx);
         } else {
-            self.recording_action_error(
-                "The recording can’t be deleted now. Nothing was deleted.",
-                cx,
-            );
+            self.recording_action_error(Notice::Failure(Key::MeetingRecordingRefused), cx);
         }
         true
     }
@@ -774,128 +1122,21 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let blocked = plan["delete_blocked"].as_str();
-        let audio_stays = plan["audio_stays"] == true;
-        let items_to_remove = plan["items_to_remove"].as_u64();
-        let has_legacy_audio = plan.get("legacy_recording_kept").map_or_else(
-            || {
-                audio_stays
-                    && plan["left_in_place"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| item["reason"] == "legacy_audio")
-                    })
-            },
-            serde_json::Value::is_string,
-        );
-        let just_keep = audio_stays && items_to_remove == Some(0) && !has_legacy_audio;
-        if blocked.is_none() && has_legacy_audio && items_to_remove == Some(0) {
+        let preview = RecordingPlan::read(plan);
+        if preview.blocked.is_none() && preview.legacy && preview.items == Some(0) {
             self.recording_options_open = false;
-            if let Some(left) = crate::views::removal_result::LeftInPlace::read(plan) {
-                let notice = Notice::RemovalResult {
-                    words: left.words.clone(),
-                    details: left.details.clone(),
-                    folder: left.folder.clone(),
-                };
-                let label = preview_meeting_name(plan)
-                    .map(|name| format!("Recording cleanup for “{name}”"))
-                    .unwrap_or_else(|| "Recording cleanup".into());
-                self.state
-                    .read(cx)
-                    .activity()
-                    .clone()
-                    .update(cx, |feed, cx| {
-                        feed.removal_completed(label, left, cx);
-                    });
-                self.edit_status.insert(EditTarget::Recording, notice);
+            if let Some(left) = recording_left(plan, None) {
+                self.recording_receipt(&left, preview.name, cx);
+                self.edit_status
+                    .insert(EditTarget::Recording, Notice::Recording(left));
                 self.last_edit = Some(EditTarget::Recording);
                 cx.notify();
             }
             return;
         }
-        let when = if audio_stays {
-            match items_to_remove {
-                Some(0) => String::new(),
-                Some(1) => "One related file or folder will be removed.".into(),
-                Some(count) => format!("{count} related files or folders will be removed."),
-                None => "Any eligible playback copies and capture files will be removed.".into(),
-            }
-        } else if plan["recording_outcome"].as_str() == Some("already_absent") {
-            "The saved recording is missing. Any eligible capture files and playback copies will be permanently deleted.".into()
-        } else {
-            "The recording will be permanently deleted.".into()
-        };
-        let (verb, action) = match (just_keep, audio_stays) {
-            (true, _) => ("Keep", "Keep recording"),
-            (_, true) => ("Clean up", "Confirm cleanup"),
-            _ => ("Delete", "Delete recording"),
-        };
-        let question = match preview_meeting_name(plan) {
-            Some(meeting) => format!("{verb} the recording of “{meeting}”?"),
-            None => format!("{verb} this recording?"),
-        };
-        let mut spec = kit::ConfirmSpec::new(
-            kit::confirm_line("delete-recording-title", question),
-            "delete-recording-body",
-            "delete-recording-footer",
-            "delete-recording-cancel",
-            kit::confirm_line("delete-recording-confirm", action),
-        );
-        spec.scroll_title = true;
-        spec.irreversible = !just_keep && blocked.is_none();
-        spec.primary_action = just_keep;
-        if plan["preview_changed"] == true {
-            spec.status = Some((
-                kit::confirm_line(
-                    "delete-recording-plan-changed",
-                    "The deletion plan changed. Review it before confirming again.",
-                ),
-                StatusKind::Attention,
-            ));
-        }
-        if let Some(words) = blocked {
-            spec.title.1 = "Recording can’t be deleted now".into();
-            spec.cancel_key = crate::i18n::Key::CommonClose;
-            spec.action_visible = false;
-            spec.status = Some((
-                kit::confirm_line("delete-recording-blocked", words.to_owned()),
-                StatusKind::Failed,
-            ));
-        }
-        if blocked.is_none() && !when.is_empty() {
-            spec.goes
-                .push(kit::confirm_line("delete-recording-removes", when));
-        }
-        if blocked.is_none() {
-            let left =
-                crate::views::removal_result::LeftInPlace::recording_preview(plan, audio_stays);
-            if let Some(left) = left {
-                spec.stays
-                    .push(kit::confirm_line("delete-recording-retained", left.words));
-            } else if audio_stays {
-                spec.stays.push(kit::confirm_line(
-                    "delete-recording-effect",
-                    "The recording file will stay in place.",
-                ));
-            }
-            if audio_stays && !has_legacy_audio {
-                spec.changes.push(kit::confirm_line(
-                    "delete-recording-keep-override",
-                    retention::RETAINED_RECORDING_PREVIEW,
-                ));
-            }
-        }
-        spec.stays.push(kit::confirm_line(
-            "delete-recording-keeps",
-            "The transcript, speakers, and any AI results will stay.",
-        ));
-        if blocked.is_none() && plan["moved_original"].as_bool() == Some(true) {
-            spec.warning = Some(kit::confirm_line(
-                "delete-recording-only-copy",
-                "You moved the original into BroScribe. This is your only copy.",
-            ));
-        }
         let fence = plan["recording_fence"]
             .as_str()
-            .filter(|_| blocked.is_none())
+            .filter(|_| preview.blocked.is_none())
             .map(str::to_owned);
         self.recording_confirmation_fence.clone_from(&fence);
         let cancel = cx.weak_entity();
@@ -904,7 +1145,7 @@ impl MeetingView {
             opener,
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| Some(preview.spec_in(i18n::locale(cx))),
             move |_, cx| {
                 let _ = cancel.update(cx, |view, cx| {
                     view.recording_options_open = false;
@@ -929,6 +1170,48 @@ impl MeetingView {
         );
     }
 
+    fn recording_receipt(
+        &self,
+        result: &RecordingResult,
+        name: Option<RecordingName>,
+        cx: &mut Context<Self>,
+    ) {
+        let RecordingResult::Left {
+            items,
+            legacy,
+            details,
+            folder,
+            ..
+        } = result
+        else {
+            return;
+        };
+        let items = items.clone();
+        let legacy = *legacy;
+        self.state
+            .read(cx)
+            .activity()
+            .clone()
+            .update(cx, |feed, cx| {
+                feed.maintenance_removal_completed(
+                    details.clone(),
+                    folder.clone(),
+                    move |locale| {
+                        let label = match &name {
+                            Some(name) => i18n::fmt_in(
+                                locale,
+                                Key::MeetingRecordingCleanupFor,
+                                &[("name", &name.text_in(locale))],
+                            ),
+                            None => i18n::t_in(locale, Key::MeetingRecordingCleanup).to_owned(),
+                        };
+                        (label, LeftInPlace::words_in(&items, legacy, locale))
+                    },
+                    cx,
+                );
+            });
+    }
+
     fn delete_recording(&mut self, fence: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.write_refused_while_busy(&EditTarget::Recording, cx) {
             return;
@@ -946,7 +1229,7 @@ impl MeetingView {
         ]);
         self.run_write_then_maybe(
             EditTarget::Recording,
-            "Wait until the recording deletion is saved.",
+            Key::MeetingWaitDelete,
             window,
             cx,
             move |_| Ok(cli.run_blocking(&args, ChildKind::Command)),
@@ -956,37 +1239,36 @@ impl MeetingView {
                     view.reload(window, cx);
                     None
                 }
-                Ok(Ok(reply)) if reply["preview_changed"] == true => Some(Notice::Error(
-                    "The deletion plan changed. The recording can’t be deleted now.".into(),
-                )),
+                Ok(Ok(reply)) if reply["preview_changed"] == true => {
+                    Some(Notice::Failure(Key::MeetingRecordingChangedBlocked))
+                }
                 Ok(Ok(reply)) => {
                     if reply["deleted"].as_bool() == Some(true)
                         && view.details_delete_focus.is_focused(window)
                     {
                         view.focus_about(about::Section::Details, window, cx);
                     }
-                    if let Some(left) = crate::views::removal_result::LeftInPlace::read(&reply) {
-                        let label = format!("Recording cleanup for “{}”", view.window_title(cx));
-                        view.state
-                            .read(cx)
-                            .activity()
-                            .clone()
-                            .update(cx, |feed, cx| {
-                                feed.removal_completed(label, left, cx);
-                            });
+                    let notice = delete_recording_notice(&reply);
+                    // A partial deletion can leave files behind and a pending
+                    // request at the same time. Activity still needs its receipt.
+                    let name = RecordingName::Title(view.saved_title().map(str::to_owned));
+                    if let Notice::Recording(left @ RecordingResult::Left { .. }) = &notice {
+                        view.recording_receipt(left, Some(name), cx);
+                    } else if !reply["pending"].is_null()
+                        && let Some(left) = recording_left(&reply, None)
+                    {
+                        view.recording_receipt(&left, Some(name), cx);
                     }
-                    Some(delete_recording_notice_in(i18n::locale(cx), &reply))
+                    Some(notice)
                 }
-                Ok(Err(e)) => Some(Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureDelete, cx),
-                    &e.user_text_in(i18n::locale(cx)),
-                    "",
-                ))),
-                Err(e) => Some(Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureDelete, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                    "",
-                ))),
+                Ok(Err(e)) => Some(Notice::FailedWithCause(
+                    Some(Key::MeetingFailureDelete),
+                    MeetingCause::Command(e),
+                )),
+                Err(e) => Some(Notice::FailedWithCause(
+                    Some(Key::MeetingFailureDelete),
+                    MeetingCause::from_core(&e),
+                )),
             },
         );
     }
@@ -1010,82 +1292,129 @@ impl MeetingView {
         );
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let selection = this.update_in(cx, |view, window, cx| {
-                if !view.on_current_meeting(cx) || window.has_active_dialog(cx) {
-                    view.recording_options_open = false;
-                    cx.notify();
-                    return None;
-                }
-                let reply = match result {
-                    Ok(reply) => reply,
-                    Err(error) => {
+            let selection = this
+                .update_in(cx, |view, window, cx| {
+                    if !view.on_current_meeting(cx) || window.has_active_dialog(cx) {
                         view.recording_options_open = false;
-                        view.edit_status.insert(EditTarget::Processing, Notice::Error(
-                            failure_text(i18n::t(Key::MeetingFailureModels, cx), &error.user_text_in(i18n::locale(cx)), ""),
-                        ));
                         cx.notify();
                         return None;
                     }
-                };
-                let Some(search_confirmation) = reply["search"]["search_confirmation"].as_str() else {
-                    view.recording_options_open = false;
-                    view.edit_status.insert(EditTarget::Processing, Notice::Error(
-                        i18n::t(Key::MeetingFailureSearch, cx).into(),
-                    ));
-                    cx.notify();
-                    return None;
-                };
-                let search = Preview {
-                    label: reply["search"]["remote_search_provider"].as_str().map(str::to_owned),
-                    token: search_confirmation.to_owned(),
-                };
-                let list = super::super::settings::parse_models_list(&reply);
-                let installed = |id: &str| list.rows.iter().any(|model| model.id == id && model.installed() && model.platform_supported && model.license_verified);
-                let mut used = std::collections::HashSet::new();
-                let named = reply["profiles"].as_array().into_iter().flatten()
-                    .filter_map(|entry| Some((Some(entry["id"].as_str()?), entry)));
-                let mut options: Vec<_> = std::iter::once((None, &reply["active_speech_profile"]))
-                    .chain(named)
-                    .filter_map(|(profile, entry)| {
-                        let asr = entry["asr"].as_str()?;
-                        let fingerprint = entry["speech_profile_fingerprint"].as_str()?;
-                        (installed(asr) && used.insert(asr)).then(|| (
-                            profile.map(str::to_owned),
-                            list.model_name(asr),
-                            fingerprint.to_owned(),
-                        ))
-                    }).collect();
-                if options.len() == 1 {
-                    let (profile, name, fingerprint) = options.pop().unwrap();
-                    view.prepare_transcription_confirmation(profile, name, fingerprint, search, window, cx);
-                    return None;
-                }
-                if options.is_empty() {
-                    view.recording_options_open = false;
-                    view.edit_status.insert(EditTarget::Processing, Notice::Error(
-                        "Download a speech model in Settings › Speech models, then try again.".into(),
-                    ));
-                    cx.notify();
-                    return None;
-                }
-                let buttons: Vec<_> = std::iter::once(gpui::PromptButton::cancel("Cancel"))
-                    .chain(options.iter().map(|(_, name, _)| gpui::PromptButton::new(name.clone())))
-                    .collect();
-                let prompt = window.prompt(
-                    gpui::PromptLevel::Info,
-                    "Choose a speech model",
-                    None,
-                    &buttons,
-                    cx,
-                );
-                Some((prompt, options, search))
-            }).ok().flatten();
+                    let reply = match result {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            view.recording_options_open = false;
+                            view.edit_status.insert(
+                                EditTarget::Processing,
+                                Notice::FailedWithCause(
+                                    Some(Key::MeetingFailureModels),
+                                    MeetingCause::Command(error),
+                                ),
+                            );
+                            cx.notify();
+                            return None;
+                        }
+                    };
+                    let Some(search_confirmation) = reply["search"]["search_confirmation"].as_str()
+                    else {
+                        view.recording_options_open = false;
+                        view.edit_status.insert(
+                            EditTarget::Processing,
+                            Notice::Failure(Key::MeetingFailureSearch),
+                        );
+                        cx.notify();
+                        return None;
+                    };
+                    let search = Preview {
+                        label: reply["search"]["remote_search_provider"]
+                            .as_str()
+                            .map(str::to_owned),
+                        token: search_confirmation.to_owned(),
+                    };
+                    let list = super::super::settings::parse_models_list(&reply);
+                    let installed = |id: &str| {
+                        list.rows.iter().any(|model| {
+                            model.id == id
+                                && model.installed()
+                                && model.platform_supported
+                                && model.license_verified
+                        })
+                    };
+                    let mut used = std::collections::HashSet::new();
+                    let named = reply["profiles"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| Some((Some(entry["id"].as_str()?), entry)));
+                    let mut options: Vec<_> =
+                        std::iter::once((None, &reply["active_speech_profile"]))
+                            .chain(named)
+                            .filter_map(|(profile, entry)| {
+                                let asr = entry["asr"].as_str()?;
+                                let fingerprint = entry["speech_profile_fingerprint"].as_str()?;
+                                (installed(asr) && used.insert(asr)).then(|| {
+                                    (
+                                        profile.map(str::to_owned),
+                                        list.registry_name(asr).map(str::to_owned),
+                                        fingerprint.to_owned(),
+                                    )
+                                })
+                            })
+                            .collect();
+                    if options.len() == 1 {
+                        let (profile, name, fingerprint) = options.pop().unwrap();
+                        view.prepare_transcription_confirmation(
+                            profile,
+                            name,
+                            fingerprint,
+                            search,
+                            window,
+                            cx,
+                        );
+                        return None;
+                    }
+                    if options.is_empty() {
+                        view.recording_options_open = false;
+                        view.edit_status.insert(
+                            EditTarget::Processing,
+                            Notice::Failure(Key::MeetingReprocessDownloadModel),
+                        );
+                        cx.notify();
+                        return None;
+                    }
+                    let buttons: Vec<_> =
+                        std::iter::once(gpui::PromptButton::cancel(i18n::t(Key::CommonCancel, cx)))
+                            .chain(options.iter().map(|(_, name, _)| {
+                                gpui::PromptButton::new(name.clone().unwrap_or_else(|| {
+                                    i18n::t(Key::SetupUnnamedModel, cx).to_owned()
+                                }))
+                            }))
+                            .collect();
+                    let prompt = window.prompt(
+                        gpui::PromptLevel::Info,
+                        i18n::t(Key::MeetingReprocessChooseModel, cx),
+                        None,
+                        &buttons,
+                        cx,
+                    );
+                    Some((prompt, options, search))
+                })
+                .ok()
+                .flatten();
             if let Some((prompt, options, search)) = selection {
                 let choice = prompt.await.ok().and_then(|choice| choice.checked_sub(1));
                 let _ = this.update_in(cx, |view, window, cx| {
                     if view.on_current_meeting(cx) && !window.has_active_dialog(cx) {
-                        if let Some((profile, name, fingerprint)) = choice.and_then(|choice| options.into_iter().nth(choice)) {
-                            view.prepare_transcription_confirmation(profile, name, fingerprint, search, window, cx);
+                        if let Some((profile, name, fingerprint)) =
+                            choice.and_then(|choice| options.into_iter().nth(choice))
+                        {
+                            view.prepare_transcription_confirmation(
+                                profile,
+                                name,
+                                fingerprint,
+                                search,
+                                window,
+                                cx,
+                            );
                             return;
                         }
                         view.delete_focus.focus(window, cx);
@@ -1094,13 +1423,14 @@ impl MeetingView {
                     cx.notify();
                 });
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn prepare_transcription_confirmation(
         &mut self,
         profile: Option<String>,
-        name: String,
+        name: Option<String>,
         expected_profile: String,
         search: Preview<Option<String>>,
         window: &mut Window,
@@ -1123,7 +1453,7 @@ impl MeetingView {
             self.recording_options_open = false;
             self.edit_status.insert(
                 EditTarget::Processing,
-                Notice::Error(i18n::t(Key::MeetingFailureRetention, cx).into()),
+                Notice::Failure(Key::MeetingFailureRetention),
             );
             cx.notify();
             return;
@@ -1139,6 +1469,83 @@ impl MeetingView {
         self.confirm_transcription(approval, false, window, cx);
     }
 
+    fn transcription_spec(
+        approval: &TranscriptionConfirmation,
+        changed: bool,
+        locale: Locale,
+    ) -> kit::ConfirmSpec {
+        let text = |key| i18n::t_in(locale, key);
+        let name = approval
+            .name
+            .as_deref()
+            .unwrap_or_else(|| text(Key::SetupUnnamedModel));
+        let search = approval.search.label.as_deref().map_or_else(
+            || text(Key::MeetingReprocessSearchLocal).to_owned(),
+            |destination| {
+                i18n::fmt_in(
+                    locale,
+                    Key::MeetingReprocessSearchRemote,
+                    &[("destination", destination)],
+                )
+            },
+        );
+        let mut spec = kit::ConfirmSpec::new(
+            kit::confirm_line("transcribe-again-title", text(Key::MeetingReprocessTitle)),
+            "transcribe-again-body",
+            "transcribe-again-footer",
+            "transcribe-again-cancel",
+            kit::confirm_line(
+                "transcribe-again-confirm",
+                text(Key::MeetingReprocessConfirm),
+            ),
+        );
+        spec.warning = Some(kit::confirm_line(
+            "transcribe-again-effect",
+            text(approval.mode.effect()),
+        ));
+        spec.changes.push(kit::confirm_line(
+            "transcribe-again-model",
+            i18n::fmt_in(locale, Key::MeetingReprocessModel, &[("model", name)]),
+        ));
+        spec.changes.push(kit::confirm_line(
+            "transcribe-again-corrections",
+            text(Key::MeetingReprocessCorrections),
+        ));
+        spec.changes.push(kit::confirm_line(
+            "transcribe-again-samples",
+            text(Key::MeetingReprocessSamples),
+        ));
+        spec.changes.push(kit::confirm_line(
+            "transcribe-again-results",
+            text(Key::MeetingReprocessResults),
+        ));
+        spec.changes
+            .push(kit::confirm_line("transcribe-again-search", search));
+        if approval.retention.label == ReprocessRetention::Legacy {
+            spec.stays.push(kit::confirm_line(
+                "transcribe-again-retention",
+                text(Key::MeetingReprocessLegacy),
+            ));
+        } else if let Some(retention) = retention_label(&approval.retention.label, locale) {
+            spec.changes
+                .push(kit::confirm_line("transcribe-again-retention", retention));
+            spec.caveat = Some(kit::confirm_line(
+                "transcribe-again-retention-completion",
+                text(Key::MeetingReprocessRetentionCompletion),
+            ));
+        }
+        if changed {
+            spec.status = Some((
+                kit::confirm_line(
+                    "transcribe-again-retention-changed",
+                    text(Key::MeetingReprocessRetentionChanged),
+                ),
+                StatusKind::Attention,
+            ));
+        }
+        spec
+    }
+
     fn confirm_transcription(
         &self,
         approval: TranscriptionConfirmation,
@@ -1146,68 +1553,20 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let search = approval.search.label.as_ref().map_or_else(
-            || "Search will keep transcript text on this computer.".into(),
-            |destination| format!("Search sends transcript text to {destination}."),
-        );
-        let mut spec = kit::ConfirmSpec::new(
-            kit::confirm_line("transcribe-again-title", "Transcribe this meeting again?"),
-            "transcribe-again-body",
-            "transcribe-again-footer",
-            "transcribe-again-cancel",
-            kit::confirm_line("transcribe-again-confirm", "Transcribe again"),
-        );
-        spec.warning = Some(kit::confirm_line(
-            "transcribe-again-effect",
-            approval.mode.effect(),
-        ));
-        spec.changes.push(kit::confirm_line(
-            "transcribe-again-model",
-            format!("Speech model: {}", approval.name),
-        ));
-        spec.changes.push(kit::confirm_line(
-            "transcribe-again-corrections",
-            "BroScribe carries over speaker corrections when it can match the line. It removes unmatched corrections and leaves a review note.",
-        ));
-        spec.changes.push(kit::confirm_line(
-            "transcribe-again-samples",
-            "Voice samples learned from corrected lines are removed if the new transcript or speaker analysis no longer supports them.",
-        ));
-        spec.changes.push(kit::confirm_line(
-            "transcribe-again-results",
-            "AI results may need to be regenerated.",
-        ));
-        spec.changes
-            .push(kit::confirm_line("transcribe-again-search", search));
-        if approval.retention.label == ReprocessRetention::Legacy {
-            spec.stays.push(kit::confirm_line(
-                "transcribe-again-retention",
-                "BroScribe keeps this recording because an older version made it.",
-            ));
-        } else if let Some(retention) = retention_label(&approval.retention.label) {
-            spec.changes
-                .push(kit::confirm_line("transcribe-again-retention", retention));
-            spec.caveat = Some(kit::confirm_line(
-                "transcribe-again-retention-completion",
-                "The retention policy and meeting choice in effect when transcription finishes determine whether BroScribe deletes the recording.",
-            ));
-        }
-        if changed {
-            spec.status = Some((
-                kit::confirm_line(
-                    "transcribe-again-retention-changed",
-                    "The retention consequence changed. Review it before confirming again.",
-                ),
-                StatusKind::Attention,
-            ));
-        }
+        let display = approval.clone();
         let cancel = cx.weak_entity();
         let confirm = cancel.clone();
         kit::confirm_dialog(
             self.delete_focus.clone(),
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                Some(Self::transcription_spec(
+                    &display,
+                    changed,
+                    i18n::locale(cx),
+                ))
+            },
             move |_, cx| {
                 let _ = cancel.update(cx, |view, cx| {
                     view.recording_options_open = false;
@@ -1274,12 +1633,12 @@ impl MeetingView {
                             );
                             None
                         }
-                        Ok(_) => Some("The recording changed. Choose a model again."),
-                        Err(_) => Some(i18n::t(Key::MeetingFailureRetention, cx)),
+                        Ok(_) => Some(Key::MeetingReprocessRecordingChanged),
+                        Err(_) => Some(Key::MeetingFailureRetention),
                     };
                     if let Some(error) = error {
                         view.edit_status
-                            .insert(EditTarget::Processing, Notice::Error(error.into()));
+                            .insert(EditTarget::Processing, Notice::Failure(error));
                     }
                 }
                 view.recording_options_open = false;
@@ -1293,9 +1652,8 @@ impl MeetingView {
         matches!(self.state.read(cx).route(), Route::Meeting { id } if *id == self.meeting_id)
     }
 
-    fn recording_action_error(&mut self, words: &str, cx: &mut Context<Self>) {
-        self.edit_status
-            .insert(EditTarget::Recording, Notice::Error(words.into()));
+    fn recording_action_error(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.edit_status.insert(EditTarget::Recording, notice);
         cx.notify();
     }
 
@@ -1348,12 +1706,11 @@ impl MeetingView {
     ) -> Button {
         kit::design_button(
             id,
-            "Delete recording",
+            i18n::t(Key::MeetingDeleteRecording, cx),
             kit::ActionStyle {
                 variant: kit::ActionVariant::Outline,
                 size: kit::ActionSize::Small,
-                disabled_reason: (!enabled)
-                    .then(|| "Wait for the current recording action.".into()),
+                disabled_reason: (!enabled).then(|| i18n::t(Key::MeetingWaitCurrent, cx).into()),
                 ..Default::default()
             },
             cx,
@@ -1387,7 +1744,7 @@ impl MeetingView {
                 size: kit::ActionSize::Small,
                 disabled_reason: self
                     .recording_keep_reason(data, cx)
-                    .map(|reason| reason.text_in(crate::i18n::locale(cx)).into()),
+                    .map(|reason| i18n::t(reason, cx).into()),
                 ..Default::default()
             },
             cx,
@@ -1486,7 +1843,11 @@ impl MeetingView {
                 )
                 && matches!(
                     self.edit_status.get(&EditTarget::Recording),
-                    Some(Notice::Info(_))
+                    Some(
+                        Notice::Info(_)
+                            | Notice::Done(_)
+                            | Notice::Recording(RecordingResult::StoppedKeeping(_))
+                    )
                 )
         });
         match undo {
@@ -1564,14 +1925,14 @@ impl MeetingView {
         let state = self.state.read(cx);
         let config = state.config();
         let blocked = self.recording_request_block(data, cx);
-        let other_profile = blocked == Some(broscribe_core::cleanup::OTHER_PROFILE);
+        let other_profile = blocked == Some(Key::MenuReasonKeepOtherProfile);
         let can_manage = !is_referenced(data) && blocked.is_none();
         let reason = retention_description(data, config, i18n::locale(cx));
         let notice = self.edit_status.get(&EditTarget::Recording);
         let duplicates_advice = matches!(
             notice,
-            Some(Notice::RecordingDeletionPending(words))
-                if data.retention_pending.as_ref().is_some_and(|entry| words.contains(entry.current_advice()))
+            Some(Notice::Recording(RecordingResult::Pending { advice, .. }))
+                if data.retention_pending.as_ref().is_some_and(|entry| advice == entry.current_advice())
         );
         let writing_recording = matches!(&self.busy, Some((EditTarget::Recording, _)));
         kit::stack()
@@ -1622,7 +1983,7 @@ impl MeetingView {
                 text_line(
                     "meeting-recording-explanation",
                     Role::Label,
-                    recording_retention_explanation(data, config, other_profile),
+                    recording_retention_explanation(i18n::locale(cx), data, config, other_profile),
                 )
                 .text_role(TextRole::Body),
             )
@@ -1659,7 +2020,7 @@ impl MeetingView {
             })
             .child(kit::text_action(
                 "recording-retention-storage-settings",
-                "Storage settings",
+                i18n::t(Key::MeetingRecordingStorage, cx),
                 cx,
                 |view, window, cx| {
                     view.dismiss_recording_retention(window, cx);
@@ -1693,7 +2054,7 @@ impl MeetingView {
                     .gap(kit::SPACE_2)
                     .child(kit::text_action(
                         "recording-pending-copy",
-                        "Copy details",
+                        i18n::t(Key::CommonCopyDetails, cx),
                         cx,
                         move |_, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(details.clone()));
@@ -1707,7 +2068,7 @@ impl MeetingView {
                                 let id = id.clone();
                                 kit::text_action(
                                     "recording-show-folder",
-                                    "Show folder",
+                                    i18n::t(Key::ActivityActionShowFolder, cx),
                                     cx,
                                     move |view, _, cx| {
                                         crate::views::delete_meeting::show_meeting_folder(
@@ -1766,7 +2127,7 @@ impl MeetingView {
                     .children((saved && !foreign).then(|| {
                         button(
                             "recording-pending-retry",
-                            "Try again",
+                            i18n::t(Key::CommonTryAgain, cx),
                             self.busy.is_none(),
                             cx,
                             move |view, window, cx| {
@@ -1782,7 +2143,7 @@ impl MeetingView {
                 text_line(
                     format!("recording-pending-item-{index}"),
                     Role::Label,
-                    format!("{name} — {}", item.reason.words()),
+                    format!("{name} — {}", i18n::t(recovery_reason(item.reason), cx)),
                 )
                 .text_role(TextRole::Body)
             }))
@@ -1801,7 +2162,7 @@ impl MeetingView {
         let cli = self.state.read(cx).cli().clone();
         self.run_write_then_maybe(
             EditTarget::Recording,
-            "Wait until recording cleanup finishes.",
+            Key::MeetingWaitCleanup,
             window,
             cx,
             move |_| Ok(cli.run_blocking(&args, ChildKind::Command)),
@@ -1826,34 +2187,38 @@ impl MeetingView {
                                 .as_array()
                                 .is_some_and(|items| !items.is_empty()) =>
                     {
-                        delete_recording_notice_in(i18n::locale(cx), &reply)
+                        delete_recording_notice(&reply)
                     }
-                    Ok(Ok(reply))
-                        if let Some(details) =
-                            crate::views::activity::dismissal_details(&reply) =>
-                    {
-                        Notice::RemovalResult {
-                            words: crate::views::activity::cleanup_feedback_in(
-                                &reply,
-                                i18n::locale(cx),
-                            )
-                            .1,
+                    Ok(Ok(mut reply)) => {
+                        let details = crate::views::activity::dismissal_details(&reply);
+                        // Keep only the operands used for a non-pending cleanup reply.
+                        if let Some(fields) = reply.as_object_mut() {
+                            fields.retain(|key, _| {
+                                matches!(
+                                    key.as_str(),
+                                    "state"
+                                        | "target"
+                                        | "message"
+                                        | "consequence"
+                                        | "storage_rule"
+                                        | "waiting"
+                                )
+                            });
+                        }
+                        let done =
+                            crate::views::activity::cleanup_feedback_in(&reply, i18n::locale(cx)).0
+                                == StatusKind::Done;
+                        Notice::Recording(RecordingResult::Cleanup {
+                            reply,
                             details,
-                            folder: None,
-                        }
-                    }
-                    Ok(Ok(reply)) => {
-                        match crate::views::activity::cleanup_feedback_in(&reply, i18n::locale(cx))
-                        {
-                            (StatusKind::Done, words) => Notice::Info(words),
-                            (_, words) => Notice::Error(words),
-                        }
+                            done,
+                        })
                     }
                     Ok(Err(err)) if err.code == "cleanup_not_pending" => {
-                        Notice::Error(i18n::t(Key::MeetingFailureCleanup, cx).into())
+                        Notice::Failure(Key::MeetingFailureCleanup)
                     }
-                    Ok(Err(err)) => Notice::Error(err.user_text_in(i18n::locale(cx))),
-                    Err(err) => Notice::Error(meeting_user_text_in(i18n::locale(cx), &err)),
+                    Ok(Err(err)) => Notice::FailedWithCause(None, MeetingCause::Command(err)),
+                    Err(err) => Notice::FailedWithCause(None, MeetingCause::from_core(&err)),
                 })
             },
         );
@@ -2134,6 +2499,20 @@ mod tests {
         assert!(tree.all("confirmation-irreversible").is_empty());
         assert_eq!(tree.read(tree.find("delete-recording-blocked")).1, blocked);
         assert_eq!(tree.read(tree.find("delete-recording-cancel")).1, "Close");
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let tree = visual.update(draw_and_read);
+            assert_eq!(
+                tree.read(tree.find("delete-recording-blocked")).1,
+                i18n::t_in(locale, Key::MeetingRecordingBlockJob)
+            );
+            assert_eq!(
+                tree.read(tree.find("delete-recording-cancel")).1,
+                i18n::t_in(locale, Key::CommonClose)
+            );
+            assert!(tree.all("delete-recording-confirm").is_empty());
+        }
         click(visual, "delete-recording-cancel", Role::Button);
         visual.run_until_parked();
         let calls = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
@@ -2165,12 +2544,23 @@ mod tests {
             tree.read(tree.find("delete-recording-removes")).1,
             "The recording will be permanently deleted."
         );
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("delete-recording-removes")).1,
+            i18n::t_in(Locale::FrFr, Key::MeetingRecordingPermanent)
+        );
         fixture::reply(dir.path(), json!({ "deleted": true }));
         click(visual, "delete-recording-confirm", Role::Button);
         visual.run_until_parked();
         let calls = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert!(
-            calls.contains("--yes --expected-recording idle-fence"),
+            calls
+                .matches("--yes --expected-recording idle-fence")
+                .count()
+                == 1
+                && calls.matches("--dry-run").count() == 2,
             "{calls}"
         );
     }
@@ -2430,19 +2820,31 @@ mod tests {
         entry.items[0].reason = Doubt::Unreadable;
         entry.advice = broscribe_core::cleanup::ADVICE.into();
         let reply = serde_json::json!({"state": "pending", "pending": entry});
-        let Notice::RecordingDeletionPending(words) = delete_recording_notice(&reply) else {
+        let Notice::Recording(receipt @ RecordingResult::Pending { .. }) =
+            delete_recording_notice(&reply)
+        else {
             panic!("expected a pending removal");
         };
+        let words = receipt.text_in(Locale::EnUs);
         assert!(words.contains("couldn't be read"), "{words}");
         assert!(words.contains(&entry.advice), "{words}");
 
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let translated = receipt.text_in(locale);
+            assert!(translated.starts_with(i18n::t_in(locale, Key::MeetingFailureNothingDeleted)));
+            assert!(!translated.contains("couldn't be read"));
+            assert!(!translated.contains(&entry.advice));
+        }
         entry.untouched = false;
         entry.items[0].reason = Doubt::InUse;
         entry.advice = "Try again when it finishes.".into();
         let reply = serde_json::json!({"state": "pending", "pending": entry});
-        let Notice::RecordingDeletionPending(words) = delete_recording_notice(&reply) else {
+        let Notice::Recording(receipt @ RecordingResult::Pending { .. }) =
+            delete_recording_notice(&reply)
+        else {
             panic!("expected a pending recording deletion");
         };
+        let words = receipt.text_in(Locale::EnUs);
         assert!(
             words.contains("The recording isn’t fully deleted"),
             "{words}"
@@ -2795,6 +3197,19 @@ mod tests {
                     .contains("audio.m4a")
             );
         });
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let tree = visual.update(draw_and_read);
+            let line = tree.read(tree.find("recording-pending-item-0")).1;
+            assert_eq!(
+                line,
+                format!(
+                    "audio.m4a — {}",
+                    i18n::t_in(locale, Key::MeetingRecoveryOwner)
+                )
+            );
+        }
         click(visual, "recording-pending-copy", Role::Button);
         assert_eq!(
             visual.read_from_clipboard().and_then(|item| item.text()),
@@ -3107,8 +3522,13 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(view.read_with(visual, |view, _| view.undo_edits.len()), 1);
         assert!(view.read_with(visual, |view, _| {
-            recording_retention_explanation(view.data.as_ref().unwrap(), &config, false)
-                .starts_with("This recording is kept.")
+            recording_retention_explanation(
+                Locale::EnUs,
+                view.data.as_ref().unwrap(),
+                &config,
+                false,
+            )
+            .starts_with("This recording is kept.")
         }));
         let opts = RetentionOptions {
             meetings: Some(vec![id.clone()]),
@@ -3335,8 +3755,8 @@ mod tests {
         });
         assert!(matches!(
             delete_recording_notice(&reply),
-            Notice::RecordingDeletionPending(words)
-                if words == "Nothing was deleted. 1 item may still be in use. Try again when it finishes."
+            Notice::Recording(receipt @ RecordingResult::Pending {..})
+                if receipt.text_in(Locale::EnUs) == "Nothing was deleted. 1 item may still be in use. Try again when it finishes."
         ));
     }
 
@@ -3350,7 +3770,7 @@ mod tests {
         });
         assert!(matches!(
             delete_recording_notice(&reply),
-            Notice::Error(words) if words == "The recording is still present. Deletion stopped because BroScribe couldn’t save a removal request. Try Delete recording again."
+            Notice::Recording(receipt @ RecordingResult::Interrupted {..}) if receipt.text_in(Locale::EnUs) == "The recording is still present. Deletion stopped because BroScribe couldn’t save a removal request. Try Delete recording again."
         ));
     }
 
@@ -3366,9 +3786,12 @@ mod tests {
                 "items": [{ "path": "/cache/playback/x.wav", "reason": "not_removed" }],
             },
         });
-        let Notice::RecordingDeletionPending(words) = delete_recording_notice(&pending) else {
+        let Notice::Recording(receipt @ RecordingResult::Pending { .. }) =
+            delete_recording_notice(&pending)
+        else {
             panic!("pending is no success");
         };
+        let words = receipt.text_in(Locale::EnUs);
         assert!(
             words.starts_with("The recording isn’t fully deleted."),
             "{words}"
@@ -3379,17 +3802,18 @@ mod tests {
         no_files["files_removed"] = 0.into();
         assert!(matches!(
             delete_recording_notice(&no_files),
-            Notice::RecordingDeletionPending(words) if words.starts_with("The recording isn’t fully deleted.")
+            Notice::Recording(receipt @ RecordingResult::Pending {..}) if receipt.text_in(Locale::EnUs).starts_with("The recording isn’t fully deleted.")
         ));
         no_files["pending"]["untouched"] = true.into();
         assert!(matches!(
             delete_recording_notice(&no_files),
-            Notice::RecordingDeletionPending(words) if words.starts_with("Nothing was deleted.")
+            Notice::Recording(receipt @ RecordingResult::Pending {..}) if receipt.text_in(Locale::EnUs).starts_with("Nothing was deleted.")
         ));
-        let Notice::Info(done) = delete_recording_notice(&serde_json::json!({"deleted": true}))
+        let Notice::Done(done) = delete_recording_notice(&serde_json::json!({"deleted": true}))
         else {
             panic!("deleted");
         };
+        let done = i18n::t_in(Locale::EnUs, done);
         assert_eq!(
             done,
             "Recording deleted. The transcript and speakers remain."
@@ -3399,8 +3823,8 @@ mod tests {
                 "deleted": true,
                 "left_in_place": [{ "path": "/synthetic/.queue/job/audio.wav", "reason": "legacy_staged_audio" }],
             })),
-            Notice::RemovalResult { words, .. }
-                if words.starts_with(done.as_str()) && words.contains("Staged audio file")
+            Notice::Recording(receipt @ RecordingResult::Left { .. })
+                if receipt.text_in(Locale::EnUs).starts_with(done) && receipt.text_in(Locale::EnUs).contains("Staged audio file")
         ));
         assert!(matches!(
             delete_recording_notice(&serde_json::json!({
@@ -3408,16 +3832,16 @@ mod tests {
                 "retention_override": "keep",
                 "left_in_place": [{ "path": "audio.wav", "reason": "changed" }],
             })),
-            Notice::RemovalResult { words, .. }
-                if words.contains("Choose Stop keeping to use the Storage rule again.")
+            Notice::Recording(receipt @ RecordingResult::Left { .. })
+                if receipt.text_in(Locale::EnUs).contains("Choose Stop keeping to use the Storage rule again.")
         ));
         assert!(matches!(
             delete_recording_notice(&serde_json::json!({
                 "deleted": false,
                 "left_in_place": [{ "path": "/synthetic/old-meeting/audio.m4a", "reason": "legacy_audio" }],
             })),
-            Notice::RemovalResult { words, folder, details }
-                if words == broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+            Notice::Recording(ref receipt @ RecordingResult::Left { ref folder, ref details, .. })
+                if receipt.text_in(Locale::EnUs) == broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
                     && folder.as_deref() == Some(std::path::Path::new("/synthetic/old-meeting"))
                     && details.contains("/synthetic/old-meeting/audio.m4a")
         ));
@@ -3427,7 +3851,7 @@ mod tests {
                 "retention_override": "delete_now",
                 "retention_error": { "code": "library_busy", "message": "x" },
             })),
-            Notice::Error(_)
+            Notice::Failure(Key::MeetingRecordingCheckActivity)
         ));
     }
 
@@ -3502,14 +3926,14 @@ mod tests {
                 i18n::t_in(locale, Key::MeetingHeaderInterrupted)
             );
         }
-        let why = recording_retention_explanation(&data, &config, false);
+        let why = recording_retention_explanation(Locale::EnUs, &data, &config, false);
         assert!(why.contains("couldn't be removed"), "{why}");
         assert!(why.contains(broscribe_core::cleanup::ADVICE), "{why}");
         assert!(!why.contains("background work"), "{why}");
         assert!(!why.contains(".queue"), "{why}");
 
         data.retention_pending_saved = false;
-        let why = recording_retention_explanation(&data, &config, false);
+        let why = recording_retention_explanation(Locale::EnUs, &data, &config, false);
         assert!(
             why.contains("Choose Delete recording to review a new request."),
             "{why}"
@@ -3550,7 +3974,9 @@ mod tests {
                 blocking_speakers: Vec::new(),
             },
         };
-        let spec = stop_keeping_confirmation(&effect);
+        let spec = stop_keeping_confirmation(Locale::EnUs, &effect);
+        assert!(spec.goes.is_empty());
+        assert_eq!(spec.changes.len(), 1);
         assert!(!spec.primary_action);
         assert!(
             !spec.irreversible,
@@ -3645,7 +4071,7 @@ mod tests {
                 })
             };
             let mut models = json!({
-                "models": [model(&active.asr, "Active test model")],
+                "models": [model(&active.asr, "")],
                 "search": {
                     "search_confirmation": expected_search,
                     "remote_search_provider": paired.then_some("Synthetic Search (https://search.example.test)"),
@@ -3674,14 +4100,15 @@ mod tests {
             let meeting = main.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
             let mut visual = VisualTestContext::from_window(window, cx);
             let calls = || std::fs::read_to_string(dir.path().join("args.log")).unwrap();
-            let open = |visual: &mut VisualTestContext| {
+            let open = |visual: &mut VisualTestContext, locale| {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
                 visual.update(|window, cx| {
                     meeting.update(cx, |view, cx| view.offer_transcribe_again(window, cx))
                 });
                 visual.run_until_parked();
                 if paired {
                     let (title, _) = visual.pending_prompt().unwrap();
-                    assert_eq!(title, "Choose a speech model");
+                    assert_eq!(title, i18n::t_in(locale, Key::MeetingReprocessChooseModel));
                     visual.simulate_prompt_answer("Whisper Small");
                     visual.run_until_parked();
                 }
@@ -3689,7 +4116,7 @@ mod tests {
                 assert!(focused(visual, "transcribe-again-cancel"));
                 assert!(!calls().contains(" reprocess "));
             };
-            open(&mut visual);
+            open(&mut visual, Locale::EnUs);
             let tree = visual.update(draw_and_read);
             let effect = tree.read(tree.find("transcribe-again-effect")).1;
             if paired {
@@ -3741,7 +4168,10 @@ mod tests {
             assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
             assert!(visual.update(|window, _| opener.is_focused(window)));
 
-            open(&mut visual);
+            open(
+                &mut visual,
+                if paired { Locale::PtBr } else { Locale::EnUs },
+            );
             fixture::reply(dir.path(), json!({"state": "queued"}));
             if !paired {
                 // Change only the files, as a CLI or another process would.
@@ -3776,7 +4206,75 @@ mod tests {
                 .unwrap();
                 check_updated_confirmation(&mut visual, "keep this recording");
             }
+            // Relabel the same approval, including the revised retention choice.
+            for locale in [Locale::FrFr, Locale::PtBr] {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                visual.run_until_parked();
+                let tree = visual.update(draw_and_read);
+                let text = |key| i18n::t_in(locale, key);
+                tree.assert_button_label(
+                    "transcribe-again-confirm",
+                    text(Key::MeetingReprocessConfirm),
+                );
+                tree.assert_button_label("transcribe-again-cancel", text(Key::CommonCancel));
+                let (model, effect, retention) = if paired {
+                    (
+                        "Whisper Small",
+                        Key::MeetingReprocessFull,
+                        Key::MeetingReprocessDeleteOnCompletion,
+                    )
+                } else {
+                    assert_eq!(
+                        tree.read(tree.find("transcribe-again-retention-changed")).1,
+                        text(Key::MeetingReprocessRetentionChanged)
+                    );
+                    (
+                        text(Key::SetupUnnamedModel),
+                        Key::MeetingReprocessWordsOnly,
+                        Key::MeetingReprocessKeep,
+                    )
+                };
+                assert_eq!(
+                    tree.read(tree.find("transcribe-again-model")).1,
+                    i18n::fmt_in(locale, Key::MeetingReprocessModel, &[("model", model)])
+                );
+                assert_eq!(
+                    tree.read(tree.find("transcribe-again-effect")).1,
+                    text(effect)
+                );
+                assert_eq!(
+                    tree.read(tree.find("transcribe-again-retention")).1,
+                    text(retention)
+                );
+                let search = tree.read(tree.find("transcribe-again-search")).1;
+                if paired {
+                    assert_eq!(
+                        search,
+                        i18n::fmt_in(
+                            locale,
+                            Key::MeetingReprocessSearchRemote,
+                            &[(
+                                "destination",
+                                "Synthetic Search (https://search.example.test)"
+                            )],
+                        )
+                    );
+                } else {
+                    assert_eq!(search, text(Key::MeetingReprocessSearchLocal));
+                }
+                assert!(focused(&mut visual, "transcribe-again-cancel"));
+                assert!(!calls().contains(" reprocess "));
+            }
             click(&mut visual, "transcribe-again-confirm", Role::Button);
+            for locale in [Locale::PtBr, Locale::FrFr] {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                visual.run_until_parked();
+                let tree = visual.update(draw_and_read);
+                assert_eq!(
+                    tree.read(tree.find("meeting-transcription-write")).1,
+                    i18n::t_in(locale, Key::MeetingReprocessQueued)
+                );
+            }
             let calls = calls();
             let commands: Vec<_> = calls
                 .lines()
@@ -3836,6 +4334,7 @@ mod tests {
                 input.search_confirmation.as_deref(),
                 Some(expected_search.as_str())
             );
+            visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         }
     }
 

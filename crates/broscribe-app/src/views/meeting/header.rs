@@ -372,25 +372,23 @@ impl MeetingView {
         ]);
         self.run_write_then(
             EditTarget::Processing,
-            "Wait until transcription is queued.",
+            Key::MeetingWaitQueue,
             window,
             cx,
             move |_| Ok(cli.run_blocking(&args, crate::jobs::ChildKind::Command)),
             |view, result, _, cx| match result {
                 Ok(Ok(_)) => {
                     view.state.update(cx, |state, cx| state.kick_jobs(cx));
-                    Notice::Info("Transcription queued.".to_owned())
+                    Notice::Done(Key::MeetingReprocessQueued)
                 }
-                Ok(Err(error)) => Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureQueue, cx),
-                    &error.user_text_in(i18n::locale(cx)),
-                    "",
-                )),
-                Err(error) => Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureQueue, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &error),
-                    "",
-                )),
+                Ok(Err(error)) => Notice::FailedWithCause(
+                    Some(Key::MeetingFailureQueue),
+                    MeetingCause::Command(error),
+                ),
+                Err(error) => Notice::FailedWithCause(
+                    Some(Key::MeetingFailureQueue),
+                    MeetingCause::from_core(&error),
+                ),
             },
         );
     }
@@ -415,7 +413,7 @@ impl MeetingView {
         let kept = recording_actions::is_kept(data);
         let keep_reason = self
             .recording_keep_reason(data, cx)
-            .map(|reason| reason.text_in(locale));
+            .map(|reason| i18n::t_in(locale, reason));
         let rename_label = crate::i18n::t_in(locale, crate::i18n::Key::MenuMeetingRename);
         let transcribe_again_label = crate::i18n::t_menu_in(
             locale,
@@ -647,7 +645,7 @@ impl MeetingView {
                                     Self::submit_rename,
                                 )
                                 .when_some(self.busy.as_ref(), |button, (_, reason)| {
-                                    button.tooltip(*reason)
+                                    button.tooltip(i18n::t(*reason, cx))
                                 })
                                 .track_focus(&self.rename_save_focus)
                                 .map(|button| kit::primary(button, !can_save, cx))

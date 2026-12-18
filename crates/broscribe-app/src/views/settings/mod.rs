@@ -6532,7 +6532,10 @@ mod tests {
         }));
         let required = list.missing_profile_models();
         assert_eq!(required.len(), 1);
-        assert_eq!(list.model_name(&required[0].id), "Acorn");
+        assert_eq!(
+            list.model_name_in(crate::i18n::Locale::EnUs, &required[0].id),
+            "Acorn"
+        );
         assert_eq!(
             transcription_block_in(Locale::EnUs, &required).as_deref(),
             Some("Transcription can’t run until 1 model is downloaded (1.0 MB).")

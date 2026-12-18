@@ -611,16 +611,6 @@ impl ActivityFeed {
         format!("removal-result:{}", self.next_id)
     }
 
-    pub(crate) fn removal_completed(
-        &mut self,
-        label: String,
-        result: crate::views::removal_result::LeftInPlace,
-        cx: &mut Context<Self>,
-    ) {
-        let id = self.next_removal_id();
-        self.removal_completed_at(id, label, result, now(), None, None, None, cx);
-    }
-
     pub(crate) fn deletion_completed(
         &mut self,
         receipt: Rc<crate::state::MeetingDeletion>,

@@ -41,6 +41,7 @@ mod header;
 mod history;
 mod overview;
 mod recording_actions;
+use recording_actions::RecordingResult;
 mod render;
 mod saved_transcript;
 pub(crate) mod speakers;
@@ -712,7 +713,7 @@ fn grouping_refusal(locale: Locale, code: &str, cause: &str) -> String {
 }
 
 /// The meeting's title as the view shows it.
-pub(super) fn shown_title_in(locale: Locale, title: Option<&str>) -> String {
+pub(crate) fn shown_title_in(locale: Locale, title: Option<&str>) -> String {
     title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
@@ -954,21 +955,6 @@ impl MeetingEditKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MenuReason {
-    Key(crate::i18n::Key),
-    Busy(&'static str),
-}
-
-impl MenuReason {
-    pub(crate) fn text_in(self, locale: crate::i18n::Locale) -> &'static str {
-        match self {
-            Self::Key(key) => crate::i18n::t_in(locale, key),
-            Self::Busy(wait) => wait,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MeetingEditMenuStep {
     pub(crate) id: u64,
     pub(crate) kind: MeetingEditKind,
@@ -985,7 +971,7 @@ pub(crate) struct MeetingMenuState {
     pub(crate) transcribe_block: Option<crate::i18n::Key>,
     pub(crate) name_voices_block: Option<crate::i18n::Key>,
     pub(crate) recording_kept: bool,
-    pub(crate) recording_keep_reason: Option<MenuReason>,
+    pub(crate) recording_keep_reason: Option<Key>,
     has_neighbour: [bool; 2],
     pub(crate) undo: Option<MeetingEditMenuStep>,
     pub(crate) redo: Option<MeetingEditMenuStep>,
@@ -2052,6 +2038,43 @@ enum SavedEdit {
     },
 }
 
+// Keep file and meeting read errors as specific as meeting_user_text_in,
+// without retaining the path or OS diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+enum MeetingCause {
+    Label(Key),
+    Command(crate::jobs::CliError),
+}
+
+impl MeetingCause {
+    fn from_core(error: &Error) -> Self {
+        match error {
+            Error::Io { source, .. } => Self::Label(crate::jobs::io_cause_key(source)),
+            Error::Schema(_) | Error::Decode(_) => Self::Label(Key::FeedbackCauseMeeting),
+            Error::IdentityRepairPreviewChanged { .. } => {
+                Self::Label(Key::FeedbackCauseVoiceChanged)
+            }
+            _ => Self::Command(crate::jobs::CliError::from_core(error)),
+        }
+    }
+
+    fn message_in(&self, locale: Locale, action: Option<Key>) -> String {
+        let detail = match self {
+            Self::Label(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Command(error) => error.user_text_in(locale),
+        };
+        let Some(action) = action else {
+            return detail;
+        };
+        let suffix = if action == Key::MeetingFailureDeleteCheck {
+            i18n::t_in(locale, Key::MeetingFailureNothingDeleted)
+        } else {
+            ""
+        };
+        failure_text(i18n::t_in(locale, action), &detail, suffix)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Notice {
     Info(String),
@@ -2074,13 +2097,11 @@ enum Notice {
         dismissed: bool,
     },
     Attention(String),
-    RemovalResult {
-        words: String,
-        details: String,
-        folder: Option<PathBuf>,
-    },
     Error(String),
-    RecordingDeletionPending(String),
+    Done(Key),
+    Failure(Key),
+    FailedWithCause(Option<Key>, MeetingCause),
+    Recording(RecordingResult),
 }
 
 impl Notice {
@@ -2088,6 +2109,15 @@ impl Notice {
         matches!(
             self,
             Self::Info(_)
+                | Self::Done(_)
+                | Self::Recording(
+                    RecordingResult::StoppedKeeping(_)
+                        | RecordingResult::Cleanup {
+                            done: true,
+                            details: None,
+                            ..
+                        }
+                )
                 | Self::Saved {
                     refresh_failed: false,
                     ..
@@ -2101,8 +2131,10 @@ impl Notice {
     fn kind(&self) -> StatusKind {
         match self {
             Self::Attention(_) => StatusKind::Attention,
+            Self::Recording(result) => result.kind(),
             Self::Error(_)
-            | Self::RecordingDeletionPending(_)
+            | Self::Failure(_)
+            | Self::FailedWithCause(_, _)
             | Self::Saved {
                 refresh_failed: true,
                 ..
@@ -2140,7 +2172,8 @@ impl Notice {
 #[derive(Clone)]
 pub(crate) struct MeetingWriteResult {
     pub kind: StatusKind,
-    pub words: String,
+    pub title: Option<String>,
+    pub words: std::rc::Rc<dyn Fn(Locale) -> String>,
     pub details: Option<String>,
 }
 
@@ -2517,7 +2550,7 @@ pub struct MeetingView {
     speaker_menu: Option<speakers::OpenSpeakerMenu>,
     speaker_recheck_dismissed: Option<speakers::RecheckRevision>,
     /// A library write in flight and feedback retained beside each control.
-    busy: Option<(EditTarget, &'static str)>,
+    busy: Option<(EditTarget, Key)>,
     edit_status: HashMap<EditTarget, Notice>,
     last_edit: Option<EditTarget>,
     /// Undo offered for the last "Can't tell".
@@ -2848,7 +2881,7 @@ impl MeetingView {
         busy: bool,
         cx: &mut Context<Self>,
     ) {
-        self.busy = busy.then_some((EditTarget::Tags, "Wait for the current edit."));
+        self.busy = busy.then_some((EditTarget::Tags, Key::MeetingWaitSave));
         cx.notify();
     }
 
@@ -3297,10 +3330,10 @@ impl MeetingView {
                     .data
                     .as_ref()
                     .is_some_and(|prior| prior.retention_pending_saved))
-            && matches!(
-                self.edit_status.get(&EditTarget::Recording),
-                Some(Notice::RecordingDeletionPending(_) | Notice::Error(_))
-            )
+            && self
+                .edit_status
+                .get(&EditTarget::Recording)
+                .is_some_and(|notice| notice.kind() == StatusKind::Failed)
         {
             self.edit_status.remove(&EditTarget::Recording);
         }
@@ -3323,14 +3356,17 @@ impl MeetingView {
                 let visible = review_voices.contains(&speaker);
                 // A refused write already said why; keep its words.
                 let target = EditTarget::Speaker(speaker);
-                if !matches!(self.edit_status.get(&target), Some(Notice::Error(_))) {
-                    let message = if visible {
-                        i18n::t(Key::MeetingVoiceChanged, cx)
+                if !self
+                    .edit_status
+                    .get(&target)
+                    .is_some_and(|notice| notice.kind() == StatusKind::Failed)
+                {
+                    let key = if visible {
+                        Key::MeetingVoiceChanged
                     } else {
-                        i18n::t(Key::MeetingVoiceGone, cx)
+                        Key::MeetingVoiceGone
                     };
-                    self.edit_status
-                        .insert(target, Notice::Error(message.into()));
+                    self.edit_status.insert(target, Notice::Failure(key));
                 }
                 self.voice_review_status.insert(speaker);
                 self.voice_review_edit = Some(speaker);
@@ -4617,11 +4653,10 @@ impl MeetingView {
 
     fn notice_text(&self, notice: &Notice, cx: &App) -> String {
         match notice {
-            Notice::Info(words)
-            | Notice::Error(words)
-            | Notice::Attention(words)
-            | Notice::RecordingDeletionPending(words)
-            | Notice::RemovalResult { words, .. } => words.clone(),
+            Notice::Info(words) | Notice::Error(words) | Notice::Attention(words) => words.clone(),
+            Notice::Failure(key) | Notice::Done(key) => i18n::t(*key, cx).into(),
+            Notice::FailedWithCause(action, cause) => cause.message_in(i18n::locale(cx), *action),
+            Notice::Recording(result) => result.text_in(i18n::locale(cx)),
             Notice::Saved {
                 edit,
                 refresh_failed,
@@ -4696,16 +4731,16 @@ impl MeetingView {
         }
         let notice = self.edit_status.get(target)?;
         let status = kit::status_line(id, notice.kind(), self.notice_text(notice, cx), cx);
-        let Notice::RemovalResult {
-            details, folder, ..
-        } = notice
-        else {
+        let Notice::Recording(result) = notice else {
             return Some(status);
         };
-        let details = details.clone();
+        let Some((details, folder)) = result.details() else {
+            return Some(status);
+        };
+        let details = details.to_owned();
         Some(
             status
-                .when_some(folder.clone(), |status, folder| {
+                .when_some(folder.cloned(), |status, folder| {
                     status.child(crate::views::removal_result::show_folder(
                         "recording-result-show-folder",
                         folder,
@@ -4791,7 +4826,7 @@ impl MeetingView {
         };
         if active != target {
             self.edit_status
-                .insert(target.clone(), Notice::Error((*wait).to_owned()));
+                .insert(target.clone(), Notice::Failure(*wait));
             self.last_edit = Some(target.clone());
             cx.notify();
         }
@@ -4799,11 +4834,36 @@ impl MeetingView {
     }
 
     fn emit_write_result(&self, notice: &Notice, cx: &mut Context<Self>) {
+        // The shell can display a queued result after navigating away. Carry
+        // the original operands, without retaining the meeting view itself.
+        use std::rc::Rc;
+        let words: Rc<dyn Fn(Locale) -> String> = match notice {
+            Notice::Done(key) | Notice::Failure(key) => {
+                let key = *key;
+                Rc::new(move |locale| i18n::t_in(locale, key).into())
+            }
+            Notice::FailedWithCause(action, cause) => {
+                let action = *action;
+                let cause = cause.clone();
+                Rc::new(move |locale| cause.message_in(locale, action))
+            }
+            Notice::Recording(result) => {
+                let result = result.clone();
+                Rc::new(move |locale| result.text_in(locale))
+            }
+            _ => {
+                let snapshot = self.notice_text(notice, cx);
+                Rc::new(move |_| snapshot.clone())
+            }
+        };
         cx.emit(MeetingWriteResult {
             kind: notice.kind(),
-            words: self.notice_text(notice, cx),
+            title: self.saved_title().map(str::to_owned),
+            words,
             details: match notice {
-                Notice::RemovalResult { details, .. } => Some(details.clone()),
+                Notice::Recording(result) => {
+                    result.details().map(|(details, _)| details.to_owned())
+                }
                 _ => None,
             },
         });
@@ -4819,7 +4879,7 @@ impl MeetingView {
     fn run_write_then<T: Send + 'static>(
         &mut self,
         target: EditTarget,
-        wait: &'static str,
+        wait: Key,
         window: &Window,
         cx: &mut Context<Self>,
         work: impl FnOnce(&Library) -> Result<T> + Send + 'static,
@@ -4839,7 +4899,7 @@ impl MeetingView {
     fn run_write_then_maybe<T: Send + 'static>(
         &mut self,
         target: EditTarget,
-        wait: &'static str,
+        wait: Key,
         window: &Window,
         cx: &mut Context<Self>,
         work: impl FnOnce(&Library) -> Result<T> + Send + 'static,
@@ -4910,7 +4970,10 @@ impl MeetingView {
                     view.settled_live_focus = Some((*decision, next));
                 }
                 let action_changed = matches!(target, EditTarget::Action(_))
-                    && matches!(notice, Notice::Info(_) | Notice::Attention(_));
+                    && matches!(
+                        notice,
+                        Notice::Info(_) | Notice::Done(_) | Notice::Attention(_)
+                    );
                 if matches!(notice, Notice::Attention(_)) {
                     // The file changed without a fresh, checked history step.
                     view.undo_edits.retain(|step| step.target != target);
@@ -5080,15 +5143,9 @@ impl MeetingView {
             .map_or(EditTarget::Speaker(speaker_id), EditTarget::Line);
         let history_target = target.clone();
         let (wait, failed) = if request.proposal.is_some() {
-            (
-                i18n::t(Key::MeetingWaitAccept, cx),
-                Key::MeetingFailureAccept,
-            )
+            (Key::MeetingWaitAccept, Key::MeetingFailureAccept)
         } else {
-            (
-                i18n::t(Key::MeetingWaitName, cx),
-                Key::MeetingFailureNameSpeaker,
-            )
+            (Key::MeetingWaitName, Key::MeetingFailureNameSpeaker)
         };
         let line_error = request.line.is_some();
         let picker_generation = request.picker_generation;
@@ -5250,7 +5307,7 @@ impl MeetingView {
         let cli = self.state.read(cx).cli().clone();
         self.run_write_then(
             EditTarget::Speaker(speaker_id),
-            i18n::t(Key::MeetingWaitReject, cx),
+            Key::MeetingWaitReject,
             window,
             cx,
             move |lib| {
@@ -5303,7 +5360,7 @@ impl MeetingView {
         let cli = self.state.read(cx).cli().clone();
         self.run_write_then(
             EditTarget::Speaker(speaker_id),
-            i18n::t(Key::MeetingWaitUnconfirm, cx),
+            Key::MeetingWaitUnconfirm,
             window,
             cx,
             move |lib| {
@@ -5453,15 +5510,9 @@ impl MeetingView {
     ) {
         let id = self.meeting_id.clone();
         let (action, failed) = if dismissed {
-            (
-                i18n::t(Key::MeetingWaitDismiss, cx),
-                Key::MeetingFailureDismiss,
-            )
+            (Key::MeetingWaitDismiss, Key::MeetingFailureDismiss)
         } else {
-            (
-                i18n::t(Key::MeetingWaitRestore, cx),
-                Key::MeetingFailureRestore,
-            )
+            (Key::MeetingWaitRestore, Key::MeetingFailureRestore)
         };
         let undo_fence = fence.clone();
         self.next_write_from_voice_review = from_voice_review;
@@ -5562,7 +5613,7 @@ impl MeetingView {
         let history_target = target.clone();
         self.run_write_then(
             target,
-            i18n::t(Key::MeetingWaitUpdate, cx),
+            Key::MeetingWaitUpdate,
             window,
             cx,
             move |lib| {
@@ -5645,13 +5696,13 @@ impl MeetingView {
         });
         let (wait, failed, done) = if adding {
             (
-                i18n::t(Key::MeetingWaitTag, cx),
+                Key::MeetingWaitTag,
                 Key::MeetingFailureAddTag,
                 Key::MeetingEditTagsSaved,
             )
         } else {
             (
-                i18n::t(Key::MeetingWaitUntag, cx),
+                Key::MeetingWaitUntag,
                 Key::MeetingFailureRemoveTag,
                 Key::MeetingEditTagRemoved,
             )
@@ -5721,7 +5772,7 @@ impl MeetingView {
                 ActionStatus::Dropped => MeetingEditKind::DropAction,
                 ActionStatus::Open => MeetingEditKind::ReopenAction,
             },
-            i18n::t(Key::MeetingWaitAction, cx),
+            Key::MeetingWaitAction,
             window,
             cx,
             move |lib, scope| {
@@ -5935,7 +5986,7 @@ impl MeetingView {
             EditTarget::Title,
             history::Scope::Title,
             MeetingEditKind::Rename,
-            i18n::t(Key::MeetingWaitTitle, cx),
+            Key::MeetingWaitTitle,
             window,
             cx,
             move |lib, scope| scope.record(lib, &id, || Ok(rename_meeting(&cli, &id, &title))),
@@ -6418,7 +6469,7 @@ impl MeetingView {
         let count = item.lines.len();
         self.run_write_then(
             EditTarget::LiveReview(decision),
-            i18n::t(Key::MeetingWaitCorrect, cx),
+            Key::MeetingWaitCorrect,
             window,
             cx,
             move |lib| {
@@ -6471,7 +6522,7 @@ impl MeetingView {
         let id = self.meeting_id.clone();
         self.run_write_then(
             EditTarget::LiveReview(decision),
-            i18n::t(Key::MeetingWaitReview, cx),
+            Key::MeetingWaitReview,
             window,
             cx,
             move |lib| {
@@ -6541,7 +6592,7 @@ impl MeetingView {
                 fence: fence.clone(),
             },
             MeetingEditKind::LineName,
-            i18n::t(Key::MeetingWaitLine, cx),
+            Key::MeetingWaitLine,
             window,
             cx,
             move |lib, scope| {
@@ -6704,7 +6755,7 @@ impl MeetingView {
         let id = self.meeting_id.clone();
         self.run_write_then(
             EditTarget::ReviewNote(revision.clone()),
-            i18n::t(Key::MeetingWaitNote, cx),
+            Key::MeetingWaitNote,
             window,
             cx,
             move |lib| {
@@ -8409,7 +8460,7 @@ mod tests {
                     EditTarget::Line(vec![1, 4]),
                     scope,
                     MeetingEditKind::LineName,
-                    "",
+                    Key::MeetingWaitName,
                     window,
                     cx,
                     move |lib, scope| {
@@ -10898,7 +10949,7 @@ mod tests {
 
         // A busy refusal on a voice card stays on the card, not on Who spoke.
         view.update(visual, |view, cx| {
-            view.busy = Some((EditTarget::Title, "Wait until the title is saved."));
+            view.busy = Some((EditTarget::Title, Key::MeetingWaitTitle));
             cx.notify();
         });
         assert!(tab_to(visual, "Can't tell: dismiss Voice 1 from review"));
@@ -11432,36 +11483,46 @@ mod tests {
 
     #[gpui::test]
     fn voice_review_picker_closes_when_reload_changes_its_conflict(cx: &mut TestAppContext) {
-        let (view, visual, _, lib, fixture, _dir) =
-            open_edited_rooted(cx, identity_conflict_meeting);
-        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
-        open_voice_review_picker_with_keyboard(visual);
-        lib.write(|tx| {
-            let mut meeting = tx.load_meeting(&fixture.meeting)?;
-            meeting.speakers[0]
-                .identity_conflict
-                .as_mut()
-                .unwrap()
-                .rejected = true;
-            tx.save_meeting(&meeting)
-        })
-        .unwrap();
-        view.update_in(visual, |view, window, cx| view.reload(window, cx));
-        visual.run_until_parked();
-        view.read_with(visual, |view, _| {
-            assert!(view.voice_review_focus.contains_key(&sid(1)));
-            assert!(view.picker().is_none());
-        });
-        // The card says why its picker closed and gives focus back to it.
-        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-        assert!(
-            tree.nodes
-                .iter()
-                .any(|node| node.name == "The voice changed. Choose again.")
-        );
-        view.update_in(visual, |view, window, _| {
-            assert!(view.voice_review_focus[&sid(1)].naming.is_focused(window));
-        });
+        for refused in [false, true] {
+            let (view, visual, _, lib, fixture, _dir) =
+                open_edited_rooted(cx, identity_conflict_meeting);
+            view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+            open_voice_review_picker_with_keyboard(visual);
+            if refused {
+                view.update(visual, |view, cx| {
+                    view.busy = Some((EditTarget::Recording, Key::MeetingWaitDelete));
+                    assert!(view.write_refused_while_busy(&EditTarget::Speaker(sid(1)), cx));
+                    view.busy = None;
+                });
+            }
+            lib.write(|tx| {
+                let mut meeting = tx.load_meeting(&fixture.meeting)?;
+                meeting.speakers[0]
+                    .identity_conflict
+                    .as_mut()
+                    .unwrap()
+                    .rejected = true;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+            view.update_in(visual, |view, window, cx| view.reload(window, cx));
+            visual.run_until_parked();
+            view.read_with(visual, |view, _| {
+                assert!(view.voice_review_focus.contains_key(&sid(1)));
+                assert!(view.picker().is_none());
+            });
+            // Do not replace a more specific refusal when closing the picker.
+            let expected = if refused {
+                i18n::t_in(Locale::EnUs, Key::MeetingWaitDelete)
+            } else {
+                "The voice changed. Choose again."
+            };
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(tree.nodes.iter().any(|node| node.name == expected));
+            view.update_in(visual, |view, window, _| {
+                assert!(view.voice_review_focus[&sid(1)].naming.is_focused(window));
+            });
+        }
     }
 
     #[gpui::test]
@@ -13986,11 +14047,11 @@ mod lane_tests {
                 view.tag_input.update(cx, |input, cx| {
                     input.set_value("  newly typed, another  ", window, cx)
                 });
-                view.busy = Some((EditTarget::Title, "Wait until the title is saved."));
+                view.busy = Some((EditTarget::Title, Key::MeetingWaitTitle));
                 view.submit_tag(window, cx);
                 assert_eq!(
                     view.edit_status.get(&EditTarget::Tags),
-                    Some(&Notice::Error("Wait until the title is saved.".into()))
+                    Some(&Notice::Failure(Key::MeetingWaitTitle))
                 );
                 assert_eq!(
                     view.tag_input.read(cx).value().as_str(),
@@ -14166,7 +14227,7 @@ mod lane_tests {
         assert!(focused(&mut visual, "rename-save"));
         window
             .update(&mut visual, |view, _, cx| {
-                view.busy = Some((EditTarget::Title, "Wait until the title is saved."));
+                view.busy = Some((EditTarget::Title, Key::MeetingWaitTitle));
                 cx.notify();
             })
             .unwrap();
@@ -14206,7 +14267,7 @@ mod lane_tests {
                     EditTarget::Tags,
                     history::Scope::Tags,
                     MeetingEditKind::AddTag,
-                    "Saving…",
+                    Key::MeetingWaitTag,
                     window,
                     cx,
                     move |lib, _| {
@@ -14286,12 +14347,12 @@ mod lane_tests {
                 .any(|(tag, _)| tag == "Independent")
         );
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
+                let notice = &view.edit_status[&EditTarget::Tags];
+                assert_eq!(notice.kind(), StatusKind::Failed);
                 assert_eq!(
-                    view.edit_status.get(&EditTarget::Tags),
-                    Some(&Notice::Error(
-                        "This changed since. Nothing was undone.".into()
-                    ))
+                    view.notice_text(notice, cx),
+                    "This changed since. Nothing was undone."
                 );
             })
             .unwrap();

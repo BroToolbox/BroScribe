@@ -591,7 +591,7 @@ impl MeetingView {
         let history_target = target.clone();
         self.run_write_then(
             target,
-            i18n::t(Key::MeetingLineWaitEdit, cx),
+            Key::MeetingLineWaitEdit,
             window,
             cx,
             move |lib| {
@@ -704,7 +704,7 @@ impl MeetingView {
             .map(|e| e.generation);
         self.run_write_then(
             target,
-            i18n::t(Key::MeetingLineWaitRestore, cx),
+            Key::MeetingLineWaitRestore,
             window,
             cx,
             move |lib| {
@@ -1074,7 +1074,7 @@ impl MeetingView {
         let history_target = target.clone();
         self.run_write_then(
             target,
-            i18n::t(Key::MeetingLineWaitSplit, cx),
+            Key::MeetingLineWaitSplit,
             window,
             cx,
             move |lib| {
