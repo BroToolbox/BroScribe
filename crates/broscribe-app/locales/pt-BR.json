@@ -3522,7 +3522,7 @@
   "shell.sidebar.hide": "Ocultar barra lateral",
   "shell.sidebar.show": "Mostrar barra lateral",
   "shell.toolbar.aria": "Controles do BroScribe",
-  "shell.search.placeholder": "Buscar o que foi dito, pessoas, tags",
+  "shell.search.placeholder": "Buscar falas, pessoas ou tags",
   "shell.search.meetings_tooltip": "Buscar reuniões",
   "shell.main_menu.button": "Menu",
   "shell.main_menu.aria": "Menu principal",

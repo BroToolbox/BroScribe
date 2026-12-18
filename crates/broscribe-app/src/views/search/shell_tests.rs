@@ -240,8 +240,15 @@ mod tests {
             .collect();
         let mut person = Person::new(PersonId::random(), "Mira Vale");
         person.aliases.push("Orbit".into());
+        let mut me = Person::new(PersonId::random(), "");
+        me.is_self = true;
+        me.aliases.push("Orbit".into());
+        let self_hit = format!("search-person-{}", me.id);
+        let named_hit = format!("search-person-{}", person.id);
         let library = Library::open(dir.path().join("lib")).unwrap();
         broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.save_person(&me)?;
+            index.upsert_person(tx, &me)?;
             tx.save_person(&person)?;
             index.upsert_person(tx, &person)?;
             tx.create_meeting_dir(&meeting)?;
@@ -316,12 +323,14 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             for (id, name) in [
                 ("search-meetings", "Meetings (1)"),
-                ("search-people", "People (1)"),
+                ("search-people", "People (2)"),
                 ("search-tags", "Tags (1)"),
                 ("search-moments", "Moments (2)"),
             ] {
                 assert_eq!(tree.read(tree.find(id)), ("Heading", name));
             }
+            assert!(tree.read(tree.find(&self_hit)) == ("ListBoxOption", "Me"));
+            assert!(tree.read(tree.find(&named_hit)).1 == "Mira Vale");
             assert_eq!(
                 tree.read(tree.find("search-mode")),
                 ("Status", "Matched by words and by meaning")
@@ -342,13 +351,14 @@ mod tests {
             );
         });
         // The same loaded rows, query and keyboard target survive both switches.
-        for (locale, title, mode, moment, tag) in [
+        for (locale, title, mode, moment, tag, myself) in [
             (
                 Locale::PtBr,
                 "Resultados da busca",
                 "Resultados por palavras e significado",
                 "Voz 1 em 1 minuto 35 segundos, Second orbit note",
                 "Mostrar reuniões com a tag Orbit, 1 reunião",
+                "Eu",
             ),
             (
                 Locale::FrFr,
@@ -356,6 +366,7 @@ mod tests {
                 "Résultats par mots et par sens",
                 "Voix 1 à 1 minute 35 secondes, Second orbit note",
                 "Afficher les réunions avec le tag Orbit, 1 réunion",
+                "Moi",
             ),
         ] {
             visual.update(|window, cx| {
@@ -363,6 +374,8 @@ mod tests {
                 let tree = a11y_tree::draw_and_read(window, cx);
                 assert_eq!(tree.read(tree.find("search-view")), ("Main", title));
                 assert_eq!(tree.read(tree.find("search-mode")), ("Status", mode));
+                assert!(tree.read(tree.find(&self_hit)).1 == myself);
+                assert!(tree.read(tree.find(&named_hit)).1 == "Mira Vale");
                 assert_eq!(tree.read(tree.find(&moment_two)), ("ListBoxOption", moment));
                 assert_eq!(
                     tree.read(tree.find("search-tag-Orbit")),
@@ -379,7 +392,7 @@ mod tests {
                 );
             });
         }
-        visual.simulate_keystrokes("down down down down down enter");
+        visual.simulate_keystrokes("down down down down down down enter");
         visual.run_until_parked();
         assert_eq!(
             *line.borrow(),
