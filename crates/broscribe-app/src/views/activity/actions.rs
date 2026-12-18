@@ -23,6 +23,38 @@ use crate::views::setup::ModelDownloads;
 
 use super::{ActivityController, CopiedTarget, model};
 
+/// Keep the result of a command for this visit. A language change only
+/// redraws its feedback, never replays the command or updates Copy details.
+pub(crate) enum ActionFeedback {
+    Label(kit::StatusKind, Key),
+    Cleanup(serde_json::Value),
+    DiscardNote(String),
+    Failed(Key, CliError),
+    DismissFailed(Box<broscribe_core::Error>),
+}
+
+impl ActionFeedback {
+    pub(crate) fn render_in(&self, locale: Locale) -> (kit::StatusKind, String) {
+        match self {
+            Self::Label(kind, key) => (*kind, i18n::t_in(locale, *key).into()),
+            Self::Cleanup(value) => cleanup_feedback_in(value, locale),
+            Self::DiscardNote(note) => (kit::StatusKind::Done, note.clone()),
+            Self::Failed(key, error) => (
+                kit::StatusKind::Failed,
+                failure_text(i18n::t_in(locale, *key), &error.user_text_in(locale), ""),
+            ),
+            Self::DismissFailed(error) => (
+                kit::StatusKind::Failed,
+                failure_text(
+                    i18n::t_in(locale, Key::ActivityFeedbackDismissFailed),
+                    &core_user_text_in(locale, error),
+                    "",
+                ),
+            ),
+        }
+    }
+}
+
 fn on_activity_page(view: &ActivityController, cx: &App) -> bool {
     matches!(view.state.read(cx).route(), Route::Activity)
 }
@@ -254,9 +286,9 @@ fn activate_item(
                         };
                         if !still_available {
                             if same_activity_visit(view, visit, cx) {
-                                view.feedback = Some((
+                                view.feedback = Some(ActionFeedback::Label(
                                     kit::StatusKind::Failed,
-                                    i18n::t(Key::ActivityFeedbackRecordingChanged, cx).into(),
+                                    Key::ActivityFeedbackRecordingChanged,
                                 ));
                             }
                             view.state
@@ -278,9 +310,9 @@ fn activate_item(
                 });
             },
         ) {
-            view.feedback = Some((
+            view.feedback = Some(ActionFeedback::Label(
                 kit::StatusKind::Attention,
-                i18n::t(Key::ActivityFeedbackDialogBlocked, cx).into(),
+                Key::ActivityFeedbackDialogBlocked,
             ));
             cx.notify();
         }
@@ -329,9 +361,9 @@ fn activate_item(
                 },
             ),
         ) {
-            view.feedback = Some((
+            view.feedback = Some(ActionFeedback::Label(
                 kit::StatusKind::Attention,
-                i18n::t(Key::ActivityFeedbackDialogBlocked, cx).into(),
+                Key::ActivityFeedbackDialogBlocked,
             ));
             cx.notify();
         }
@@ -572,9 +604,9 @@ fn run_cli(
                         },
                     );
                     if !shown && same_activity_visit(view, visit, cx) {
-                        view.feedback = Some((
+                        view.feedback = Some(ActionFeedback::Label(
                             kit::StatusKind::Attention,
-                            i18n::t(Key::ActivityFeedbackDialogBlocked, cx).into(),
+                            Key::ActivityFeedbackDialogBlocked,
                         ));
                         cx.notify();
                     }
@@ -584,22 +616,21 @@ fn run_cli(
             if !same_activity_visit(view, visit, cx) {
                 return;
             }
-            let locale = i18n::locale(cx);
             view.set_feedback_details(result.as_ref().ok().and_then(cleanup_result_details));
             view.feedback = Some(match result {
                 // A pending removal's Try again ran the operation itself:
                 // say how it ended, from its result.
                 Ok(value) if removal_request || dismissing_receipt => {
-                    cleanup_feedback_in(&value, locale)
+                    ActionFeedback::Cleanup(value)
                 }
-                Ok(value) if discarding_recording => discard_recording_feedback(&value, locale),
-                Ok(_) if verb == ActivityVerb::Retry => (
+                Ok(value) if discarding_recording => discard_recording_feedback(&value),
+                Ok(_) => ActionFeedback::Label(
                     kit::StatusKind::Done,
-                    i18n::t_in(locale, Key::ActivityFeedbackRetryRequested).into(),
-                ),
-                Ok(_) => (
-                    kit::StatusKind::Done,
-                    i18n::t_in(locale, Key::ActivityFeedbackCancelRequested).into(),
+                    if verb == ActivityVerb::Retry {
+                        Key::ActivityFeedbackRetryRequested
+                    } else {
+                        Key::ActivityFeedbackCancelRequested
+                    },
                 ),
                 Err(error) => {
                     let what = if older_notice {
@@ -615,14 +646,7 @@ fn run_cli(
                     } else {
                         Key::ActivityFeedbackCancelFailed
                     };
-                    (
-                        kit::StatusKind::Failed,
-                        crate::jobs::failure_text(
-                            i18n::t_in(locale, what),
-                            &error.user_text_in(locale),
-                            "",
-                        ),
-                    )
+                    ActionFeedback::Failed(what, error)
                 }
             });
             cx.notify();
@@ -693,12 +717,12 @@ fn dismiss_queue_job(
             if !same_activity_visit(view, visit, cx) {
                 return;
             }
-            match &result {
+            match result {
                 Ok(_) => {
                     if kept_recording_notice {
-                        view.feedback = Some((
+                        view.feedback = Some(ActionFeedback::Label(
                             kit::StatusKind::Done,
-                            i18n::t(Key::ActivityFeedbackDismissedKept, cx).into(),
+                            Key::ActivityFeedbackDismissedKept,
                         ));
                     }
                     focus_after_action(view, visit, window, cx);
@@ -707,14 +731,7 @@ fn dismiss_queue_job(
                     focus_after_action(view, visit, window, cx);
                 }
                 Err(error) => {
-                    view.feedback = Some((
-                        kit::StatusKind::Failed,
-                        failure_text(
-                            i18n::t(Key::ActivityFeedbackDismissFailed, cx),
-                            &core_user_text_in(i18n::locale(cx), error),
-                            "",
-                        ),
-                    ));
+                    view.feedback = Some(ActionFeedback::DismissFailed(Box::new(error)));
                 }
             }
             cx.notify();
@@ -753,33 +770,19 @@ const ACTIVITY_DISCARD_IDS: crate::views::panel::DiscardItemIds =
         frozen: "activity-discard-frozen-audio",
     };
 
-fn discard_recording_feedback(
-    value: &serde_json::Value,
-    locale: Locale,
-) -> (kit::StatusKind, String) {
-    match DiscardOutcome::from_value(value) {
-        DiscardOutcome::AlreadySaved => (
-            kit::StatusKind::Done,
-            i18n::t_in(locale, Key::ActivityFeedbackAlreadySaved).into(),
-        ),
-        DiscardOutcome::LeftInPlace(message) => {
-            let text = match message {
-                None | Some(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE) => {
-                    i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace)
-                }
-                Some(msg) => msg,
-            };
-            (kit::StatusKind::Done, text.into())
+fn discard_recording_feedback(value: &serde_json::Value) -> ActionFeedback {
+    let key = match DiscardOutcome::from_value(value) {
+        DiscardOutcome::AlreadySaved => Key::ActivityFeedbackAlreadySaved,
+        DiscardOutcome::LeftInPlace(
+            None | Some(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE),
+        ) => Key::ActivityFeedbackLegacyLeftInPlace,
+        DiscardOutcome::LeftInPlace(Some(message)) => {
+            return ActionFeedback::DiscardNote(message.into());
         }
-        DiscardOutcome::PendingCleanup => (
-            kit::StatusKind::Done,
-            i18n::t_in(locale, Key::ActivityFeedbackDiscardedPending).into(),
-        ),
-        DiscardOutcome::Discarded => (
-            kit::StatusKind::Done,
-            i18n::t_in(locale, Key::ActivityFeedbackDiscarded).into(),
-        ),
-    }
+        DiscardOutcome::PendingCleanup => Key::ActivityFeedbackDiscardedPending,
+        DiscardOutcome::Discarded => Key::ActivityFeedbackDiscarded,
+    };
+    ActionFeedback::Label(kit::StatusKind::Done, key)
 }
 
 fn confirm_recording_discard(
@@ -913,10 +916,6 @@ impl DiscardReview {
     }
 }
 
-pub(crate) const DISMISS_FOREIGN: &str = "Dismiss request from another profile";
-pub(crate) const DISMISS_LEGACY: &str = "Dismiss older request";
-pub(crate) const KEEP_RECORDING: &str = "Keep recording";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CleanupDismissKind {
     DiscardRecording,
@@ -924,8 +923,6 @@ pub(crate) enum CleanupDismissKind {
     Foreign,
     Legacy,
 }
-
-const DISCARD_RECORDING: &str = "Discard recording";
 
 impl CleanupDismissKind {
     pub(crate) fn label_in(self, locale: Locale) -> &'static str {
@@ -938,29 +935,27 @@ impl CleanupDismissKind {
         i18n::t_in(locale, key)
     }
 
-    pub(crate) const fn label(self) -> &'static str {
+    fn confirm_label_in(self, locale: Locale) -> &'static str {
         match self {
-            Self::DiscardRecording => DISCARD_RECORDING,
-            Self::KeepRecording => KEEP_RECORDING,
-            Self::Foreign => DISMISS_FOREIGN,
-            Self::Legacy => DISMISS_LEGACY,
+            Self::DiscardRecording => i18n::t_in(locale, Key::ActivityDiscardConfirm),
+            _ => self.label_in(locale),
         }
     }
 }
 
-pub(crate) fn dismissal_title(target: &Target, name: Option<&str>) -> String {
-    let operation = match target {
-        Target::Meeting(_) => "meeting deletion",
-        Target::Recording(_) => "recording deletion",
-        Target::Session(_) => "recording discard",
-        Target::Person(_) => "person removal",
-        Target::Voice(_) => "voice removal",
-        Target::Readings(_) => "kept voice readings removal",
-        Target::PlaybackCache => "playback cache cleanup",
+fn dismissal_title_in(target: &Target, name: Option<&str>, locale: Locale) -> String {
+    let (plain, named) = match target {
+        Target::Meeting(_) => (Key::DeleteDismissTitle, Key::DeleteDismissNamed),
+        Target::Recording(_) => (Key::DismissalRecording, Key::DismissalRecordingNamed),
+        Target::Session(_) => (Key::DismissalSession, Key::DismissalSessionNamed),
+        Target::Person(_) => (Key::DismissalPerson, Key::DismissalPersonNamed),
+        Target::Voice(_) => (Key::DismissalVoice, Key::DismissalVoiceNamed),
+        Target::Readings(_) => (Key::DismissalReadings, Key::DismissalReadingsNamed),
+        Target::PlaybackCache => (Key::DismissalPlayback, Key::DismissalPlaybackNamed),
     };
     match name.filter(|name| !name.trim().is_empty()) {
-        Some(name) => format!("Dismiss the {operation} request for “{name}”?"),
-        None => format!("Dismiss the {operation} request?"),
+        Some(name) => i18n::fmt_in(locale, named, &[("title", name)]),
+        None => i18n::t_in(locale, plain).into(),
     }
 }
 
@@ -1000,71 +995,24 @@ fn confirm_cleanup_dismissal_with_actions(
         return false;
     }
     let (target, name) = request;
-    let label = kind.label();
-    let discarding = matches!(kind, CleanupDismissKind::DiscardRecording);
-    let keeping = matches!(kind, CleanupDismissKind::KeepRecording);
-    let title = if discarding {
-        name.map_or_else(
-            || "Discard this recording?".into(),
-            |name| format!("Discard “{name}”?"),
-        )
-    } else if keeping {
-        name.map_or_else(
-            || "Keep this recording?".into(),
-            |name| format!("Keep “{name}”?"),
-        )
-    } else {
-        dismissal_title(target, name)
-    };
+    let target = target.clone();
+    let name = name.map(str::to_owned);
+    let details = gpui::SharedString::from(details);
     let opener = window.focused(cx).unwrap_or_else(|| cx.focus_handle());
-    let mut spec = kit::ConfirmSpec::new(
-        kit::confirm_line("cleanup-dismiss-title", title),
-        "cleanup-dismiss-body",
-        "cleanup-dismiss-footer",
-        "cleanup-dismiss-cancel",
-        kit::confirm_line("cleanup-dismiss-confirm", label),
-    );
-    spec.warning = warning.map(|words| kit::confirm_line("cleanup-request-interrupted", words));
-    if discarding {
-        spec.goes
-            .extend(details.lines().take(5).enumerate().map(|(index, path)| {
-                kit::confirm_line(format!("cleanup-discard-file-{index}"), path.to_owned())
-            }));
-        if details.lines().nth(5).is_some() {
-            spec.goes.push(kit::confirm_line(
-                "cleanup-discard-more",
-                "Use Copy details for the full file list.",
-            ));
-        }
-    } else {
-        spec.caveat = Some(kit::confirm_line(
-            "cleanup-dismiss-explanation",
-            "Nothing will be deleted.",
-        ));
-        spec.irreversible = false;
-        spec.primary_action = true;
-        let consequence = if keeping {
-            Some("BroScribe can transcribe and save this recording as a meeting.")
-        } else if warning.is_none() && matches!(target, Target::Session(_)) {
-            Some(
-                "The recording will be kept so BroScribe can transcribe it and save it as a meeting.",
-            )
-        } else {
-            target.dismissal_consequence(warning.is_some())
-        };
-        if let Some(consequence) = consequence {
-            spec.changes
-                .push(kit::confirm_line("cleanup-dismiss-keeps", consequence));
-        }
-    }
-    if !details.is_empty() {
-        spec.copy_details = Some(details.into());
-    }
     kit::confirm_dialog(
         opener,
         window,
         cx,
-        move |_| Some(spec.clone()),
+        move |cx| {
+            Some(cleanup_dismissal_spec_in(
+                &target,
+                name.as_deref(),
+                kind,
+                warning,
+                &details,
+                i18n::locale(cx),
+            ))
+        },
         move |window, cx| {
             cancelled(window, cx);
             true
@@ -1077,6 +1025,81 @@ fn confirm_cleanup_dismissal_with_actions(
     true
 }
 
+// Rebuild the disclosure when the locale changes. The request, file preview
+// and verbatim Copy details text still belong to the same confirmation.
+fn cleanup_dismissal_spec_in(
+    target: &Target,
+    name: Option<&str>,
+    kind: CleanupDismissKind,
+    warning: Option<&str>,
+    details: &gpui::SharedString,
+    locale: Locale,
+) -> kit::ConfirmSpec {
+    let title = match kind {
+        CleanupDismissKind::DiscardRecording => name.map_or_else(
+            || i18n::t_in(locale, Key::ActivityDiscardTitlePlain).to_owned(),
+            |name| i18n::fmt_in(locale, Key::ActivityDiscardTitleNamed, &[("name", name)]),
+        ),
+        CleanupDismissKind::KeepRecording => name.map_or_else(
+            || i18n::t_in(locale, Key::DismissalKeep).to_owned(),
+            |name| i18n::fmt_in(locale, Key::DismissalKeepNamed, &[("name", name)]),
+        ),
+        CleanupDismissKind::Foreign | CleanupDismissKind::Legacy => {
+            dismissal_title_in(target, name, locale)
+        }
+    };
+    let mut spec = kit::ConfirmSpec::new(
+        kit::confirm_line("cleanup-dismiss-title", title),
+        "cleanup-dismiss-body",
+        "cleanup-dismiss-footer",
+        "cleanup-dismiss-cancel",
+        kit::confirm_line("cleanup-dismiss-confirm", kind.confirm_label_in(locale)),
+    );
+    spec.scroll_title = true;
+    spec.warning = warning.map(|words| {
+        kit::confirm_line(
+            "cleanup-request-interrupted",
+            super::removal_words_in(words, locale),
+        )
+    });
+    if kind == CleanupDismissKind::DiscardRecording {
+        spec.goes
+            .extend(details.lines().take(5).enumerate().map(|(index, path)| {
+                kit::confirm_line(format!("cleanup-discard-file-{index}"), path.to_owned())
+            }));
+        if details.lines().nth(5).is_some() {
+            spec.goes.push(kit::confirm_line(
+                "cleanup-discard-more",
+                i18n::t_in(locale, Key::DismissalMore),
+            ));
+        }
+    } else {
+        spec.caveat = Some(kit::confirm_line(
+            "cleanup-dismiss-explanation",
+            i18n::t_in(locale, Key::DismissalNothingDeleted),
+        ));
+        spec.irreversible = false;
+        spec.primary_action = true;
+        let consequence = if kind == CleanupDismissKind::KeepRecording {
+            Some(i18n::t_in(locale, Key::CleanupSaveMeeting).to_owned())
+        } else if warning.is_none() && matches!(target, Target::Session(_)) {
+            Some(i18n::t_in(locale, Key::CleanupKeepForTranscript).to_owned())
+        } else {
+            target
+                .dismissal_consequence(warning.is_some())
+                .map(|words| super::removal_words_in(words, locale))
+        };
+        if let Some(consequence) = consequence {
+            spec.changes
+                .push(kit::confirm_line("cleanup-dismiss-keeps", consequence));
+        }
+    }
+    if !details.is_empty() {
+        spec.copy_details = Some(details.clone());
+    }
+    spec
+}
+
 pub(crate) fn dismissal_details(value: &serde_json::Value) -> Option<String> {
     value["details"].as_str().map(str::to_owned)
 }
@@ -1087,7 +1110,8 @@ pub(crate) fn cleanup_result_details(value: &serde_json::Value) -> Option<String
     })
 }
 
-pub(crate) fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, String) {
+#[cfg(test)]
+fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, String) {
     cleanup_feedback_in(value, Locale::EnUs)
 }
 
@@ -1104,8 +1128,14 @@ pub(crate) fn cleanup_feedback_in(
         } else {
             kit::StatusKind::Failed
         };
-        return (kind, entry.message());
+        return (kind, super::removal_words_in(&entry.message(), locale));
     }
+    let message = |fallback| {
+        value["message"].as_str().map_or_else(
+            || i18n::t_in(locale, fallback).to_owned(),
+            |words| super::removal_words_in(words, locale),
+        )
+    };
     match value["state"].as_str() {
         Some("dismissed") if value["target"] == SCHEDULED_STORAGE_ROW => (
             kit::StatusKind::Done,
@@ -1116,21 +1146,22 @@ pub(crate) fn cleanup_feedback_in(
             i18n::t_in(locale, Key::ActivityCleanupOlderDismissed).into(),
         ),
         Some("dismissed") => {
-            let consequence = value["consequence"]
-                .as_str()
-                .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupNothingRemoved));
+            let consequence = value["consequence"].as_str().map_or_else(
+                || i18n::t_in(locale, Key::ActivityCleanupNothingRemoved).to_owned(),
+                |words| super::removal_words_in(words, locale),
+            );
             let text = if value["storage_rule"] == true {
                 let storage = i18n::t_in(locale, Key::ActivityCleanupStorageRuleNote);
                 i18n::fmt_in(
                     locale,
                     Key::ActivityCleanupDismissedStorage,
-                    &[("consequence", consequence), ("storage", storage)],
+                    &[("consequence", &consequence), ("storage", storage)],
                 )
             } else {
                 i18n::fmt_in(
                     locale,
                     Key::ActivityCleanupDismissedPlain,
-                    &[("consequence", consequence)],
+                    &[("consequence", &consequence)],
                 )
             };
             (kit::StatusKind::Done, text)
@@ -1138,31 +1169,17 @@ pub(crate) fn cleanup_feedback_in(
         Some("deleted") => (
             kit::StatusKind::Done,
             crate::views::removal_result::LeftInPlace::read_in(value, locale).map_or_else(
-                || {
-                    value["message"]
-                        .as_str()
-                        .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupDeleted))
-                        .into()
-                },
+                || message(Key::ActivityCleanupDeleted),
                 |result| {
-                    let lead = value["message"]
-                        .as_str()
-                        .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupRemovalComplete));
+                    let lead = message(Key::ActivityCleanupRemovalComplete);
                     format!("{lead} {}", result.words)
                 },
             ),
         ),
         Some("kept") => (
             kit::StatusKind::Done,
-            crate::views::removal_result::LeftInPlace::read_in(value, locale).map_or_else(
-                || {
-                    value["message"]
-                        .as_str()
-                        .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupKept))
-                        .into()
-                },
-                |result| result.words,
-            ),
+            crate::views::removal_result::LeftInPlace::read_in(value, locale)
+                .map_or_else(|| message(Key::ActivityCleanupKept), |result| result.words),
         ),
         Some("gone") if value["target"] == "playback-cache" => (
             kit::StatusKind::Done,
@@ -1174,11 +1191,11 @@ pub(crate) fn cleanup_feedback_in(
         ),
         Some("in_use" | "pending") if value["waiting"].is_string() => (
             kit::StatusKind::Pending,
-            value["waiting"].as_str().unwrap_or_default().into(),
+            super::removal_words_in(value["waiting"].as_str().unwrap_or_default(), locale),
         ),
         Some("in_use") if value["message"].is_string() => (
             kit::StatusKind::Failed,
-            value["message"].as_str().unwrap_or_default().into(),
+            message(Key::ActivityCleanupStillNeedsAttention),
         ),
         _ => (
             kit::StatusKind::Failed,
@@ -1223,33 +1240,179 @@ mod tests {
 
     use super::*;
 
+    #[gpui::test]
+    fn discard_confirmation_relabels_without_changing_files_or_command(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Role};
+        use std::{cell::RefCell, rc::Rc};
+
+        let (_, visual) = kit::root_window(cx, 880., 760., |_, cx| cx.new(|_| gpui::Empty));
+        let name = "Synthetic {name}";
+        let details = (0..6)
+            .map(|i| format!("synthetic/{i}.wav"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let command = [
+            "cleanup",
+            "retry",
+            "session:s-0000a2",
+            "--confirm-discard",
+            "synthetic-token",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let confirmed = Rc::new(RefCell::new(Vec::new()));
+        visual.update(|window, cx| {
+            let review = DiscardReview {
+                target: Target::Session("s-0000a2".into()),
+                title: Some(name.into()),
+                details: details.clone(),
+                command: command.clone(),
+            };
+            let sent = confirmed.clone();
+            review.open(window, cx, move |args, _, _| sent.borrow_mut().push(args));
+        });
+        visual.run_until_parked();
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("cleanup-dismiss-title")).1,
+                    i18n::fmt_in(locale, Key::ActivityDiscardTitleNamed, &[("name", name)])
+                );
+                assert_eq!(
+                    tree.read(tree.find("cleanup-dismiss-confirm")).1,
+                    i18n::t_in(locale, Key::ActivityDiscardConfirm)
+                );
+                for (i, path) in details.lines().take(5).enumerate() {
+                    assert_eq!(
+                        tree.read(tree.find(&format!("cleanup-discard-file-{i}"))).1,
+                        path
+                    );
+                }
+                assert!(tree.all("cleanup-discard-file-5").is_empty());
+                assert_eq!(
+                    tree.read(tree.find("cleanup-discard-more")).1,
+                    i18n::t_in(locale, Key::DismissalMore)
+                );
+                tree.assert_button_label(
+                    "confirm-copy-details",
+                    i18n::t_in(locale, Key::CommonCopyDetails),
+                );
+            });
+        }
+        kit::dialog_gate::click(visual, "confirm-copy-details", Role::Button);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some(details)
+        );
+        assert!(confirmed.borrow().is_empty());
+        kit::dialog_gate::click(visual, "cleanup-dismiss-confirm", Role::Button);
+        assert_eq!(confirmed.borrow().as_slice(), &[command]);
+    }
+
+    #[test]
+    fn dismissal_distinguishes_interrupted_requests_from_kept_recordings() {
+        let target = Target::Session("s-0000a2".into());
+        let warning = "Some items may already have been removed.";
+        let details = gpui::SharedString::from("Synthetic details\nsynthetic/audio.wav");
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            let spec = cleanup_dismissal_spec_in(
+                &target,
+                Some("Synthetic"),
+                CleanupDismissKind::Foreign,
+                Some(warning),
+                &details,
+                locale,
+            );
+            assert!(!spec.irreversible && spec.primary_action);
+            assert!(spec.title.1.contains("Synthetic"));
+            assert_eq!(
+                spec.warning.unwrap().1.as_ref(),
+                i18n::t_in(locale, Key::CleanupWarning)
+            );
+            assert_eq!(
+                spec.changes[0].1.as_ref(),
+                i18n::t_in(locale, Key::CleanupDismissSession)
+            );
+            assert_eq!(spec.copy_details.as_ref(), Some(&details));
+            let spec = cleanup_dismissal_spec_in(
+                &target,
+                None,
+                CleanupDismissKind::KeepRecording,
+                None,
+                &details,
+                locale,
+            );
+            assert_eq!(
+                spec.title.1.as_ref(),
+                i18n::t_in(locale, Key::DismissalKeep)
+            );
+            assert_eq!(
+                spec.changes[0].1.as_ref(),
+                i18n::t_in(locale, Key::CleanupSaveMeeting)
+            );
+            assert_eq!(
+                spec.caveat.unwrap().1.as_ref(),
+                i18n::t_in(locale, Key::DismissalNothingDeleted)
+            );
+            let value = json!({
+                "state": "dismissed",
+                "consequence": "BroScribe can transcribe and save this recording as a meeting.",
+                "details": details.to_string(),
+            });
+            let (kind, words) = cleanup_feedback_in(&value, locale);
+            assert_eq!(kind, kit::StatusKind::Done);
+            assert!(words.ends_with(i18n::t_in(locale, Key::CleanupSaveMeeting)));
+            assert_eq!(
+                cleanup_result_details(&value).as_deref(),
+                Some(details.as_ref())
+            );
+        }
+    }
+
     #[test]
     fn r27_pending_cleanup_feedback_preserves_the_remedy_and_interrupted_warning() {
         use broscribe_core::cleanup::{Doubt, Target};
 
-        for (reason, advice, untouched) in [
+        for (reason, advice, translated, untouched) in [
             (
                 Doubt::RestoreProfile,
                 "Restore access to the person profile, then choose Try again.",
+                Key::DeleteAdviceProfile,
                 true,
             ),
             (
                 Doubt::NotUpdated,
                 "Restore access to the listed records, then choose Try again.",
+                Key::DeleteAdviceAccess,
                 false,
             ),
         ] {
-            let (kind, words) = cleanup_feedback(&json!({"state": "pending", "pending": {
+            let result = json!({"state": "pending", "pending": {
                 "target": Target::PlaybackCache,
                 "items": [{"path": "/synthetic", "reason": reason}],
                 "advice": advice, "at": broscribe_core::schema::now(), "untouched": untouched,
-            }}));
+            }});
+            let (kind, words) = cleanup_feedback(&result);
             assert_eq!(kind, kit::StatusKind::Failed);
             assert!(words.contains(advice), "{words}");
             assert_eq!(
                 words.contains("Some items may already have been removed."),
                 !untouched
             );
+            for locale in [Locale::PtBr, Locale::FrFr] {
+                let (kind, words) = cleanup_feedback_in(&result, locale);
+                assert_eq!(kind, kit::StatusKind::Failed);
+                assert!(words.contains(i18n::t_in(locale, translated)), "{words}");
+                assert_eq!(
+                    words.contains(i18n::t_in(locale, Key::CleanupWarning)),
+                    !untouched,
+                    "{words}"
+                );
+            }
         }
     }
 

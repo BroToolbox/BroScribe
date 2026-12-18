@@ -643,26 +643,18 @@ pub(super) fn storage_retention<V: 'static>(
         ));
     }
     if let Some(status) = retention_guard.status() {
-        el = el.child(match status {
-            RetentionStatus::Pending => kit::status_line(
-                "storage-retention-status",
-                kit::StatusKind::Pending,
-                i18n::t_in(locale, Key::SettingsStorageRetentionChecking),
-                cx,
-            ),
-            RetentionStatus::Saving => kit::status_line(
-                "storage-retention-status",
-                kit::StatusKind::Pending,
-                i18n::t_in(locale, Key::CommonSaving),
-                cx,
-            ),
-            RetentionStatus::Failed(text) => kit::status_line(
-                "storage-retention-status",
-                kit::StatusKind::Failed,
-                text.clone(),
-                cx,
-            ),
-        });
+        let kind = match status {
+            RetentionStatus::Pending | RetentionStatus::Saving => kit::StatusKind::Pending,
+            RetentionStatus::CheckFailed(_)
+            | RetentionStatus::OtherLibrary(_)
+            | RetentionStatus::SaveFailed(_) => kit::StatusKind::Failed,
+        };
+        el = el.child(kit::status_line(
+            "storage-retention-status",
+            kind,
+            status.text_in(locale),
+            cx,
+        ));
     }
     el.child(muted("storage-consequence", consequence, cx))
         .child(muted(

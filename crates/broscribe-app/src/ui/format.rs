@@ -168,10 +168,6 @@ pub(crate) fn threshold_percent(fraction: f32) -> String {
     format!("{}%", number.trim_end_matches('0').trim_end_matches('.'))
 }
 
-pub(crate) fn progress_percent(fraction: f64) -> Option<String> {
-    progress_value(fraction).map(percent)
-}
-
 pub(crate) fn seconds(value: u64) -> String {
     format!("{value} s")
 }
@@ -728,7 +724,6 @@ pub(crate) fn threshold_percent_in(locale: Locale, fraction: f32) -> String {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn progress_percent_in(locale: Locale, fraction: f64) -> Option<String> {
     progress_value(fraction).map(|value| percent_in(locale, value))
 }
@@ -838,9 +833,15 @@ mod tests {
         assert_eq!(plural(0, "event", "events"), "events");
         assert_eq!(plural(1, "event", "events"), "event");
         assert_eq!(plural(2, "event", "events"), "events");
-        assert_eq!(progress_percent(0.425).as_deref(), Some("43%"));
-        assert_eq!(progress_percent(1.2).as_deref(), Some("100%"));
-        assert_eq!(progress_percent(f64::NAN), None);
+        assert_eq!(
+            progress_percent_in(Locale::EnUs, 0.425).as_deref(),
+            Some("43%")
+        );
+        assert_eq!(
+            progress_percent_in(Locale::EnUs, 1.2).as_deref(),
+            Some("100%")
+        );
+        assert_eq!(progress_percent_in(Locale::EnUs, f64::NAN), None);
         for (value, en, pt, fr) in [
             (0, "0", "0", "0"),
             (999, "999", "999", "999"),
@@ -1011,12 +1012,12 @@ mod prop_tests {
             match progress_value(fraction) {
                 None => {
                     prop_assert!(!fraction.is_finite());
-                    prop_assert_eq!(progress_percent(fraction), None);
+                    prop_assert_eq!(progress_percent_in(Locale::EnUs, fraction), None);
                 }
                 Some(pct) => {
                     prop_assert!(fraction.is_finite());
                     prop_assert!(pct <= 100);
-                    prop_assert_eq!(progress_percent(fraction), Some(format!("{pct}%")));
+                    prop_assert_eq!(progress_percent_in(Locale::EnUs, fraction), Some(format!("{pct}%")));
                 }
             }
             let tp = threshold_percent(thresh);

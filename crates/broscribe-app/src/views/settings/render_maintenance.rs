@@ -5,11 +5,13 @@ use broscribe_core::activity::{
 };
 use gpui::ClipboardItem;
 
+use crate::i18n::{fmt_in, t_in};
 use crate::jobs::activity::ActivityFeed;
 use crate::ui::kit::Checkbox;
 use crate::views::activity::{
-    DiscardReview, cleanup_dismiss_kind, cleanup_feedback, cleanup_result_details,
-    confirm_cleanup_dismissal, pending_removal_title, pending_removal_words,
+    ActionFeedback, DiscardReview, cleanup_dismiss_kind, cleanup_result_details,
+    confirm_cleanup_dismissal, pending_removal_label_in, pending_removal_title_in,
+    pending_removal_words_in,
 };
 
 use super::maintenance::{AgentStatusSnapshot, Operation, RepairScope, Request};
@@ -44,28 +46,26 @@ impl SettingsView {
     }
 
     fn maintenance_feedback(&self, op: Operation, cx: &Context<Self>) -> Div {
-        let lines = self
+        let locale = i18n::locale(cx);
+        let feedback = self
             .maintenance
             .feedback
             .get(&op)
+            .map(|report| report.render_in(locale, op))
+            .unwrap_or_default();
+        let scroll = op == Operation::Retention && !feedback.is_empty();
+        let lines = feedback
             .into_iter()
-            .flatten()
             .enumerate()
             .map(|(index, (kind, words))| {
-                kit::status_line((op.id(), index), *kind, words.clone(), cx)
+                kit::status_line((op.id(), index), kind, words, cx)
                     .debug_selector(move || format!("{}-feedback-{index}", op.id()))
             });
-        let stack = if op == Operation::Retention
-            && self
-                .maintenance
-                .feedback
-                .get(&op)
-                .is_some_and(|items| !items.is_empty())
-        {
+        let stack = if scroll {
             kit::stack().child(
                 kit::scroll_y("settings-retention-result")
                     .track_scroll(&self.retention_result_scroll)
-                    .text_region("Retention result")
+                    .text_region(t_in(locale, Key::MaintenanceRetentionResult))
                     .max_h(gpui::rems(11.))
                     .w_full()
                     .flex()
@@ -94,10 +94,19 @@ impl SettingsView {
         feed: &ActivityFeed,
         cx: &Context<Self>,
     ) -> Div {
+        let locale = i18n::locale(cx);
         let id = item.id.clone();
         let details = feed.cleanup_details(&id).unwrap_or_default().to_owned();
         let target_name = feed.cleanup_target_name(&id);
-        let title = pending_removal_title(item, target_name);
+        let title = pending_removal_title_in(item, target_name, locale);
+        let label = pending_removal_label_in(item, locale);
+        let action_for = |action: &str, name: &str| {
+            fmt_in(
+                locale,
+                Key::MaintenanceCleanupFor,
+                &[("action", action), ("name", name)],
+            )
+        };
         let actions = item
             .actions
             .iter()
@@ -124,7 +133,7 @@ impl SettingsView {
                     let kind = cleanup_dismiss_kind(item);
                     (
                         "settings-cleanup-dismiss-foreign",
-                        kind.label(),
+                        kind.label_in(locale),
                         Some((
                             kind,
                             target.clone(),
@@ -134,66 +143,77 @@ impl SettingsView {
                         )),
                     )
                 } else if item.confirmation == Some(ActivityConfirmation::Discard) {
-                    ("settings-cleanup-retry", "Review discard", None)
+                    (
+                        "settings-cleanup-retry",
+                        t_in(locale, Key::ActivityActionReviewDiscard),
+                        None,
+                    )
                 } else {
-                    ("settings-cleanup-retry", "Try again", None)
+                    (
+                        "settings-cleanup-retry",
+                        t_in(locale, Key::CommonTryAgain),
+                        None,
+                    )
                 };
-                let label = target_name
-                    .map_or_else(|| verb.to_owned(), |name| format!("{verb} for {name}"));
+                let action_label =
+                    target_name.map_or_else(|| verb.to_owned(), |name| action_for(verb, name));
                 let button_text = if dismiss {
                     verb.to_owned()
                 } else {
-                    label.clone()
+                    action_label.clone()
                 };
+                let button = kit::design_button(
+                    (button_id, index),
+                    button_text,
+                    kit::ActionStyle {
+                        variant: kit::ActionVariant::Outline,
+                        size: kit::ActionSize::Small,
+                        ..Default::default()
+                    },
+                    cx,
+                    move |view, window, cx| {
+                        if let Some((kind, target, name, warning, details)) = &confirmation {
+                            let (entity, id, action) =
+                                (cx.weak_entity(), id.clone(), action.clone());
+                            confirm_cleanup_dismissal(
+                                (target, name.as_deref()),
+                                *kind,
+                                *warning,
+                                details.clone(),
+                                window,
+                                cx,
+                                move |window, cx| {
+                                    let _ = entity.update(cx, |view, cx| {
+                                        view.retry_pending_removal(&id, &action, None, window, cx)
+                                    });
+                                },
+                            );
+                        } else {
+                            view.retry_pending_removal(&id, &action, None, window, cx);
+                        }
+                    },
+                );
                 Some(
-                    kit::button(
-                        (button_id, index),
-                        button_text,
-                        enabled,
-                        cx,
-                        move |view, window, cx| {
-                            if let Some((kind, target, name, warning, details)) = &confirmation {
-                                let (entity, id, action) =
-                                    (cx.weak_entity(), id.clone(), action.clone());
-                                confirm_cleanup_dismissal(
-                                    (target, name.as_deref()),
-                                    *kind,
-                                    *warning,
-                                    details.clone(),
-                                    window,
-                                    cx,
-                                    move |window, cx| {
-                                        let _ = entity.update(cx, |view, cx| {
-                                            view.retry_pending_removal(
-                                                &id, &action, None, window, cx,
-                                            )
-                                        });
-                                    },
-                                );
-                            } else {
-                                view.retry_pending_removal(&id, &action, None, window, cx);
-                            }
-                        },
-                    )
-                    .small()
-                    .outline()
-                    .accessibility_label(target_name.map_or_else(
-                        || format!("{label}, {title}"),
-                        |_| format!("{label}, {}", item.label),
-                    )),
+                    kit::disable_action(button, !enabled, cx).accessibility_label(
+                        target_name.map_or_else(
+                            || format!("{action_label}, {title}"),
+                            |_| format!("{action_label}, {label}"),
+                        ),
+                    ),
                 )
             });
         let folder = feed.cleanup_folder(&id).map(std::path::Path::to_path_buf);
         let copy_details = details.clone();
+        let copy_action = t_in(locale, Key::CommonCopyDetails);
         let copy = kit::text_action(
             ("settings-cleanup-copy", index),
-            "Copy details",
+            copy_action,
             cx,
             move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_details.clone())),
         )
         .accessibility_label(target_name.map_or_else(
-            || format!("Copy details, {title}"),
-            |name| format!("Copy details for {name}, {}", item.label),
+            || format!("{copy_action}, {title}"),
+            |name| format!("{}, {label}", action_for(copy_action, name)),
         ));
         let show_folder = folder.map(|folder| {
             crate::views::removal_result::show_folder(
@@ -210,7 +230,7 @@ impl SettingsView {
                 } else {
                     StatusKind::Attention
                 },
-                pending_removal_words(item),
+                pending_removal_words_in(item, target_name, locale),
                 cx,
             ))
             .child(
@@ -300,18 +320,14 @@ impl SettingsView {
                 view.maintenance.cleanup_feedback_details =
                     result.as_ref().ok().and_then(cleanup_result_details);
                 view.maintenance.cleanup_feedback = Some(match result {
-                    Ok(value) => cleanup_feedback(&value),
-                    Err(error) => (
-                        StatusKind::Failed,
-                        failure_text(
-                            if dismissing {
-                                i18n::t(Key::FeedbackSettingsDismissRemoval, cx)
-                            } else {
-                                i18n::t(Key::FeedbackSettingsRetryDeletion, cx)
-                            },
-                            &error.user_text_in(i18n::locale(cx)),
-                            "",
-                        ),
+                    Ok(value) => ActionFeedback::Cleanup(value),
+                    Err(error) => ActionFeedback::Failed(
+                        if dismissing {
+                            Key::FeedbackSettingsDismissRemoval
+                        } else {
+                            Key::FeedbackSettingsRetryDeletion
+                        },
+                        error,
                     ),
                 });
                 cx.notify();
@@ -338,7 +354,6 @@ impl SettingsView {
     }
 
     pub(super) fn render_agent_maintenance(&self, cx: &Context<Self>) -> impl IntoElement {
-        use crate::i18n::{Key, t_in};
         use Operation::{AgentRestart, AgentStart, AgentStatus, AgentStop};
         use kit::ActionVariant::{Outline, Primary};
         let locale = crate::i18n::locale(cx);
@@ -440,38 +455,57 @@ impl SettingsView {
     }
 
     pub(super) fn render_uncalibrated_me_content(&self, cx: &Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
         let config = self.state.read(cx).config();
         let enabled = config.allow_uncalibrated_me_suggestions();
         kit::stack()
             .w_full()
             .child(kit::field_row(
                 "settings-me-suggestions-title",
-                "Suggest Me before your voice is calibrated",
-                Some(("settings-me-suggestions-help".into(),
-                    "BroScribe can suggest Me while you record, even if the speaker model has no calibrated match for your voice. Suggestions may be less reliable and need your confirmation.".into())),
+                t_in(locale, Key::MaintenanceMeTitle),
+                Some((
+                    "settings-me-suggestions-help".into(),
+                    t_in(locale, Key::MaintenanceMeHelp).into(),
+                )),
                 self.use_vertical_fields(cx),
-                |label| Switch::new("settings-me-suggestions").small()
-                    .accessibility_label(label).checked(enabled).disabled(self.saving.contains("uncalibrated-me"))
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| this.set_uncalibrated_me(*checked, cx))),
+                |label| {
+                    Switch::new("settings-me-suggestions")
+                        .small()
+                        .accessibility_label(label)
+                        .checked(enabled)
+                        .disabled(self.saving.contains("uncalibrated-me"))
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_uncalibrated_me(*checked, cx)
+                        }))
+                },
                 cx,
             ))
-            .child(muted("settings-me-suggestions-state", if enabled { "Uncalibrated suggestions are on." } else { "Uncalibrated suggestions are off." }, cx))
+            .child(muted(
+                "settings-me-suggestions-state",
+                if enabled {
+                    t_in(locale, Key::MaintenanceMeOn)
+                } else {
+                    t_in(locale, Key::MaintenanceMeOff)
+                },
+                cx,
+            ))
             .children(self.setting_notice("uncalibrated-me", cx))
     }
 
     pub(super) fn render_recheck_content(&self, cx: &Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
         let operation = Operation::Recheck;
         self.maintenance_row_stacked(
-            "Check unnamed voices again",
-            "Check unnamed voices and automatic names in saved meetings using your current speaker naming settings. Suggestions go to Review.",
+            t_in(locale, Key::MaintenanceRecheck),
+            t_in(locale, Key::MaintenanceRecheckHelp),
             operation,
             self.maintenance_button(
                 operation,
-                "Preview changes",
+                t_in(locale, Key::MaintenancePreviewChanges),
                 kit::ActionVariant::Primary,
                 self.maintenance
                     .is_busy(operation, cx)
-                    .then_some("A voice check is already running."),
+                    .then_some(t_in(locale, Key::MaintenanceRecheckBusy)),
                 cx,
                 |this, window, cx| this.request_maintenance(Request::Recheck, window, cx),
             ),
@@ -561,15 +595,24 @@ impl SettingsView {
         button: Button,
         cx: &Context<Self>,
     ) -> Div {
+        let stacked = self.use_vertical_fields(cx);
+        let controls = if stacked {
+            kit::stack().items_start().gap(kit::CONTROL_GAP)
+        } else {
+            row()
+        };
         kit::stack()
             .items_stretch()
             .child(
-                row()
+                controls
                     .child(
                         kit::stack()
                             .gap(kit::SPACE_HALF)
-                            .flex_1()
-                            .min_w(gpui::rems(11.))
+                            .when_else(
+                                stacked,
+                                |el| el.w_full(),
+                                |el| el.flex_1().min_w(gpui::rems(11.)),
+                            )
                             .max_w_full()
                             .child(crate::ui::subheading(format!("{}-heading", op.id()), title))
                             .child(muted(format!("{}-help", op.id()), help, cx)),
@@ -580,7 +623,6 @@ impl SettingsView {
                 self.maintenance
                     .feedback
                     .get(&op)
-                    .filter(|lines| !lines.is_empty())
                     .map(|_| self.maintenance_feedback(op, cx)),
             )
     }
@@ -590,38 +632,39 @@ impl SettingsView {
         use Operation::{Diagnostics, Doctor, LibraryCheck, Rebuild, Repair};
         use kit::ActionVariant::Outline;
 
+        let locale = i18n::locale(cx);
         let library_idle = (!self.maintenance.library_busy(cx))
             .then_some(())
-            .ok_or("Wait for the current library check or repair.");
+            .ok_or(t_in(locale, Key::MaintenanceLibraryBusy));
         let repair_disabled = library_idle.err().or_else(|| {
             self.maintenance
                 .repair_scopes
                 .is_empty()
-                .then_some("Choose at least one area to repair.")
+                .then_some(t_in(locale, Key::MaintenanceRepairEmpty))
         });
         let feed = self.state.read(cx).activity().read(cx);
         let repair = kit::stack()
             .items_stretch()
             .child(crate::ui::subheading(
                 "settings-repair-heading",
-                "Repair the library",
+                t_in(locale, Key::MaintenanceRepair),
             ))
             .child(muted(
                 "settings-repair-help",
-                "Choose the areas to repair, then review what would change.",
+                t_in(locale, Key::MaintenanceRepairHelp),
                 cx,
             ))
             .child(
                 div()
                     .id("settings-repair-scopes")
-                    .spoken(Role::Group, "Areas to repair")
+                    .spoken(Role::Group, t_in(locale, Key::MaintenanceRepairScopes))
                     .flex()
                     .flex_col()
                     .gap(kit::SPACE_2)
                     .children(RepairScope::ALL.map(|scope| {
                         kit::focus_target(
                             Checkbox::new(format!("settings-repair-scope-{}", scope.key()))
-                                .label(scope.label_in(i18n::locale(cx)))
+                                .label(scope.label_in(locale))
                                 .checked(self.maintenance.repair_scopes.contains(&scope))
                                 .disabled(library_idle.is_err())
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
@@ -638,7 +681,7 @@ impl SettingsView {
             .child(kit::focus_target(
                 self.maintenance_button(
                     Repair,
-                    "Preview repair",
+                    t_in(locale, Key::MaintenancePreviewRepair),
                     Outline,
                     repair_disabled,
                     cx,
@@ -657,35 +700,45 @@ impl SettingsView {
                 .self_start(),
             ))
             .child(self.maintenance_feedback(Repair, cx))
-            .when_some(feed.pending_removals_problem(), |repair, problem| {
-                repair
-                    .child(crate::ui::subheading(
-                        "settings-cleanup-heading",
-                        "Pending removals · Unknown",
-                    ))
-                    .child(kit::status_line(
-                        "settings-cleanup-unreadable",
-                        StatusKind::Attention,
-                        problem.to_owned(),
-                        cx,
-                    ))
-                    .child(
-                        kit::text_action(
-                            "settings-cleanup-refresh",
-                            "Try again",
+            .when_some(
+                feed.pending_removals_problem_in(locale),
+                |repair, problem| {
+                    repair
+                        .child(crate::ui::subheading(
+                            "settings-cleanup-heading",
+                            t_in(locale, Key::MaintenancePendingUnknown),
+                        ))
+                        .child(kit::status_line(
+                            "settings-cleanup-unreadable",
+                            StatusKind::Attention,
+                            problem,
                             cx,
-                            |view, _, cx| {
-                                view.state
-                                    .update(cx, |state, cx| state.refresh_activity(cx))
-                            },
+                        ))
+                        .child(
+                            kit::text_action(
+                                "settings-cleanup-refresh",
+                                t_in(locale, Key::CommonTryAgain),
+                                cx,
+                                |view, _, cx| {
+                                    view.state
+                                        .update(cx, |state, cx| state.refresh_activity(cx))
+                                },
+                            )
+                            .accessibility_label(t_in(locale, Key::MaintenancePendingRetry)),
                         )
-                        .accessibility_label("Try reading the pending removal list again"),
-                    )
-            })
+                },
+            )
             .when(feed.pending_removals().next().is_some(), |repair| {
                 repair.child(crate::ui::subheading(
                     "settings-cleanup-heading",
-                    format!("Pending removals · {}", feed.pending_removals().count()),
+                    fmt_in(
+                        locale,
+                        Key::MaintenancePending,
+                        &[(
+                            "count",
+                            &crate::ui::format::integer_in(locale, feed.pending_removals().count()),
+                        )],
+                    ),
                 ))
             })
             .children(
@@ -693,25 +746,16 @@ impl SettingsView {
                     .enumerate()
                     .map(|(index, item)| self.pending_removal_row(item, index, feed, cx)),
             )
-            .children(
-                self.maintenance
-                    .cleanup_feedback
-                    .as_ref()
-                    .map(|(kind, words)| {
-                        kit::status_without_wait_clock(
-                            "settings-cleanup-result",
-                            *kind,
-                            words.clone(),
-                            cx,
-                        )
-                    }),
-            )
+            .children(self.maintenance.cleanup_feedback.as_ref().map(|line| {
+                let (kind, words) = line.render_in(locale);
+                kit::status_without_wait_clock("settings-cleanup-result", kind, words, cx)
+            }))
             .when_some(
                 self.maintenance.cleanup_feedback_details.clone(),
                 |repair, details| {
                     repair.child(kit::text_action(
                         "settings-cleanup-result-copy",
-                        "Copy details",
+                        t_in(locale, Key::CommonCopyDetails),
                         cx,
                         move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
@@ -722,35 +766,94 @@ impl SettingsView {
 
         [
             settings_group(cx)
-                .child(heading("settings-installation-group", "This installation"))
-                .child(self.maintenance_row("Check this installation",
-                    "Check settings, library, models, audio decoders and permissions.",
-                    Doctor, self.maintenance_button(Doctor, "Check installation", Outline,
-                        self.maintenance.is_busy(Doctor, cx).then_some("The installation check is running."),
-                        cx, |this, _, cx| this.run_maintenance(Request::Doctor, cx)), cx)),
+                .child(heading(
+                    "settings-installation-group",
+                    t_in(locale, Key::MaintenanceInstallation),
+                ))
+                .child(
+                    self.maintenance_row(
+                        t_in(locale, Key::MaintenanceDoctor),
+                        t_in(locale, Key::MaintenanceDoctorHelp),
+                        Doctor,
+                        self.maintenance_button(
+                            Doctor,
+                            t_in(locale, Key::MaintenanceDoctorButton),
+                            Outline,
+                            self.maintenance
+                                .is_busy(Doctor, cx)
+                                .then_some(t_in(locale, Key::MaintenanceDoctorBusy)),
+                            cx,
+                            |this, _, cx| this.run_maintenance(Request::Doctor, cx),
+                        ),
+                        cx,
+                    ),
+                ),
             settings_group(cx)
-                .child(heading("settings-library-diagnostics-group", "The library"))
-                .child(settings_row_list(cx)
-                    .child(settings_list_row(false, cx).child(self.maintenance_row("Check the library",
-                        "Look for unreadable entries, pending index changes, temporary files and unfinished deletions.",
-                        LibraryCheck, self.maintenance_button(LibraryCheck, "Check library", Outline, library_idle.err(),
-                            cx, |this, _, cx| this.run_maintenance(Request::LibraryCheck, cx)), cx)))
-                    .child(settings_list_row(true, cx).child(repair))
-                    .child(settings_list_row(true, cx).child(self.maintenance_row("Rebuild the search index",
-                        "Read your saved meetings and people to rebuild search.",
-                        Rebuild, self.maintenance_button(Rebuild, "Rebuild index", Outline, library_idle.err(),
-                            cx, |this, window, cx| this.request_maintenance(Request::Rebuild, window, cx)), cx)))),
+                .child(heading(
+                    "settings-library-diagnostics-group",
+                    t_in(locale, Key::MaintenanceLibrary),
+                ))
+                .child(
+                    settings_row_list(cx)
+                        .child(settings_list_row(false, cx).child(self.maintenance_row(
+                            t_in(locale, Key::MaintenanceCheck),
+                            t_in(locale, Key::MaintenanceCheckHelp),
+                            LibraryCheck,
+                            self.maintenance_button(
+                                LibraryCheck,
+                                t_in(locale, Key::MaintenanceCheckButton),
+                                Outline,
+                                library_idle.err(),
+                                cx,
+                                |this, _, cx| this.run_maintenance(Request::LibraryCheck, cx),
+                            ),
+                            cx,
+                        )))
+                        .child(settings_list_row(true, cx).child(repair))
+                        .child(settings_list_row(true, cx).child(self.maintenance_row(
+                            t_in(locale, Key::MaintenanceRebuild),
+                            t_in(locale, Key::MaintenanceRebuildHelp),
+                            Rebuild,
+                            self.maintenance_button(
+                                Rebuild,
+                                t_in(locale, Key::LibraryIndexRebuild),
+                                Outline,
+                                library_idle.err(),
+                                cx,
+                                |this, window, cx| {
+                                    this.request_maintenance(Request::Rebuild, window, cx)
+                                },
+                            ),
+                            cx,
+                        ))),
+                ),
             settings_group(cx)
-                .child(heading("settings-support-heading", "Support"))
-                .child(muted("settings-diagnostics-help",
-                    "Copy a redacted report for support. It contains counts and versions and omits meeting text, names and file paths.", cx))
-                .child(self.maintenance_button(Diagnostics, "Copy diagnostics", Outline,
-                    self.maintenance.is_busy(Diagnostics, cx).then_some("Diagnostics are being collected."),
-                    cx, |this, _, cx| this.run_maintenance(Request::Diagnostics, cx)).self_start())
+                .child(heading(
+                    "settings-support-heading",
+                    t_in(locale, Key::MaintenanceSupport),
+                ))
+                .child(muted(
+                    "settings-diagnostics-help",
+                    t_in(locale, Key::MaintenanceDiagnosticsHelp),
+                    cx,
+                ))
+                .child(
+                    self.maintenance_button(
+                        Diagnostics,
+                        t_in(locale, Key::AboutCopyDiagnostics),
+                        Outline,
+                        self.maintenance
+                            .is_busy(Diagnostics, cx)
+                            .then_some(t_in(locale, Key::MaintenanceDiagnosticsBusy)),
+                        cx,
+                        |this, _, cx| this.run_maintenance(Request::Diagnostics, cx),
+                    )
+                    .self_start(),
+                )
                 .child(self.maintenance_feedback(Diagnostics, cx))
                 .child(row().child(kit::text_action(
                     "settings-shortcuts",
-                    "Keyboard shortcuts",
+                    t_in(locale, Key::ShortcutsDialogTitle),
                     cx,
                     |_, window, cx| {
                         window.dispatch_action(Box::new(crate::menu::KeyboardShortcuts), cx)
@@ -763,6 +866,57 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn maintenance_about_actions_follow_locale_at_largest(cx: &mut gpui::TestAppContext) {
+        use super::super::tests::{draw_twice, settings_root_window_with, synthetic_cli};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.appearance.reading_size = ReadingSize::Largest;
+        let (_, view, visual) =
+            settings_root_window_with(cx, dir.path(), config, synthetic_cli(dir.path()));
+        kit::resize(visual, 880., 900.);
+        kit::use_text_size(visual, ReadingSize::Largest);
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(SettingsPage::About, window, cx);
+        });
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                view.read(cx).page_scroll.scroll_to_top_of_item(4);
+                window.refresh();
+            });
+            visual.run_until_parked();
+            draw_twice(visual);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("settings-repair-scopes")).1,
+                    t_in(locale, Key::MaintenanceRepairScopes)
+                );
+                for (op, key) in [
+                    (Operation::LibraryCheck, Key::MaintenanceCheckButton),
+                    (Operation::Repair, Key::MaintenancePreviewRepair),
+                    (Operation::Rebuild, Key::LibraryIndexRebuild),
+                ] {
+                    assert_eq!(tree.read(tree.find(op.id())), ("Button", t_in(locale, key)));
+                }
+            });
+            let pane = visual.debug_bounds("settings-page-content").unwrap();
+            for op in [
+                Operation::LibraryCheck,
+                Operation::Repair,
+                Operation::Rebuild,
+            ] {
+                let button = visual.debug_bounds(op.id()).unwrap();
+                assert!(
+                    button.left() >= pane.left() && button.right() <= pane.right(),
+                    "{op:?} outside pane at {locale:?}: {button:?}, {pane:?}"
+                );
+            }
+        }
+    }
 
     #[gpui::test]
     fn unreachable_agent_offers_start_and_refresh(cx: &mut gpui::TestAppContext) {

@@ -34,13 +34,31 @@ impl LeftInPlace {
         locale: Locale,
     ) -> Option<Self> {
         let (items, has_legacy_audio) = Self::items(report)?;
+        Some(Self {
+            words: Self::describe_in(&items, has_legacy_audio, preview, audio_stays, locale),
+            details: Self::details(report, &items),
+            folder: Self::folder(report, &items, has_legacy_audio),
+        })
+    }
+
+    pub(super) fn details(report: &Value, items: &[LeftItem]) -> String {
+        report["left_in_place_details"]
+            .as_str()
+            .map_or_else(|| LeftItem::details(items), str::to_owned)
+    }
+
+    pub(super) fn folder(
+        report: &Value,
+        items: &[LeftItem],
+        has_legacy_audio: bool,
+    ) -> Option<PathBuf> {
         let primary = report.get("legacy_recording_kept");
-        let folder = primary
+        primary
             .and_then(Value::as_str)
             .and_then(|path| Path::new(path).parent().map(Path::to_owned))
             .or_else(|| {
                 (primary.is_none() && has_legacy_audio)
-                    .then(|| legacy_folder(&items))
+                    .then(|| legacy_folder(items))
                     .flatten()
             })
             .or_else(|| {
@@ -49,15 +67,7 @@ impl LeftInPlace {
                     Left::LegacyJournal => Some(item.path.clone()),
                     _ => None,
                 })
-            });
-        let words = Self::describe_in(&items, has_legacy_audio, preview, audio_stays, locale);
-        Some(Self {
-            words,
-            details: report["left_in_place_details"]
-                .as_str()
-                .map_or_else(|| LeftItem::details(&items), str::to_owned),
-            folder,
-        })
+            })
     }
 
     pub(crate) fn items(report: &Value) -> Option<(Vec<LeftItem>, bool)> {

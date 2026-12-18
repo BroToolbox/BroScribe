@@ -1025,24 +1025,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "SettingsView::render_page_header",
         ],
     ),
-    LocalizedScope::Items(
-        "views/settings/render_maintenance.rs",
-        &[
-            "SettingsView::render_agent_maintenance",
-            "SettingsView::agent_maintenance_feedback",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/settings/maintenance.rs",
-        &[
-            "AgentStatusSnapshot::feedback_in",
-            "AgentFailureCause::text_in",
-            "AgentFeedback::render_in",
-            "Operation::agent_working_key",
-            "Operation::agent_failed_key",
-            "agent_confirm_spec",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/settings/render_maintenance.rs"),
+    LocalizedScope::WholeFile("views/settings/maintenance.rs"),
+    LocalizedScope::WholeFile("views/settings/uninstall.rs"),
+    LocalizedScope::WholeFile("views/settings/update.rs"),
     LocalizedScope::Items(
         "entry.rs",
         &[
@@ -1118,6 +1104,14 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "views/settings/mod.rs",
         &[
+            "RetentionWaiting::words_in",
+            "RetentionStatus::text_in",
+            "retention_other_library_line_in",
+            "retention_confirm_text_in",
+            "related_retention_files_in",
+            "kept_recordings_change_in",
+            "retention_rule_name_in",
+            "open_retention_confirm_dialog",
             "SettingsView::setting_notice",
             "SettingsView::set_page",
             "SettingsView::resolve_exit_draft",
@@ -1168,10 +1162,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "TemplatesSettings::set_auto",
             "save_failure_in",
         ],
-    ),
-    LocalizedScope::Items(
-        "views/settings/update.rs",
-        &["UpdateView::available_banner", "UpdateBanner::render"],
     ),
     LocalizedScope::Items(
         "views/about.rs",
@@ -1337,10 +1327,17 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/review/render/list.rs"),
     LocalizedScope::WholeFile("views/review/render/row.rs"),
     LocalizedScope::WholeFile("views/activity/render.rs"),
+    LocalizedScope::WholeFile("views/activity/cleanup.rs"),
     LocalizedScope::Items(
         "views/activity/actions.rs",
         &[
             "CleanupDismissKind::label_in",
+            "CleanupDismissKind::confirm_label_in",
+            "dismissal_title_in",
+            "confirm_cleanup_dismissal_with_actions",
+            "cleanup_dismissal_spec_in",
+            "ActionFeedback::render_in",
+            "cleanup_feedback_in",
             "confirm_recording_discard",
             "discard_recording_feedback",
         ],
@@ -2028,6 +2025,21 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             ("voice-confirm", "Hardcoded confirmation");
         }
     "#;
+    let maintenance = "views/settings/maintenance.rs";
+    let maintenance_controls = r#"
+        fn preview() {
+            args(["library", "repair", format!("Hardcoded nested command")]);
+            text_line("settings-retention-warning", Role::Alert, "Hardcoded warning");
+            json!({"total": "Hardcoded maintenance value"});
+        }
+    "#;
+    let update = "views/settings/update.rs";
+    let update_controls = r#"
+        fn prompt() {
+            match status { "failed" if label == "Hardcoded guard" => "Hardcoded update", _ => label }
+            Button::new("updates-auto-state").label("Hardcoded channel");
+        }
+    "#;
     let calendars = "views/settings/integrations.rs";
     let calendar_controls = r#"
         fn calendar() {
@@ -2047,6 +2059,8 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     "#;
     let findings = check_localized_scopes(
         &[
+            (maintenance.into(), maintenance_controls.into()),
+            (update.into(), update_controls.into()),
             (calendars.into(), calendar_controls.into()),
             (agents.into(), agent_controls.into()),
             (panel.into(), recording.into()),
@@ -2058,12 +2072,14 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             LocalizedScope::WholeFile(path),
             LocalizedScope::WholeFile(generate),
             LocalizedScope::WholeFile(panel),
+            LocalizedScope::WholeFile(maintenance),
+            LocalizedScope::WholeFile(update),
             LocalizedScope::WholeFile(calendars),
             LocalizedScope::WholeFile(agents),
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 21, "{findings:?}");
+    assert_eq!(findings.len(), 27, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2233,6 +2249,35 @@ impl<'a> HardcodedUiVisitor<'a> {
             "views/settings/agents.rs" | "views/settings/integrations.rs" => {
                 settings_protocol_literal(self.path, value, kind)
             }
+            "views/settings/mod.rs" => control_id(value, "retention-confirm-"),
+            "views/settings/render_maintenance.rs" => {
+                control_id(value, "settings-cleanup-")
+                    || value == "settings-retention-copy"
+                    || (kind == "hardcoded format template" && value == " -copy")
+            }
+            "views/settings/maintenance.rs" => maintenance_protocol_literal(value, kind),
+            "views/settings/update.rs" => update_protocol_literal(value),
+            "views/settings/uninstall.rs" => {
+                matches!(
+                    value,
+                    "--yes"
+                        | "--dry-run"
+                        | "--from-settings"
+                        | "--remove-data"
+                        | "--remove-library"
+                        | "uninstall-data"
+                        | "uninstall-library"
+                        | "{path}"
+                        | "invalid_input"
+                        | "invalid input: "
+                        // Journal warnings received during uninstall preview.
+                        | "A saved recording's original audio is kept at {path}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it."
+                        | "Unsaved or processing recordings may remain at {path}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files."
+                        | "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals."
+                ) || super::glossary_protocol_literal(self.path, value)
+            }
+            "views/activity/actions.rs" => matches!(value, "pending" | "playback-cache"),
+            "views/activity/cleanup.rs" => matches!(value, "item " | "items "),
             "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
             "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
                 value,
@@ -2626,6 +2671,61 @@ fn expr_is_error_code(expr: &Expr) -> bool {
     }
 }
 
+fn control_id(value: &str, prefix: &str) -> bool {
+    value.starts_with(prefix) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+}
+
+// The maintenance report is a projection of CLI JSON. Keep the vocabulary
+// explicit so adjacent text, including expressions in json!(), is checked.
+#[rustfmt::skip]
+fn maintenance_protocol_literal(value: &str, kind: &str) -> bool {
+    if kind == "hardcoded string in macro `json`!" {
+        return matches!(value, "enriched" | "queued" | "failed" | "first_error" | "message" | "skipped_existing"
+            | "retention" | "total" | "meetings" | "people" | "vectors_pruned"
+            | "skipped" | "error" | "vectors_error" | "vectors" | "checks" | "pending");
+    }
+    if kind == "hardcoded format template" {
+        // Dynamic row id and the two verbatim Copy details templates.
+        return matches!(value, "settings-repair-goes- " | "Recording  " | "Processed  .");
+    }
+    control_id(value, "settings-") || matches!(value, "Leftover cleanup"
+            | "index" | "temps" | "deletions" | "identity" | "running" | "auto_named" | "suggested"
+            | "demoted" | "cleared" | "skipped_busy" | "recordings"
+            | "recordings_left_in_place" | "recordings_already_absent"
+            | "recording_files" | "kept_for_live_jobs" | "leftovers_removed"
+            | "enrollment_files_removed" | "due_dates_updated"
+            | "remote_search_provider" | "unreadable" | "unreadable_jobs"
+            | "search_confirmation" | "--expect-search" | "preview_confirmation"
+            | "--expect-preview" | "orphan_temp_files" | "samples_to_remove"
+            | "retention" | "left_in_place" | "check" | "state" | "required" | "clean"
+            | "lifecycle" | "queue" | "error" | "legacy_recording_kept"
+            | "interruption" | "title" | "recording_outcome" | "status"
+            | "agent_notified" | "code" | "message" | "person_id" | "person_name"
+            | "repaired" | "narrowed_since_preview" | "removed" | "samples_removed"
+            | "rechecks_requested" | "readings:" | "library_busy" | "meetings"
+            | "people" | "vectors_pruned" | "pending" | "embedded" | "stale"
+            | "retention_policy_changed" | "pending_deletions" | "pending_discards"
+            | "unpublished_meetings" | "unidentified_folders" | "unaccounted_staged"
+            | "unreadable_deletion_markers" | "unusable_samples"
+            | "unreadable_voiceprints" | "unreadable_live_sidecars" | "due_deletions"
+            | "unreadable_meetings" | "partly_done" | "skipped" | "preview_changed"
+            | "failed")
+}
+
+// CLI argv, JSON keys, diagnostic and the copyable administrator command.
+#[rustfmt::skip]
+fn update_protocol_literal(value: &str) -> bool {
+    control_id(value, "updates-") || matches!(value, "main-update-hold" | "main-update-rollback"
+            | "the updater's state couldn't be read"
+            | "broscribe update settings set --spec-stdin" | "stable" | "nightly" | "from" | "to"
+            | "internal" | "install" | "built_in" | "bad_output" | "en" | "progress"
+            | "download" | "update" | "status" | "check" | "discard"
+            | "--expectation-stdin" | "confirm" | "rollback" | "recover" | "settings"
+            | "set" | "--enabled" | "true" | "false" | "--expect-revision"
+            | "--channel" | "-darwin" | "--expect-feed-scope" | "not_configured"
+            | "cancelled" | "handed_off" | "not_running" | "recording_active")
+}
+
 // Machine values in the two Settings views that also appear in Setup. Keep this
 // list exact: a label in the same expression still goes through the copy gate.
 #[rustfmt::skip]
@@ -2948,6 +3048,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             || matches!(
                 self.path,
                 "views/setup/mod.rs"
+                    | "views/settings/maintenance.rs"
+                    | "views/settings/update.rs"
+                    | "views/settings/uninstall.rs"
+                    | "views/activity/cleanup.rs"
+                    | "views/activity/actions.rs"
                     | "views/settings/agents.rs"
                     | "views/settings/integrations.rs"
             )
@@ -3108,19 +3213,28 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
 
-        // Static fallback diagnostics are never used as calendar UI text.
-        if self.path == "views/settings/integrations.rs"
-            && tail.as_deref() == Some("CliError::new")
+        // These fallback diagnostics are never used as UI text.
+        if matches!(
+            self.path,
+            "views/settings/integrations.rs" | "views/settings/update.rs"
+        ) && tail.as_deref() == Some("CliError::new")
             && call.args.len() == 2
             && matches!(&call.args[0], Expr::Lit(literal) if matches!(&literal.lit, Lit::Str(code) if code.value() == "bad_output"))
             && is_str_literal(&call.args[1])
         {
             return;
         }
-        // The generation and agent controls pass literal command words to settings::args.
+        // These controls pass literal command words to settings::args.
         // Keep checking expressions inside argv and all of the button labels.
-        if matches!(self.path, "views/generate.rs" | "views/settings/agents.rs")
-            && last.as_deref() == Some("args")
+        if matches!(
+            self.path,
+            "views/generate.rs"
+                | "views/settings/agents.rs"
+                | "views/settings/update.rs"
+                | "views/settings/maintenance.rs"
+                | "views/settings/uninstall.rs"
+                | "views/activity/actions.rs"
+        ) && last.as_deref() == Some("args")
             && call.args.len() == 1
             && let Expr::Array(argv) = &call.args[0]
         {

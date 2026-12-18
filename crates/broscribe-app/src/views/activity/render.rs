@@ -119,9 +119,9 @@ pub(super) enum AnnouncementKey {
         detail: Option<String>,
     },
     Confirmation {
-        label: String,
+        label: SemanticText,
         subject: Option<String>,
-        detail: String,
+        detail: SemanticText,
     },
 }
 
@@ -164,9 +164,9 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
         ActivityState::Queued if is_confirmation(item) => (
             AnnouncementKind::Status,
             AnnouncementKey::Confirmation {
-                label: item.label.clone(),
+                label: announcement_label(row),
                 subject: item.meeting.as_ref().map(|meeting| meeting.title.clone()),
-                detail: item.progress.words.clone(),
+                detail: row.announcement_failure_detail.clone(),
             },
         ),
         _ => return None,
@@ -226,7 +226,12 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
             label,
             subject,
             detail,
-        } => format_subject_detail(label, subject.as_deref(), detail, locale),
+        } => format_subject_detail(
+            &label.resolve(locale),
+            subject.as_deref(),
+            &detail.resolve(locale),
+            locale,
+        ),
     }
 }
 
@@ -262,21 +267,30 @@ pub(super) fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
             .any(|action| action.verb == ActivityVerb::Retry)
 }
 
-pub(crate) fn pending_removal_words(item: &ActivityItem) -> String {
+pub(crate) fn pending_removal_words_in(
+    item: &ActivityItem,
+    target_name: Option<&str>,
+    locale: Locale,
+) -> String {
     format_subject_detail(
-        &item.label,
+        &super::pending_removal_label_in(item, locale),
         item.meeting.as_ref().map(|meeting| meeting.title.as_str()),
-        &item.progress.words,
-        Locale::EnUs,
+        &super::cleanup::detail_in(&item.progress.words, target_name, locale),
+        locale,
     )
 }
 
-pub(crate) fn pending_removal_title(item: &ActivityItem, target_name: Option<&str>) -> String {
+pub(crate) fn pending_removal_title_in(
+    item: &ActivityItem,
+    target_name: Option<&str>,
+    locale: Locale,
+) -> String {
     let name = target_name.or_else(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()));
-    name.map_or_else(
-        || item.label.clone(),
-        |name| format!("{} · {name}", item.label),
-    )
+    let label = super::pending_removal_label_in(item, locale);
+    match name {
+        Some(name) => format!("{label} · {name}"),
+        None => label,
+    }
 }
 
 pub(crate) fn cleanup_dismiss_kind(item: &ActivityItem) -> CleanupDismissKind {
@@ -364,11 +378,12 @@ fn build_page_body(
                 .flex()
                 .flex_col()
                 .gap(kit::SPACE_2)
-                .when_some(view.feedback.as_ref(), |panel, (kind, words)| {
+                .when_some(view.feedback.as_ref(), |panel, feedback| {
+                    let (kind, words) = feedback.render_in(locale);
                     panel.child(kit::status_without_wait_clock(
                         "activity-feedback",
-                        *kind,
-                        words.clone(),
+                        kind,
+                        words,
                         cx,
                     ))
                 })
@@ -818,7 +833,7 @@ fn job_row(
     let progress_aria = i18n::fmt_in(locale, Key::ActivityProgressAria, &[("title", &title)]);
 
     let base_aria_title = if item.id.starts_with(super::model::CLEANUP_ROW) {
-        pending_removal_title(item, row.cleanup_target_name.as_deref())
+        pending_removal_title_in(item, row.cleanup_target_name.as_deref(), locale)
     } else {
         title.clone()
     };
@@ -1486,17 +1501,17 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    #[test]
-    fn mixed_activity_counts_are_mutually_exclusive() {
-        use broscribe_core::activity::{ActivityAction, ActivityConfirmation, ActivityVerb};
+    use super::super::model::Row;
+    use broscribe_core::activity::{ActivityAction, ActivityConfirmation, ActivityVerb};
 
-        use super::super::model::Row;
-
-        let make = |id: &str,
-                    state: ActivityState,
-                    confirmation: Option<ActivityConfirmation>,
-                    label: &str,
-                    actions: Vec<ActivityAction>| Row {
+    fn make(
+        id: &str,
+        state: ActivityState,
+        confirmation: Option<ActivityConfirmation>,
+        label: &str,
+        actions: Vec<ActivityAction>,
+    ) -> Row {
+        Row {
             item: ActivityItem {
                 id: id.into(),
                 kind: ActivityKind::Other,
@@ -1531,7 +1546,51 @@ mod tests {
             from_queue: false,
             has_durable_dismiss: false,
             tasks_ahead: None,
+        }
+    }
+
+    #[test]
+    fn cached_discard_confirmation_follows_the_current_language() {
+        use super::SemanticText;
+        use crate::i18n::{self, Key};
+        let mut row = make(
+            "cleanup-session:s-0000a2",
+            ActivityState::Queued,
+            Some(ActivityConfirmation::Discard),
+            "Discard needs confirmation",
+            vec![],
+        );
+        row.announcement_label = Some(SemanticText::Static(Key::CleanupConfirmDiscard));
+        let name = "Orbit: {words}";
+        row.item.progress.words = format!("{name}: 1 item is damaged.");
+        row.announcement_failure_detail = SemanticText::Cleanup {
+            name: Some(name.into()),
+            words: row.item.progress.words.clone(),
         };
+        let (_, _, cached) = super::announcement_key(&row).unwrap();
+        for locale in Locale::ALL {
+            let text = format_announcement(&cached, locale);
+            assert!(text.contains(i18n::t_in(locale, Key::CleanupConfirmDiscard)));
+            let reason = i18n::plural_in(locale, i18n::PluralKey::DeleteReasonDamaged, 1);
+            let detail = i18n::fmt_in(
+                locale,
+                Key::RetentionItem,
+                &[("name", name), ("words", &reason)],
+            );
+            assert!(text.contains(&detail));
+            assert_eq!(
+                text,
+                super::pending_removal_words_in(&row.item, Some(name), locale)
+            );
+            assert!(
+                super::pending_removal_words_in(&row.item, Some("Orbit"), locale)
+                    .contains("1 item is damaged.")
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_activity_counts_are_mutually_exclusive() {
         let foreign_action = ActivityAction {
             verb: ActivityVerb::Cancel,
             command: Some(vec![

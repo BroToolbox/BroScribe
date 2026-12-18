@@ -10,17 +10,19 @@ use gpui::{
 
 use crate::i18n;
 use crate::state::{AppState, Route};
-use crate::ui::{MainWindow, Spoken as _, kit};
+use crate::ui::{MainWindow, Spoken as _};
 use crate::views::import_sheet::ImportRuns;
 
 mod actions;
+mod cleanup;
 mod model;
 mod render;
 
 pub(crate) use actions::{
-    CleanupDismissKind, DISMISS_FOREIGN, DiscardReview, cleanup_feedback, cleanup_result_details,
+    ActionFeedback, CleanupDismissKind, DiscardReview, cleanup_feedback_in, cleanup_result_details,
     confirm_cleanup_dismissal, dismissal_details,
 };
+pub(crate) use cleanup::{pending_list_problem_in, pending_removal_label_in, removal_words_in};
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 pub(crate) use model::{
     PendingPhase, PendingRecordingRow, TodayActivitySnapshot, pending_recordings,
@@ -31,7 +33,7 @@ pub(crate) use model::{failed_job_text, job_label};
 #[cfg(test)]
 pub use render::ActivityCounts;
 pub(crate) use render::{
-    cleanup_dismiss_kind, pending_removal_title, pending_removal_words, summary_text_in,
+    cleanup_dismiss_kind, pending_removal_title_in, pending_removal_words_in, summary_text_in,
 };
 
 pub struct Surface {
@@ -188,7 +190,7 @@ struct ActivityController {
     page_scroll: gpui::ScrollHandle,
     dismissal_focus: BTreeMap<String, FocusHandle>,
     discard_review_focus: BTreeMap<String, FocusHandle>,
-    feedback: Option<(kit::StatusKind, String)>,
+    feedback: Option<ActionFeedback>,
     feedback_details: Option<String>,
     copied_target: Option<CopiedTarget>,
     copied_gen: u64,

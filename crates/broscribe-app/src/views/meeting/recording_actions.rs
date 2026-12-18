@@ -1731,7 +1731,8 @@ impl MeetingView {
                         let dismissal = entry.details_for_profile(self.state.read(cx).library());
                         button(
                             "recording-pending-dismiss-foreign",
-                            crate::views::activity::DISMISS_FOREIGN,
+                            crate::views::activity::CleanupDismissKind::Foreign
+                                .label_in(i18n::locale(cx)),
                             self.busy.is_none(),
                             cx,
                             move |view, window, cx| {
@@ -1832,15 +1833,22 @@ impl MeetingView {
                             crate::views::activity::dismissal_details(&reply) =>
                     {
                         Notice::RemovalResult {
-                            words: crate::views::activity::cleanup_feedback(&reply).1,
+                            words: crate::views::activity::cleanup_feedback_in(
+                                &reply,
+                                i18n::locale(cx),
+                            )
+                            .1,
                             details,
                             folder: None,
                         }
                     }
-                    Ok(Ok(reply)) => match crate::views::activity::cleanup_feedback(&reply) {
-                        (StatusKind::Done, words) => Notice::Info(words),
-                        (_, words) => Notice::Error(words),
-                    },
+                    Ok(Ok(reply)) => {
+                        match crate::views::activity::cleanup_feedback_in(&reply, i18n::locale(cx))
+                        {
+                            (StatusKind::Done, words) => Notice::Info(words),
+                            (_, words) => Notice::Error(words),
+                        }
+                    }
                     Ok(Err(err)) if err.code == "cleanup_not_pending" => {
                         Notice::Error(i18n::t(Key::MeetingFailureCleanup, cx).into())
                     }
@@ -1938,7 +1946,7 @@ mod tests {
     #[gpui::test]
     fn r31_foreign_recording_dismiss_requires_confirmation(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (_, _, mut visual) = pending_recording_view(cx, dir.path(), true);
+        let (state, _, mut visual) = pending_recording_view(cx, dir.path(), true);
         click(&mut visual, "meeting-recording-why", Role::Button);
         click(&mut visual, "recording-pending-copy", Role::Button);
         let details = visual
@@ -1961,6 +1969,13 @@ mod tests {
         draw(&mut visual);
         assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
 
+        let locale = crate::i18n::Locale::FrFr;
+        state.update(&mut visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.app.language = broscribe_core::config::AppLanguage::Fixed(locale);
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
         fixture::reply(
             dir.path(),
             serde_json::json!({
@@ -1978,6 +1993,12 @@ mod tests {
         visual.update(|window, cx| {
             let tree = draw_and_read(window, cx);
             assert!(tree.all("delete-recording-confirm").is_empty());
+            let expected = crate::views::activity::cleanup_feedback_in(
+                &serde_json::json!({"state":"dismissed"}),
+                locale,
+            )
+            .1;
+            assert_eq!(tree.read(tree.find("meeting-retention-write")).1, expected);
         });
     }
 

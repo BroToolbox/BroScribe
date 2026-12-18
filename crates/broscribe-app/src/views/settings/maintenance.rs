@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityProgress, ActivityState};
+use broscribe_core::cleanup::LeftItem;
 use gpui::component::WindowExt as _;
 use gpui::{BorrowAppContext as _, ClipboardItem};
 
 use super::*;
+use crate::i18n::{PluralKey, fmt_in, fmt_plural_in, plural_in, t_in};
+use crate::ui::format::{bytes_in, count_in, integer_in};
 use crate::views::removal_result::LeftInPlace;
 
 type RetentionPolicy = broscribe_core::config::Retention;
@@ -67,12 +70,12 @@ pub(super) type Feedback = Vec<(StatusKind, String)>;
 #[derive(Default)]
 pub(super) struct Maintenance {
     pub(super) busy: BTreeSet<Operation>,
-    pub(super) feedback: BTreeMap<Operation, Feedback>,
+    pub(super) feedback: BTreeMap<Operation, CommandFeedback>,
     pub(super) agent_feedback: BTreeMap<Operation, Vec<AgentFeedback>>,
     pub(super) agent: Option<AgentStatusSnapshot>,
     focus: BTreeMap<Operation, FocusHandle>,
     pub(super) repair_scopes: BTreeSet<RepairScope>,
-    pub(super) cleanup_feedback: Option<(StatusKind, String)>,
+    pub(super) cleanup_feedback: Option<crate::views::activity::ActionFeedback>,
     pub(super) cleanup_feedback_details: Option<String>,
     pub(super) retention_details: BTreeMap<Operation, String>,
     pub(super) reveal_retention_receipt: bool,
@@ -129,46 +132,106 @@ struct RunningMaintenance(BTreeSet<Operation>);
 
 impl gpui::Global for RunningMaintenance {}
 
-fn activity_item(operation: Operation) -> Option<ActivityItem> {
+fn activity_item(operation: Operation) -> Option<(ActivityItem, Key)> {
     static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
     let (kind, label) = match operation {
-        Recheck => (ActivityKind::SpeakerRecheck, "Check unnamed voices again"),
-        Summarise => (
-            ActivityKind::Summary,
-            "Summarise meetings without a summary",
-        ),
-        Rebuild => (ActivityKind::SearchRefresh, "Rebuild the search index"),
-        Retention => (ActivityKind::Other, "Apply retention"),
+        Recheck => (ActivityKind::SpeakerRecheck, Key::MaintenanceRecheck),
+        Summarise => (ActivityKind::Summary, Key::MaintenanceBulk),
+        Rebuild => (ActivityKind::SearchRefresh, Key::MaintenanceRebuild),
+        Retention => (ActivityKind::Other, Key::MaintenanceApply),
         _ => return None,
     };
     let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    Some(ActivityItem {
-        id: format!("{}:{run}", operation.id()),
-        kind,
-        label: label.into(),
-        meeting: None,
-        target: None,
-        state: ActivityState::Running,
-        confirmation: None,
-        progress: ActivityProgress {
-            fraction: None,
-            words: operation.working().into(),
+    Some((
+        ActivityItem {
+            id: format!("{}:{run}", operation.id()),
+            kind,
+            label: String::new(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Running,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: String::new(),
+            },
+            started_at: broscribe_core::schema::now(),
+            // Dismissals bind to the same run as the row, while its feed bucket
+            // stays keyed by the operation.
+            failure_attempt: Some(run.to_string()),
+            needs_model: false,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            import_path: None,
+            related_meetings: Vec::new(),
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
         },
-        started_at: broscribe_core::schema::now(),
-        // Dismissals bind to the same run as the row, while its feed bucket
-        // stays keyed by the operation.
-        failure_attempt: Some(run.to_string()),
-        needs_model: false,
-        holds_only_copy: false,
-        actions: Vec::new(),
-        expires_at: None,
-        import_path: None,
-        related_meetings: Vec::new(),
-        session_id: None,
-        missing_model_id: None,
-        copy_meta: None,
-    })
+        label,
+    ))
+}
+
+fn activity_result_in(
+    locale: Locale,
+    operation: Operation,
+    report: Option<&Value>,
+) -> (ActivityState, String, String) {
+    let outcome = report
+        .and_then(|report| activity_outcome_in(locale, operation, report))
+        .unwrap_or(MaintenanceOutcome::Failed);
+    let (mut state, mut label, mut words) = match outcome {
+        MaintenanceOutcome::Complete => {
+            let key = match operation {
+                Recheck => Key::MaintenanceDoneRecheck,
+                Summarise => Key::MaintenanceDoneBulk,
+                Rebuild => Key::MaintenanceDoneRebuild,
+                Retention => Key::MaintenanceDoneRetention,
+                _ => unreachable!(),
+            };
+            (
+                ActivityState::DoneRecently,
+                t_in(locale, key).to_owned(),
+                t_in(locale, Key::MaintenanceDone).to_owned(),
+            )
+        }
+        MaintenanceOutcome::Partial(title, reason) => {
+            (ActivityState::DoneWithProblems, title.to_owned(), reason)
+        }
+        MaintenanceOutcome::Failed => {
+            let key = match operation {
+                Recheck => Key::MaintenanceFailedRecheck,
+                Summarise => Key::MaintenanceFailedBulk,
+                Retention => Key::MaintenanceFailedRetention,
+                Rebuild => Key::MaintenanceFailedRebuild,
+                _ => unreachable!(),
+            };
+            (
+                ActivityState::Failed,
+                t_in(locale, key).to_owned(),
+                t_in(locale, Key::MaintenanceProblems).to_owned(),
+            )
+        }
+    };
+    if let Some((kind, receipt)) = report.and_then(|r| follow_up_retention(locale, r)) {
+        if state == ActivityState::DoneRecently {
+            words = receipt;
+            if kind == StatusKind::Attention {
+                state = ActivityState::DoneWithProblems;
+                label = fmt_in(
+                    locale,
+                    Key::MaintenanceFollowUpProblem,
+                    &[("label", &label)],
+                );
+            }
+        } else {
+            words.push('\n');
+            words.push_str(&receipt);
+        }
+    }
+    (state, label, words)
 }
 
 enum MaintenanceOutcome {
@@ -186,17 +249,17 @@ fn activity_outcome_in(
 
     match operation {
         Retention => {
-            let (kind, words) = retention_feedback(report)?;
+            let (kind, words) = retention_feedback(locale, report)?;
             Some(if kind == StatusKind::Attention {
-                Partial("Retention needs attention", words)
+                Partial(t_in(locale, Key::MaintenancePartialRetention), words)
             } else {
                 Complete
             })
         }
         Recheck => {
-            let (kind, reason) = recheck_feedback(report)?;
+            let (kind, reason) = recheck_feedback(locale, report)?;
             Some(if kind == StatusKind::Attention {
-                Partial("Voice recheck finished · some meetings skipped", reason)
+                Partial(t_in(locale, Key::MaintenancePartialRecheck), reason)
             } else {
                 Complete
             })
@@ -212,23 +275,21 @@ fn activity_outcome_in(
                         Key::FeedbackSettingsSummaryFailed,
                         &[("count", &crate::ui::format::integer_in(locale, failed))],
                     );
-                    let cause = report["failed"][0]["message"]
+                    let cause = report["first_error"]
                         .as_str()
                         .map(|error| crate::generation::generation_cause_in(locale, error))
                         .unwrap_or_default();
                     Partial(
-                        "Bulk summary finished · some meetings failed",
+                        t_in(locale, Key::MaintenancePartialBulk),
                         failure_text(&result, &cause, ""),
                     )
                 }
             })
         }
         Rebuild => {
-            let feedback = rebuild_feedback(report)?;
-            let reason = report["skipped"]
-                .as_array()?
-                .first()
-                .and_then(|item| item["error"].as_str())
+            let feedback = rebuild_feedback(locale, report)?;
+            let reason = report["first_error"]
+                .as_str()
                 .map(|cause| {
                     let cause = match crate::jobs::stored_error(cause) {
                         Some(broscribe_core::Error::Io { source, .. })
@@ -252,10 +313,10 @@ fn activity_outcome_in(
                         .find_map(|(kind, words)| (kind == StatusKind::Attention).then_some(words))
                 });
             Some(match reason {
-                Some(reason) if report["vectors_error"].is_string() => {
-                    Partial("Index rebuilt · search by meaning not updated", reason)
+                Some(reason) if report["vectors_error"] == true => {
+                    Partial(t_in(locale, Key::MaintenancePartialVectors), reason)
                 }
-                Some(reason) => Partial("Index rebuilt · some updates skipped", reason),
+                Some(reason) => Partial(t_in(locale, Key::MaintenancePartialRebuild), reason),
                 None => Complete,
             })
         }
@@ -422,20 +483,17 @@ impl Operation {
         }
     }
 
-    pub(super) fn working(self) -> &'static str {
+    fn working_key(self) -> Key {
         match self {
-            AgentStatus => "Checking BroScribe Agent…",
-            AgentStart => "Starting BroScribe Agent…",
-            AgentRestart => "Restarting BroScribe Agent…",
-            AgentStop => "Stopping BroScribe Agent…",
-            Recheck => "Checking unnamed voices…",
-            Summarise => "Summarising meetings…",
-            Retention => "Applying the retention rule…",
-            Doctor => "Checking this installation…",
-            LibraryCheck => "Checking the library…",
-            Repair => "Repairing the selected areas…",
-            Rebuild => "Rebuilding the search index…",
-            Diagnostics => "Collecting diagnostics…",
+            AgentStatus | AgentStart | AgentRestart | AgentStop => self.agent_working_key(),
+            Recheck => Key::MaintenanceWorkingRecheck,
+            Summarise => Key::MaintenanceWorkingBulk,
+            Retention => Key::MaintenanceWorkingRetention,
+            Doctor => Key::MaintenanceWorkingDoctor,
+            LibraryCheck => Key::MaintenanceWorkingLibrary,
+            Repair => Key::MaintenanceWorkingRepair,
+            Rebuild => Key::MaintenanceWorkingRebuild,
+            Diagnostics => Key::AboutCollecting,
         }
     }
 
@@ -457,7 +515,7 @@ impl Operation {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum Request {
     AgentStatus,
     AgentStart,
@@ -555,18 +613,27 @@ impl Request {
 
 #[derive(Clone)]
 struct MaintenanceApproval {
-    spec: kit::ConfirmSpec,
+    request: Request,
+    answer: Rc<Value>,
     args: Vec<OsString>,
 }
 
 impl MaintenanceApproval {
-    fn matches(&self, current: &Self) -> bool {
-        self.args == current.args
-            && self.spec.warning == current.spec.warning
-            && self.spec.goes == current.spec.goes
-            && self.spec.changes == current.spec.changes
-            && self.spec.stays == current.spec.stays
-            && self.spec.caveat == current.spec.caveat
+    fn spec_in(&self, locale: Locale) -> Result<kit::ConfirmSpec, Failure> {
+        preview_spec_in(&self.request, &self.answer, locale)
+    }
+
+    fn matches(&self, locale: Locale, args: &[OsString], current: &kit::ConfirmSpec) -> bool {
+        // Compare both previews in the same locale, even if the user changed
+        // language with a confirmation open. Keep the original CLI token bound.
+        self.args == args
+            && self.spec_in(locale).is_ok_and(|prior| {
+                prior.warning == current.warning
+                    && prior.goes == current.goes
+                    && prior.changes == current.changes
+                    && prior.stays == current.stays
+                    && prior.caveat == current.caveat
+            })
     }
 }
 
@@ -578,23 +645,30 @@ fn scope_keys(scopes: &[RepairScope]) -> String {
         .join(",")
 }
 
-fn counts(value: &Value, fields: &[(&str, &str)]) -> Option<String> {
+type CountFields = &'static [(&'static str, Key)];
+
+fn count_label(locale: Locale, label: Key, count: u64) -> String {
+    format!("{} · {}", t_in(locale, label), count_in(locale, count))
+}
+
+fn counts(locale: Locale, value: &Value, fields: &[(&str, Key)]) -> Option<String> {
     fields
         .iter()
-        .map(|(key, label)| Some(format!("{label} · {}", value[*key].as_u64()?)))
+        .map(|(key, label)| Some(count_label(locale, *label, value[*key].as_u64()?)))
         .collect::<Option<Vec<_>>>()
         .map(|fields| fields.join("   ·   "))
 }
 
-fn recheck_counts(value: &Value) -> Option<String> {
+fn recheck_counts(locale: Locale, value: &Value) -> Option<String> {
     counts(
+        locale,
         &value["total"],
         &[
-            ("auto_named", "Automatically named"),
-            ("suggested", "Suggestions"),
-            ("demoted", "Automatic names downgraded"),
-            ("cleared", "Assignments cleared"),
-            ("skipped_busy", "Busy meetings skipped"),
+            ("auto_named", Key::MaintenanceAutoNamed),
+            ("suggested", Key::MaintenanceSuggested),
+            ("demoted", Key::MaintenanceDemoted),
+            ("cleared", Key::MaintenanceCleared),
+            ("skipped_busy", Key::MaintenanceSkippedBusy),
         ],
     )
 }
@@ -654,11 +728,28 @@ pub(super) fn agent_confirm_spec(
     spec
 }
 
-fn missing_answer() -> String {
-    "BroScribe's command returned an unexpected answer.".into()
+#[derive(Debug)]
+pub(super) enum Failure {
+    Message(Key),
+    Command(CliError),
+    Provider(String),
 }
 
-fn require_dry_run(answer: &Value) -> Result<(), String> {
+impl Failure {
+    fn text_in(&self, locale: Locale) -> String {
+        match self {
+            Self::Message(key) => t_in(locale, *key).into(),
+            Self::Command(error) => maintenance_error_in(locale, error),
+            Self::Provider(issue) => crate::generation::generation_cause_in(locale, issue),
+        }
+    }
+}
+
+fn missing_answer() -> Failure {
+    Failure::Message(Key::CommonCommandUnexpectedAnswer)
+}
+
+fn require_dry_run(answer: &Value) -> Result<(), Failure> {
     (answer["dry_run"].as_bool() == Some(true))
         .then_some(())
         .ok_or_else(missing_answer)
@@ -682,7 +773,11 @@ fn retention_has_work(answer: &Value) -> bool {
         .any(|key| answer[key].as_u64().is_some_and(|count| count > 0))
 }
 
-fn search_sharing(answer: &Value, scope: &str) -> Result<Option<kit::ConfirmLine>, String> {
+fn search_sharing(
+    locale: Locale,
+    answer: &Value,
+    scope: Key,
+) -> Result<Option<kit::ConfirmLine>, Failure> {
     let name = answer
         .get("remote_search_provider")
         .ok_or_else(missing_answer)?;
@@ -692,42 +787,55 @@ fn search_sharing(answer: &Value, scope: &str) -> Result<Option<kit::ConfirmLine
     let name = name.as_str().ok_or_else(missing_answer)?;
     Ok(Some(kit::confirm_line(
         "settings-search-sharing",
-        format!(
-            "If search vectors are missing, BroScribe can send excerpts of transcript text {scope} to {name} to compute them. The Search provider receives no audio or voice data."
+        fmt_in(
+            locale,
+            Key::MaintenanceSharing,
+            &[("scope", t_in(locale, scope)), ("name", name)],
         ),
     )))
 }
 
-fn retention_timing(policy: RetentionPolicy) -> String {
+fn retention_timing(locale: Locale, policy: RetentionPolicy) -> String {
     use broscribe_core::retention::DISMISS_GRACE;
-
     match policy {
-        RetentionPolicy::KeepForever => {
-            "Under Keep forever, recordings marked Delete now become due once transcribed.".into()
-        }
+        RetentionPolicy::KeepForever => t_in(locale, Key::MaintenanceTimingKeep).into(),
         RetentionPolicy::DeleteImmediately {
             wait_until_named: false,
-        } => "Recordings are due as soon as transcription finishes.".into(),
+        } => t_in(locale, Key::MaintenanceTimingImmediate).into(),
         RetentionPolicy::DeleteImmediately {
             wait_until_named: true,
-        } => format!(
-            "Recordings are due after transcription, once every speaker is named or has been dismissed from review for at least {} minutes.",
-            DISMISS_GRACE.num_minutes(),
+        } => fmt_in(
+            locale,
+            Key::MaintenanceTimingNamed,
+            &[("minutes", &DISMISS_GRACE.num_minutes().to_string())],
         ),
-        RetentionPolicy::DeleteAfterDays { days } => format!(
-            "Transcribed recordings are due {} after the meeting started.",
-            crate::ui::format::count(u64::from(days), "day", "days"),
+        RetentionPolicy::DeleteAfterDays { days } => fmt_in(
+            locale,
+            Key::MaintenanceTimingDays,
+            &[(
+                "days",
+                &plural_in(
+                    locale,
+                    PluralKey::SettingsStorageRetentionDayCount,
+                    u64::from(days),
+                ),
+            )],
         ),
     }
+}
+
+fn waiting_in(locale: Locale, words: &str) -> String {
+    fmt_in(locale, Key::MaintenanceWaiting, &[("words", words)])
 }
 
 /// Report the scoped follow-up using the current files. The action itself
 /// may change the inputs (for example, settling the last unnamed speaker).
 fn disclose_follow_up_retention(
+    locale: Locale,
     spec: &mut kit::ConfirmSpec,
     preview: &Value,
-    when: &str,
-) -> Result<(), String> {
+    when: Key,
+) -> Result<(), Failure> {
     use kit::confirm_line as line;
 
     let n = |key: &str| preview[key].as_u64().ok_or_else(missing_answer);
@@ -741,65 +849,81 @@ fn disclose_follow_up_retention(
         n("kept_for_live_jobs")?,
         n("leftovers_removed")?,
     );
-    let count = crate::ui::format::count;
     spec.goes.push(line(
         "settings-follow-up-retention",
-        format!("{when} BroScribe can delete those meetings' due recordings and their playback or temporary copies. The preview found {} due. {}", count(recordings, "recording", "recordings"), retention_timing(policy)),
+        fmt_in(
+            locale,
+            Key::MaintenanceFollowUp,
+            &[
+                ("when", t_in(locale, when)),
+                (
+                    "recordings",
+                    &plural_in(locale, PluralKey::MaintenanceRecordings, recordings),
+                ),
+                ("timing", &retention_timing(locale, policy)),
+            ],
+        ),
     ));
     if !matches!(policy, RetentionPolicy::KeepForever) {
         spec.changes.push(line(
             "settings-follow-up-overrides",
-            "Per-meeting choices take priority. Keep protects a recording, and Delete now makes it due once transcribed. Originals imported with Keep in place stay at the source.",
+            t_in(locale, Key::MaintenanceOverrides),
         ));
     }
     if held > 0 {
         let hours = broscribe_core::retention::SWEEP_INTERVAL.as_secs() / 3600;
-        spec.goes.push(line("settings-follow-up-held", format!(
-            "{} could also be deleted within about {hours} hours after their jobs finish while BroScribe Agent is running, if still due.",
-            count(held, "busy recording", "busy recordings"),
-        )));
+        spec.goes.push(line(
+            "settings-follow-up-held",
+            fmt_plural_in(
+                locale,
+                PluralKey::MaintenanceHeld,
+                held,
+                &[("hours", &count_in(locale, hours))],
+            ),
+        ));
     }
     spec.stays.extend(
-        super::pending_retention_lines(preview, true)
+        super::pending_retention_lines_in(locale, preview, true)
             .enumerate()
             .map(|(ix, words)| {
                 line(
                     ("settings-follow-up-waiting", ix),
-                    format!("Waiting for attention — {words}"),
+                    waiting_in(locale, &words),
                 )
             }),
     );
     if leftovers > 0 {
         spec.goes.push(line(
             "settings-follow-up-leftovers",
-            format!(
-                "Remaining recording files from {}.",
-                count(leftovers, "earlier deletion", "earlier deletions")
-            ),
+            plural_in(locale, PluralKey::MaintenanceFollowUpLeftovers, leftovers),
         ));
     }
     let due_dates = n("due_dates_updated")?;
     if due_dates > 0 {
         spec.changes.push(line(
             "settings-follow-up-deletion-dates",
-            format!(
-                "The same pass can refresh the saved deletion dates for {}.",
-                count(due_dates, "meeting", "meetings")
+            fmt_in(
+                locale,
+                Key::MaintenanceFollowUpDates,
+                &[(
+                    "meetings",
+                    &plural_in(locale, PluralKey::SettingsRepairMeetings, due_dates),
+                )],
             ),
         ));
     }
     if n("unreadable")? > 0 || n("unreadable_jobs")? > 0 {
         spec.changes.push(line(
             "settings-follow-up-incomplete",
-            "Some library entries could not be checked for this preview.",
+            t_in(locale, Key::MaintenanceIncomplete),
         ));
     }
-    spec.caveat = Some(line("settings-follow-up-backups", ssd_caveat()));
+    spec.caveat = Some(line("settings-follow-up-backups", ssd_caveat_in(locale)));
     Ok(())
 }
 
 /// Arguments travel with the displayed preview through the confirmation callback.
-fn confirmation_args(request: &Request, answer: &Value) -> Result<Vec<OsString>, String> {
+fn confirmation_args(request: &Request, answer: &Value) -> Result<Vec<OsString>, Failure> {
     let (key, flag) = if matches!(request, Request::Rebuild) {
         ("search_confirmation", "--expect-search")
     } else {
@@ -813,7 +937,7 @@ fn confirmation_args(request: &Request, answer: &Value) -> Result<Vec<OsString>,
 }
 
 #[cfg(test)]
-fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, String> {
+fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, Failure> {
     preview_spec_in(request, answer, crate::i18n::Locale::EnUs)
 }
 
@@ -821,75 +945,84 @@ fn preview_spec_in(
     request: &Request,
     answer: &Value,
     locale: crate::i18n::Locale,
-) -> Result<kit::ConfirmSpec, String> {
+) -> Result<kit::ConfirmSpec, Failure> {
     use kit::confirm_line as line;
 
     let spec = match request {
         Request::Recheck => {
             require_dry_run(answer)?;
-            let totals = recheck_counts(answer).ok_or_else(missing_answer)?;
-            let mut spec = confirmation("Check speaker names again?", "Check again", true);
+            let totals = recheck_counts(locale, answer).ok_or_else(missing_answer)?;
+            let mut spec = confirmation(
+                t_in(locale, Key::MaintenanceRecheckTitle),
+                t_in(locale, Key::MeetingFailureCheckAgain),
+                true,
+            );
             spec.changes.push(line("settings-recheck-counts", totals));
             if answer["resume_publication"].is_string() {
                 spec.changes.push(line(
                     "settings-recheck-resume",
-                    "Finish the saved changes from an interrupted recheck.",
+                    t_in(locale, Key::MaintenanceResumeRecheck),
                 ));
             }
             spec.changes.push(line(
                 "settings-recheck-changes",
-                "BroScribe uses the voice samples and naming settings it finds when it runs. Automatic names, suggestions and learned voice samples may change, and some generated results may be marked out of date.",
+                t_in(locale, Key::MaintenanceRecheckChanges),
             ));
             spec.stays.push(line(
                 "settings-recheck-stays",
-                "Names you confirmed and the transcript text.",
+                t_in(locale, Key::MaintenanceRecheckStays),
             ));
             let follow_up = &answer["after_save"];
             spec.changes.extend(search_sharing(
+                locale,
                 follow_up,
-                "from meetings changed by the recheck",
+                Key::MaintenanceScopeRecheck,
             )?);
             disclose_follow_up_retention(
+                locale,
                 &mut spec,
                 &follow_up["retention"],
-                "After speaker names change, the retention rule in effect then applies to those meetings.",
+                Key::MaintenanceAfterRecheck,
             )?;
             spec.changes.push(line(
                 "settings-recheck-newly-due",
-                "When the rule waits for names, naming the last unresolved speaker can make a recording due during this recheck.",
+                t_in(locale, Key::MaintenanceNewlyDue),
             ));
             spec
         }
         Request::Retention(policy) => {
-            let preview = parse_retention_dry_run_in(locale, answer, *policy)?;
+            let preview = parse_retention_dry_run(answer, *policy)
+                .map_err(|_| Failure::Message(Key::FeedbackSettingsRetentionUnexpected))?;
             let n = |key: &str| answer[key].as_u64().ok_or_else(missing_answer);
-            let mut spec = confirmation("Apply the retention rule now?", "Apply retention", true);
+            let mut spec = confirmation(
+                t_in(locale, Key::MaintenanceApplyTitle),
+                t_in(locale, Key::MaintenanceApply),
+                true,
+            );
             if preview.recordings > 0 {
                 spec.goes.push(line(
                     "settings-retention-recordings",
-                    format!(
-                        "{} due now ({}) and their playback or temporary copies.",
-                        crate::ui::format::count(preview.recordings, "recording", "recordings"),
-                        bytes(preview.bytes),
+                    fmt_plural_in(
+                        locale,
+                        PluralKey::MaintenanceDueNow,
+                        preview.recordings,
+                        &[("size", &bytes_in(locale, preview.bytes))],
                     ),
                 ));
             }
             if preview.related_files > 0 {
                 spec.goes.push(line(
                     "settings-retention-related-files",
-                    super::related_retention_files(preview.related_files),
+                    super::related_retention_files_in(locale, preview.related_files),
                 ));
             }
             if preview.voice_readings > 0 {
                 spec.goes.push(line(
                     "settings-retention-readings",
-                    format!(
-                        "{}.",
-                        crate::ui::format::count(
-                            preview.voice_readings,
-                            "kept voice reading",
-                            "kept voice readings"
-                        )
+                    plural_in(
+                        locale,
+                        PluralKey::MaintenanceReadings,
+                        preview.voice_readings,
                     ),
                 ));
             }
@@ -897,77 +1030,71 @@ fn preview_spec_in(
             if leftovers > 0 {
                 spec.goes.push(line(
                     "settings-retention-leftovers",
-                    format!(
-                        "Recording files remaining after {}.",
-                        crate::ui::format::count(
-                            leftovers,
-                            "earlier deletion",
-                            "earlier deletions"
-                        )
-                    ),
+                    plural_in(locale, PluralKey::MaintenanceApplyLeftovers, leftovers),
                 ));
             }
             spec.stays.push(line(
                 "settings-retention-stays",
-                "Transcripts, summaries, names, learned voices and the saved retention rule.",
+                t_in(locale, Key::MaintenanceApplyStays),
             ));
             let kept = preview.recordings_kept;
             if kept > 0 {
                 spec.changes.push(line(
                     "settings-retention-keep-overrides",
-                    super::kept_recordings_change(kept),
+                    super::kept_recordings_change_in(locale, kept),
                 ));
                 spec.stays.push(line(
                     "settings-retention-recordings-left",
-                    format!(
-                        "{} will stay in place. Their playback or temporary copies can still be removed.",
-                        crate::ui::format::count(kept, "recording", "recordings"),
-                    ),
+                    plural_in(locale, PluralKey::MaintenanceApplyKept, kept),
                 ));
             }
             // What couldn't be checked stays, by name with the one
             // instruction (Activity lists the available action).
             spec.stays
-                .extend(preview.waiting.iter().enumerate().map(|(ix, words)| {
+                .extend(preview.waiting_in(locale).enumerate().map(|(ix, words)| {
                     line(
                         ("settings-retention-waiting", ix),
-                        format!("Waiting for attention — {words}"),
+                        waiting_in(locale, &words),
                     )
                 }));
-            spec.caveat = Some(line("settings-retention-backups", ssd_caveat()));
+            spec.caveat = Some(line("settings-retention-backups", ssd_caveat_in(locale)));
             if preview.held > 0 {
                 spec.changes.push(line(
                     "settings-retention-holds",
-                    format!(
-                        "{} currently held by jobs can be deleted when the jobs finish and retention runs again, if still due.",
-                        crate::ui::format::count(preview.held, "recording", "recordings"),
-                    ),
+                    plural_in(locale, PluralKey::MaintenanceApplyHeld, preview.held),
                 ));
             }
             let due_dates = n("due_dates_updated")?;
             if due_dates > 0 {
                 spec.changes.push(line(
                     "settings-retention-dates",
-                    format!(
-                        "Refresh the saved deletion dates for {}.",
-                        crate::ui::format::count(due_dates, "meeting", "meetings")
+                    fmt_in(
+                        locale,
+                        Key::MaintenanceApplyDates,
+                        &[(
+                            "meetings",
+                            &plural_in(locale, PluralKey::SettingsRepairMeetings, due_dates),
+                        )],
                     ),
                 ));
             }
             if n("unreadable_jobs")? > 0 {
                 spec.changes.push(line(
                     "settings-retention-unreadable-jobs",
-                    "Some job records could not be read and will be left alone.",
+                    t_in(locale, Key::MaintenanceUnreadableJobs),
                 ));
             }
             spec.changes.push(line(
                 "settings-retention-live",
-                format!("BroScribe checks eligibility and per-meeting choices again when it applies the saved rule. {}", retention_timing(*policy)),
+                fmt_in(
+                    locale,
+                    Key::MaintenanceApplyLive,
+                    &[("timing", &retention_timing(locale, *policy))],
+                ),
             ));
             spec
         }
         Request::Repair(scopes) => {
-            use crate::i18n::{Key, PluralKey, fmt_in, plural_in, t_in};
             require_dry_run(answer)?;
             let irreversible = scopes
                 .iter()
@@ -985,7 +1112,7 @@ fn preview_spec_in(
                         let pending = &finding["pending"];
                         let rebuild = pending["rebuild"].as_bool().ok_or_else(missing_answer)?;
                         let words = if rebuild {
-                            "Replace the search index from readable files and prune cached vectors whose text is no longer indexed.".to_owned()
+                            t_in(locale, Key::MaintenanceReplace).to_owned()
                         } else {
                             let meetings = pending["meetings"]
                                 .as_array()
@@ -1018,10 +1145,27 @@ fn preview_spec_in(
                             {
                                 String::new()
                             } else {
-                                format!(
-                                    "Check pending index entries for {} and {}. Entries whose files are gone are removed. If a rebuild becomes necessary, it replaces the index and prunes unused search vectors.",
-                                    crate::ui::format::count(meetings, "meeting", "meetings"),
-                                    crate::ui::format::count(people, "person", "people"),
+                                fmt_in(
+                                    locale,
+                                    Key::MaintenancePendingIndex,
+                                    &[
+                                        (
+                                            "meetings",
+                                            &plural_in(
+                                                locale,
+                                                PluralKey::SettingsRepairMeetings,
+                                                meetings,
+                                            ),
+                                        ),
+                                        (
+                                            "people",
+                                            &plural_in(
+                                                locale,
+                                                PluralKey::LibraryListPeopleCount,
+                                                people,
+                                            ),
+                                        ),
+                                    ],
                                 )
                             }
                         };
@@ -1034,35 +1178,35 @@ fn preview_spec_in(
                                 t_in(locale, Key::SettingsRepairManualActions).to_owned(),
                             ));
                         }
-                        if let Some(skipped) = pending["skipped_meetings"].as_array() {
-                            let words = match skipped.len() {
-                                0 => None,
-                                1 => Some("1 meeting can't be read and stays pending.".into()),
-                                count => Some(format!(
-                                    "{count} meetings can't be read and stay pending."
-                                )),
-                            };
-                            if let Some(words) = words {
-                                spec.changes
-                                    .push(line("settings-repair-unreadable-meetings", words));
-                            }
+                        if let Some(skipped) = pending["skipped_meetings"].as_array()
+                            && !skipped.is_empty()
+                        {
+                            let words = plural_in(
+                                locale,
+                                PluralKey::MaintenancePendingMeetings,
+                                skipped.len() as u64,
+                            );
+                            spec.changes
+                                .push(line("settings-repair-unreadable-meetings", words));
                         }
                         None
                     }
-                    RepairScope::Temps => Some(format!(
-                        "Orphaned temporary files from interrupted writes. The preview found {}.",
-                        n("orphan_temp_files")?
+                    RepairScope::Temps => Some(fmt_in(
+                        locale,
+                        Key::MaintenanceTemps,
+                        &[("count", &count_in(locale, n("orphan_temp_files")?))],
                     )),
                     RepairScope::Deletions => {
                         spec.changes.push(line(
                             "settings-repair-deletion-list",
-                            "List unfinished deletions under Pending removals. Each request shows what you can do next.",
+                            t_in(locale, Key::MaintenanceDeletionList),
                         ));
                         None
                     }
-                    RepairScope::Identity => Some(format!(
-                        "Unusable voice samples are removed. The preview found {}. Unreadable voice profiles and live voice records are left alone.",
-                        n("samples_to_remove")?
+                    RepairScope::Identity => Some(fmt_in(
+                        locale,
+                        Key::MaintenanceIdentity,
+                        &[("count", &count_in(locale, n("samples_to_remove")?))],
                     )),
                 };
                 if let Some(words) = words {
@@ -1075,14 +1219,17 @@ fn preview_spec_in(
                     .as_str()
                     .and_then(|value| RetentionPolicy::parse_cli(value).ok())
                     .ok_or_else(missing_answer)?;
-                spec.changes.push(line("settings-repair-rechecks", format!(
-                    "Removing voice samples can queue background speaker rechecks. If names change, the retention rule in effect then can delete due recordings and temporary copies from those meetings. {} Per-meeting choices take priority.", retention_timing(policy),
-                )));
-                spec.changes.extend(search_sharing(
-                    answer,
-                    "from meetings whose search windows change during a background recheck",
-                )?);
-                spec.caveat = Some(line("settings-repair-backups", ssd_caveat()));
+                spec.changes.push(line(
+                    "settings-repair-rechecks",
+                    fmt_in(
+                        locale,
+                        Key::MaintenanceRepairRechecks,
+                        &[("timing", &retention_timing(locale, policy))],
+                    ),
+                ));
+                spec.changes
+                    .extend(search_sharing(locale, answer, Key::MaintenanceScopeRepair)?);
+                spec.caveat = Some(line("settings-repair-backups", ssd_caveat_in(locale)));
             }
             if scopes.as_slice() != [RepairScope::Deletions] {
                 let key = if scopes.contains(&RepairScope::Identity) {
@@ -1095,19 +1242,29 @@ fn preview_spec_in(
             }
             spec
         }
-        Request::AgentRestart | Request::AgentStop => agent_confirm_spec(
-            matches!(request, Request::AgentRestart),
-            crate::i18n::Locale::EnUs,
-        ),
+        Request::AgentRestart | Request::AgentStop => {
+            agent_confirm_spec(matches!(request, Request::AgentRestart), locale)
+        }
         Request::Summarise => {
-            let mut spec = confirmation("Summarise meetings in bulk?", "Summarise meetings", true);
+            let mut spec = confirmation(
+                t_in(locale, Key::MaintenanceBulkTitle),
+                t_in(locale, Key::MaintenanceBulkButton),
+                true,
+            );
             require_dry_run(answer)?;
             if let Some(issue) = answer["summary_provider_issue"].as_str() {
-                return Err(issue.to_owned());
+                return Err(Failure::Provider(issue.to_owned()));
             }
             let count = answer["meetings"].as_u64().ok_or_else(missing_answer)?;
-            let meetings = crate::ui::format::count(count, "meeting", "meetings");
-            spec.changes.push(line("settings-summary-changes", format!("The preview found {meetings} without a summary. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.")));
+            let meetings = plural_in(locale, PluralKey::SettingsRepairMeetings, count);
+            spec.changes.push(line(
+                "settings-summary-changes",
+                fmt_in(
+                    locale,
+                    Key::MaintenanceBulkChanges,
+                    &[("meetings", &meetings)],
+                ),
+            ));
             let destinations = answer["summary_providers"]
                 .as_array()
                 .ok_or_else(missing_answer)?;
@@ -1118,38 +1275,49 @@ fn preview_spec_in(
                 .join(", ");
             spec.warning = Some(line(
                 "settings-summary-sharing",
-                format!(
-                    "BroScribe can send transcript text and related text context to {destinations}. Audio and voice data stay on this computer."
+                fmt_in(
+                    locale,
+                    Key::MaintenanceBulkSharing,
+                    &[("destinations", &destinations)],
                 ),
             ));
             let follow_up = &answer["after_save"];
             spec.changes.extend(search_sharing(
+                locale,
                 follow_up,
-                "from meetings whose summaries were saved",
+                Key::MaintenanceScopeBulk,
             )?);
             disclose_follow_up_retention(
+                locale,
                 &mut spec,
                 &follow_up["retention"],
-                "After the batch saves summaries, the retention rule in effect then applies to the meetings it summarised.",
+                Key::MaintenanceAfterBulk,
             )?;
             spec.stays.push(line(
                 "settings-summary-stays",
-                "Transcripts and existing summaries.",
+                t_in(locale, Key::MaintenanceBulkStays),
             ));
             spec
         }
         Request::Rebuild => {
             require_dry_run(answer)?;
-            let mut spec = confirmation("Rebuild the search index?", "Rebuild index", false);
-            spec.changes.push(line("settings-rebuild-changes", "Replace the derived search index from readable files and prune cached vectors whose text is no longer indexed. Unreadable files stay out of search until they can be indexed."));
+            let mut spec = confirmation(
+                t_in(locale, Key::MaintenanceRebuildTitle),
+                t_in(locale, Key::LibraryIndexRebuild),
+                false,
+            );
+            spec.changes.push(line(
+                "settings-rebuild-changes",
+                t_in(locale, Key::MaintenanceRebuildChanges),
+            ));
             spec.stays.push(line(
                 "settings-rebuild-stays",
-                "Meetings, recordings, transcripts, summaries and people.",
+                t_in(locale, Key::MaintenanceRebuildStays),
             ));
-            spec.warning = search_sharing(answer, "from meetings in the library")?;
+            spec.warning = search_sharing(locale, answer, Key::MaintenanceScopeLibrary)?;
             spec.caveat = Some(line(
                 "settings-rebuild-current",
-                "If the Search destination or consent changes, preview the rebuild again.",
+                t_in(locale, Key::MaintenanceRebuildCurrent),
             ));
             spec
         }
@@ -1158,8 +1326,26 @@ fn preview_spec_in(
     Ok(spec)
 }
 
-const CONFIRMED_ACTION_NOT_RUN: &str =
-    "The confirmed action wasn’t run. Preview it again to continue.";
+#[derive(Debug)]
+pub(super) enum CommandFeedback {
+    Notice(StatusKind, Key),
+    Failed(Failure),
+    Report(Request, Rc<Value>),
+}
+
+impl CommandFeedback {
+    pub(super) fn render_in(&self, locale: Locale, operation: Operation) -> Feedback {
+        match self {
+            Self::Notice(kind, key) => vec![(*kind, t_in(locale, *key).into())],
+            Self::Failed(cause) => vec![(
+                StatusKind::Failed,
+                failure_text(operation.failed_in(locale), &cause.text_in(locale), ""),
+            )],
+            Self::Report(request, value) => feedback_in(locale, request, value)
+                .unwrap_or_else(|| Self::Failed(missing_answer()).render_in(locale, operation)),
+        }
+    }
+}
 
 impl SettingsView {
     pub(super) fn reload_agent_status(&mut self, cx: &mut Context<Self>) {
@@ -1199,10 +1385,10 @@ impl SettingsView {
         }
         let Some(preview) = request.preview_args() else {
             match preview_spec_in(&request, &Value::Null, crate::i18n::locale(cx)) {
-                Ok(spec) => self.confirm_maintenance(
-                    request,
+                Ok(_) => self.confirm_maintenance(
                     MaintenanceApproval {
-                        spec,
+                        request,
+                        answer: Rc::new(Value::Null),
                         args: Vec::new(),
                     },
                     false,
@@ -1216,12 +1402,10 @@ impl SettingsView {
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
         let cli = state.cli().clone();
-        let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move {
             let (request, preview) = if matches!(request, Request::Retention(_)) {
-                let config = Config::load(&data_dir).map_err(|_| {
-                    i18n::t_in(locale, Key::FeedbackSettingsReadRetention).to_owned()
-                })?;
+                let config = Config::load(&data_dir)
+                    .map_err(|_| Failure::Message(Key::FeedbackSettingsReadRetention))?;
                 let request = Request::Retention(config.retention);
                 let preview = request.preview_args().ok_or_else(missing_answer)?;
                 (request, preview)
@@ -1230,12 +1414,12 @@ impl SettingsView {
             };
             cli.run_blocking(&preview, ChildKind::Command)
                 .map(|answer| (request, answer))
-                .map_err(|error| error.user_text_in(locale))
+                .map_err(Failure::Command)
         });
         self.maintenance.busy.insert(operation);
         self.maintenance.feedback.insert(
             operation,
-            vec![(StatusKind::Pending, "Preparing the preview…".into())],
+            CommandFeedback::Notice(StatusKind::Pending, Key::MaintenanceWorkingPreview),
         );
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -1258,7 +1442,7 @@ impl SettingsView {
                     if approved.is_some() {
                         this.maintenance.feedback.insert(
                             operation,
-                            vec![(StatusKind::Attention, CONFIRMED_ACTION_NOT_RUN.into())],
+                            CommandFeedback::Notice(StatusKind::Attention, Key::MaintenanceNotRun),
                         );
                     }
                     return;
@@ -1269,10 +1453,7 @@ impl SettingsView {
                 {
                     this.maintenance.feedback.insert(
                         operation,
-                        vec![(
-                            StatusKind::Info,
-                            "No meetings currently need a first summary.".into(),
-                        )],
+                        CommandFeedback::Notice(StatusKind::Info, Key::MaintenanceNoSummary),
                     );
                     return;
                 }
@@ -1282,32 +1463,31 @@ impl SettingsView {
                             .as_u64()
                             .is_some_and(|count| count > 0)
                         {
-                            (
+                            CommandFeedback::Notice(
                                 StatusKind::Attention,
-                                "No retention work is due. Some job records could not be read."
-                                    .into(),
+                                Key::MaintenanceNothingDueUnreadable,
                             )
                         } else {
-                            (StatusKind::Info, "No retention work is due.".into())
+                            CommandFeedback::Notice(StatusKind::Info, Key::MaintenanceNothingDue)
                         };
-                        this.maintenance.feedback.insert(operation, vec![feedback]);
+                        this.maintenance.feedback.insert(operation, feedback);
                     }
                     Ok(spec) => match confirmation_args(&request, &answer) {
-                        Ok(args) => {
-                            let current = MaintenanceApproval { spec, args };
-                            match approved {
-                                Some(approved) if approved.matches(&current) => {
-                                    this.run_bound_maintenance(request, approved.args, cx);
-                                }
-                                _ => this.confirm_maintenance(
-                                    request,
-                                    current,
-                                    approved.is_some(),
-                                    window,
-                                    cx,
-                                ),
+                        Ok(args) => match approved {
+                            Some(approved) if approved.matches(i18n::locale(cx), &args, &spec) => {
+                                this.run_bound_maintenance(request, approved.args, cx);
                             }
-                        }
+                            _ => this.confirm_maintenance(
+                                MaintenanceApproval {
+                                    request,
+                                    answer: Rc::new(answer),
+                                    args,
+                                },
+                                approved.is_some(),
+                                window,
+                                cx,
+                            ),
+                        },
                         Err(reason) => this.maintenance_failed(operation, reason, cx),
                     },
                     Err(reason) => this.maintenance_failed(operation, reason, cx),
@@ -1319,45 +1499,42 @@ impl SettingsView {
 
     fn confirm_maintenance(
         &self,
-        request: Request,
         approval: MaintenanceApproval,
         changed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(opener) = self.maintenance.focus(request.operation()).cloned() else {
+        let Some(opener) = self
+            .maintenance
+            .focus(approval.request.operation())
+            .cloned()
+        else {
             return;
         };
         let view = cx.weak_entity();
-        let mut spec = approval.spec.clone();
-        if changed {
-            spec.status = Some((
-                kit::confirm_line(
-                    "settings-operation-preview-changed",
-                    "The preview changed. Review it before confirming again.",
-                ),
-                StatusKind::Attention,
-            ));
-        }
-        let agent_restart = match &request {
-            Request::AgentRestart => Some(true),
-            Request::AgentStop => Some(false),
-            _ => None,
-        };
+        let shown = approval.clone();
         kit::confirm_dialog(
             opener,
             window,
             cx,
             move |cx| {
-                if let Some(restarting) = agent_restart {
-                    Some(agent_confirm_spec(restarting, crate::i18n::locale(cx)))
-                } else {
-                    Some(spec.clone())
+                let locale = i18n::locale(cx);
+                let mut spec = shown.spec_in(locale).ok()?;
+                if changed {
+                    spec.status = Some((
+                        kit::confirm_line(
+                            "settings-operation-preview-changed",
+                            t_in(locale, Key::MaintenancePreviewChanged),
+                        ),
+                        StatusKind::Attention,
+                    ));
                 }
+                Some(spec)
             },
             |_, _| true,
             move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
+                    let request = &approval.request;
                     if request.previews_retention() {
                         this.preview_maintenance(
                             request.clone(),
@@ -1403,9 +1580,22 @@ impl SettingsView {
         cx.update_default_global::<RunningMaintenance, _>(|running, _| running.0.insert(operation));
         let activity = self.state.read(cx).activity().clone();
         let item = activity_item(operation);
-        if let Some(item) = &item {
+        if let Some((item, label)) = &item {
+            let label = *label;
             activity.update(cx, |feed, cx| {
-                feed.set_local_items(operation.id(), vec![item.clone()], cx)
+                feed.set_maintenance_item(
+                    operation.id(),
+                    item.clone(),
+                    None,
+                    move |locale| {
+                        (
+                            ActivityState::Running,
+                            t_in(locale, label).into(),
+                            t_in(locale, operation.working_key()).into(),
+                        )
+                    },
+                    cx,
+                )
             });
         }
         if operation.is_agent() {
@@ -1415,7 +1605,7 @@ impl SettingsView {
         } else {
             self.maintenance.feedback.insert(
                 operation,
-                vec![(StatusKind::Pending, operation.working().into())],
+                CommandFeedback::Notice(StatusKind::Pending, operation.working_key()),
             );
         }
         self.maintenance.retention_details.remove(&operation);
@@ -1443,6 +1633,10 @@ impl SettingsView {
                 };
                 retention_details(retention)
             });
+            let report = answer.as_ref().ok().and_then(|value| {
+                (!operation.is_agent() && operation != Diagnostics)
+                    .then(|| Rc::new(display_report(operation, value)))
+            });
             cx.update(|cx| {
                 cx.update_global::<RunningMaintenance, _>(|running, _| {
                     running.0.remove(&operation)
@@ -1450,69 +1644,42 @@ impl SettingsView {
                 if operation == Retention
                     && let Ok(report) = &answer
                 {
-                    for (title, items) in retention_left_in_place(report) {
+                    for (recording, index) in retention_items(report) {
+                        let Some((files, legacy)) = LeftInPlace::items(recording) else {
+                            continue;
+                        };
+                        let title = recording["title"].as_str().map(str::to_owned);
+                        let saved = recording["recording_outcome"] == "left_in_place";
                         activity.update(cx, |feed, cx| {
-                            let title = title.as_deref().unwrap_or(LEFTOVER_CLEANUP);
-                            feed.removal_completed(format!("Retention · {title}"), items, cx);
+                            feed.maintenance_removal_completed(
+                                retained_details(recording, &files),
+                                LeftInPlace::folder(recording, &files, legacy),
+                                move |locale| {
+                                    let title = recording_label(locale, index, title.as_deref());
+                                    (
+                                        format!(
+                                            "{} · {title}",
+                                            t_in(locale, Key::MaintenanceRetention)
+                                        ),
+                                        retained_words_in(locale, &files, legacy, saved),
+                                    )
+                                },
+                                cx,
+                            );
                         });
                     }
                 }
-                if let Some(mut item) = item {
-                    let outcome = answer
-                        .as_ref()
-                        .ok()
-                        .and_then(|report| activity_outcome_in(i18n::locale(cx), operation, report))
-                        .unwrap_or(MaintenanceOutcome::Failed);
-                    let (mut state, mut words) = match outcome {
-                        MaintenanceOutcome::Complete => {
-                            item.label = match operation {
-                                Recheck => "Voice recheck finished".into(),
-                                Summarise => "Bulk summary finished".into(),
-                                Rebuild => "Index rebuilt".into(),
-                                Retention => "Retention finished".into(),
-                                _ => item.kind.completed_label(&item.label),
-                            };
-                            (ActivityState::DoneRecently, "Finished".into())
-                        }
-                        MaintenanceOutcome::Partial(title, reason) => {
-                            item.label = title.into();
-                            (ActivityState::DoneWithProblems, reason)
-                        }
-                        MaintenanceOutcome::Failed => {
-                            item.label = match operation {
-                                Recheck => "Voice recheck failed".into(),
-                                Summarise => "Bulk summary failed".into(),
-                                Retention => "Retention failed".into(),
-                                Rebuild => "Index rebuild failed".into(),
-                                _ => item.kind.failed_label(&item.label),
-                            };
-                            (ActivityState::Failed, "Finished with problems".into())
-                        }
-                    };
-                    if let Some((kind, receipt)) =
-                        answer.as_ref().ok().and_then(follow_up_retention)
-                    {
-                        if state == ActivityState::DoneRecently {
-                            words = receipt;
-                            if kind == StatusKind::Attention {
-                                state = ActivityState::DoneWithProblems;
-                                item.label.push_str(" · retention needs attention");
-                            }
-                        } else {
-                            words.push('\n');
-                            words.push_str(&receipt);
-                        }
-                    }
-                    item.state = state;
-                    item.progress.words = words;
+                if let Some((mut item, _)) = item {
+                    let report = report.clone();
                     item.expires_at = Some(broscribe_core::activity::done_today_expiry(
                         broscribe_core::schema::now(),
                     ));
                     activity.update(cx, |feed, cx| {
-                        feed.set_local_items_with_details(
+                        feed.set_maintenance_item(
                             operation.id(),
-                            vec![item],
+                            item,
                             details.clone(),
+                            move |locale| activity_result_in(locale, operation, report.as_deref()),
                             cx,
                         )
                     });
@@ -1522,9 +1689,21 @@ impl SettingsView {
                 if operation.is_agent() {
                     this.apply_agent_maintenance_outcome(&request, answer);
                 } else {
-                    let result = answer
-                        .map_err(|error| maintenance_error_in(i18n::locale(cx), &error))
-                        .and_then(|value| this.maintenance_result(&request, &value, cx));
+                    let result = answer.map_err(Failure::Command).and_then(|value| {
+                        if operation == Diagnostics {
+                            // Only the CLI's redacted report goes to the clipboard.
+                            // Changing language must never copy it again.
+                            let text = serde_json::to_string_pretty(&value)
+                                .map_err(|_| missing_answer())?;
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            Ok(CommandFeedback::Notice(StatusKind::Done, Key::AboutCopied))
+                        } else {
+                            let report = report.ok_or_else(missing_answer)?;
+                            feedback_in(i18n::locale(cx), &request, &report)
+                                .ok_or_else(missing_answer)?;
+                            Ok(CommandFeedback::Report(request, report))
+                        }
+                    });
                     match result {
                         Ok(feedback) => {
                             this.maintenance.feedback.insert(operation, feedback);
@@ -1623,72 +1802,188 @@ impl SettingsView {
             .insert(operation, vec![AgentFeedback::Failed { operation, cause }]);
     }
 
-    fn maintenance_failed(&mut self, operation: Operation, reason: String, cx: &mut Context<Self>) {
+    fn maintenance_failed(
+        &mut self,
+        operation: Operation,
+        reason: Failure,
+        cx: &mut Context<Self>,
+    ) {
         if operation == AgentStatus {
             self.maintenance.agent = None;
         }
-        self.maintenance.feedback.insert(
-            operation,
-            vec![(
-                StatusKind::Failed,
-                failure_text(operation.failed_in(i18n::locale(cx)), &reason, ""),
-            )],
-        );
+        self.maintenance
+            .feedback
+            .insert(operation, CommandFeedback::Failed(reason));
         cx.notify();
-    }
-
-    fn maintenance_result(
-        &mut self,
-        request: &Request,
-        value: &Value,
-        cx: &mut Context<Self>,
-    ) -> Result<Feedback, String> {
-        let locale = i18n::locale(cx);
-        let missing_answer = || i18n::t_in(locale, Key::CommonCommandUnexpectedAnswer).to_owned();
-        let (kind, words) = match request {
-            Request::Doctor => return doctor_feedback(value).ok_or_else(missing_answer),
-            Request::LibraryCheck => {
-                return library_feedback(value, crate::i18n::locale(cx)).ok_or_else(missing_answer);
-            }
-            Request::Recheck => recheck_feedback(value).ok_or_else(missing_answer)?,
-            Request::Summarise => {
-                let (done, queued, failed, skipped) =
-                    summarise_counts(value).ok_or_else(missing_answer)?;
-                (
-                    completion_kind(failed > 0),
-                    format!(
-                        "Summarised {done} · Queued {queued} · Summaries already saved {skipped} · Failed {failed}."
-                    ),
-                )
-            }
-            Request::Retention(_) => retention_feedback(value).ok_or_else(missing_answer)?,
-            Request::Repair(scopes) => {
-                return repair_result_feedback_in(locale, scopes, value).ok_or_else(missing_answer);
-            }
-            Request::Rebuild => return rebuild_feedback(value).ok_or_else(missing_answer),
-            Request::Diagnostics => {
-                // Only the CLI's deliberately redacted support report goes to the clipboard.
-                let report = serde_json::to_string_pretty(value).map_err(|_| missing_answer())?;
-                cx.write_to_clipboard(ClipboardItem::new_string(report));
-                (StatusKind::Done, "Diagnostics copied.".into())
-            }
-            Request::AgentStatus
-            | Request::AgentStart
-            | Request::AgentRestart
-            | Request::AgentStop => {
-                unreachable!("agent requests use apply_agent_maintenance_outcome")
-            }
-        };
-        let mut feedback = vec![(kind, words)];
-        if matches!(request, Request::Summarise | Request::Recheck) {
-            feedback.extend(follow_up_retention(value));
-        }
-        Ok(feedback)
     }
 }
 
-fn follow_up_retention(value: &Value) -> Option<(StatusKind, String)> {
-    retention_feedback(value.get("retention")?)
+// A completed command can remain in Settings and Activity across language changes.
+// Retain only the operands used to describe it, never doctor details, transcripts,
+// diagnostics, or the full lists of processed meetings and job records.
+fn display_report(operation: Operation, value: &Value) -> Value {
+    use serde_json::json;
+
+    fn select(value: &Value, fields: &[&str]) -> Value {
+        fields
+            .iter()
+            .filter_map(|&key| Some((key.to_owned(), value.get(key)?.clone())))
+            .collect()
+    }
+
+    match operation {
+        Summarise => json!({
+            "enriched": value["enriched"].as_array().map(Vec::len),
+            "queued": value["queued"].as_array().map(Vec::len),
+            "failed": value["failed"].as_array().map(Vec::len),
+            "first_error": value["failed"][0]["message"].as_str(),
+            "skipped_existing": value["skipped_existing"].as_u64(),
+            "retention": display_report(Retention, &value["retention"]),
+        }),
+        Recheck => json!({
+            "total": value["total"],
+            "retention": display_report(Retention, &value["retention"]),
+        }),
+        Rebuild => json!({
+            "meetings": value["meetings"],
+            "people": value["people"],
+            "vectors_pruned": value["vectors_pruned"],
+            "skipped": value["skipped"].as_array().map(Vec::len),
+            "first_error": value["skipped"][0]["error"].as_str(),
+            "vectors_error": value["vectors_error"].is_string(),
+            "vectors": value["vectors"],
+        }),
+        Doctor => {
+            let checks = value["checks"].as_array().map(|checks| {
+                checks
+                    .iter()
+                    .map(|check| select(check, &["check", "state", "required"]))
+                    .collect::<Vec<_>>()
+            });
+            json!({"checks": checks})
+        }
+        LibraryCheck => {
+            let mut report = select(value, &["clean"]);
+            for group in ["index", "lifecycle", "identity", "retention", "queue"] {
+                report[group] = value[group]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, v)| v.is_number() || v.is_boolean() || key.as_str() == "error")
+                    .map(|(key, v)| (key.clone(), v.clone()))
+                    .collect();
+            }
+            report
+        }
+        Retention if value.is_null() => Value::Null,
+        Retention => {
+            let mut report = select(
+                value,
+                &[
+                    "recordings",
+                    "enrollment_files_removed",
+                    "leftovers_removed",
+                    "due_dates_updated",
+                    "kept_for_live_jobs",
+                    "recordings_left_in_place",
+                    "unreadable",
+                    "left_in_place",
+                    "legacy_recording_kept",
+                    "interruption",
+                ],
+            );
+            report["pending"] = json!(value["pending"].as_array().map(Vec::len));
+            report["deleted"] = retention_items(value)
+                .filter_map(|(recording, number)| {
+                    let number = number?;
+                    let mut row = select(
+                        recording,
+                        &[
+                            "title",
+                            "left_in_place",
+                            "legacy_recording_kept",
+                            "recording_outcome",
+                        ],
+                    );
+                    row["number"] = number.into();
+                    Some(row)
+                })
+                .collect();
+            report
+        }
+        Repair => {
+            let mut report = select(value, &["status", "agent_notified"]);
+            for scope in RepairScope::ALL {
+                let key = scope.key();
+                let result = &value["scopes"][key];
+                let mut row = select(
+                    result,
+                    &[
+                        "status",
+                        "code",
+                        "message",
+                        "person_id",
+                        "person_name",
+                        "repaired",
+                        "narrowed_since_preview",
+                        "removed",
+                        "orphan_temp_files",
+                        "samples_removed",
+                        "rechecks_requested",
+                    ],
+                );
+                if scope == RepairScope::Deletions {
+                    row["pending"] = result["pending"].clone();
+                }
+                report["scopes"][key] = row;
+            }
+            report
+        }
+        _ => Value::Null,
+    }
+}
+
+fn feedback_in(locale: Locale, request: &Request, value: &Value) -> Option<Feedback> {
+    let (kind, words) = match request {
+        Request::Doctor => return doctor_feedback(locale, value),
+        Request::LibraryCheck => return library_feedback(value, locale),
+        Request::Recheck => recheck_feedback(locale, value)?,
+        Request::Summarise => {
+            let (done, queued, failed, skipped) = summarise_counts(value)?;
+            (
+                completion_kind(failed > 0),
+                fmt_in(
+                    locale,
+                    Key::MaintenanceBulkResult,
+                    &[
+                        ("done", &integer_in(locale, done)),
+                        ("queued", &integer_in(locale, queued)),
+                        ("failed", &integer_in(locale, failed)),
+                        ("skipped", &count_in(locale, skipped)),
+                    ],
+                ),
+            )
+        }
+        Request::Retention(_) => retention_feedback(locale, value)?,
+        Request::Repair(scopes) => return repair_result_feedback_in(locale, scopes, value),
+        Request::Rebuild => return rebuild_feedback(locale, value),
+        Request::Diagnostics
+        | Request::AgentStatus
+        | Request::AgentStart
+        | Request::AgentRestart
+        | Request::AgentStop => {
+            unreachable!("diagnostics and agent requests have their own handlers")
+        }
+    };
+    let mut feedback = vec![(kind, words)];
+    if matches!(request, Request::Summarise | Request::Recheck) {
+        feedback.extend(follow_up_retention(locale, value));
+    }
+    Some(feedback)
+}
+
+fn follow_up_retention(locale: Locale, value: &Value) -> Option<(StatusKind, String)> {
+    retention_feedback(locale, value.get("retention")?)
 }
 
 fn completion_kind(incomplete: bool) -> StatusKind {
@@ -1701,61 +1996,81 @@ fn completion_kind(incomplete: bool) -> StatusKind {
 
 fn summarise_counts(value: &Value) -> Option<(usize, usize, usize, u64)> {
     Some((
-        value["enriched"].as_array()?.len(),
-        value["queued"].as_array()?.len(),
-        value["failed"].as_array()?.len(),
+        usize::try_from(value["enriched"].as_u64()?).ok()?,
+        usize::try_from(value["queued"].as_u64()?).ok()?,
+        usize::try_from(value["failed"].as_u64()?).ok()?,
         value["skipped_existing"].as_u64()?,
     ))
 }
 
-fn recheck_feedback(value: &Value) -> Option<(StatusKind, String)> {
+fn recheck_feedback(locale: Locale, value: &Value) -> Option<(StatusKind, String)> {
     let skipped_busy = value["total"]["skipped_busy"].as_u64()?;
     let changed = value["total"]["skipped_preview_changed"]
         .as_u64()
         .unwrap_or(0);
-    let mut words = recheck_counts(value)?;
+    let mut words = recheck_counts(locale, value)?;
     if changed > 0 {
-        words.push_str(&format!(
-            "   ·   Meetings changed since preview · {changed}"
-        ));
+        words.push_str("   ·   ");
+        words.push_str(&count_label(locale, Key::MaintenanceChanged, changed));
     }
     Some((completion_kind(skipped_busy > 0 || changed > 0), words))
 }
 
-fn retention_feedback(value: &Value) -> Option<(StatusKind, String)> {
+fn retention_feedback(locale: Locale, value: &Value) -> Option<(StatusKind, String)> {
     let mut words = counts(
+        locale,
         value,
         &[
-            ("recordings", "Recordings deleted"),
-            ("enrollment_files_removed", "Kept voice readings deleted"),
-            ("leftovers_removed", "Leftover recording files removed"),
-            ("due_dates_updated", "Deletion dates refreshed"),
-            ("kept_for_live_jobs", "Due recordings held by jobs"),
+            ("recordings", Key::MaintenanceDeleted),
+            ("enrollment_files_removed", Key::MaintenanceReadingsDeleted),
+            ("leftovers_removed", Key::MaintenanceLeftoversRemoved),
+            ("due_dates_updated", Key::MaintenanceDates),
+            ("kept_for_live_jobs", Key::MaintenanceHeldJobs),
         ],
     )?;
     if let Some(kept) = value["recordings_left_in_place"]
         .as_u64()
         .filter(|n| *n > 0)
     {
-        words.push_str(&format!("   ·   Recordings left in place · {kept}"));
+        words.push_str("   ·   ");
+        words.push_str(&count_label(locale, Key::MaintenanceLeft, kept));
     }
-    let waiting = value["pending"].as_array().map_or(0, Vec::len) as u64;
+    let waiting = value["pending"].as_u64().unwrap_or(0);
     let unreadable = value["unreadable"].as_u64()? > 0 || waiting > 0;
     if waiting > 0 {
-        words.push_str(&format!(
-            ". {} for attention. Check Activity for the available actions.",
-            crate::ui::format::count(waiting, "removal waits", "removals wait"),
+        words.push_str(". ");
+        words.push_str(&plural_in(
+            locale,
+            PluralKey::MaintenanceWaitingRemovals,
+            waiting,
         ));
     } else if unreadable {
-        words.push_str(". Some library entries could not be checked.");
+        words.push_str(". ");
+        words.push_str(t_in(locale, Key::MaintenanceUnchecked));
     }
-    let stop = retention_stop(value);
+    let stop = retention_interruption(value);
     if let Some(reason) = &stop {
-        words.push_str(&format!("\n{reason}"));
+        words.push('\n');
+        words.push_str(&retention_stop_in(locale, reason));
     }
-    for (title, items) in retention_left_in_place(value) {
-        let label = title.map_or_else(|| LEFTOVER_CLEANUP.into(), |title| format!("“{title}”"));
-        words.push_str(&format!("\n{label} · {}", items.words));
+    for (recording, index) in retention_items(value) {
+        if let Some((files, legacy)) = LeftInPlace::items(recording) {
+            let title = recording_label(locale, index, recording["title"].as_str());
+            let label = if index.is_some() {
+                fmt_in(locale, Key::MaintenanceTitle, &[("title", &title)])
+            } else {
+                title
+            };
+            words.push_str(&format!(
+                "\n{label} · {}",
+                retained_words_in(
+                    locale,
+                    &files,
+                    legacy,
+                    recording["recording_outcome"] == "left_in_place"
+                )
+            ));
+        }
     }
     Some((
         completion_kind(stop.is_some() || unreadable || value["kept_for_live_jobs"].as_u64()? > 0),
@@ -1763,6 +2078,43 @@ fn retention_feedback(value: &Value) -> Option<(StatusKind, String)> {
     ))
 }
 
+fn retention_stop_in(locale: Locale, stop: &broscribe_core::retention::Interruption) -> String {
+    use broscribe_core::retention::StopReason;
+    let reason = match &stop.reason {
+        StopReason::TargetChanged
+            if stop
+                .changed_target
+                .as_deref()
+                .is_some_and(|id| id.starts_with("readings:")) =>
+        {
+            Key::MaintenanceStopReadings
+        }
+        StopReason::TargetChanged => Key::MaintenanceStopRecording,
+        StopReason::PolicyChanged => Key::MaintenanceStopPolicy,
+        StopReason::PendingWriteFailed => Key::MaintenanceStopPending,
+        StopReason::ProgressWriteFailed => Key::MaintenanceStopProgress,
+        StopReason::Failed { code, .. } if code == "library_busy" => Key::MaintenanceStopBusy,
+        StopReason::Failed { .. } => Key::MaintenanceStopFailed,
+    };
+    let mut parts = vec![t_in(locale, reason).to_owned()];
+    if !stop.untouched_targets.is_empty() {
+        let readings = stop
+            .untouched_targets
+            .iter()
+            .any(|id| id.starts_with("readings:"));
+        let key = match (readings, stop.reason == StopReason::TargetChanged) {
+            (true, true) => PluralKey::MaintenanceUntouchedOtherRemovals,
+            (true, false) => PluralKey::MaintenanceUntouchedRemovals,
+            (false, true) => PluralKey::MaintenanceUntouchedOther,
+            (false, false) => PluralKey::MaintenanceUntouched,
+        };
+        parts.push(plural_in(locale, key, stop.untouched_targets.len() as u64));
+    }
+    parts.push(t_in(locale, Key::MaintenanceStopRetry).into());
+    parts.join(" ")
+}
+
+// Support details use the original CLI wording in every locale.
 fn retention_stop(value: &Value) -> Option<String> {
     let stop = retention_interruption(value)?;
     Some(stop.reason.message(
@@ -1776,10 +2128,17 @@ fn retention_interruption(value: &Value) -> Option<broscribe_core::retention::In
 }
 
 fn retention_details(value: &Value) -> Option<String> {
-    let mut details: Vec<_> = retention_left_in_place(value)
-        .map(|(title, items)| {
-            let title = title.as_deref().unwrap_or(LEFTOVER_CLEANUP);
-            format!("{title}\n{}", items.details)
+    let mut details: Vec<_> = retention_items(value)
+        .filter_map(|(recording, index)| {
+            let (files, _) = LeftInPlace::items(recording)?;
+            let title = match index {
+                None => "Leftover cleanup".to_owned(),
+                Some(number) => recording["title"]
+                    .as_str()
+                    .filter(|title| !title.trim().is_empty())
+                    .map_or_else(|| format!("Recording {number}"), str::to_owned),
+            };
+            Some(format!("{title}\n{}", retained_details(recording, &files)))
         })
         .collect();
     if let Some(stop) = retention_interruption(value) {
@@ -1797,59 +2156,85 @@ fn retention_details(value: &Value) -> Option<String> {
     (!details.is_empty()).then(|| details.join("\n\n"))
 }
 
-const LEFTOVER_CLEANUP: &str = "Leftover cleanup";
-
-fn retention_left_in_place(
-    value: &Value,
-) -> impl Iterator<Item = (Option<String>, LeftInPlace)> + '_ {
+fn retention_items(value: &Value) -> impl Iterator<Item = (&Value, Option<usize>)> {
     value["deleted"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
-        .filter_map(|(index, recording)| {
-            let mut items = LeftInPlace::read(recording)?;
-            if recording["recording_outcome"] == "left_in_place" {
-                let saved = broscribe_core::retention::RETAINED_RECORDING_SAVED;
-                items.words.push_str(&format!(" {saved}"));
-                items.details.push_str(&format!("\n{saved}"));
-            }
-            let title = recording["title"]
-                .as_str()
-                .filter(|title| !title.trim().is_empty())
-                .map_or_else(|| format!("Recording {}", index + 1), str::to_owned);
-            Some((Some(title), items))
+        .map(|(index, item)| {
+            (
+                item,
+                Some(item["number"].as_u64().map_or(index + 1, |n| n as usize)),
+            )
         })
-        .chain(LeftInPlace::read(value).map(|items| (None, items)))
+        .chain(std::iter::once((value, None)))
+        .filter(|(item, _)| {
+            item["left_in_place"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
 }
 
-fn rebuild_feedback(value: &Value) -> Option<Feedback> {
+fn retained_words_in(locale: Locale, files: &[LeftItem], legacy: bool, saved: bool) -> String {
+    let mut words = LeftInPlace::words_in(files, legacy, locale);
+    if saved {
+        words.push(' ');
+        words.push_str(t_in(locale, Key::MaintenanceSavedOverride));
+    }
+    words
+}
+
+fn retained_details(recording: &Value, files: &[LeftItem]) -> String {
+    let mut details = LeftInPlace::details(recording, files);
+    if recording["recording_outcome"] == "left_in_place" {
+        details.push('\n');
+        details.push_str(broscribe_core::retention::RETAINED_RECORDING_SAVED);
+    }
+    details
+}
+
+fn recording_label(locale: Locale, index: Option<usize>, title: Option<&str>) -> String {
+    match index {
+        Some(number) => title.filter(|t| !t.trim().is_empty()).map_or_else(
+            || {
+                fmt_in(
+                    locale,
+                    Key::MaintenanceRecording,
+                    &[("number", &integer_in(locale, number))],
+                )
+            },
+            str::to_owned,
+        ),
+        None => t_in(locale, Key::MaintenanceLeftovers).to_owned(),
+    }
+}
+
+fn rebuild_feedback(locale: Locale, value: &Value) -> Option<Feedback> {
     let words = counts(
+        locale,
         value,
         &[
-            ("meetings", "Meetings indexed"),
-            ("people", "People indexed"),
-            ("vectors_pruned", "Unused search vectors removed"),
+            ("meetings", Key::MaintenanceMeetingsIndexed),
+            ("people", Key::MaintenancePeopleIndexed),
+            ("vectors_pruned", Key::MaintenancePruned),
         ],
     )?;
-    let skipped = value["skipped"].as_array()?.len();
+    let skipped = value["skipped"].as_u64()?;
     let mut feedback = vec![(
         completion_kind(skipped > 0),
-        format!("Search index rebuilt. {words}"),
+        format!("{} {words}", t_in(locale, Key::MaintenanceRebuilt)),
     )];
     if skipped > 0 {
         feedback.push((
             StatusKind::Attention,
-            format!(
-                "{} could not be indexed.",
-                crate::ui::format::count(skipped as u64, "library file", "library files")
-            ),
+            plural_in(locale, PluralKey::MaintenanceNotIndexed, skipped),
         ));
     }
-    if value["vectors_error"].is_string() {
+    if value["vectors_error"] == true {
         feedback.push((
             StatusKind::Attention,
-            "Search by meaning could not be updated.".into(),
+            t_in(locale, Key::MaintenanceVectorsFailed).into(),
         ));
     } else if let Some(vectors) = value["vectors"].as_object() {
         let pending = vectors.get("pending")?.as_u64()?;
@@ -1857,7 +2242,15 @@ fn rebuild_feedback(value: &Value) -> Option<Feedback> {
         let stale = vectors.get("stale")?.as_u64()?;
         feedback.push((
             completion_kind(stale > 0),
-            format!("Search by meaning · {embedded} of {pending} missing vectors saved. Text changed during computation for {stale}."),
+            fmt_in(
+                locale,
+                Key::MaintenanceVectors,
+                &[
+                    ("embedded", &count_in(locale, embedded)),
+                    ("pending", &count_in(locale, pending)),
+                    ("stale", &count_in(locale, stale)),
+                ],
+            ),
         ));
     }
     Some(feedback)
@@ -1871,18 +2264,52 @@ fn maintenance_error_in(locale: Locale, error: &CliError) -> String {
     }
 }
 
-fn doctor_feedback(value: &Value) -> Option<Feedback> {
+fn doctor_feedback(locale: Locale, value: &Value) -> Option<Feedback> {
     let rows = value["checks"].as_array()?;
     rows.iter()
         .map(|check| {
-            let name = check["check"].as_str()?.replace('_', " ");
+            use broscribe_ipc::recording_words::{
+                JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN,
+            };
+            let name = t_in(
+                locale,
+                match check["check"].as_str()? {
+                    "config" => Key::SettingsTitle,
+                    "setup" => Key::MaintenanceDoctorSetup,
+                    "library" => Key::LibraryListTitle,
+                    "index" => Key::SettingsSpeechSearchIndexHeading,
+                    "model_migration" => Key::MaintenanceDoctorMigration,
+                    "model" => Key::SettingsProvidersDefaultModelLabel,
+                    "models" => Key::MaintenanceDoctorModels,
+                    "me" => Key::MaintenanceDoctorVoice,
+                    "ffmpeg" => Key::MaintenanceDoctorFfmpeg,
+                    "decoders" => Key::MaintenanceDoctorDecoders,
+                    "daemon" => Key::SettingsAgentHeading,
+                    "encoder" => Key::MaintenanceDoctorEncoder,
+                    "playback" => Key::MaintenanceDoctorPlayback,
+                    "meeting_readers" => Key::MaintenanceDoctorReaders,
+                    "capture" => Key::MaintenanceDoctorCapture,
+                    "window_titles" => Key::MaintenanceDoctorTitles,
+                    "pending_journal" => Key::MaintenanceDoctorJournal,
+                    JOURNAL_LIBRARY_MISMATCH => Key::MaintenanceDoctorMismatch,
+                    JOURNAL_LIBRARY_UNKNOWN => Key::MaintenanceDoctorUnverified,
+                    "library_integrity" => Key::MaintenanceDoctorIntegrity,
+                    "due_deletions" => Key::MaintenanceDoctorDue,
+                    "integrations" => Key::SettingsPageCalendarsTitle,
+                    _ => Key::MaintenanceDoctorOther,
+                },
+            );
             let (kind, status) = match check["state"].as_str()? {
-                "ok" => (StatusKind::Done, "Passed"),
-                "unknown" => (StatusKind::Attention, "Could not verify"),
-                "problem" if check["required"].as_bool()? => {
-                    (StatusKind::Failed, "Needs attention")
-                }
-                "problem" => (StatusKind::Attention, "Needs attention"),
+                "ok" => (StatusKind::Done, t_in(locale, Key::MaintenancePassed)),
+                "unknown" => (StatusKind::Attention, t_in(locale, Key::MaintenanceUnknown)),
+                "problem" if check["required"].as_bool()? => (
+                    StatusKind::Failed,
+                    t_in(locale, Key::ActivityBadgeAttention),
+                ),
+                "problem" => (
+                    StatusKind::Attention,
+                    t_in(locale, Key::ActivityBadgeAttention),
+                ),
                 _ => return None,
             };
             // The doctor detail can include local paths and integrations. Keep
@@ -1897,66 +2324,76 @@ fn library_feedback(value: &Value, locale: crate::i18n::Locale) -> Option<Feedba
     let mut lines = vec![if clean {
         (
             StatusKind::Done,
-            "Library check found no pending or unreadable entries.".into(),
+            t_in(locale, Key::MaintenanceLibraryClean).into(),
         )
     } else {
         (
             StatusKind::Attention,
-            "Some library entries need attention.".into(),
+            t_in(locale, Key::MaintenanceLibraryAttention).into(),
         )
     }];
     let groups = [
         (
             "index",
-            "Search index",
+            Key::SettingsSpeechSearchIndexHeading,
             &[
-                ("meetings", "Pending meetings"),
-                ("people", "Pending people"),
+                ("meetings", Key::MaintenanceMeetingsPending),
+                ("people", Key::MaintenancePeoplePending),
             ][..],
         ),
         (
             "lifecycle",
-            "Library files",
+            Key::MaintenanceLibraryFiles,
             &[
-                ("pending_deletions", "Unfinished deletions"),
-                ("orphan_temp_files", "Leftover temporary files"),
-                ("pending_discards", "Unfinished discards"),
-                ("unpublished_meetings", "Unpublished meetings"),
-                ("unidentified_folders", "Unidentified folders"),
-                ("unaccounted_staged", "Unaccounted staged folders"),
-                ("unreadable_deletion_markers", "Unreadable deletion records"),
+                ("pending_deletions", Key::FeedbackSettingsRepairDeletions),
+                ("orphan_temp_files", Key::FeedbackSettingsRepairTemps),
+                ("pending_discards", Key::MaintenanceDiscards),
+                ("unpublished_meetings", Key::MaintenanceUnpublished),
+                ("unidentified_folders", Key::MaintenanceUnidentified),
+                ("unaccounted_staged", Key::MaintenanceUnaccounted),
+                (
+                    "unreadable_deletion_markers",
+                    Key::MaintenanceDeletionMarkers,
+                ),
             ][..],
         ),
         (
             "identity",
-            "Voice data",
+            Key::MaintenanceVoiceData,
             &[
-                ("unusable_samples", "Unusable samples"),
-                ("unreadable_voiceprints", "Unreadable voice profiles"),
-                ("unreadable_live_sidecars", "Unreadable live voice records"),
+                ("unusable_samples", Key::MaintenanceUnusable),
+                ("unreadable_voiceprints", Key::MaintenanceUnreadableProfiles),
+                ("unreadable_live_sidecars", Key::MaintenanceUnreadableLive),
             ][..],
         ),
         (
             "retention",
-            "Retention",
+            Key::MaintenanceRetention,
             &[
-                ("due_deletions", "Due recordings"),
-                ("unreadable_meetings", "Unreadable meetings"),
-                ("unreadable_jobs", "Unreadable jobs"),
+                ("due_deletions", Key::MaintenanceDue),
+                ("unreadable_meetings", Key::MaintenanceMeetingsUnreadable),
+                ("unreadable_jobs", Key::MaintenanceJobsUnreadable),
             ][..],
         ),
     ];
     for (key, label, fields) in groups {
-        if let Some(words) = counts(&value[key], fields) {
+        if let Some(words) = counts(locale, &value[key], fields) {
             lines.push((StatusKind::Info, words));
         } else {
-            lines.push((StatusKind::Attention, format!("{label} · Could not check")));
+            lines.push((
+                StatusKind::Attention,
+                format!(
+                    "{} · {}",
+                    t_in(locale, label),
+                    t_in(locale, Key::MaintenanceUnavailable)
+                ),
+            ));
         }
     }
     if value["index"]["rebuild"].as_bool() == Some(true) {
         lines.push((
             StatusKind::Attention,
-            "The search index needs a rebuild.".into(),
+            t_in(locale, Key::MaintenanceNeedsRebuild).into(),
         ));
     } else {
         use crate::i18n::{Key, t_in};
@@ -1977,7 +2414,7 @@ fn library_feedback(value: &Value, locale: crate::i18n::Locale) -> Option<Feedba
     if value["queue"]["error"].is_string() {
         lines.push((
             StatusKind::Attention,
-            "The queue could not be checked.".into(),
+            t_in(locale, Key::MaintenanceQueue).into(),
         ));
     }
     Some(lines)
@@ -2001,52 +2438,42 @@ fn repair_result_feedback_in(
     Some(feedback)
 }
 
-const TEMP_REPAIR_COUNTS: [(&str, &str); 2] = [
-    ("removed", "Temporary files removed"),
-    ("orphan_temp_files", "Leftover files"),
+const TEMP_REPAIR_COUNTS: [(&str, Key); 2] = [
+    ("removed", Key::MaintenanceTempsRemoved),
+    ("orphan_temp_files", Key::MaintenanceFilesLeft),
 ];
-const IDENTITY_REPAIR_COUNTS: [(&str, &str); 2] = [
-    ("samples_removed", "Unusable samples removed"),
-    ("rechecks_requested", "Rechecks requested"),
+const IDENTITY_REPAIR_COUNTS: [(&str, Key); 2] = [
+    ("samples_removed", Key::MaintenanceSamplesRemoved),
+    ("rechecks_requested", Key::MaintenanceRechecksRequested),
 ];
 
-fn partial_counts(value: &Value, fields: &[(&str, &str)]) -> String {
+fn partial_counts(locale: Locale, value: &Value, fields: &[(&str, Key)]) -> String {
     fields
         .iter()
-        .filter_map(|(key, label)| Some(format!("{label} · {}", value[*key].as_u64()?)))
+        .filter_map(|(key, label)| Some(count_label(locale, *label, value[*key].as_u64()?)))
         .collect::<Vec<_>>()
         .join("   ·   ")
 }
 
-const INDEX_REPAIR_COUNTS: [(&str, &str); 3] = [
-    ("meetings", "Meetings updated"),
-    ("people", "People updated"),
-    ("skipped", "Files skipped"),
+const INDEX_REPAIR_COUNTS: [(&str, Key); 3] = [
+    ("meetings", Key::MaintenanceMeetingsUpdated),
+    ("people", Key::MaintenancePeopleUpdated),
+    ("skipped", Key::MaintenanceSkipped),
 ];
-const INDEX_REBUILD_COUNTS: [(&str, &str); 3] = [
-    ("meetings", "Meetings indexed"),
-    ("people", "People indexed"),
-    ("skipped", "Files skipped"),
+const INDEX_REBUILD_COUNTS: [(&str, Key); 3] = [
+    ("meetings", Key::MaintenanceMeetingsIndexed),
+    ("people", Key::MaintenancePeopleIndexed),
+    ("skipped", Key::MaintenanceSkipped),
 ];
 
-fn repaired_index_counts(
-    result: &Value,
-) -> (
-    &Value,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-) {
+fn repaired_index_counts(result: &Value) -> (&Value, Key, CountFields) {
     let repaired = &result["repaired"];
     if repaired["rebuilt"].is_null() {
-        (
-            repaired,
-            "Search index repair finished.",
-            &INDEX_REPAIR_COUNTS,
-        )
+        (repaired, Key::MaintenanceRepaired, &INDEX_REPAIR_COUNTS)
     } else {
         (
             &repaired["rebuilt"],
-            "Search index rebuilt.",
+            Key::MaintenanceRebuilt,
             &INDEX_REBUILD_COUNTS,
         )
     }
@@ -2132,18 +2559,18 @@ fn repair_feedback_in(
         let completed = match scope {
             RepairScope::Index => {
                 let (report, _, fields) = repaired_index_counts(result);
-                let mut completed = partial_counts(report, fields);
+                let mut completed = partial_counts(locale, report, fields);
                 if let Some(removed) = result["repaired"]["removed"].as_u64().filter(|n| *n > 0) {
                     if !completed.is_empty() {
                         completed.push_str("   ·   ");
                     }
-                    completed.push_str(&format!("Index entries removed · {removed}"));
+                    completed.push_str(&count_label(locale, Key::MaintenanceIndexRemoved, removed));
                 }
                 completed
             }
-            RepairScope::Temps => partial_counts(result, &TEMP_REPAIR_COUNTS),
+            RepairScope::Temps => partial_counts(locale, result, &TEMP_REPAIR_COUNTS),
             RepairScope::Deletions => String::new(),
-            RepairScope::Identity => partial_counts(result, &IDENTITY_REPAIR_COUNTS),
+            RepairScope::Identity => partial_counts(locale, result, &IDENTITY_REPAIR_COUNTS),
         };
         if !completed.is_empty() {
             words.push_str(&format!(" {completed}."));
@@ -2160,32 +2587,41 @@ fn repair_feedback_in(
     let (label, counts, incomplete) = match scope {
         RepairScope::Index => {
             let (report, label, fields) = repaired_index_counts(result);
-            let mut words = counts(report, fields)?;
+            let mut words = counts(locale, report, fields)?;
             if result["narrowed_since_preview"] == true {
-                words.push_str(". Less index work was needed than the preview showed.");
+                words.push_str(". ");
+                words.push_str(t_in(locale, Key::MaintenanceNarrowed));
             }
             return Some((
                 completion_kind(report["skipped"].as_u64()? > 0),
-                format!("{label} {words}"),
+                format!("{} {words}", t_in(locale, label)),
             ));
         }
         RepairScope::Temps => (
-            "Temporary file cleanup finished.",
-            counts(result, &TEMP_REPAIR_COUNTS),
+            t_in(locale, Key::MaintenanceTempsDone),
+            counts(locale, result, &TEMP_REPAIR_COUNTS),
             result["orphan_temp_files"].as_u64()? > 0,
         ),
         RepairScope::Deletions => {
             result["pending"].as_u64()?;
-            return Some((StatusKind::Done, "Checked for unfinished deletions.".into()));
+            return Some((
+                StatusKind::Done,
+                t_in(locale, Key::MaintenanceDeletionsDone).into(),
+            ));
         }
         RepairScope::Identity => {
-            let mut words = counts(result, &IDENTITY_REPAIR_COUNTS)?;
+            let mut words = counts(locale, result, &IDENTITY_REPAIR_COUNTS)?;
             let waiting = result["rechecks_requested"].as_u64()? > 0
                 && value["agent_notified"].as_bool() == Some(false);
             if waiting {
-                words.push_str(". Rechecks are queued and wait for a worker.");
+                words.push_str(". ");
+                words.push_str(t_in(locale, Key::MaintenanceQueued));
             }
-            ("Voice sample repair finished.", Some(words), waiting)
+            (
+                t_in(locale, Key::MaintenanceIdentityDone),
+                Some(words),
+                waiting,
+            )
         }
     };
     Some((completion_kind(incomplete), format!("{label} {}", counts?)))
@@ -2209,6 +2645,19 @@ mod tests {
                 "Retention stopped because a recording changed since the preview. 1 other recording was left untouched. Preview again to continue."
             )
         );
+        let interruption = retention_interruption(&report).unwrap();
+        assert_eq!(
+            retention_stop_in(Locale::EnUs, &interruption),
+            retention_stop(&report).unwrap()
+        );
+        for (locale, words) in [
+            (Locale::PtBr, "1 outra gravação permaneceu intacta"),
+            (Locale::FrFr, "1 autre enregistrement est resté intact"),
+        ] {
+            let message = retention_stop_in(locale, &interruption);
+            assert!(message.contains(words), "{message}");
+            assert!(!message.contains("m-00000"));
+        }
     }
 
     #[test]
@@ -2224,6 +2673,60 @@ mod tests {
                 "Retention stopped because saved voice readings changed since the preview. 2 other planned removals were left untouched. Preview again to continue."
             )
         );
+        let interruption = retention_interruption(&report).unwrap();
+        assert_eq!(
+            retention_stop_in(Locale::EnUs, &interruption),
+            retention_stop(&report).unwrap()
+        );
+        for (locale, words) in [
+            (Locale::PtBr, "2 outras remoções previstas"),
+            (Locale::FrFr, "2 autres suppressions prévues"),
+        ] {
+            let message = retention_stop_in(locale, &interruption);
+            assert!(message.contains(words), "{message}");
+        }
+    }
+
+    #[test]
+    fn maintenance_results_translate_without_carrying_doctor_details_or_meeting_content() {
+        let doctor = display_report(
+            Doctor,
+            &json!({"checks": [
+                {"check":"library_integrity","state":"ok","detail":"/synthetic/private"},
+                {"check":"capture","state":"unknown","detail":"synthetic account"},
+                {"check":"config","state":"problem","required":true,"detail":"synthetic configuration"}
+            ]}),
+        );
+        assert!(!doctor.to_string().contains("synthetic"));
+        let summary = display_report(
+            Summarise,
+            &json!({
+                "enriched":[{"summary":"synthetic summary"}], "queued":[],
+                "failed":[], "skipped_existing":1234,
+            }),
+        );
+        assert!(!summary.to_string().contains("synthetic"));
+        for (locale, expected, count) in [
+            (
+                Locale::PtBr,
+                "Integridade da biblioteca · Aprovado",
+                "1.234",
+            ),
+            (
+                Locale::FrFr,
+                "Intégrité de la bibliothèque · Réussi",
+                "1 234",
+            ),
+            (Locale::EnUs, "Library integrity · Passed", "1,234"),
+        ] {
+            let feedback = feedback_in(locale, &Request::Doctor, &doctor).unwrap();
+            assert_eq!(feedback[0], (StatusKind::Done, expected.into()));
+            assert_eq!(feedback[1].0, StatusKind::Attention);
+            assert_eq!(feedback[2].0, StatusKind::Failed);
+            let feedback = feedback_in(locale, &Request::Summarise, &summary).unwrap();
+            assert_eq!(feedback.len(), 1);
+            assert!(feedback[0].1.contains(count));
+        }
     }
 
     #[test]
@@ -2240,8 +2743,9 @@ mod tests {
             ]
         });
         assert!(retention_has_work(&report));
-        assert_eq!(retention_left_in_place(&report).count(), 2);
-        let (_, words) = retention_feedback(&report).unwrap();
+        assert_eq!(retention_items(&report).count(), 2);
+        let (_, words) =
+            retention_feedback(Locale::EnUs, &display_report(Retention, &report)).unwrap();
         for name in [
             "Recordings deleted · 0",
             "Recordings left in place · 2",
@@ -2264,7 +2768,8 @@ mod tests {
             "deleted": [],
             "left_in_place": [{ "path": "/synthetic/meeting/backup.wav", "reason": "unlisted" }]
         });
-        let (_, words) = retention_feedback(&report).unwrap();
+        let (_, words) =
+            retention_feedback(Locale::EnUs, &display_report(Retention, &report)).unwrap();
         assert!(words.contains("backup.wav"), "{words}");
         assert!(!words.contains("“Leftover cleanup”"), "{words}");
         let details = retention_details(&report).unwrap();
@@ -2272,7 +2777,7 @@ mod tests {
             details.contains("/synthetic/meeting/backup.wav"),
             "{details}"
         );
-        assert_eq!(retention_left_in_place(&report).count(), 1);
+        assert_eq!(retention_items(&report).count(), 1);
     }
 
     #[test]
@@ -2281,7 +2786,7 @@ mod tests {
             "meetings": 2, "people": 1, "vectors_pruned": 0, "skipped": ["synthetic-file"]
         });
         assert!(matches!(
-            activity_outcome_in(Locale::EnUs, Rebuild, &report),
+            activity_outcome_in(Locale::EnUs, Rebuild, &display_report(Rebuild, &report)),
             Some(MaintenanceOutcome::Partial(
                 "Index rebuilt · some updates skipped",
                 _
@@ -2292,7 +2797,7 @@ mod tests {
             "failed": [{"meeting_id": "synthetic"}], "skipped_existing": 0
         });
         assert!(matches!(
-            activity_outcome_in(Locale::EnUs, Summarise, &report),
+            activity_outcome_in(Locale::EnUs, Summarise, &display_report(Summarise, &report)),
             Some(MaintenanceOutcome::Partial(
                 "Bulk summary finished · some meetings failed",
                 _
@@ -2303,7 +2808,7 @@ mod tests {
             "failed": [{"meeting_id": "synthetic"}], "skipped_existing": 0
         });
         assert!(matches!(
-            activity_outcome_in(Locale::EnUs, Summarise, &report),
+            activity_outcome_in(Locale::EnUs, Summarise, &display_report(Summarise, &report)),
             Some(MaintenanceOutcome::Failed)
         ));
         let report = json!({"total": {
@@ -2568,13 +3073,13 @@ mod tests {
         assert!(spec.changes.iter().any(|(_, words)| {
             words.contains("transcript text from meetings changed by the recheck to Example Search")
         }));
-        let (kind, words) = recheck_feedback(&answer).unwrap();
+        let (kind, words) = recheck_feedback(Locale::EnUs, &answer).unwrap();
         assert_eq!(kind, StatusKind::Attention);
         assert!(words.contains("Busy meetings skipped · 4"));
         let mut applied = answer;
         applied["total"]["skipped_busy"] = 0.into();
         applied["total"]["skipped_preview_changed"] = 2.into();
-        let (kind, words) = recheck_feedback(&applied).unwrap();
+        let (kind, words) = recheck_feedback(Locale::EnUs, &applied).unwrap();
         assert_eq!(kind, StatusKind::Attention);
         assert!(words.contains("Meetings changed since preview · 2"));
     }
@@ -2667,11 +3172,17 @@ mod tests {
                 .1
                 .contains("Unreadable files stay out of search")
         );
-        let lines = rebuild_feedback(&json!({
-            "meetings": 2, "people": 1, "vectors_pruned": 6,
-            "skipped": [{ "path": "synthetic", "error": "unreadable" }],
-            "vectors": { "pending": 3, "embedded": 1, "stale": 2 }, "vectors_error": null,
-        }))
+        let lines = rebuild_feedback(
+            Locale::EnUs,
+            &display_report(
+                Rebuild,
+                &json!({
+                    "meetings": 2, "people": 1, "vectors_pruned": 6,
+                    "skipped": [{ "path": "synthetic", "error": "unreadable" }],
+                    "vectors": { "pending": 3, "embedded": 1, "stale": 2 }, "vectors_error": null,
+                }),
+            ),
+        )
         .unwrap();
         assert_eq!(lines[0].0, StatusKind::Attention);
         assert!(lines[0].1.contains("Unused search vectors removed · 6"));
@@ -2699,7 +3210,8 @@ mod tests {
         );
         assert!(spec.changes[1].1.contains("deletion dates for 2 meetings"));
         assert!(spec.changes[2].1.contains("job records could not be read"));
-        let (kind, words) = retention_feedback(&preview).unwrap();
+        let (kind, words) =
+            retention_feedback(Locale::EnUs, &display_report(Retention, &preview)).unwrap();
         assert_eq!(kind, StatusKind::Attention);
         assert!(words.contains("Leftover recording files removed · 1"));
         assert!(words.contains("Deletion dates refreshed · 2"));
@@ -2734,6 +3246,41 @@ mod tests {
             confirmation_args(&Request::Rebuild, &reply).unwrap(),
             args(["--expect-search", "local-search-shown"]),
         );
+    }
+
+    #[gpui::test]
+    fn diagnostics_only_copies_on_request_and_relabels_its_receipt(cx: &mut gpui::TestAppContext) {
+        use super::super::tests::{TestCli, settings_root_window_with};
+        let dir = tempfile::tempdir().unwrap();
+        let report = json!({"checks": 2, "state": "ok"});
+        let expected = serde_json::to_string_pretty(&report).unwrap();
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
+        let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(SettingsPage::About, window, cx);
+            view.run_maintenance(Request::Diagnostics, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+            cx.write_to_clipboard(ClipboardItem::new_string("synthetic replacement".into()));
+        });
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let result = &view.read(cx).maintenance.feedback[&Diagnostics];
+                assert_eq!(
+                    result.render_in(locale, Diagnostics),
+                    vec![(StatusKind::Done, t_in(locale, Key::AboutCopied).to_owned())]
+                );
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().unwrap(),
+                    "synthetic replacement"
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -2840,6 +3387,17 @@ mod tests {
                 description(visual).contains("Under Keep forever"),
                 "{command}"
             );
+            for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    window.refresh();
+                });
+                let words = description(visual);
+                assert!(
+                    words.contains(t_in(locale, Key::MaintenanceTimingKeep)),
+                    "{command}: {words}"
+                );
+            }
 
             let applied = || {
                 std::fs::read_to_string(&log)
@@ -2879,10 +3437,20 @@ mod tests {
                     .contains("confirming again")
             }));
 
+            // This time the preview stays unchanged, even though its language
+            // changed after the CLI supplied the original confirmation token.
+            visual.update(|window, cx| {
+                i18n::apply_locale(Locale::FrFr, cx);
+                window.refresh();
+            });
+            assert!(
+                description(visual).contains(t_in(Locale::FrFr, Key::MaintenanceTimingImmediate))
+            );
             click(visual, "settings-operation-accept", Role::Button);
             let calls = applied();
             assert_eq!(calls.len(), 1, "{command}");
             assert!(calls[0].contains("--expect-preview approved-processed-2"));
+            visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
             if matches!(request, Request::Retention(_)) {
                 assert!(
                     calls[0].contains("--expect-policy processed"),
@@ -2920,19 +3488,47 @@ mod tests {
                 view.run_maintenance(request, cx);
             });
             visual.run_until_parked();
-            visual.update(|window, cx| {
-                let has_receipt = |words: &str| {
-                    words.contains("Recordings deleted · 1")
-                        && words.contains("couldn’t save removal progress")
-                };
-                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                assert!(tree.nodes.iter().any(|node| has_receipt(&node.name)));
-                let feed = state.read(cx).activity().read(cx);
-                assert!(feed.items().iter().any(|item| {
-                    item.state == ActivityState::DoneWithProblems
-                        && has_receipt(&item.progress.words)
-                }));
-            });
+            for (locale, deleted, problem) in [
+                (
+                    Locale::EnUs,
+                    "Recordings deleted · 1",
+                    "couldn’t save removal progress",
+                ),
+                (
+                    Locale::PtBr,
+                    "Gravações excluídas · 1",
+                    "salvar o progresso da remoção",
+                ),
+                (
+                    Locale::FrFr,
+                    "Enregistrements supprimés · 1",
+                    "enregistrer la progression de la suppression",
+                ),
+            ] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    window.refresh();
+                });
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let has_receipt =
+                        |words: &str| words.contains(deleted) && words.contains(problem);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert!(
+                        tree.nodes.iter().any(|node| has_receipt(&node.name)),
+                        "{locale:?}"
+                    );
+                    let feed = state.read(cx).activity().read(cx);
+                    assert!(
+                        feed.items().iter().any(|item| {
+                            item.state == ActivityState::DoneWithProblems
+                                && has_receipt(&item.progress.words)
+                        }),
+                        "{locale:?}"
+                    );
+                });
+            }
+            visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         }
     }
 
@@ -2967,7 +3563,8 @@ mod tests {
                 let request = Request::Summarise;
                 view.set_page(request.owning_pane(), window, cx);
                 let approval = MaintenanceApproval {
-                    spec: confirmation("Summarise meetings?", "Summarise", false),
+                    request: request.clone(),
+                    answer: Rc::new(answer.clone()),
                     args: confirmation_args(&request, &answer).unwrap(),
                 };
                 view.preview_maintenance(request, Some(approval), window, cx);
@@ -2980,8 +3577,11 @@ mod tests {
         assert!(calls.contains("--dry-run"));
         view.read_with(visual, |view, _| {
             assert_eq!(
-                view.maintenance.feedback[&Summarise],
-                vec![(StatusKind::Attention, CONFIRMED_ACTION_NOT_RUN.into())],
+                view.maintenance.feedback[&Summarise].render_in(Locale::EnUs, Summarise),
+                vec![(
+                    StatusKind::Attention,
+                    "The confirmed action wasn’t run. Preview it again to continue.".into()
+                )],
             );
         });
     }
@@ -3010,7 +3610,7 @@ mod tests {
         assert!(spec.goes[0].1.contains("After the batch saves summaries"));
         assert!(spec.goes[0].1.contains("2 recordings due"));
         assert!(spec.goes[0].1.contains("7 days after the meeting started"));
-        assert!(spec.goes[1].1.contains("after their jobs finish"));
+        assert!(spec.goes[1].1.contains("after its jobs finish"));
         assert!(spec.goes[2].1.contains("1 earlier deletion"));
         assert_eq!(spec.goes.len(), 3);
         assert!(

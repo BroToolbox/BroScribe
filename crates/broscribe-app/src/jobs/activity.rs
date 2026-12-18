@@ -26,6 +26,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 use gpui::{App, Context, Entity, Subscription, Task, WeakEntity};
 
 use crate::daemon::{DaemonClient, DaemonEvent};
+use crate::i18n::{self, Locale};
 use crate::state::AppState;
 
 /// Implemented by state that belongs to the app, such as download progress
@@ -356,11 +357,15 @@ impl CommandReceipt {
     }
 }
 
+// Only the label and progress text depend on the UI language. Keep the
+// original actions, timestamps and support details when redrawing a receipt.
+type ActivityText = Box<dyn Fn(Locale) -> (String, String)>;
+
 struct RemovalResult {
     item: ActivityItem,
     details: String,
     folder: Option<PathBuf>,
-    deletion: Option<Rc<crate::state::MeetingDeletion>>,
+    text: Option<ActivityText>,
 }
 
 pub struct ActivityFeed {
@@ -414,6 +419,7 @@ impl Default for ActivityFeed {
 
 struct LocalActivity {
     items: Vec<ActivityItem>,
+    text: Option<ActivityText>,
     details: Option<String>,
 }
 
@@ -621,26 +627,51 @@ impl ActivityFeed {
         result: crate::views::removal_result::LeftInPlace,
         cx: &mut Context<Self>,
     ) {
-        let id = self.next_removal_id();
-        self.removal_completed_at(
-            id,
-            receipt.heading_in(crate::i18n::locale(cx)),
-            result,
-            now(),
-            None,
-            None,
-            Some(receipt),
+        self.maintenance_removal_completed(
+            result.details,
+            result.folder,
+            move |locale| (receipt.heading_in(locale), receipt.left_in(locale)),
             cx,
         );
     }
 
-    pub(crate) fn relabel_deletions(&mut self, cx: &mut Context<Self>) {
-        let locale = crate::i18n::locale(cx);
+    pub(crate) fn maintenance_removal_completed(
+        &mut self,
+        details: String,
+        folder: Option<std::path::PathBuf>,
+        text: impl Fn(Locale) -> (String, String) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_removal_id();
+        let (label, words) = text(i18n::locale(cx));
+        self.removal_completed_at(
+            id,
+            label,
+            crate::views::removal_result::LeftInPlace {
+                words,
+                details,
+                folder,
+            },
+            now(),
+            None,
+            None,
+            Some(Box::new(text)),
+            cx,
+        );
+    }
+
+    pub(crate) fn relabel_receipts(&mut self, cx: &mut Context<Self>) {
+        let locale = i18n::locale(cx);
         let mut changed = false;
         for result in &mut self.removal_results {
-            if let Some(deletion) = &result.deletion {
-                result.item.label = deletion.heading_in(locale);
-                result.item.progress.words = deletion.left_in(locale);
+            if let Some(text) = &result.text {
+                (result.item.label, result.item.progress.words) = text(locale);
+                changed = true;
+            }
+        }
+        for local in self.local.values_mut() {
+            if let (Some(text), [item]) = (&local.text, local.items.as_mut_slice()) {
+                (item.label, item.progress.words) = text(locale);
                 changed = true;
             }
         }
@@ -658,7 +689,7 @@ impl ActivityFeed {
         at: DateTime<FixedOffset>,
         session_id: Option<String>,
         copy_meta: Option<ActivityCopyMeta>,
-        deletion: Option<Rc<crate::state::MeetingDeletion>>,
+        text: Option<ActivityText>,
         cx: &mut Context<Self>,
     ) {
         self.removal_results.retain(|r| r.item.id != id);
@@ -689,7 +720,7 @@ impl ActivityFeed {
             },
             details: result.details,
             folder: result.folder,
-            deletion,
+            text,
         });
         self.publish(cx);
     }
@@ -781,11 +812,11 @@ impl ActivityFeed {
             .filter(|item| self.cleanup_target(&item.id).is_some())
     }
 
-    pub(crate) fn pending_removals_problem(&self) -> Option<&str> {
+    pub(crate) fn pending_removals_problem_in(&self, locale: Locale) -> Option<String> {
         self.shown
             .iter()
             .find(|item| item.id == UNREADABLE_CLEANUP_LIST_ROW)
-            .map(|item| item.progress.words.as_str())
+            .map(|item| crate::views::activity::pending_list_problem_in(item, locale))
     }
 
     pub(crate) fn command_status(&self, item: &ActivityItem) -> Option<CommandStatus> {
@@ -1258,17 +1289,38 @@ impl ActivityFeed {
         items: Vec<ActivityItem>,
         cx: &mut Context<Self>,
     ) {
-        self.set_local_items_with_details(key, items, None, cx);
+        self.local.insert(
+            key,
+            LocalActivity {
+                items,
+                details: None,
+                text: None,
+            },
+        );
+        self.publish(cx);
     }
 
-    pub(crate) fn set_local_items_with_details(
+    pub(crate) fn set_maintenance_item(
         &mut self,
         key: &'static str,
-        items: Vec<ActivityItem>,
+        mut item: ActivityItem,
         details: Option<String>,
+        text: impl Fn(Locale) -> (ActivityState, String, String) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.local.insert(key, LocalActivity { items, details });
+        (item.state, item.label, item.progress.words) = text(i18n::locale(cx));
+        self.local.insert(
+            key,
+            LocalActivity {
+                items: vec![item],
+                details,
+                // A language change only updates the wording of this run.
+                text: Some(Box::new(move |locale| {
+                    let (_, label, words) = text(locale);
+                    (label, words)
+                })),
+            },
+        );
         self.publish(cx);
     }
 
