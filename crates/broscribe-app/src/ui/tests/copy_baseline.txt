@@ -16,8 +16,8 @@ readers.rs	1	7cfac34b12f51178
 state.rs	10	16a729f6d402fcc6
 ui/assets.rs	12	c3fa27826df4e109
 ui/fonts.rs	2	b75ecdb4f29cd618
-ui/format.rs	221	79c2dbd91c491f8e
-ui/kit.rs	20	4fb8bfc3c266f2be
+ui/format.rs	217	266bde4598ff7de3
+ui/kit.rs	9	701f2b08157a1da5
 ui/kit/date_field.rs	1	17aec9e4a1a2b107
 ui/kit/focus_scroll.rs	5	b3141f58c2c1f70a
 ui/kit/layers.rs	3	1448c2028adcdf6d
@@ -45,7 +45,4 @@ views/review/mod.rs	1	bcb41218168814e9
 views/settings/mod.rs	38	f13192f15b4e952a
 views/setup/mod.rs	61	5627007c64389722
 views/today/data.rs	16	f8669eeec2229346
-views/today/mod.rs	11	7061162c2866b1e4
 views/today/render/library.rs	37	2a2cf856b14cead3
-views/today/render/next.rs	25	088a6d957565d8ba
-views/today/render/now.rs	31	62989f665c13fdac

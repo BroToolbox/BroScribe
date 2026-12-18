@@ -16,23 +16,42 @@ use crate::ui::kit::{
 };
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, format, text_line};
-use crate::views::today::{Calendar, TodayView, data::attendee_hue};
+use crate::views::today::{Calendar, Feedback, TodayView, data::attendee_hue};
+
+impl Calendar {
+    fn upcoming(&self, now: chrono::DateTime<Utc>) -> impl Iterator<Item = &UpcomingEvent> {
+        let events = match self {
+            Self::Current(calendar) => calendar.events.as_slice(),
+            _ => &[],
+        };
+        events.iter().filter(move |event| event.start >= now)
+    }
+}
 
 impl TodayView {
     pub(super) fn dismiss_expired_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.policy_popover.is_open(cx) {
+        let open = self.policy_popover.is_open(cx);
+        // A meeting can start while its override is in flight. Keep the
+        // target until the reply tells us whether there is an alert to reveal.
+        if !open && (self.policy_target.is_none() || self.policy_pending()) {
             return;
         }
-        let current = match &self.calendar {
-            Calendar::Current(calendar) => calendar
-                .events
-                .iter()
-                .find(|event| event.start >= Utc::now())
-                .and_then(|event| event.event_id.as_deref()),
-            _ => None,
-        };
+        let current = self
+            .calendar
+            .upcoming(Utc::now())
+            .next()
+            .and_then(|event| event.event_id.as_deref());
         if current.is_none() || current != self.policy_target.as_deref() {
-            self.policy_popover.dismiss_to(&self.next_focus, window, cx);
+            if open {
+                self.policy_popover.dismiss_to(&self.next_focus, window, cx);
+            } else if self.policy_opener.is_focused(window)
+                && let Some((id, Feedback::AgentFailed(..))) = &self.policy_feedback
+                && self.policy_target.as_ref() == Some(id)
+            {
+                // A failed save can outlive its opener. Reveal its alert once,
+                // without taking focus from a user who has already moved on.
+                self.next_focus.focus(window, cx);
+            }
             self.policy_target = None;
         }
     }
@@ -43,39 +62,62 @@ impl TodayView {
         } else {
             kit::SPACE_4
         };
+        let now = Utc::now();
+        let mut events = self.calendar.upcoming(now);
+        let first = events.next();
+        // A refresh after a refusal can fail or remove the event.
+        // Keep that alert in Next, never on a different event's card.
+        let (card, alert) = match &self.policy_feedback {
+            Some((id, status)) if first.and_then(|event| event.event_id.as_ref()) == Some(id) => {
+                (Some(status), None)
+            }
+            Some((_, failure @ Feedback::AgentFailed(..))) => (None, Some(failure)),
+            _ => (None, None),
+        };
+        let line = |feedback: &Feedback| feedback.line("today-policy-feedback", cx);
         let section = |meta| {
-            section("today-next", "Next", meta, None, cx)
-                .id("today-next-region")
-                .track_focus(&self.next_focus)
+            let region = section("today-next", i18n::t(Key::TodayNext, cx), meta, None, cx)
+                .id("today-next-region");
+            if let Some(alert) = alert {
+                region.child(kit::focus_target(
+                    line(alert)
+                        .debug_selector(|| "today-policy-feedback".into())
+                        .track_focus(&self.next_focus),
+                ))
+            } else {
+                region.track_focus(&self.next_focus)
+            }
         };
         let Calendar::Current(calendar) = &self.calendar else {
             let (kind, text) = match &self.calendar {
-                Calendar::Unavailable(reason) => (StatusKind::Failed, reason.as_str()),
-                _ => (StatusKind::Pending, "Reading upcoming calendar events…"),
+                Calendar::Unavailable(reason) => {
+                    (StatusKind::Failed, i18n::t(*reason, cx).to_owned())
+                }
+                Calendar::Failed(error) => (
+                    StatusKind::Failed,
+                    crate::daemon::agent_error_text_in(i18n::locale(cx), error),
+                ),
+                _ => (
+                    StatusKind::Pending,
+                    i18n::t(Key::TodayCalendarLoading, cx).to_owned(),
+                ),
             };
             return section(None).child(
                 kit::desk_card("today-calendar-status-card", cx)
                     .p(padding)
-                    .child(kit::status_line(
-                        "today-calendar-status",
-                        kind,
-                        text.to_owned(),
-                        cx,
-                    )),
+                    .child(kit::status_line("today-calendar-status", kind, text, cx)),
             );
         };
-        let now = Utc::now();
-        let mut events = calendar.events.iter().filter(|event| event.start >= now);
-        let Some(first) = events.next() else {
+        let Some(first) = first else {
             let connected = !calendar.sources.is_empty();
             let checked = calendar
                 .sources
                 .iter()
                 .any(|source| source.last_synced_at.is_some());
             let text = match (connected, checked) {
-                (false, _) => "No calendar connected.",
-                (true, true) => "No upcoming events in the calendar snapshot.",
-                (true, false) => "No events have been read from your calendars yet.",
+                (false, _) => i18n::t(Key::TodayCalendarDisconnected, cx),
+                (true, true) => i18n::t(Key::TodayCalendarChecked, cx),
+                (true, false) => i18n::t(Key::TodayCalendarUnread, cx),
             };
             return section(None).child(
                 kit::desk_card("today-no-next", cx)
@@ -86,14 +128,14 @@ impl TodayView {
                     .justify_between()
                     .gap(kit::SPACE_2)
                     .p(padding)
-                    .child(body("today-no-event-text", text))
+                    .child(body("today-no-event-text", text).min_w_0().max_w_full())
                     .when(!connected || !checked, |card| {
                         card.child(kit::focus_target(kit::design_button(
                             "today-connect-calendar",
                             if connected {
-                                "Open calendar settings"
+                                i18n::t(Key::TodayCalendarSettings, cx)
                             } else {
-                                "Connect a calendar"
+                                i18n::t(Key::TodayCalendarConnect, cx)
                             },
                             ActionStyle {
                                 size: ActionSize::Small,
@@ -147,9 +189,13 @@ impl TodayView {
         let minutes = (first.start - now).num_minutes();
         let next_caption = (minutes < 60).then(|| {
             if minutes == 0 {
-                "Starting soon".to_owned()
+                i18n::t(Key::TodayCalendarSoon, cx).to_owned()
             } else {
-                format!("in {minutes} min")
+                i18n::fmt(
+                    Key::TodayCalendarInMinutes,
+                    &[("minutes", &minutes.to_string())],
+                    cx,
+                )
             }
         });
         section(next_caption)
@@ -163,7 +209,7 @@ impl TodayView {
                                 text_line(
                                     "today-next-title",
                                     Role::Heading,
-                                    event_title(first).to_owned(),
+                                    event_title(first, cx).to_owned(),
                                 )
                                 .aria_level(3)
                                 .text_role(TextRole::Subheading)
@@ -175,27 +221,20 @@ impl TodayView {
                         div()
                             .id("today-invited")
                             .role(Role::Group)
-                            .aria_label("Invited")
+                            .aria_label(i18n::t(Key::TodayCalendarInvited, cx))
                             .flex()
                             .flex_wrap()
                             .gap(kit::SPACE_1)
                             .children(attendees),
                     )
                     .child(policy)
-                    .children(
-                        self.policy_feedback
-                            .as_ref()
-                            .filter(|(id, _, _)| first.event_id.as_ref() == Some(id))
-                            .map(|(_, kind, text)| {
-                                kit::status_line("today-policy-feedback", *kind, text.clone(), cx)
-                            }),
-                    ),
+                    .children(card.map(line)),
             )
             .when(!later.is_empty(), |section| {
                 section.child(
                     kit::desk_card("today-later", cx)
                         .role(Role::List)
-                        .aria_label("Later meetings")
+                        .aria_label(i18n::t(Key::TodayCalendarLater, cx))
                         .children(later.into_iter().enumerate().map(|(index, event)| {
                             row(("today-later-row", index), index != 0, cx)
                                 .role(Role::ListItem)
@@ -207,11 +246,11 @@ impl TodayView {
                                         .min_w_0()
                                         .child(label(
                                             ("today-later-title", index),
-                                            event_title(event).to_owned(),
+                                            event_title(event, cx).to_owned(),
                                         ))
                                         .child(caption(
                                             ("today-later-policy", index),
-                                            event.policy_label.clone(),
+                                            policy_label(event, cx),
                                             cx,
                                         )),
                                 )
@@ -228,16 +267,18 @@ impl TodayView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let target = id.to_owned();
+        let event_name = event_title(event, cx);
+        let change = i18n::fmt(Key::TodayPolicyChangeFor, &[("event", event_name)], cx);
         let trigger = kit::design_button(
             "today-policy-change",
-            "Change…",
+            i18n::t(Key::TodayPolicyChange, cx),
             ActionStyle {
                 variant: ActionVariant::Link,
                 ..ActionStyle::default()
             },
             cx,
             move |view, window, cx| {
-                if view.policy_pending {
+                if view.policy_pending() {
                     return;
                 }
                 view.policy_target = (!view.policy_popover.is_open(cx)).then(|| target.clone());
@@ -246,24 +287,18 @@ impl TodayView {
             },
         )
         .track_focus(&self.policy_opener)
-        .accessibility_label(format!(
-            "Change recording policy for {}",
-            event_title(event)
-        ))
-        .tooltip(format!(
-            "Change recording policy for {}",
-            event_title(event)
-        ));
+        .accessibility_label(change.clone())
+        .tooltip(change);
         let choices = [
-            ("auto", "Record automatically", EventRecordingPolicy::Auto),
-            ("ask", "Ask before recording", EventRecordingPolicy::Ask),
             (
-                "never",
-                "Don’t record automatically",
-                EventRecordingPolicy::Never,
+                "auto",
+                Key::SettingsRecordingPolicyAuto,
+                EventRecordingPolicy::Auto,
             ),
+            ("ask", Key::TodayPolicyAsk, EventRecordingPolicy::Ask),
+            ("never", Key::TodayPolicyNever, EventRecordingPolicy::Never),
         ];
-        let title = format!("When {} starts", event_title(event));
+        let title = i18n::fmt(Key::TodayPolicyWhen, &[("event", event_name)], cx);
         let checked = event
             .effective_policy
             .or_else(|| event.policy.filter(|choice| event.allows_policy(*choice)));
@@ -283,7 +318,7 @@ impl TodayView {
                         let id = id.to_owned();
                         kit::radio_option(
                             format!("today-policy-option-{key}"),
-                            words,
+                            i18n::t(words, cx),
                             checked == Some(policy),
                             event.allows_policy(policy),
                             cx,
@@ -309,7 +344,7 @@ impl TodayView {
                     })
                     .child(kit::text_action(
                         "today-recording-settings",
-                        "Recording settings",
+                        i18n::t(Key::SetupStepsRecordingSettings, cx),
                         cx,
                         |view, window, cx| {
                             view.policy_popover.dismiss(window, cx);
@@ -324,12 +359,12 @@ impl TodayView {
     }
 }
 
-fn event_title(event: &UpcomingEvent) -> &str {
+fn event_title<'a>(event: &'a UpcomingEvent, cx: &App) -> &'a str {
     event
         .title
         .as_deref()
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or("Untitled event")
+        .unwrap_or_else(|| i18n::t(Key::TodayCalendarUntitled, cx))
 }
 
 fn event_date(
@@ -338,20 +373,27 @@ fn event_date(
     end: bool,
     cx: &App,
 ) -> impl IntoElement {
+    let locale = i18n::locale(cx);
     let start = event.start.fixed_offset();
-    let mut shown = format::local_date_time(&start);
-    let mut spoken = format::spoken_date_time(&start);
+    let mut shown = format::local_date_time_in(locale, &start);
+    let mut spoken = format::spoken_date_time_in(locale, &start);
     if end {
         let end = event.end.fixed_offset();
-        if event.start.with_timezone(&Local).date_naive()
-            == event.end.with_timezone(&Local).date_naive()
-        {
-            shown.push_str(&format!("–{}", format::local_time(&end)));
-            spoken.push_str(&format!(" to {}", format::local_time(&end)));
+        let same_day = event.start.with_timezone(&Local).date_naive()
+            == event.end.with_timezone(&Local).date_naive();
+        let until = if same_day {
+            let time = format::local_time_in(locale, &end);
+            shown.push_str(&format!("–{time}"));
+            time
         } else {
-            shown.push_str(&format!(" – {}", format::local_date_time(&end)));
-            spoken.push_str(&format!(" to {}", format::spoken_date_time(&end)));
-        }
+            shown.push_str(&format!(" – {}", format::local_date_time_in(locale, &end)));
+            format::spoken_date_time_in(locale, &end)
+        };
+        spoken = i18n::fmt_in(
+            locale,
+            Key::TodayCalendarRange,
+            &[("start", &spoken), ("end", &until)],
+        );
         if let Some(app) = event.app.as_deref() {
             shown.push_str(&format!(" · {app}"));
             spoken.push_str(&format!(" · {app}"));
@@ -366,6 +408,18 @@ fn event_date(
         .child(shown)
 }
 
+// Only the refreshed, effective policy describes what the agent will do.
+// A saved preference or the app default can differ from it.
+fn policy_label(event: &UpcomingEvent, cx: &App) -> &'static str {
+    let key = match event.effective_policy {
+        Some(EventRecordingPolicy::Auto) => Key::TodayPolicyEffectiveAuto,
+        Some(EventRecordingPolicy::Ask) => Key::TodayPolicyEffectiveAsk,
+        Some(EventRecordingPolicy::Never) => Key::TodayPolicyEffectiveNever,
+        None => Key::TodayPolicyUnconfirmed,
+    };
+    i18n::t(key, cx)
+}
+
 fn policy_line(id: &'static str, event: &UpcomingEvent, cx: &App) -> impl IntoElement {
     kit::flag(
         id,
@@ -374,7 +428,7 @@ fn policy_line(id: &'static str, event: &UpcomingEvent, cx: &App) -> impl IntoEl
             Some(EventRecordingPolicy::Ask) => FlagKind::Attention,
             _ => FlagKind::Pending,
         },
-        event.policy_label.clone(),
+        policy_label(event, cx),
         cx,
     )
 }

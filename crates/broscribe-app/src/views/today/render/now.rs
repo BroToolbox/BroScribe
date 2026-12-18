@@ -10,12 +10,14 @@ use gpui::{
 };
 
 use super::column;
+use crate::i18n::{self, Key, MenuKey};
 use crate::menu::{BeginRecording, ShowRecordingControls, update_waiting};
 use crate::state::{AppEvent, SettingsPage};
 use crate::ui::kit::{self, ActionStyle, ActionVariant, Face, StatusKind};
 use crate::ui::{format, timer_line};
-use crate::views::today::data::meeting_title;
-use crate::views::today::{AgentStartStatus, RecordingCommand, SavingPhase, TodayView};
+use crate::views::today::{
+    AgentStartStatus, RecordingCommand, SavingPhase, TodayView, capture_title,
+};
 
 impl TodayView {
     pub(super) fn start_button(
@@ -25,13 +27,13 @@ impl TodayView {
         cx: &Context<Self>,
     ) -> Button {
         let disabled_reason = if self.capture.start_pending {
-            Some("BroScribe is starting a recording.".into())
+            Some(i18n::t(Key::RecordPendingStarting, cx).into())
         } else if !self.capture.connected {
-            Some("BroScribe Agent is unavailable.".into())
+            Some(i18n::t(Key::TodayCaptureUnavailable, cx).into())
         } else if update_waiting(cx) {
-            Some(crate::i18n::t(crate::i18n::Key::RecordUpdateHeld, cx).into())
+            Some(i18n::t(Key::RecordUpdateHeld, cx).into())
         } else if self.capture.live.is_some() {
-            Some("A recording is already open.".into())
+            Some(i18n::t(Key::TodayCaptureAlreadyOpen, cx).into())
         } else if [
             self.capture.access.microphone,
             self.capture.access.system_audio,
@@ -45,16 +47,16 @@ impl TodayView {
                     | CapturePermission::NotDetermined
             )
         }) {
-            Some("Set up audio access to record.".into())
+            Some(i18n::t(Key::TodayCaptureAccess, cx).into())
         } else {
             None
         };
         kit::design_button(
             id,
             if self.capture.start_pending {
-                "Starting…"
+                i18n::t(Key::RecordButtonStarting, cx)
             } else {
-                "Start recording"
+                i18n::t(Key::RecordButtonStart, cx)
             },
             ActionStyle {
                 variant,
@@ -68,10 +70,11 @@ impl TodayView {
     }
 
     pub(super) fn now(&self, empty: bool, cx: &Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
         let mut section = column(kit::SPACE_2)
             .id("today-now")
             .role(Role::Group)
-            .aria_label("Now");
+            .aria_label(i18n::t(Key::TodayNow, cx));
         if let Some(live) = self
             .capture
             .live
@@ -94,15 +97,19 @@ impl TodayView {
                 actions.push(
                     timer_line(
                         "today-grace-countdown",
-                        "Saving in",
-                        crate::ui::spoken_seconds(remaining),
-                        format!("Saving in {}", format::seconds(remaining)),
+                        i18n::t(Key::PanelControlsSavingIn, cx),
+                        format::spoken_seconds_in(locale, remaining),
+                        i18n::fmt_in(
+                            locale,
+                            Key::RecordSavingInDuration,
+                            &[("duration", &format::seconds_in(locale, remaining))],
+                        ),
                     )
                     .into_any_element(),
                 );
                 actions.push(self.recording_button(
                     "today-keep-recording",
-                    "Keep recording",
+                    i18n::t_menu_in(locale, MenuKey::MenuRecordingKeep, false),
                     &live.id,
                     RecordingCommand::Keep(stop.generation),
                     cx,
@@ -111,7 +118,7 @@ impl TodayView {
                 actions.push(
                     visor_action(
                         "today-show-controls",
-                        "Show controls",
+                        i18n::t(Key::TodayCaptureControls, cx),
                         false,
                         cx,
                         |_, window, cx| window.dispatch_action(Box::new(ShowRecordingControls), cx),
@@ -120,19 +127,19 @@ impl TodayView {
                 );
                 actions.push(self.recording_button(
                     "today-stop",
-                    "Stop and save",
+                    i18n::t(Key::RecordActionStopAndSave, cx),
                     &live.id,
                     RecordingCommand::Stop,
                     cx,
                 ));
             }
-            let mut detail = meeting_title(live.title.as_deref()).to_owned();
+            let mut detail = capture_title(locale, live.title.as_deref()).to_owned();
             if let Some(stop) = &live.auto_stop
                 && let Some(pending) = &stop.pending
             {
                 detail.push_str(" · ");
                 detail.push_str(&crate::views::panel::auto_stop_reason_in(
-                    crate::i18n::locale(cx),
+                    locale,
                     pending.reason,
                     stop.app.as_ref(),
                 ));
@@ -196,10 +203,7 @@ impl TodayView {
                     Some(
                         visor_action(
                             format!("today-controls-{id}"),
-                            crate::i18n::t_in(
-                                crate::i18n::locale(cx),
-                                crate::i18n::Key::LibraryWaitingControls,
-                            ),
+                            i18n::t(Key::LibraryWaitingControls, cx),
                             false,
                             cx,
                             |_, window, cx| {
@@ -214,7 +218,7 @@ impl TodayView {
                     Face::Failed,
                     Some(self.recording_button(
                         format!("today-retry-{id}"),
-                        "Retry",
+                        i18n::t(Key::TodayCaptureRetry, cx),
                         &id,
                         RecordingCommand::Retry,
                         cx,
@@ -226,12 +230,16 @@ impl TodayView {
                     let action = saving.meeting.clone().map(|meeting| {
                         visor_action(
                             format!("today-open-saved-{id}"),
-                            "Open meeting",
+                            i18n::t(Key::ActionsOpenMeeting, cx),
                             false,
                             cx,
                             move |view, _, cx| view.open_saved_meeting(&session, &meeting, cx),
                         )
-                        .accessibility_label(format!("Open meeting {}", saving.title))
+                        .accessibility_label(i18n::fmt_in(
+                            locale,
+                            Key::ActionsOpenNamed,
+                            &[("meeting", &saving.title)],
+                        ))
                         .into_any_element()
                     });
                     (Face::Saved, action)
@@ -250,7 +258,7 @@ impl TodayView {
             let copy_details = saving.conflict_paths.clone().map(|paths| {
                 visor_action(
                     format!("today-copy-conflict-{id}"),
-                    "Copy details",
+                    i18n::t(Key::CommonCopyDetails, cx),
                     false,
                     cx,
                     move |_, _, cx| {
@@ -298,11 +306,11 @@ impl TodayView {
         if update_waiting(cx) && self.capture.connected {
             return blocked(
                 None,
-                crate::i18n::t(crate::i18n::Key::RecordUpdateHeld, cx).into(),
+                i18n::t(Key::RecordUpdateHeld, cx).into(),
                 Some(
                     visor_action(
                         "today-recover-updates",
-                        crate::i18n::t(crate::i18n::Key::RecordRecoveryUpdates, cx),
+                        i18n::t(Key::RecordRecoveryUpdates, cx),
                         true,
                         cx,
                         |view, _, cx| {
@@ -325,7 +333,7 @@ impl TodayView {
                 .map(|action| {
                     visor_action(
                         "today-recover-agent",
-                        action.label_in(crate::i18n::locale(cx), false),
+                        action.label_in(i18n::locale(cx), false),
                         true,
                         cx,
                         |view, _, cx| {
@@ -337,13 +345,13 @@ impl TodayView {
                     .into_any_element()
                 });
             let reason = status
-                .message_in(crate::i18n::locale(cx))
-                .unwrap_or_else(|| crate::i18n::t(crate::i18n::Key::AgentStatusIdle, cx).into());
+                .message_in(i18n::locale(cx))
+                .unwrap_or_else(|| i18n::t(Key::AgentStatusIdle, cx).into());
             if status.is_pending() {
                 return kit::visor_status(
                     "today-capture-visor",
                     Face::Waiting,
-                    Some("Waiting for BroScribe Agent".into()),
+                    Some(i18n::t(Key::PanelLiveWaitingAgent, cx).into()),
                     Some(reason.into()),
                     recovery,
                     cx,
@@ -352,16 +360,18 @@ impl TodayView {
             return blocked(None, reason, recovery);
         }
         let access = self.capture.access;
-        for (permission, track, pane, event) in [
+        for (permission, denied, setup, pane, event) in [
             (
                 access.microphone,
-                "microphone",
+                Key::TodayCaptureMic,
+                Key::TodayCaptureSetupMic,
                 SettingsPane::Microphone,
                 AppEvent::OpenMicrophonePrivacy,
             ),
             (
                 access.system_audio,
-                "system audio",
+                Key::TodayCaptureSystem,
+                Key::TodayCaptureSetupSystem,
                 SettingsPane::SystemAudio,
                 AppEvent::OpenSystemAudioPrivacy,
             ),
@@ -371,13 +381,13 @@ impl TodayView {
                     let both = access.denied(broscribe_ipc::Track::Mic)
                         && access.denied(broscribe_ipc::Track::System);
                     return blocked(
-                        (!both).then(|| "Can’t record both tracks".into()),
-                        format!("BroScribe Agent needs {track} access."),
+                        (!both).then(|| i18n::t(Key::TodayCaptureBoth, cx).into()),
+                        i18n::t(denied, cx).into(),
                         permission_recovery_label(&NativePlatform::system_settings(), pane).map(
                             |label| {
                                 visor_action(
                                     "today-recover-permission",
-                                    label,
+                                    i18n::t(label, cx),
                                     true,
                                     cx,
                                     move |view, _, cx| view.emit(event.clone(), cx),
@@ -390,11 +400,11 @@ impl TodayView {
                 CapturePermission::NotDetermined => {
                     return blocked(
                         None,
-                        format!("Set up {track} access to record."),
+                        i18n::t(setup, cx).into(),
                         Some(
                             visor_action(
                                 "today-recover-setup",
-                                "Continue setup",
+                                i18n::t(Key::TodayCaptureContinueSetup, cx),
                                 true,
                                 cx,
                                 |view, _, cx| view.emit(AppEvent::ShowSetup, cx),
@@ -408,10 +418,10 @@ impl TodayView {
         }
         let description = match (access.microphone, access.system_audio) {
             (CapturePermission::Granted, CapturePermission::Granted) => {
-                Some("Microphone and system audio access are on".into())
+                Some(i18n::t(Key::TodayCaptureGranted, cx).into())
             }
             (_, CapturePermission::Unsupported) => {
-                Some("System audio capture is unavailable here".into())
+                Some(i18n::t(Key::TodayCaptureUnsupported, cx).into())
             }
             _ => None,
         };
@@ -444,7 +454,7 @@ impl TodayView {
                 variant: ActionVariant::VisorPrimary,
                 disabled_reason: (!self.capture.connected
                     || self.recording_pending.contains(&session))
-                .then(|| "Recording controls are temporarily unavailable.".into()),
+                .then(|| i18n::t(Key::TodayCaptureDisabled, cx).into()),
                 ..ActionStyle::default()
             },
             cx,
@@ -457,13 +467,18 @@ impl TodayView {
         let id = format!("today-recording-feedback-{session}");
         if self.recording_pending.contains(session) {
             Some(
-                kit::status_line(id, StatusKind::Pending, "Sending recording command…", cx)
-                    .into_any_element(),
+                kit::status_line(
+                    id,
+                    StatusKind::Pending,
+                    i18n::t(Key::TodayCaptureSending, cx),
+                    cx,
+                )
+                .into_any_element(),
             )
         } else {
-            self.recording_feedback.get(session).map(|text| {
-                kit::status_line(id, StatusKind::Failed, text.clone(), cx).into_any_element()
-            })
+            self.recording_feedback
+                .get(session)
+                .map(|feedback| feedback.line(id, cx).into_any_element())
         }
     }
 }
@@ -471,13 +486,13 @@ impl TodayView {
 fn permission_recovery_label(
     settings: &dyn SystemSettingsOpener,
     pane: SettingsPane,
-) -> Option<&'static str> {
+) -> Option<Key> {
     if !settings.supports(pane) {
         return None;
     }
     match settings.host_platform() {
-        HostPlatform::MacOs => Some("Open System Settings"),
-        HostPlatform::Windows => Some("Open privacy settings"),
+        HostPlatform::MacOs => Some(Key::RecordAccessOpenSettings),
+        HostPlatform::Windows => Some(Key::SettingsRecordingOpenPrivacySettings),
         HostPlatform::Linux => None,
     }
 }
@@ -520,13 +535,13 @@ mod tests {
             (
                 MacOs,
                 vec![Microphone, SystemAudio],
-                Some("Open System Settings"),
-                Some("Open System Settings"),
+                Some(Key::RecordAccessOpenSettings),
+                Some(Key::RecordAccessOpenSettings),
             ),
             (
                 Windows,
                 vec![Microphone],
-                Some("Open privacy settings"),
+                Some(Key::SettingsRecordingOpenPrivacySettings),
                 None,
             ),
             (Linux, vec![], None, None),

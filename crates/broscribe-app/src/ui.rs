@@ -4981,7 +4981,6 @@ pub(crate) fn timer_line(
 }
 
 pub use format::format_clock;
-pub(crate) use format::spoken_seconds;
 
 /// A level-two section heading named by its text.
 pub(crate) fn heading(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
@@ -13658,9 +13657,8 @@ mod tests {
         assert_eq!(format_clock(3725.0), "1:02:05");
         assert_eq!(format_clock(-3.0), "0:00");
         assert_eq!(format_clock(f64::NAN), "0:00");
-        assert_eq!(spoken_seconds(0), "0 seconds");
-        assert_eq!(spoken_seconds(1), "1 second");
-        assert_eq!(spoken_seconds(8), "8 seconds");
+        assert_eq!(format::spoken_seconds_in(Locale::EnUs, 1), "1 second");
+        assert_eq!(format::spoken_seconds_in(Locale::EnUs, 8), "8 seconds");
         assert_eq!(
             format::spoken_duration_in(Locale::EnUs, 83),
             "1 minute 23 seconds"
@@ -13705,7 +13703,7 @@ mod tests {
                     .child(timer_line(
                         "probe-countdown",
                         "Saving in",
-                        spoken_seconds(self.countdown),
+                        format::spoken_seconds_in(Locale::EnUs, self.countdown),
                         format!("Saving in {} s", self.countdown),
                     ))
                     .child(text_line(
