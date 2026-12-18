@@ -2885,7 +2885,8 @@ impl MainWindow {
                             this.recording_confirmation_results.pop_front();
                             cx.notify();
                         }));
-                    let copy = result.details.map(|details| {
+                    let copy = result.details().map(|details| {
+                        let details = details.to_owned();
                         Button::new("copy-meeting-write-result")
                             .label(i18n::t(Key::CommonCopyDetails, cx))
                             .ghost()
@@ -2896,9 +2897,9 @@ impl MainWindow {
                     });
                     shell.child(kit::app_banner(
                         "meeting-write-result",
-                        result.kind,
+                        result.kind(),
                         title,
-                        (result.words)(locale),
+                        result.text_in(locale),
                         std::iter::once(dismiss.into_any_element()).chain(copy),
                         cx,
                     ))
@@ -8893,6 +8894,20 @@ mod tests {
                 Some("Synthetic recording cleanup details".into())
             );
         });
+        kit::dialog_gate::click(visual, "dismiss-meeting-write-result", Role::Button);
+        // A transcript edit finished in the old meeting. Its queued result
+        // still belongs to that meeting after navigating and switching language.
+        for locale in [i18n::Locale::FrFr, i18n::Locale::PtBr, i18n::Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let words = tree.read(tree.find("meeting-write-result")).1;
+                assert!(words.contains("Lunar planning"));
+                assert!(words.contains(i18n::t_in(locale, Key::MeetingEditUndone)));
+                assert!(tree.all("copy-meeting-write-result").is_empty());
+            });
+        }
         kit::dialog_gate::click(visual, "dismiss-meeting-write-result", Role::Button);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);

@@ -9,14 +9,14 @@ use gpui::assets::IconName;
 use gpui::base::ElementExt as _;
 
 use super::*;
-use crate::i18n::{self, Key, MenuKey};
+use crate::i18n::{self, Key, MenuKey, PluralKey};
 use crate::menu::{
     BackFifteenSecondsShortcut, ExportMeeting, ForwardFifteenSecondsShortcut,
     ToggleMeetingPlaybackShortcut,
 };
 use crate::ui::format::{
-    count, language_name_in, length_in, local_date_time_in, progress_value, spoken_date_time_in,
-    spoken_length_in,
+    language_name_in, length_in, local_date_time_in, percent_in, progress_value, seconds_in,
+    spoken_date_time_in, spoken_length_in,
 };
 use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
 use crate::ui::select::{OptionItem, Picker};
@@ -126,14 +126,6 @@ pub(super) fn header_facts(
         ProcessingStatus::Done => {}
     }
     (facts.join(" · "), label.join(", "))
-}
-
-fn waiting_text(ahead: usize) -> String {
-    if ahead == 0 {
-        "next".to_owned()
-    } else {
-        count(ahead as u64, "job ahead", "jobs ahead")
-    }
 }
 
 fn display_path(path: &Path) -> String {
@@ -249,26 +241,40 @@ impl MeetingView {
     ) -> Option<impl IntoElement> {
         let phase = data.meeting.processing.status;
         let live = self.job_display(cx).processing;
+        let locale = i18n::locale(cx);
         let (kind, text) = match (phase, &data.processing_job, live) {
             (ProcessingStatus::Provisional, _, _) => (
                 StatusKind::Attention,
-                "Draft transcript · the final transcript replaces it when it’s ready".into(),
+                i18n::t_in(locale, Key::MeetingProcessingDraft).into(),
             ),
-            (ProcessingStatus::Analyzed, _, _) => {
-                (StatusKind::Pending, "Identifying speakers…".into())
-            }
+            (ProcessingStatus::Analyzed, _, _) => (
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::MeetingIdentifying).into(),
+            ),
             (_, _, Some(Some(pct))) => (
                 StatusKind::Pending,
-                format!("Transcribing · {}", crate::ui::format::percent(pct)),
+                i18n::fmt_in(
+                    locale,
+                    Key::RecordSavingTranscribingPercent,
+                    &[("percent", &percent_in(locale, pct))],
+                ),
             ),
-            (_, Some(HeaderJob::Running), _) | (_, _, Some(None)) => {
-                (StatusKind::Pending, "Transcribing…".into())
-            }
+            (_, Some(HeaderJob::Running), _) | (_, _, Some(None)) => (
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).into(),
+            ),
+            (_, Some(HeaderJob::Waiting(0)), _) => (
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::FeedbackGenerationNext).into(),
+            ),
             (_, Some(HeaderJob::Waiting(ahead)), _) => (
                 StatusKind::Pending,
-                format!("Queued · {}", waiting_text(*ahead)),
+                i18n::plural_in(locale, PluralKey::FeedbackGenerationAhead, *ahead as u64),
             ),
-            (ProcessingStatus::Queued, _, _) => (StatusKind::Pending, "Queued".into()),
+            (ProcessingStatus::Queued, _, _) => (
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::RecordSavingQueued).into(),
+            ),
             (ProcessingStatus::Failed, _, _) => {
                 let cause = data
                     .meeting
@@ -278,7 +284,7 @@ impl MeetingView {
                     .and_then(crate::jobs::stored_error)
                     .map_or_else(
                         || i18n::t(Key::MeetingFailureJob, cx).to_owned(),
-                        |error| meeting_user_text_in(i18n::locale(cx), &error),
+                        |error| meeting_user_text_in(locale, &error),
                     );
                 (
                     StatusKind::Failed,
@@ -328,7 +334,7 @@ impl MeetingView {
                         text_line(
                             "processing-audio-gone",
                             Role::Note,
-                            "The recording is gone, so this meeting can't be transcribed again.",
+                            i18n::t_in(locale, Key::MeetingProcessingAudioGone),
                         )
                         .text_role(TextRole::Caption),
                     )
@@ -592,6 +598,7 @@ impl MeetingView {
         let can_save = self.busy.is_none() && self.rename_draft(cx).is_some();
         div()
             .id("meeting-header")
+            .debug_selector(|| "meeting-header".into())
             .role(Role::Group)
             .aria_label(i18n::t(Key::MeetingHeaderDetails, cx))
             .flex()
@@ -1333,33 +1340,33 @@ impl MeetingView {
     }
 
     fn playback_state_label(&self, data: &MeetingData, cx: &App) -> Option<String> {
-        if self.playback.pending_start.is_some() {
+        let key = if self.playback.pending_start.is_some() {
             if !self.job_display(cx).preparing_cache
                 && let Some(ahead) = data.cache_ahead
             {
-                return Some(format!(
-                    "Preparing audio for playback · {}",
-                    waiting_text(ahead)
-                ));
+                return Some(if ahead == 0 {
+                    i18n::t(Key::MeetingPlaybackPreparingNext, cx).into()
+                } else {
+                    i18n::plural(PluralKey::MeetingPlaybackPreparingAhead, ahead as u64, cx)
+                });
             }
-            Some("Preparing audio for playback…".into())
+            Key::MeetingPlaybackPreparing
         } else if self.playback.preparing {
-            Some("Opening the recording…".into())
+            Key::MeetingPlaybackOpening
         } else if self.playback.loaded && self.playback.playing {
-            Some("Playing".into())
+            Key::MeetingLinePlaying
         } else if self.playback.loaded {
-            Some("Paused".into())
+            Key::RecordStatusPaused
         } else if self.playback.finished {
-            Some("Finished".into())
-        } else if self.playback.error.is_none() && self.playback.cache_failed.is_none() {
-            Some(if self.playback.cache_changed {
-                "Playback audio needs to be prepared again.".into()
-            } else {
-                "Ready to play".into()
-            })
+            Key::MeetingPlaybackFinished
+        } else if self.playback.error.is_some() || self.playback.cache_failed.is_some() {
+            return None;
+        } else if self.playback.cache_changed {
+            Key::MeetingPlaybackChanged
         } else {
-            None
-        }
+            Key::MeetingPlaybackReady
+        };
+        Some(i18n::t(key, cx).into())
     }
 
     pub(super) fn playback_bar(
@@ -1370,16 +1377,18 @@ impl MeetingView {
         if !matches!(data.audio, AudioSource::Available { .. }) {
             return None;
         }
+        let locale = i18n::locale(cx);
         let starting = self.playback.pending_start.is_some() || self.playback.preparing;
-        let (label, icon) = if starting {
-            ("Cancel", crate::ui::icons::STOP)
+        let (action, icon) = if starting {
+            (Key::CommonCancel, crate::ui::icons::STOP)
         } else if self.playback.playing {
-            ("Pause", crate::ui::icons::PAUSE)
+            (Key::MeetingPlaybackPause, crate::ui::icons::PAUSE)
         } else if self.playback.cache_changed {
-            ("Prepare audio", crate::ui::icons::PLAY)
+            (Key::MeetingPlaybackPrepare, crate::ui::icons::PLAY)
         } else {
-            ("Play", crate::ui::icons::PLAY)
+            (Key::MenuMeetingPlay, crate::ui::icons::PLAY)
         };
+        let label = i18n::t_in(locale, action);
         let narrow = self.header_narrow;
         let position = self.scrub.unwrap_or(self.playback.position_s);
         let elapsed = format_clock(position);
@@ -1388,15 +1397,39 @@ impl MeetingView {
         } else {
             format!("{elapsed} / {}", format_clock(data.meeting.duration_s))
         };
+        let position_label = i18n::fmt_in(
+            locale,
+            Key::SetupVoiceMeterTotal,
+            &[
+                ("elapsed", &spoken_position_in(locale, position)),
+                (
+                    "total",
+                    &spoken_position_in(locale, data.meeting.duration_s),
+                ),
+            ],
+        );
+        let speeds = ["0.75", "1", "1.25", "1.5", "1.75", "2"]
+            .into_iter()
+            .map(|rate| {
+                // Only the label uses the locale's decimal separator.
+                let label = match locale {
+                    Locale::EnUs => format!("{rate}×"),
+                    Locale::PtBr | Locale::FrFr => format!("{}×", rate.replace('.', ",")),
+                };
+                OptionItem::new(rate, label)
+            })
+            .collect();
         let skip = |id, name, description, delta, icon, action: &dyn gpui::Action| {
-            button(id, "15 s", !starting, cx, move |this, window, cx| {
+            let time = seconds_in(locale, 15);
+            let label = i18n::fmt_in(locale, name, &[("time", &time)]);
+            button(id, time, !starting, cx, move |this, window, cx| {
                 this.seek_relative(delta, window, cx)
             })
             .ghost()
             .small()
             .icon(icon)
-            .accessibility_label(name)
-            .tooltip_with_action(description, action, None)
+            .accessibility_label(label)
+            .tooltip_with_action(i18n::t_in(locale, description), action, None)
         };
         let colors = crate::ui::brand::brand(cx);
         Some(
@@ -1413,11 +1446,11 @@ impl MeetingView {
                     div()
                         .id("playback-bar")
                         .role(Role::Toolbar)
-                        .aria_label("Playback")
+                        .aria_label(i18n::t_in(locale, Key::MeetingPlaybackToolbar))
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(kit::SPACE_2)
+                        .gap(if narrow { kit::SPACE_1 } else { kit::SPACE_2 })
                         .min_h(kit::CONTROL_MD)
                         .child(
                             kit::design_button(
@@ -1443,16 +1476,16 @@ impl MeetingView {
                         .when(!narrow, |row| {
                             row.child(skip(
                                 "playback-back",
-                                "Back 15 s",
-                                "Back 15 seconds",
+                                Key::MeetingPlaybackBack,
+                                Key::ShortcutsLabelBack15s,
                                 -15.,
                                 IconName::RotateCcw,
                                 &BackFifteenSecondsShortcut,
                             ))
                             .child(skip(
                                 "playback-forward",
-                                "Forward 15 s",
-                                "Forward 15 seconds",
+                                Key::MeetingPlaybackForward,
+                                Key::ShortcutsLabelForward15s,
                                 15.,
                                 IconName::RotateCw,
                                 &ForwardFifteenSecondsShortcut,
@@ -1462,7 +1495,7 @@ impl MeetingView {
                             let duration = data.meeting.duration_s;
                             div()
                                 .flex_1()
-                                .min_w(rems(5.))
+                                .min_w(rems(if narrow { 4. } else { 5. }))
                                 .relative()
                                 .child(kit::focus_target(
                                     Slider::new(slider)
@@ -1470,7 +1503,10 @@ impl MeetingView {
                                         .rounded_full()
                                         .bg(colors.primary)
                                         .text_color(colors.primary)
-                                        .accessibility_label("Playback position"),
+                                        .accessibility_label(i18n::t_in(
+                                            locale,
+                                            Key::MeetingPlaybackPosition,
+                                        )),
                                 ))
                                 .when(duration > 0., |slider| {
                                     slider.child(
@@ -1514,14 +1550,7 @@ impl MeetingView {
                             tabular(div())
                                 .id("playback-position")
                                 .debug_selector(|| "playback-position".into())
-                                .spoken(
-                                    Role::Label,
-                                    format!(
-                                        "{} of {}",
-                                        spoken_position(position),
-                                        spoken_position(data.meeting.duration_s)
-                                    ),
-                                )
+                                .spoken(Role::Label, position_label)
                                 .child(position_text)
                                 .flex_none()
                                 .whitespace_nowrap()
@@ -1533,11 +1562,8 @@ impl MeetingView {
                             div().w(rems(5.)).flex_none().child(
                                 Picker::new(
                                     "playback-speed",
-                                    "Playback speed",
-                                    ["0.75", "1", "1.25", "1.5", "1.75", "2"]
-                                        .into_iter()
-                                        .map(|rate| OptionItem::new(rate, format!("{rate}×")))
-                                        .collect(),
+                                    i18n::t_in(locale, Key::MeetingPlaybackSpeed),
+                                    speeds,
                                     self.state.read(cx).playback_rate.to_string(),
                                     cx,
                                     |this, value, window, cx| {
@@ -1574,9 +1600,9 @@ impl MeetingView {
         kit::design_button(
             "transcript-follow",
             if following {
-                "Following playback"
+                i18n::t(Key::MeetingPlaybackFollowing, cx)
             } else {
-                "Follow playback"
+                i18n::t(Key::MeetingPlaybackFollow, cx)
             },
             kit::ActionStyle {
                 size: kit::ActionSize::Small,

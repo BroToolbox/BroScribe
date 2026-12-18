@@ -1020,6 +1020,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "credit_text",
             "MeetingEditKind::label_in",
             "MeetingCause::message_in",
+            "Notice::text_in",
+            "GroupingResult::text_in",
+            "MeetingView::submit_rename",
+            "MeetingView::emit_write_result",
             "command_menu",
         ],
     ),
@@ -1237,13 +1241,9 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::WholeFile("views/meeting/recording_actions.rs"),
-    LocalizedScope::Items(
-        "views/meeting/header.rs",
-        &[
-            "MeetingView::new_action",
-            "MeetingView::queue_transcription",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/meeting/header.rs"),
+    LocalizedScope::WholeFile("views/meeting/about.rs"),
+    LocalizedScope::WholeFile("views/meeting/render.rs"),
     LocalizedScope::Items(
         "views/today/render/library.rs",
         &[
@@ -2072,6 +2072,8 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         (providers, "test"),
         (templates, "delete"),
         ("views/meeting/recording_actions.rs", "keep"),
+        ("views/meeting/header.rs", "reprocess"),
+        ("views/meeting/header.rs", "participant"),
     ] {
         let snippet = format!(r#"fn ui() {{ Button::new("id").label("{label}"); }}"#);
         let leaks = check_localized_scopes(
@@ -2283,9 +2285,56 @@ impl<'a> HardcodedUiVisitor<'a> {
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
             "views/meeting/recording_actions.rs" => recording_protocol_literal(value),
+            // These fixed selectors identify controls in the meeting pane.
+            "views/meeting/about.rs" => matches!(
+                value,
+                "about-actions"
+                    | "about-decisions"
+                    | "about-details"
+                    | "about-speakers"
+                    | "about-summary"
+                    | "about-templates"
+                    | "about-timeline"
+                    | "about-topics"
+                    | "meeting-about"
+                    | "meeting-about-focus-item"
+                    | "meeting-recording-file"
+            ),
+            "views/meeting/render.rs" => matches!(
+                value,
+                "check-review-note-status"
+                    | "live-review-status"
+                    | "meeting-ai-stale"
+                    | "meeting-identity-conflicts"
+                    | "meeting-name-voices"
+                    | "meeting-transcript-card"
+                    | "settled-live-review"
+                    | "settled-voice-review"
+                    | "setup-calendars-tip"
+                    | "setup-words-tip"
+                    | "stacked-transcript-start"
+                    | "voice-review-line-status"
+                    | "voice-review-play-line"
+                    | "voice-review-play-status"
+                    | "voice-review-reference"
+                    | "voice-review-reference-status"
+                    | "voice-review-sample-line"
+                    | "voice-review-status"
+            ),
             "views/meeting/header.rs" => matches!(
                 value,
-                "reprocess"
+                "meeting-retention-write"
+                    | "meeting-tag-combobox"
+                    | "meeting-tags-status"
+                    | "meeting-title-status"
+                    | "meeting-transcription-write"
+                    | "meeting-voice-chip"
+                    | "next-meeting"
+                    | "playback-back"
+                    | "playback-forward"
+                    | "previous-meeting"
+                    | "suggested-tag"
+                    | "reprocess"
                     | "--queue"
                     | "--asr-only"
                     | "--profile"
@@ -2582,6 +2631,11 @@ impl<'a> HardcodedUiVisitor<'a> {
                             && let Lit::Str(s) = &lit.lit
                         {
                             // IDs built inside closures, selector comparisons and control keys.
+                            if self.path == "views/meeting/render.rs"
+                                && s.value() == "voice-review-play-line-{id}-{ix}"
+                            {
+                                continue;
+                            }
                             if self.path.starts_with("views/panel/")
                                 && matches!(
                                     s.value().as_str(),
@@ -3276,6 +3330,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         })) = call.args.first()
             && match self.path {
                 "views/meeting/recording_actions.rs" => recording_protocol_literal(&text.value()),
+                "views/meeting/header.rs" => text.value() == "reprocess",
                 "views/settings/providers.rs" | "views/settings/templates.rs" => {
                     settings_protocol_literal(self.path, &text.value(), "hardcoded UI string")
                 }
@@ -3645,6 +3700,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "card_header"
                             | "card_header_with_caption"
                             | "person_card"
+                            | "person_chip_button"
                             | "design_button"
                             | "fact_row"
                             | "confirm_line"

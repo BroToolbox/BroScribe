@@ -651,14 +651,10 @@ impl MeetingView {
                             cx,
                         )
                     } else {
-                        Notice::Info(i18n::t(Key::MeetingLineUnchanged, cx).to_owned())
+                        Notice::Done(Key::MeetingLineUnchanged)
                     }
                 }
-                Err(e) => Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureSaveText, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                    "",
-                )),
+                Err(e) => Notice::failed(Key::MeetingFailureSaveText, &e),
             },
         );
     }
@@ -765,14 +761,10 @@ impl MeetingView {
                             cx,
                         )
                     } else {
-                        Notice::Info(i18n::t(Key::MeetingLineAlreadyOriginal, cx).to_owned())
+                        Notice::Done(Key::MeetingLineAlreadyOriginal)
                     }
                 }
-                Err(e) => Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureRestoreText, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                    "",
-                )),
+                Err(e) => Notice::failed(Key::MeetingFailureRestoreText, &e),
             },
         );
     }
@@ -786,7 +778,7 @@ impl MeetingView {
         self.state.update(cx, |s, cx| s.kick_jobs(cx));
         let refresh_failed = vector_err.is_some();
         if refresh_failed {
-            self.vector_refresh_failed = vector_err;
+            self.vector_refresh_failed = vector_err.as_ref().map(MeetingCause::from_core);
         } else {
             self.clear_refresh_failure();
         }
@@ -826,20 +818,13 @@ impl MeetingView {
                     Ok(_) => {
                         view.clear_refresh_failure();
                         view.state.update(cx, |s, cx| s.kick_jobs(cx));
-                        view.emit_write_result(
-                            &Notice::Info(i18n::t(Key::MeetingEditIndexQueued, cx).to_owned()),
-                            cx,
-                        );
+                        view.emit_write_result(&Notice::Done(Key::MeetingEditIndexQueued), cx);
                     }
                     Err(err) => {
-                        let detail = meeting_user_text_in(i18n::locale(cx), &err);
-                        view.vector_refresh_failed = Some(err);
+                        let cause = MeetingCause::from_core(&err);
+                        view.vector_refresh_failed = Some(cause.clone());
                         view.emit_write_result(
-                            &Notice::Error(i18n::fmt(
-                                Key::MeetingFailureRefreshRetry,
-                                &[("detail", &detail)],
-                                cx,
-                            )),
+                            &Notice::FailedWithCause(Some(Key::MeetingFailureRefreshRetry), cause),
                             cx,
                         );
                     }
@@ -1164,11 +1149,7 @@ impl MeetingView {
                         cx,
                     )
                 }
-                Err(e) => Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureSplit, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                    "",
-                )),
+                Err(e) => Notice::failed(Key::MeetingFailureSplit, &e),
             },
         );
     }
@@ -3384,25 +3365,33 @@ impl MeetingView {
             .min_h_0()
             .child(list)
             .when(away, |body| {
+                // Keep the return action outside the viewport so it cannot
+                // cover the current row or the controls above the transcript.
                 body.child(
                     div()
-                        .absolute()
-                        .bottom(rems(1.))
-                        .right(rems(1.))
-                        .occlude()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .px(kit::SPACE_4)
+                        .py(kit::SPACE_2)
                         .child(
-                            Button::new("transcript-back-current")
-                                .label(i18n::t(Key::MeetingTranscriptBackToCurrent, cx))
-                                .icon(crate::ui::icons::DISCLOSURE_OPEN)
-                                .outline()
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            kit::wrapping_action(
+                                Button::new("transcript-back-current")
+                                    .icon(crate::ui::icons::DISCLOSURE_OPEN)
+                                    .outline()
+                                    .small(),
+                                i18n::t(Key::MeetingTranscriptBackToCurrent, cx),
+                                kit::CONTROL_SM,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     if let Some(ix) = this.playback.current_line {
                                         this.following_transcript = true;
                                         this.select_transcript_row(ix, window, cx);
                                         cx.stop_propagation();
                                     }
-                                })),
+                                },
+                            )),
                         ),
                 )
             })

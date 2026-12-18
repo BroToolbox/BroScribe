@@ -230,24 +230,18 @@ pub fn attribute_line(
     Ok(Some(PersonLabel::receipt(&people, &person)))
 }
 
-/// A refused line naming. The cause is already localized and sanitized.
-fn attribution_refusal(locale: Locale, code: &str, cause: &str) -> String {
-    match code {
-        "library_busy" => i18n::t_in(locale, Key::MeetingFailureAttributionBusy).to_owned(),
-        "speakers_regrouped" | "speakers_reanalysed" => regrouped_refusal(locale, code).to_owned(),
-        "invalid_input" if !cause.is_empty() => cause.to_owned(),
-        _ => failure_text(i18n::t_in(locale, Key::MeetingFailureNameLine), cause, ""),
+/// Keep a specific line-naming refusal beside the original line.
+fn attribution_refusal(cause: MeetingCause) -> Notice {
+    let MeetingCause::Command(error) = &cause else {
+        return Notice::FailedWithCause(Some(Key::MeetingFailureNameLine), cause);
+    };
+    match error.code.as_str() {
+        "library_busy" => Notice::Failure(Key::MeetingFailureAttributionBusy),
+        "speakers_regrouped" => Notice::Failure(Key::MeetingFailureRegrouped),
+        "speakers_reanalysed" => Notice::Failure(Key::MeetingFailureReanalyzed),
+        "invalid_input" if !error.user_text().is_empty() => Notice::FailedWithCause(None, cause),
+        _ => Notice::FailedWithCause(Some(Key::MeetingFailureNameLine), cause),
     }
-}
-
-fn regrouped_refusal(locale: Locale, code: &str) -> &'static str {
-    i18n::t_in(
-        locale,
-        match code {
-            "speakers_reanalysed" => Key::MeetingFailureReanalyzed,
-            _ => Key::MeetingFailureRegrouped,
-        },
-    )
 }
 
 /// Index of the line playing at `position_s`: the last one starting at or
@@ -613,71 +607,64 @@ pub enum GroupingChange {
     NotSame { a: SpeakerId, b: SpeakerId },
 }
 
-/// The notice for a committed grouping change.
-fn grouping_report(locale: Locale, change: &GroupingChange, out: &serde_json::Value) -> String {
-    let ids = |v: &serde_json::Value| -> Vec<String> {
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|id| id.as_str())
-            .filter_map(|id| SpeakerId::parse(id).ok())
-            .map(|id| voice_label_in(locale, id))
-            .collect()
-    };
-    match change {
-        GroupingChange::Merge { .. } => {
-            let group = &out["group"];
-            let kept = group["kept"]
-                .as_str()
-                .and_then(|id| SpeakerId::parse(id).ok())
-                .map(|id| voice_label_in(locale, id))
-                .unwrap_or_default();
-            let mut text = i18n::fmt_in(
-                locale,
-                Key::MeetingVoiceMerged,
-                &[
-                    ("members", &ids(&group["members"]).join(", ")),
-                    ("kept", &kept),
-                ],
-            );
-            if out["kept_swapped"] == true {
-                text.push(' ');
-                text.push_str(&i18n::fmt_in(
+/// Use the saved group. The library may have kept a different voice.
+#[derive(Clone, Debug, PartialEq)]
+enum GroupingResult {
+    Merged {
+        kept: SpeakerId,
+        members: Vec<SpeakerId>,
+        swapped: bool,
+    },
+    Unmerged(Vec<SpeakerId>),
+    Distinct([SpeakerId; 2]),
+}
+
+impl GroupingResult {
+    fn text_in(&self, locale: Locale) -> String {
+        let labels = |ids: &[SpeakerId]| {
+            ids.iter()
+                .map(|&id| voice_label_in(locale, id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match self {
+            Self::Merged {
+                kept,
+                members,
+                swapped,
+            } => {
+                let kept = voice_label_in(locale, *kept);
+                let mut text = i18n::fmt_in(
                     locale,
-                    Key::MeetingVoiceKept,
-                    &[("kept", &kept)],
-                ));
+                    Key::MeetingVoiceMerged,
+                    &[("members", &labels(members)), ("kept", &kept)],
+                );
+                if *swapped {
+                    text.push(' ');
+                    text.push_str(&i18n::fmt_in(
+                        locale,
+                        Key::MeetingVoiceKept,
+                        &[("kept", &kept)],
+                    ));
+                }
+                text
             }
-            text
-        }
-        GroupingChange::Unmerge { .. } => {
-            let mut speakers = vec![out["group"]["kept"].clone()];
-            speakers.extend(
-                out["group"]["members"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            i18n::fmt_in(
+            Self::Unmerged(ids) => i18n::fmt_in(
                 locale,
                 Key::MeetingVoiceUnmerged,
-                &[(
-                    "voices",
-                    &ids(&serde_json::Value::Array(speakers)).join(", "),
-                )],
-            )
-        }
-        GroupingChange::NotSame { .. } => {
-            let pair = ids(&out["pair"]);
-            let voices = match pair.as_slice() {
-                [first, second] => i18n::fmt_in(
+                &[("voices", &labels(ids))],
+            ),
+            Self::Distinct([a, b]) => {
+                let voices = i18n::fmt_in(
                     locale,
                     Key::ReviewPair,
-                    &[("first", first), ("second", second)],
-                ),
-                _ => pair.join(", "),
-            };
-            i18n::fmt_in(locale, Key::MeetingVoiceNotSame, &[("voices", &voices)])
+                    &[
+                        ("first", &voice_label_in(locale, *a)),
+                        ("second", &voice_label_in(locale, *b)),
+                    ],
+                );
+                i18n::fmt_in(locale, Key::MeetingVoiceNotSame, &[("voices", &voices)])
+            }
         }
     }
 }
@@ -702,14 +689,6 @@ pub fn playback_failure(cause: &str) -> String {
 
 fn playback_failure_in(locale: Locale, cause: &str) -> String {
     failure_text(i18n::t_in(locale, Key::MeetingFailurePlay), cause, "")
-}
-
-fn grouping_refusal(locale: Locale, code: &str, cause: &str) -> String {
-    match code {
-        "speakers_regrouped" | "speakers_reanalysed" => regrouped_refusal(locale, code).to_owned(),
-        "library_busy" => i18n::t_in(locale, Key::MeetingFailureGroupingBusy).to_owned(),
-        _ => failure_text(i18n::t_in(locale, Key::MeetingFailureGroup), cause, ""),
-    }
 }
 
 /// The meeting's title as the view shows it.
@@ -1826,18 +1805,16 @@ pub fn rename_meeting(
     cli: &crate::jobs::CliRunner,
     meeting_id: &MeetingId,
     title: &str,
-) -> std::result::Result<String, CliError> {
+) -> std::result::Result<Key, CliError> {
     let out = cli.run_blocking_stdin(
         &title_args(meeting_id),
         crate::jobs::ChildKind::Command,
         title.as_bytes().to_vec(),
     )?;
     Ok(if out["session_id"].is_string() {
-        "Title saved. Your title is kept over calendar and window titles. The recording \
-         shows it too."
-            .to_owned()
+        Key::MeetingEditTitleRecording
     } else {
-        "Title saved. Your title is kept over calendar and window titles.".to_owned()
+        Key::MeetingEditTitleSaved
     })
 }
 
@@ -2012,22 +1989,6 @@ fn banner_notes<'a>(meeting: &'a Meeting, live_review: &[LiveReviewItem]) -> Vec
         .collect()
 }
 
-/// What a refused identity write tells the user (`failed`: "Couldn't name
-/// the speaker."): a changed grouping or analysis asks for a fresh look,
-/// anything else says why in words.
-fn identity_failure(failed: Key, e: &Error, cx: &App) -> String {
-    match e.code() {
-        code @ ("speakers_regrouped" | "speakers_reanalysed") => {
-            regrouped_refusal(i18n::locale(cx), code).to_owned()
-        }
-        _ => failure_text(
-            i18n::t(failed, cx),
-            &meeting_user_text_in(i18n::locale(cx), e),
-            "",
-        ),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum SavedEdit {
     Message(Key),
@@ -2066,6 +2027,12 @@ impl MeetingCause {
         let Some(action) = action else {
             return detail;
         };
+        if action == Key::MeetingFailureRename {
+            return rename_failure_in(locale, &detail);
+        }
+        if action == Key::MeetingFailureRefreshRetry {
+            return i18n::fmt_in(locale, action, &[("detail", &detail)]);
+        }
         let suffix = if action == Key::MeetingFailureDeleteCheck {
             i18n::t_in(locale, Key::MeetingFailureNothingDeleted)
         } else {
@@ -2077,7 +2044,20 @@ impl MeetingCause {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Notice {
-    Info(String),
+    Grouped(GroupingResult),
+    Rejected {
+        speaker: SpeakerId,
+        name: PersonLabel,
+    },
+    Unconfirmed {
+        speaker: SpeakerId,
+        name: Option<PersonLabel>,
+        next: Option<(Key, PersonLabel)>,
+    },
+    LiveApplied {
+        count: u64,
+        name: Option<PersonLabel>,
+    },
     Saved {
         edit: SavedEdit,
         refresh_failed: bool,
@@ -2096,8 +2076,7 @@ enum Notice {
         speaker: SpeakerId,
         dismissed: bool,
     },
-    Attention(String),
-    Error(String),
+    Attention(Key),
     Done(Key),
     Failure(Key),
     FailedWithCause(Option<Key>, MeetingCause),
@@ -2108,7 +2087,10 @@ impl Notice {
     fn succeeded(&self) -> bool {
         matches!(
             self,
-            Self::Info(_)
+            Self::Grouped(_)
+                | Self::Rejected { .. }
+                | Self::Unconfirmed { .. }
+                | Self::LiveApplied { .. }
                 | Self::Done(_)
                 | Self::Recording(
                     RecordingResult::StoppedKeeping(_)
@@ -2132,8 +2114,7 @@ impl Notice {
         match self {
             Self::Attention(_) => StatusKind::Attention,
             Self::Recording(result) => result.kind(),
-            Self::Error(_)
-            | Self::Failure(_)
+            Self::Failure(_)
             | Self::FailedWithCause(_, _)
             | Self::Saved {
                 refresh_failed: true,
@@ -2150,31 +2131,193 @@ impl Notice {
         }
     }
 
-    fn action_result<T>(result: Result<T>, success: &str, cx: &App) -> Self {
-        match result {
-            Ok(_) => Self::Info(success.to_owned()),
-            Err(error) => Self::published_action_warning(&error, cx).unwrap_or_else(|| {
-                Self::Error(failure_text(
-                    i18n::t(Key::MeetingFailureAction, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &error),
-                    "",
-                ))
-            }),
+    fn failed(key: Key, error: &Error) -> Self {
+        Self::FailedWithCause(Some(key), MeetingCause::from_core(error))
+    }
+
+    fn identity_failure(key: Key, error: &Error) -> Self {
+        match error.code() {
+            "speakers_regrouped" => Self::Failure(Key::MeetingFailureRegrouped),
+            "speakers_reanalysed" => Self::Failure(Key::MeetingFailureReanalyzed),
+            "library_busy" if key == Key::MeetingFailureGroup => {
+                Self::Failure(Key::MeetingFailureGroupingBusy)
+            }
+            _ => Self::failed(key, error),
         }
     }
 
-    fn published_action_warning(error: &Error, cx: &App) -> Option<Self> {
-        crate::views::actions::data::published_warning(error)
-            .map(|key| Self::Attention(crate::i18n::t(key, cx).to_owned()))
+    fn text_in(
+        &self,
+        locale: Locale,
+        title: Option<&str>,
+        speaker: Option<&(SpeakerId, Option<PersonLabel>)>,
+        refresh: Option<&MeetingCause>,
+    ) -> String {
+        let label = |id| match speaker {
+            Some((_, Some(name))) => name.text_in(locale).to_owned(),
+            Some((effective, None)) => voice_label_in(locale, *effective),
+            None => voice_label_in(locale, id),
+        };
+        match self {
+            Self::Done(key) | Self::Failure(key) | Self::Attention(key) => {
+                i18n::t_in(locale, *key).into()
+            }
+            Self::FailedWithCause(action, cause) => cause.message_in(locale, *action),
+            Self::Recording(result) => result.text_in(locale),
+            Self::Grouped(group) => group.text_in(locale),
+            Self::LiveApplied {
+                count,
+                name: Some(name),
+            } => i18n::fmt_plural_in(
+                locale,
+                i18n::PluralKey::MeetingLiveApplied,
+                *count,
+                &[("name", name.text_in(locale))],
+            ),
+            Self::LiveApplied { count, name: None } => {
+                i18n::plural_in(locale, i18n::PluralKey::MeetingLiveCorrected, *count)
+            }
+            Self::Rejected { speaker, name } => i18n::fmt_in(
+                locale,
+                Key::MeetingVoiceRejected,
+                &[
+                    ("voice", &voice_label_in(locale, *speaker)),
+                    ("name", name.text_in(locale)),
+                ],
+            ),
+            Self::Unconfirmed {
+                speaker,
+                name,
+                next,
+            } => {
+                let voice = voice_label_in(locale, *speaker);
+                let name = name
+                    .as_ref()
+                    .map_or(voice.as_str(), |name| name.text_in(locale));
+                if let Some((key, other)) = next {
+                    i18n::fmt_in(
+                        locale,
+                        *key,
+                        &[
+                            ("voice", &voice),
+                            ("name", name),
+                            ("other", other.text_in(locale)),
+                        ],
+                    )
+                } else {
+                    i18n::fmt_in(
+                        locale,
+                        Key::MeetingVoiceReturned,
+                        &[("voice", &voice), ("name", name)],
+                    )
+                }
+            }
+            Self::Saved {
+                edit,
+                refresh_failed,
+            } => {
+                let saved = match edit {
+                    SavedEdit::Message(key) => i18n::t_in(locale, *key).to_owned(),
+                    SavedEdit::Split {
+                        time,
+                        speaker,
+                        suffix,
+                    } => {
+                        let mut text = i18n::fmt_in(
+                            locale,
+                            Key::MeetingVoiceSplit,
+                            &[("time", time), ("voice", &label(*speaker))],
+                        );
+                        if let Some(key) = suffix {
+                            text.push(' ');
+                            text.push_str(i18n::t_in(locale, *key));
+                        }
+                        text
+                    }
+                };
+                if *refresh_failed && let Some(error) = refresh {
+                    i18n::fmt_in(
+                        locale,
+                        Key::MeetingFailureRefresh,
+                        &[
+                            ("saved", &saved),
+                            ("detail", &error.message_in(locale, None)),
+                        ],
+                    )
+                } else {
+                    saved
+                }
+            }
+            Self::LineNamed { name, .. } => i18n::fmt_in(
+                locale,
+                Key::MeetingEditLineNamed,
+                &[("name", name.text_in(locale))],
+            ),
+            Self::Identified { naming, .. } => {
+                let label = i18n::fmt_in(
+                    locale,
+                    Key::ReviewVoiceIn,
+                    &[
+                        ("name", &voice_label_in(locale, naming.speaker_id)),
+                        ("title", &shown_title_in(locale, title)),
+                    ],
+                );
+                naming.message_in(locale, &label)
+            }
+            Self::Dismissal { speaker, dismissed } => i18n::fmt_in(
+                locale,
+                if *dismissed {
+                    Key::ReviewWasDismissed
+                } else {
+                    Key::ReviewRestored
+                },
+                &[("label", &label(*speaker))],
+            ),
+        }
+    }
+
+    fn action_result<T>(result: Result<T>, success: Key) -> Self {
+        match result {
+            Ok(_) => Self::Done(success),
+            Err(error) => Self::published_action_warning(&error)
+                .unwrap_or_else(|| Self::failed(Key::MeetingFailureAction, &error)),
+        }
+    }
+    fn published_action_warning(error: &Error) -> Option<Self> {
+        crate::views::actions::data::published_warning(error).map(Self::Attention)
     }
 }
 
+/// A queued banner can outlive the meeting. Keep the original display
+/// operands, including literal names that happen to look like UI labels.
 #[derive(Clone)]
 pub(crate) struct MeetingWriteResult {
-    pub kind: StatusKind,
     pub title: Option<String>,
-    pub words: std::rc::Rc<dyn Fn(Locale) -> String>,
-    pub details: Option<String>,
+    notice: Notice,
+    voice: Option<(SpeakerId, Option<PersonLabel>)>,
+    refresh: Option<MeetingCause>,
+}
+
+impl MeetingWriteResult {
+    pub fn text_in(&self, locale: Locale) -> String {
+        self.notice.text_in(
+            locale,
+            self.title.as_deref(),
+            self.voice.as_ref(),
+            self.refresh.as_ref(),
+        )
+    }
+
+    pub fn kind(&self) -> StatusKind {
+        self.notice.kind()
+    }
+
+    pub fn details(&self) -> Option<&str> {
+        match &self.notice {
+            Notice::Recording(result) => result.details().map(|(details, _)| details),
+            _ => None,
+        }
+    }
 }
 
 impl gpui::EventEmitter<MeetingWriteResult> for MeetingView {}
@@ -2494,7 +2637,7 @@ pub struct MeetingView {
     transcript_text_edit: Option<saved_transcript::TranscriptTextEdit>,
     transcript_split_edit: Option<saved_transcript::TranscriptSplitEdit>,
     transcript_edit_generation: u64,
-    vector_refresh_failed: Option<Error>,
+    vector_refresh_failed: Option<MeetingCause>,
     vector_refresh_retrying: bool,
     /// `(segment_id, should_focus_row)`: maps the split result row for notice
     /// migration and (only when `should_focus_row` is true) keyboard focus.
@@ -4651,63 +4794,32 @@ impl MeetingView {
         )
     }
 
+    fn notice_voice(&self, notice: &Notice) -> Option<(SpeakerId, Option<PersonLabel>)> {
+        let speaker = match notice {
+            Notice::Dismissal { speaker, .. }
+            | Notice::Saved {
+                edit: SavedEdit::Split { speaker, .. },
+                ..
+            } => *speaker,
+            _ => return None,
+        };
+        let data = self.data.as_ref()?;
+        let id = ops::effective_speaker(&data.meeting, speaker);
+        let name = data
+            .meeting
+            .speaker(id)
+            .and_then(|row| row.named_person())
+            .and_then(|person| PersonLabel::from_lookup(&data.people, person));
+        Some((id, name))
+    }
+
     fn notice_text(&self, notice: &Notice, cx: &App) -> String {
-        match notice {
-            Notice::Info(words) | Notice::Error(words) | Notice::Attention(words) => words.clone(),
-            Notice::Failure(key) | Notice::Done(key) => i18n::t(*key, cx).into(),
-            Notice::FailedWithCause(action, cause) => cause.message_in(i18n::locale(cx), *action),
-            Notice::Recording(result) => result.text_in(i18n::locale(cx)),
-            Notice::Saved {
-                edit,
-                refresh_failed,
-            } => {
-                let saved = match edit {
-                    SavedEdit::Message(key) => i18n::t(*key, cx).to_owned(),
-                    SavedEdit::Split {
-                        time,
-                        speaker,
-                        suffix,
-                    } => {
-                        let voice = self.speaker_label(*speaker, cx);
-                        let mut message = i18n::fmt(
-                            Key::MeetingVoiceSplit,
-                            &[("time", time), ("voice", &voice)],
-                            cx,
-                        );
-                        if let Some(key) = suffix {
-                            message.push(' ');
-                            message.push_str(i18n::t(*key, cx));
-                        }
-                        message
-                    }
-                };
-                if *refresh_failed && let Some(error) = &self.vector_refresh_failed {
-                    let detail = meeting_user_text_in(i18n::locale(cx), error);
-                    i18n::fmt(
-                        Key::MeetingFailureRefresh,
-                        &[("saved", &saved), ("detail", &detail)],
-                        cx,
-                    )
-                } else {
-                    saved
-                }
-            }
-            Notice::LineNamed { name, .. } => i18n::fmt(
-                Key::MeetingEditLineNamed,
-                &[("name", name.text_in(i18n::locale(cx)))],
-                cx,
-            ),
-            Notice::Identified { naming, .. } => self.named_speaker_message(naming, cx),
-            Notice::Dismissal { speaker, dismissed } => i18n::fmt(
-                if *dismissed {
-                    Key::ReviewWasDismissed
-                } else {
-                    Key::ReviewRestored
-                },
-                &[("label", &self.speaker_label(*speaker, cx))],
-                cx,
-            ),
-        }
+        notice.text_in(
+            i18n::locale(cx),
+            self.saved_title(),
+            self.notice_voice(notice).as_ref(),
+            self.vector_refresh_failed.as_ref(),
+        )
     }
 
     /// Displays the status of a serialized write only at its own control.
@@ -4834,38 +4946,21 @@ impl MeetingView {
     }
 
     fn emit_write_result(&self, notice: &Notice, cx: &mut Context<Self>) {
-        // The shell can display a queued result after navigating away. Carry
-        // the original operands, without retaining the meeting view itself.
-        use std::rc::Rc;
-        let words: Rc<dyn Fn(Locale) -> String> = match notice {
-            Notice::Done(key) | Notice::Failure(key) => {
-                let key = *key;
-                Rc::new(move |locale| i18n::t_in(locale, key).into())
-            }
-            Notice::FailedWithCause(action, cause) => {
-                let action = *action;
-                let cause = cause.clone();
-                Rc::new(move |locale| cause.message_in(locale, action))
-            }
-            Notice::Recording(result) => {
-                let result = result.clone();
-                Rc::new(move |locale| result.text_in(locale))
-            }
-            _ => {
-                let snapshot = self.notice_text(notice, cx);
-                Rc::new(move |_| snapshot.clone())
-            }
-        };
         cx.emit(MeetingWriteResult {
-            kind: notice.kind(),
             title: self.saved_title().map(str::to_owned),
-            words,
-            details: match notice {
-                Notice::Recording(result) => {
-                    result.details().map(|(details, _)| details.to_owned())
+            voice: self.notice_voice(notice),
+            refresh: if matches!(
+                notice,
+                Notice::Saved {
+                    refresh_failed: true,
+                    ..
                 }
-                _ => None,
+            ) {
+                self.vector_refresh_failed.clone()
+            } else {
+                None
             },
+            notice: notice.clone(),
         });
     }
 
@@ -4959,7 +5054,11 @@ impl MeetingView {
                     view.speaker_focus_return = speaker_focus;
                 }
                 view.last_edit = Some(target.clone());
-                if let (EditTarget::LiveReview(decision), Notice::Info(_)) = (&target, &notice) {
+                if let (
+                    EditTarget::LiveReview(decision),
+                    Notice::Done(_) | Notice::LiveApplied { .. },
+                ) = (&target, &notice)
+                {
                     let next = view.data.as_ref().and_then(|data| {
                         let current = data
                             .live_review
@@ -4970,10 +5069,7 @@ impl MeetingView {
                     view.settled_live_focus = Some((*decision, next));
                 }
                 let action_changed = matches!(target, EditTarget::Action(_))
-                    && matches!(
-                        notice,
-                        Notice::Info(_) | Notice::Done(_) | Notice::Attention(_)
-                    );
+                    && matches!(notice, Notice::Done(_) | Notice::Attention(_));
                 if matches!(notice, Notice::Attention(_)) {
                     // The file changed without a fresh, checked history step.
                     view.undo_edits.retain(|step| step.target != target);
@@ -5109,19 +5205,6 @@ impl MeetingView {
         target.unwrap_or(fallback).focus(window, cx);
     }
 
-    fn named_speaker_message(&self, naming: &Naming, cx: &App) -> String {
-        let locale = i18n::locale(cx);
-        let label = i18n::fmt_in(
-            locale,
-            Key::ReviewVoiceIn,
-            &[
-                ("name", &voice_label_in(locale, naming.speaker_id)),
-                ("title", &self.window_title(cx)),
-            ],
-        );
-        naming.message_in(locale, &label)
-    }
-
     fn model_and_thresholds(&self, cx: &App) -> (String, Option<Thresholds>) {
         let config = self.state.read(cx).config();
         let model = config.profile.speaker_embedding.clone();
@@ -5185,12 +5268,8 @@ impl MeetingView {
                         step,
                     }
                 }
-                Err(e) if line_error => Notice::Error(attribution_refusal(
-                    i18n::locale(cx),
-                    e.code(),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                )),
-                Err(e) => Notice::Error(identity_failure(failed, &e, cx)),
+                Err(e) if line_error => attribution_refusal(MeetingCause::from_core(&e)),
+                Err(e) => Notice::identity_failure(failed, &e),
             },
         );
     }
@@ -5325,16 +5404,12 @@ impl MeetingView {
             move |view, result, _, cx| match result {
                 Ok(_) => {
                     view.state.update(cx, AppState::kick_jobs);
-                    Notice::Info(i18n::fmt(
-                        Key::MeetingVoiceRejected,
-                        &[
-                            ("voice", &voice_label_in(i18n::locale(cx), speaker_id)),
-                            ("name", name.text_in(i18n::locale(cx))),
-                        ],
-                        cx,
-                    ))
+                    Notice::Rejected {
+                        speaker: speaker_id,
+                        name,
+                    }
                 }
-                Err(e) => Notice::Error(identity_failure(Key::MeetingFailureReject, &e, cx)),
+                Err(e) => Notice::identity_failure(Key::MeetingFailureReject, &e),
             },
         );
     }
@@ -5351,7 +5426,7 @@ impl MeetingView {
         };
         let Some(name) = self.data.as_ref().and_then(|data| {
             let row = data.speakers.iter().find(|row| row.id == speaker_id)?;
-            (row.confirmed_person.as_ref() == Some(&person)).then(|| row.label_in(i18n::locale(cx)))
+            (row.confirmed_person.as_ref() == Some(&person)).then(|| row.name.clone())
         }) else {
             return;
         };
@@ -5386,35 +5461,22 @@ impl MeetingView {
                         s.recheck_requested(outcome.learning, cx);
                         s.refresh_review_count(cx);
                     });
-                    let voice = voice_label_in(i18n::locale(cx), outcome.speaker_id);
-                    let status = match (outcome.after.assignment, after_name) {
-                        (Assignment::Suggested, Some(other)) => i18n::fmt(
-                            Key::MeetingVoiceSuggested,
-                            &[
-                                ("voice", &voice),
-                                ("name", &name),
-                                ("other", other.text_in(i18n::locale(cx))),
-                            ],
-                            cx,
-                        ),
-                        (Assignment::Auto, Some(other)) => i18n::fmt(
-                            Key::MeetingVoiceAutomatic,
-                            &[
-                                ("voice", &voice),
-                                ("name", &name),
-                                ("other", other.text_in(i18n::locale(cx))),
-                            ],
-                            cx,
-                        ),
-                        _ => i18n::fmt(
-                            Key::MeetingVoiceReturned,
-                            &[("voice", &voice), ("name", &name)],
-                            cx,
-                        ),
+                    let next = match (outcome.after.assignment, after_name) {
+                        (Assignment::Suggested, Some(other)) => {
+                            Some((Key::MeetingVoiceSuggested, other))
+                        }
+                        (Assignment::Auto, Some(other)) => {
+                            Some((Key::MeetingVoiceAutomatic, other))
+                        }
+                        _ => None,
                     };
-                    Notice::Info(status)
+                    Notice::Unconfirmed {
+                        speaker: outcome.speaker_id,
+                        name,
+                        next,
+                    }
                 }
-                Err(e) => Notice::Error(identity_failure(Key::MeetingFailureUnconfirm, &e, cx)),
+                Err(e) => Notice::identity_failure(Key::MeetingFailureUnconfirm, &e),
             },
         );
     }
@@ -5545,7 +5607,7 @@ impl MeetingView {
                         dismissed: outcome.dismissed,
                     }
                 }
-                Err(e) => Notice::Error(identity_failure(failed, &e, cx)),
+                Err(e) => Notice::identity_failure(failed, &e),
             },
         );
     }
@@ -5632,38 +5694,46 @@ impl MeetingView {
                                     &model,
                                     thresholds.as_ref(),
                                 )?;
-                                (json!(&outcome), outcome.changed)
+                                (
+                                    GroupingResult::Merged {
+                                        kept: outcome.group.kept,
+                                        members: outcome.group.members,
+                                        swapped: outcome.kept_swapped,
+                                    },
+                                    outcome.changed,
+                                )
                             }
-                            GroupingChange::Unmerge { group } => (
-                                json!(ops::ungroup_speakers(tx, index, &id, group, &fence)?),
-                                true,
-                            ),
-                            GroupingChange::NotSame { a, b } => (
-                                json!(ops::mark_not_same(tx, index, &id, *a, *b, &fence)?),
-                                false,
-                            ),
+                            GroupingChange::Unmerge { group } => {
+                                let saved =
+                                    ops::ungroup_speakers(tx, index, &id, group, &fence)?.group;
+                                (
+                                    GroupingResult::Unmerged(
+                                        std::iter::once(saved.kept).chain(saved.members).collect(),
+                                    ),
+                                    true,
+                                )
+                            }
+                            GroupingChange::NotSame { a, b } => {
+                                let saved = ops::mark_not_same(tx, index, &id, *a, *b, &fence)?;
+                                (GroupingResult::Distinct(saved.pair), false)
+                            }
                         };
                         if refresh {
                             broscribe_core::queue::request_vectors(tx, &id, None)?;
                         }
-                        Ok((change, value, refresh))
+                        Ok((value, refresh))
                     })
                 })
             },
             move |view, result, _, cx| match result {
-                Ok(((change, value, refresh), edit)) => {
-                    let text = grouping_report(i18n::locale(cx), &change, &value);
+                Ok(((value, refresh), edit)) => {
                     view.remember_identity(history_target, kind, edit);
                     if refresh {
                         view.state.update(cx, |state, cx| state.kick_jobs(cx));
                     }
-                    Notice::Info(text)
+                    Notice::Grouped(value)
                 }
-                Err(e) => Notice::Error(grouping_refusal(
-                    i18n::locale(cx),
-                    e.code(),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                )),
+                Err(e) => Notice::identity_failure(Key::MeetingFailureGroup, &e),
             },
         );
     }
@@ -5740,13 +5810,9 @@ impl MeetingView {
                             view.add_tag_focus.focus(window, cx);
                         }
                     }
-                    Notice::Info(i18n::t(done, cx).to_owned())
+                    Notice::Done(done)
                 }
-                Err(e) => Notice::Error(failure_text(
-                    i18n::t(failed, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                    "",
-                )),
+                Err(e) => Notice::failed(failed, &e),
             },
         );
     }
@@ -5786,15 +5852,14 @@ impl MeetingView {
                     },
                 )
             },
-            move |_, result, _, cx| {
+            move |_, result, _, _| {
                 Notice::action_result(
                     result,
                     match status {
-                        ActionStatus::Done => i18n::t(Key::MeetingEditActionDone, cx),
-                        ActionStatus::Dropped => i18n::t(Key::MeetingEditActionDropped, cx),
-                        ActionStatus::Open => i18n::t(Key::MeetingEditActionOpen, cx),
+                        ActionStatus::Done => Key::MeetingEditActionDone,
+                        ActionStatus::Dropped => Key::MeetingEditActionDropped,
+                        ActionStatus::Open => Key::MeetingEditActionOpen,
                     },
-                    cx,
                 )
             },
         );
@@ -5991,7 +6056,7 @@ impl MeetingView {
             cx,
             move |lib, scope| scope.record(lib, &id, || Ok(rename_meeting(&cli, &id, &title))),
             move |view, result, window, cx| match result {
-                Ok(Ok(text)) => {
+                Ok(Ok(key)) => {
                     if view.rename.as_ref().is_some_and(|(current, _)| {
                         Some(current.entity_id()) == input
                             && current.read(cx).value().trim() == sent
@@ -5999,16 +6064,13 @@ impl MeetingView {
                         let restore = view.rename_form_focus.contains_focused(window, cx);
                         view.finish_rename(restore, window, cx);
                     }
-                    Notice::Info(text)
+                    Notice::Done(key)
                 }
-                Ok(Err(e)) => Notice::Error(rename_failure_in(
-                    i18n::locale(cx),
-                    &e.user_text_in(i18n::locale(cx)),
-                )),
-                Err(e) => Notice::Error(rename_failure_in(
-                    i18n::locale(cx),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                )),
+                Ok(Err(e)) => Notice::FailedWithCause(
+                    Some(Key::MeetingFailureRename),
+                    MeetingCause::Command(e),
+                ),
+                Err(e) => Notice::failed(Key::MeetingFailureRename, &e),
             },
         );
     }
@@ -6302,10 +6364,12 @@ impl MeetingView {
     }
 
     #[cfg(test)]
-    fn line_error(&self) -> Option<(Vec<u32>, String)> {
+    fn line_error(&self, cx: &App) -> Option<(Vec<u32>, String)> {
         let target = self.last_edit.as_ref()?;
         match (target, self.edit_status.get(target)?) {
-            (EditTarget::Line(ids), Notice::Error(text)) => Some((ids.clone(), text.clone())),
+            (EditTarget::Line(ids), notice) if notice.kind() == StatusKind::Failed => {
+                Some((ids.clone(), self.notice_text(notice, cx)))
+            }
             _ => None,
         }
     }
@@ -6482,28 +6546,13 @@ impl MeetingView {
                     &fence,
                 ))
             },
-            move |_, result, _, cx| match result {
-                Ok(Ok(Some(name))) => Notice::Info(i18n::fmt_plural(
-                    i18n::PluralKey::MeetingLiveApplied,
-                    count as u64,
-                    &[("name", name.text_in(i18n::locale(cx)))],
-                    cx,
-                )),
-                Ok(Ok(None)) => Notice::Info(i18n::plural(
-                    i18n::PluralKey::MeetingLiveCorrected,
-                    count as u64,
-                    cx,
-                )),
-                Ok(Err(e)) => Notice::Error(attribution_refusal(
-                    i18n::locale(cx),
-                    &e.code,
-                    &e.user_text_in(i18n::locale(cx)),
-                )),
-                Err(e) => Notice::Error(attribution_refusal(
-                    i18n::locale(cx),
-                    e.code(),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                )),
+            move |_, result, _, _| match result {
+                Ok(Ok(name)) => Notice::LiveApplied {
+                    count: count as u64,
+                    name,
+                },
+                Ok(Err(e)) => attribution_refusal(MeetingCause::Command(e)),
+                Err(e) => attribution_refusal(MeetingCause::from_core(&e)),
             },
         );
     }
@@ -6530,19 +6579,11 @@ impl MeetingView {
                     ops::dismiss_live_review(tx, index, &id, decision, &key)
                 })
             },
-            |_, result, _, cx| match result {
-                Ok(outcome) if !outcome.changed => {
-                    Notice::Info(i18n::t(Key::MeetingLiveSettled, cx).to_owned())
-                }
-                Ok(_) => Notice::Info(i18n::t(Key::MeetingLiveLeft, cx).to_owned()),
-                Err(e) if e.code() == ops::STALE_REVIEW => {
-                    Notice::Error(i18n::t(Key::MeetingVoiceStale, cx).to_owned())
-                }
-                Err(e) => Notice::Error(attribution_refusal(
-                    i18n::locale(cx),
-                    e.code(),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                )),
+            |_, result, _, _| match result {
+                Ok(outcome) if !outcome.changed => Notice::Done(Key::MeetingLiveSettled),
+                Ok(_) => Notice::Done(Key::MeetingLiveLeft),
+                Err(e) if e.code() == ops::STALE_REVIEW => Notice::Failure(Key::MeetingVoiceStale),
+                Err(e) => attribution_refusal(MeetingCause::from_core(&e)),
             },
         );
     }
@@ -6615,19 +6656,11 @@ impl MeetingView {
                     }
                     match name {
                         Some(name) => Notice::LineNamed { name, step: None },
-                        None => Notice::Info(i18n::t(Key::MeetingEditLineRestored, cx).to_owned()),
+                        None => Notice::Done(Key::MeetingEditLineRestored),
                     }
                 }
-                Ok(Err(e)) => Notice::Error(attribution_refusal(
-                    i18n::locale(cx),
-                    &e.code,
-                    &e.user_text_in(i18n::locale(cx)),
-                )),
-                Err(e) => Notice::Error(attribution_refusal(
-                    i18n::locale(cx),
-                    e.code(),
-                    &meeting_user_text_in(i18n::locale(cx), &e),
-                )),
+                Ok(Err(e)) => attribution_refusal(MeetingCause::Command(e)),
+                Err(e) => attribution_refusal(MeetingCause::from_core(&e)),
             },
         );
     }
@@ -6775,13 +6808,9 @@ impl MeetingView {
                     } else {
                         this.detail_focus.focus(window, cx);
                     }
-                    Notice::Info(i18n::t(Key::MeetingEditChecked, cx).into())
+                    Notice::Done(Key::MeetingEditChecked)
                 }
-                Err(error) => Notice::Error(failure_text(
-                    i18n::t(Key::MeetingFailureCheckNote, cx),
-                    &meeting_user_text_in(i18n::locale(cx), &error),
-                    "",
-                )),
+                Err(error) => Notice::failed(Key::MeetingFailureCheckNote, &error),
             },
         );
     }
@@ -7663,7 +7692,7 @@ mod tests {
         assert_eq!(fixtures::people_count(&lib), before);
         window
             .update(cx, |view, _, _| {
-                assert!(matches!(view.last_notice(), Some(Notice::Error(_))));
+                assert_eq!(view.last_notice().unwrap().kind(), StatusKind::Failed);
                 assert!(view.picker().is_some());
             })
             .unwrap();
@@ -7704,7 +7733,7 @@ mod tests {
         assert_eq!(fixtures::people_count(&lib), before);
         window
             .update(cx, |view, _, _| {
-                assert!(matches!(view.last_notice(), Some(Notice::Error(_))));
+                assert_eq!(view.last_notice().unwrap().kind(), StatusKind::Failed);
             })
             .unwrap();
     }
@@ -8592,9 +8621,9 @@ mod tests {
             prints_before
         );
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
                 assert!(view.picker().is_none());
-                assert!(view.line_error().is_none());
+                assert!(view.line_error(cx).is_none());
                 assert_eq!(
                     view.last_notice(),
                     Some(&Notice::LineNamed {
@@ -8680,11 +8709,11 @@ mod tests {
             [attribute_call(&lib, &before, None, &[2])]
         );
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
                 let line = &view.data().unwrap().lines[1];
                 assert!(line.line_person.is_none());
                 assert_eq!(line.label, "Voice 2");
-                assert!(view.line_error().is_none());
+                assert!(view.line_error(cx).is_none());
             })
             .unwrap();
         draw(&window, cx);
@@ -8692,6 +8721,17 @@ mod tests {
 
     #[gpui::test]
     fn line_refusals_show_under_the_line(cx: &mut TestAppContext) {
+        // A refusal with no usable detail must still say what failed.
+        let empty = attribution_refusal(MeetingCause::Command(CliError::answered(
+            "invalid_input",
+            " ",
+        )));
+        for locale in Locale::ALL {
+            assert_eq!(
+                empty.text_in(locale, None, None, None),
+                i18n::t_in(locale, Key::MeetingFailureNameLine)
+            );
+        }
         let (window, _app, lib, s, dir) = open_edited(cx, merged);
         // Stale: the transcript changed after the picker opened.
         let picker = start_line(&window, cx, 0);
@@ -8710,8 +8750,8 @@ mod tests {
                 .is_empty()
         );
         window
-            .update(cx, |view, _, _| {
-                let (ids, text) = view.line_error().unwrap();
+            .update(cx, |view, _, cx| {
+                let (ids, text) = view.line_error(cx).unwrap();
                 assert_eq!(ids, [1, 4]);
                 assert_eq!(text, "The transcript changed; reload.");
                 assert!(view.picker().is_some());
@@ -8730,8 +8770,8 @@ mod tests {
         click(&window, cx, &picker, "ana@example", &s.ana);
         assert_eq!(calls(dir.path()).len(), 2);
         window
-            .update(cx, |view, _, _| {
-                let (ids, text) = view.line_error().unwrap();
+            .update(cx, |view, _, cx| {
+                let (ids, text) = view.line_error(cx).unwrap();
                 assert_eq!(ids, [2]);
                 assert!(text.contains("busy"), "{text}");
                 // The picker stays open to try again.
@@ -8751,8 +8791,8 @@ mod tests {
             this_line(&window, cx);
             click(&window, cx, &picker, "ana@example", &s.ana);
             window
-                .update(cx, |view, _, _| {
-                    let (_, text) = view.line_error().unwrap();
+                .update(cx, |view, _, cx| {
+                    let (_, text) = view.line_error(cx).unwrap();
                     assert_eq!(
                         text,
                         failure_text(
@@ -9402,7 +9442,7 @@ mod tests {
         assert!(!flag(1));
         assert_eq!(
             notice(&window, cx),
-            Notice::Error(regrouped_refusal(Locale::EnUs, "speakers_reanalysed").into())
+            Notice::Failure(Key::MeetingFailureReanalyzed)
         );
     }
 
@@ -9774,52 +9814,50 @@ mod tests {
 
     #[test]
     fn grouping_changes_report_the_saved_result() {
-        let merge = GroupingChange::Merge {
-            kept: sid(2),
-            members: vec![sid(9)],
+        let swapped = GroupingResult::Merged {
+            kept: sid(9),
+            members: vec![sid(2)],
+            swapped: true,
         };
-        let unmerge = GroupingChange::Unmerge { group: "G2".into() };
-        let not_same = GroupingChange::NotSame {
-            a: sid(2),
-            b: sid(9),
-        };
-        let swapped = json!({ "group": { "kept": "S9", "members": ["S2"] }, "kept_swapped": true });
         assert_eq!(
-            grouping_report(Locale::EnUs, &merge, &swapped),
+            swapped.text_in(Locale::EnUs),
             "Merged Voice 2 into Voice 9. Voice 9 is kept: it is the confirmed speaker, \
              or the one who talks most."
         );
-        let removed = json!({ "group": { "kept": "S2", "members": ["S9"] } });
+        let removed = GroupingResult::Unmerged(vec![sid(2), sid(9)]);
         assert_eq!(
-            grouping_report(Locale::EnUs, &unmerge, &removed),
+            removed.text_in(Locale::EnUs),
             "Voice 2, Voice 9 show separately again; they won't be merged automatically \
              again."
         );
         assert_eq!(
-            grouping_report(Locale::EnUs, &not_same, &json!({ "pair": ["S2", "S9"] })),
+            GroupingResult::Distinct([sid(2), sid(9)]).text_in(Locale::EnUs),
             "Voice 2 and Voice 9 won't be merged automatically or suggested as one speaker \
              again."
         );
-        assert_eq!(
-            grouping_refusal(
-                Locale::EnUs,
+        for (code, reason, expected) in [
+            (
                 "speakers_regrouped",
-                "the speakers of m were regrouped"
+                "the speakers of m were regrouped",
+                "The speakers were regrouped; review again.",
             ),
-            "The speakers were regrouped; review again."
-        );
-        assert_eq!(
-            grouping_refusal(
-                Locale::EnUs,
+            (
                 "invalid_input",
-                &CliError::new(
-                    "invalid_input",
-                    "invalid input: S2 and S9 are on different tracks."
-                )
-                .user_text()
+                "S2 and S9 are on different tracks.",
+                "Couldn't change the speakers. S2 and S9 are on different tracks.",
             ),
-            "Couldn't change the speakers. S2 and S9 are on different tracks."
-        );
+        ] {
+            let error = if code == "invalid_input" {
+                Error::InvalidInput(reason.into())
+            } else {
+                Error::Service {
+                    code,
+                    message: reason.into(),
+                }
+            };
+            let notice = Notice::identity_failure(Key::MeetingFailureGroup, &error);
+            assert_eq!(notice.text_in(Locale::EnUs, None, None, None), expected);
+        }
     }
 
     pub(super) fn speakers_tab(window: &WindowHandle<MeetingView>, cx: &mut TestAppContext) {
@@ -9890,7 +9928,11 @@ mod tests {
         );
         assert_eq!(
             notice(&window, cx),
-            Notice::Info("Merged Voice 3 into Voice 1.".into())
+            Notice::Grouped(GroupingResult::Merged {
+                kept: sid(1),
+                members: vec![sid(3)],
+                swapped: false
+            })
         );
         let grouped = lib.load_meeting(&s.meeting).unwrap();
         assert_ne!(SpeakerFence::of(&grouped), fence);
@@ -9949,9 +9991,9 @@ mod tests {
         assert_eq!(confirm_jobs(&lib), 0);
         assert!(calls(dir.path()).is_empty());
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
                 assert_eq!(
-                    view.line_error(),
+                    view.line_error(cx),
                     Some((
                         vec![3],
                         "The speakers were regrouped; review again.".to_owned()
@@ -10004,9 +10046,9 @@ mod tests {
                 .is_empty()
         );
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
                 assert_eq!(
-                    view.line_error(),
+                    view.line_error(cx),
                     Some((
                         vec![3],
                         "The speakers were regrouped; review again.".to_owned()
@@ -10372,14 +10414,24 @@ mod tests {
             log(dir.path(), "stdin.log").trim(),
             "Synthetic private title"
         );
-        window
-            .update(cx, |view, _, _| {
-                assert!(view.rename.is_some(), "a refusal keeps the draft");
-                assert!(matches!(view.last_notice(), Some(Notice::Error(t))
-                        if t.starts_with("Couldn't rename the meeting. ")
-                            && t.ends_with("Your title is still in the field.")));
-            })
-            .unwrap();
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            window
+                .update(cx, |view, _, cx| {
+                    i18n::apply_locale(locale, cx);
+                    assert!(view.rename.is_some(), "a refusal keeps the draft");
+                    assert_eq!(
+                        view.rename_draft(cx).as_deref(),
+                        Some("Synthetic private title")
+                    );
+                    let notice = view.last_notice().unwrap();
+                    assert_eq!(notice.kind(), StatusKind::Failed);
+                    let text = view.notice_text(notice, cx);
+                    assert!(text.starts_with(i18n::t_in(locale, Key::MeetingFailureRename)));
+                    assert!(text.ends_with(i18n::t_in(locale, Key::MeetingFailureTitleKept)));
+                    assert!(!text.contains("synthetic"));
+                })
+                .unwrap();
+        }
 
         reply(
             dir.path(),
@@ -10389,14 +10441,18 @@ mod tests {
             .update(cx, |view, window, cx| view.submit_rename(window, cx))
             .unwrap();
         cx.run_until_parked();
-        window
-            .update(cx, |view, _, _| {
-                assert!(view.rename.is_none());
-                assert!(
-                    matches!(view.last_notice(), Some(Notice::Info(t)) if t.contains("The recording shows it too"))
-                );
-            })
-            .unwrap();
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            window
+                .update(cx, |view, _, cx| {
+                    i18n::apply_locale(locale, cx);
+                    assert!(view.rename.is_none());
+                    assert_eq!(
+                        view.notice_text(view.last_notice().unwrap(), cx),
+                        i18n::t_in(locale, Key::MeetingEditTitleRecording)
+                    );
+                })
+                .unwrap();
+        }
         // An unchanged or empty title is not sent.
         type_title(&window, cx, "   ");
         window
@@ -10638,9 +10694,10 @@ mod tests {
             [attribute_call(&lib, &m, Some(s.ana.as_str()), &[1])]
         );
         window
-            .update(cx, |view, _, _| match view.last_notice() {
-                Some(Notice::Info(text)) => assert!(text.contains("now name"), "{text}"),
-                other => panic!("expected the correction's notice, got {other:?}"),
+            .update(cx, |view, _, cx| {
+                let notice = view.last_notice().unwrap();
+                assert_eq!(notice.kind(), StatusKind::Done);
+                assert!(view.notice_text(notice, cx).contains("now name"));
             })
             .unwrap();
         // The synthetic CLI wrote nothing, so the decision still waits.
@@ -10656,12 +10713,10 @@ mod tests {
         window
             .update(cx, |view, _, _| {
                 assert!(view.data().unwrap().live_review.is_empty(), "settled");
-                match view.last_notice() {
-                    Some(Notice::Info(text)) => {
-                        assert!(text.starts_with("Left as transcribed"), "{text}")
-                    }
-                    other => panic!("expected the settled notice, got {other:?}"),
-                }
+                assert_eq!(
+                    view.last_notice(),
+                    Some(&Notice::Done(Key::MeetingLiveLeft))
+                );
             })
             .unwrap();
         let after = lib.load_meeting(&s.meeting).unwrap();
@@ -11231,7 +11286,8 @@ mod tests {
         view.read_with(visual, |view, _| {
             assert!(matches!(
                 view.edit_status.get(&EditTarget::Speaker(sid(1))),
-                Some(Notice::Error(message)) if message.contains("speaker or suggestion changed")
+                Some(notice) if notice.kind() == StatusKind::Failed
+                    && notice.text_in(Locale::EnUs, None, None, None).contains("speaker or suggestion changed")
             ));
         });
     }
@@ -11690,7 +11746,8 @@ mod tests {
         view.update_in(visual, |view, window, cx| {
             assert!(matches!(
                 view.edit_status.get(&EditTarget::Speaker(sid(1))),
-                Some(Notice::Error(message)) if message.contains("speaker or suggestion changed")
+                Some(notice) if notice.kind() == StatusKind::Failed
+                    && notice.text_in(Locale::EnUs, None, None, None).contains("speaker or suggestion changed")
             ));
             view.reload(window, cx);
         });
@@ -12146,6 +12203,12 @@ mod tests {
         visual
             .update(crate::ui::a11y_tree::draw_and_read)
             .find("transcript-back-current");
+        let back = meeting_control_bounds(&mut visual, "transcript-back-current");
+        assert!(
+            back.top() >= list.viewport_bounds().bottom(),
+            "{back:?}, {:?}",
+            list.viewport_bounds()
+        );
         click_meeting_control(&mut visual, "transcript-back-current");
         handle
             .update(&mut visual, |view, window, cx| {
@@ -12854,12 +12917,14 @@ mod tests {
             reference_audio(&path, meeting, fixture);
         });
         use broscribe_core::config::ReadingSize;
-        let (_, window) = meeting_test_shell(cx, app.clone(), gpui::size(px(1120.), px(720.)));
+        let (shell, window) = meeting_test_shell(cx, app.clone(), gpui::size(px(1120.), px(720.)));
+        let view = shell.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
         let mut visual = gpui::VisualTestContext::from_window(window, cx);
         for (size, width, height) in [
             (ReadingSize::Standard, 1440_u32, 900_u32),
             (ReadingSize::Largest, 1440, 900),
             (ReadingSize::Largest, 1120, 720),
+            (ReadingSize::Largest, 880, 720),
         ] {
             app.update(&mut visual, |state, cx| {
                 let mut config = state.config().clone();
@@ -12867,27 +12932,44 @@ mod tests {
                 state.set_config(config, cx);
             });
             visual.simulate_resize(gpui::size(width.into(), height.into()));
-            visual.run_until_parked();
-            kit::dialog_gate::draw(&mut visual);
-            let clock = visual.debug_bounds("playback-position").unwrap();
-            visual.update(|window, _| {
-                assert_eq!(window.rem_size(), gpui::Pixels::from(16_u32) * size.scale());
-                let nodes = gpui::base::test_support::snapshots(window);
-                let bounds = |label| {
-                    nodes
-                        .iter()
-                        .find(|node| node.label() == Some(label))
-                        .unwrap_or_else(|| panic!("{label} was not laid out"))
-                        .bounds()
-                };
-                let speed = bounds("Playback speed");
-                let slider = bounds("Playback position");
-                let play = bounds("Play");
-                assert!(play.right() <= slider.left(), "{play:?}, {slider:?}");
-                assert!(slider.right() <= clock.left(), "{slider:?}, {clock:?}");
-                assert!(clock.right() <= speed.left(), "{clock:?}, {speed:?}");
-                assert!(speed.top() <= slider.center().y && slider.center().y <= speed.bottom());
-            });
+            for locale in Locale::ALL {
+                for (playing, action) in [
+                    (false, Key::MenuMeetingPlay),
+                    (true, Key::MeetingPlaybackPause),
+                ] {
+                    view.update(&mut visual, |view, cx| {
+                        view.playback.playing = playing;
+                        cx.notify();
+                    });
+                    visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                    visual.run_until_parked();
+                    kit::dialog_gate::draw(&mut visual);
+                    let clock = visual.debug_bounds("playback-position").unwrap();
+                    visual.update(|window, _| {
+                        assert_eq!(window.rem_size(), gpui::Pixels::from(16_u32) * size.scale());
+                        let nodes = gpui::base::test_support::snapshots(window);
+                        let bounds = |label| {
+                            nodes
+                                .iter()
+                                .find(|node| node.label() == Some(label))
+                                .unwrap_or_else(|| panic!("{label} was not laid out"))
+                                .bounds()
+                        };
+                        let speed = bounds(i18n::t_in(locale, Key::MeetingPlaybackSpeed));
+                        let slider = bounds(i18n::t_in(locale, Key::MeetingPlaybackPosition));
+                        let play = bounds(i18n::t_in(locale, action));
+                        assert!(play.right() <= slider.left(), "{play:?}, {slider:?}");
+                        assert!(slider.right() <= clock.left(), "{slider:?}, {clock:?}");
+                        assert!(
+                            clock.right() <= speed.left(),
+                            "{locale:?} {playing} {width} {clock:?}, {speed:?}"
+                        );
+                        assert!(
+                            speed.top() <= slider.center().y && slider.center().y <= speed.bottom()
+                        );
+                    });
+                }
+            }
         }
     }
 
@@ -12996,6 +13078,21 @@ mod tests {
         assert!(tree.all("playback-back").is_empty() && tree.all("playback-forward").is_empty());
         let more = tree.assert_button_label("participants-more", "+5 more");
         assert_eq!(more.description, "Show 5 more participants");
+        // The French retention explanation is wider than the narrow header
+        // at Largest and must wrap inside it.
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        visual.run_until_parked();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let header = visual.debug_bounds("meeting-header").unwrap();
+        let retention = visual
+            .debug_bounds("meeting-recording-retention-label")
+            .unwrap();
+        let padding = visual.update(|window, _| kit::SPACE_4.to_pixels(window.rem_size()));
+        assert!(
+            retention.right() <= header.right() - padding,
+            "{retention:?}, {header:?}"
+        );
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
         app.update(&mut visual, |app, cx| {
             reading_size(app, ReadingSize::Standard, cx)
         });
@@ -13335,6 +13432,21 @@ mod tests {
             report(&mut visual, "meeting-processing").1,
             "Transcribing · 42%"
         );
+        let commands = calls(dir.path()).len();
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let percent = crate::ui::format::percent_in(locale, 42);
+            assert_eq!(
+                report(&mut visual, "meeting-processing").1,
+                i18n::fmt_in(
+                    locale,
+                    Key::RecordSavingTranscribingPercent,
+                    &[("percent", &percent)]
+                )
+            );
+        }
+        assert_eq!(calls(dir.path()).len(), commands);
         for (status, expected) in [
             (ProcessingStatus::Analyzed, "Identifying speakers…"),
             (
@@ -14103,7 +14215,7 @@ mod lane_tests {
                 assert!(view.tag_input.read(cx).focus_handle(cx).is_focused(window));
                 assert_eq!(
                     view.edit_status.get(&EditTarget::Tags),
-                    Some(&Notice::Info("Tags saved.".into()))
+                    Some(&Notice::Done(Key::MeetingEditTagsSaved))
                 );
                 view.set_tab(MeetingTab::Overview, cx);
             })
@@ -14122,7 +14234,7 @@ mod lane_tests {
             .update(&mut visual, |view, _, _| {
                 assert_eq!(
                     view.edit_status.get(&EditTarget::Action("a1".into())),
-                    Some(&Notice::Info("Marked done.".into()))
+                    Some(&Notice::Done(Key::MeetingEditActionDone))
                 );
                 assert!(view.edit_status.contains_key(&EditTarget::Tags));
             })
@@ -14165,10 +14277,19 @@ mod lane_tests {
             .update(&mut visual, |view, window, cx| view.submit_tag(window, cx))
             .unwrap();
         visual.run_until_parked();
-        window.update(&mut visual, |view, _, cx| {
-            assert_eq!(view.tag_input.read(cx).value().as_str(), "text typed while saving");
-            assert!(matches!(view.edit_status.get(&EditTarget::Tags), Some(Notice::Error(text)) if text.starts_with("Couldn't add the tag.")));
-        }).unwrap();
+        window
+            .update(&mut visual, |view, _, cx| {
+                assert_eq!(
+                    view.tag_input.read(cx).value().as_str(),
+                    "text typed while saving"
+                );
+                assert!(matches!(
+                    view.edit_status.get(&EditTarget::Tags),
+                    Some(notice) if notice.kind() == StatusKind::Failed
+                        && view.notice_text(notice, cx).starts_with("Couldn't add the tag.")
+                ));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -14277,7 +14398,7 @@ mod lane_tests {
                     },
                     |_, result, _, _| {
                         result.unwrap();
-                        Notice::Info("Tags saved.".into())
+                        Notice::Done(Key::MeetingEditTagsSaved)
                     },
                 );
             })

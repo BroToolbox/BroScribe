@@ -365,9 +365,11 @@ impl MeetingView {
                                 state.kick_jobs(cx);
                                 state.refresh_recheck(cx);
                             });
-                            Notice::Info(i18n::t(Key::ReviewUndidLive, cx).into())
+                            Notice::Done(Key::ReviewUndidLive)
                         }
-                        Err(error) => Notice::Error(meeting_user_text_in(i18n::locale(cx), &error)),
+                        Err(error) => {
+                            Notice::FailedWithCause(None, MeetingCause::from_core(&error))
+                        }
                     },
                 );
                 return;
@@ -414,7 +416,7 @@ impl MeetingView {
                 let (mut step, result) = match result {
                     Ok(result) => result,
                     Err(error) => {
-                        return Notice::Error(meeting_user_text_in(i18n::locale(cx), &error));
+                        return Notice::FailedWithCause(None, MeetingCause::from_core(&error));
                     }
                 };
                 from.pop();
@@ -462,7 +464,7 @@ impl MeetingView {
                         replay_stale(redo)
                     }
                     Err(error) => {
-                        if let Some(notice) = Notice::published_action_warning(&error, cx) {
+                        if let Some(notice) = Notice::published_action_warning(&error) {
                             return notice;
                         }
                         from.push(step);
