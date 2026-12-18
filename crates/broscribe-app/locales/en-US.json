@@ -2230,6 +2230,7 @@
   "meeting.failure.restore_text": "Couldn't restore the original text.",
   "meeting.failure.retention": "Couldn't check recording retention. Try again.",
   "meeting.failure.save_text": "Couldn't save the transcript edit.",
+  "meeting.failure.transcript_changed": "The transcript changed; reload.",
   "meeting.failure.search": "Couldn't check the Search destination. Try again.",
   "meeting.failure.split": "Couldn't split the line.",
   "meeting.failure.title_kept": "Your title is still in the field.",

@@ -96,7 +96,8 @@ impl PickerPerson {
             .filter(|k| !k.is_empty())
             .collect();
         if summary.is_self {
-            exact.push("me".to_owned());
+            // Keep the English self alias searchable in every language.
+            exact.push(folded_name(i18n::t_in(Locale::EnUs, Key::PeopleListMe)));
         }
         let mut keys = exact.clone();
         keys.extend(
@@ -172,7 +173,7 @@ pub(super) fn display_name(name: &str, is_self: bool, id: &PersonId) -> String {
     let name = name.trim();
     match (name.is_empty(), is_self) {
         (false, _) => name.to_owned(),
-        (true, true) => "Me".to_owned(),
+        (true, true) => i18n::t_in(Locale::EnUs, Key::PeopleListMe).to_owned(),
         (true, false) => id.to_string(),
     }
 }
@@ -1470,10 +1471,18 @@ impl Render for PersonPicker {
                     .role(Role::ListBoxOption)
                     .aria_label(label.clone())
                     .aria_selected(highlighted)
-                    .h(rems(2.75))
+                    .min_h(rems(2.75))
+                    .flex_none()
                     .items_center()
                     .child(crate::ui::icons::icon(crate::ui::icons::ADD))
-                    .child(div().truncate().child(label))
+                    .child(
+                        div()
+                            .debug_selector(|| "person-picker-add-label".into())
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(label),
+                    )
                     .tooltip(kit::title_tooltip(i18n::t(Key::ReviewPickerCreate, cx)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.typed() == TypedName::Offer(text.clone()) {

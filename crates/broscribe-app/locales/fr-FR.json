@@ -2176,6 +2176,7 @@
   "meeting.failure.restore_text": "Impossible de rétablir le texte d’origine.",
   "meeting.failure.retention": "Impossible de vérifier la conservation de l’enregistrement. Réessayez.",
   "meeting.failure.save_text": "Impossible d’enregistrer la modification de la transcription.",
+  "meeting.failure.transcript_changed": "La transcription a changé. Rechargez la réunion.",
   "meeting.failure.search": "Impossible de vérifier la destination de recherche. Réessayez.",
   "meeting.failure.split": "Impossible de scinder la ligne.",
   "meeting.failure.title_kept": "Votre titre est toujours dans le champ.",

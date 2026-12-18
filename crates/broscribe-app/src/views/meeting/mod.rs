@@ -170,12 +170,12 @@ fn shown_lines(meeting: &Meeting, people: &PeopleLookup) -> Vec<TranscriptLine> 
 /// runner adds `--library <lib> --json`); the fingerprints and the person go
 /// on stdin ([`attribute_stdin`]), so a typed name never reaches argv.
 pub fn attribute_args(meeting_id: &MeetingId, clear: bool) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![
-        "transcript".into(),
-        "attribute".into(),
-        meeting_id.as_str().into(),
-        "--fingerprints-stdin".into(),
-    ];
+    let mut args = super::settings::args([
+        "transcript",
+        "attribute",
+        meeting_id.as_str(),
+        "--fingerprints-stdin",
+    ]);
     if clear {
         args.push("--clear".into());
     }
@@ -1864,7 +1864,7 @@ pub fn typed_tags(input: &str) -> Vec<String> {
 /// `title <meeting> --stdin` (the runner adds `--library <lib> --json`);
 /// the title travels on stdin only.
 pub fn title_args(meeting_id: &MeetingId) -> Vec<OsString> {
-    vec!["title".into(), meeting_id.as_str().into(), "--stdin".into()]
+    super::settings::args(["title", meeting_id.as_str(), "--stdin"])
 }
 
 /// Renames through the CLI; returns what to tell the user. Blocks:
@@ -2478,6 +2478,34 @@ enum NamingTarget {
     },
 }
 
+impl NamingTarget {
+    fn picker_label(&self, data: &MeetingData, locale: Locale) -> Option<String> {
+        Some(match self {
+            Self::Speaker(speaker) => {
+                let row = data
+                    .speakers
+                    .iter()
+                    .chain(&data.speakers_without_evidence)
+                    .find(|row| row.id == *speaker)?;
+                i18n::fmt_in(
+                    locale,
+                    Key::ReviewNameFor,
+                    &[("voice", &row.label_in(locale))],
+                )
+            }
+            // The first segment starts the line. Use the same snapshot as the write.
+            Self::Line { fingerprints, .. } => i18n::fmt_in(
+                locale,
+                Key::MeetingVoiceNameForLine,
+                &[(
+                    "time",
+                    &spoken_position_in(locale, fingerprints.first()?.start),
+                )],
+            ),
+        })
+    }
+}
+
 /// The picker open on one speaker or line; a choice names that target.
 struct NamingSession {
     target: NamingTarget,
@@ -2847,9 +2875,22 @@ impl MeetingView {
                 if let Some((input, _)) = &this.rename {
                     update(input, Key::MeetingHeaderTitle);
                 }
+                if let Some(edit) = &this.transcript_text_edit {
+                    edit.textarea.update(cx, |input, cx| {
+                        input.set_placeholder(i18n::t(Key::MeetingLineText, cx), window, cx);
+                    });
+                }
                 this.relabel_action_editor(cx);
                 if let Some(data) = &this.data {
-                    this.overview.update(data, i18n::locale(cx));
+                    let locale = i18n::locale(cx);
+                    this.overview.update(data, locale);
+                    if let Some(session) = &this.naming
+                        && let Some(label) = session.target.picker_label(data, locale)
+                    {
+                        session
+                            .picker
+                            .update(cx, |picker, cx| picker.set_label(label, cx));
+                    }
                 }
                 if this.find_open {
                     this.update_find(cx);
@@ -6253,21 +6294,7 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.data.as_ref().and_then(|data| {
-            data.speakers
-                .iter()
-                .chain(&data.speakers_without_evidence)
-                .find(|row| row.id == speaker_id)
-        }) else {
-            return;
-        };
-        let label = i18n::fmt(
-            Key::ReviewNameFor,
-            &[("voice", &row.label_in(i18n::locale(cx)))],
-            cx,
-        );
-        self.set_tab(MeetingTab::Speakers, cx);
-        self.open_picker(NamingTarget::Speaker(speaker_id), label, anchor, window, cx);
+        self.open_picker(NamingTarget::Speaker(speaker_id), anchor, window, cx);
     }
 
     /// Opens the person picker for transcript line `ix`, with the segment
@@ -6297,11 +6324,6 @@ impl MeetingView {
         let Some(fingerprints) = line_fingerprints(&data.meeting, &line.segment_ids) else {
             return;
         };
-        let label = i18n::fmt(
-            Key::MeetingVoiceNameForLine,
-            &[("time", &spoken_position_in(i18n::locale(cx), line.start))],
-            cx,
-        );
         let target = NamingTarget::Line {
             speaker: line.speaker,
             segment_ids: line.segment_ids.clone(),
@@ -6317,18 +6339,20 @@ impl MeetingView {
             .remove(&EditTarget::Line(line.segment_ids.clone()));
         self.set_tab(MeetingTab::Transcript, cx);
         self.select_transcript_row(ix, window, cx);
-        self.open_picker(target, label, None, window, cx);
+        self.open_picker(target, None, window, cx);
     }
 
     fn open_picker(
         &mut self,
         target: NamingTarget,
-        label: String,
         anchor: Option<(ElementId, gpui::FocusHandle)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(data) = self.data.as_ref() else {
+            return;
+        };
+        let Some(label) = target.picker_label(data, i18n::locale(cx)) else {
             return;
         };
         let speaker_anchor = anchor.as_ref().map(|(id, _)| id.clone());
@@ -6350,6 +6374,9 @@ impl MeetingView {
         }
         .and_then(|speaker| VoiceTarget::of(&data.meeting, speaker))
         .map(std::sync::Arc::new);
+        if matches!(target, NamingTarget::Speaker(_)) {
+            self.set_tab(MeetingTab::Speakers, cx);
+        }
         self.naming_generation += 1;
         let generation = self.naming_generation;
         let opener = anchor
@@ -7715,6 +7742,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_naming_search_follows_the_language_and_keeps_the_draft(cx: &mut TestAppContext) {
+        let (view, visual, _, _dir) = open_edited_in_shell(cx, |_, _| {});
+        crate::ui::kit::resize(visual, 880., 720.);
+        let draft = "Zia Lume Aurora Polaris";
+        for line in [true, false] {
+            let picker = view.update_in(visual, |view, window, cx| {
+                if line {
+                    view.start_line_naming(0, window, cx);
+                } else {
+                    view.start_naming(sid(1), window, cx);
+                }
+                view.picker().unwrap().clone()
+            });
+            visual.run_until_parked();
+            picker.update_in(visual, |picker, window, cx| {
+                picker.set_query(draft, window, cx);
+            });
+            for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+                visual.update(|_, cx| i18n::apply_locale(locale, cx));
+                visual.run_until_parked();
+                let expected = view.read_with(visual, |view, cx| {
+                    let data = view.data().unwrap();
+                    assert_eq!(view.picker(), Some(&picker));
+                    assert!(picker.read(cx).query() == draft);
+                    if line {
+                        i18n::fmt_in(
+                            locale,
+                            Key::MeetingVoiceNameForLine,
+                            &[("time", &spoken_position_in(locale, data.lines[0].start))],
+                        )
+                    } else {
+                        i18n::fmt_in(
+                            locale,
+                            Key::ReviewNameFor,
+                            &[("voice", &data.speakers[0].label_in(locale))],
+                        )
+                    }
+                });
+                visual.update(|window, cx| {
+                    window.activate_a11y_for_tests();
+                    window.draw(cx).clear(cx);
+                    assert!(picker.read(cx).search_focused(window, cx));
+                    assert!(
+                        gpui::base::test_support::snapshots(window)
+                            .iter()
+                            .any(|node| node.label() == Some(expected.as_str())),
+                        "{locale:?}, line picker: {line}"
+                    );
+                });
+                let label = visual
+                    .debug_bounds("person-picker-add-label")
+                    .expect("the action to add a person is shown");
+                visual.update(|window, _| {
+                    assert!(
+                        label.size.height > window.rem_size() * 1.8,
+                        "the long label must wrap at 880 px ({locale:?}, line picker: {line})"
+                    );
+                });
+            }
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
     fn picker_names_the_opened_speaker_by_id(cx: &mut TestAppContext) {
         let (window, _app, lib, s, _dir) = open_meeting(cx);
         let before = fixtures::people_count(&lib);
@@ -8868,15 +8960,25 @@ mod tests {
                 .utterance_people
                 .is_empty()
         );
-        window
-            .update(cx, |view, _, cx| {
-                let (ids, text) = view.line_error(cx).unwrap();
-                assert_eq!(ids, [1, 4]);
-                assert_eq!(text, "The transcript changed; reload.");
-                assert!(view.picker().is_some());
-            })
-            .unwrap();
-        draw(&window, cx);
+        let local = MeetingCause::from_core(&Error::InvalidInput(
+            "the transcript changed; reload".into(),
+        ));
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            cx.run_until_parked();
+            draw(&window, cx);
+            window
+                .update(cx, |view, _, cx| {
+                    let (ids, text) = view.line_error(cx).unwrap();
+                    assert_eq!(ids, [1, 4]);
+                    let expected = i18n::t_in(locale, Key::MeetingFailureTranscriptChanged);
+                    assert_eq!(text, expected);
+                    assert_eq!(local.message_in(locale, None), expected);
+                    assert_eq!(view.picker(), Some(&picker));
+                })
+                .unwrap();
+        }
+        assert_eq!(calls(dir.path()).len(), 1);
 
         // Busy: a summary of the meeting is being generated.
         reply(
@@ -10802,6 +10904,24 @@ mod tests {
             tree.read(tree.find("line-leave-live-name-7")).1,
             "Leave as transcribed"
         );
+        // A clipped caption hides the crucial “not applied” after the name.
+        crate::ui::kit::resize(&mut visual, 880., 720.);
+        crate::ui::kit::use_text_size(&mut visual, broscribe_core::config::ReadingSize::Largest);
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            window
+                .update(cx, |view, window, cx| view.show_live_review(7, window, cx))
+                .unwrap();
+            visual.run_until_parked();
+            let caption = visual.debug_bounds("line-live-name-7").unwrap();
+            visual.update(|window, _| {
+                assert!(
+                    caption.right() <= window.viewport_size().width,
+                    "the unapplied name must fit at 880 px ({locale:?})"
+                );
+            });
+        }
         // Naming the lines as said is an explicit line correction.
         reply(dir.path(), json!({ "person_id": s.ana }));
         window
@@ -15314,6 +15434,31 @@ mod lane_tests {
             assert!(menu.typing);
             assert!(menu.undo.is_none());
         });
+
+        // Clearing the draft reveals the placeholder. A language change
+        // should neither restore the original words nor leave the editor.
+        let textarea = meeting.read_with(visual, |view, _| {
+            view.transcript_text_edit.as_ref().unwrap().textarea.clone()
+        });
+        textarea.update_in(visual, |input, window, cx| input.set_value("", window, cx));
+        for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.activate_a11y_for_tests();
+                window.draw(cx).clear(cx);
+                assert!(textarea.read(cx).value().is_empty());
+                assert!(textarea.read(cx).focus_handle(cx).is_focused(window));
+                assert!(
+                    gpui::base::test_support::snapshots(window)
+                        .iter()
+                        .any(|node| {
+                            node.placeholder() == Some(i18n::t_in(locale, Key::MeetingLineText))
+                        }),
+                    "{locale:?}"
+                );
+            });
+        }
 
         // Escape cancels and returns focus to the transcript row.
         visual.simulate_keystrokes("escape");

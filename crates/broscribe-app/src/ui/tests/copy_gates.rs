@@ -1008,19 +1008,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::WholeFile("views/generate.rs"),
-    LocalizedScope::Items(
-        "views/meeting/mod.rs",
-        &[
-            "credit_text",
-            "MeetingEditKind::label_in",
-            "MeetingCause::message_in",
-            "Notice::text_in",
-            "GroupingResult::text_in",
-            "MeetingView::submit_rename",
-            "MeetingView::emit_write_result",
-            "command_menu",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/meeting/mod.rs"),
+    LocalizedScope::WholeFile("views/meeting/history.rs"),
+    LocalizedScope::WholeFile("views/meeting/saved_transcript.rs"),
+    LocalizedScope::WholeFile("views/meeting/speakers.rs"),
     LocalizedScope::WholeFile("views/settings/render.rs"),
     LocalizedScope::WholeFile("views/settings/speaker_naming.rs"),
     LocalizedScope::WholeFile("views/settings/render_maintenance.rs"),
@@ -1239,17 +1230,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "TodayView::due_today",
         ],
     ),
-    LocalizedScope::Items(
-        "views/person_picker.rs",
-        &[
-            "PersonPicker::status",
-            "PersonPicker::highlight_text",
-            "PersonPicker::option_voice",
-            "PersonPicker::render_option",
-            "PickerPerson::detail",
-            "speaker_meetings_in",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/person_picker.rs"),
     LocalizedScope::Items(
         "views/speaker_review.rs",
         &[
@@ -1262,7 +1243,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "SampleControls::clip_caption",
         ],
     ),
-    LocalizedScope::Items("views/meeting/mod.rs", &["live_review_text_in"]),
     LocalizedScope::WholeFile("views/review/focus/render.rs"),
     LocalizedScope::WholeFile("views/review/identity/render.rs"),
     LocalizedScope::WholeFile("views/review/identity_checks/render.rs"),
@@ -1976,6 +1956,20 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         leaks.iter().all(|finding| finding.contains("Visible ")),
         "{leaks:?}"
     );
+    let meeting = "views/meeting/mod.rs";
+    let attributes = r#"
+        fn attribute_args() { super::settings::args(["transcript", "attribute"]) }
+        fn ui() {
+            vec!["title"];
+            json!({"model": "model"});
+        }
+    "#;
+    let leaks = check_localized_scopes(
+        &[(meeting.into(), attributes.into())],
+        &[LocalizedScope::WholeFile(meeting)],
+    );
+    assert_eq!(leaks.len(), 2, "{leaks:?}");
+    assert!(leaks[0].ends_with(r#""title""#) && leaks[1].ends_with(r#""model""#));
     let path = "views/review/render/row.rs";
     let source = r#"
         fn row() {
@@ -2083,16 +2077,27 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/meeting/header.rs", "reprocess"),
         ("views/meeting/header.rs", "participant"),
         ("views/meeting/overview.rs", "summary"),
+        (meeting, "title"),
+        (meeting, "model"),
+        ("views/meeting/history.rs", "The edited value changed."),
+        ("views/meeting/saved_transcript.rs", "marker"),
+        ("views/meeting/speakers.rs", "SpeakerList"),
+        ("views/person_picker.rs", "ArrowUp ArrowDown Enter Escape"),
+        ("jobs.rs", "the transcript changed; reload"),
     ] {
-        let snippet = format!(r#"fn ui() {{ Button::new("id").label("{label}"); }}"#);
+        let snippet = format!(
+            r#"fn ui() {{ Button::new("id").label("{label}"); input.placeholder("{label}"); }}"#
+        );
         let leaks = check_localized_scopes(
             &[(path.into(), snippet)],
             &[LocalizedScope::WholeFile(path)],
         );
-        assert!(
+        assert_eq!(
             leaks
                 .iter()
-                .any(|finding| finding.ends_with(&format!(r#""{label}""#))),
+                .filter(|finding| finding.ends_with(&format!(r#""{label}""#)))
+                .count(),
+            2,
             "{leaks:?}"
         );
     }
@@ -2320,6 +2325,13 @@ impl<'a> HardcodedUiVisitor<'a> {
                         ))
             }
             "views/meeting/recording_actions.rs" => recording_protocol_literal(value),
+            "views/meeting/mod.rs" => {
+                kind == "hardcoded format template"
+                    && matches!(value, "speaker- " | "live-review- ")
+            }
+            "views/meeting/saved_transcript.rs" => {
+                kind == "hardcoded format template" && value == "label: "
+            }
             // These fixed selectors identify controls in the meeting pane.
             "views/meeting/about.rs" => matches!(
                 value,
@@ -2753,11 +2765,28 @@ impl<'a> HardcodedUiVisitor<'a> {
     }
 
     fn flag_token_stream_strings(&mut self, stream: &proc_macro2::TokenStream, kind: &str) {
-        for tt in stream.clone() {
+        let mut tokens = stream.clone().into_iter().peekable();
+        while let Some(tt) = tokens.next() {
             match tt {
                 TokenTree::Group(g) => self.flag_token_stream_strings(&g.stream(), kind),
                 TokenTree::Literal(lit) => {
                     if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
+                        // Only the keys of the attribution and speaker-confirmation payloads.
+                        if self.path == "views/meeting/mod.rs"
+                            && kind == "hardcoded string in macro `json`!"
+                            && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                            && matches!(
+                                s.value().as_str(),
+                                "fingerprints"
+                                    | "fence"
+                                    | "meeting_id"
+                                    | "speaker_id"
+                                    | "person_id"
+                                    | "model"
+                            )
+                        {
+                            continue;
+                        }
                         self.check_literal_str(lit.span().start().line, &s.value(), kind);
                     }
                 }
@@ -2998,6 +3027,56 @@ fn is_str_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)))
 }
 
+// Protocol data can be borrowed or converted to String/OsString at the call site.
+fn string_value(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: Lit::Str(s), ..
+        }) => Some(s.value()),
+        Expr::Reference(r) => string_value(&r.expr),
+        Expr::MethodCall(call)
+            if call.args.is_empty() && (call.method == "into" || call.method == "to_owned") =>
+        {
+            string_value(&call.receiver)
+        }
+        _ => None,
+    }
+}
+
+// Keep the exception on the declaration, including the wire text used to
+// recognize stale edits. A matching sentence in a label is still a failure.
+#[rustfmt::skip]
+fn meeting_constant(path: &str, item: &syn::ItemConst) -> bool {
+    matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
+        ("jobs.rs", "TRANSCRIPT_EDIT_CHANGED", Some("the transcript changed; reload"))
+        | ("views/meeting/mod.rs", "VOICE_REVIEW_LINE_PREFIX", Some("voice-review-line-"))
+        | ("views/meeting/mod.rs", "REFERENCE_VOICE_PREFIX", Some("reference-voice-"))
+        | ("views/meeting/saved_transcript.rs", "EDIT_PREVIEW_KEY", Some("edit-preview-line"))
+        | ("views/meeting/saved_transcript.rs", "SPLIT_PREVIEW_FIRST_KEY", Some("split-preview-first"))
+        | ("views/meeting/saved_transcript.rs", "SPLIT_PREVIEW_SECOND_KEY", Some("split-preview-second")))
+}
+
+// These service refusals are classified by code before rendering.
+#[rustfmt::skip]
+fn meeting_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
+    let Some("Service" | "Marker" | "SampleKeyboard") = owner else { return false };
+    let syn::Member::Named(name) = &field.member else { return false };
+    let Some(value) = string_value(&field.expr) else { return false };
+    matches!((path, owner, name.to_string().as_str(), value.as_str()),
+        ("views/meeting/history.rs", Some("Service"), "code", "meeting_edit_changed")
+        | ("views/meeting/history.rs", Some("Service"), "message", "The edited value changed.")
+        | ("views/meeting/mod.rs", Some("Service"), "code",
+            "review_suggestion_changed" | "review_profile_changed" | "identity_edit_changed")
+        | ("views/meeting/mod.rs", Some("Service"), "message",
+            "The suggestion changed; review it again."
+            | "Your profile changed. Choose the voice again."
+            | "The identification changed. Check it again."
+            | "the player was taken over")
+        | ("views/meeting/saved_transcript.rs", Some("Marker"), "icon",
+            "icons/bookmark.svg" | "icons/sticky-note.svg")
+        | ("views/meeting/speakers.rs", Some("SampleKeyboard"), "context", "SpeakerList"))
+}
+
 fn is_keystroke_literal(expr: &Expr) -> bool {
     matches!(
         expr,
@@ -3082,6 +3161,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             _ => None,
         };
         if attrs.is_some_and(|a| test_only(a)) {
+            return;
+        }
+        if let Item::Const(c) = item
+            && meeting_constant(self.path, c)
+        {
             return;
         }
         if self.path == "views/panel/mod.rs"
@@ -3221,10 +3305,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 (
                     "views/meeting/overview.rs",
                     "sort-action-owner" | "sort-action-due"
-                ) | (
-                    "views/panel/view/render.rs",
-                    "track-explanation" | "recording-details-scroll" | "live-page-scroll"
-                )
+                ) | ("views/meeting/mod.rs", "voice-review-other")
+                    | (
+                        "views/panel/view/render.rs",
+                        "track-explanation" | "recording-details-scroll" | "live-page-scroll"
+                    )
             )
         {
             for elem in tuple.elems.iter().skip(1) {
@@ -3248,6 +3333,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
         let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
         for field in &st.fields {
+            if meeting_field(self.path, struct_name.as_deref(), field) {
+                continue;
+            }
             let panel_id = self.path.starts_with("views/panel/")
                 && match struct_name.as_deref() {
                     Some("DiscardItemIds") => true,
@@ -3345,6 +3433,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
         if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            if (self.path == "views/meeting/history.rs"
+                && expr_is_error_code(&expr.left)
+                && string_value(&expr.right).as_deref() == Some("meeting_edit_changed"))
+                || (self.path == "views/meeting/speakers.rs"
+                    && path_last(&expr.left).as_deref() == Some("key")
+                    && string_value(&expr.right).as_deref() == Some("pagedown"))
+            {
+                self.visit_expr(&expr.left);
+                return;
+            }
             // The panel compares JSON status fields and dispatches keystrokes by name.
             if self.path.starts_with("views/panel/")
                 && is_str_literal(&expr.right)
@@ -3400,12 +3498,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // Review's private helpers take an element ID first. The second
         // argument of identity_play is the playback key, never its caption.
         let review = self.path.starts_with("views/review/");
+        let speaker = self.path == "views/meeting/speakers.rs";
+        let transcript = self.path == "views/meeting/saved_transcript.rs";
         let allow_arg0 = (review
             && matches!(
                 method.as_str(),
                 "decision_button" | "identity_play" | "identify_list" | "aria_keyshortcuts"
             ))
-            || (review
+            || ((review || speaker)
                 && matches!(method.as_str(), "line" | "status")
                 && path_last(&call.receiver).as_deref() == Some("samples"))
             || (self.path == "views/review/render/row.rs"
@@ -3414,14 +3514,44 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             || (self.path == "views/actions/render.rs" && method == "person")
             || (self.path == "views/search/render.rs" && method == "failure")
             || (self.path == "views/generate.rs" && method == "live_id")
+            || ((speaker || transcript || self.path == "views/person_picker.rs")
+                && method == "aria_keyshortcuts")
+            || (speaker
+                && matches!(
+                    method.as_str(),
+                    "sample_button" | "reference_voice_button" | "reference_voice_status"
+                ))
+            || (speaker
+                && method == "buttons"
+                && path_last(&call.receiver).as_deref() == Some("samples"))
+            || (transcript && matches!(method.as_str(), "group" | "group_hover"))
+            || (transcript
+                && method == "content"
+                && path_last(&call.receiver).as_deref() == Some("marker"))
+            || (transcript
+                && method == "contains"
+                && matches!(call.receiver.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "followup_warnings"))
+                && matches!(
+                    call.args.first().and_then(string_value).as_deref(),
+                    Some(
+                        "meeting_save_incomplete"
+                            | "index_refresh_failed"
+                            | "voice_refresh_pending"
+                    )
+                ))
+            || (self.path == "views/meeting/mod.rs"
+                && method == "push"
+                && path_last(&call.receiver).as_deref() == Some("args")
+                && call.args.first().and_then(string_value).as_deref() == Some("--clear"))
+            || ((speaker || transcript || self.path.starts_with("views/panel/"))
+                && method == "render"
+                && (matches!(call.receiver.as_ref(),Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n=="popover"))
+                    || path_last(&call.receiver).as_deref() == Some("popover")))
             || (self.path.starts_with("views/panel/")
-                && (matches!(
+                && matches!(
                     method.as_str(),
                     "transcript_row_frame" | "retry_button" | "aria_keyshortcuts"
-                ) || (method == "render"
-                    && matches!(call.receiver.as_ref(),Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n=="popover")))
-                    || (method == "render"
-                        && path_last(&call.receiver).as_deref() == Some("popover"))))
+                ))
             || (self.path.starts_with("views/setup/render/")
                 && matches!(
                     method.as_str(),
@@ -3458,6 +3588,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
             || (method == "join" && receiver_looks_like_path(&call.receiver));
         let allow_arg1 = (review && method == "identity_play")
+            || ((speaker || transcript)
+                && matches!(method.as_str(), "edit_line" | "naming_edit_line"))
             || (self.path == "views/meeting/overview.rs" && method == "edit_line")
             || matches!(method.as_str(), "binding_for" | "hold_banner");
         let allow_arg2 = method == "tooltip_with_action";
@@ -3489,7 +3621,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // These fallback diagnostics are never used as UI text.
         if matches!(
             self.path,
-            "views/settings/integrations.rs" | "views/settings/update.rs"
+            "views/settings/integrations.rs" | "views/settings/update.rs" | "views/meeting/mod.rs"
         ) && tail.as_deref() == Some("CliError::new")
             && call.args.len() == 2
             && matches!(&call.args[0], Expr::Lit(literal) if matches!(&literal.lit, Lit::Str(code) if code.value() == "bad_output"))
@@ -3502,12 +3634,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if matches!(
             self.path,
             "views/generate.rs"
+                | "views/meeting/mod.rs"
                 | "views/settings/agents.rs"
                 | "views/settings/update.rs"
                 | "views/settings/maintenance.rs"
                 | "views/settings/uninstall.rs"
                 | "views/activity/actions.rs"
         ) && last.as_deref() == Some("args")
+            && (self.path != "views/meeting/mod.rs" || tail.as_deref() == Some("settings::args"))
             && call.args.len() == 1
             && let Expr::Array(argv) = &call.args[0]
         {
@@ -3602,6 +3736,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         let path = self.path;
         let allow_idx = |idx: usize| -> bool {
+            if idx == 1
+                && matches!(
+                    (path, last.as_deref()),
+                    ("views/meeting/history.rs", Some("render"))
+                        | ("views/meeting/mod.rs", Some("claim"))
+                )
+            {
+                return true;
+            }
             // The final node component is an ID. The account command is a CLI verb.
             if path == "views/settings/integrations.rs"
                 && matches!(
@@ -3616,6 +3759,21 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             if idx == 0
                 && match path {
                     // Only the ID argument, never the document name, title or field label.
+                    "views/meeting/mod.rs" => last.as_deref() == Some("show_folder"),
+                    "views/meeting/speakers.rs" => matches!(
+                        last.as_deref(),
+                        Some("caption" | "render_recheck" | "scope_note")
+                    ),
+                    "views/meeting/saved_transcript.rs" => matches!(
+                        tail.as_deref(),
+                        Some(
+                            "kit::list_row"
+                                | "kit::virtual_list"
+                                | "kit::focus_list_item"
+                                | "InteractiveText::new"
+                        )
+                    ),
+                    "views/person_picker.rs" => last.as_deref() == Some("option_group"),
                     "views/meeting/overview.rs" => {
                         matches!(
                             last.as_deref(),

@@ -40,16 +40,11 @@ views/import_sheet/transcript.rs	16	4424096df2cc2105
 views/library/mod.rs	10	fe1335b599195a6f
 views/library/pages.rs	7	30d63e82913816da
 views/library/render.rs	15	2d582a0bfb8d50db
-views/meeting/history.rs	1	e3b65dcccae8caa9
-views/meeting/mod.rs	13	13294521239d3b1a
-views/meeting/saved_transcript.rs	11	8e0df95095966dcb
-views/meeting/speakers.rs	3	9f311522a31b0ec4
 views/mod.rs	1	77c6c1e2a3ba9de7
 views/people/editor.rs	6	a9525f0b57c31e6e
 views/people/mod.rs	14	7c11123f2723c049
 views/people/own_voice.rs	1	851bf24ff5790722
 views/people/sections.rs	12	457ba92037bd4140
-views/person_picker.rs	3	f9163e8f126ee16a
 views/removal_result.rs	1	b5cc890898b265ba
 views/review/focus.rs	1	a821e348a85cf170
 views/review/focus/waveform.rs	1	0c3a70cf5d0a60c3

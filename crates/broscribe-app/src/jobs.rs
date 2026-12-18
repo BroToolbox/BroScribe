@@ -1492,6 +1492,9 @@ fn identity_cause(locale: Locale, code: &str) -> Option<Key> {
 const LIBRARY_SOURCE_REFUSED: &str = "it is inside the library folder, in a folder the \
      library manages; move it out of the library folder before importing it";
 
+/// The same stale-line refusal comes from local edits and `transcript attribute`.
+pub(crate) const TRANSCRIPT_EDIT_CHANGED: &str = "the transcript changed; reload";
+
 pub(crate) fn known_refusal(message: &str) -> Option<Key> {
     use broscribe_core::publication;
     let message = message.trim();
@@ -1507,6 +1510,15 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
         publication::SEARCH_APPROVAL_CHANGED => Key::FeedbackCauseSearchChanged,
         publication::TRANSCRIPT_CHANGED => Key::FeedbackCauseTranscriptChanged,
         publication::TRANSLATION_TRANSCRIPT_CHANGED => Key::FeedbackCauseTranslationChanged,
+        // Local errors have already passed through `core_user_text`, which
+        // capitalizes the first letter and adds a period.
+        _ if message
+            .strip_suffix('.')
+            .unwrap_or(message)
+            .eq_ignore_ascii_case(TRANSCRIPT_EDIT_CHANGED) =>
+        {
+            Key::MeetingFailureTranscriptChanged
+        }
         LIBRARY_SOURCE_REFUSED => Key::FeedbackCauseLibrarySource,
         SETTINGS_FILE_UNREADABLE => Key::FeedbackCauseSettings,
         _ if leading_path(message)
