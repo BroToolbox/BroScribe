@@ -103,6 +103,7 @@ fn prose_has_no_commands_variables_or_filenames() {
                 (path, words),
                 ("launch.rs", "broscribe maintenance disable")
                 | ("views/settings/update.rs", "broscribe update settings set --spec-stdin")
+                | ("views/settings/integrations.rs", "broscribe integrations setup google --client-secret-stdin")
                 // A Rust compiler note and an export format's file extension.
                 | ("jobs.rs", "await `finished` when cleanup must wait for the reaping")
                 | ("views/export.rs", "JSON (.json)")
@@ -897,6 +898,8 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::WholeFile("views/settings/about_page.rs"),
+    LocalizedScope::WholeFile("views/settings/agents.rs"),
+    LocalizedScope::WholeFile("views/settings/integrations.rs"),
     LocalizedScope::WholeFile("views/settings/calendars.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
     LocalizedScope::WholeFile("views/settings/notifications.rs"),
@@ -2025,8 +2028,27 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             ("voice-confirm", "Hardcoded confirmation");
         }
     "#;
+    let calendars = "views/settings/integrations.rs";
+    let calendar_controls = r#"
+        fn calendar() {
+            text_line(node_id(provider, "heading"), Role::Label, "Hardcoded calendar");
+            text_line(account_node_id(id, account, "routes"), Role::Status, "Hardcoded routes");
+            match role { "reader" => "Hardcoded role", _ => label }
+            json!({"targets": ["Hardcoded nested text"]});
+        }
+    "#;
+    let agents = "views/settings/agents.rs";
+    let agent_controls = r#"
+        fn agents() {
+            args(["mcp", "enable"]);
+            lines_el("agents-item-line", vec![(false, "Hardcoded result")], None, cx);
+            switch_with_words("agents-mcp-state", "Hardcoded switch", enabled, control, cx);
+        }
+    "#;
     let findings = check_localized_scopes(
         &[
+            (calendars.into(), calendar_controls.into()),
+            (agents.into(), agent_controls.into()),
             (panel.into(), recording.into()),
             (setup.into(), voice.into()),
             (path.into(), source.into()),
@@ -2036,10 +2058,12 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             LocalizedScope::WholeFile(path),
             LocalizedScope::WholeFile(generate),
             LocalizedScope::WholeFile(panel),
+            LocalizedScope::WholeFile(calendars),
+            LocalizedScope::WholeFile(agents),
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 15, "{findings:?}");
+    assert_eq!(findings.len(), 21, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2206,6 +2230,9 @@ impl<'a> HardcodedUiVisitor<'a> {
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
+            "views/settings/agents.rs" | "views/settings/integrations.rs" => {
+                settings_protocol_literal(self.path, value, kind)
+            }
             "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
             "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
                 value,
@@ -2408,6 +2435,21 @@ impl<'a> HardcodedUiVisitor<'a> {
                             {
                                 continue;
                             }
+                            if self.path == "views/settings/integrations.rs"
+                                && matches!(
+                                    s.value().as_str(),
+                                    "calendar-{}-{part}"
+                                        | "calendar-{}-{}-{part}"
+                                        | "calendar-status-{}"
+                                        | "calendar-status-{}-{}"
+                                        | "{status_id}-message"
+                                        | "remote-{}-{index}"
+                                        | "integration-login-{}"
+                                        | "integration-login-{id}"
+                                )
+                            {
+                                continue;
+                            }
                             let outside = strip_placeholders(&s.value());
                             self.check_literal_str(
                                 s.span().start().line,
@@ -2582,6 +2624,36 @@ fn expr_is_error_code(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+// Machine values in the two Settings views that also appear in Setup. Keep this
+// list exact: a label in the same expression still goes through the copy gate.
+#[rustfmt::skip]
+fn settings_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
+    let agents = path == "views/settings/agents.rs";
+    if kind == "hardcoded string in macro `json`!" {
+        return if agents {
+            matches!(value, "mcpServers" | "broscribe" | "command" | "args" | "mcp")
+        } else {
+            matches!(value, "calendar_ids" | "targets" | "target")
+        };
+    }
+    if agents {
+        return matches!(value, "agents" | "skills" | "skill:" | "link" | "ours" | "other"
+            | "foreign" | "unsupported" | "already_exists" | "[[agent]]" | "name" | "id"
+            | "timed out") || (kind == "hardcoded format template" && value.trim() == "mcp");
+    }
+    matches!(value,
+        "integrations" | "status" | "setup" | "calendars" | "select-calendars" | "add-account" | "login" | "cancel-login" | "logout"
+        | "discard-legacy" | "grant-account" | "reconnect-account"
+        | "--attempt" | "--generation" | "--selection-generation" | "--account" | "--permission"
+        | "--yes" | "--spec-stdin" | "--revoke-at-google" | "--client-id" | "--client-secret-stdin"
+        | "--clear-client-secret" | "sync" | "conditional_access_blocked" | "io" | "directory"
+        | "people-read" | "shared_calendars" | "microsoft365_groups"
+        | "https://myaccount.google.com/permissions" | "http://127.0.0.1" | "http://localhost"
+        | "client_id" | "config.toml" | "workspace" | "broscribe integrations setup google --client-secret-stdin"
+        | "native-disconnect" | "integration-revoke-open-google" | "discard-legacy-open-microsoft-graph"
+        | "integration-login-google" | "integration-login-microsoft-graph" | "choose" | "more")
 }
 
 fn is_str_literal(expr: &Expr) -> bool {
@@ -2873,7 +2945,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
         // Only the patterns are protocol values. Check guards and bodies.
         if self.app_wide
-            || self.path == "views/setup/mod.rs"
+            || matches!(
+                self.path,
+                "views/setup/mod.rs"
+                    | "views/settings/agents.rs"
+                    | "views/settings/integrations.rs"
+            )
             || self.path.starts_with("views/panel/")
             || expr_is_keystroke_key(&expr.expr)
             || expr_is_error_code(&expr.expr)
@@ -3031,9 +3108,18 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
 
-        // The generation controls pass literal command words to settings::args.
+        // Static fallback diagnostics are never used as calendar UI text.
+        if self.path == "views/settings/integrations.rs"
+            && tail.as_deref() == Some("CliError::new")
+            && call.args.len() == 2
+            && matches!(&call.args[0], Expr::Lit(literal) if matches!(&literal.lit, Lit::Str(code) if code.value() == "bad_output"))
+            && is_str_literal(&call.args[1])
+        {
+            return;
+        }
+        // The generation and agent controls pass literal command words to settings::args.
         // Keep checking expressions inside argv and all of the button labels.
-        if self.path == "views/generate.rs"
+        if matches!(self.path, "views/generate.rs" | "views/settings/agents.rs")
             && last.as_deref() == Some("args")
             && call.args.len() == 1
             && let Expr::Array(argv) = &call.args[0]
@@ -3129,8 +3215,23 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         let path = self.path;
         let allow_idx = |idx: usize| -> bool {
+            // The final node component is an ID. The account command is a CLI verb.
+            if path == "views/settings/integrations.rs"
+                && matches!(
+                    (last.as_deref(), idx),
+                    (Some("node"), 0)
+                        | (Some("node_id"), 1)
+                        | (Some("account_node_id" | "account_args"), 2)
+                )
+            {
+                return true;
+            }
             if idx == 0
                 && match path {
+                    "views/settings/agents.rs" => {
+                        matches!(last.as_deref(), Some("lines_el" | "switch_with_words"))
+                            || tail.as_deref() == Some("SelectableText::new")
+                    }
                     path if path.starts_with("views/panel/") => matches!(
                         last.as_deref(),
                         Some(

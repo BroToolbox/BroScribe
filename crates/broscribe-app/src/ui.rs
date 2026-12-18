@@ -5437,9 +5437,12 @@ pub(crate) mod spoken_log {
     /// (`template-1-name`, `template-1-description`), IDs that match no
     /// pattern (`settings-mic-title`, `settings-retention-note`), an empty
     /// row key and nodes of different roles never may.
+    // Node names and IDs can include account data. Report the caller and
+    // positions in the render instead of writing that data to test logs.
+    #[track_caller]
     pub(crate) fn assert_distinct(named: &[Spoken], rows: &[&str]) {
         if let Err(why) = check_distinct(named, rows) {
-            panic!("{why}: {named:?}");
+            panic!("{why}");
         }
     }
 
@@ -5447,10 +5450,11 @@ pub(crate) mod spoken_log {
     fn check_distinct(named: &[Spoken], rows: &[&str]) -> Result<(), String> {
         let rows = rows
             .iter()
-            .map(|pattern| {
+            .enumerate()
+            .map(|(index, pattern)| {
                 RowPattern::parse(pattern).ok_or_else(|| {
                     format!(
-                        "row pattern {pattern} needs a fixed start and one row key, \
+                        "row pattern at index {index} needs a fixed start and one row key, \
                          `*` or `{{key|key}}`"
                     )
                 })
@@ -5459,18 +5463,20 @@ pub(crate) mod spoken_log {
         let mut ids = std::collections::BTreeSet::new();
         for (ix, (id, role, name)) in named.iter().enumerate() {
             if id.is_empty() {
-                return Err(format!("a {role:?} node without an ID"));
+                return Err(format!("node {ix} ({role:?}) has no ID"));
             }
             if name.trim().is_empty() {
-                return Err(format!("{id} has no name"));
+                return Err(format!("node {ix} ({role:?}) has no name"));
             }
             if !ids.insert(id.as_str()) {
-                return Err(format!("{id} is used twice"));
+                return Err(format!("node {ix} ({role:?}) repeats an ID"));
             }
-            for (other, other_role, _) in named[..ix].iter().filter(|(_, _, n)| n == name) {
-                if other_role != role || !same_field_in_two_rows(&rows, id, other) {
+            for (other_ix, (other, other_role, other_name)) in named[..ix].iter().enumerate() {
+                if other_name == name
+                    && (other_role != role || !same_field_in_two_rows(&rows, id, other))
+                {
                     return Err(format!(
-                        "{other} ({other_role:?}) and {id} ({role:?}) both read {name:?}"
+                        "nodes {other_ix} ({other_role:?}) and {ix} ({role:?}) both read the same text"
                     ));
                 }
             }
@@ -5702,12 +5708,13 @@ pub(crate) mod spoken_log {
 
     /// The role and name of the node `id` in `named`; panics when it is
     /// missing.
+    #[track_caller]
     pub(crate) fn node<'a>(named: &'a [Spoken], id: &str) -> (Role, &'a str) {
         named
             .iter()
             .find(|(i, ..)| i == id)
             .map(|(_, role, name)| (*role, name.as_str()))
-            .unwrap_or_else(|| panic!("no node {id} in {named:?}"))
+            .expect("missing accessibility node")
     }
 
     /// Whether `named` has a node `id`.
@@ -5717,11 +5724,12 @@ pub(crate) mod spoken_log {
 
     /// Checks that every string in `shown` is exactly the name of a node in
     /// `named`, so each text a render shows is read as written.
+    #[track_caller]
     pub(crate) fn assert_shown(named: &[Spoken], shown: &[&str]) {
-        for text in shown {
+        for (index, text) in shown.iter().enumerate() {
             assert!(
                 named.iter().any(|(_, _, name)| name == text),
-                "{text:?} is not a node's name: {named:?}"
+                "no node has the expected name at index {index}"
             );
         }
     }
