@@ -3489,6 +3489,7 @@ impl MeetingView {
                         ))
                         .child(form.clone()),
                 )
+                .footer(form.update(cx, |form, cx| form.footer(cx)))
         });
         cx.notify();
     }
@@ -8107,9 +8108,72 @@ mod tests {
         (window, app, lib, s, dir)
     }
 
+    #[gpui::test]
+    fn integ15_export_tab_reveals_all_selected_templates(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, _, dir) = open_edited_rooted(cx, |meeting, _| {
+            meeting.template_results = (0..24)
+                .map(|i| {
+                    serde_json::from_value(json!({
+                        "template_id": format!("fixture-{i}"),
+                        "template_name": format!("Synthetic export template {i}"),
+                        "instructions_sha256": "00", "provider": "agent-a",
+                        "created_at": "2026-11-15T00:00:00Z", "markdown": "Synthetic."
+                    }))
+                    .unwrap()
+                })
+                .collect();
+        });
+        kit::resize(visual, 880., 720.);
+        kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        view.update_in(visual, |view, window, cx| view.present_export(window, cx));
+        visual.run_until_parked();
+
+        // A refusal must remain visible alongside the pinned retry action,
+        // even before anyone has scrolled the list of templates.
+        reply(
+            dir.path(),
+            json!({"error":{"code":"io","message":"/private/synthetic.json"}}),
+        );
+        for (destination, advice) in [
+            (lib.root().join("Synthetic.md"), Key::ExportOutsideLibrary),
+            (dir.path().join("Synthetic.md"), Key::ExportRetry),
+        ] {
+            click_meeting_control(visual, "export-save");
+            visual.simulate_new_path_selection(move |_| Some(destination));
+            visual.run_until_parked();
+            for locale in i18n::Locale::ALL {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    let (role, message) = tree.read(tree.find("export-notice"));
+                    assert_eq!(role, "Alert");
+                    assert!(message.starts_with(i18n::t_in(locale, Key::ExportFailed)));
+                    assert!(message.ends_with(i18n::t_in(locale, advice)));
+                    assert!(!message.contains("/private"));
+                });
+                let alert = visual
+                    .debug_bounds("export-notice")
+                    .expect("export refusal");
+                let save = meeting_control_bounds(visual, "export-save");
+                assert!(
+                    alert.top() >= px(0.)
+                        && alert.bottom() <= save.top()
+                        && save.bottom() <= px(720.),
+                    "export refusal outside dialog ({locale:?})"
+                );
+            }
+        }
+        visual.update(|_, cx| i18n::apply_locale(i18n::Locale::EnUs, cx));
+        let required = (0..24)
+            .map(|i| format!("Synthetic export template {i}"))
+            .collect::<Vec<_>>();
+        let required = required.iter().map(String::as_str).collect::<Vec<_>>();
+        kit::assert_tab_region_at_both_sizes(visual, "Export", "export-dialog-body", &required);
+    }
+
     /// Round 13: every scrolling surface a meeting opens, in a short window
-    /// at both sizes: the transcript rows, the export dialog (its body and
-    /// the form), the line-naming popover, the speaker-naming popover and
+    /// at both sizes: the transcript rows, the export dialog,
+    /// the line-naming popover, the speaker-naming popover and
     /// a voice's details popover. Tab and Shift+Tab reveal every control.
     #[gpui::test]
     fn r13_meeting_dialogs_and_popovers_tab_reveal_their_controls(cx: &mut TestAppContext) {
@@ -8123,14 +8187,31 @@ mod tests {
             &[],
         );
         view.update_in(visual, |view, window, cx| view.present_export(window, cx));
-        for scope in ["export-dialog-body", "export-form"] {
-            crate::ui::kit::assert_tab_region_at_both_sizes(
-                visual,
-                "Export dialog",
-                scope,
-                &["Cancel", "Export…"],
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Export dialog",
+            "export-dialog-body",
+            &["Cancel", "Export…"],
+        );
+        crate::ui::kit::resize(visual, 880., 720.);
+        crate::ui::kit::use_text_size(visual, ReadingSize::Largest);
+        for locale in i18n::Locale::ALL {
+            let tree = visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            });
+            assert_eq!(
+                tree.read(tree.find("export-save")).1,
+                i18n::t_in(locale, Key::ImportExport)
             );
+            for id in ["export-close", "export-save"] {
+                assert!(
+                    meeting_control_bounds(visual, id).bottom() <= px(720.),
+                    "export action outside dialog ({locale:?})"
+                );
+            }
         }
+        visual.update(|_, cx| i18n::apply_locale(i18n::Locale::EnUs, cx));
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         // A popover anchored to a row closes when a new text size moves the

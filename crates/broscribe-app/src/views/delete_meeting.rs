@@ -33,11 +33,11 @@ use crate::ui::kit::{self, StatusKind};
 /// `delete <id> --dry-run` or `delete <id> --yes` (the runner adds
 /// `--library <lib> --json`).
 pub fn delete_args(meeting_id: &MeetingId, confirmed: bool) -> Vec<OsString> {
-    let mut args = vec![
-        "delete".into(),
-        meeting_id.as_str().into(),
-        if confirmed { "--yes" } else { "--dry-run" }.into(),
-    ];
+    let mut args = super::settings::args([
+        "delete",
+        meeting_id.as_str(),
+        if confirmed { "--yes" } else { "--dry-run" },
+    ]);
     if !confirmed {
         args.push("--record-refusal".into());
     }
@@ -127,7 +127,7 @@ impl DeletePlan {
         let manual = (linked > 0 || admitted).then_some(LinkedActions {
             count: linked,
             ask: !admitted && !matches!(disposition, Some("keep" | "delete")),
-            delete: disposition == Some("delete"),
+            delete: matches!(disposition, Some("delete")),
             remember: false,
         });
         let (remove_actions, keep_actions) =
@@ -145,11 +145,9 @@ impl DeletePlan {
                 (0, 0)
             };
         let left = LeftInPlace::items(report);
-        let details = left.as_ref().map(|(items, _)| {
-            report["left_in_place_details"]
-                .as_str()
-                .map_or_else(|| LeftItem::details(items), str::to_owned)
-        });
+        let details = left
+            .as_ref()
+            .map(|(items, _)| LeftInPlace::details(report, items));
         Self {
             removals: [
                 (
@@ -730,11 +728,14 @@ impl DeleteMeetingPrompt {
                             return;
                         }
                         let cleanup = listed(&report, "cleanup_failures") as u64;
-                        let locale = i18n::locale(cx);
-                        let left = LeftInPlace::read_in(&report, locale);
                         let text = DeletedText::read(&report, save_failed);
-                        let (details, folder) = left
-                            .map_or((None, None), |result| (Some(result.details), result.folder));
+                        let (details, folder) =
+                            text.left.as_ref().map_or((None, None), |(items, legacy)| {
+                                (
+                                    Some(LeftInPlace::details(&report, items)),
+                                    LeftInPlace::folder(&report, items, *legacy),
+                                )
+                            });
                         this.state.update(cx, |state, cx| {
                             state.meeting_deleted(
                                 this.meeting_id.clone(),
@@ -936,6 +937,8 @@ impl DeleteMeetingPrompt {
                 i18n::t(Key::ShortcutsLabelDeleteMeeting, cx),
             ),
         );
+        // The full meeting title identifies what will be deleted, even at Largest.
+        spec.scroll_title = true;
         if self.interrupted {
             spec.title.1 = t(Key::DeleteInterruptedTitle).into();
         }
@@ -1256,7 +1259,7 @@ mod tests {
                     DeleteMeetingPrompt::new(
                         state.clone(),
                         seed.meeting.clone(),
-                        "Team sync".into(),
+                        "Project Aurora — prototype review and field trials for the upcoming expedition".into(),
                         cx,
                     )
                 });
@@ -1267,7 +1270,15 @@ mod tests {
             draw(visual);
             prompt
         };
+        crate::ui::kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
         let prompt = open(visual);
+        let title = visual
+            .debug_bounds("delete-meeting-title")
+            .expect("full title in the scrolling body");
+        assert!(
+            title.size.height > visual.update(|window, _| window.rem_size() * 3.),
+            "meeting title limited to two lines"
+        );
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(

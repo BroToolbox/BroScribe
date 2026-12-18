@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::ui::kit::Button;
+use crate::ui::kit::{self, Button};
 use broscribe_platform::about::{
     AboutDocumentKind, AboutFacts, BuildInfoState, LicenceInventoryState, LocationNote, Mismatch,
     Notarization, Packaging, PlatformAboutReader, SealState, SignatureFacts, SignatureKind,
@@ -114,21 +114,26 @@ pub(super) fn open_doc_button(
     facts: &AboutFacts,
     kind: AboutDocumentKind,
 ) -> Button {
-    let button = match kind {
-        AboutDocumentKind::ThirdPartyNotices => Button::new("about-open-notices")
-            .label(i18n::t_in(locale, Key::SettingsAboutOpenNotices)),
-        AboutDocumentKind::Licence => Button::new("about-open-licence")
-            .label(i18n::t_in(locale, Key::SettingsAboutOpenLicense)),
-        AboutDocumentKind::Notice => {
-            Button::new("about-open-notice").label(i18n::t_in(locale, Key::SettingsAboutOpenNotice))
-        }
+    let (button, key) = match kind {
+        AboutDocumentKind::ThirdPartyNotices => (
+            Button::new("about-open-notices"),
+            Key::SettingsAboutOpenNotices,
+        ),
+        AboutDocumentKind::Licence => (
+            Button::new("about-open-licence"),
+            Key::SettingsAboutOpenLicense,
+        ),
+        AboutDocumentKind::Notice => (
+            Button::new("about-open-notice"),
+            Key::SettingsAboutOpenNotice,
+        ),
     };
     let path = facts
         .documents
         .iter()
         .find(|document| document.kind == kind)
         .map(|document| document.path().to_path_buf());
-    button
+    kit::wrapping_action(button, i18n::t_in(locale, key), kit::CONTROL_MD)
         .disabled(path.is_none())
         .on_click(move |_, _, cx: &mut App| {
             if let Some(path) = &path {
@@ -332,7 +337,7 @@ impl AboutView {
             return;
         }
         let run = cli.run(
-            vec!["diagnostics".into()],
+            super::settings::args(["diagnostics"]),
             ChildKind::Command,
             cx.background_executor(),
         );
@@ -653,22 +658,27 @@ impl Render for AboutView {
             .when_some(
                 self.facts.as_ref().and_then(|facts| facts.as_ref().ok()),
                 |el, facts| {
+                    let counts = i18n::t_in(locale, Key::SettingsAboutLicenseCountsToggle);
                     let disclosure = match &facts.licences {
                         LicenceInventoryState::Present(inventory) => Some(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(crate::ui::kit::focus_target(crate::ui::kit::disclosure(
-                                    "about-licence-toggle",
-                                    i18n::t_in(locale, Key::SettingsAboutLicenseCountsToggle),
-                                    self.licence_counts_open,
-                                    cx,
-                                    |this, _, cx| {
-                                        this.licence_counts_open = !this.licence_counts_open;
-                                        cx.notify();
-                                    },
-                                )))
+                                .child(kit::wrapping_action(
+                                    kit::disclosure_button(
+                                        "about-licence-toggle",
+                                        counts.into(),
+                                        self.licence_counts_open,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.licence_counts_open = !this.licence_counts_open;
+                                            cx.notify();
+                                        },
+                                    ),
+                                    counts,
+                                    kit::CONTROL_MD,
+                                ))
                                 .when(self.licence_counts_open, |el| {
                                     el.children(inventory.by_licence.iter().enumerate().map(
                                         |(i, (licence, count))| {
@@ -973,7 +983,7 @@ mod tests {
         let reader = Arc::new(FakeAboutReader::new(facts(dir.path(), APP_VERSION)));
         let runner =
             crate::test_support::runner(dir.path().join("no-cli"), dir.path().to_path_buf());
-        let (_, visual) = crate::ui::kit::root_window(cx, 520., 480., |_, cx| {
+        let (_, visual) = crate::ui::kit::root_window(cx, 440., 480., |_, cx| {
             cx.new(|cx| AboutView::new(reader, Some(runner), cx))
         });
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
@@ -984,6 +994,24 @@ mod tests {
                 "about",
                 &["Open license", "Copy diagnostics"],
             );
+        }
+        // At the minimum width the notices action can take more than one line.
+        for locale in Locale::ALL {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                let notices = gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.label() == Some(i18n::t_in(locale, Key::SettingsAboutOpenNotices))
+                    })
+                    .expect("notices action");
+                assert!(
+                    notices.bounds().right()
+                        <= window.viewport_size().width - notices.bounds().origin.x,
+                    "notices action leaves the card ({locale:?})"
+                );
+            });
         }
     }
 

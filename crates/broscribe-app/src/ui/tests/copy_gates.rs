@@ -104,9 +104,8 @@ fn prose_has_no_commands_variables_or_filenames() {
                 ("launch.rs", "broscribe maintenance disable")
                 | ("views/settings/update.rs", "broscribe update settings set --spec-stdin")
                 | ("views/settings/integrations.rs", "broscribe integrations setup google --client-secret-stdin")
-                // A Rust compiler note and an export format's file extension.
+                // A Rust compiler note.
                 | ("jobs.rs", "await `finished` when cleanup must wait for the reaping")
-                | ("views/export.rs", "JSON (.json)")
             );
             if verbatim {
                 return false;
@@ -1111,17 +1110,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     ),
     LocalizedScope::WholeFile("views/settings/providers.rs"),
     LocalizedScope::WholeFile("views/settings/templates.rs"),
-    LocalizedScope::Items(
-        "views/about.rs",
-        &[
-            "agent_protocol_in",
-            "build_text_in",
-            "signature_line_in",
-            "notarization_line_in",
-            "AboutView::diagnostics_status",
-            "AboutView::render",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/about.rs"),
     LocalizedScope::WholeFile("views/search/mod.rs"),
     LocalizedScope::WholeFile("views/search/read.rs"),
     LocalizedScope::WholeFile("views/search/render.rs"),
@@ -1131,41 +1120,9 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/library/mod.rs"),
     LocalizedScope::WholeFile("views/library/pages.rs"),
     LocalizedScope::WholeFile("views/library/render.rs"),
-    LocalizedScope::Items(
-        "views/delete_meeting.rs",
-        &[
-            "DeletePlan::words_in",
-            "DeletedText::text_in",
-            "DeletedText::read",
-            "PendingReason::read",
-            "PendingReason::words_in",
-            "delete_refusal_in",
-            "DeleteFailure::words_in",
-            "DeleteMeetingPrompt::present",
-            "DeleteMeetingPrompt::spec",
-            "DeleteMeetingPrompt::render",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/export.rs",
-        &[
-            "SectionChoice::label_in",
-            "SectionChoice::caption_in",
-            "section_choices",
-            "ExportError::message_in",
-            "ExportForm::render",
-            "ExportForm::export",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/removal_result.rs",
-        &[
-            "LeftInPlace::describe_in",
-            "left_reason_in",
-            "copy_details",
-            "show_folder",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/delete_meeting.rs"),
+    LocalizedScope::WholeFile("views/export.rs"),
+    LocalizedScope::WholeFile("views/removal_result.rs"),
     LocalizedScope::WholeFile("views/actions/render.rs"),
     LocalizedScope::WholeFile("views/actions/mod.rs"),
     LocalizedScope::WholeFile("views/actions/editor.rs"),
@@ -2050,6 +2007,12 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/search/read.rs", "no text vectors yet"),
         ("views/search/read.rs", "cancelled"),
         ("views/search/render.rs", "search-people"),
+        ("views/about.rs", "Unresolved"),
+        ("views/about.rs", "diagnostics"),
+        ("views/delete_meeting.rs", "delete"),
+        ("views/delete_meeting.rs", "deleted"),
+        ("views/export.rs", "export"),
+        ("views/removal_result.rs", "wav"),
         ("views/import_sheet.rs", "reference"),
         ("views/import_sheet.rs", "title"),
         ("views/import_sheet/transcript.rs", "import"),
@@ -3429,6 +3392,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     | "views/settings/integrations.rs"
             )
             || self.path.starts_with("views/panel/")
+            || (self.path == "views/about.rs"
+                && path_last(&expr.expr).as_deref() == Some("license"))
             || (self.path == "views/search/read.rs"
                 && path_last(&expr.expr).as_deref() == Some("note"))
             || (self.path == "views/search/mod.rs"
@@ -3475,9 +3440,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
         if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
-            if (self.path == "views/meeting/history.rs"
-                && expr_is_error_code(&expr.left)
-                && string_value(&expr.right).as_deref() == Some("meeting_edit_changed"))
+            if (self.path == "views/delete_meeting.rs"
+                && matches!(
+                    string_value(&expr.right).as_deref(),
+                    Some("deleted" | "dismissed" | "cleanup_pending" | "library_busy")
+                ))
+                || (self.path == "views/removal_result.rs"
+                    && string_value(&expr.right).as_deref() == Some("wav"))
+                || (self.path == "views/meeting/history.rs"
+                    && expr_is_error_code(&expr.left)
+                    && string_value(&expr.right).as_deref() == Some("meeting_edit_changed"))
                 || (self.path == "views/meeting/speakers.rs"
                     && path_last(&expr.left).as_deref() == Some("key")
                     && string_value(&expr.right).as_deref() == Some("pagedown"))
@@ -3550,6 +3522,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 "hardcoded UI string",
             );
         }
+        // Deletion appends a preview token and the selected disposition to argv.
+        if self.path == "views/delete_meeting.rs"
+            && method == "extend"
+            && path_last(&call.receiver).as_deref() == Some("args")
+            && let Some(Expr::Array(argv)) = call.args.first()
+        {
+            for arg in &argv.elems {
+                self.visit_allowlisted_string_expr(arg);
+            }
+            return;
+        }
         // Review's private helpers take an element ID first. The second
         // argument of identity_play is the playback key, never its caption.
         let review = self.path.starts_with("views/review/");
@@ -3599,6 +3582,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "voice_refresh_pending"
                     )
                 ))
+            || (self.path == "views/removal_result.rs" && method == "get"
+                && path_last(&call.receiver).as_deref() == Some("report"))
+            || (matches!(self.path, "views/delete_meeting.rs" | "views/export.rs")
+                && method == "push"
+                && path_last(&call.receiver).as_deref() == Some("args"))
             || (self.path == "views/meeting/mod.rs"
                 && method == "push"
                 && path_last(&call.receiver).as_deref() == Some("args")
@@ -3722,24 +3710,28 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         }
         // These controls pass literal command words to settings::args.
         // Keep checking expressions inside argv and all of the button labels.
-        if matches!(
-            self.path,
+        let command = match self.path {
+            "views/meeting/mod.rs"
+            | "views/library/mod.rs"
+            | "views/about.rs"
+            | "views/delete_meeting.rs"
+            | "views/export.rs" => tail.as_deref() == Some("settings::args"),
             "views/generate.rs"
-                | "views/meeting/mod.rs"
-                | "views/settings/agents.rs"
-                | "views/settings/update.rs"
-                | "views/settings/maintenance.rs"
-                | "views/settings/uninstall.rs"
-                | "views/activity/actions.rs"
-                | "views/library/mod.rs"
-        ) && last.as_deref() == Some("args")
-            && (!matches!(self.path, "views/meeting/mod.rs" | "views/library/mod.rs")
-                || tail.as_deref() == Some("settings::args"))
+            | "views/settings/agents.rs"
+            | "views/settings/update.rs"
+            | "views/settings/maintenance.rs"
+            | "views/settings/uninstall.rs"
+            | "views/activity/actions.rs" => last.as_deref() == Some("args"),
+            _ => false,
+        };
+        if command
             && call.args.len() == 1
             && let Expr::Array(argv) = &call.args[0]
         {
             for arg in &argv.elems {
-                if !is_str_literal(arg) {
+                if self.path == "views/delete_meeting.rs" && matches!(arg, Expr::If(_)) {
+                    self.visit_allowlisted_string_expr(arg);
+                } else if !is_str_literal(arg) {
                     self.visit_expr(arg);
                 }
             }
@@ -3840,7 +3832,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             if idx == 1
                 && matches!(
                     (path, last.as_deref()),
-                    ("views/meeting/history.rs", Some("render"))
+                    ("views/delete_meeting.rs", Some("count" | "listed"))
+                        | ("views/export.rs", Some("unsendable_path"))
+                        | ("views/meeting/history.rs", Some("render"))
                         | ("views/meeting/mod.rs", Some("claim"))
                 )
             {
@@ -3860,6 +3854,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             if idx == 0
                 && match path {
                     // Only the ID argument, never the document name, title or field label.
+                    "views/about.rs" => {
+                        matches!(
+                            last.as_deref(),
+                            Some("fact" | "alert" | "disclosure_button")
+                        ) || tail.as_deref() == Some("CliError::new")
+                    }
                     "views/meeting/mod.rs" => last.as_deref() == Some("show_folder"),
                     "views/meeting/speakers.rs" => matches!(
                         last.as_deref(),
