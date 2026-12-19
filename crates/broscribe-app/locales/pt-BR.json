@@ -3544,7 +3544,7 @@
   },
   "shell.jobs.unavailable_cli": "As tarefas em segundo plano não podem ser executadas. A ferramenta de linha de comando do BroScribe não pôde ser iniciada.",
   "shell.tray.tip": "O ícone do BroScribe está em Mostrar ícones ocultos (^) na barra de tarefas. Para mantê-lo visível, arraste-o para a barra de tarefas.",
-  "shell.tray.no_tray": "Sua área de trabalho não exibe ícones na bandeja. Os controles de gravação estão nesta janela.",
+  "shell.tray.no_tray": "Sem ícone na bandeja. Os controles de gravação estão nesta janela.",
   "notice.menu_refusal.title": "Comando de menu indisponível.",
   "notice.final_meeting.title": "Não foi possível abrir a transcrição.",
   "notice.final_meeting.wrong_library": "Abra a biblioteca e o perfil onde a reunião foi gravada e encontre-a lá.",
