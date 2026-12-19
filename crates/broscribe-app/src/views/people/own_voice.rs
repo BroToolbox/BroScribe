@@ -469,7 +469,7 @@ impl PeopleView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let group = kit::ChoiceGroup::new(
-            kit::stack().gap(kit::SPACE_2),
+            kit::stack().w_full().gap(kit::SPACE_2),
             "own-voice-options",
             i18n::t(Key::PeopleSectionWhichVoice, cx),
         );
@@ -496,7 +496,10 @@ impl PeopleView {
                 let option = if separate_playback {
                     option
                 } else {
-                    option.trailing(self.own_voice_sample(meeting, voice, ix, choice, cx))
+                    option.trailing(
+                        self.own_voice_sample(meeting, voice, ix, choice, cx)
+                            .flex_1(),
+                    )
                 };
                 group.option(option)
             });
@@ -538,10 +541,11 @@ impl PeopleView {
         ix: usize,
         choice: &Choice,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Div {
         let key: SharedString = format!("own-voice/{}/{}", meeting.id, choice.speaker).into();
         let play_key = key.clone();
         kit::stack()
+            .w_full()
             .min_w_0()
             .gap(kit::SPACE_1)
             .children(choice.sample.clone().map(|clip| {
@@ -595,6 +599,7 @@ impl PeopleView {
                     words.text(cx),
                     cx,
                 )
+                .w_full()
             }))
     }
 }

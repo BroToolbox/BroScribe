@@ -162,7 +162,7 @@ impl LibraryView {
 
     // ---- rendering ----
 
-    fn import_split_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn import_split_button(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::i18n::{self, Key, MenuKey};
         let locale = i18n::locale(cx);
         let more_aria = i18n::t_in(locale, Key::LibraryImportMoreAria);
@@ -177,6 +177,7 @@ impl LibraryView {
                 .items_center()
                 .child(
                     Button::new("library-import-button")
+                        .when(compact, |button| button.small())
                         .debug_selector(|| "library-import-button".into())
                         .icon(crate::ui::icons::IMPORT)
                         .label(i18n::t_in(locale, Key::LibraryImportButton))
@@ -187,6 +188,7 @@ impl LibraryView {
                 )
                 .child(
                     gpui::component::button::Button::new("library-import-more")
+                        .when(compact, |button| button.small())
                         .dropdown_caret(true)
                         .ghost()
                         .accessibility_label(more_aria)
@@ -223,7 +225,7 @@ impl LibraryView {
             .when(show_search, |el| {
                 el.child(self.search_control(search_disabled, cx))
             })
-            .child(self.import_split_button(cx))
+            .child(self.import_split_button(false, cx))
     }
 
     fn search_control(&self, disabled: bool, cx: &Context<Self>) -> Stateful<Div> {
@@ -481,7 +483,7 @@ impl LibraryView {
         )
     }
 
-    fn sort_picker(&self, cx: &Context<Self>) -> Div {
+    fn sort_picker(&self, compact: bool, cx: &Context<Self>) -> Div {
         div()
             .debug_selector(|| "library-sort-control".into())
             .w(rems(9.))
@@ -508,6 +510,7 @@ impl LibraryView {
                         this.search_now(cx);
                     },
                 )
+                .when(compact, |picker| picker.compact())
                 .disabled(!self.filters(cx).text.trim().is_empty()),
             )
     }
@@ -540,7 +543,7 @@ impl LibraryView {
             )
     }
 
-    fn filter_bar(&mut self, narrow: bool, cx: &Context<Self>) -> Div {
+    fn filter_bar(&mut self, narrow: bool, compact: bool, cx: &Context<Self>) -> Div {
         div()
             .debug_selector(|| "library-filter-bar".into())
             .flex()
@@ -563,7 +566,7 @@ impl LibraryView {
                         .min_w_0(),
                 )
             })
-            .child(self.sort_picker(cx).ml_auto())
+            .child(self.sort_picker(compact, cx).ml_auto())
     }
 
     fn clear_filters_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
@@ -2051,19 +2054,16 @@ impl Render for LibraryView {
             None
         };
         let narrow = window.viewport_size().width < window.rem_size() * INLINE_FILTERS_MIN_WIDTH.0;
-        // A row of filter chips adds height above the results. At large text
-        // use the chips' spacing so focusing the list keeps search in view.
+        // At large text, keep the filters above the focused list even when
+        // the shell has a tray notice or a row of filter chips is present.
         let tokens = self.filter_tokens(cx);
-        let row_gap = if self.embedded && compact_rows(window) && tokens.is_some() {
-            kit::SPACE_1
-        } else {
-            kit::SPACE_2
-        };
+        let compact = self.embedded && compact_rows(window);
+        let row_gap = if compact { kit::SPACE_1 } else { kit::SPACE_2 };
         let empty_header = (self.embedded && empty_library).then(|| {
             div()
                 .flex()
                 .justify_end()
-                .child(self.import_split_button(cx))
+                .child(self.import_split_button(false, cx))
         });
         let header = (!empty_library).then(|| {
             let embedded_controls = self.embedded.then(|| {
@@ -2074,7 +2074,7 @@ impl Render for LibraryView {
                     .gap(kit::SPACE_2)
                     .ml_auto()
                     .when(!narrow, |row| row.child(self.search_control(false, cx)))
-                    .child(self.import_split_button(cx))
+                    .child(self.import_split_button(compact, cx))
             });
             div()
                 .id("library-list-header")
@@ -2083,7 +2083,7 @@ impl Render for LibraryView {
                 .flex()
                 .flex_col()
                 .gap(row_gap)
-                .child(self.filter_bar(narrow, cx).gap_y(row_gap))
+                .child(self.filter_bar(narrow, compact, cx).gap_y(row_gap))
                 .children(tokens.map(|tokens| {
                     kit::ScrollArea::from_div(tokens).max_h(window.viewport_size().height * 0.18)
                 }))

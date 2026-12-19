@@ -406,7 +406,7 @@ impl RecordingPanel {
                                     let width = (window.rem_size() * 18.)
                                         .min(window.viewport_size().width - window.rem_size() * 3.);
                                     kit::stack()
-                                        .max_w(width)
+                                        .w(width)
                                         .children(kit::capture_access_warnings(
                                             permission,
                                             Some(status),

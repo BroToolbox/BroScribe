@@ -1706,25 +1706,33 @@ pub(crate) fn capture_access_warnings<'a>(
                 .flex()
                 .flex_wrap()
                 .items_center()
+                .min_w_0()
+                .w_full()
                 .gap_2()
-                .child(status_line_role(
-                    ("capture-access", track.index()),
-                    StatusKind::Attention,
-                    if recording.is_some() {
-                        Role::Alert
-                    } else {
-                        Role::Status
-                    },
-                    text,
-                    cx,
-                ))
                 .child(
-                    Button::new(("open-capture-privacy", track.index()))
-                        .label(i18n::t(Key::RecordAccessOpenSettings, cx))
-                        .accessibility_label(i18n::t(a11y_key, cx))
-                        .outline()
-                        .small()
-                        .on_click(move |_, _, cx| state.update(cx, |_, cx| cx.emit(event.clone()))),
+                    status_line_role(
+                        ("capture-access", track.index()),
+                        StatusKind::Attention,
+                        if recording.is_some() {
+                            Role::Alert
+                        } else {
+                            Role::Status
+                        },
+                        text,
+                        cx,
+                    )
+                    .debug_selector(|| "capture-access-message".into()),
+                )
+                .child(
+                    wrapping_action(
+                        Button::new(("open-capture-privacy", track.index()))
+                            .outline()
+                            .small(),
+                        i18n::t(Key::RecordAccessOpenSettings, cx),
+                        CONTROL_SM,
+                    )
+                    .accessibility_label(i18n::t(a11y_key, cx))
+                    .on_click(move |_, _, cx| state.update(cx, |_, cx| cx.emit(event.clone()))),
                 )
                 .id(("capture-access-row", track.index()))
         })
