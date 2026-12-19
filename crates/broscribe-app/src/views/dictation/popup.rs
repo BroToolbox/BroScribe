@@ -9,17 +9,19 @@
 use std::rc::Rc;
 
 use broscribe_core::dictation_config::{DictationPopupMode, DictationPopupPosition};
-use broscribe_platform::overlay::{DictationOverlayPlacement, OverlayPresence, RecordingOverlay};
-use gpui::component::button::ButtonVariants as _;
+use broscribe_platform::overlay::{
+    DictationOverlayPlacement, OverlayFocus, OverlayPresence, RecordingOverlay,
+};
+use gpui::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::component::{IconName, IconNamed as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, px,
-    rems, rgb, size, svg,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, FontStyle,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Pixels, Render, Role, ScrollHandle, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, StyledText, Subscription, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, px, rems, rgb, size, svg,
 };
 
 use crate::dictation::{DictationController, Done, Failure, LEVEL_STEPS, Phase, Session};
@@ -32,14 +34,28 @@ use crate::ui::{Spoken as _, assets};
 /// The open popup window; closing drops its native presence.
 pub struct PopupWindow {
     handle: WindowHandle<gpui::component::Root>,
+    view: Entity<DictationPopup>,
     _presence: Box<dyn OverlayPresence>,
 }
 
 impl PopupWindow {
+    /// Hands the keyboard back if the list took it, then closes the window.
+    /// Never call it while the popup's own window is updating (from its
+    /// click handlers): defer it to the end of the effect cycle.
     pub fn close(self, cx: &mut App) {
-        let _ = self.handle.update(cx, |_, window, cx| {
-            crate::ui::windows::close_window_checked(window, cx)
+        let view = self.view.clone();
+        // Through the untyped handle: the checked close reads the root view,
+        // which a typed update would hold.
+        let window: gpui::AnyWindowHandle = self.handle.into();
+        let _ = window.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.release_keyboard(window, cx));
+            crate::ui::windows::close_window_checked(window, cx);
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle(&self) -> WindowHandle<gpui::component::Root> {
+        self.handle
     }
 }
 
@@ -52,7 +68,8 @@ pub(crate) fn placement(position: DictationPopupPosition) -> DictationOverlayPla
 }
 
 /// Opens the popup for the controller's dictation without activating
-/// BroScribe; `None` where the platform cannot float it.
+/// BroScribe; `None` where the platform cannot float it. Reads the
+/// controller, so it runs outside the controller's own updates.
 pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Option<PopupWindow> {
     let (overlay, look) = {
         let ctl = controller.read(cx);
@@ -74,10 +91,15 @@ pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Opt
         window_background: WindowBackgroundAppearance::Transparent,
         ..assets::window_options(cx)
     };
-    let opened = cx.open_window(options, |window, cx| {
-        crate::ui::theme::follow_appearance(window, cx);
-        let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
-        cx.new(|cx| gpui::component::Root::new(view, window, cx))
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let opened = cx.open_window(options, {
+        let slot = slot.clone();
+        move |window, cx| {
+            crate::ui::theme::follow_appearance(window, cx);
+            let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            cx.new(|cx| gpui::component::Root::new(view, window, cx))
+        }
     });
     let handle = match opened {
         Ok(handle) => handle,
@@ -86,17 +108,20 @@ pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Opt
             return None;
         }
     };
+    let view = slot.borrow_mut().take()?;
     let presented = handle.update(cx, |_, window, _| {
         overlay.present_dictation_popup(&*window, placement)
     });
     match presented {
         Ok(Ok(presence)) => Some(PopupWindow {
             handle,
+            view,
             _presence: presence,
         }),
         Ok(Err(error)) => {
             tracing::warn!(code = error.code(), "dictation popup unavailable");
-            let _ = handle.update(cx, |_, window, cx| {
+            let window: gpui::AnyWindowHandle = handle.into();
+            let _ = window.update(cx, |_, window, cx| {
                 crate::ui::windows::close_window_checked(window, cx);
             });
             None
@@ -151,13 +176,18 @@ pub(crate) struct Palette {
     pub accent: Hsla,
     pub chip: Hsla,
     pub recording: Hsla,
+    /// A row under the pointer, and the keyboard's row.
+    pub hover: Hsla,
+    /// The search field's fill.
+    pub field: Hsla,
 }
 
 impl Palette {
     pub(crate) fn new(notch: bool, cx: &App) -> Self {
         let colours = brand(cx);
         if notch {
-            // The notch panel is black in every theme (D24).
+            // The notch panel is black in every theme (D24), so none of its
+            // colours come from the theme.
             Self {
                 ground: rgb(0x000000).into(),
                 rim: rgb(0x000000).into(),
@@ -166,6 +196,8 @@ impl Palette {
                 accent: rgb(0xb79cff).into(),
                 chip: rgb(0x2a2733).into(),
                 recording: rgb(0xf06a6a).into(),
+                hover: rgb(0x1f1d26).into(),
+                field: rgb(0x16151b).into(),
             }
         } else {
             Self {
@@ -176,8 +208,19 @@ impl Palette {
                 accent: colours.visor_accent,
                 chip: colours.accent_soft,
                 recording: colours.visor_recording,
+                hover: colours.visor_foreground.opacity(0.08),
+                field: colours.visor_foreground.opacity(0.06),
             }
         }
+    }
+
+    /// A ghost button drawn in this palette rather than the theme's.
+    fn ghost(self, cx: &App) -> ButtonCustomVariant {
+        ButtonCustomVariant::new(cx)
+            .color(self.ground.opacity(0.))
+            .foreground(self.ink)
+            .hover(self.hover)
+            .active(self.chip)
     }
 }
 
@@ -244,7 +287,27 @@ pub struct DictationPopup {
     search: Entity<InputState>,
     applied: Size<Pixels>,
     focus: FocusHandle,
+    /// The language list is open here.
+    list_open: bool,
+    /// The search got the keyboard when the list opened. Tracked here, not
+    /// read from the focus, because clicking a row moves focus first.
+    picker_focused: bool,
+    /// The keyboard's row among the pickable rows.
+    selected: usize,
+    list_scroll: ScrollHandle,
     _subscriptions: [Subscription; 2],
+}
+
+/// The rows of the list a person can pick, with their row index.
+fn pickable(rows: &[LanguageRow]) -> Vec<(usize, Option<String>)> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(index, row)| match row {
+            LanguageRow::DontTranslate => Some((index, None)),
+            LanguageRow::Language(tag) => Some((index, Some(tag.clone()))),
+            LanguageRow::Heading(_) => None,
+        })
+        .collect()
 }
 
 impl DictationPopup {
@@ -261,22 +324,23 @@ impl DictationPopup {
             this.follow(window, cx);
             cx.notify();
         });
-        let typed =
-            cx.subscribe_in(
-                &search,
-                window,
-                |this, _, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => this.pick_first(cx),
-                    _ => {}
-                },
-            );
+        let typed = cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                this.selected = 0;
+                this.list_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        });
         Self {
             controller,
             notch,
             search,
             applied: content_size(None, DictationPopupMode::WithText, false),
             focus: cx.focus_handle(),
+            list_open: false,
+            picker_focused: false,
+            selected: 0,
+            list_scroll: ScrollHandle::new(),
             _subscriptions: [watch, typed],
         }
     }
@@ -285,38 +349,90 @@ impl DictationPopup {
         !session.partial.trim().is_empty()
     }
 
-    /// Snaps the window to the state's size and moves focus with the
-    /// language list: typing goes to its search only while it is open.
+    /// Whether the open list shows its search (it has the keyboard).
+    #[cfg(test)]
+    pub(crate) fn searching(&self) -> bool {
+        self.list_open && self.picker_focused
+    }
+
+    fn overlay(&self, cx: &App) -> Rc<dyn RecordingOverlay> {
+        self.controller.read(cx).overlay().clone()
+    }
+
+    /// Snaps the window to the state's size and moves the keyboard with the
+    /// language list.
     fn follow(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let controller = self.controller.read(cx);
-        let Some(session) = controller.session() else {
-            return;
+        let (wanted, open, position) = {
+            let controller = self.controller.read(cx);
+            let Some(session) = controller.session() else {
+                return;
+            };
+            let look = Look::of(controller, cx);
+            (
+                content_size(Some(session), look.mode, Self::has_text(session)),
+                session.languages_open,
+                look.position,
+            )
         };
-        let look = Look::of(controller, cx);
-        let overlay: Rc<dyn RecordingOverlay> = controller.overlay().clone();
-        let open = session.languages_open;
-        let wanted = content_size(Some(session), look.mode, Self::has_text(session));
+        let overlay = self.overlay(cx);
         if wanted != self.applied {
             let clearance = window.viewport_size().height - self.applied.height;
             self.applied = wanted;
             window.resize(size(wanted.width, wanted.height + clearance.max(px(0.))));
-            if let Err(error) =
-                overlay.reposition_dictation_popup(&*window, placement(look.position))
-            {
+            if let Err(error) = overlay.reposition_dictation_popup(&*window, placement(position)) {
                 tracing::debug!(code = error.code(), "repositioning the dictation popup");
             }
+            // The popup follows the pointer's display, which may have no notch.
+            self.notch = position == DictationPopupPosition::Notch
+                && overlay.notch_geometry_at_pointer().is_some();
         }
-        let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
-        if open && !searching {
-            let _ = overlay.focus_for_user_request(&*window);
+        if open && !self.list_open {
+            self.list_open = true;
+            self.selected = 0;
+            self.list_scroll.scroll_to_item(0);
+            self.claim_keyboard(&overlay, window, cx);
+        } else if !open && self.list_open {
+            self.list_open = false;
+            self.release_keyboard(window, cx);
+        }
+    }
+
+    /// Asks for the keyboard for the search. Only a panel that really became
+    /// key takes Esc from the global shortcut; otherwise (BroScribe in the
+    /// background) the list works by pointer and Esc still cancels.
+    fn claim_keyboard(
+        &mut self,
+        overlay: &Rc<dyn RecordingOverlay>,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = matches!(
+            overlay.focus_for_user_request(&*window),
+            Ok(OverlayFocus::Native)
+        );
+        self.picker_focused = focused;
+        if focused {
             self.search.update(cx, |search, cx| {
                 search.set_value("", window, cx);
                 search.focus(window, cx);
             });
-        } else if !open && searching {
-            let _ = overlay.return_user_focus(&*window);
-            self.focus.focus(window, cx);
         }
+        self.controller
+            .update(cx, |ctl, _| ctl.set_picker_focus(focused));
+    }
+
+    /// Hands the keyboard back to where it was, if the list took it.
+    pub(crate) fn release_keyboard(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.picker_focused) {
+            return;
+        }
+        if let Err(error) = self.overlay(cx).return_user_focus(&*window) {
+            tracing::debug!(
+                code = error.code(),
+                "returning focus from the dictation popup"
+            );
+        }
+        self.focus.focus(window, cx);
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -326,17 +442,33 @@ impl DictationPopup {
         }
     }
 
-    /// Enter in the search picks the first language shown.
-    fn pick_first(&mut self, cx: &mut Context<Self>) {
-        let first = self.rows(cx).into_iter().find_map(|row| match row {
-            LanguageRow::DontTranslate => Some(None),
-            LanguageRow::Language(tag) => Some(Some(tag)),
-            LanguageRow::Heading(_) => None,
-        });
-        if let Some(target) = first {
-            self.controller
-                .update(cx, |ctl, cx| ctl.set_translate(target, cx));
+    /// Up and Down move through the list, Enter picks; before the search
+    /// field sees them.
+    fn list_keys(&mut self, event: &KeyDownEvent, _: &mut gpui::Window, cx: &mut Context<Self>) {
+        if !self.list_open || event.keystroke.modifiers.modified() {
+            return;
         }
+        let rows = self.rows(cx);
+        let pickable = pickable(&rows);
+        if pickable.is_empty() {
+            return;
+        }
+        let last = pickable.len() - 1;
+        match event.keystroke.key.as_str() {
+            "down" => self.selected = (self.selected.min(last) + 1).min(last),
+            "up" => self.selected = self.selected.min(last).saturating_sub(1),
+            "enter" => {
+                let target = pickable[self.selected.min(last)].1.clone();
+                cx.stop_propagation();
+                self.controller
+                    .update(cx, |ctl, cx| ctl.set_translate(target, cx));
+                return;
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        self.list_scroll.scroll_to_item(pickable[self.selected].0);
+        cx.notify();
     }
 
     fn rows(&self, cx: &App) -> Vec<LanguageRow> {
@@ -346,7 +478,7 @@ impl DictationPopup {
             &config.dictation.recent_translate_languages,
             &self.search.read(cx).value(),
             i18n::locale(cx),
-            9,
+            usize::MAX,
         )
     }
 
@@ -358,9 +490,23 @@ impl DictationPopup {
     ) -> gpui::AnyElement {
         let locale = i18n::locale(cx);
         let rows = self.rows(cx);
+        let preferred = self
+            .controller
+            .read(cx)
+            .app_config(cx)
+            .effective_preferred_languages();
+        let keyboard_row = self
+            .picker_focused
+            .then(|| pickable(&rows))
+            .and_then(|pickable| {
+                pickable
+                    .get(self.selected.min(pickable.len().saturating_sub(1)))
+                    .map(|(index, _)| *index)
+            });
         let empty = !rows
             .iter()
             .any(|row| !matches!(row, LanguageRow::Heading(_)));
+        let in_yours = i18n::t_in(locale, Key::SelectLanguageInYourLanguages);
         let list = rows.into_iter().enumerate().map(|(index, row)| match row {
             LanguageRow::Heading(key) => div()
                 .pt(kit::SPACE_2)
@@ -382,15 +528,26 @@ impl DictationPopup {
                         String::new(),
                     ),
                 };
+                // Your languages carry ★, said as "In Your languages".
+                let yours = target
+                    .as_deref()
+                    .is_some_and(|tag| preferred.iter().any(|p| p.eq_ignore_ascii_case(tag)));
+                let spoken: SharedString = if yours {
+                    format!("{label}, {in_yours}").into()
+                } else {
+                    label.clone().into()
+                };
                 let checked = target.as_deref().map(str::to_lowercase)
                     == selected.as_deref().map(str::to_lowercase);
                 let controller = self.controller.clone();
                 Button::new(("dictation-popup-language", index))
-                    .ghost()
+                    .custom(palette.ghost(cx))
+                    .tab_stop(false)
                     .small()
                     .w_full()
-                    .accessibility_label(label.clone())
+                    .accessibility_label(spoken)
                     .toggled(checked)
+                    .when(keyboard_row == Some(index), |row| row.bg(palette.hover))
                     .child(
                         div()
                             .w_full()
@@ -398,7 +555,11 @@ impl DictationPopup {
                             .items_center()
                             .gap(kit::SPACE_2)
                             .text_color(palette.ink)
-                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(div().flex_1().min_w_0().truncate().child(if yours {
+                                format!("★ {label}")
+                            } else {
+                                label.to_string()
+                            }))
                             .child(
                                 div()
                                     .flex_none()
@@ -425,16 +586,36 @@ impl DictationPopup {
             .id("dictation-popup-languages")
             .role(Role::Group)
             .aria_label(i18n::t_in(locale, Key::DictationPopupTranslateInto))
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap_0()
+            .gap_1()
             .p(kit::SPACE_2)
+            // Typing needs the keyboard; without it the list is picked by pointer.
+            .when(self.picker_focused, |el| {
+                el.child(
+                    div().flex_none().text_color(palette.ink).child(
+                        Input::new(&self.search)
+                            .small()
+                            .bg(palette.field)
+                            .border_color(palette.chip)
+                            .text_color(palette.ink)
+                            .aria_label(i18n::t_in(locale, Key::DictationPopupSearch)),
+                    ),
+                )
+            })
+            // The search owns the list: Up and Down move through it, so the
+            // rows are no Tab stops.
             .child(
-                Input::new(&self.search)
-                    .small()
-                    .aria_label(i18n::t_in(locale, Key::DictationPopupSearch)),
+                kit::scroll_y("dictation-popup-language-rows")
+                    .track_scroll(&self.list_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .children(list),
             )
-            .children(list)
             .when(empty, |el| {
                 el.child(
                     div()
@@ -530,15 +711,34 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
         Failure::Microphone => Key::DictationPopupMicrophone,
         Failure::Agent => Key::DictationPopupAgent,
         Failure::Meeting => Key::DictationPopupMeeting,
+        Failure::MeetingStopped => Key::DictationPopupMeetingStopped,
         Failure::KeptInRecent => Key::DictationPopupKept,
         Failure::Failed => Key::DictationPopupFailed,
     }
 }
 
-/// The preview, ending in its tentative words (italic, muted). Only the
-/// latest part shows, so the popup never grows past two lines.
+/// The preview, ending in its tentative words (italic, muted); the words
+/// before them stay upright. Only the latest part shows, so the popup never
+/// grows past two lines.
 fn preview(text: &str, palette: Palette) -> gpui::Div {
+    let (shown, tentative) = preview_text(text);
+    let highlight = HighlightStyle {
+        font_style: Some(FontStyle::Italic),
+        color: Some(palette.muted),
+        ..HighlightStyle::default()
+    };
+    div()
+        .w_full()
+        .whitespace_normal()
+        .text_role(TextRole::Body)
+        .text_color(palette.ink)
+        .child(StyledText::new(shown).with_highlights([(tentative, highlight)]))
+}
+
+/// The preview's visible text and the byte range of its last two words.
+pub(crate) fn preview_text(text: &str) -> (String, std::ops::Range<usize>) {
     const SHOWN: usize = 110;
+    const TENTATIVE: usize = 2;
     let text = text.trim();
     let start = text
         .char_indices()
@@ -550,18 +750,23 @@ fn preview(text: &str, palette: Palette) -> gpui::Div {
     } else {
         text.to_owned()
     };
-    let words: Vec<&str> = shown.split_whitespace().collect();
-    let split = words.len().saturating_sub(2);
-    let (committed, tail) = (words[..split].join(" "), words[split..].join(" "));
-    div()
-        .w_full()
-        .whitespace_normal()
-        .text_role(TextRole::Body)
-        .italic()
-        .text_color(palette.ink)
-        .child(committed)
-        .child(" ")
-        .child(div().text_color(palette.muted).child(tail))
+    let tail = shown
+        .char_indices()
+        .filter(|&(index, c)| {
+            !c.is_whitespace()
+                && shown[..index]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .nth(TENTATIVE - 1)
+        .unwrap_or(0);
+    let end = shown.len();
+    (shown, tail..end)
 }
 
 impl Focusable for DictationPopup {
@@ -580,6 +785,7 @@ impl Render for DictationPopup {
             .id("dictation-popup")
             .debug_selector(|| "dictation-popup".into())
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::list_keys))
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .flex()
@@ -596,7 +802,7 @@ impl Render for DictationPopup {
             return shell;
         };
         let phase = session.phase;
-        let active = session.is_active();
+        let active = session.can_cancel();
         let text = (mode == DictationPopupMode::WithText && Self::has_text(session))
             .then(|| session.partial.clone());
         let (signal, label): (gpui::AnyElement, SharedString) = match phase {
@@ -650,7 +856,7 @@ impl Render for DictationPopup {
             let open = session.languages_open;
             let controller = self.controller.clone();
             Button::new("dictation-popup-translate")
-                .ghost()
+                .custom(palette.ghost(cx))
                 .xsmall()
                 .accessibility_label(i18n::fmt_in(
                     locale,
@@ -695,9 +901,14 @@ impl Render for DictationPopup {
         let cancel = active.then(|| {
             let controller = self.controller.clone();
             Button::new("dictation-popup-cancel")
-                .ghost()
+                .custom(palette.ghost(cx))
                 .xsmall()
-                .icon(crate::ui::icons::DISMISS)
+                .child(
+                    svg()
+                        .path(crate::ui::icons::DISMISS.path())
+                        .size(px(14.))
+                        .text_color(palette.ink),
+                )
                 .accessibility_label(i18n::t_in(locale, Key::DictationPopupCancel))
                 .tooltip(i18n::t_in(locale, Key::DictationPopupCancelTitle))
                 .on_click(move |_, _, cx| controller.update(cx, |ctl, cx| ctl.cancel(cx)))

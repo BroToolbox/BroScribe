@@ -10,6 +10,7 @@ pub mod chime;
 pub mod link;
 pub mod shortcuts;
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
 };
 use broscribe_core::dictation_config::{DictationAfterAction, DictationConfig, DictationPopupMode};
-use broscribe_ipc::dictation::{DictationEvent, DictationMode, DictationStart, DictationState};
+use broscribe_ipc::dictation::{DictationEvent, DictationMode, DictationStart};
 use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::overlay::{OverlayCapability, RecordingOverlay};
 use broscribe_platform::{
@@ -28,7 +29,7 @@ use broscribe_platform::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui::{App, AppContext as _, Context, Entity, Subscription, Task};
+use gpui::{App, AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
 
 use self::chime::Cue;
 use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
@@ -43,6 +44,8 @@ pub const LEVEL_STEPS: u8 = 6;
 const RESULT_HOLD: Duration = Duration::from_millis(1600);
 /// The longest recents list the app reads (`history_max` tops out at 100).
 const RECENTS_CAP: usize = 100;
+/// How long past its own length the start chime may hold the microphone.
+const CUE_GRACE: Duration = Duration::from_millis(400);
 
 /// The platform services dictation uses, injected so tests use fakes.
 pub struct DictationPlatform {
@@ -90,8 +93,10 @@ pub enum Failure {
     NoSound,
     Microphone,
     Agent,
-    /// A meeting recording took the microphone.
+    /// A meeting recording took the microphone; the text so far is in Recent.
     Meeting,
+    /// A meeting recording took the microphone before any text was heard.
+    MeetingStopped,
     /// Processing failed; the text heard so far is in Recent.
     KeptInRecent,
     Failed,
@@ -107,6 +112,13 @@ pub enum Phase {
     Failed(Failure),
 }
 
+/// What went wrong with a Recent row's action, shown on the Dictation tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentIssue {
+    Play,
+    Remove,
+}
+
 pub struct Session {
     serial: u64,
     pub origin: Origin,
@@ -116,13 +128,25 @@ pub struct Session {
     pub partial: String,
     /// The audio level in `0..=LEVEL_STEPS`.
     pub level: u8,
-    /// The translation target, `None` to keep the spoken language.
+    /// The translation target shown, `None` to keep the spoken language.
     pub translate: Option<String>,
+    /// The target the agent holds; `translate` returns to it when the agent
+    /// refuses a later pick.
+    translate_agreed: Option<String>,
+    /// Picks sent and not yet answered.
+    translate_pending: usize,
     pub languages_open: bool,
+    /// The popup's language search holds the keyboard, so Esc is the list's.
+    pub picker_has_focus: bool,
     commands: Option<mpsc::UnboundedSender<LinkCommand>>,
     started: bool,
     finish_requested: bool,
-    cancel_requested: bool,
+    /// The agent sent the dictation's end; the connection closing after it
+    /// says nothing more.
+    ipc_ended: bool,
+    /// The text is committed and being delivered: Esc can no longer take it
+    /// back, and the result settles exactly once.
+    pub delivering: bool,
 }
 
 impl Session {
@@ -135,6 +159,11 @@ impl Session {
 
     pub fn is_test(&self) -> bool {
         self.origin == Origin::Test
+    }
+
+    /// Whether Esc or the popup's Cancel would still drop the dictation.
+    pub fn can_cancel(&self) -> bool {
+        self.is_active() && !self.delivering
     }
 
     fn send(&self, command: LinkCommand) {
@@ -156,13 +185,23 @@ pub enum Notice {
 }
 
 pub struct DictationController {
-    state: Entity<AppState>,
+    /// Weak: the app state holds this controller.
+    state: WeakEntity<AppState>,
+    data_dir: PathBuf,
     platform: DictationPlatform,
     hotkeys: Option<Box<dyn HotkeySubscription>>,
+    /// The bindings the platform accepted.
     registered: Option<HotkeyBindings>,
+    /// Bindings the platform refused, not retried until they change or the
+    /// permissions are read again.
+    refused: Option<HotkeyBindings>,
     hotkey_issues: Vec<HotkeyRegistrationIssue>,
     hotkeys_unavailable: bool,
     hotkey_tx: mpsc::UnboundedSender<HotkeyAction>,
+    /// Whether the global Escape shortcut is armed.
+    cancel_armed: bool,
+    /// Settings › Dictation is recording a shortcut: shortcut actions wait.
+    recording_shortcut: bool,
     permissions: HotkeyPermissions,
     capabilities: HotkeyCapabilities,
     session: Option<Session>,
@@ -172,8 +211,12 @@ pub struct DictationController {
     recents_failed: bool,
     recents_generation: u64,
     fresh: Option<DictationId>,
+    recent_issue: Option<RecentIssue>,
     popup: Option<crate::views::dictation::popup::PopupWindow>,
-    player_owner: Option<u64>,
+    /// The kept audio playing and the player claim it holds.
+    playing: Option<(DictationId, u64)>,
+    #[cfg(test)]
+    delivery_hold: Option<futures::channel::oneshot::Receiver<()>>,
     _watch: Subscription,
     _hotkey_loop: Task<()>,
 }
@@ -193,16 +236,21 @@ impl DictationController {
             }
         });
         let watch = cx.observe(&state, |this, _, cx| this.sync_shortcuts(cx));
+        let data_dir = state.read(cx).paths().data_dir.clone();
         let mut this = Self {
             permissions: platform.monitor.permissions(),
             capabilities: platform.monitor.capabilities(),
-            state,
+            state: state.downgrade(),
+            data_dir,
             platform,
             hotkeys: None,
             registered: None,
+            refused: None,
             hotkey_issues: Vec::new(),
             hotkeys_unavailable: false,
             hotkey_tx,
+            cancel_armed: false,
+            recording_shortcut: false,
             session: None,
             serial: 0,
             last_failure: None,
@@ -210,8 +258,11 @@ impl DictationController {
             recents_failed: false,
             recents_generation: 0,
             fresh: None,
+            recent_issue: None,
             popup: None,
-            player_owner: None,
+            playing: None,
+            #[cfg(test)]
+            delivery_hold: None,
             _watch: watch,
             _hotkey_loop: hotkey_loop,
         };
@@ -234,7 +285,13 @@ impl DictationController {
     }
 
     pub fn app_config<'a>(&self, cx: &'a App) -> &'a broscribe_core::config::Config {
-        self.state.read(cx).config()
+        static CLOSING: std::sync::OnceLock<broscribe_core::config::Config> =
+            std::sync::OnceLock::new();
+        match self.state.upgrade() {
+            Some(state) => state.read(cx).config(),
+            // Only while the app shuts down.
+            None => CLOSING.get_or_init(broscribe_core::config::Config::default),
+        }
     }
 
     pub fn host(&self) -> HostPlatform {
@@ -281,22 +338,51 @@ impl DictationController {
         self.fresh.as_ref()
     }
 
+    /// The Recent entry whose kept audio is playing.
+    pub fn playing(&self) -> Option<&DictationId> {
+        self.playing.as_ref().map(|(id, _)| id)
+    }
+
+    pub fn recent_issue(&self) -> Option<RecentIssue> {
+        self.recent_issue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popup_window(&self) -> Option<gpui::AnyWindowHandle> {
+        self.popup.as_ref().map(|popup| popup.handle().into())
+    }
+
+    /// Holds the next delivery until the returned sender fires or drops.
+    #[cfg(test)]
+    pub(crate) fn hold_next_delivery(&mut self) -> futures::channel::oneshot::Sender<()> {
+        let (release, hold) = futures::channel::oneshot::channel();
+        self.delivery_hold = Some(hold);
+        release
+    }
+
     // ---------------------------------------------------------------------
     // Shortcuts
     // ---------------------------------------------------------------------
 
     /// Registers exactly the enabled shortcuts, and none when all are off.
+    /// The cache follows what the platform accepted.
     fn sync_shortcuts(&mut self, cx: &mut Context<Self>) {
         let wanted = shortcuts::bindings(self.config(cx), self.platform.host);
         if self.registered == Some(wanted) {
+            self.refused = None;
             return;
         }
-        self.registered = Some(wanted);
+        if self.refused == Some(wanted) {
+            return;
+        }
         self.hotkey_issues.clear();
         if wanted == HotkeyBindings::default() {
             // Dropping the subscription releases every registration.
             self.hotkeys = None;
+            self.registered = Some(wanted);
+            self.refused = None;
             self.hotkeys_unavailable = false;
+            self.cancel_armed = false;
             cx.notify();
             return;
         }
@@ -312,39 +398,66 @@ impl DictationController {
                     .start(wanted, callback)
                     .map(|(hotkeys, report)| {
                         self.hotkeys = Some(hotkeys);
+                        // A new registration starts with Escape inactive.
+                        self.cancel_armed = false;
                         report
                     })
             }
         };
         match report {
             Ok(report) => {
+                self.registered = Some(wanted);
+                self.refused = None;
                 self.hotkeys_unavailable = false;
                 self.hotkey_issues = report.failed;
             }
             Err(error) => {
                 tracing::warn!(code = error.code(), "dictation shortcuts unavailable");
+                self.refused = Some(wanted);
                 self.hotkeys_unavailable = true;
             }
         }
-        // A new registration starts with Escape inactive.
-        if self.is_active() {
-            self.set_cancel_active(true);
-        }
+        self.sync_cancel_hotkey();
         self.permissions = self.platform.monitor.permissions();
         cx.notify();
     }
 
-    fn set_cancel_active(&self, active: bool) {
-        if let Some(hotkeys) = &self.hotkeys
-            && let Err(error) = hotkeys.set_cancel_active(active)
-        {
-            tracing::warn!(code = error.code(), "dictation Escape shortcut");
+    /// Arms the global Escape shortcut exactly while a started dictation can
+    /// still be cancelled and Esc is not the language search's.
+    fn sync_cancel_hotkey(&mut self) {
+        let arm = !self.recording_shortcut
+            && self.session.as_ref().is_some_and(|s| {
+                s.can_cancel() && s.started && !(s.languages_open && s.picker_has_focus)
+            });
+        let Some(hotkeys) = &self.hotkeys else {
+            self.cancel_armed = false;
+            return;
+        };
+        if arm == self.cancel_armed {
+            return;
+        }
+        match hotkeys.set_cancel_active(arm) {
+            Ok(()) => self.cancel_armed = arm,
+            Err(error) => tracing::warn!(code = error.code(), "dictation Escape shortcut"),
         }
     }
 
-    /// Re-reads permissions without prompting (when a dictation view opens).
+    /// Settings › Dictation records a shortcut: until it ends, shortcut
+    /// actions are ignored and Escape goes to the recorder.
+    pub fn set_recording_shortcut(&mut self, recording: bool) {
+        if self.recording_shortcut != recording {
+            self.recording_shortcut = recording;
+            self.sync_cancel_hotkey();
+        }
+    }
+
+    /// Re-reads permissions without prompting (when a dictation view opens),
+    /// and lets refused shortcuts be tried again.
     pub fn refresh_permissions(&mut self, cx: &mut Context<Self>) {
         let permissions = self.platform.monitor.permissions();
+        if self.refused.take().is_some() {
+            self.sync_shortcuts(cx);
+        }
         if permissions != self.permissions {
             self.permissions = permissions;
             cx.notify();
@@ -360,12 +473,12 @@ impl DictationController {
             )
         };
         let mut notices = Vec::new();
-        if self
-            .state
-            .read(cx)
-            .daemon()
-            .is_some_and(|daemon| !daemon.read(cx).connected)
-        {
+        if self.state.upgrade().is_some_and(|state| {
+            state
+                .read(cx)
+                .daemon()
+                .is_some_and(|daemon| !daemon.read(cx).connected)
+        }) {
             notices.push(Notice::Agent);
         }
         if config.hold_enabled
@@ -397,16 +510,20 @@ impl DictationController {
     }
 
     fn hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        if self.recording_shortcut {
+            return;
+        }
         let active = self
             .session
             .as_ref()
             .filter(|s| s.is_active())
             .map(|s| s.origin);
+        let hold = Origin::Shortcut(DictationMode::Hold);
         match (action, active) {
             (HotkeyAction::HoldDown, None) => {
-                self.start(Origin::Shortcut(DictationMode::Hold), cx);
+                self.start(hold, cx);
             }
-            (HotkeyAction::HoldUp, Some(Origin::Shortcut(DictationMode::Hold))) => {
+            (HotkeyAction::HoldUp, Some(origin)) if origin == hold => {
                 self.finish(cx);
             }
             (HotkeyAction::Toggle, None) => {
@@ -415,11 +532,12 @@ impl DictationController {
             (HotkeyAction::AiToggle, None) => {
                 self.start(Origin::Shortcut(DictationMode::Ai), cx);
             }
-            (HotkeyAction::Toggle | HotkeyAction::AiToggle, Some(origin))
-                if origin != Origin::Shortcut(DictationMode::Hold) =>
-            {
+            (HotkeyAction::Toggle | HotkeyAction::AiToggle, Some(origin)) if origin != hold => {
                 self.finish(cx);
             }
+            // During a hold the Fn monitor reports another key as Cancel and
+            // forgets the hold, so no release follows: cancel outright.
+            (HotkeyAction::Cancel, Some(origin)) if origin == hold => self.cancel(cx),
             (HotkeyAction::Cancel, Some(_)) => self.escape(cx),
             _ => {}
         }
@@ -444,9 +562,16 @@ impl DictationController {
             return;
         }
         // The target is the app in front now, before anything of ours shows.
+        // Without one, nothing is pasted or typed anywhere.
         let target = match origin {
             Origin::Test => None,
-            Origin::Shortcut(_) => self.platform.output.capture_target().ok(),
+            Origin::Shortcut(_) => match self.platform.output.capture_target() {
+                Ok(target) => Some(target),
+                Err(error) => {
+                    tracing::debug!(code = error.code(), "finding the app in front");
+                    None
+                }
+            },
         };
         let config = self.config(cx).clone();
         let mode = match origin {
@@ -468,51 +593,89 @@ impl DictationController {
             partial: String::new(),
             level: 0,
             translate: translate.clone(),
+            translate_agreed: translate,
+            translate_pending: 0,
             languages_open: false,
+            picker_has_focus: false,
             commands: None,
             started: false,
             finish_requested: false,
-            cancel_requested: false,
+            ipc_ended: false,
+            delivering: false,
         });
         self.last_failure = None;
         self.close_popup(cx);
         if config.popup != DictationPopupMode::None && self.popup_supported() {
-            self.popup = crate::views::dictation::popup::open(cx.entity(), cx);
+            self.open_popup_later(serial, cx);
         }
         // The start chime plays before the agent mutes system audio.
-        let wait = if config.sound_enabled {
+        let chime = if config.sound_enabled {
             self.play_cue(config.sound_name, Cue::Start)
         } else {
-            Duration::ZERO
+            None
         };
         let params = DictationStart {
             mode,
             target_app: target_app.filter(|app| !app.trim().is_empty() && app.len() <= 512),
             emit_partials: config.popup == DictationPopupMode::WithText,
             ai_rewrite: mode == DictationMode::Ai,
-            translate_to: translate,
+            // Taken from the session when the agent is asked, so a pick made
+            // during the chime counts.
+            translate_to: None,
         };
         cx.notify();
-        if wait.is_zero() {
-            self.open_link(serial, params, cx);
-        } else {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |this, cx| this.open_link(serial, params, cx));
-            })
-            .detach();
+        match chime {
+            None => self.open_link(serial, params, cx),
+            Some((done, length)) => {
+                cx.spawn(async move |this, cx| {
+                    // A stalled device never holds the dictation back long.
+                    let limit = cx.background_executor().timer(length + CUE_GRACE);
+                    let _ = futures::future::select(done, limit).await;
+                    let _ = this.update(cx, |this, cx| this.open_link(serial, params, cx));
+                })
+                .detach();
+            }
         }
     }
 
-    fn open_link(&mut self, serial: u64, params: DictationStart, cx: &mut Context<Self>) {
+    /// Opens the popup after the current update, so the popup can read the
+    /// controller, and only if this dictation still wants it.
+    fn open_popup_later(&self, serial: u64, cx: &mut Context<Self>) {
+        let controller = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
+            if !controller.read(cx).wants_popup(serial) {
+                return;
+            }
+            let Some(popup) = crate::views::dictation::popup::open(controller.clone(), cx) else {
+                return;
+            };
+            controller.update(cx, |this, cx| {
+                this.close_popup(cx);
+                this.popup = Some(popup);
+            });
+        });
+    }
+
+    fn wants_popup(&self, serial: u64) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.serial == serial && s.is_active())
+    }
+
+    fn open_link(&mut self, serial: u64, mut params: DictationStart, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
             return;
         };
-        if session.cancel_requested || session.finish_requested {
+        if session.finish_requested {
             // Let go before the microphone opened: nothing to write.
             self.end(cx);
             return;
         }
+        params.translate_to.clone_from(&session.translate);
+        session.translate_agreed.clone_from(&session.translate);
         let LinkSession {
             mut events,
             commands,
@@ -535,20 +698,31 @@ impl DictationController {
 
     fn link_event(&mut self, serial: u64, event: LinkEvent, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
+            // A cancelled dictation the agent finished anyway is in Recent.
+            if matches!(
+                event,
+                LinkEvent::Dictation(
+                    DictationEvent::Completed { .. } | DictationEvent::Preempted { .. }
+                )
+            ) {
+                self.refresh_recents(cx);
+            }
             return;
         };
+        if matches!(&event, LinkEvent::Dictation(event) if link::is_terminal(event)) {
+            if session.ipc_ended {
+                return;
+            }
+            session.ipc_ended = true;
+        }
         match event {
             LinkEvent::Started(_) => {
                 session.started = true;
-                if session.cancel_requested {
-                    session.send(LinkCommand::Cancel);
-                    return;
-                }
                 session.phase = Phase::Listening;
                 if session.finish_requested {
                     session.send(LinkCommand::Finish);
                 }
-                self.set_cancel_active(true);
+                self.sync_cancel_hotkey();
             }
             LinkEvent::Dictation(DictationEvent::Level { level, .. }) => {
                 let step = quantize(level);
@@ -564,9 +738,14 @@ impl DictationController {
                 session.partial = text;
             }
             LinkEvent::Dictation(DictationEvent::Processing { .. }) => {
+                if !session.is_active() {
+                    return;
+                }
                 session.phase = Phase::Writing;
                 session.level = 0;
                 session.languages_open = false;
+                session.picker_has_focus = false;
+                self.sync_cancel_hotkey();
             }
             LinkEvent::Dictation(DictationEvent::Completed { entry, .. }) => {
                 self.complete(serial, *entry, cx);
@@ -580,25 +759,34 @@ impl DictationController {
                 self.fail(failure, cx);
                 return;
             }
-            LinkEvent::Dictation(DictationEvent::Preempted { .. }) => {
-                self.fail(Failure::Meeting, cx);
+            LinkEvent::Dictation(DictationEvent::Preempted { dictation_id, .. }) => {
+                self.preempted(serial, dictation_id, cx);
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Cancelled { .. }) => {
-                if session.cancel_requested {
-                    self.end(cx);
-                } else {
-                    // Finished with nothing recognised.
-                    self.fail(Failure::NoSound, cx);
-                }
+                // Finished with nothing recognised (a cancel ends the session
+                // before its echo arrives).
+                self.fail(Failure::NoSound, cx);
                 return;
             }
-            LinkEvent::Closed(error) => {
-                if !session.is_active() {
-                    return;
+            LinkEvent::TranslateAccepted(target) => {
+                session.translate_pending = session.translate_pending.saturating_sub(1);
+                session.translate_agreed.clone_from(&target);
+                if session.translate_pending == 0 {
+                    session.translate.clone_from(&target);
                 }
-                if session.cancel_requested {
-                    self.end(cx);
+                self.remember_translate(target, cx);
+            }
+            LinkEvent::TranslateRejected(_) => {
+                session.translate_pending = session.translate_pending.saturating_sub(1);
+                if session.translate_pending == 0 {
+                    session.translate.clone_from(&session.translate_agreed);
+                }
+            }
+            LinkEvent::Closed(error) => {
+                // After the agent's end (or while text is delivered) the
+                // connection closing is the normal goodbye.
+                if !session.is_active() || session.ipc_ended || session.delivering {
                     return;
                 }
                 let failure = match error.as_ref().map(|e| e.code.as_str()) {
@@ -617,7 +805,7 @@ impl DictationController {
 
     /// Release, or the second press: write what was said.
     pub fn finish(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut().filter(|s| s.is_active()) else {
+        let Some(session) = self.session.as_mut().filter(|s| s.can_cancel()) else {
             return;
         };
         if session.finish_requested {
@@ -641,31 +829,26 @@ impl DictationController {
         }
     }
 
-    /// Drops what was said; nothing is written or pasted.
+    /// Drops what was said, in every state before delivery: the popup goes at
+    /// once and the connection is let go, which cancels the capture (the
+    /// agent's end, if it raced, only refreshes Recent). Once the text is
+    /// being delivered there is nothing left to cancel.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        if !session.is_active() {
-            self.end(cx);
+        if session.delivering {
             return;
         }
-        session.cancel_requested = true;
-        if session.started {
+        if session.is_active() {
             session.send(LinkCommand::Cancel);
-            // Gone from view at once; the agent confirms in the background.
-            self.set_cancel_active(false);
-            self.close_popup(cx);
-            cx.notify();
-        } else if session.commands.is_none() {
-            self.end(cx);
         }
+        self.end(cx);
     }
 
-    /// Opens or closes the popup's language list. While it is open, Esc
-    /// belongs to the list, so the global Escape shortcut is released.
+    /// Opens or closes the popup's language list.
     pub fn set_languages_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut().filter(|s| s.is_active()) else {
+        let Some(session) = self.session.as_mut().filter(|s| s.can_cancel()) else {
             return;
         };
         let open = open && session.phase != Phase::Writing;
@@ -673,39 +856,88 @@ impl DictationController {
             return;
         }
         session.languages_open = open;
-        self.set_cancel_active(!open);
+        if !open {
+            session.picker_has_focus = false;
+        }
+        self.sync_cancel_hotkey();
         cx.notify();
     }
 
+    /// The popup says whether its language search got the keyboard. Only
+    /// then is Esc the list's; otherwise the global Escape stays armed.
+    pub fn set_picker_focus(&mut self, focused: bool) {
+        let Some(session) = self.session.as_mut().filter(|s| s.can_cancel()) else {
+            return;
+        };
+        let focused = focused && session.languages_open;
+        if session.picker_has_focus != focused {
+            session.picker_has_focus = focused;
+            self.sync_cancel_hotkey();
+        }
+    }
+
     /// Picks a translation target for this dictation (`None`: don't
-    /// translate) and remembers it as the latest one used.
+    /// translate). Before the agent is asked it goes with the start; after,
+    /// the agent may refuse it, and the pick then rolls back.
     pub fn set_translate(&mut self, target: Option<String>, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut().filter(|s| s.is_active()) else {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|s| s.can_cancel() && s.phase != Phase::Writing)
+        else {
             return;
         };
         session.translate.clone_from(&target);
-        session.send(LinkCommand::Translate(target.clone()));
+        let asked = session.commands.is_some();
+        if asked {
+            session.translate_pending += 1;
+            session.send(LinkCommand::Translate(target.clone()));
+        }
         self.set_languages_open(false, cx);
-        if let Some(tag) = target {
-            let save = crate::views::settings::update_config(
-                &self.state,
-                move |config| config.dictation.record_recent_translate(&tag),
-                cx,
-            );
-            cx.background_spawn(async move {
-                let _ = save.await;
-            })
-            .detach();
+        if !asked {
+            self.remember_translate(target, cx);
         }
         cx.notify();
     }
 
-    fn complete(&mut self, serial: u64, entry: DictationEntry, cx: &mut Context<Self>) {
-        let config = self.config(cx).clone();
-        let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
+    /// Remembers a translation target as the latest one used.
+    fn remember_translate(&self, target: Option<String>, cx: &mut Context<Self>) {
+        let (Some(tag), Some(state)) = (target, self.state.upgrade()) else {
             return;
         };
+        let save = crate::views::settings::update_config(
+            &state,
+            move |config| config.dictation.record_recent_translate(&tag),
+            cx,
+        );
+        cx.background_spawn(async move {
+            let _ = save.await;
+        })
+        .detach();
+    }
+
+    /// The delivery commit point: from here Esc is disarmed and the result
+    /// settles exactly once.
+    fn complete(&mut self, serial: u64, entry: DictationEntry, cx: &mut Context<Self>) {
+        let config = self.config(cx).clone();
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.serial == serial && s.is_active())
+        {
+            return;
+        }
         self.fresh = Some(entry.id.clone());
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.delivering = true;
+        session.phase = Phase::Writing;
+        session.languages_open = false;
+        session.picker_has_focus = false;
+        let test = session.is_test();
+        let target = session.target.clone();
+        self.sync_cancel_hotkey();
         if matches!(
             entry.outcome,
             DictationDeliveryRecord::SavedOnly { reason: Some(_) }
@@ -713,27 +945,34 @@ impl DictationController {
             self.fail(Failure::KeptInRecent, cx);
             return;
         }
-        if session.is_test() {
+        if test {
             self.settle(Phase::Done(Done::Saved), cx);
             return;
         }
-        let target = session.target.clone();
-        // Never synthesize a paste or Return into BroScribe itself.
-        let ours = target
+        // Paste and Return only into the app found in front at the start,
+        // never into BroScribe itself or an app we could not identify.
+        let external = target
             .as_ref()
-            .is_some_and(|target| target.pid == std::process::id());
-        let paste = config.after_action == DictationAfterAction::Paste && !ours;
+            .is_some_and(|target| target.pid != std::process::id());
+        let paste = config.after_action == DictationAfterAction::Paste && external;
         let options = DeliveryOptions {
             paste,
             keep_clipboard: config.keep_clipboard,
             trailing_space: config.trailing_space,
-            press_enter: config.press_enter && paste,
+            press_enter: paste && config.press_enter,
             expected_target: target,
         };
-        session.phase = Phase::Writing;
         let output = self.platform.output.clone();
         let text = entry.text;
-        let delivery = cx.background_spawn(async move { output.deliver(&text, &options) });
+        #[cfg(test)]
+        let hold = self.delivery_hold.take();
+        let delivery = cx.background_spawn(async move {
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
+            output.deliver(&text, &options)
+        });
         cx.spawn(async move |this, cx| {
             let outcome = delivery.await;
             let _ = this.update(cx, |this, cx| {
@@ -749,6 +988,9 @@ impl DictationController {
                         Phase::Failed(Failure::KeptInRecent)
                     }
                 };
+                if let Phase::Failed(failure) = phase {
+                    this.last_failure = Some(failure);
+                }
                 this.settle(phase, cx);
             });
         })
@@ -756,25 +998,61 @@ impl DictationController {
         cx.notify();
     }
 
+    /// A meeting took the microphone. Says the text is in Recent only when
+    /// the agent saved it (the entry has the dictation's ID).
+    fn preempted(&mut self, serial: u64, id: DictationId, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_mut() {
+            session.delivering = true;
+            session.phase = Phase::Writing;
+            session.languages_open = false;
+            session.picker_has_focus = false;
+        }
+        self.sync_cancel_hotkey();
+        let store = self.store();
+        let saved = cx.background_spawn(async move { store.get(&id) });
+        cx.spawn(async move |this, cx| {
+            let saved = matches!(saved.await, Ok(Some(_)));
+            let _ = this.update(cx, |this, cx| {
+                if this.session.as_ref().is_some_and(|s| s.serial == serial) {
+                    this.fail(
+                        if saved {
+                            Failure::Meeting
+                        } else {
+                            Failure::MeetingStopped
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn fail(&mut self, failure: Failure, cx: &mut Context<Self>) {
-        self.last_failure = Some(failure);
-        self.settle(Phase::Failed(failure), cx);
+        if self.is_active() {
+            self.last_failure = Some(failure);
+            self.settle(Phase::Failed(failure), cx);
+        }
     }
 
     /// A finished dictation: result in the popup, stop chime, fresh Recent.
+    /// Runs once per dictation.
     fn settle(&mut self, phase: Phase, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.session.as_mut().filter(|s| s.is_active()) else {
             return;
         };
         session.phase = phase;
+        session.delivering = false;
         session.languages_open = false;
+        session.picker_has_focus = false;
         session.level = 0;
         let serial = session.serial;
-        self.set_cancel_active(false);
+        self.sync_cancel_hotkey();
         let config = self.config(cx);
         if config.sound_enabled {
             // The agent restored system audio before reporting the end.
-            self.play_cue(config.sound_name, Cue::Stop);
+            let _ = self.play_cue(config.sound_name, Cue::Stop);
         }
         self.refresh_recents(cx);
         cx.notify();
@@ -794,45 +1072,52 @@ impl DictationController {
     }
 
     fn end(&mut self, cx: &mut Context<Self>) {
+        // Dropping the session drops its command channel: a connection still
+        // open cancels its capture.
         self.session = None;
-        self.set_cancel_active(false);
+        self.sync_cancel_hotkey();
         self.close_popup(cx);
         cx.notify();
     }
 
+    /// Closes the popup after the current update: the popup's own click
+    /// handlers may be what got us here, and its window is busy until then.
     fn close_popup(&mut self, cx: &mut Context<Self>) {
         if let Some(popup) = self.popup.take() {
-            popup.close(cx);
+            cx.defer(move |cx| popup.close(cx));
         }
     }
 
+    /// Starts a chime; its completion signal and length, `None` without
+    /// sound output.
     fn play_cue(
         &self,
         sound: broscribe_core::dictation_config::DictationSound,
         cue: Cue,
-    ) -> Duration {
+    ) -> Option<(broscribe_platform::CueDone, Duration)> {
         let samples = chime::samples(sound, cue);
         let length = chime::length(&samples);
-        match self.platform.cues.play(samples, chime::SAMPLE_RATE) {
-            Ok(()) => length,
-            // No sound output: dictation goes on silently.
-            Err(_) => Duration::ZERO,
-        }
+        // No sound output: dictation goes on silently.
+        self.platform
+            .cues
+            .play(samples, chime::SAMPLE_RATE)
+            .ok()
+            .map(|done| (done, length))
     }
 
     // ---------------------------------------------------------------------
     // Recent and the dictation worker
     // ---------------------------------------------------------------------
 
-    fn store(&self, cx: &App) -> DictationStore {
-        DictationStore::new(&self.state.read(cx).paths().data_dir)
+    fn store(&self) -> DictationStore {
+        DictationStore::new(&self.data_dir)
     }
 
     /// Reads Recent from the profile's files (works without the agent).
     pub fn refresh_recents(&mut self, cx: &mut Context<Self>) {
         self.recents_generation += 1;
         let generation = self.recents_generation;
-        let store = self.store(cx);
+        let store = self.store();
         let read = cx.background_spawn(async move { store.list() });
         cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -858,24 +1143,33 @@ impl DictationController {
     }
 
     pub fn remove_recent(&mut self, id: DictationId, cx: &mut Context<Self>) {
-        let store = self.store(cx);
+        if self.playing().is_some_and(|playing| *playing == id) {
+            self.stop_recent(cx);
+        }
+        self.recent_issue = None;
+        let store = self.store();
         if let Some(recents) = &mut self.recents {
             recents.retain(|entry| entry.id != id);
             cx.notify();
         }
         let remove = cx.background_spawn(async move { store.remove(&id) });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = remove.await {
-                tracing::warn!(code = error.code(), "removing a dictation");
-            }
-            let _ = this.update(cx, |this, cx| this.refresh_recents(cx));
+            let result = remove.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    tracing::warn!(code = error.code(), "removing a dictation");
+                    this.recent_issue = Some(RecentIssue::Remove);
+                }
+                this.refresh_recents(cx);
+            });
         })
         .detach();
     }
 
     /// Clears Recent and any kept audio; the number removed.
     pub fn clear_recents(&mut self, cx: &mut Context<Self>) -> Task<broscribe_core::Result<usize>> {
-        let store = self.store(cx);
+        self.stop_recent(cx);
+        let store = self.store();
         let clear = cx.background_spawn(async move { store.clear() });
         cx.spawn(async move |this, cx| {
             let result = clear.await;
@@ -888,34 +1182,17 @@ impl DictationController {
     }
 
     /// Applies a tightened history or audio setting now instead of at the
-    /// agent's next sweep, when no dictation is in flight.
+    /// agent's next sweep. Only committed entries are pruned, under the
+    /// store lock, so this is safe while the agent is capturing.
     pub fn apply_retention_now(&mut self, cx: &mut Context<Self>) {
-        if self.is_active() {
-            return;
-        }
-        let store = self.store(cx);
+        let store = self.store();
         let config = self.config(cx).clone();
-        let link = self.platform.link.clone();
-        let sweep = cx.background_spawn(async move {
-            let idle = match link.call(Call::DictationStatus) {
-                Ok(value) => {
-                    serde_json::from_value::<broscribe_ipc::dictation::DictationStatus>(value)
-                        .is_ok_and(|status| status.state == DictationState::Idle)
-                }
-                // No agent, so nothing is writing scratch audio.
-                Err(error) => error.code == crate::daemon::AGENT_UNREACHABLE,
-            };
-            if idle {
-                let now = chrono::Local::now().fixed_offset();
-                store
-                    .sweep(now, config.history_max, config.keep_audio)
-                    .map(drop)
-            } else {
-                Ok(())
-            }
+        let prune = cx.background_spawn(async move {
+            let now = chrono::Local::now().fixed_offset();
+            store.prune_retained(now, config.history_max, config.keep_audio)
         });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = sweep.await {
+            if let Err(error) = prune.await {
                 tracing::warn!(code = error.code(), "applying dictation retention");
             }
             let _ = this.update(cx, |this, cx| this.refresh_recents(cx));
@@ -942,33 +1219,77 @@ impl DictationController {
 
     /// Plays a recent dictation's kept audio through the app's player.
     pub fn play_recent(&mut self, entry: &DictationEntry, cx: &mut Context<Self>) {
-        let store = self.store(cx);
-        let Ok(Some(path)) = store.audio_path(entry) else {
+        self.stop_recent(cx);
+        self.recent_issue = None;
+        let Some(state) = self.state.upgrade() else {
             return;
         };
-        let prepared = self.state.update(cx, |state, _| {
+        let path = match self.store().audio_path(entry) {
+            Ok(Some(path)) => path,
+            Ok(None) | Err(_) => {
+                self.recent_issue = Some(RecentIssue::Play);
+                cx.notify();
+                return;
+            }
+        };
+        let prepared = state.update(cx, |state, _| {
             let owner = state.claim_player();
-            state
+            match state
                 .player_owned(owner)
-                .map(|player| player.prepare(&path).map(|prep| (owner, prep)))
+                .map(|player| player.prepare(&path))
+            {
+                Some(Ok(preparation)) => Some((owner, preparation)),
+                _ => {
+                    state.release_player(owner);
+                    None
+                }
+            }
         });
-        let Some(Ok((owner, preparation))) = prepared else {
+        let Some((owner, preparation)) = prepared else {
+            self.recent_issue = Some(RecentIssue::Play);
+            cx.notify();
             return;
         };
-        self.player_owner = Some(owner);
+        let id = entry.id.clone();
+        self.playing = Some((id.clone(), owner));
+        cx.notify();
         let run = cx.background_spawn(async move { preparation.run() });
-        let state = self.state.clone();
-        cx.spawn(async move |_, cx| {
-            let Ok(prepared) = run.await else { return };
-            state.update(cx, |state, _| {
-                if let Some(player) = state.player_owned(owner)
-                    && let Err(error) = player.play_prepared(prepared, 0.0, None)
-                {
-                    tracing::warn!(code = error.code(), "playing dictation audio");
+        cx.spawn(async move |this, cx| {
+            let prepared = run.await;
+            let played = state.update(cx, |state, _| match (prepared, state.player_owned(owner)) {
+                (Ok(prepared), Some(player)) => player
+                    .play_prepared(prepared, 0.0, None)
+                    .map_err(|error| tracing::warn!(code = error.code(), "playing dictation audio"))
+                    .is_ok(),
+                // Stopped or replaced meanwhile: not a failure.
+                (_, None) => true,
+                (Err(error), Some(_)) => {
+                    tracing::warn!(code = error.code(), "preparing dictation audio");
+                    false
                 }
             });
+            if !played {
+                let _ = this.update(cx, |this, cx| {
+                    if this.playing.as_ref().is_some_and(|(_, o)| *o == owner) {
+                        this.stop_recent(cx);
+                        this.recent_issue = Some(RecentIssue::Play);
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
+    }
+
+    /// Stops a recent dictation's audio, if one plays.
+    pub fn stop_recent(&mut self, cx: &mut Context<Self>) {
+        let Some((_, owner)) = self.playing.take() else {
+            return;
+        };
+        if let Some(state) = self.state.upgrade() {
+            state.update(cx, |state, _| state.release_player(owner));
+        }
+        cx.notify();
     }
 }
 

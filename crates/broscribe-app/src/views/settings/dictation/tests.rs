@@ -106,11 +106,13 @@ fn shortcuts_toggle_record_refuse_conflicts_and_warn_when_all_are_off(cx: &mut T
     assert_eq!(text(visual, "settings-dictation-key-1"), "⌃ ⇧ D");
 
     // Esc keeps the current keys and stays in Settings.
-    click_id(visual, "settings-dictation-change-0");
+    click_id(visual, "settings-dictation-change-2");
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    assert!(has(visual, "settings-dictation-key-0"));
-    assert_eq!(saved(&state, visual).dictation.hold_key, None);
+    assert!(has(visual, "settings-dictation-key-2"));
+    assert_eq!(saved(&state, visual).dictation.ai_key, None);
+    // Hold-to-talk keeps the platform's own key: there is nothing to record.
+    assert!(!has(visual, "settings-dictation-change-0"));
 
     click_id(visual, "settings-dictation-default-1");
     assert_eq!(saved(&state, visual).dictation.toggle_key, None);
@@ -177,6 +179,39 @@ fn a_computer_without_a_floating_popup_says_so(cx: &mut TestAppContext) {
     );
     assert!(has(visual, "settings-dictation-popup-unsupported"));
     assert!(!radio_enabled(visual, "Minimal"));
+    // No preview of a popup this computer never shows.
+    assert!(!has(visual, "settings-dictation-preview"));
+}
+
+#[gpui::test]
+fn try_now_cancels_with_esc_even_with_every_shortcut_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.dictation.sound_enabled = false;
+    config.dictation.hold_enabled = false;
+    config.dictation.toggle_enabled = false;
+    let (_, _, visual, fakes) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+    click_id(visual, "settings-dictation-try");
+    fakes
+        .link
+        .session()
+        .0
+        .unbounded_send(crate::dictation::link::LinkEvent::Started(
+            broscribe_core::dictation::DictationId::generate(),
+        ))
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        fakes.link.session().1,
+        [crate::dictation::link::LinkCommand::Cancel]
+    );
+    assert!(
+        fakes
+            .controller
+            .read_with(visual, |ctl, _| ctl.session().is_none())
+    );
 }
 
 #[gpui::test]
@@ -317,4 +352,69 @@ fn the_page_relabels_when_the_app_language_changes(cx: &mut TestAppContext) {
         "Maintenir pour parler"
     );
     visual.update(|_, cx| crate::i18n::apply_locale(Locale::EnUs, cx));
+}
+
+#[gpui::test]
+fn the_recorder_pauses_shortcuts_and_ends_when_focus_or_the_page_moves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    // Focus events reach only an active window, as a real one is.
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    let recording = |visual: &mut VisualTestContext| {
+        view.read_with(visual, |view, _| view.dictation.recording())
+    };
+    click_id(visual, "settings-dictation-change-1");
+    draw_twice(visual);
+    assert_eq!(recording(visual), Some(Shortcut::Toggle));
+    // A global shortcut does nothing while its keys are being recorded.
+    assert!(fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle));
+    visual.run_until_parked();
+    assert!(fakes.link.starts.lock().unwrap().is_empty());
+
+    // Tab moves on instead of being refused, which ends recording.
+    visual.simulate_keystrokes("tab");
+    // Focus events go out with the next frame.
+    draw_twice(visual);
+    visual.run_until_parked();
+    assert_eq!(recording(visual), None);
+    assert!(!has(visual, "settings-dictation-refusal-1"));
+    assert_eq!(saved(&state, visual).dictation.toggle_key, None);
+    fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle);
+    visual.run_until_parked();
+    assert_eq!(
+        fakes.link.starts.lock().unwrap().len(),
+        1,
+        "shortcuts work again"
+    );
+    fakes.controller.update(visual, |ctl, cx| ctl.cancel(cx));
+    visual.run_until_parked();
+
+    // Focus moving elsewhere ends it too.
+    click_id(visual, "settings-dictation-change-2");
+    draw_twice(visual);
+    assert_eq!(recording(visual), Some(Shortcut::Ai));
+    visual.update(|window, cx| window.blur(cx));
+    draw_twice(visual);
+    visual.run_until_parked();
+    assert_eq!(recording(visual), None);
+
+    // So does leaving the page.
+    click_id(visual, "settings-dictation-change-2");
+    draw_twice(visual);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_page(SettingsPage::General, window, cx)
+        })
+    });
+    visual.run_until_parked();
+    assert_eq!(recording(visual), None);
+    fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle);
+    visual.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
 }

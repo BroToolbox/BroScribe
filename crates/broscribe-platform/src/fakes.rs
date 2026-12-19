@@ -1425,6 +1425,8 @@ type FakeHotkeyState = Mutex<(HotkeyBindings, bool, HotkeyCallback)>;
 pub struct FakeGlobalHotkeyMonitor {
     pub permissions: HotkeyPermissions,
     pub registration_issues: Mutex<Vec<HotkeyRegistrationIssue>>,
+    /// While set, starting or changing registrations fails as a whole.
+    pub refuse: Arc<std::sync::atomic::AtomicBool>,
     calls: Arc<Mutex<Vec<HotkeyCall>>>,
     active: Mutex<std::sync::Weak<FakeHotkeyState>>,
 }
@@ -1475,10 +1477,16 @@ struct FakeHotkeySubscription {
     state: Arc<FakeHotkeyState>,
     calls: Arc<Mutex<Vec<HotkeyCall>>>,
     issues: Vec<HotkeyRegistrationIssue>,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HotkeySubscription for FakeHotkeySubscription {
     fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
+        if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::InvalidInput(
+                "the fake refuses these shortcuts".into(),
+            ));
+        }
         lock(&self.state).0 = effective_bindings(bindings, &self.issues);
         lock(&self.calls).push(HotkeyCall::BindingsChanged(bindings));
         Ok(HotkeyRegistrationReport {
@@ -1517,6 +1525,11 @@ impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
         bindings: HotkeyBindings,
         on_event: HotkeyCallback,
     ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
+        if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::InvalidInput(
+                "the fake refuses these shortcuts".into(),
+            ));
+        }
         let mut active = lock(&self.active);
         if active.strong_count() != 0 {
             return Err(Error::InvalidInput(
@@ -1536,17 +1549,21 @@ impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
                 state,
                 calls: self.calls.clone(),
                 issues: issues.clone(),
+                refuse: self.refuse.clone(),
             }),
             HotkeyRegistrationReport { failed: issues },
         ))
     }
 }
 
-/// Records each cue instead of playing it.
+/// Records each cue instead of playing it. Cues finish at once unless
+/// `hold` is set; then they finish on [`FakeCuePlayer::finish`].
 #[derive(Default)]
 pub struct FakeCuePlayer {
     pub unavailable: std::sync::atomic::AtomicBool,
+    pub hold: std::sync::atomic::AtomicBool,
     plays: Mutex<Vec<(usize, u32)>>,
+    pending: Mutex<Vec<CueFinished>>,
 }
 
 impl FakeCuePlayer {
@@ -1554,15 +1571,28 @@ impl FakeCuePlayer {
     pub fn plays(&self) -> Vec<(usize, u32)> {
         lock(&self.plays).clone()
     }
+
+    /// Finishes every held cue.
+    pub fn finish(&self) {
+        for done in std::mem::take(&mut *lock(&self.pending)) {
+            done.finished();
+        }
+    }
 }
 
 impl CuePlayer for FakeCuePlayer {
-    fn play(&self, samples: Arc<[f32]>, sample_rate: u32) -> Result<()> {
+    fn play(&self, samples: Arc<[f32]>, sample_rate: u32) -> Result<CueDone> {
         if self.unavailable.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Unsupported("no sound output".into()));
         }
         lock(&self.plays).push((samples.len(), sample_rate));
-        Ok(())
+        let (done, finished) = cue_signal();
+        if self.hold.load(std::sync::atomic::Ordering::Relaxed) {
+            lock(&self.pending).push(done);
+        } else {
+            done.finished();
+        }
+        Ok(finished)
     }
 }
 
@@ -1574,6 +1604,8 @@ pub struct FakeDelivery {
 
 pub struct FakeDictationOutput {
     pub target: Mutex<TargetApp>,
+    /// While set, finding the app in front fails.
+    pub capture_fails: std::sync::atomic::AtomicBool,
     /// Choose a platform-specific reason for falling back to the clipboard.
     pub paste_failure: Mutex<Option<CopyReason>>,
     deliveries: Mutex<Vec<FakeDelivery>>,
@@ -1583,6 +1615,7 @@ impl FakeDictationOutput {
     pub fn new(target: TargetApp) -> Self {
         Self {
             target: Mutex::new(target),
+            capture_fails: std::sync::atomic::AtomicBool::new(false),
             paste_failure: Mutex::default(),
             deliveries: Mutex::default(),
         }
@@ -1595,6 +1628,12 @@ impl FakeDictationOutput {
 
 impl DictationOutput for FakeDictationOutput {
     fn capture_target(&self) -> Result<TargetApp> {
+        if self
+            .capture_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(Error::Unsupported("no app in front".into()));
+        }
         Ok(lock(&self.target).clone())
     }
 

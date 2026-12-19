@@ -519,7 +519,8 @@ impl Manager {
         let mut state = lock(&self.state);
         state.check_owner(owner, id)?;
         let active = state.active.as_mut().expect("owned dictation is active");
-        if active.final_sent {
+        // A meeting taking the microphone ends the dictation as written so far.
+        if active.final_sent || active.meeting_pending {
             return Err(IpcError::new(
                 "dictation_processing",
                 "The dictation is already being written.",
@@ -2597,7 +2598,22 @@ mod tests {
         );
         manager.set_translate(OWNER, &id, None).unwrap();
         assert_eq!(target(), None);
-        lock(&manager.state).active.as_mut().unwrap().final_sent = true;
+        manager.reserve_meeting();
+        assert_eq!(
+            manager
+                .set_translate(OWNER, &id, Some("de".into()))
+                .unwrap_err()
+                .code,
+            "dictation_processing",
+            "a pending meeting ends the dictation as it stands"
+        );
+        assert_eq!(target(), None);
+        {
+            let mut state = lock(&manager.state);
+            let active = state.active.as_mut().unwrap();
+            active.meeting_pending = false;
+            active.final_sent = true;
+        }
         assert_eq!(
             manager.set_translate(OWNER, &id, None).unwrap_err().code,
             "dictation_processing"

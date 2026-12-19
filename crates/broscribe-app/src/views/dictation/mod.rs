@@ -18,7 +18,7 @@ use gpui::{
 };
 
 use crate::dictation::shortcuts::{self, Shortcut};
-use crate::dictation::{DictationController, Notice, Origin, Phase, TEST_TARGET};
+use crate::dictation::{DictationController, Notice, Origin, Phase, RecentIssue, TEST_TARGET};
 use crate::i18n::{self, Key, Locale};
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
 use crate::ui::kit::{self, ActionStyle, ActionVariant, Button, Face, StatusKind};
@@ -119,6 +119,8 @@ pub struct DictationView {
     copied_serial: u64,
     /// The route visit last seen, so each arrival at the tab refreshes once.
     visit: Option<u64>,
+    /// Whether the tab was the route at the last look.
+    on_tab: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -134,6 +136,14 @@ impl DictationView {
                 this.visit = Some(visit);
                 this.arrived(cx);
             }
+            let on_tab = route == Route::Dictation;
+            if this.on_tab && !on_tab {
+                // Leaving the tab stops a Recent clip it started.
+                if let Some(controller) = this.controller(cx) {
+                    controller.update(cx, |ctl, cx| ctl.stop_recent(cx));
+                }
+            }
+            this.on_tab = on_tab;
             cx.notify();
         })];
         if let Some(controller) = state.read(cx).dictation().cloned() {
@@ -145,6 +155,7 @@ impl DictationView {
             copied: None,
             copied_serial: 0,
             visit: None,
+            on_tab: false,
             _subscriptions: subscriptions,
         }
     }
@@ -154,12 +165,37 @@ impl DictationView {
     }
 
     fn arrived(&mut self, cx: &mut Context<Self>) {
+        self.on_tab = true;
+        // Loading the model ahead helps only if a shortcut can start a
+        // dictation; Try it loads it on its own.
+        let warm = shortcuts::any_enabled(&self.state.read(cx).config().dictation);
         if let Some(controller) = self.controller(cx) {
             controller.update(cx, |ctl, cx| {
                 ctl.refresh_permissions(cx);
                 ctl.refresh_recents(cx);
-                ctl.warm_up(cx);
+                if warm {
+                    ctl.warm_up(cx);
+                }
             });
+        }
+    }
+
+    /// Esc cancels a dictation started here (Try it works with every
+    /// shortcut off, when no global Escape is registered).
+    fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let Some(controller) = self.controller(cx) else {
+            return;
+        };
+        if controller
+            .read(cx)
+            .session()
+            .is_some_and(|s| s.can_cancel())
+        {
+            controller.update(cx, |ctl, cx| ctl.escape(cx));
+            cx.stop_propagation();
         }
     }
 
@@ -207,6 +243,18 @@ impl DictationView {
             }
             None => (NativePlatform::host_platform(), None),
         };
+        // What the running dictation is doing, said here too: on Windows and
+        // Linux there is no popup to say it.
+        let live = session.map(|(phase, ..)| {
+            let (kind, key) = match phase {
+                Phase::Arming => (StatusKind::Pending, Key::DictationPopupArming),
+                Phase::Listening => (StatusKind::Info, Key::DictationPopupListening),
+                Phase::Writing => (StatusKind::Pending, Key::DictationPopupWriting),
+                Phase::Done(done) => (StatusKind::Done, popup::done_key(done)),
+                Phase::Failed(failure) => (StatusKind::Attention, popup::failure_key(failure)),
+            };
+            kit::status_line("dictation-live-state", kind, i18n::t_in(locale, key), cx)
+        });
         let face = match session {
             Some((Phase::Arming | Phase::Listening, ..)) => Face::Dictating,
             Some((Phase::Writing, ..)) => Face::Working,
@@ -278,8 +326,10 @@ impl DictationView {
                 ..ActionStyle::default()
             },
             cx,
-            |this, _, cx| {
+            |this, window, cx| {
                 if let Some(controller) = this.controller(cx) {
+                    // Keep the keyboard here so Esc reaches the test.
+                    this.focus.focus(window, cx);
                     controller.update(cx, |ctl, cx| ctl.try_it(cx));
                 }
             },
@@ -316,7 +366,8 @@ impl DictationView {
                             .text_role(TextRole::Label)
                             .whitespace_normal(),
                     )
-                    .child(keys),
+                    .child(keys)
+                    .children(live),
             )
             .child(
                 div()
@@ -543,18 +594,29 @@ impl DictationView {
                     }
                 }
             }));
+        let playing = self
+            .controller(cx)
+            .is_some_and(|ctl| ctl.read(cx).playing() == Some(&entry.id));
         let play = entry.audio_file.is_some().then(|| {
             let id = id.clone();
+            let (icon, key) = if playing {
+                (crate::ui::icons::STOP, Key::DictationStop)
+            } else {
+                (crate::ui::icons::PLAY, Key::DictationPlay)
+            };
             Button::new(("dictation-recent-play", index))
                 .ghost()
                 .small()
-                .icon(crate::ui::icons::PLAY)
-                .accessibility_label(i18n::t_in(locale, Key::DictationPlay))
-                .tooltip(i18n::t_in(locale, Key::DictationPlay))
+                .icon(icon)
+                .accessibility_label(i18n::t_in(locale, key))
+                .tooltip(i18n::t_in(locale, key))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let (Some(controller), Some(entry)) =
-                        (this.controller(cx), this.entry(&id, cx))
-                    {
+                    let Some(controller) = this.controller(cx) else {
+                        return;
+                    };
+                    if playing {
+                        controller.update(cx, |ctl, cx| ctl.stop_recent(cx));
+                    } else if let Some(entry) = this.entry(&id, cx) {
                         controller.update(cx, |ctl, cx| ctl.play_recent(&entry, cx));
                     }
                 }))
@@ -611,7 +673,7 @@ impl DictationView {
     fn recents(&self, cx: &mut Context<Self>) -> gpui::Div {
         let locale = i18n::locale(cx);
         let max = self.state.read(cx).config().dictation.history_max;
-        let (entries, failed, fresh) = match self.controller(cx) {
+        let (entries, failed, fresh, issue) = match self.controller(cx) {
             Some(ctl) => {
                 let ctl = ctl.read(cx);
                 (
@@ -620,9 +682,10 @@ impl DictationView {
                         .unwrap_or_default(),
                     ctl.recents_failed(),
                     ctl.fresh().cloned(),
+                    ctl.recent_issue(),
                 )
             }
-            None => (Vec::new(), false, None),
+            None => (Vec::new(), false, None, None),
         };
         let count = i18n::fmt_in(
             locale,
@@ -654,6 +717,18 @@ impl DictationView {
                 |this, _, cx| this.open_settings(cx),
             ));
         let mut section = kit::stack().items_stretch().gap_0().child(header);
+        if let Some(issue) = issue {
+            let key = match issue {
+                RecentIssue::Play => Key::DictationPlayFailed,
+                RecentIssue::Remove => Key::DictationRemoveFailed,
+            };
+            section = section.child(div().pt(kit::SPACE_2).child(kit::status_line(
+                "dictation-recent-issue",
+                StatusKind::Failed,
+                i18n::t_in(locale, key),
+                cx,
+            )));
+        }
         if failed {
             section = section.child(div().pt(kit::SPACE_2).child(kit::retry_line(
                 "dictation-recent-failed",
@@ -720,6 +795,7 @@ impl Render for DictationView {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
             .child(
                 kit::scroll_y("dictation-page")
                     .debug_selector(|| "dictation-page".into())

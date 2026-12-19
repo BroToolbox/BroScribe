@@ -437,6 +437,10 @@ impl broscribe_platform::GlobalHotkeyMonitor for SharedMonitor {
 pub(crate) struct FakeOverlay {
     pub panel: bool,
     pub notch: std::cell::Cell<bool>,
+    /// What a keyboard request gets; `None` is a panel that becomes key.
+    pub focus: std::cell::Cell<Option<broscribe_platform::overlay::OverlayFocus>>,
+    /// How often the keyboard was handed back.
+    pub returned: std::cell::Cell<usize>,
 }
 
 struct FakePresence;
@@ -474,6 +478,24 @@ impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
         _: broscribe_platform::overlay::DictationOverlayPlacement,
     ) -> broscribe_platform::Result<()> {
         Ok(())
+    }
+
+    fn focus_for_user_request(
+        &self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+    ) -> broscribe_platform::Result<broscribe_platform::overlay::OverlayFocus> {
+        Ok(self
+            .focus
+            .get()
+            .unwrap_or(broscribe_platform::overlay::OverlayFocus::Native))
+    }
+
+    fn return_user_focus(
+        &self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+    ) -> broscribe_platform::Result<bool> {
+        self.returned.set(self.returned.get() + 1);
+        Ok(true)
     }
 }
 

@@ -256,7 +256,16 @@ fn escape_closes_the_language_list_before_it_cancels(cx: &mut TestAppContext) {
     fakes
         .controller
         .update(cx, |ctl, cx| ctl.set_languages_open(true, cx));
-    // While the list is open, Esc belongs to it, not to the global shortcut.
+    // Open without the keyboard, the global Esc stays armed (and closes the
+    // list first).
+    assert_eq!(
+        fakes.monitor.calls().last(),
+        Some(&HotkeyCall::CancelActive(true))
+    );
+    fakes
+        .controller
+        .update(cx, |ctl, _| ctl.set_picker_focus(true));
+    // While the list has the keyboard, Esc belongs to it, not to the global shortcut.
     assert_eq!(
         fakes.monitor.calls().last(),
         Some(&HotkeyCall::CancelActive(false))
@@ -277,6 +286,8 @@ fn escape_closes_the_language_list_before_it_cancels(cx: &mut TestAppContext) {
         commands(&fakes),
         [LinkCommand::Translate(Some("fr".into()))]
     );
+    // The pick is remembered once the agent takes it.
+    send(&fakes, LinkEvent::TranslateAccepted(Some("fr".into())), cx);
     let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
     assert_eq!(
         Config::load(&data_dir)
@@ -308,6 +319,8 @@ fn failures_say_what_happened_and_keep_text_in_recent(cx: &mut TestAppContext) {
     kept.outcome = DictationDeliveryRecord::SavedOnly {
         reason: Some("The dictation worker failed.".into()),
     };
+    // A preemption says the text is in Recent only when the agent saved it.
+    let preempted_saved = entry(&data_dir, "Synthetic words before the meeting.");
     let cases: Vec<(LinkEvent, Failure)> = vec![
         (
             LinkEvent::Dictation(DictationEvent::Completed {
@@ -325,6 +338,13 @@ fn failures_say_what_happened_and_keep_text_in_recent(cx: &mut TestAppContext) {
         (
             LinkEvent::Dictation(DictationEvent::Preempted {
                 dictation_id: DictationId::generate(),
+                reason: "A meeting recording started.".into(),
+            }),
+            Failure::MeetingStopped,
+        ),
+        (
+            LinkEvent::Dictation(DictationEvent::Preempted {
+                dictation_id: preempted_saved.id.clone(),
                 reason: "A meeting recording started.".into(),
             }),
             Failure::Meeting,
@@ -366,12 +386,19 @@ fn the_start_chime_plays_before_capture_and_the_stop_chime_after(cx: &mut TestAp
     let dir = tempfile::tempdir().unwrap();
     let (state, fakes) = setup(cx, dir.path(), |_| {});
     let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    fakes
+        .cues
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     fakes.monitor.emit(HotkeyAction::HoldDown);
     cx.run_until_parked();
     assert_eq!(fakes.cues.plays().len(), 1);
-    // The agent (which mutes system audio) hears nothing until the chime ends.
-    assert!(fakes.link.starts.lock().unwrap().is_empty());
+    // The agent (which mutes system audio) hears nothing until the chime has
+    // played, however long the device takes to start.
     cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(fakes.link.starts.lock().unwrap().is_empty());
+    fakes.cues.finish();
     cx.run_until_parked();
     assert_eq!(
         fakes.link.starts.lock().unwrap()[0].mode,
@@ -392,16 +419,26 @@ fn the_start_chime_plays_before_capture_and_the_stop_chime_after(cx: &mut TestAp
     );
     assert_eq!(fakes.cues.plays().len(), 2);
 
-    // Without sound output, dictation still starts at once.
+    // A stalled device holds the start only so long.
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 1);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
+    fakes.controller.update(cx, |ctl, cx| ctl.cancel(cx));
+    cx.run_until_parked();
+
+    // Without sound output, dictation still starts at once.
     fakes
         .cues
         .unavailable
         .store(true, std::sync::atomic::Ordering::Relaxed);
     fakes.monitor.emit(HotkeyAction::Toggle);
     cx.run_until_parked();
-    assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 3);
 }
 
 #[gpui::test]
@@ -480,4 +517,349 @@ fn recent_reads_and_removes_the_profile_files(cx: &mut TestAppContext) {
         .detach();
     cx.run_until_parked();
     assert!(store.list().unwrap().is_empty());
+}
+
+fn completed(fakes: &DictationFakes, data_dir: &std::path::Path, cx: &mut TestAppContext) {
+    let saved = entry(data_dir, "Synthetic words.");
+    send(
+        fakes,
+        LinkEvent::Dictation(DictationEvent::Completed {
+            dictation_id: saved.id.clone(),
+            entry: Box::new(saved),
+        }),
+        cx,
+    );
+}
+
+#[gpui::test]
+fn without_a_known_app_in_front_the_text_is_only_copied(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |c| {
+        quiet(c);
+        c.dictation.press_enter = true;
+    });
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    fakes
+        .output
+        .capture_fails
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap()[0].target_app, None);
+    started(&fakes, cx);
+    completed(&fakes, &data_dir, cx);
+    let delivery = fakes.output.take_deliveries().pop().unwrap();
+    assert!(
+        !delivery.options.paste,
+        "never paste into an unknown window"
+    );
+    assert!(!delivery.options.press_enter, "never press Return there");
+    assert!(delivery.options.expected_target.is_none());
+    assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Copied)));
+}
+
+#[gpui::test]
+fn escape_before_a_queued_completion_pastes_nothing_and_stays_quiet(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |_| {});
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    assert_eq!(fakes.cues.plays().len(), 1);
+    let (events, _) = fakes.link.session();
+    assert!(fakes.monitor.emit(HotkeyAction::Cancel));
+    // The agent finished before it saw the cancel.
+    let saved = entry(&data_dir, "Synthetic words said before Esc.");
+    events
+        .unbounded_send(LinkEvent::Dictation(DictationEvent::Completed {
+            dictation_id: saved.id.clone(),
+            entry: Box::new(saved.clone()),
+        }))
+        .unwrap();
+    events.unbounded_send(LinkEvent::Closed(None)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
+    assert!(fakes.output.take_deliveries().is_empty());
+    assert_eq!(fakes.cues.plays().len(), 1, "no stop chime");
+    assert_eq!(commands(&fakes), [LinkCommand::Cancel]);
+    // What the agent saved still shows in Recent.
+    fakes.controller.read_with(cx, |ctl, _| {
+        assert_eq!(ctl.recents().unwrap()[0].id, saved.id);
+    });
+    // A new press starts a new dictation; it never finishes the cancelled one.
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
+}
+
+#[gpui::test]
+fn escape_while_the_agent_is_still_starting_ends_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, fakes) = setup(cx, dir.path(), quiet);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    // dictation.start is in flight: no Started yet.
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 1);
+    fakes.controller.update(cx, |ctl, cx| ctl.escape(cx));
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
+    assert_eq!(commands(&fakes), [LinkCommand::Cancel]);
+    // The start answering late changes nothing.
+    send(&fakes, LinkEvent::Started(DictationId::generate()), cx);
+    assert_eq!(phase(&fakes, cx), None);
+    assert!(fakes.output.take_deliveries().is_empty());
+}
+
+#[gpui::test]
+fn once_text_is_being_delivered_escape_and_the_socket_closing_change_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |_| {});
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    let release = fakes
+        .controller
+        .update(cx, |ctl, _| ctl.hold_next_delivery());
+    completed(&fakes, &data_dir, cx);
+    // The paste is committed: Esc is disarmed and Cancel does nothing.
+    assert_eq!(
+        fakes.monitor.calls().last(),
+        Some(&HotkeyCall::CancelActive(false))
+    );
+    assert!(!fakes.monitor.emit(HotkeyAction::Cancel));
+    fakes.controller.update(cx, |ctl, cx| ctl.cancel(cx));
+    // The agent closes the connection normally while delivery runs.
+    send(&fakes, LinkEvent::Closed(None), cx);
+    fakes.controller.read_with(cx, |ctl, cx| {
+        let session = ctl.session().unwrap();
+        assert_eq!(session.phase, Phase::Writing);
+        assert!(session.delivering);
+        assert!(!ctl.notices(cx).contains(&Notice::Microphone));
+    });
+    assert_eq!(fakes.cues.plays().len(), 1);
+    release.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Pasted)));
+    assert_eq!(fakes.output.take_deliveries().len(), 1);
+    assert_eq!(fakes.cues.plays().len(), 2, "one stop chime");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
+}
+
+#[gpui::test]
+fn another_key_during_a_hold_cancels_even_with_the_list_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, fakes) = setup(cx, dir.path(), quiet);
+    fakes.monitor.emit(HotkeyAction::HoldDown);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_languages_open(true, cx));
+    // The Fn monitor reports the other key as Cancel and forgets the hold.
+    assert!(fakes.monitor.emit(HotkeyAction::Cancel));
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
+    assert_eq!(commands(&fakes), [LinkCommand::Cancel]);
+}
+
+#[gpui::test]
+fn shortcuts_wait_while_settings_records_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, fakes) = setup(cx, dir.path(), quiet);
+    fakes
+        .controller
+        .update(cx, |ctl, _| ctl.set_recording_shortcut(true));
+    assert!(fakes.monitor.emit(HotkeyAction::Toggle));
+    cx.run_until_parked();
+    assert!(fakes.link.starts.lock().unwrap().is_empty());
+    assert_eq!(phase(&fakes, cx), None);
+    fakes
+        .controller
+        .update(cx, |ctl, _| ctl.set_recording_shortcut(false));
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 1);
+}
+
+#[gpui::test]
+fn refused_shortcuts_never_count_as_registered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    let defaults = fakes.monitor.calls();
+    fakes
+        .monitor
+        .refuse
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    edit_config(&state, cx, |c| c.dictation.ai_enabled = true);
+    assert_eq!(fakes.monitor.calls(), defaults, "nothing changed");
+    fakes.controller.read_with(cx, |ctl, cx| {
+        assert!(ctl.notices(cx).contains(&Notice::ShortcutsUnavailable));
+    });
+    // Back to what the platform holds: nothing to redo.
+    edit_config(&state, cx, |c| c.dictation.ai_enabled = false);
+    assert_eq!(fakes.monitor.calls(), defaults);
+    // The refused set is tried again, and accepted this time.
+    fakes
+        .monitor
+        .refuse
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    edit_config(&state, cx, |c| c.dictation.ai_enabled = true);
+    assert!(matches!(
+        fakes.monitor.calls().last(),
+        Some(HotkeyCall::BindingsChanged(bindings)) if bindings.ai.is_some()
+    ));
+    fakes.controller.read_with(cx, |ctl, cx| {
+        assert!(!ctl.notices(cx).contains(&Notice::ShortcutsUnavailable));
+    });
+}
+
+#[gpui::test]
+fn a_language_picked_during_the_chime_goes_with_the_start(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |_| {});
+    fakes
+        .cues
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(Some("de".into()), cx));
+    fakes.cues.finish();
+    cx.run_until_parked();
+    assert_eq!(
+        fakes.link.starts.lock().unwrap()[0].translate_to.as_deref(),
+        Some("de")
+    );
+    assert!(commands(&fakes).is_empty());
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    assert_eq!(
+        Config::load(&data_dir)
+            .unwrap()
+            .dictation
+            .recent_translate_languages,
+        ["de"]
+    );
+}
+
+#[gpui::test]
+fn a_refused_retarget_puts_the_previous_language_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    let translate = |cx: &mut TestAppContext| {
+        fakes
+            .controller
+            .read_with(cx, |ctl, _| ctl.session().unwrap().translate.clone())
+    };
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(Some("fr".into()), cx));
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(Some("de".into()), cx));
+    assert_eq!(translate(cx).as_deref(), Some("de"));
+    send(&fakes, LinkEvent::TranslateAccepted(Some("fr".into())), cx);
+    // Still waiting on the second answer: the screen keeps the latest pick.
+    assert_eq!(translate(cx).as_deref(), Some("de"));
+    send(&fakes, LinkEvent::TranslateRejected(Some("de".into())), cx);
+    assert_eq!(translate(cx).as_deref(), Some("fr"));
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    assert_eq!(
+        Config::load(&data_dir)
+            .unwrap()
+            .dictation
+            .recent_translate_languages,
+        ["fr"],
+        "only what BroScribe Agent took is remembered"
+    );
+    // Once the text is being written, picks are ignored.
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Processing {
+            dictation_id: DictationId::generate(),
+        }),
+        cx,
+    );
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(None, cx));
+    assert_eq!(translate(cx).as_deref(), Some("fr"));
+}
+
+fn popup_fakes(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (Entity<AppState>, DictationFakes) {
+    let state = dictation_state(cx, dir, quiet);
+    cx.update(crate::ui::theme::init);
+    let overlay = std::rc::Rc::new(FakeOverlay {
+        panel: true,
+        ..FakeOverlay::default()
+    });
+    let fakes = attach_dictation(&state, overlay, cx);
+    (state, fakes)
+}
+
+fn popup_window(fakes: &DictationFakes, cx: &mut TestAppContext) -> Option<gpui::AnyWindowHandle> {
+    fakes.controller.read_with(cx, |ctl, _| ctl.popup_window())
+}
+
+fn window_open(handle: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| cx.windows().contains(&handle))
+}
+
+#[gpui::test]
+fn the_popup_opens_after_the_start_and_its_cancel_closes_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, fakes) = popup_fakes(cx, dir.path());
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    let handle = popup_window(&fakes, cx).expect("the popup opened");
+    let vcx = &mut gpui::VisualTestContext::from_window(handle, cx);
+    started(&fakes, vcx);
+    crate::test_support::click_id(vcx, "dictation-popup-cancel");
+    assert_eq!(phase(&fakes, vcx), None);
+    assert_eq!(commands(&fakes), [LinkCommand::Cancel]);
+    assert!(popup_window(&fakes, vcx).is_none());
+    assert!(!window_open(handle, vcx), "no orphaned popup window");
+}
+
+#[gpui::test]
+fn the_popup_closes_after_the_result_and_never_outlives_a_quick_end(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = popup_fakes(cx, dir.path());
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    let handle = popup_window(&fakes, cx).unwrap();
+    started(&fakes, cx);
+    completed(&fakes, &data_dir, cx);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Pasted)));
+    assert!(window_open(handle, cx), "the result shows");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
+    assert!(!window_open(handle, cx));
+
+    // A dictation that ends before the deferred open never shows one.
+    let before = cx.update(|cx| cx.windows().len());
+    fakes.controller.update(cx, |ctl, cx| {
+        ctl.start(Origin::Shortcut(DictationMode::Toggle), cx);
+        ctl.cancel(cx);
+    });
+    cx.run_until_parked();
+    assert!(popup_window(&fakes, cx).is_none());
+    assert_eq!(cx.update(|cx| cx.windows().len()), before);
 }

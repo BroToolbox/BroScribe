@@ -322,6 +322,35 @@ impl DictationStore {
         }
         let _lock = self.lock()?;
         let removed_scratch = self.delete_files(self.scratch_files()?)?;
+        Ok(removed_scratch + self.retain_locked(now, history_max, keep_audio)?)
+    }
+
+    /// Applies the Recents limit and audio retention to committed entries
+    /// only, under the store lock. Unlike [`Self::sweep`] it never touches
+    /// `.scratch-*.wav` files, so any process may run it while the profile
+    /// owner is capturing; returns the number of files removed.
+    pub fn prune_retained(
+        &self,
+        now: DateTime<FixedOffset>,
+        history_max: u16,
+        keep_audio: DictationAudioRetention,
+    ) -> Result<usize> {
+        validate_history_max(history_max)?;
+        if !self.root_exists()? {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        self.retain_locked(now, history_max, keep_audio)
+    }
+
+    /// The retention pass shared by [`Self::sweep`] and
+    /// [`Self::prune_retained`]; the caller holds the store lock.
+    fn retain_locked(
+        &self,
+        now: DateTime<FixedOffset>,
+        history_max: u16,
+        keep_audio: DictationAudioRetention,
+    ) -> Result<usize> {
         let mut entries = match self.list() {
             Ok(entries) => entries,
             Err(error @ Error::Schema(_)) => {
@@ -338,7 +367,7 @@ impl DictationStore {
         if changed {
             self.save(&entries)?;
         }
-        Ok(removed_scratch + self.delete_files(cleanup)?)
+        self.delete_files(cleanup)
     }
 
     /// Removes scratch WAVs when the profile owner has no in-flight audio request.
@@ -933,6 +962,51 @@ mod tests {
             5
         );
         assert!(store.list().unwrap().iter().all(|e| e.audio_file.is_none()));
+    }
+
+    #[test]
+    fn prune_retained_trims_recents_and_audio_but_never_scratch_wavs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let mut saved = Vec::new();
+        for minutes in 0..7 {
+            let at = now() + Duration::minutes(minutes);
+            saved.push(
+                store
+                    .append(
+                        entry(at),
+                        Some(b"RIFF synthetic"),
+                        10,
+                        DictationAudioRetention::Days3,
+                        at,
+                    )
+                    .unwrap(),
+            );
+        }
+        let scratch = store.root.join(".scratch-1234abcdef123456.wav");
+        fs::write(&scratch, b"in-flight capture").unwrap();
+        let later = now() + Duration::days(4);
+        // Five entries kept; all kept audio has expired.
+        let removed = store
+            .prune_retained(later, 5, DictationAudioRetention::Days3)
+            .unwrap();
+        assert_eq!(removed, 7);
+        let kept = store.list().unwrap();
+        assert_eq!(kept.len(), 5);
+        assert_eq!(kept[0].id, saved[6].id);
+        assert!(kept.iter().all(|e| e.audio_file.is_none()));
+        assert!(scratch.exists(), "an active capture's scratch WAV survives");
+        assert_eq!(
+            fs::read(&scratch).unwrap(),
+            b"in-flight capture",
+            "and is left untouched"
+        );
+        assert!(
+            store
+                .prune_retained(later, 2, DictationAudioRetention::Never)
+                .is_err(),
+            "the Recents limit is validated"
+        );
     }
 
     #[test]

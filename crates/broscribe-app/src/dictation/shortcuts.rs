@@ -61,17 +61,36 @@ impl Shortcut {
         }
     }
 
-    /// The configured binding, enabled or not; an unreadable custom key
-    /// falls back to the default.
+    /// The configured binding, enabled or not; an unreadable custom key, or
+    /// a hold key this platform cannot watch, falls back to the default.
     pub fn binding(self, config: &DictationConfig, host: HostPlatform) -> HotkeyBinding {
         self.custom_key(config)
             .and_then(|key| parse_hotkey(key).ok())
+            .filter(|binding| self != Self::Hold || hold_key_allowed(binding, host))
             .unwrap_or_else(|| parse_hotkey(self.default_key(host)).expect("valid default"))
     }
 
     pub fn is_custom(self, config: &DictationConfig) -> bool {
         self.custom_key(config).is_some()
     }
+
+    /// Whether the key recorder can change this shortcut. Hold-to-talk uses
+    /// the one key each platform can watch on its own (Fn on macOS,
+    /// RightCtrl elsewhere; the desktop portal picks it on Wayland).
+    pub fn recordable(self) -> bool {
+        self != Self::Hold
+    }
+}
+
+/// Whether the platform's hold monitor can watch `binding`: a bare Fn on
+/// macOS, a bare RightCtrl on Windows and X11.
+pub fn hold_key_allowed(binding: &HotkeyBinding, host: HostPlatform) -> bool {
+    let key = if host == HostPlatform::MacOs {
+        HotkeyKey::Fn
+    } else {
+        HotkeyKey::RightCtrl
+    };
+    binding.key == key && binding.modifiers == HotkeyModifiers::default()
 }
 
 /// The bindings to register: only enabled shortcuts.
@@ -215,7 +234,14 @@ pub fn with_chord(
     config: &DictationConfig,
     shortcut: Shortcut,
     chord: Option<String>,
+    host: HostPlatform,
 ) -> Result<DictationConfig, RecordRefusal> {
+    if shortcut == Shortcut::Hold
+        && let Some(chord) = &chord
+        && !parse_hotkey(chord).is_ok_and(|binding| hold_key_allowed(&binding, host))
+    {
+        return Err(RecordRefusal::Unsupported);
+    }
     let mut next = config.clone();
     shortcut.set_key(&mut next, chord);
     let name = |s: Shortcut| match s {
@@ -300,13 +326,56 @@ mod tests {
             chord_from_keystroke("d", mods(true, false, true, false)),
             Some(Ok("Ctrl+Shift+D".into()))
         );
-        let config = DictationConfig::default();
+        let config = DictationConfig {
+            ai_enabled: true,
+            ..DictationConfig::default()
+        };
         assert_eq!(
-            with_chord(&config, Shortcut::Hold, Some("Ctrl+Shift+Space".into())).unwrap_err(),
+            with_chord(
+                &config,
+                Shortcut::Ai,
+                Some("Ctrl+Shift+Space".into()),
+                HostPlatform::Windows
+            )
+            .unwrap_err(),
             RecordRefusal::Conflict(Shortcut::Toggle)
         );
-        let next = with_chord(&config, Shortcut::Toggle, Some("Ctrl+Shift+D".into())).unwrap();
+        let next = with_chord(
+            &config,
+            Shortcut::Toggle,
+            Some("Ctrl+Shift+D".into()),
+            HostPlatform::Windows,
+        )
+        .unwrap();
         assert_eq!(next.toggle_key.as_deref(), Some("Ctrl+Shift+D"));
         assert!(next.validate().is_ok());
+    }
+
+    #[test]
+    fn hold_takes_only_the_key_each_platform_can_watch() {
+        let config = DictationConfig::default();
+        for (host, ordinary) in [
+            (HostPlatform::MacOs, "Option+K"),
+            (HostPlatform::Windows, "Ctrl+Alt+K"),
+            (HostPlatform::Linux, "Ctrl+Alt+K"),
+        ] {
+            assert_eq!(
+                with_chord(&config, Shortcut::Hold, Some(ordinary.into()), host).unwrap_err(),
+                RecordRefusal::Unsupported,
+                "{host:?}"
+            );
+            let own = Shortcut::Hold.default_key(host);
+            assert!(with_chord(&config, Shortcut::Hold, Some(own.into()), host).is_ok());
+            // A stored chord the monitor cannot watch is never registered.
+            let mut stale = config.clone();
+            stale.hold_key = Some(ordinary.into());
+            assert_eq!(
+                Shortcut::Hold.binding(&stale, host).to_string(),
+                own,
+                "{host:?}"
+            );
+        }
+        assert!(!Shortcut::Hold.recordable());
+        assert!(Shortcut::Toggle.recordable() && Shortcut::Ai.recordable());
     }
 }

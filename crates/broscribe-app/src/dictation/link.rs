@@ -22,6 +22,11 @@ use crate::daemon::{AGENT_UNREACHABLE, Transport as _, agent_call_error, agent_u
 pub enum LinkEvent {
     Started(DictationId),
     Dictation(DictationEvent),
+    /// The agent took a translation target the app sent.
+    TranslateAccepted(Option<String>),
+    /// The agent refused a translation target (too late, or a meeting is
+    /// taking the microphone); the dictation keeps the previous one.
+    TranslateRejected(Option<String>),
     Closed(Option<IpcError>),
 }
 
@@ -69,7 +74,7 @@ fn connect(endpoint: &Endpoint) -> Result<Client, IpcError> {
     Ok(client)
 }
 
-fn is_terminal(event: &DictationEvent) -> bool {
+pub(crate) fn is_terminal(event: &DictationEvent) -> bool {
     matches!(
         event,
         DictationEvent::Completed { .. }
@@ -79,6 +84,66 @@ fn is_terminal(event: &DictationEvent) -> bool {
     )
 }
 
+/// What waiting on the connection gave.
+#[derive(Debug)]
+enum Next {
+    Event(DictationEvent),
+    /// Nothing before the deadline.
+    Idle,
+}
+
+/// The connection one dictation runs over: the agent's socket, or a script
+/// in tests.
+trait Connection {
+    fn call(&mut self, call: Call) -> Result<Value, IpcError>;
+    /// The next dictation event before `deadline`, buffered ones first.
+    fn next(&mut self, deadline: Instant) -> Result<Next, IpcError>;
+}
+
+impl Connection for Client {
+    fn call(&mut self, call: Call) -> Result<Value, IpcError> {
+        Client::call(self, call).map_err(agent_call_error)
+    }
+
+    fn next(&mut self, deadline: Instant) -> Result<Next, IpcError> {
+        match self.next_dictation_before(deadline) {
+            Ok(Some(event)) => Ok(Next::Event(event)),
+            Ok(None) => Err(agent_unreachable()),
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                Ok(Next::Idle)
+            }
+            Err(error) => Err(IpcError::new(AGENT_UNREACHABLE, error.to_string())),
+        }
+    }
+}
+
+/// The agent refuses Finish and Cancel with `dictation_not_owned` once the
+/// dictation has ended; its terminal event was written first and may sit in
+/// the client's buffer. Forwards what is there; `true` when the end was
+/// among it.
+fn drain_terminal(
+    connection: &mut impl Connection,
+    events: &mpsc::UnboundedSender<LinkEvent>,
+) -> Result<bool, IpcError> {
+    let deadline = Instant::now() + DRAIN_WAIT;
+    loop {
+        match connection.next(deadline)? {
+            Next::Event(event) => {
+                let last = is_terminal(&event);
+                let _ = events.unbounded_send(LinkEvent::Dictation(event));
+                if last {
+                    return Ok(true);
+                }
+            }
+            Next::Idle => return Ok(false),
+        }
+    }
+}
+
+/// How long a refused Finish or Cancel waits for the terminal event that
+/// raced it (it is normally already buffered).
+const DRAIN_WAIT: Duration = Duration::from_millis(200);
+
 fn run(
     endpoint: &Endpoint,
     params: DictationStart,
@@ -86,27 +151,35 @@ fn run(
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
     let mut client = connect(endpoint)?;
-    let started: DictationStarted = client
-        .call(Call::DictationStart(params))
-        .map_err(agent_call_error)
-        .and_then(|value| {
-            serde_json::from_value(value)
-                .map_err(|e| IpcError::new(IpcError::PROTOCOL, e.to_string()))
-        })?;
+    drive(&mut client, params, events, commands)
+}
+
+fn drive(
+    connection: &mut impl Connection,
+    params: DictationStart,
+    events: &mpsc::UnboundedSender<LinkEvent>,
+    commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
+) -> Result<(), IpcError> {
+    let started: DictationStarted =
+        connection
+            .call(Call::DictationStart(params))
+            .and_then(|value| {
+                serde_json::from_value(value)
+                    .map_err(|e| IpcError::new(IpcError::PROTOCOL, e.to_string()))
+            })?;
     let id = started.dictation_id;
     let _ = events.unbounded_send(LinkEvent::Started(id.clone()));
+    // After Cancel the app has let go; only the agent's end is still read.
+    let mut cancelled = false;
     loop {
-        loop {
+        while !cancelled {
             let command = match commands.try_recv() {
                 Ok(command) => command,
                 // The app let go of the dictation: closing cancels it.
-                Err(error) if error.is_closed() => {
-                    let _ = client.call(Call::DictationCancel { dictation_id: id });
-                    return Ok(());
-                }
+                Err(error) if error.is_closed() => LinkCommand::Cancel,
                 Err(_) => break,
             };
-            let call = match command {
+            let call = match &command {
                 LinkCommand::Finish => Call::DictationFinish {
                     dictation_id: id.clone(),
                 },
@@ -115,28 +188,38 @@ fn run(
                 },
                 LinkCommand::Translate(translate_to) => Call::DictationSetTranslate {
                     dictation_id: id.clone(),
-                    translate_to,
+                    translate_to: translate_to.clone(),
                 },
             };
-            let retarget = matches!(call, Call::DictationSetTranslate { .. });
-            if let Err(error) = client.call(call)
-                && !retarget
-            {
+            match (command, connection.call(call)) {
+                (LinkCommand::Translate(target), Ok(_)) => {
+                    let _ = events.unbounded_send(LinkEvent::TranslateAccepted(target));
+                }
                 // A retarget that comes too late keeps the first target.
-                return Err(agent_call_error(error));
+                (LinkCommand::Translate(target), Err(_)) => {
+                    let _ = events.unbounded_send(LinkEvent::TranslateRejected(target));
+                }
+                (LinkCommand::Cancel, Ok(_)) => cancelled = true,
+                (LinkCommand::Finish, Ok(_)) => {}
+                (LinkCommand::Finish | LinkCommand::Cancel, Err(error)) => {
+                    match error.code.as_str() {
+                        "dictation_not_owned" if drain_terminal(connection, events)? => {
+                            return Ok(());
+                        }
+                        _ => return Err(error),
+                    }
+                }
             }
         }
-        match client.next_dictation_before(Instant::now() + Duration::from_millis(100)) {
-            Ok(Some(event)) => {
+        match connection.next(Instant::now() + Duration::from_millis(100))? {
+            Next::Event(event) => {
                 let last = is_terminal(&event);
                 let _ = events.unbounded_send(LinkEvent::Dictation(event));
                 if last {
                     return Ok(());
                 }
             }
-            Ok(None) => return Err(agent_unreachable()),
-            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
-            Err(error) => return Err(IpcError::new(AGENT_UNREACHABLE, error.to_string())),
+            Next::Idle => {}
         }
     }
 }
@@ -211,5 +294,128 @@ impl DictationLink for FakeLink {
     fn call(&self, call: Call) -> Result<Value, IpcError> {
         self.calls.lock().unwrap().push(call);
         Ok(serde_json::json!({}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    /// A scripted agent connection: replies in call order, then events.
+    #[derive(Default)]
+    struct Script {
+        replies: VecDeque<Result<Value, IpcError>>,
+        events: VecDeque<DictationEvent>,
+        calls: Vec<&'static str>,
+    }
+
+    impl Connection for Script {
+        fn call(&mut self, call: Call) -> Result<Value, IpcError> {
+            self.calls.push(call.method());
+            self.replies.pop_front().expect("a scripted reply")
+        }
+
+        fn next(&mut self, _: Instant) -> Result<Next, IpcError> {
+            Ok(self.events.pop_front().map_or(Next::Idle, Next::Event))
+        }
+    }
+
+    fn started(id: &DictationId) -> Result<Value, IpcError> {
+        Ok(serde_json::json!({ "dictation_id": id }))
+    }
+
+    fn drain(events: &mut mpsc::UnboundedReceiver<LinkEvent>) -> Vec<LinkEvent> {
+        let mut out = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    #[test]
+    fn a_refused_finish_forwards_the_end_the_agent_already_buffered() {
+        let id = DictationId::generate();
+        let mut script = Script {
+            replies: VecDeque::from([
+                started(&id),
+                Err(IpcError::new("dictation_not_owned", "the dictation ended")),
+            ]),
+            events: VecDeque::from([DictationEvent::Cancelled {
+                dictation_id: id.clone(),
+            }]),
+            ..Script::default()
+        };
+        let (events, mut received) = mpsc::unbounded();
+        let (commands, mut queue) = mpsc::unbounded();
+        commands.unbounded_send(LinkCommand::Finish).unwrap();
+        drive(&mut script, DictationStart::default(), &events, &mut queue)
+            .expect("the buffered end settles the dictation");
+        assert_eq!(script.calls, ["dictation.start", "dictation.finish"]);
+        let received = drain(&mut received);
+        assert!(matches!(received[0], LinkEvent::Started(_)));
+        assert!(matches!(
+            received[1],
+            LinkEvent::Dictation(DictationEvent::Cancelled { .. })
+        ));
+        assert_eq!(received.len(), 2);
+
+        // Without a buffered end, the refusal is the error.
+        let mut script = Script {
+            replies: VecDeque::from([
+                started(&id),
+                Err(IpcError::new("dictation_not_owned", "the dictation ended")),
+            ]),
+            ..Script::default()
+        };
+        let (commands, mut queue) = mpsc::unbounded();
+        commands.unbounded_send(LinkCommand::Cancel).unwrap();
+        let error = drive(&mut script, DictationStart::default(), &events, &mut queue)
+            .expect_err("nothing explains the refusal");
+        assert_eq!(error.code, "dictation_not_owned");
+    }
+
+    #[test]
+    fn translation_answers_reach_the_app_and_letting_go_cancels() {
+        let id = DictationId::generate();
+        let mut script = Script {
+            replies: VecDeque::from([
+                started(&id),
+                Ok(serde_json::json!({})),
+                Err(IpcError::new("dictation_processing", "too late")),
+                Ok(serde_json::json!({})),
+            ]),
+            events: VecDeque::from([DictationEvent::Cancelled {
+                dictation_id: id.clone(),
+            }]),
+            ..Script::default()
+        };
+        let (events, mut received) = mpsc::unbounded();
+        let (commands, mut queue) = mpsc::unbounded();
+        commands
+            .unbounded_send(LinkCommand::Translate(Some("fr".into())))
+            .unwrap();
+        commands
+            .unbounded_send(LinkCommand::Translate(Some("de".into())))
+            .unwrap();
+        drop(commands);
+        drive(&mut script, DictationStart::default(), &events, &mut queue).unwrap();
+        assert_eq!(
+            script.calls,
+            [
+                "dictation.start",
+                "dictation.translate",
+                "dictation.translate",
+                "dictation.cancel"
+            ]
+        );
+        let received = drain(&mut received);
+        assert!(matches!(&received[1], LinkEvent::TranslateAccepted(Some(t)) if t == "fr"));
+        assert!(matches!(&received[2], LinkEvent::TranslateRejected(Some(t)) if t == "de"));
+        assert!(matches!(
+            received[3],
+            LinkEvent::Dictation(DictationEvent::Cancelled { .. })
+        ));
     }
 }

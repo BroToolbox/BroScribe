@@ -1963,6 +1963,15 @@ impl SettingsView {
                         cx.notify();
                     }
                 }));
+            // Closing Settings mid-recording never leaves shortcuts paused.
+            let weak = controller.downgrade();
+            this._subscriptions.push(cx.on_release(move |this, cx| {
+                if this.dictation.is_recording()
+                    && let Some(controller) = weak.upgrade()
+                {
+                    controller.update(cx, |ctl, _| ctl.set_recording_shortcut(false));
+                }
+            }));
         }
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
@@ -2439,6 +2448,7 @@ impl SettingsView {
             Some(SettingsPage::Calendars) => {
                 self.integrations.update(cx, |view, cx| view.deactivate(cx))
             }
+            Some(SettingsPage::Dictation) => self.stop_recording(cx),
             Some(SettingsPage::Storage) => {
                 self.retention.invalidate();
                 self.disk_use_generation.fetch_add(1, Ordering::Release);
@@ -2464,7 +2474,10 @@ impl SettingsView {
             SettingsPage::Dictation => {
                 self.load_mics(cx);
                 if let Some(controller) = self.state.read(cx).dictation().cloned() {
-                    controller.update(cx, |ctl, cx| ctl.refresh_permissions(cx));
+                    controller.update(cx, |ctl, cx| {
+                        ctl.refresh_permissions(cx);
+                        ctl.refresh_recents(cx);
+                    });
                 }
             }
             SettingsPage::Recording => {

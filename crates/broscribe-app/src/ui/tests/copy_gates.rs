@@ -2526,8 +2526,6 @@ fn generation_protocol_literal(value: &str) -> bool {
         | "summary-empty" | "credit-instructions-popover" | "credit-instructions-layer" | "credit-instructions-run")
 }
 
-// Deletion preview and retry wire values, CLI arguments and stable control IDs.
-#[rustfmt::skip]
 /// Shortcut chords as the config stores them, key names as keycaps show them
 /// (the platform's own key labels, not translated), and the config's
 /// shortcut names in conflict reports.
@@ -2561,38 +2559,15 @@ fn dictation_shortcut_literal(value: &str, kind: &str) -> bool {
     )
 }
 
+// Deletion preview and retry wire values, CLI arguments and stable control IDs.
+#[rustfmt::skip]
 fn recording_protocol_literal(value: &str) -> bool {
-    matches!(
-        value,
-        "legacy_recording_kept"
-            | "legacy_audio"
-            | "already_absent"
-            | "cannot_inspect"
-            | "override"
-            | "keep"
-            | "deleted"
-            | "library_busy"
-            | "delete_now"
-            | "available"
-            | "retention"
-            | "delete-now"
-            | "--dry-run"
-            | "--record-refusal"
-            | "--yes"
-            | "--expected-recording"
-            | "models"
-            | "list"
-            | "details-delete-recording"
-            | "popover-keep-recording"
-            | "details-keep-recording"
-            | "more-recording-retention"
-            | "meeting-recording-retention"
-            | "popover-retention-write"
-            | "popover-delete-recording"
-            | "--from-other-profile"
-            | "confirm_recording"
-            | "cleanup_not_pending"
-    )
+    matches!(value, "legacy_recording_kept" | "legacy_audio" | "already_absent" | "cannot_inspect" | "override"
+        | "keep" | "deleted" | "library_busy" | "delete_now" | "available" | "retention" | "delete-now"
+        | "--dry-run" | "--record-refusal" | "--yes" | "--expected-recording" | "models" | "list"
+        | "details-delete-recording" | "popover-keep-recording" | "details-keep-recording"
+        | "more-recording-retention" | "meeting-recording-retention" | "popover-retention-write"
+        | "popover-delete-recording" | "--from-other-profile" | "confirm_recording" | "cleanup_not_pending")
 }
 
 // The maintenance report is a projection of CLI JSON. Keep the vocabulary

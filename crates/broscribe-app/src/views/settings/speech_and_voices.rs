@@ -239,16 +239,19 @@ impl SettingsView {
     }
 
     pub(super) fn render_speech_word_list_section(&self, cx: &mut Context<Self>) -> Div {
+        let asr = self.state.read(cx).config().profile.asr.clone();
+        self.render_word_list_section_for(&asr, cx)
+    }
+
+    /// The shared word list, with the note about whether `asr` (the speech
+    /// model the page is about) uses it.
+    pub(super) fn render_word_list_section_for(&self, asr: &str, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let state = self.state.read(cx);
         let config = state.config();
         let count = config.hotwords.len();
         let saving = self.saving.contains("word-list");
-        let note = hotword_note(
-            locale,
-            state.model_catalog().read(cx).list(),
-            &config.profile.asr,
-        );
+        let note = hotword_note(locale, state.model_catalog().read(cx).list(), asr);
         let card = settings_group(cx)
             .when_some(note, |group, note| {
                 group.child(kit::status_line(

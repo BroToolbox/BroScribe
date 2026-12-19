@@ -35,8 +35,14 @@ pub(super) struct DictationSettings {
     recording: Option<Shortcut>,
     refusal: Option<(Shortcut, RecordRefusal)>,
     recorder_focus: FocusHandle,
+    /// Ends recording when the recorder loses focus.
+    recorder_blur: Option<Subscription>,
+    /// Holds the keyboard during Try now, so Esc reaches it.
+    try_focus: FocusHandle,
     clear_focus: FocusHandle,
     unload: Option<(StatusKind, Key)>,
+    /// A Free now request is in flight.
+    unloading: bool,
 }
 
 impl DictationSettings {
@@ -45,9 +51,21 @@ impl DictationSettings {
             recording: None,
             refusal: None,
             recorder_focus: cx.focus_handle(),
+            recorder_blur: None,
+            try_focus: cx.focus_handle(),
             clear_focus: cx.focus_handle(),
             unload: None,
+            unloading: false,
         }
+    }
+
+    pub(super) fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn recording(&self) -> Option<Shortcut> {
+        self.recording
     }
 }
 
@@ -87,11 +105,15 @@ fn shortcut_note(shortcut: Shortcut, locale: Locale) -> String {
 }
 
 /// Whether turning `shortcut` on would reuse another enabled shortcut's keys.
-fn enable_conflict(config: &DictationConfig, shortcut: Shortcut) -> Option<Shortcut> {
+fn enable_conflict(
+    config: &DictationConfig,
+    shortcut: Shortcut,
+    host: HostPlatform,
+) -> Option<Shortcut> {
     let mut next = config.clone();
     shortcut.set_enabled(&mut next, true);
     let custom = shortcut.custom_key(config).map(str::to_owned);
-    match shortcuts::with_chord(&next, shortcut, custom) {
+    match shortcuts::with_chord(&next, shortcut, custom, host) {
         Err(RecordRefusal::Conflict(other)) => Some(other),
         _ => None,
     }
@@ -214,7 +236,16 @@ impl SettingsView {
             .child(self.render_dictation_sound(cx))
             .child(self.render_dictation_language(cx))
             .child(self.render_dictation_text(cx))
-            .child(self.render_speech_word_list_section(cx))
+            .child({
+                // The word list helps only if the speech model dictation uses takes hints.
+                let config = self.state.read(cx).config();
+                let asr = config
+                    .dictation
+                    .asr_model
+                    .clone()
+                    .unwrap_or_else(|| config.profile.asr.clone());
+                self.render_word_list_section_for(&asr, cx)
+            })
             .child(self.render_dictation_output(cx))
             .child(self.render_dictation_recent(cx))
             .child(self.render_dictation_model(cx))
@@ -240,6 +271,25 @@ impl SettingsView {
             .flex_wrap()
             .items_center()
             .gap(kit::SPACE_2)
+            // Esc cancels the test even with every shortcut (and so the
+            // global Escape) off.
+            .track_focus(&self.dictation.try_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let Some(controller) = this.dictation_controller(cx) else {
+                    return;
+                };
+                if controller
+                    .read(cx)
+                    .session()
+                    .is_some_and(|s| s.can_cancel())
+                {
+                    controller.update(cx, |ctl, cx| ctl.escape(cx));
+                    cx.stop_propagation();
+                }
+            }))
             .child(kit::design_button(
                 "settings-dictation-try",
                 i18n::t_in(locale, label),
@@ -250,8 +300,9 @@ impl SettingsView {
                     ..kit::ActionStyle::default()
                 },
                 cx,
-                |this, _, cx| {
+                |this, window, cx| {
                     if let Some(controller) = this.dictation_controller(cx) {
+                        this.dictation.try_focus.focus(window, cx);
                         controller.update(cx, |ctl, cx| ctl.try_it(cx));
                     }
                 },
@@ -293,27 +344,25 @@ impl SettingsView {
                 .spoken(Role::Label, key)
                 .into_any_element()
         };
-        let change = kit::design_button(
-            ("settings-dictation-change", index),
-            i18n::t_in(locale, Key::SettingsDictationChange),
-            kit::ActionStyle {
-                variant: kit::ActionVariant::Ghost,
-                ..kit::ActionStyle::default()
-            },
-            cx,
-            move |this, window, cx| {
-                this.dictation.recording = Some(shortcut);
-                this.dictation.refusal = None;
-                this.dictation.recorder_focus.focus(window, cx);
-                cx.notify();
-            },
-        )
-        .accessibility_label(i18n::fmt_in(
-            locale,
-            Key::SettingsDictationChangeAria,
-            &[("shortcut", name)],
-        ))
-        .disabled(saving || recording);
+        // Hold-to-talk uses the platform's one watchable key: no recorder.
+        let change = shortcut.recordable().then(|| {
+            kit::design_button(
+                ("settings-dictation-change", index),
+                i18n::t_in(locale, Key::SettingsDictationChange),
+                kit::ActionStyle {
+                    variant: kit::ActionVariant::Ghost,
+                    ..kit::ActionStyle::default()
+                },
+                cx,
+                move |this, window, cx| this.start_recording(shortcut, window, cx),
+            )
+            .accessibility_label(i18n::fmt_in(
+                locale,
+                Key::SettingsDictationChangeAria,
+                &[("shortcut", name)],
+            ))
+            .disabled(saving || recording)
+        });
         let reset = shortcut.is_custom(&config).then(|| {
             kit::text_action(
                 ("settings-dictation-default", index),
@@ -321,7 +370,7 @@ impl SettingsView {
                 cx,
                 move |this, _, cx| {
                     let config = this.state.read(cx).config().dictation.clone();
-                    match shortcuts::with_chord(&config, shortcut, None) {
+                    match shortcuts::with_chord(&config, shortcut, None, host) {
                         Ok(_) => {
                             this.dictation.refusal = None;
                             this.save_dictation(SHORTCUTS, move |c| shortcut.set_key(c, None), cx);
@@ -342,7 +391,7 @@ impl SettingsView {
             .on_change(cx.listener(move |this, on: &bool, _, cx| {
                 let on = *on;
                 let config = this.state.read(cx).config().dictation.clone();
-                if on && let Some(other) = enable_conflict(&config, shortcut) {
+                if on && let Some(other) = enable_conflict(&config, shortcut, host) {
                     this.dictation.refusal = Some((shortcut, RecordRefusal::Conflict(other)));
                     cx.notify();
                     return;
@@ -398,19 +447,57 @@ impl SettingsView {
                             ),
                     )
                     .child(keys)
-                    .child(change)
+                    .children(change)
                     .children(reset)
                     .child(kit::focus_target(switch)),
             )
             .children(refusal)
     }
 
+    /// Starts recording `shortcut`: global shortcuts wait meanwhile, and
+    /// leaving the recorder (Tab, a click elsewhere) ends it.
+    fn start_recording(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.recording = Some(shortcut);
+        self.dictation.refusal = None;
+        self.dictation.recorder_focus.focus(window, cx);
+        self.dictation.recorder_blur = Some(cx.on_blur(
+            &self.dictation.recorder_focus,
+            window,
+            |this, _, cx| this.stop_recording(cx),
+        ));
+        if let Some(controller) = self.dictation_controller(cx) {
+            controller.update(cx, |ctl, _| ctl.set_recording_shortcut(true));
+        }
+        cx.notify();
+    }
+
+    /// Ends recording, keeping the current keys, and lets shortcuts work again.
+    pub(super) fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        self.dictation.recorder_blur = None;
+        if self.dictation.recording.take().is_none() {
+            return;
+        }
+        if let Some(controller) = self.dictation_controller(cx) {
+            controller.update(cx, |ctl, _| ctl.set_recording_shortcut(false));
+        }
+        cx.notify();
+    }
+
     fn record_shortcut(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(shortcut) = self.dictation.recording else {
             return;
         };
-        cx.stop_propagation();
         let keystroke = &event.keystroke;
+        // Tab and Shift+Tab end recording and move focus on as usual.
+        if event.keystroke.key == "tab"
+            && !(keystroke.modifiers.control
+                || keystroke.modifiers.alt
+                || keystroke.modifiers.platform)
+        {
+            self.stop_recording(cx);
+            return;
+        }
+        cx.stop_propagation();
         let modifiers = HotkeyModifiers {
             ctrl: keystroke.modifiers.control,
             option: keystroke.modifiers.alt,
@@ -422,18 +509,18 @@ impl SettingsView {
         };
         if result == Err(RecordRefusal::Escape) && !keystroke.modifiers.modified() {
             // Esc keeps the current keys.
-            self.dictation.recording = None;
             self.dictation.refusal = None;
-            cx.notify();
+            self.stop_recording(cx);
             return;
         }
         let config = self.state.read(cx).config().dictation.clone();
+        let host = self.dictation_host(cx);
         match result.and_then(|chord| {
-            shortcuts::with_chord(&config, shortcut, Some(chord.clone())).map(|_| chord)
+            shortcuts::with_chord(&config, shortcut, Some(chord.clone()), host).map(|_| chord)
         }) {
             Ok(chord) => {
-                self.dictation.recording = None;
                 self.dictation.refusal = None;
+                self.stop_recording(cx);
                 self.save_dictation(SHORTCUTS, move |c| shortcut.set_key(c, Some(chord)), cx);
             }
             Err(refusal) => {
@@ -644,12 +731,15 @@ impl SettingsView {
                         ))
                     }),
             )
-            .when(config.popup != DictationPopupMode::None, |card| {
-                card.child(
-                    settings_card_row(true, cx)
-                        .child(self.render_popup_preview(&config, notch, cx)),
-                )
-            });
+            .when(
+                supported && config.popup != DictationPopupMode::None,
+                |card| {
+                    card.child(
+                        settings_card_row(true, cx)
+                            .child(self.render_popup_preview(&config, notch, cx)),
+                    )
+                },
+            );
         settings_section(
             "settings-dictation-popup-heading",
             i18n::t_in(locale, Key::SettingsDictationPopupHeading),
@@ -1458,7 +1548,12 @@ impl SettingsView {
             "settings-dictation-model",
             model_label,
             options,
-            config.asr_model.clone().unwrap_or_default(),
+            // The meeting model chosen by name is "Same as meetings".
+            config
+                .asr_model
+                .clone()
+                .filter(|model| *model != app.profile.asr)
+                .unwrap_or_default(),
             cx,
             |this, value, _, cx| {
                 let model = (!value.is_empty()).then(|| value.to_owned());
@@ -1490,7 +1585,7 @@ impl SettingsView {
         let unload_now = Button::new("settings-dictation-unload-now")
             .label(i18n::t_in(locale, Key::SettingsDictationUnloadNow))
             .outline()
-            .disabled(self.dictation_controller(cx).is_none())
+            .disabled(self.dictation_controller(cx).is_none() || self.dictation.unloading)
             .on_click(cx.listener(|this, _, _, cx| this.unload_dictation_model(cx)));
         let manage = Button::new("settings-dictation-models")
             .label(i18n::t_in(locale, Key::SettingsSpeechManageModels))
@@ -1553,15 +1648,20 @@ impl SettingsView {
     }
 
     fn unload_dictation_model(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.unloading {
+            return;
+        }
         let Some(controller) = self.dictation_controller(cx) else {
             return;
         };
         let task = controller.read(cx).unload(cx);
+        self.dictation.unloading = true;
         self.dictation.unload = Some((StatusKind::Pending, Key::SettingsDictationUnloading));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.dictation.unloading = false;
                 let status = result.ok().and_then(|value| {
                     serde_json::from_value::<broscribe_ipc::dictation::DictationStatus>(value).ok()
                 });

@@ -388,3 +388,225 @@ fn a_silent_popup_asks_for_no_frames(cx: &mut TestAppContext) {
         "nothing repaints while the level is silent"
     );
 }
+
+fn popup_with(
+    focus: Option<broscribe_platform::overlay::OverlayFocus>,
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Rc<FakeOverlay>,
+    DictationFakes,
+    Entity<DictationPopup>,
+    &mut VisualTestContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let overlay = Rc::new(FakeOverlay::default());
+    overlay.focus.set(focus);
+    let fakes = attach_dictation(&state, overlay.clone(), cx);
+    cx.update(crate::ui::theme::init);
+    fakes.controller.update(cx, |ctl, cx| {
+        ctl.start(
+            crate::dictation::Origin::Shortcut(broscribe_ipc::dictation::DictationMode::Toggle),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let (view, vcx) = popup(&fakes, false, cx);
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    (dir, overlay, fakes, view, vcx)
+}
+
+fn last_cancel(fakes: &DictationFakes) -> Option<bool> {
+    fakes
+        .monitor
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|call| match call {
+            broscribe_platform::fakes::HotkeyCall::CancelActive(on) => Some(on),
+            _ => None,
+        })
+}
+
+#[gpui::test]
+fn without_the_keyboard_the_list_is_picked_by_pointer_and_esc_still_cancels(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, overlay, fakes, view, vcx) =
+        popup_with(Some(broscribe_platform::overlay::OverlayFocus::Ignored), cx);
+    click_id(vcx, "dictation-popup-translate");
+    assert!(has(vcx, "dictation-popup-languages"));
+    assert_eq!(
+        last_cancel(&fakes),
+        Some(true),
+        "the global Esc stays armed"
+    );
+    assert!(
+        !view.read_with(vcx, |view, _| view.searching()),
+        "no search field that typing could never reach"
+    );
+    click_id(vcx, "dictation-popup-language-0");
+    assert_eq!(fakes.link.session().1, [LinkCommand::Translate(None)]);
+    assert!(!has(vcx, "dictation-popup-languages"));
+    assert_eq!(overlay.returned.get(), 0, "nothing to hand back");
+}
+
+#[gpui::test]
+fn a_row_click_hands_the_keyboard_back_and_rearms_esc(cx: &mut TestAppContext) {
+    let (_dir, overlay, fakes, view, vcx) = popup_with(None, cx);
+    click_id(vcx, "dictation-popup-translate");
+    assert!(view.read_with(vcx, |view, _| view.searching()));
+    assert_eq!(last_cancel(&fakes), Some(false), "Esc is the list's");
+    // The click moves focus off the search before the list closes.
+    click_id(vcx, "dictation-popup-language-0");
+    assert!(!has(vcx, "dictation-popup-languages"));
+    assert_eq!(overlay.returned.get(), 1);
+    assert_eq!(last_cancel(&fakes), Some(true));
+}
+
+#[gpui::test]
+fn arrows_move_through_the_list_and_enter_picks(cx: &mut TestAppContext) {
+    let (_dir, _overlay, fakes, _view, vcx) = popup_with(None, cx);
+    click_id(vcx, "dictation-popup-translate");
+    // Don't translate, then the first of Your languages.
+    vcx.simulate_keystrokes("down down up");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let picked = fakes.link.session().1;
+    let preferred = fakes.controller.read_with(vcx, |ctl, cx| {
+        ctl.app_config(cx).effective_preferred_languages()[0].clone()
+    });
+    assert_eq!(picked, [LinkCommand::Translate(Some(preferred))]);
+
+    // The list scrolls through every language rather than stopping at a few
+    // rows, and the search's keys reach both ends.
+    let rows = language_rows(&[], &[], "", Locale::EnUs, usize::MAX);
+    assert!(rows.len() > 20);
+    click_id(vcx, "dictation-popup-translate");
+    let downs = vec!["down"; rows.len()];
+    let ups = vec!["up"; rows.len()];
+    crate::ui::kit::assert_owned_region(
+        vcx,
+        "Language list",
+        "dictation-popup-language-rows",
+        "Search languages",
+        &downs,
+        &ups,
+    );
+}
+
+#[test]
+fn only_the_last_two_words_are_tentative() {
+    let (shown, tail) = super::popup::preview_text("  Synthetic words so far ");
+    assert_eq!(shown, "Synthetic words so far");
+    assert_eq!(&shown[tail], "so far");
+    let (shown, tail) = super::popup::preview_text("Hello");
+    assert_eq!(
+        &shown[tail], "Hello",
+        "no leading space when nothing is committed"
+    );
+    let (shown, tail) = super::popup::preview_text("");
+    assert!(shown.is_empty() && tail.is_empty());
+    let long = "word ".repeat(60);
+    let (shown, tail) = super::popup::preview_text(&long);
+    assert!(shown.starts_with('…'));
+    assert_eq!(&shown[tail], "word word");
+}
+
+#[gpui::test]
+fn the_tab_says_what_a_dictation_is_doing_and_esc_cancels_a_test(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), |c| {
+        quiet(c);
+        // Every shortcut off: no global Escape exists.
+        c.dictation.hold_enabled = false;
+        c.dictation.toggle_enabled = false;
+    });
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    assert!(!has(vcx, "dictation-live-state"));
+    // Nothing can start a dictation from a shortcut, so nothing loads ahead.
+    assert!(
+        !fakes
+            .link
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| matches!(call, broscribe_ipc::Call::DictationWarmup))
+    );
+    click_id(vcx, "dictation-try");
+    assert_eq!(text(vcx, "dictation-live-state"), "Getting the mic ready…");
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    assert_eq!(text(vcx, "dictation-live-state"), "Listening");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(fakes.link.session().1, [LinkCommand::Cancel]);
+    assert!(!has(vcx, "dictation-live-state"));
+
+    // A meeting that took the mic before any words were saved says so.
+    click_id(vcx, "dictation-try");
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Preempted {
+            dictation_id: DictationId::generate(),
+            reason: "A meeting recording started.".into(),
+        }),
+        vcx,
+    );
+    assert_eq!(
+        text(vcx, "dictation-live-state"),
+        "A meeting started · dictation stopped"
+    );
+}
+
+#[gpui::test]
+fn the_tab_loads_the_model_ahead_only_when_a_shortcut_is_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let _vcx = mount(&state, cx);
+    assert!(
+        fakes
+            .link
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| matches!(call, broscribe_ipc::Call::DictationWarmup))
+    );
+}
+
+#[gpui::test]
+fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let now = chrono::Local::now().fixed_offset();
+    let mut entry = save_recent(&data, "Synthetic kept audio.", None, None);
+    let store = DictationStore::new(&data);
+    store.remove(&entry.id).unwrap();
+    entry.id = DictationId::generate();
+    let saved = store
+        .append(
+            entry,
+            Some(b"RIFF synthetic"),
+            10,
+            broscribe_core::dictation_config::DictationAudioRetention::Days3,
+            now,
+        )
+        .unwrap();
+    std::fs::remove_file(store.audio_path(&saved).unwrap().unwrap()).unwrap();
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    assert_eq!(text(vcx, "dictation-recent-play-0"), "Play");
+    click_id(vcx, "dictation-recent-play-0");
+    assert_eq!(
+        text(vcx, "dictation-recent-issue"),
+        "Couldn't play that dictation's audio. It may have expired."
+    );
+    assert_eq!(text(vcx, "dictation-recent-play-0"), "Play");
+}
