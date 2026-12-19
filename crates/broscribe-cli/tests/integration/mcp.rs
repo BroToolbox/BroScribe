@@ -1936,6 +1936,119 @@ async fn same_cli(
 }
 
 #[test]
+fn dictation_status_requires_opt_in_and_reports_an_unavailable_daemon() {
+    use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
+
+    with_parity_client(|client, root, _| async move {
+        let name = "get_dictation_status";
+        let select = |tools| {
+            Config::update(&root.join("data"), |config| {
+                config.mcp.tools = Some(tools);
+                Ok(())
+            })
+            .unwrap();
+        };
+        let tools = client.list_all_tools().await.unwrap();
+        assert!(!tools.iter().any(|t| t.name == "list_recent_dictations"));
+        let hints = tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .annotations
+            .as_ref()
+            .unwrap();
+        assert_eq!(hints.read_only_hint, Some(true));
+        assert_eq!(hints.destructive_hint, Some(false));
+        assert_eq!(hints.idempotent_hint, Some(true));
+        assert_eq!(hints.open_world_hint, Some(false));
+
+        select(McpToolsConfig::Preset(McpToolsPreset::Basic));
+        let basic = client.list_all_tools().await.unwrap();
+        assert_eq!(basic.len(), 12);
+        assert!(!basic.iter().any(|t| t.name == name));
+        let refused = client
+            .call_tool(CallToolRequestParams::new(name))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("tool_not_enabled"),
+            "{refused}"
+        );
+
+        select(McpToolsConfig::List(vec![name.into()]));
+        let error = same_cli(&client, &root, name, json!({}), &["dictate", "status"]).await;
+        assert_eq!(error["error"]["code"], "daemon_unavailable");
+    });
+}
+
+#[test]
+fn read_preset_returns_only_live_dictation_metadata() {
+    use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
+    use broscribe_ipc::{Call, Request, Response};
+    use broscribe_platform_native::ipc::Listener;
+
+    with_parity_client(|client, root, _| async move {
+        let data = root.join("data");
+        Config::update(&data, |config| {
+            config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Read));
+            config.dictation.toggle_enabled = false;
+            config.dictation.ai_prompt = Some("private prompt".into());
+            Ok(())
+        })
+        .unwrap();
+        let name = "get_dictation_status";
+        assert!(
+            client
+                .list_all_tools()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.name == name)
+        );
+        let history = data.join("dictation");
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(
+            history.join("recents.json"),
+            br#"[{"text":"private history"}]"#,
+        )
+        .unwrap();
+
+        let mut listener = Listener::bind(&data).unwrap();
+        let metrics =
+            json!({"started": 7, "completed": 5, "cancelled": 1, "failed": 0, "preempted": 0});
+        let daemon = async {
+            let connection = listener.accept().await.unwrap();
+            let (mut read, mut write) = connection.into_split();
+            let request = Request::parse(&read.read_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request.call, Call::DictationStatus);
+            write.write_line(Response {
+                id: request.id,
+                outcome: Ok(json!({
+                    "state": "recording", "worker": "ready", "metrics": metrics,
+                    "dictation_id": "d-0123456789abcdef", "last_issue": "private diagnostic",
+                    "text": "private transcript", "audio": "private audio",
+                })),
+            }.to_line().unwrap()).await.unwrap();
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(daemon, call(&client, name, json!({}))).1
+        })
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert!(!serde_json::to_string(&result).unwrap().contains("private"));
+        assert_eq!(
+            result.structured_content.unwrap(),
+            json!({
+                "state": "recording", "worker": "ready", "metrics": metrics,
+                "shortcuts": {"hold_enabled": true, "toggle_enabled": false, "ai_enabled": false},
+                "recents_count": 1,
+            })
+        );
+    });
+}
+
+#[test]
 fn mcp_command_reads_use_cli_rows_and_error_codes() {
     with_parity_client(|client, root, id| async move {
         let id = id.as_str();

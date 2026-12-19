@@ -157,8 +157,7 @@ impl DictationStore {
         }
     }
 
-    /// Read the atomically published snapshot without creating any files.
-    pub fn list(&self) -> Result<Vec<DictationEntry>> {
+    fn read_snapshot<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>> {
         if !self.root_exists()? {
             return Ok(Vec::new());
         }
@@ -166,8 +165,19 @@ impl DictationStore {
         let Some(file) = open_regular(&path, OpenOptions::new().read(true))? else {
             return Ok(Vec::new());
         };
-        let entries: Vec<DictationEntry> = serde_json::from_reader(io::BufReader::new(file))
-            .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))?;
+        serde_json::from_reader(io::BufReader::new(file))
+            .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))
+    }
+
+    /// Count saved records without materializing dictated text or opening audio.
+    pub fn recents_count(&self) -> Result<usize> {
+        Ok(self.read_snapshot::<serde::de::IgnoredAny>()?.len())
+    }
+
+    /// Read the atomically published snapshot without creating any files.
+    pub fn list(&self) -> Result<Vec<DictationEntry>> {
+        let path = self.root.join(RECENTS);
+        let entries = self.read_snapshot::<DictationEntry>()?;
         let mut ids = HashSet::new();
         for entry in &entries {
             entry.validate().map_err(|error| match error {
@@ -846,6 +856,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
         assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.recents_count().unwrap(), 0);
         assert_eq!(store.clear().unwrap(), 0);
         assert_eq!(
             store
@@ -890,6 +901,7 @@ mod tests {
             );
         }
         let entries = store.list().unwrap();
+        assert_eq!(store.recents_count().unwrap(), 5);
         assert_eq!(
             entries,
             saved[1..].iter().rev().cloned().collect::<Vec<_>>()

@@ -70,6 +70,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             action: DictateRecentsCmd::Clear,
         } => Call::DictationRecentsClear,
     };
+    let mcp_status = ctx.request_library.is_some() && matches!(call, Call::DictationStatus);
     let unload = matches!(call, Call::DictationUnload);
     let response = if call.is_connection_dictation() {
         client.call(call)
@@ -77,6 +78,23 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         client.call_connected_mutating(&Endpoint::new(ctx.data_dir()), call, &CancelToken::new())
     }
     .map_err(call_error)?;
+    if mcp_status {
+        // Allow only typed metadata. Diagnostics and future IPC fields may contain private text.
+        let status: DictationStatus = from_value(response)?;
+        let config = ctx.config()?.dictation;
+        let recents = broscribe_core::dictation::DictationStore::new(ctx.data_dir());
+        return ctx.emit_json(serde_json::json!({
+            "state": status.state,
+            "worker": status.worker,
+            "metrics": status.metrics,
+            "shortcuts": {
+                "hold_enabled": config.hold_enabled,
+                "toggle_enabled": config.toggle_enabled,
+                "ai_enabled": config.ai_enabled,
+            },
+            "recents_count": recents.recents_count().ok(),
+        }));
+    }
     let message = if unload {
         let status: DictationStatus = from_value(response.clone())?;
         Some(if status.worker == DictationWorkerState::Unloaded {
