@@ -1018,7 +1018,6 @@ dependencies = [
  "rust-i18n",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "syn 2.0.119",
  "tempfile",
  "tracing",

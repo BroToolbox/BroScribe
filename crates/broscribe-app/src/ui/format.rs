@@ -6,25 +6,6 @@ pub use broscribe_core::display_units::{bytes, estimate, length};
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 
-pub fn local_date(at: &DateTime<FixedOffset>) -> String {
-    date(
-        at.with_timezone(&Local).date_naive(),
-        Local::now().date_naive(),
-    )
-}
-
-fn date(day: NaiveDate, today: NaiveDate) -> String {
-    if day == today {
-        "Today".to_owned()
-    } else if today.pred_opt() == Some(day) {
-        "Yesterday".to_owned()
-    } else if day.year() == today.year() {
-        day.format("%a %-d %b").to_string()
-    } else {
-        day.format("%-d %b %Y").to_string()
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn spoken_length(seconds: f64) -> String {
     spoken_length_in(Locale::EnUs, seconds)
@@ -896,7 +877,7 @@ mod prop_tests {
             today in naive_date_strategy(),
             overdue in any::<bool>(),
         ) {
-            let short = date(day, today);
+            let short = date_for_in(Locale::EnUs, day, today);
             let spoken = spoken_day_in(Locale::EnUs, day, today);
             let heading = date_heading_in(Locale::EnUs, day, today);
             let (due_shown, due_spoken) = due_in(Locale::EnUs, day, today, overdue);

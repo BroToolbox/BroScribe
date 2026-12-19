@@ -189,7 +189,7 @@ impl WorkerSpawnFailure {
         Self {
             executable: executable
                 .file_name()
-                .unwrap_or("broscribe".as_ref())
+                .unwrap_or(CLI_BIN_NAME.as_ref())
                 .to_owned(),
             kind,
         }
