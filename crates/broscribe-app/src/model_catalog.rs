@@ -1395,14 +1395,8 @@ impl ModelCatalog {
         self.pulls.insert(id.clone(), PullState::Running(None));
         let name = self.list.registry_name(&id).map(str::to_owned);
         let activity = self.activity.clone();
-        let activity_id = activity.update(cx, |feed, cx| {
-            feed.start_download(
-                &id,
-                name.as_deref()
-                    .unwrap_or_else(|| i18n::t(Key::SetupUnnamedModel, cx)),
-                cx,
-            )
-        });
+        let activity_id =
+            activity.update(cx, |feed, cx| feed.start_download(&id, name.as_deref(), cx));
         self.pull_cancels
             .insert(id.clone(), (cancel.clone(), activity_id.clone()));
 

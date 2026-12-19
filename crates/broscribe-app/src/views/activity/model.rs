@@ -9,7 +9,8 @@ use gpui::App;
 use crate::generation::generation_recovery_in;
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::activity::{
-    ActivityFeed, DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
+    ActivityFeed, DaemonActivitySnapshot, DownloadActivity, DownloadName, StoppedSessionPhase,
+    StoppedSessionSnapshot,
 };
 use crate::jobs::{
     FailedJob, JobSource, WorkerNotice, WorkerState, core_user_text_in, failure_text, stored_error,
@@ -441,6 +442,11 @@ fn worker_phase(words: &str) -> SemanticText {
 pub(super) enum SemanticText {
     Cleanup {
         name: Option<String>,
+        generated: Option<GeneratedTitle>,
+        words: String,
+    },
+    Receipt {
+        key: Key,
         words: String,
     },
     RemovalList {
@@ -478,6 +484,7 @@ pub(super) enum SemanticText {
         name: String,
         cause: crate::jobs::CliError,
     },
+    Downloading(DownloadName),
     DownloadFailure(crate::model_catalog::DownloadFailure),
     WithProfile(Box<Self>),
     WithMissingCapture(Box<Self>),
@@ -506,9 +513,12 @@ impl SemanticText {
     pub(super) fn resolve(&self, locale: Locale) -> String {
         match self {
             Self::Static(key) => i18n::t_in(locale, *key).to_owned(),
-            Self::Cleanup { name, words } => {
-                super::cleanup::detail_in(words, name.as_deref(), locale)
-            }
+            Self::Receipt { key, words } => super::receipts::words_in(locale, *key, words),
+            Self::Cleanup {
+                name,
+                generated,
+                words,
+            } => super::cleanup::detail_in(words, name.as_deref(), *generated, locale),
             Self::RemovalList { damaged } => super::cleanup::list_problem_in(*damaged, locale),
             Self::Title { key, title } => i18n::fmt_in(
                 locale,
@@ -551,6 +561,7 @@ impl SemanticText {
             Self::ImportFailure { name, cause } => {
                 crate::views::import_sheet::failure_words(locale, name, cause)
             }
+            Self::Downloading(name) => name.running_in(locale),
             Self::DownloadFailure(failure) => failure.words_in(locale),
             Self::WithProfile(detail) => with_profile(locale, &detail.resolve(locale)),
             Self::WithMissingCapture(detail) => failure_text(
@@ -883,7 +894,11 @@ fn recording_display_title(title: Option<&str>, locale: Locale) -> &str {
     format::job_meeting_title_in(locale, title.unwrap_or_default().trim())
 }
 
-pub(super) fn generated_title_in(title: GeneratedTitle, locale: Locale) -> String {
+pub(crate) fn generated_title(item: &ActivityItem) -> Option<GeneratedTitle> {
+    item.copy_meta.as_ref()?.generated_title
+}
+
+pub(crate) fn generated_title_in(title: GeneratedTitle, locale: Locale) -> String {
     match title {
         GeneratedTitle::Meeting | GeneratedTitle::Recording(None) => {
             i18n::t_in(locale, Key::CommonUntitledMeeting).into()
@@ -982,7 +997,7 @@ fn daemon_discarding_item(
         kind: ActivityKind::Other,
         label,
         meeting: None,
-        target: stopped.title.clone(),
+        target: None, // The heading already includes the recording title.
         state,
         confirmation: None,
         progress: ActivityProgress {
@@ -1751,7 +1766,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 .get_or_insert_with(Default::default)
                 .generated_title = Some(GeneratedTitle::Meeting);
         }
-        if let Some(title) = item.copy_meta.as_ref().and_then(|m| m.generated_title) {
+        if let Some(title) = generated_title(item) {
             if let Some(meeting) = &mut item.meeting {
                 meeting.title = generated_title_in(title, locale);
             } else if item.target.is_some() {
@@ -2365,13 +2380,10 @@ pub(super) fn rows_from(
                 .copy_meta
                 .as_ref()
                 .and_then(|meta| meta.job_kind.as_deref());
-            let download = if item.kind == ActivityKind::ModelDownload
-                && item.state == ActivityState::Failed
-            {
-                feed.download_failure(&item.id)
-                    .or_else(|| state.model_downloads().read(cx).download_failure(&item.id))
-            } else {
-                None
+            let download = feed.download(&item.id);
+            let download_failure = match download.map(|row| &row.status) {
+                Some(DownloadActivity::Failed(cause)) => Some(cause),
+                _ => None,
             };
             let import_failure = item
                 .copy_meta
@@ -2387,13 +2399,16 @@ pub(super) fn rows_from(
                 });
             let removal = feed.cleanup_target(&item.id).is_some();
             let list_problem = item.id == broscribe_core::activity::UNREADABLE_CLEANUP_LIST_ROW;
-            let heading = if removal || list_problem {
+            let receipt = super::receipts::heading(&item);
+            let heading = if let Some(key) = receipt {
+                Some(SemanticText::Static(key))
+            } else if removal || list_problem {
                 super::cleanup::heading_key(&item.label).map(SemanticText::Static)
             } else if import_failure.is_some() && !from_queue {
                 Some(SemanticText::Static(
                     Key::FeedbackGenerationActivityImportFailed,
                 ))
-            } else if let Some(download) = download {
+            } else if let Some(download) = download_failure {
                 let key = Key::FeedbackModelDownloadFailed;
                 Some(match &download.name {
                     Some(name) => SemanticText::Label {
@@ -2402,6 +2417,8 @@ pub(super) fn rows_from(
                     },
                     None => SemanticText::Static(key),
                 })
+            } else if let Some(row) = download.filter(|_| item.state == ActivityState::Running) {
+                Some(SemanticText::Downloading(row.name.clone()))
             } else if from_queue && daemon_managed && queue_kind == Some(RECORD_FINAL_KIND) {
                 // A journal issue supersedes the job's original state and title.
                 Some(SemanticText::Static(
@@ -2431,18 +2448,24 @@ pub(super) fn rows_from(
             } else {
                 None
             };
-            let failure_detail = if list_problem {
+            let failure_detail = if let Some(key) = receipt {
+                Some(SemanticText::Receipt {
+                    key,
+                    words: item.progress.words.clone(),
+                })
+            } else if list_problem {
                 Some(SemanticText::RemovalList {
                     damaged: matches!(heading, Some(SemanticText::Static(Key::CleanupListDamaged))),
                 })
             } else if removal {
                 Some(SemanticText::Cleanup {
                     name: feed.cleanup_target_name(&item.id).map(str::to_owned),
+                    generated: generated_title(&item),
                     words: item.progress.words.clone(),
                 })
             } else if import_failure.is_some() {
                 import_failure
-            } else if let Some(download) = download {
+            } else if let Some(download) = download_failure {
                 Some(SemanticText::DownloadFailure(download.clone()))
             } else if item.state == ActivityState::Failed {
                 queue_failure_detail(&item, feed.generation_failure(&item.id), failure)
@@ -2501,7 +2524,12 @@ pub(super) fn rows_from(
             {
                 Some(SemanticText::Static(Key::CommonUntitledMeeting))
             } else if item.id.starts_with("daemon-discard:") {
-                let title = item.target.clone().filter(|title| !title.trim().is_empty());
+                let title = item
+                    .session_id
+                    .as_deref()
+                    .and_then(|id| daemon_stopped_by_session.get(id))
+                    .and_then(|stopped| stopped.title.clone())
+                    .filter(|title| !title.trim().is_empty());
                 let key = match item.state {
                     ActivityState::DoneWithProblems => Key::ActivityDaemonDiscardAttentionTitle,
                     _ => Key::ActivityDaemonDiscardingTitle,
@@ -2556,7 +2584,12 @@ pub(super) fn rows_from(
                     .iter()
                     .any(|action| action.verb == ActivityVerb::Dismiss);
             Row {
-                cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
+                cleanup_target_name: feed.cleanup_target_name(&item.id).map(|name| {
+                    generated_title(&item).map_or_else(
+                        || name.to_owned(),
+                        |title| generated_title_in(title, locale),
+                    )
+                }),
                 item,
                 detail,
                 announcement_label,
@@ -3310,6 +3343,120 @@ mod tests {
         .unwrap();
         let state = cx.new(|cx| AppState::new(init, cx));
         (dir, state)
+    }
+
+    #[gpui::test]
+    fn download_progress_and_cached_speech_follow_the_locale(cx: &mut gpui::TestAppContext) {
+        use crate::jobs::activity::DownloadActivity;
+        use gpui::AppContext as _;
+        let (_dir, state) = activity_state(cx);
+        let imports = cx.new(|_| ImportRuns::default());
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+        let (id, unnamed) = feed.update(cx, |feed, cx| {
+            let id = feed.start_download("synthetic", Some("Orbit {name}"), cx);
+            feed.update_download(&id, DownloadActivity::Running(Some(41)), cx);
+            (id, feed.start_download("unnamed", None, cx))
+        });
+        let mut cached = None;
+        for (locale, title, words) in [
+            (Locale::EnUs, "Downloading Orbit {name}", "41% downloaded"),
+            (
+                Locale::FrFr,
+                "Téléchargement · Orbit {name}",
+                "41 % téléchargés",
+            ),
+            (Locale::PtBr, "Baixando Orbit {name}", "41% baixados"),
+        ] {
+            cx.update(|cx| {
+                i18n::apply_locale(locale, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let app = state.read(cx);
+                let rows = rows_from(app, imports.read(cx), &JobEvents::of(app, true), cx);
+                let row = rows.iter().find(|r| r.item.id == id).unwrap();
+                let fallback = rows.iter().find(|r| r.item.id == unnamed).unwrap();
+                assert!(
+                    fallback
+                        .item
+                        .label
+                        .contains(i18n::t_in(locale, Key::SetupUnnamedModel))
+                );
+                assert_eq!(row.item.label, title);
+                assert_eq!(row.item.progress.words, words);
+                assert_eq!(row.item.actions[0].verb, ActivityVerb::Cancel);
+                let (_, _, speech) = super::super::render::announcement_key(row).unwrap();
+                let key = cached.get_or_insert(speech);
+                assert_eq!(
+                    super::super::render::format_announcement(key, locale),
+                    title
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn pending_cleanup_titles_only_translate_generated_names(cx: &mut gpui::TestAppContext) {
+        use broscribe_core::cleanup::{self, Doubt, Target};
+        use gpui::AppContext as _;
+        let (_dir, state) = activity_state(cx);
+        let imports = cx.new(|_| ImportRuns::default());
+        let unnamed = "s-20240718-154000-abcd";
+        let named = "s-20240718-154000-dcba";
+        let literal = "Recording from Jul 18, 2024 at 15:40";
+        let (feed, lib) = state.read_with(cx, |s, _| (s.activity().clone(), s.library().clone()));
+        for (session, title) in [(unnamed, None), (named, Some(literal))] {
+            let entry = serde_json::from_value(serde_json::json!({
+                "target": Target::Session(session.into()), "title": title,
+                "items": [{"path":"synthetic/track.f32","reason":Doubt::ConfirmDiscard}],
+                "advice": cleanup::DISCARD_CONFIRM_ADVICE, "at": broscribe_core::schema::now(),
+            }))
+            .unwrap();
+            lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        }
+        feed.update(cx, |f, cx| f.refresh(&lib, cx));
+        cx.run_until_parked();
+        let mut cached = None;
+        for locale in Locale::ALL {
+            cx.update(|cx| {
+                i18n::apply_locale(locale, cx);
+                let app = state.read(cx);
+                let rows = rows_from(app, imports.read(cx), &JobEvents::of(app, true), cx);
+                let stamp = format::recording_from_local_in(
+                    locale,
+                    chrono::NaiveDate::from_ymd_opt(2024, 7, 18)
+                        .unwrap()
+                        .and_hms_opt(15, 40, 0)
+                        .unwrap(),
+                );
+                for (id, name) in [(unnamed, stamp.as_str()), (named, literal)] {
+                    let row = rows
+                        .iter()
+                        .find(|r| r.item.session_id.as_deref() == Some(id))
+                        .unwrap();
+                    assert!(row.item.progress.words.contains(name));
+                    let feed = feed.read(cx);
+                    let item = feed
+                        .pending_removals()
+                        .find(|r| r.id == row.item.id)
+                        .unwrap();
+                    let raw = feed.cleanup_target_name(&item.id);
+                    assert!(
+                        super::super::pending_removal_title_in(item, raw, locale).contains(name)
+                    );
+                    assert!(
+                        super::super::pending_removal_words_in(item, raw, locale).contains(name)
+                    );
+                    if id == unnamed {
+                        let (_, _, speech) = super::super::render::announcement_key(row).unwrap();
+                        let key = cached.get_or_insert(speech);
+                        assert!(
+                            super::super::render::format_announcement(key, locale).contains(name)
+                        );
+                    }
+                }
+            });
+        }
     }
 
     #[test]

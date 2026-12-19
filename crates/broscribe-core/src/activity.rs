@@ -1972,15 +1972,15 @@ fn pending_removals<'a>(
                     .and_then(|meetings| meetings.load(id).ok())
             });
         let meeting_loaded = saved.is_some();
+        let mut generated_title = None;
         let meeting = entry.target.meeting().map(|meeting_id| {
-            let title = entry
-                .title
-                .clone()
-                .or_else(|| saved.and_then(|m| m.title))
-                .unwrap_or_else(|| "Untitled meeting".into());
+            let title = entry.title.clone().or_else(|| saved.and_then(|m| m.title));
+            if title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                generated_title = Some(GeneratedTitle::Meeting);
+            }
             ActivityMeeting {
                 id: meeting_id.clone(),
-                title,
+                title: title.unwrap_or_else(|| "Untitled meeting".into()),
             }
         });
         let saved_name = entry.title.clone().filter(|title| !title.trim().is_empty());
@@ -1992,9 +1992,11 @@ fn pending_removals<'a>(
                     .or_else(|| lib.load_person(id).ok().map(|person| person.name))
                     .unwrap_or_else(|| id.to_string()),
             ),
-            crate::cleanup::Target::Session(id) => {
-                Some(saved_name.unwrap_or_else(|| unnamed_recording(recording_start(id))))
-            }
+            crate::cleanup::Target::Session(id) => Some(saved_name.unwrap_or_else(|| {
+                let started = recording_start(id);
+                generated_title = Some(GeneratedTitle::Recording(started));
+                unnamed_recording(started)
+            })),
             _ => None,
         };
         let wait = entry.wait_message();
@@ -2118,7 +2120,10 @@ fn pending_removals<'a>(
             import_path: None,
             session_id,
             missing_model_id: None,
-            copy_meta: None,
+            copy_meta: generated_title.map(|title| ActivityCopyMeta {
+                generated_title: Some(title),
+                ..Default::default()
+            }),
         });
     }
 }

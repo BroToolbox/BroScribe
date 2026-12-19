@@ -20,13 +20,13 @@ use broscribe_ipc::Event;
 use broscribe_ipc::protocol::{
     DiscardReceipt, JournalIssue, RecordingStatus, StoppedRecordingState,
 };
-use broscribe_ipc::recording_words::{self, UNTITLED_MEETING};
+use broscribe_ipc::recording_words;
 use broscribe_platform_native::NativePlatform;
 use chrono::{DateTime, FixedOffset, Utc};
 use gpui::{App, Context, Entity, Subscription, Task, WeakEntity};
 
 use crate::daemon::{DaemonClient, DaemonEvent};
-use crate::i18n::{self, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::state::AppState;
 
 /// Implemented by state that belongs to the app, such as download progress
@@ -316,10 +316,38 @@ impl PathRowIndex {
     }
 }
 
-struct DownloadRow {
-    name: String,
-    failure: Option<crate::model_catalog::DownloadFailure>,
-    item: ActivityItem,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadName {
+    Registry(String),
+    Label(Key),
+}
+
+impl DownloadName {
+    fn text_in(&self, locale: Locale) -> &str {
+        match self {
+            Self::Registry(name) => name,
+            Self::Label(key) => i18n::t_in(locale, *key),
+        }
+    }
+
+    pub(crate) fn running_in(&self, locale: Locale) -> String {
+        i18n::fmt_in(
+            locale,
+            Key::ActivityDownloadRunning,
+            &[("model", self.text_in(locale))],
+        )
+    }
+}
+
+/// Keep progress as data so a locale change never needs another download
+/// event or a lookup in a possibly different model catalog.
+pub(crate) struct DownloadRow {
+    pub id: String,
+    pub name: DownloadName,
+    pub started_at: DateTime<FixedOffset>,
+    // Keep the deadline chosen at completion, even after a time zone change.
+    pub expires_at: Option<DateTime<FixedOffset>>,
+    pub status: DownloadActivity,
 }
 
 const COMMAND_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -365,7 +393,7 @@ struct RemovalResult {
     item: ActivityItem,
     details: String,
     folder: Option<PathBuf>,
-    text: Option<ActivityText>,
+    text: ActivityText,
 }
 
 pub struct ActivityFeed {
@@ -383,6 +411,7 @@ pub struct ActivityFeed {
     session_meetings: HashMap<String, MeetingId>,
     removal_results: Vec<RemovalResult>,
     local: BTreeMap<&'static str, LocalActivity>,
+    setup_download: Option<DownloadRow>,
     downloads: BTreeMap<String, DownloadRow>,
     shown: Vec<ActivityItem>,
     pending_removal_ids: HashSet<String>,
@@ -438,6 +467,7 @@ impl ActivityFeed {
             session_meetings: HashMap::new(),
             removal_results: Vec::new(),
             local: BTreeMap::new(),
+            setup_download: None,
             downloads: BTreeMap::new(),
             shown: Vec::new(),
             pending_removal_ids: HashSet::new(),
@@ -633,31 +663,15 @@ impl ActivityFeed {
         cx: &mut Context<Self>,
     ) {
         let id = self.next_removal_id();
-        let (label, words) = text(i18n::locale(cx));
-        self.removal_completed_at(
-            id,
-            label,
-            crate::views::removal_result::LeftInPlace {
-                words,
-                details,
-                folder,
-            },
-            now(),
-            None,
-            None,
-            Some(Box::new(text)),
-            cx,
-        );
+        self.removal_completed_at(id, details, folder, now(), None, Box::new(text), cx);
     }
 
     pub(crate) fn relabel_receipts(&mut self, cx: &mut Context<Self>) {
         let locale = i18n::locale(cx);
-        let mut changed = false;
+        let mut changed = self.setup_download.is_some() || !self.downloads.is_empty();
         for result in &mut self.removal_results {
-            if let Some(text) = &result.text {
-                (result.item.label, result.item.progress.words) = text(locale);
-                changed = true;
-            }
+            (result.item.label, result.item.progress.words) = (result.text)(locale);
+            changed = true;
         }
         for local in self.local.values_mut() {
             if let (Some(text), [item]) = (&local.text, local.items.as_mut_slice()) {
@@ -674,14 +688,20 @@ impl ActivityFeed {
     fn removal_completed_at(
         &mut self,
         id: String,
-        label: String,
-        result: crate::views::removal_result::LeftInPlace,
+        details: String,
+        folder: Option<PathBuf>,
         at: DateTime<FixedOffset>,
-        session_id: Option<String>,
-        copy_meta: Option<ActivityCopyMeta>,
-        text: Option<ActivityText>,
+        discard: Option<(String, bool)>,
+        text: ActivityText,
         cx: &mut Context<Self>,
     ) {
+        let (label, words) = text(i18n::locale(cx));
+        let copy_meta = discard
+            .as_ref()
+            .map(|(_, recording_remains)| ActivityCopyMeta {
+                recording_remains: *recording_remains,
+                ..Default::default()
+            });
         self.removal_results.retain(|r| r.item.id != id);
         self.removal_results.push(RemovalResult {
             item: ActivityItem {
@@ -694,7 +714,7 @@ impl ActivityFeed {
                 confirmation: None,
                 progress: ActivityProgress {
                     fraction: None,
-                    words: result.words,
+                    words,
                 },
                 started_at: at,
                 failure_attempt: None,
@@ -704,12 +724,12 @@ impl ActivityFeed {
                 expires_at: Some(activity::done_today_expiry(at)),
                 related_meetings: Vec::new(),
                 import_path: None,
-                session_id,
+                session_id: discard.map(|(session, _)| session),
                 missing_model_id: None,
                 copy_meta,
             },
-            details: result.details,
-            folder: result.folder,
+            details,
+            folder,
             text,
         });
         self.publish(cx);
@@ -733,53 +753,46 @@ impl ActivityFeed {
         {
             return;
         }
-        let name = receipt
+        let title = receipt
             .title
             .as_deref()
             .map(str::trim)
             .filter(|title| !title.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                receipt
-                    .started_at
-                    .map(|at| crate::ui::format::recording_from(&at.fixed_offset()))
-            })
-            .unwrap_or_else(|| UNTITLED_MEETING.into());
+            .map(str::to_owned);
+        let started_at = receipt.started_at.map(|at| at.fixed_offset());
         let outcome = if receipt.recording_remains {
-            "Recording left in place"
+            Key::ActivityResultKept
         } else {
-            "Discarded"
+            Key::ActivityResultDiscarded
         };
         let has_legacy = items
             .iter()
             .any(|item| item.reason == broscribe_core::cleanup::Left::LegacyAudio);
-        let words = if has_legacy {
-            broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE.into()
-        } else {
-            match items.len() {
-                1 => "One file or folder was left in place.".into(),
-                count => format!("{count} files or folders were left in place."),
-            }
-        };
+        let count = items.len() as u64;
         let folder = has_legacy
             .then(|| crate::views::removal_result::legacy_folder(items))
             .flatten();
         let details = LeftItem::details(items);
         self.removal_completed_at(
             id,
-            format!("{outcome} · {name}"),
-            crate::views::removal_result::LeftInPlace {
-                words,
-                details: format!("Recording session: {session}\n{details}"),
-                folder,
-            },
+            format!("Recording session: {session}\n{details}"),
+            folder,
             at,
-            Some(session.to_owned()),
-            Some(ActivityCopyMeta {
-                recording_remains: receipt.recording_remains,
-                ..Default::default()
+            Some((session.to_owned(), receipt.recording_remains)),
+            Box::new(move |locale| {
+                let name = title.clone().unwrap_or_else(|| {
+                    started_at.map_or_else(
+                        || i18n::t_in(locale, Key::CommonUntitledMeeting).to_owned(),
+                        |at| crate::ui::format::recording_from_in(locale, &at),
+                    )
+                });
+                let words = if has_legacy {
+                    i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace).into()
+                } else {
+                    i18n::plural_in(locale, PluralKey::ActivityResultLeft, count)
+                };
+                (format!("{} · {name}", i18n::t_in(locale, outcome)), words)
             }),
-            None,
             cx,
         );
     }
@@ -1498,40 +1511,42 @@ impl ActivityFeed {
         .detach();
     }
 
+    pub(crate) fn set_setup_download(&mut self, row: Option<DownloadRow>, cx: &mut Context<Self>) {
+        self.setup_download = row;
+        self.publish(cx);
+    }
+
     pub(crate) fn start_download(
         &mut self,
         model: &str,
-        name: &str,
+        name: Option<&str>,
         cx: &mut Context<Self>,
     ) -> String {
         self.next_id += 1;
         let prefix = format!("settings-download:{model}:");
         let id = format!("{prefix}{}", self.next_id);
         self.downloads
-            .retain(|id, row| !id.starts_with(&prefix) || row.item.state == ActivityState::Running);
+            .retain(|id, row| !id.starts_with(&prefix) || row.running());
         self.downloads.insert(
             id.clone(),
             DownloadRow {
-                name: name.into(),
-                failure: None,
-                item: download_item(
-                    id.clone(),
-                    name,
-                    now(),
-                    None,
-                    DownloadActivity::Running(None),
-                ),
+                id: id.clone(),
+                name: name.map_or(DownloadName::Label(Key::SetupUnnamedModel), |s| {
+                    DownloadName::Registry(s.to_owned())
+                }),
+                started_at: now(),
+                expires_at: None,
+                status: DownloadActivity::Running(None),
             },
         );
         self.publish(cx);
         id
     }
 
-    pub(crate) fn download_failure(
-        &self,
-        id: &str,
-    ) -> Option<&crate::model_catalog::DownloadFailure> {
-        self.downloads.get(id)?.failure.as_ref()
+    pub(crate) fn download(&self, id: &str) -> Option<&DownloadRow> {
+        self.downloads
+            .get(id)
+            .or_else(|| self.setup_download.as_ref().filter(|row| row.id == id))
     }
 
     pub(crate) fn update_download(
@@ -1541,24 +1556,15 @@ impl ActivityFeed {
         cx: &mut Context<Self>,
     ) {
         if let Some(row) = self.downloads.get_mut(id) {
-            let item = &mut row.item;
             // Progress received while a cancel is in flight cannot re-enable it.
-            if !item.actions.iter().any(|a| a.verb == ActivityVerb::Cancel)
+            if !matches!(row.status, DownloadActivity::Running(_))
                 && matches!(status, DownloadActivity::Running(_))
             {
                 return;
             }
-            row.failure = match &status {
-                DownloadActivity::Failed(failure) => Some(failure.clone()),
-                _ => None,
-            };
-            *item = download_item(
-                item.id.clone(),
-                &row.name,
-                item.started_at,
-                Some(now()),
-                status,
-            );
+            row.expires_at = matches!(status, DownloadActivity::Done | DownloadActivity::Cancelled)
+                .then(|| activity::done_today_expiry(now()));
+            row.status = status;
             self.publish(cx);
         }
     }
@@ -1566,13 +1572,11 @@ impl ActivityFeed {
     pub(crate) fn publish(&mut self, cx: &mut Context<Self>) {
         let at = now();
         self.removal_results.retain(|r| visible(&r.item, at));
-        self.downloads.retain(|_, row| visible(&row.item, at));
+        self.downloads
+            .retain(|_, row| row.expires_at.is_none_or(|end| end > at));
         self.download_actions.retain(|id, _| {
             self.downloads.get(id).is_some_and(|row| {
-                matches!(
-                    row.item.state,
-                    ActivityState::Running | ActivityState::Failed
-                )
+                row.running() || matches!(row.status, DownloadActivity::Failed(_))
             })
         });
         self.extra_cleanup_details.clear();
@@ -1678,7 +1682,13 @@ impl ActivityFeed {
             }
             rows.push(item.clone());
         }
-        rows.extend(self.downloads.values().map(|row| row.item.clone()));
+        let locale = i18n::locale(cx);
+        if let Some(row) = &self.setup_download
+            && row.expires_at.is_none_or(|end| end > at)
+        {
+            rows.push(row.item(locale));
+        }
+        rows.extend(self.downloads.values().map(|row| row.item(locale)));
         rows.extend(self.removal_results.iter().map(|r| r.item.clone()));
         // An in-flight queue read cannot restore Retry or Discard after
         // disconnect or a newer agent state. Only publish grants proved for
@@ -1791,75 +1801,92 @@ pub(crate) enum DownloadActivity {
     Failed(crate::model_catalog::DownloadFailure),
 }
 
-pub(crate) fn download_item(
-    id: String,
-    name: &str,
-    started_at: DateTime<FixedOffset>,
-    changed_at: Option<DateTime<FixedOffset>>,
-    status: DownloadActivity,
-) -> ActivityItem {
-    let (state, fraction, words, action) = match status {
-        DownloadActivity::Running(pct) => (
-            ActivityState::Running,
-            pct.map(|p| f64::from(p) / 100.0),
-            pct.map_or_else(
-                || "Downloading".into(),
-                |p| format!("{} downloaded", crate::ui::format::percent(p)),
+impl DownloadRow {
+    fn running(&self) -> bool {
+        matches!(
+            self.status,
+            DownloadActivity::Running(_)
+                | DownloadActivity::Finalizing
+                | DownloadActivity::Cancelling
+        )
+    }
+
+    pub(crate) fn item(&self, locale: Locale) -> ActivityItem {
+        let text = |key| i18n::t_in(locale, key);
+        let (state, fraction, words, action) = match &self.status {
+            DownloadActivity::Running(pct) => (
+                ActivityState::Running,
+                pct.map(|p| f64::from(p) / 100.0),
+                pct.map_or_else(
+                    || text(Key::ActivityDownloadStarting).into(),
+                    |p| {
+                        i18n::fmt_in(
+                            locale,
+                            Key::ActivityDownloadProgress,
+                            &[("percent", &crate::ui::format::percent_in(locale, p))],
+                        )
+                    },
+                ),
+                Some(ActivityVerb::Cancel),
             ),
-            Some(ActivityVerb::Cancel),
-        ),
-        DownloadActivity::Finalizing => {
-            (ActivityState::Running, Some(1.0), "Finishing…".into(), None)
+            DownloadActivity::Finalizing => (
+                ActivityState::Running,
+                Some(1.0),
+                text(Key::ActivityDownloadFinalizing).into(),
+                None,
+            ),
+            DownloadActivity::Cancelling => (
+                ActivityState::Running,
+                None,
+                text(Key::ActivityDownloadStopping).into(),
+                None,
+            ),
+            DownloadActivity::Done => (
+                ActivityState::DoneRecently,
+                Some(1.0),
+                text(Key::ActivityDownloadDone).into(),
+                None,
+            ),
+            DownloadActivity::Cancelled => (
+                ActivityState::Stopped,
+                None,
+                text(Key::ActivityDownloadStopped).into(),
+                None,
+            ),
+            DownloadActivity::Failed(failure) => (
+                ActivityState::Failed,
+                None,
+                failure.words_in(locale),
+                Some(ActivityVerb::Retry),
+            ),
+        };
+        let name = self.name.text_in(locale);
+        let label = match state {
+            ActivityState::DoneRecently | ActivityState::Stopped => format!("{words} · {name}"),
+            ActivityState::Failed => format!("{} · {name}", text(Key::FeedbackModelDownloadFailed)),
+            _ => self.name.running_in(locale),
+        };
+        ActivityItem {
+            id: self.id.clone(),
+            kind: ActivityKind::ModelDownload,
+            label,
+            meeting: None,
+            target: None,
+            state,
+            confirmation: None,
+            progress: ActivityProgress { fraction, words },
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            started_at: self.started_at,
+            actions: action.map(ActivityAction::app).into_iter().collect(),
+            expires_at: self.expires_at,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
         }
-        DownloadActivity::Cancelling => (ActivityState::Running, None, "Stopping".into(), None),
-        DownloadActivity::Done => (
-            ActivityState::DoneRecently,
-            Some(1.0),
-            "Downloaded".into(),
-            None,
-        ),
-        DownloadActivity::Cancelled => (
-            ActivityState::Stopped,
-            None,
-            "Download stopped".into(),
-            None,
-        ),
-        DownloadActivity::Failed(failure) => (
-            ActivityState::Failed,
-            None,
-            failure.words_in(crate::i18n::Locale::EnUs),
-            Some(ActivityVerb::Retry),
-        ),
-    };
-    let kind = ActivityKind::ModelDownload;
-    let label = match state {
-        ActivityState::DoneRecently => kind.completed_label(name),
-        ActivityState::Failed => kind.failed_label(name),
-        ActivityState::Stopped => format!("Download stopped · {name}"),
-        _ => format!("Downloading {name}"),
-    };
-    ActivityItem {
-        id,
-        kind,
-        label,
-        meeting: None,
-        target: None,
-        state,
-        confirmation: None,
-        progress: ActivityProgress { fraction, words },
-        failure_attempt: None,
-        needs_model: false,
-        holds_only_copy: false,
-        started_at,
-        actions: action.map(ActivityAction::app).into_iter().collect(),
-        expires_at: changed_at
-            .filter(|_| matches!(state, ActivityState::Stopped | ActivityState::DoneRecently))
-            .map(activity::done_today_expiry),
-        related_meetings: Vec::new(),
-        import_path: None,
-        session_id: None,
-        missing_model_id: None,
-        copy_meta: None,
     }
 }
 
@@ -1958,6 +1985,53 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn discard_result_relabels_while_keeping_details_and_expiry(cx: &mut gpui::TestAppContext) {
+        let feed = cx.new(|_| ActivityFeed::default());
+        let at = now();
+        let receipt = serde_json::from_value(serde_json::json!({
+            "started_at": at, "completed_at": at, "recording_remains": true
+        }))
+        .unwrap();
+        let items: Vec<LeftItem> = serde_json::from_value(serde_json::json!([
+            {"path": "/synthetic/journal", "reason": "changed"}
+        ]))
+        .unwrap();
+        feed.update(cx, |feed, cx| {
+            feed.show_discard("s-synthetic", &receipt, &items, cx);
+            let id = "discard-result:s-synthetic";
+            let details = feed.cleanup_details(id).unwrap().to_owned();
+            for (locale, outcome, left) in [
+                (
+                    Locale::EnUs,
+                    "Recording left in place",
+                    "One file or folder was left in place.",
+                ),
+                (
+                    Locale::PtBr,
+                    "Gravação mantida",
+                    "Um arquivo ou uma pasta ficou no local.",
+                ),
+                (
+                    Locale::FrFr,
+                    "Enregistrement conservé",
+                    "1 fichier ou dossier a été laissé en place.",
+                ),
+            ] {
+                i18n::apply_locale(locale, cx);
+                feed.relabel_receipts(cx);
+                let [row] = feed.items() else {
+                    panic!("expected one receipt")
+                };
+                let stamp = crate::ui::format::recording_from_in(locale, &at);
+                assert_eq!(row.label, format!("{outcome} · {stamp}"));
+                assert_eq!(row.progress.words, left);
+                assert_eq!(row.expires_at, Some(activity::done_today_expiry(at)));
+                assert_eq!(feed.cleanup_details(id), Some(details.as_str()));
+            }
+        });
+    }
+
     #[test]
     fn download_activity_titles_follow_running_done_and_failed() {
         for (status, state, title) in [
@@ -1980,7 +2054,14 @@ mod tests {
                 "Download failed · Synthetic model",
             ),
         ] {
-            let item = download_item("synthetic".into(), "Synthetic model", now(), None, status);
+            let item = DownloadRow {
+                id: "synthetic".into(),
+                name: DownloadName::Registry("Synthetic model".into()),
+                started_at: now(),
+                expires_at: None,
+                status,
+            }
+            .item(Locale::EnUs);
             assert_eq!((item.state, item.label.as_str()), (state, title));
         }
     }
@@ -1991,11 +2072,12 @@ mod tests {
     ) {
         let feed = cx.new(|_| ActivityFeed::default());
         feed.update(cx, |feed, cx| {
-            let done = feed.start_download("synthetic-done", "Second model", cx);
+            let done = feed.start_download("synthetic-done", Some("Second model"), cx);
             feed.update_download(&done, DownloadActivity::Done, cx);
             assert_eq!(feed.items()[0].label, "Downloaded · Second model");
+            assert!(feed.items()[0].expires_at.is_some());
 
-            let id = feed.start_download("synthetic-model", "Synthetic model", cx);
+            let id = feed.start_download("synthetic-model", Some("Synthetic model"), cx);
             assert_eq!(feed.items()[0].kind, ActivityKind::ModelDownload);
             assert_eq!(feed.items()[0].progress.fraction, None);
             assert_eq!(feed.items()[0].actions[0].verb, ActivityVerb::Cancel);
@@ -2222,7 +2304,7 @@ mod tests {
                 ..local.clone()
             };
             feed.set_queue(vec![queue]);
-            let _ = feed.start_download("synthetic", "Synthetic model", cx);
+            let _ = feed.start_download("synthetic", Some("Synthetic model"), cx);
             assert_eq!(feed.items().len(), 2);
             assert!(feed.items().iter().any(|row| row.id == "queue-import"));
             local.state = ActivityState::DoneRecently;

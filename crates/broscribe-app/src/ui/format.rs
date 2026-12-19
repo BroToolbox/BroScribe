@@ -13,13 +13,6 @@ pub fn local_date(at: &DateTime<FixedOffset>) -> String {
     )
 }
 
-pub(crate) fn recording_from(at: &DateTime<FixedOffset>) -> String {
-    format!(
-        "Recording from {}",
-        at.with_timezone(&Local).format("%b %-d, %Y at %H:%M")
-    )
-}
-
 fn date(day: NaiveDate, today: NaiveDate) -> String {
     if day == today {
         "Today".to_owned()
@@ -82,10 +75,6 @@ fn clock_seconds(seconds: f64) -> u64 {
     } else {
         0
     }
-}
-
-pub(crate) fn percent(value: u8) -> String {
-    format!("{value}%")
 }
 
 pub(crate) fn progress_value(fraction: f64) -> Option<u8> {

@@ -120,9 +120,23 @@ pub(super) enum AnnouncementKey {
     },
     Confirmation {
         label: SemanticText,
-        subject: Option<String>,
+        subject: Option<SemanticText>,
         detail: SemanticText,
     },
+}
+
+fn announcement_subject(item: &ActivityItem) -> Option<SemanticText> {
+    // Cleanup embeds the recording name in its detail already.
+    if item.meeting.is_none() && item.id.starts_with(model::CLEANUP_ROW) {
+        return None;
+    }
+    model::generated_title(item)
+        .map(SemanticText::Generated)
+        .or_else(|| {
+            item.meeting
+                .as_ref()
+                .map(|m| SemanticText::Raw(m.title.clone()))
+        })
 }
 
 pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, AnnouncementKey)> {
@@ -130,23 +144,13 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
     let (kind, key) = match item.state {
         ActivityState::Failed => {
             let is_cleanup = item.id.starts_with(model::CLEANUP_ROW);
-            let subject = item
-                .copy_meta
-                .as_ref()
-                .and_then(|m| m.generated_title)
-                .map(SemanticText::Generated)
-                .or_else(|| {
-                    item.meeting
-                        .as_ref()
-                        .map(|meeting| SemanticText::Raw(meeting.title.clone()))
-                })
-                .or_else(|| {
-                    item.target
-                        .as_ref()
-                        .filter(|_| !is_cleanup)
-                        .cloned()
-                        .map(SemanticText::Raw)
-                });
+            let subject = announcement_subject(item).or_else(|| {
+                item.target
+                    .as_ref()
+                    .filter(|_| !is_cleanup)
+                    .cloned()
+                    .map(SemanticText::Raw)
+            });
             (
                 AnnouncementKind::Alert,
                 AnnouncementKey::Failed {
@@ -174,7 +178,7 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
             AnnouncementKind::Status,
             AnnouncementKey::Confirmation {
                 label: announcement_label(row),
-                subject: item.meeting.as_ref().map(|meeting| meeting.title.clone()),
+                subject: announcement_subject(item),
                 detail: row.announcement_failure_detail.clone(),
             },
         ),
@@ -238,7 +242,7 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
             detail,
         } => format_subject_detail(
             &label.resolve(locale),
-            subject.as_deref(),
+            subject.as_ref().map(|s| s.resolve(locale)).as_deref(),
             &detail.resolve(locale),
             locale,
         ),
@@ -282,10 +286,16 @@ pub(crate) fn pending_removal_words_in(
     target_name: Option<&str>,
     locale: Locale,
 ) -> String {
+    let generated = model::generated_title(item);
+    let meeting = item
+        .meeting
+        .as_ref()
+        .and_then(|_| announcement_subject(item))
+        .map(|s| s.resolve(locale));
     format_subject_detail(
         &super::pending_removal_label_in(item, locale),
-        item.meeting.as_ref().map(|meeting| meeting.title.as_str()),
-        &super::cleanup::detail_in(&item.progress.words, target_name, locale),
+        meeting.as_deref(),
+        &super::cleanup::detail_in(&item.progress.words, target_name, generated, locale),
         locale,
     )
 }
@@ -295,7 +305,11 @@ pub(crate) fn pending_removal_title_in(
     target_name: Option<&str>,
     locale: Locale,
 ) -> String {
-    let name = target_name.or_else(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()));
+    let generated = model::generated_title(item).map(|t| model::generated_title_in(t, locale));
+    let name = generated
+        .as_deref()
+        .or(target_name)
+        .or_else(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()));
     let label = super::pending_removal_label_in(item, locale);
     match name {
         Some(name) => format!("{label} · {name}"),
@@ -1579,6 +1593,7 @@ mod tests {
         let name = "Orbit: {words}";
         row.item.progress.words = format!("{name}: 1 item is damaged.");
         row.announcement_failure_detail = SemanticText::Cleanup {
+            generated: None,
             name: Some(name.into()),
             words: row.item.progress.words.clone(),
         };

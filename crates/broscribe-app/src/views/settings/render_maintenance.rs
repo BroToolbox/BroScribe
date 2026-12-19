@@ -10,8 +10,8 @@ use crate::jobs::activity::ActivityFeed;
 use crate::ui::kit::Checkbox;
 use crate::views::activity::{
     ActionFeedback, DiscardReview, cleanup_dismiss_kind, cleanup_result_details,
-    confirm_cleanup_dismissal, pending_removal_label_in, pending_removal_title_in,
-    pending_removal_words_in,
+    confirm_cleanup_dismissal, generated_title, generated_title_in, pending_removal_label_in,
+    pending_removal_title_in, pending_removal_words_in,
 };
 
 use super::maintenance::{AgentStatusSnapshot, Operation, RepairScope, Request};
@@ -98,6 +98,15 @@ impl SettingsView {
         let id = item.id.clone();
         let details = feed.cleanup_details(&id).unwrap_or_default().to_owned();
         let target_name = feed.cleanup_target_name(&id);
+        let generated = generated_title(item);
+        let localized = generated.map(|title| generated_title_in(title, locale));
+        // Only the dismissal action includes the meeting title in its verb.
+        // Session names also prefix the original message, so keep that input raw.
+        let action_name = target_name.map(|name| localized.as_deref().unwrap_or(name));
+        let meeting_name = item
+            .meeting
+            .as_ref()
+            .map(|m| localized.as_deref().unwrap_or(&m.title));
         let title = pending_removal_title_in(item, target_name, locale);
         let label = pending_removal_label_in(item, locale);
         let action_for = |action: &str, name: &str| {
@@ -121,13 +130,11 @@ impl SettingsView {
                 let enabled =
                     feed.command_status(item).is_none() && !self.maintenance.library_busy(cx);
                 let dismiss = action.dismisses_foreign_cleanup() || action.keeps_discard();
-                let target_name = target_name.or_else(|| {
-                    if dismiss {
-                        item.meeting.as_ref().map(|meeting| meeting.title.as_str())
-                    } else {
-                        None
-                    }
-                });
+                let target_name = if dismiss {
+                    action_name.or(meeting_name)
+                } else {
+                    action_name
+                };
                 let (button_id, verb, confirmation) = if dismiss {
                     let target = feed.cleanup_target(&id)?;
                     let kind = cleanup_dismiss_kind(item);
@@ -176,7 +183,7 @@ impl SettingsView {
                             let (entity, id, action) =
                                 (cx.weak_entity(), id.clone(), action.clone());
                             confirm_cleanup_dismissal(
-                                (target, name.as_deref()),
+                                (target, name.as_deref(), generated),
                                 *kind,
                                 *warning,
                                 details.clone(),
@@ -211,7 +218,7 @@ impl SettingsView {
             cx,
             move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_details.clone())),
         )
-        .accessibility_label(target_name.map_or_else(
+        .accessibility_label(action_name.map_or_else(
             || format!("{copy_action}, {title}"),
             |name| format!("{}, {label}", action_for(copy_action, name)),
         ));
@@ -223,16 +230,20 @@ impl SettingsView {
             )
         });
         kit::stack()
-            .child(kit::status_without_wait_clock(
-                ("settings-cleanup-item", index),
-                if item.state == ActivityState::Queued && item.confirmation.is_none() {
-                    StatusKind::Pending
-                } else {
-                    StatusKind::Attention
-                },
-                pending_removal_words_in(item, target_name, locale),
-                cx,
-            ))
+            .items_stretch()
+            .child(
+                kit::status_without_wait_clock(
+                    ("settings-cleanup-item", index),
+                    if item.state == ActivityState::Queued && item.confirmation.is_none() {
+                        StatusKind::Pending
+                    } else {
+                        StatusKind::Attention
+                    },
+                    pending_removal_words_in(item, target_name, locale),
+                    cx,
+                )
+                .debug_selector(move || format!("settings-cleanup-item-{index}")),
+            )
             .child(
                 row()
                     .children(actions.map(kit::focus_target))
