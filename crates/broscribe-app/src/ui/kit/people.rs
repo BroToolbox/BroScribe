@@ -247,7 +247,7 @@ pub fn people_stack(
     div()
         .id(id)
         .role(Role::Group)
-        .aria_label("People")
+        .aria_label(i18n::t(Key::NavPeople, cx))
         .child(stack(people, max, size, true, cx))
 }
 
@@ -294,7 +294,7 @@ fn stack(
             }
         }))
         .when(!remaining.is_empty(), |stack| {
-            let count = remaining.len();
+            let count = crate::ui::format::integer_in(i18n::locale(cx), remaining.len());
             let (diameter, text) = size.metrics();
             let more = avatar_frame(diameter, text)
                 .w_auto()
@@ -312,11 +312,11 @@ fn stack(
                     .map(|person| person.accessible_name(cx).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                stack.child(
-                    more.id("more")
-                        .role(Role::Label)
-                        .aria_value(format!("{count} more: {names}")),
-                )
+                stack.child(more.id("more").role(Role::Label).aria_value(i18n::fmt(
+                    Key::IdentityStackMore,
+                    &[("count", &count), ("names", &names)],
+                    cx,
+                )))
             } else {
                 stack.child(more)
             }
@@ -469,6 +469,58 @@ mod tests {
                 assert_eq!(suggestion.accessible_name(cx).as_ref(), spoken);
             }
         });
+    }
+
+    #[gpui::test]
+    fn people_stack_names_the_group_and_remaining_people_on_locale_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, IntoElement, Render};
+
+        struct Stack;
+        impl Render for Stack {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                people_stack(
+                    "stack",
+                    &[
+                        AvatarIdentity::Me,
+                        AvatarIdentity::Person {
+                            name: "Mira {count}",
+                            hue: 1,
+                        },
+                        AvatarIdentity::Voice { number: 3 },
+                    ],
+                    1,
+                    AvatarSize::Md,
+                    cx,
+                )
+            }
+        }
+        let (_stack, visual) =
+            crate::ui::kit::root_window(cx, 880., 720., |_, cx| cx.new(|_| Stack));
+        for (locale, group, me, more) in [
+            (
+                Locale::EnUs,
+                "People",
+                "Me",
+                "2 more: Mira {count}, Voice 3",
+            ),
+            (Locale::PtBr, "Pessoas", "Eu", "Mais 2: Mira {count}, Voz 3"),
+            (
+                Locale::FrFr,
+                "Personnes",
+                "Moi",
+                "2 de plus : Mira {count}, Voix 3",
+            ),
+        ] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                for (id, name) in [("stack", group), ("person-0", me), ("more", more)] {
+                    assert_eq!(tree.nodes[tree.find(id)].name, name);
+                }
+            });
+        }
     }
 
     #[gpui::test]

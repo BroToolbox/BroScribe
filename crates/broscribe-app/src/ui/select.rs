@@ -92,7 +92,7 @@ impl SearchableListItem for OptionItem {
         if !self.searchable {
             return query.is_empty();
         }
-        (self.value.is_empty() && query == "auto")
+        (self.value.is_empty() && query == AUTO_LANGUAGE_TAG)
             || query.split_whitespace().all(|term| {
                 folded_name(&self.label).contains(term)
                     || self.value.to_ascii_lowercase().starts_with(term)
@@ -522,7 +522,7 @@ impl Picker {
         choose: impl Fn(&mut V, &str, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
         let trimmed = selected.trim();
-        let selected = if trimmed.eq_ignore_ascii_case("auto") {
+        let selected = if trimmed.eq_ignore_ascii_case(AUTO_LANGUAGE_TAG) {
             ""
         } else {
             trimmed
@@ -696,7 +696,7 @@ impl RenderOnce for Picker {
 }
 
 const AUTO_LANGUAGE_TAG: &str = "auto";
-const AUTOMATIC_SEARCH_TERMS: [&str; 3] = ["auto", "automatic", "detect automatically"];
+const AUTOMATIC_SEARCH_TERMS: [&str; 3] = [AUTO_LANGUAGE_TAG, "automatic", "detect automatically"];
 
 fn add_language_options(excluded: &[String], locale: crate::i18n::Locale) -> Vec<OptionItem> {
     LANGUAGE_NAMES

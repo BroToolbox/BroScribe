@@ -785,15 +785,14 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/people/own_voice.rs"),
     LocalizedScope::WholeFile("views/people/render.rs"),
     LocalizedScope::WholeFile("views/people/sections.rs"),
-    LocalizedScope::Items(
-        "ui/kit/date_field.rs",
-        &[
-            "DateField::render_days",
-            "DateField::render_time",
-            "DateField::render_calendar",
-            "DateField::render",
-        ],
-    ),
+    LocalizedScope::WholeFile("ui/kit.rs"),
+    LocalizedScope::WholeFile("ui/kit/date_field.rs"),
+    LocalizedScope::WholeFile("ui/kit/focus_scroll.rs"),
+    LocalizedScope::WholeFile("ui/kit/layers.rs"),
+    LocalizedScope::WholeFile("ui/kit/list_tab.rs"),
+    LocalizedScope::WholeFile("ui/kit/menu.rs"),
+    LocalizedScope::WholeFile("ui/kit/people.rs"),
+    LocalizedScope::WholeFile("ui/select.rs"),
     LocalizedScope::WholeFile("views/import_sheet/render.rs"),
     LocalizedScope::WholeFile("views/import_sheet/flow.rs"),
     LocalizedScope::WholeFile("views/import_sheet.rs"),
@@ -831,32 +830,9 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "quit_dialog",
         ],
     ),
-    LocalizedScope::Items(
-        "ui/kit.rs",
-        &[
-            "ConfirmSpec::description",
-            "confirm_dialog",
-            "start_recovery_button",
-            "capture_access_warnings",
-            "PendingElapsed::render",
-            "visor_status",
-            "track_meter",
-        ],
-    ),
     LocalizedScope::WholeFile("generation.rs"),
     LocalizedScope::WholeFile("notify/words.rs"),
     LocalizedScope::WholeFile("notify.rs"),
-    LocalizedScope::Items(
-        "ui/select.rs",
-        &[
-            "no_matches",
-            "Picker::render",
-            "option_row",
-            "Options::search",
-            "add_language_options",
-            "language_options",
-        ],
-    ),
     LocalizedScope::Items(
         "launch.rs",
         &[
@@ -1900,6 +1876,14 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             activity_actions,
             "The original generation instructions are unavailable.",
         ),
+        ("ui/kit.rs", "tab"),
+        ("ui/kit/date_field.rs", "pageup"),
+        ("ui/kit/focus_scroll.rs", "reveal"),
+        ("ui/kit/layers.rs", "panel"),
+        ("ui/kit/list_tab.rs", "KitList"),
+        ("ui/kit/menu.rs", "kit-menu"),
+        ("ui/kit/people.rs", "static-person-chip-name"),
+        ("ui/select.rs", "detect automatically"),
         (providers, "test"),
         (templates, "delete"),
         (generate, "other"),
@@ -2410,6 +2394,16 @@ impl<'a> HardcodedUiVisitor<'a> {
         match expr {
             Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)) => {}
             Expr::Tuple(tuple)
+                if self.path == "ui/kit/layers.rs"
+                    && tuple.elems.len() == 2
+                    && matches!(
+                        string_value(&tuple.elems[1]).as_deref(),
+                        Some("dialog-text-scroll" | "panel" | "focus")
+                    ) =>
+            {
+                self.visit_expr(&tuple.elems[0]);
+            }
+            Expr::Tuple(tuple)
                 if tuple.elems.len() == 2
                     && path_last(&tuple.elems[0]).as_deref() == Some("id")
                     && matches!(
@@ -2473,7 +2467,9 @@ impl<'a> HardcodedUiVisitor<'a> {
                         if idx == 0 {
                             if let Expr::Lit(lit) = arg
                                 && let Lit::Str(s) = &lit.lit
-                                && !s.value().contains(char::is_whitespace)
+                                && (!s.value().contains(char::is_whitespace)
+                                    || (self.path == "ui/kit.rs"
+                                        && s.value() == "choice-label: {label}"))
                             {
                                 continue;
                             }
@@ -2651,6 +2647,11 @@ impl<'a> HardcodedUiVisitor<'a> {
                     }
                     return;
                 }
+            }
+            // Parse the statics so doc comments are not mistaken for labels.
+            Some("thread_local") if let Ok(items) = mac.parse_body::<syn::File>() => {
+                self.visit_file(&items);
+                return;
             }
             Some("group") if self.visit_keymap_group_macro(mac) => {
                 return;
@@ -3023,7 +3024,7 @@ fn string_value(expr: &Expr) -> Option<String> {
 // words still fail the gate inside .child(), .label() and accessible names.
 #[rustfmt::skip]
 fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs" | "views/settings/mod.rs" | "model_catalog.rs" | "state.rs") { return false; }
+    if !path.starts_with("views/activity/") && !path.starts_with("ui/kit/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs" | "views/settings/mod.rs" | "model_catalog.rs" | "state.rs") { return false; }
     // Optional codes arrive in comparisons or in the permission request.
     if let Expr::Call(call) = arg
         && matches!(operation, "compare" | "refresh_permissions")
@@ -3036,7 +3037,10 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
     }
     let Some(value) = string_value(arg) else { return false };
     matches!((path, operation, value.as_str()),
-        ("model_catalog.rs", "compare", "cancelled" | "selection_changed" | "model_cache_has_other_files" | "ocr")
+        ("ui/kit/date_field.rs", "format", "%m/%d/%Y" | "%d/%m/%Y")
+        | ("ui/kit/focus_scroll.rs", "aria_keyshortcuts", "ArrowUp ArrowDown PageUp PageDown Home End")
+        | ("ui/kit/list_tab.rs", "compare", "tab")
+        | ("model_catalog.rs", "compare", "cancelled" | "selection_changed" | "model_cache_has_other_files" | "ocr")
         | ("model_catalog.rs", "push", "--require-installed" | "--allow-unverified-license")
         | ("state.rs", "compare", "started" | "waiting")
         | ("state.rs", "get", "baseline")
@@ -3075,7 +3079,11 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
 #[rustfmt::skip]
 fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
     matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
-        ("model_catalog.rs", "ROLE_VAD", Some("vad"))
+        ("ui/kit/list_tab.rs", "CONTEXT", Some("KitList"))
+        | ("ui/kit/menu.rs", "CONTEXT", Some("KitMenu"))
+        | ("ui/kit/menu.rs", "MENU_ID", Some("kit-menu"))
+        | ("ui/select.rs", "AUTO_LANGUAGE_TAG", Some("auto"))
+        | ("model_catalog.rs", "ROLE_VAD", Some("vad"))
         | ("model_catalog.rs", "ROLE_ASR", Some("asr"))
         | ("model_catalog.rs", "ROLE_DIARIZATION", Some("diarization"))
         | ("model_catalog.rs", "ROLE_SPEAKER_EMBEDDING", Some("speaker_embedding"))
@@ -3116,14 +3124,19 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("views/meeting/saved_transcript.rs", "SPLIT_PREVIEW_SECOND_KEY", Some("split-preview-second")))
 }
 
-// These service refusals are classified by code before rendering.
+// Stable control IDs and service refusals classified by code before rendering.
 #[rustfmt::skip]
 fn protocol_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
     let Some("Service" | "Marker" | "SampleKeyboard" | "SystemCheckSpec" | "UseModelRequest" | "Self") = owner else { return false };
     let syn::Member::Named(name) = &field.member else { return false };
+    if path == "ui/kit.rs" && owner == Some("Self") && name == "headings"
+        && let Expr::Array(ids) = &field.expr {
+        return ids.elems.iter().all(|id| matches!(string_value(id).as_deref(), Some("what-goes" | "what-changes" | "what-stays")));
+    }
     let Some(value) = string_value(&field.expr) else { return false };
     matches!((path, owner, name.to_string().as_str(), value.as_str()),
-        ("state.rs", Some("Self"), "code", "cancelled")
+        ("ui/kit.rs", Some("Self"), "irreversible_id", "confirmation-irreversible")
+        | ("state.rs", Some("Self"), "code", "cancelled")
         | ("state.rs", Some("Self"), "user_text", "Settings reload was cancelled.")
         | ("views/settings/mod.rs", Some("SystemCheckSpec"), "id", "microphone" | "system_audio" | "accessibility" | "notifications")
         | ("views/settings/mod.rs", Some("Service"), "code", "cancelled" | "not_a_library")
@@ -3257,7 +3270,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             && let Expr::Array(items) = c.expr.as_ref()
             && matches!(
                 (self.path, c.ident.to_string().as_str()),
-                ("views/settings/mod.rs", "MODEL_ROLES")
+                ("ui/select.rs", "AUTOMATIC_SEARCH_TERMS")
+                    | ("views/settings/mod.rs", "MODEL_ROLES")
                     | (
                         "views/setup/mod.rs",
                         "DETECT_POLICIES" | "VOICE_LANGUAGES" | "SETUP_LABELS" | "ECHO_HANDLINGS"
@@ -3341,6 +3355,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
     fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
         if test_only(&method.attrs) {
+            return;
+        }
+        if matches!(
+            (self.path, method.sig.ident.to_string().as_str()),
+            ("ui/kit/date_field.rs" | "ui/kit/list_tab.rs", "id") | ("ui/kit.rs", "glyph_path")
+        ) {
+            self.visit_allowlisted_block(&method.block);
             return;
         }
         if (self.path == "ui/sidebar.rs" && method.sig.ident == "icon_selector")
@@ -3443,6 +3464,29 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
+        // Stable key bindings and element ID suffixes, never the text they accompany.
+        if self.path.starts_with("ui/kit") && tuple.elems.len() == 2 {
+            let first = &tuple.elems[0];
+            let second = &tuple.elems[1];
+            if self.path == "ui/kit.rs" {
+                match (
+                    string_value(first).as_deref(),
+                    string_value(second).as_deref(),
+                ) {
+                    (Some("cmd-]"), Some("cmd-[")) | (Some("ctrl-]"), Some("ctrl-[")) => return,
+                    (Some("tab" | "shift-tab"), _) => return self.visit_expr(second),
+                    _ => {}
+                }
+            }
+            if matches!(
+                (self.path, string_value(second).as_deref()),
+                ("ui/kit/focus_scroll.rs", Some("tab" | "reveal"))
+                    | ("ui/kit/layers.rs", Some("layer"))
+            ) {
+                self.visit_expr(first);
+                return;
+            }
+        }
         // Forget kind, button ID, note ID, then the two captions and focus handle.
         if self.path == "views/people/sections.rs"
             && tuple.elems.len() == 6
@@ -3559,7 +3603,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if self.app_wide
             || matches!(
                 self.path,
-                "generation.rs"
+                "ui/kit/date_field.rs"
+                    | "generation.rs"
                     | "notify.rs"
                     | "state.rs"
                     | "model_catalog.rs"
@@ -3731,6 +3776,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
         if call.args.len() == 1 && protocol_input(self.path, &method, &call.args[0]) {
+            return;
+        }
+        if self.path == "ui/kit/menu.rs"
+            && method == "unwrap_or_else"
+            && let Some(Expr::Closure(fallback)) = call.args.first()
+            && matches!(
+                string_value(&fallback.body).as_deref(),
+                Some("kit-menu-button" | "kit-context-menu")
+            )
+        {
             return;
         }
         if self.path == "state.rs"
@@ -4198,6 +4253,28 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         let path = self.path;
         let allow_idx = |idx: usize| -> bool {
+            if path == "ui/kit.rs"
+                && tail.as_deref() == Some("StyledText::new")
+                && idx == 0
+                && string_value(&call.args[0]).as_deref() == Some("Bro_")
+            {
+                return true; // The wordmark.
+            }
+            if matches!(
+                (path, tail.as_deref(), idx),
+                ("ui/kit.rs", Some("Tab::new" | "SelectableText::new"), 0)
+                    | (
+                        "ui/kit/menu.rs",
+                        Some("ElementId::NamedInteger" | "ElementId::Name"),
+                        0
+                    )
+            ) || matches!(
+                (path, last.as_deref(), idx),
+                ("ui/kit.rs", Some("retry_line_with_id"), 0 | 1)
+                    | ("ui/kit/people.rs", Some("chip_content"), 1)
+            ) {
+                return true;
+            }
             if matches!(
                 (path, last.as_deref(), idx),
                 ("views/people/editor.rs", Some("input"), 1 | 3)
