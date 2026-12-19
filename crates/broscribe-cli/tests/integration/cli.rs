@@ -7225,8 +7225,8 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
     .unwrap();
     let registry = Registry::builtin().unwrap();
     let store = ModelStore::new(&data);
-    let asr_id = "whisper-base";
-    let embedding_id = "potion-base-8m";
+    let asr_id = "whisper-small";
+    let embedding_id = "bge-m3";
     let cache = |id: &str| {
         let entry = registry.require(id).unwrap();
         let dir = store.model_dir(id).unwrap();
