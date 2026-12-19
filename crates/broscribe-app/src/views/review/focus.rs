@@ -833,7 +833,7 @@ impl ReviewView {
 
     fn report_stale_name(&mut self, cx: &mut Context<Self>) {
         self.message_kind = StatusKind::Attention;
-        self.message = Some(i18n::t(Key::ReviewStaleName, cx).into());
+        self.message = Some(Key::ReviewStaleName.into());
         cx.notify();
     }
 
@@ -1288,10 +1288,7 @@ mod tests {
             // D: can't tell. (A meeting with a queued confirmation job
             // refuses it, so this comes before the confirmation below.)
             press(&window, cx, "d");
-            let message = window
-                .update(cx, |view, _, _| view.message.clone())
-                .unwrap();
-            assert!(dismissed_at(&lib, &s, 1), "{message:?}");
+            assert!(dismissed_at(&lib, &s, 1));
             assert_eq!(current(&window, cx), sid(2));
 
             // Enter confirms speaker 2's suggestion.
@@ -2049,8 +2046,7 @@ mod tests {
             window
                 .update(cx, |view, _, _| {
                     assert!(
-                        view.message
-                            .as_deref()
+                        view.message()
                             .unwrap()
                             .contains("speaker or suggestion changed")
                     );
@@ -2154,10 +2150,10 @@ mod tests {
                 );
                 window
                     .update(cx, |view, _, _| {
-                        let message = view.message.as_deref().unwrap();
                         assert!(
-                            message.contains("Review the selection again"),
-                            "{action}: {message}"
+                            view.message()
+                                .unwrap()
+                                .contains("Review the selection again")
                         );
                         assert!(view.identification_for(&primary).is_none());
                     })
@@ -2284,6 +2280,17 @@ mod tests {
                 &lib.load_meeting(&extra[2]).unwrap(),
                 sid(1)
             ));
+            for (locale, expected) in [
+                (Locale::PtBr, "Dispensa de 3 vozes."),
+                (Locale::FrFr, "Mise à l’écart de 3 voix."),
+                (Locale::EnUs, "Set aside 3 voices."),
+            ] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert!(tree.read(tree.all("review-message")[0]).1 == expected);
+                });
+            }
             // A competing client holds the writer lock through the first Undo.
             lib.write(|_| {
                 window
@@ -2296,12 +2303,7 @@ mod tests {
             window
                 .update(cx, |view, _, _| {
                     assert_eq!(view.undo.as_ref().unwrap().group.as_ref().unwrap().len(), 3);
-                    assert!(
-                        view.message
-                            .as_deref()
-                            .unwrap()
-                            .contains("Couldn't restore")
-                    );
+                    assert!(view.message().unwrap().contains("Couldn't restore"));
                 })
                 .unwrap();
             for id in [&fixture.meeting, &extra[0], &extra[1]] {
@@ -2330,7 +2332,7 @@ mod tests {
             window
                 .update(cx, |view, _, _| {
                     assert_eq!(view.undo.as_ref().unwrap().group.as_ref().unwrap().len(), 1);
-                    let message = view.message.as_deref().unwrap();
+                    let message = view.message().unwrap();
                     assert!(message.contains("Restored 1 voice."));
                     assert!(
                         message.contains("Skipped 1 voice because the meeting or speaker changed.")
@@ -2338,6 +2340,24 @@ mod tests {
                     assert!(message.contains("Couldn’t restore 1 voice."));
                 })
                 .unwrap();
+            for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    let message = tree.read(tree.all("review-message")[0]).1;
+                    let voice = i18n::plural(PluralKey::ReviewVoices, 1, cx);
+                    for key in [
+                        Key::ReviewBatchRestored,
+                        Key::ReviewBatchSkipped,
+                        Key::ReviewBatchFailed,
+                    ] {
+                        assert!(message.contains(&i18n::fmt(key, &[("count", &voice)], cx)));
+                    }
+                    assert!(message.ends_with(i18n::t(Key::ReviewBatchRetry, cx)));
+                    let retry = i18n::fmt(Key::ReviewUndoReturn, &[("voice", &voice)], cx);
+                    assert!(tree.read(tree.all("review-undo")[0]).1 == retry);
+                });
+            }
             let first = lib.load_meeting(&fixture.meeting).unwrap();
             assert!(!ops::review_dismissed(&first, sid(1)));
             assert_eq!(
@@ -2536,11 +2556,20 @@ mod tests {
                             meeting_members: (0..COUNT).map(|ix| vec![ix]).collect(),
                         }),
                     );
-                    cx.notify();
+                    // This meeting only appears as a folded member of the group.
+                    view.enter_focus(Some(last.clone()), cx);
                     last
                 })
                 .unwrap();
             let last_link = format!("identify-heard-open-{}", COUNT - 1);
+            for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    let title = tree.read(tree.all("identify-scope")[0]).1;
+                    assert!(title == format!("Example meeting {COUNT}"));
+                });
+            }
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 tree.find("identify-heard-open-0");

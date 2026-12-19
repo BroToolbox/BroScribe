@@ -65,6 +65,7 @@ pub(crate) fn read_recheck_in(locale: Locale, lib: &Library, model: &str) -> Res
                         meeting
                             .title
                             .as_deref()
+                            .filter(|title| !title.trim().is_empty())
                             .unwrap_or(i18n::t_in(locale, Key::CommonUntitledMeeting)),
                         crate::ui::format::local_date_in(locale, &meeting.started_at)
                     ),
@@ -560,6 +561,20 @@ mod tests {
             first, second,
             "the stored offset must not change a recheck link's date"
         );
+
+        meeting.title = Some("   ".into());
+        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        for locale in Locale::ALL {
+            let recheck = read_recheck_in(locale, &lib, "synthetic-model").unwrap();
+            let links = affected_links_in(locale, &recheck, Some(1));
+            assert!(links.len() == 1);
+            assert!(links[0].0 == meeting.id);
+            assert!(
+                links[0]
+                    .1
+                    .starts_with(i18n::t_in(locale, Key::CommonUntitledMeeting))
+            );
+        }
     }
 
     #[test]

@@ -99,10 +99,11 @@ impl ReviewView {
                     .aria_label(i18n::t(Key::ReviewHistory, cx))
                     .children(undone.chain(done).take(20).enumerate().map(
                         |(ix, (entry, undone))| {
+                            let outcome = entry.outcome.text_in(i18n::locale(cx));
                             let label = if undone {
-                                i18n::fmt(Key::ReviewUndone, &[("outcome", &entry.outcome)], cx)
+                                i18n::fmt(Key::ReviewUndone, &[("outcome", outcome)], cx)
                             } else {
-                                entry.outcome.clone()
+                                outcome.to_owned()
                             };
                             crate::ui::text_line(
                                 ("review-history-decision", ix),
@@ -401,19 +402,13 @@ impl ReviewView {
         let separate = pair.clone();
         let separate_revision = duplicate.revision.clone();
         let comparison = duplicate.clone();
-        let display = self.names.pair(&pair, &duplicate.names, i18n::locale(cx));
+        let locale = i18n::locale(cx);
+        let display = self.names.pair(&pair, &duplicate.names, locale);
         let names = i18n::fmt(
             Key::ReviewPair,
             &[("first", display[0]), ("second", display[1])],
             cx,
         );
-        let profile_name = |side: usize, person: &PersonId| {
-            if display[0].eq_ignore_ascii_case(display[1]) {
-                format!("{} · {person}", display[side])
-            } else {
-                display[side].to_owned()
-            }
-        };
         div()
             .id(("duplicate-profile-pair", ix))
             .flex()
@@ -449,7 +444,8 @@ impl ReviewView {
                     .enumerate()
                     .map(|(side, person)| {
                         let at = ix * 2 + side;
-                        let name = profile_name(side, person);
+                        let name =
+                            merge_profile_name(locale, person, display[side], display[1 - side]);
                         let clip = duplicate.sample_clips[side].clone().or_else(|| {
                             duplicate.samples[side]
                                 .as_ref()
@@ -529,8 +525,8 @@ impl ReviewView {
                     } else {
                         pair.0.clone()
                     };
-                    let kept = profile_name(keep_side, keep);
-                    let removed = profile_name(1 - keep_side, &source);
+                    let kept = self.names.label(keep, &duplicate.names[keep_side]);
+                    let removed = self.names.label(&source, &duplicate.names[1 - keep_side]);
                     let spec = MergePeople {
                         keep: keep.clone(),
                         source,
@@ -543,7 +539,13 @@ impl ReviewView {
                             enabled,
                             cx,
                             move |this: &mut Self, window, cx| {
-                                this.confirm_merge(spec.clone(), &kept, &removed, window, cx)
+                                this.confirm_merge(
+                                    spec.clone(),
+                                    kept.clone(),
+                                    removed.clone(),
+                                    window,
+                                    cx,
+                                )
                             },
                         )
                         .outline()

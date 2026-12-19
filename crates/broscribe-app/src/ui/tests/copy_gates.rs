@@ -1103,35 +1103,28 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "SampleControls::clip_caption",
         ],
     ),
+    LocalizedScope::WholeFile("learning.rs"),
+    LocalizedScope::WholeFile("views/review/focus.rs"),
+    LocalizedScope::WholeFile("views/review/focus/decisions.rs"),
     LocalizedScope::WholeFile("views/review/focus/render.rs"),
+    LocalizedScope::WholeFile("views/review/focus/waveform.rs"),
+    LocalizedScope::WholeFile("views/review/identity.rs"),
     LocalizedScope::WholeFile("views/review/identity/render.rs"),
+    LocalizedScope::WholeFile("views/review/identity_checks.rs"),
     LocalizedScope::WholeFile("views/review/identity_checks/render.rs"),
-    LocalizedScope::Items(
-        "views/review/identity_checks.rs",
-        &["ReviewView::check_naming_trigger"],
-    ),
-    LocalizedScope::WholeFile("views/review/short_reviews/render.rs"),
-    LocalizedScope::Items(
-        "views/review/mod.rs",
-        &[
-            "conflict_message",
-            "conflict_name_in",
-            "ReviewRow::conflict_text",
-            "ReviewView::summary_in",
-            "review_summary_in",
-            "ReviewView::open_row_menu",
-            "Decision::label",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/review/live_conflicts.rs"),
+    LocalizedScope::WholeFile("views/review/mod.rs"),
     LocalizedScope::WholeFile("views/review/render.rs"),
+    LocalizedScope::WholeFile("views/review/render/list.rs"),
+    LocalizedScope::WholeFile("views/review/render/row.rs"),
+    LocalizedScope::WholeFile("views/review/short_reviews.rs"),
+    LocalizedScope::WholeFile("views/review/short_reviews/render.rs"),
     LocalizedScope::WholeFile("ui/naming_popover.rs"),
     LocalizedScope::WholeFile("views/panel/mod.rs"),
     LocalizedScope::WholeFile("views/panel/view.rs"),
     LocalizedScope::WholeFile("views/panel/view/render.rs"),
     LocalizedScope::WholeFile("views/panel/dock.rs"),
     LocalizedScope::WholeFile("views/panel/dock_view.rs"),
-    LocalizedScope::WholeFile("views/review/render/list.rs"),
-    LocalizedScope::WholeFile("views/review/render/row.rs"),
     LocalizedScope::WholeFile("views/activity/render.rs"),
     LocalizedScope::WholeFile("views/activity/cleanup.rs"),
     LocalizedScope::Items(
@@ -2006,6 +1999,12 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/meeting/saved_transcript.rs", "marker"),
         ("views/meeting/speakers.rs", "SpeakerList"),
         ("views/person_picker.rs", "ArrowUp ArrowDown Enter Escape"),
+        ("learning.rs", "outcome"),
+        ("views/review/mod.rs", "review-row"),
+        ("views/review/focus.rs", "enter"),
+        ("views/review/identity.rs", "invalid_input"),
+        ("views/review/identity_checks.rs", "identity-check/kept"),
+        ("views/review/short_reviews.rs", "library_busy"),
         ("views/people/editor.rs", "edit"),
         ("views/people/mod.rs", "The recording was deleted."),
         ("views/people/mod.rs", "query"),
@@ -3057,9 +3056,14 @@ fn string_value(expr: &Expr) -> Option<String> {
 // Keep the exception on the declaration, including the wire text used to
 // recognize stale edits. A matching sentence in a label is still a failure.
 #[rustfmt::skip]
-fn meeting_constant(path: &str, item: &syn::ItemConst) -> bool {
+fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
     matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
         ("jobs.rs", "TRANSCRIPT_EDIT_CHANGED", Some("the transcript changed; reload"))
+        | ("views/review/mod.rs", "WAITING_ROW", Some("review-row"))
+        | ("views/review/mod.rs", "DISMISSED_ROW", Some("review-dismissed"))
+        | ("views/review/mod.rs", "PREVIEW_SAMPLE_PREFIX", Some("identify/"))
+        | ("views/review/focus.rs", "REFERENCE_PREFIX", Some("identify-reference/"))
+        | ("views/review/focus/waveform.rs", "STOP", Some("review sample waveform complete"))
         | ("views/meeting/mod.rs", "VOICE_REVIEW_LINE_PREFIX", Some("voice-review-line-"))
         | ("views/meeting/mod.rs", "REFERENCE_VOICE_PREFIX", Some("reference-voice-"))
         | ("views/meeting/saved_transcript.rs", "EDIT_PREVIEW_KEY", Some("edit-preview-line"))
@@ -3078,6 +3082,9 @@ fn protocol_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> b
         | ("views/actions/data.rs", Some("Service"), "message",
             "The library index is missing or incomplete." | "The action changed."
             | "This action item changed. Check its current status and try again.")
+        | ("views/review/identity.rs", Some("Service"), "code",
+            "review_selection_changed" | "review_pending_merge_changed" | "review_duplicate_changed")
+        | ("views/review/mod.rs", Some("Service"), "code", "review_suggestion_changed")
         | ("views/meeting/history.rs", Some("Service"), "code", "meeting_edit_changed")
         | ("views/meeting/history.rs", Some("Service"), "message", "The edited value changed.")
         | ("views/meeting/mod.rs", Some("Service"), "code",
@@ -3179,7 +3186,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             return;
         }
         if let Item::Const(c) = item
-            && meeting_constant(self.path, c)
+            && protocol_constant(self.path, c)
         {
             return;
         }
@@ -3227,6 +3234,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&func.attrs) {
             return;
         }
+        if self.path == "views/review/identity_checks.rs"
+            && matches!(
+                func.sig.ident.to_string().as_str(),
+                "group_id" | "naming_id" | "check_prefix"
+            )
+        {
+            self.visit_allowlisted_block(&func.block);
+            return;
+        }
         let prev = self.in_shortcuts_fn;
         if func.sig.ident == "shortcuts" {
             self.in_shortcuts_fn = true;
@@ -3263,8 +3279,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_local(&mut self, local: &'ast syn::Local) {
         if let Some(init) = &local.init {
             match (self.path, pat_ident_name(&local.pat).as_deref()) {
-                ("views/people/own_voice.rs" | "views/people/sections.rs", Some("key"))
-                    if matches!(init.expr.as_ref(), Expr::MethodCall(call)
+                (
+                    "views/people/own_voice.rs"
+                    | "views/people/sections.rs"
+                    | "views/review/live_conflicts.rs",
+                    Some("key"),
+                ) if matches!(init.expr.as_ref(), Expr::MethodCall(call)
                         if call.method == "into" && matches!(call.receiver.as_ref(), Expr::Macro(m) if m.mac.path.is_ident("format"))) =>
                 {
                     // Stable sample playback keys, never the clip label.
@@ -3449,6 +3469,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     | "views/settings/agents.rs"
                     | "views/settings/integrations.rs"
             )
+            || matches!(
+                self.path,
+                "views/review/mod.rs" | "views/review/focus.rs" | "views/review/short_reviews.rs"
+            )
             || self.path.starts_with("views/panel/")
             || (self.path == "views/about.rs"
                 && path_last(&expr.expr).as_deref() == Some("license"))
@@ -3522,6 +3546,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     ))
                 || (self.path == "views/removal_result.rs"
                     && string_value(&expr.right).as_deref() == Some("wav"))
+                || (self.path == "views/review/identity.rs"
+                    && expr_is_error_code(&expr.left)
+                    && matches!(
+                        string_value(&expr.right).as_deref(),
+                        Some(
+                            "review_selection_changed" | "invalid_input" | "identity_edit_changed"
+                        )
+                    ))
                 || (self.path == "views/meeting/history.rs"
                     && expr_is_error_code(&expr.left)
                     && string_value(&expr.right).as_deref() == Some("meeting_edit_changed"))
@@ -3569,6 +3601,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
+        if self.path == "views/review/identity_checks.rs"
+            && method == "starts_with"
+            && call.args.len() == 1
+            && string_value(&call.args[0]).as_deref() == Some("identity-check/")
+        {
+            return;
+        }
         // A protocol verb in a visible button label is still UI copy.
         if matches!(
             method.as_str(),
@@ -3757,6 +3796,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.func);
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
+
+        if self.path == "learning.rs"
+            && last.as_deref() == Some("id")
+            && call.args.len() == 1
+            && matches!(
+                string_value(&call.args[0]).as_deref(),
+                Some("outcome" | "line" | "error")
+            )
+        {
+            return;
+        }
 
         // Picker and parser diagnostics. The form translates the failure by field.
         if self.path == "views/import_sheet.rs"
