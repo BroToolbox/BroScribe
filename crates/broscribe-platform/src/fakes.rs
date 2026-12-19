@@ -1197,6 +1197,11 @@ impl crate::AgentInstanceProbe for FakeAgentInstanceProbe {
 
 type NotificationCallback = Arc<dyn Fn(crate::system::NotificationAction) + Send + Sync>;
 
+struct FakePost {
+    callback: NotificationCallback,
+    pending: bool,
+}
+
 /// Records notifications as `(title, body)`.
 #[derive(Clone, Default)]
 pub struct FakeNotifier {
@@ -1207,7 +1212,7 @@ pub struct FakeNotifier {
     pub authorization_requests: Arc<AtomicUsize>,
     pub delivery: Arc<Mutex<Option<crate::system::NotificationDelivery>>>,
     pub actions: Arc<Mutex<Vec<crate::system::Notification>>>,
-    callbacks: Arc<Mutex<std::collections::BTreeMap<String, NotificationCallback>>>,
+    callbacks: Arc<Mutex<std::collections::BTreeMap<String, FakePost>>>,
     unmatched_action: Arc<Mutex<Option<NotificationCallback>>>,
 }
 
@@ -1227,7 +1232,10 @@ impl FakeNotifier {
     }
 
     pub fn act(&self, id: &str, action: &str) -> bool {
-        let callback = lock(&self.callbacks).get(id).cloned();
+        let callback = lock(&self.callbacks).get_mut(id).map(|post| {
+            post.pending = false;
+            post.callback.clone()
+        });
         if let Some(callback) = callback {
             callback(crate::system::NotificationAction {
                 id: id.into(),
@@ -1243,6 +1251,23 @@ impl FakeNotifier {
 impl Notifier for FakeNotifier {
     fn set_notification_labels(&self, labels: crate::system::NotificationLabels) {
         lock(&self.notification_labels).push(labels);
+    }
+
+    fn update_pending_text(&self, id: &str, title: String, body: String) {
+        if !lock(&self.callbacks)
+            .get(id)
+            .is_some_and(|post| post.pending)
+        {
+            return;
+        }
+        if let Some(post) = lock(&self.actions)
+            .iter_mut()
+            .rev()
+            .find(|post| post.id == id)
+        {
+            post.title = title;
+            post.body = body;
+        }
     }
 
     fn authorization(&self) -> crate::system::NotificationAuthorization {
@@ -1267,9 +1292,17 @@ impl Notifier for FakeNotifier {
         notification: crate::system::Notification,
         callback: NotificationCallback,
     ) -> Result<crate::system::NotificationDelivery> {
-        lock(&self.callbacks).insert(notification.id.clone(), callback);
+        use crate::system::NotificationDelivery;
+        let delivery = lock(&self.delivery).unwrap_or(NotificationDelivery::Denied);
+        lock(&self.callbacks).insert(
+            notification.id.clone(),
+            FakePost {
+                callback,
+                pending: delivery == NotificationDelivery::Pending,
+            },
+        );
         lock(&self.actions).push(notification);
-        Ok(lock(&self.delivery).unwrap_or(crate::system::NotificationDelivery::Denied))
+        Ok(delivery)
     }
 
     fn set_unmatched_action_handler(&self, callback: NotificationCallback) {

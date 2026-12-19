@@ -862,6 +862,7 @@ mod tests {
                 config.notifications.show_meeting_title = true;
                 st.set_config(config, cx);
             });
+            cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
             assert!(run_summary(run, false, &app, &lib, &s, &unused, cx).is_empty());
             let posted = notifier.actions.lock().unwrap().last().unwrap().clone();
             assert!(posted.id.starts_with("generation-"));
@@ -871,6 +872,18 @@ mod tests {
             host.read_with(cx, |host, _| {
                 assert_eq!(host.fallbacks.contains_key(&posted.id), !pending);
             });
+            cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+            let mut expected = posted.clone();
+            if pending {
+                expected.title =
+                    i18n::t_in(Locale::FrFr, Key::FeedbackGenerationNotifySummaryReady).into();
+                expected.body = i18n::fmt_in(
+                    Locale::FrFr,
+                    Key::FeedbackGenerationNotifySummaryReadyBody,
+                    &[("meeting", &title)],
+                );
+            }
+            assert!(notifier.actions.lock().unwrap().last() == Some(&expected));
             app.update(cx, |st, cx| {
                 if pending {
                     // A callback already queued when the preference changes

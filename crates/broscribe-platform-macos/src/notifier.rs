@@ -55,27 +55,62 @@ type Callback = Arc<dyn Fn(NotificationAction) + Send + Sync>;
 /// Keep the most recent callbacks for notifications still in Notification Center.
 const MAX_CALLBACKS: usize = 256;
 
+struct Registration {
+    id: Arc<str>,
+    callback: Callback,
+    pending: Option<Notification>,
+}
+
 #[derive(Default)]
-struct Callbacks(VecDeque<(String, Callback)>);
+struct Callbacks(VecDeque<Registration>);
 
 impl Callbacks {
-    fn insert(&mut self, id: String, callback: Callback) {
-        self.remove(&id);
-        if self.0.len() == MAX_CALLBACKS {
-            self.0.pop_front();
-        }
-        self.0.push_back((id, callback));
+    fn insert(
+        &mut self,
+        notification: Notification,
+        callback: Callback,
+    ) -> (Arc<str>, Option<Registration>) {
+        self.remove(&notification.id);
+        let displaced = if self.0.len() == MAX_CALLBACKS {
+            self.0.pop_front().filter(|entry| entry.pending.is_some())
+        } else {
+            None
+        };
+        // The allocation identifies this post even if a replacement reuses
+        // both its public ID and the same callback.
+        let id: Arc<str> = Arc::from(notification.id.as_str());
+        self.0.push_back(Registration {
+            id: id.clone(),
+            callback,
+            pending: Some(notification),
+        });
+        (id, displaced)
     }
 
-    fn get(&self, id: &str) -> Option<&Callback> {
-        self.0
-            .iter()
-            .find_map(|(key, callback)| (key == id).then_some(callback))
+    fn update_pending_text(&mut self, id: &str, title: String, body: String) {
+        if let Some(post) = self.0.iter_mut().find(|entry| entry.id.as_ref() == id)
+            && let Some(notification) = &mut post.pending
+        {
+            notification.title = title;
+            notification.body = body;
+        }
+    }
+
+    fn finish(&mut self, id: &Arc<str>, allowed: bool) -> Option<(Notification, Callback)> {
+        let index = self.0.iter().position(|entry| Arc::ptr_eq(&entry.id, id))?;
+        let notification = self.0[index].pending.take()?;
+        // Only a posted banner needs its callback for a future click.
+        let callback = if allowed {
+            self.0[index].callback.clone()
+        } else {
+            self.0.remove(index)?.callback
+        };
+        Some((notification, callback))
     }
 
     fn remove(&mut self, id: &str) -> Option<Callback> {
-        let index = self.0.iter().position(|(key, _)| key == id)?;
-        self.0.remove(index).map(|(_, callback)| callback)
+        let index = self.0.iter().position(|entry| entry.id.as_ref() == id)?;
+        self.0.remove(index).map(|entry| entry.callback)
     }
 }
 
@@ -485,27 +520,47 @@ fn un_category(
     )
 }
 
-fn with_delegate(center: &UNUserNotificationCenter, register: impl FnOnce(&DelegateIvars)) {
+fn with_delegate<T>(
+    center: &UNUserNotificationCenter,
+    register: impl FnOnce(&DelegateIvars) -> T,
+) -> T {
     DELEGATE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let delegate = slot.get_or_insert_with(NotificationDelegate::new);
-        register(delegate.ivars());
+        let result = register(delegate.ivars());
         center.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
-    });
+        result
+    })
 }
 
-fn is_current(id: &str, callback: &Callback) -> bool {
+fn with_callbacks<T>(f: impl FnOnce(&mut Callbacks) -> T) -> Option<T> {
     DELEGATE.with(|slot| {
-        slot.borrow().as_ref().is_some_and(|delegate| {
-            delegate
+        slot.borrow().as_ref().map(|delegate| {
+            let mut callbacks = delegate
                 .ivars()
                 .callbacks
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(id)
-                .is_some_and(|registered| Arc::ptr_eq(registered, callback))
+                .unwrap_or_else(|e| e.into_inner());
+            f(&mut callbacks)
         })
     })
+}
+
+fn finish_authorization(id: Arc<str>, allowed: bool) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let Some((notification, callback)) = with_callbacks(|c| c.finish(&id, allowed)).flatten()
+        else {
+            return;
+        };
+        if allowed {
+            post_authorized(notification, callback);
+        } else {
+            callback(NotificationAction {
+                id: notification.id,
+                action: "__denied".into(),
+            });
+        }
+    });
 }
 
 fn post_authorized(notification: Notification, callback: Callback) {
@@ -546,6 +601,10 @@ fn post_authorized(notification: Notification, callback: Callback) {
 
 pub struct MacNotifier;
 impl Notifier for MacNotifier {
+    fn update_pending_text(&self, id: &str, title: String, body: String) {
+        with_callbacks(|c| c.update_pending_text(id, title, body));
+    }
+
     fn set_notification_labels(&self, labels: NotificationLabels) {
         if MainThreadMarker::new().is_some() && bundled() {
             update_categories(
@@ -625,44 +684,34 @@ impl Notifier for MacNotifier {
             return Ok(NotificationDelivery::Denied);
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        with_delegate(&center, |delegate| {
+        let (id, displaced) = with_delegate(&center, |delegate| {
             delegate
                 .callbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(notification.id.clone(), callback.clone());
+                .insert(notification, callback)
         });
-        let id = notification.id.clone();
+        // An evicted pending post can no longer reach the OS. Release the
+        // caller to show its fallback, outside the delegate and callback locks.
+        if let Some(entry) = displaced {
+            (entry.callback)(NotificationAction {
+                id: entry.id.to_string(),
+                action: "__post_failed".into(),
+            });
+        }
         let settings_center = center.clone();
         let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
             if !granted.as_bool() || !error.is_null() {
-                callback(NotificationAction {
-                    id: id.clone(),
-                    action: "__denied".into(),
-                });
+                finish_authorization(id.clone(), false);
                 return;
             }
-            let notification = notification.clone();
-            let callback = callback.clone();
+            let id = id.clone();
             let settings = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
                 // SAFETY: Apple guarantees this settings object during the callback.
                 let settings = unsafe { settings.as_ref() };
                 let visible = settings.authorizationStatus() == UNAuthorizationStatus::Authorized
                     && settings.alertSetting() == UNNotificationSetting::Enabled;
-                if !visible {
-                    callback(NotificationAction {
-                        id: notification.id.clone(),
-                        action: "__denied".into(),
-                    });
-                    return;
-                }
-                let notification = notification.clone();
-                let callback = callback.clone();
-                dispatch2::DispatchQueue::main().exec_async(move || {
-                    if is_current(&notification.id, &callback) {
-                        post_authorized(notification, callback);
-                    }
-                });
+                finish_authorization(id.clone(), visible);
             });
             settings_center.getNotificationSettingsWithCompletionHandler(&settings);
         });
@@ -695,20 +744,17 @@ impl Notifier for MacNotifier {
                 "notifications must run on the application UI loop".into(),
             ));
         }
-        DELEGATE.with(|slot| {
-            if let Some(delegate) = slot.borrow().as_ref() {
-                delegate
-                    .ivars()
-                    .callbacks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(id);
-                let center = UNUserNotificationCenter::currentNotificationCenter();
-                let identifiers = NSArray::from_retained_slice(&[NSString::from_str(id)]);
-                center.removePendingNotificationRequestsWithIdentifiers(&identifiers);
-                center.removeDeliveredNotificationsWithIdentifiers(&identifiers);
-            }
-        });
+        // Even a banner whose callback aged out can still be in the center.
+        if with_callbacks(|c| {
+            c.remove(id);
+        })
+        .is_some()
+        {
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            let identifiers = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+            center.removePendingNotificationRequestsWithIdentifiers(&identifiers);
+            center.removeDeliveredNotificationsWithIdentifiers(&identifiers);
+        }
         Ok(())
     }
 }
@@ -717,21 +763,69 @@ impl Notifier for MacNotifier {
 mod tests {
     use super::*;
 
+    fn prompt(id: &str) -> Notification {
+        Notification {
+            id: id.into(),
+            title: "Meeting detected".into(),
+            body: "Synthetic call".into(),
+            actions: vec![action("record", "Record"), action("ignore", "Ignore")],
+            preview: NotificationPreview::Detection,
+            opens_on_click: true,
+            sound: false,
+        }
+    }
+
+    #[test]
+    fn only_the_current_pending_post_takes_the_latest_words_once() {
+        let mut callbacks = Callbacks::default();
+        let callback: Callback = Arc::new(|_| {});
+        let (first, _) = callbacks.insert(prompt("ask"), callback.clone());
+        let (current, displaced) = callbacks.insert(prompt("ask"), callback.clone());
+        assert!(displaced.is_none());
+        let (other, _) = callbacks.insert(prompt("other"), callback.clone());
+        callbacks.update_pending_text("ask", "Chamada".into(), "Primeira".into());
+        callbacks.update_pending_text("ask", "Appel".into(), "Deuxième".into());
+        assert!(callbacks.finish(&first, true).is_none());
+        let (posted, _) = callbacks.finish(&current, true).unwrap();
+        assert_eq!(
+            posted,
+            Notification {
+                title: "Appel".into(),
+                body: "Deuxième".into(),
+                ..prompt("ask")
+            }
+        );
+        callbacks.update_pending_text("ask", "Later".into(), String::new());
+        assert!(callbacks.finish(&current, false).is_none());
+        assert!(Arc::ptr_eq(&callbacks.remove("ask").unwrap(), &callback));
+        assert_eq!(callbacks.finish(&other, false).unwrap().0, prompt("other"));
+        assert!(callbacks.remove("other").is_none());
+    }
+
     #[test]
     fn callback_responses_consume_one_entry_and_capacity_evicts_the_oldest() {
         let mut callbacks = Callbacks::default();
         let callback: Callback = Arc::new(|_| {});
         let replacement: Callback = Arc::new(|_| {});
-        for ordinal in 0..MAX_CALLBACKS {
-            callbacks.insert(format!("n-{ordinal}"), callback.clone());
+        let (withdrawn, _) = callbacks.insert(prompt("n-0"), callback.clone());
+        let (evicted, _) = callbacks.insert(prompt("n-1"), callback.clone());
+        let (delivered, _) = callbacks.insert(prompt("n-2"), callback.clone());
+        callbacks.finish(&delivered, true).unwrap();
+        for ordinal in 3..MAX_CALLBACKS {
+            callbacks.insert(prompt(&format!("n-{ordinal}")), callback.clone());
         }
-        callbacks.insert("n-0".into(), replacement.clone());
-        callbacks.insert("new".into(), callback.clone());
+        let (latest, _) = callbacks.insert(prompt("n-0"), replacement.clone());
+        let (_, displaced) = callbacks.insert(prompt("new"), callback.clone());
+        assert!(displaced.is_some_and(|entry| Arc::ptr_eq(&entry.id, &evicted)));
+        let (_, displaced) = callbacks.insert(prompt("next"), callback.clone());
+        assert!(displaced.is_none());
         assert_eq!(callbacks.0.len(), MAX_CALLBACKS);
-        assert!(callbacks.get("n-1").is_none());
+        assert!(callbacks.finish(&evicted, true).is_none());
+        assert!(callbacks.finish(&withdrawn, true).is_none());
         assert!(Arc::ptr_eq(&callbacks.remove("n-0").unwrap(), &replacement));
+        assert!(callbacks.finish(&latest, true).is_none());
         assert!(callbacks.remove("n-0").is_none());
-        assert!(callbacks.get("new").is_some());
+        assert!(callbacks.remove("new").is_some());
     }
 
     fn action(id: &str, label: &str) -> NotificationActionSpec {

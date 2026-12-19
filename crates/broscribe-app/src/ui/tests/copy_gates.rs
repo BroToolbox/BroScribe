@@ -1405,7 +1405,7 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                     &[("language", Locale::PtBr.autonym())],
                     cx,
                 );
-                let _menu = i18n::fmt_menu(MenuKey::NotifyUpdateAvailableTitle, true, &[("version", version)], cx);
+                let _menu = i18n::fmt_menu_in(locale, MenuKey::NotifyUpdateAvailableTitle, true, &[("version", version)]);
                 let _sep = format!("{} · {}", 1, 2);
                 let _sep_named = format!("{a} · {b}");
                 let mut buf = String::new();
@@ -1510,7 +1510,7 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 let _bad_win = "Window";
                 let _bad_body = dialog.scroll_text_body("ok-body", "Hardcoded region", None, buf);
                 let _bad_i18n_val = i18n::fmt(Key::SettingsAppLanguageSystem, &[("language", "Hardcoded arg")], cx);
-                let _bad_menu_arg = i18n::fmt_menu(MenuKey::NotifyUpdateAvailableTitle, true, &[("version", "Hardcoded version")], cx);
+                let _bad_menu_arg = i18n::fmt_menu_in(locale, MenuKey::NotifyUpdateAvailableTitle, true, &[("version", "Hardcoded version")]);
                 let _bad_sw = switch_setting("ok-1", "ok-2", "Hardcoded switch", ("ok-note", "Hardcoded note"));
                 let _bad_macro = some_unknown_macro!("Hardcoded in unknown macro");
                 let _bad_set_value = input.set_value("Hardcoded input text");
@@ -4112,8 +4112,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         if let Some(slice_idx) = match last.as_deref() {
             Some("fmt") => Some(1usize),
-            Some("fmt_in" | "fmt_menu" | "fmt_plural") => Some(2usize),
-            Some("fmt_plural_in") => Some(3usize),
+            Some("fmt_in" | "fmt_plural") => Some(2usize),
+            Some("fmt_menu_in" | "fmt_plural_in") => Some(3usize),
             _ => None,
         } {
             for (idx, arg) in call.args.iter().enumerate() {

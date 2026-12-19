@@ -3787,6 +3787,18 @@ mod tests {
         check(cx);
         let id = notifier.actions.lock().unwrap()[0].id.clone();
         assert_eq!(saved().claimed_build, Some(11));
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        {
+            let posts = notifier.actions.lock().unwrap();
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].id, id);
+            assert_eq!(posts[0].title, "BroScribe 1.2.0 est disponible");
+            assert_eq!(
+                posts[0].body,
+                i18n::t_in(Locale::FrFr, Key::NotifyUpdateAvailableBody)
+            );
+        }
+        assert_eq!(saved().claimed_build, Some(11));
         assert!(notifier.act(&id, "__post_failed"));
         cx.run_until_parked();
         assert_eq!(saved().claimed_build, None);
@@ -3802,6 +3814,8 @@ mod tests {
         assert!(notifier.act(&id, "__delivered"));
         cx.run_until_parked();
         assert_eq!(saved().notified_build, Some(11));
+        cx.update(|cx| i18n::apply_locale(Locale::PtBr, cx));
+        assert_eq!(*notifier.actions.lock().unwrap(), actions);
     }
 
     #[gpui::test]
