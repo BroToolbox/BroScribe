@@ -9,8 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 broscribe-platform.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 broscribe-platform-unix.workspace = true
 libc.workspace = true
 serde_json.workspace = true
@@ -23,8 +25,10 @@ atspi = { version = "=0.30.0", default-features = false, features = ["connection
 zbus = "=5.19.0"
 keyring = "=4.2.0"
 async-io = "=2.6.0"
-x11rb = "=0.14.0"
+x11rb = { version = "=0.14.0", features = ["record", "res", "xtest"] }
 notify = "=8.2.2"
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
 # Decodes the tray's waveform PNGs (the brand files) into the ARGB pixmaps
 # StatusNotifierItem hosts draw; already locked through GPUI's image crate.
 png = "=0.18.1"

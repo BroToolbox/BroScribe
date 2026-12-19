@@ -1,3 +1,7 @@
+#[path = "dictation/mute.rs"]
+mod mute;
+pub use mute::LinuxSystemAudioMuter;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -323,9 +327,11 @@ struct Node {
     properties: HashMap<String, String>,
     running: bool,
 }
+#[derive(Clone)]
 struct NodeBinding {
-    _listener: pw::node::NodeListener,
-    _node: pw::node::Node,
+    _listener: Rc<pw::node::NodeListener>,
+    _node: Rc<pw::node::Node>,
+    mute_writable: Rc<Cell<bool>>,
 }
 struct ClientBinding {
     _listener: pw::client::ClientListener,
@@ -433,9 +439,22 @@ impl Graph {
                         if let Ok(node) = r.bind::<pw::node::Node, _>(global) {
                             let nodes = n.clone();
                             let changed = changed.clone();
+                            let mute_writable = Rc::new(Cell::new(false));
+                            let writable = mute_writable.clone();
                             let listener = node
                                 .add_listener_local()
                                 .info(move |info| {
+                                    if info
+                                        .change_mask()
+                                        .contains(pw::node::NodeChangeMask::PARAMS)
+                                    {
+                                        writable.set(info.params().iter().any(|param| {
+                                            param.id() == spa::param::ParamType::Props
+                                                && param
+                                                    .flags()
+                                                    .contains(spa::param::ParamInfoFlags::READWRITE)
+                                        }));
+                                    }
                                     if let Some(node) = nodes.borrow_mut().get_mut(&id) {
                                         node.running =
                                             matches!(info.state(), pw::node::NodeState::Running);
@@ -453,8 +472,9 @@ impl Graph {
                             b.borrow_mut().insert(
                                 id,
                                 NodeBinding {
-                                    _listener: listener,
-                                    _node: node,
+                                    _listener: Rc::new(listener),
+                                    _node: Rc::new(node),
+                                    mute_writable,
                                 },
                             );
                         }

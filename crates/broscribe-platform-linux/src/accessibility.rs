@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{
@@ -9,10 +9,14 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
+use atspi::proxy::collection::CollectionProxy;
 use atspi::proxy::component::ComponentProxy;
 use atspi::proxy::document::DocumentProxy;
 use atspi::proxy::text::TextProxy;
-use atspi::{CoordType, Event, EventTypeProperties, ObjectRefOwned, Role, State};
+use atspi::{
+    CoordType, Event, EventTypeProperties, MatchType, ObjectMatchRule, ObjectRefOwned, Role,
+    SortOrder, State,
+};
 use broscribe_platform::{
     AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect,
     AxScope, AxScopePolicy, AxTree, DocumentContext, Error, Result, ax_transient,
@@ -160,16 +164,11 @@ async fn app_for_pid(connection: &zbus::Connection, pid: u32) -> Result<ObjectRe
     )
     .await
     .map_err(|e| dbus_error("opening AT-SPI process resolver", e))?;
-    let count = root
-        .child_count()
+    let apps = root
+        .get_children()
         .await
-        .map_err(|e| dbus_error("listing accessible applications", e))?
-        .clamp(0, 1024);
-    for index in 0..count {
-        let app = root
-            .get_child_at_index(index)
-            .await
-            .map_err(|e| dbus_error("reading accessible application", e))?;
+        .map_err(|e| dbus_error("listing accessible applications", e))?;
+    for app in apps.into_iter().take(1024) {
         let Some(name) = app.name_as_str() else {
             continue;
         };
@@ -802,6 +801,84 @@ impl AppUiReader for LinuxAppUiReader {
     }
     fn set_manual_accessibility(&self, _pid: u32, _enabled: bool) -> Result<()> {
         Err(Error::Unsupported("AXManualAccessibility is a macOS-only Chromium attribute; Linux uses the AT-SPI accessibility bus".into()))
+    }
+}
+
+/// Dictation only needs the focused role. Never request field contents.
+pub(crate) fn focused_password(pid: u32) -> Result<bool> {
+    const BUDGET: Duration = Duration::from_millis(220);
+    const MAX_NODES: usize = 512;
+    futures::executor::block_on(bounded_request(BUDGET, async {
+        let bus = connect(BUDGET).await?;
+        let root = app_for_pid(&bus, pid).await?;
+        let application = root
+            .as_accessible_proxy(&bus)
+            .await
+            .map_err(|e| crate::platform_error("opening AT-SPI application", e))?;
+        let matches = async {
+            let collection = CollectionProxy::builder(&bus)
+                .destination(application.inner().destination().clone())?
+                .path(application.inner().path().clone())?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await?;
+            let rule = ObjectMatchRule::builder()
+                .states([State::Focused], MatchType::All)
+                .build();
+            collection
+                .get_matches(rule, SortOrder::Canonical, 1, true)
+                .await
+        };
+        if let Ok(matches) = matches.await
+            && let Some(node) = matches.first()
+            && let Ok(object) = node.as_accessible_proxy(&bus).await
+            && let Ok(state) = object.get_state().await
+            && state.contains(State::Focused)
+        {
+            return password_role(&object).await;
+        }
+        let mut pending = VecDeque::from([(root.clone(), true)]);
+        let mut visited = HashSet::new();
+        while let Some((node, is_root)) = pending.pop_front() {
+            let Some(name) = node.name_as_str() else {
+                continue;
+            };
+            if !visited.insert((name.to_owned(), node.path().to_string())) {
+                continue;
+            }
+            let Ok(object) = node.as_accessible_proxy(&bus).await else {
+                continue;
+            };
+            let Ok(state) = object.get_state().await else {
+                continue;
+            };
+            if state.contains(State::Focused) {
+                return password_role(&object).await;
+            }
+            if !is_root && !(state.contains(State::Showing) && state.contains(State::Visible)) {
+                continue;
+            }
+            if let Ok(children) = object.get_children().await {
+                pending.extend(
+                    children
+                        .into_iter()
+                        .take(MAX_NODES.saturating_sub(visited.len() + pending.len()))
+                        .map(|node| (node, false)),
+                );
+            }
+        }
+        Err(Error::NotFound("focused AT-SPI object".into()))
+    }))
+}
+
+async fn password_role(object: &AccessibleProxy<'_>) -> Result<bool> {
+    match object
+        .get_role()
+        .await
+        .map_err(|e| dbus_error("reading focused AT-SPI role", e))?
+    {
+        Role::Invalid | Role::Unknown => Err(Error::NotFound("focused AT-SPI role".into())),
+        role => Ok(role == Role::PasswordText),
     }
 }
 
