@@ -254,7 +254,7 @@ impl RecordingPanel {
             return;
         }
         if live.calendar_tick.is_some() {
-            if reconnected && live.next.is_none() {
+            if reconnected {
                 self.refresh_live_calendar(window, cx);
             }
             return;
@@ -396,11 +396,10 @@ impl RecordingPanel {
 
     /// A title typed for the next recording (not the calendar's).
     pub(in crate::views::panel) fn live_title_edited(&self, cx: &App) -> bool {
-        self.model(cx).recording.is_none()
-            && self.live.as_ref().is_some_and(|live| {
-                let draft = live.title.read(cx).value().trim().to_owned();
-                !draft.is_empty() && draft != live.title_seed
-            })
+        self.live.as_ref().is_some_and(|live| {
+            let draft = live.title.read(cx).value().trim().to_owned();
+            !draft.is_empty() && draft != live.title_seed
+        })
     }
 
     /// Puts the calendar's title back in place of a typed one.
@@ -424,7 +423,10 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.live.is_none() || self.model(cx).recording.is_some() {
+        if self.live.is_none()
+            || self.model(cx).recording.is_some()
+            || self.start_disabled_reason(cx).is_some()
+        {
             return false;
         }
         self.start_live(window, cx);
@@ -768,10 +770,14 @@ impl RecordingPanel {
             stopped.is_some() || saved.is_some_and(|saved| shown_here(&saved.session_id));
         if after_recording {
             let (visor, has_primary) = self.new_idle_visor(Key::LiveOpenInLibrary, cx);
-            let fraction = stopped.and_then(|stopped| match stopped.state {
-                StoppedRecordingState::Running { fraction } => fraction,
-                _ => None,
-            });
+            let saved_won = saved.is_some_and(|saved| shown_here(&saved.session_id));
+            let fraction = (!saved_won)
+                .then_some(stopped)
+                .flatten()
+                .and_then(|stopped| match stopped.state {
+                    StoppedRecordingState::Running { fraction } => fraction,
+                    _ => None,
+                });
             return kit::stack()
                 .w_full()
                 .child(visor)

@@ -74,6 +74,9 @@ impl LiveView {
         if self.close_approved.replace(false) || !panel.read(cx).has_unsaved_edits(cx) {
             return true;
         }
+        if gpui::component::WindowExt::has_active_dialog(window, cx) {
+            return false;
+        }
         let approved = self.close_approved.clone();
         panel.update(cx, |panel, cx| {
             panel.confirm_draft_close(Key::PanelDiscardClose, window, cx, move |window, cx| {

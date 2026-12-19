@@ -2908,12 +2908,12 @@ impl RecordingPanel {
             self.live_name_undo = None;
             self.live_batch.clear();
             self.live_revision += 1;
+            self.start_refusal = None;
             if let Some(session) = &active {
                 self.drafts = DraftInputs::new(Some(session), window, cx);
                 self.picker = None;
                 self.watching_stop = None;
                 self.last_shown_session.clone_from(&active);
-                self.start_refusal = None;
                 self.tab = RecordingPanelTab::Transcript;
                 self.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.live_scroll.set_offset(gpui::Point::default());
