@@ -1126,10 +1126,12 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/panel/dock.rs"),
     LocalizedScope::WholeFile("views/panel/dock_view.rs"),
     LocalizedScope::WholeFile("views/activity/render.rs"),
+    LocalizedScope::WholeFile("jobs/activity.rs"),
     LocalizedScope::WholeFile("views/activity/cleanup.rs"),
     LocalizedScope::WholeFile("views/activity/mod.rs"),
     LocalizedScope::WholeFile("views/activity/actions.rs"),
     LocalizedScope::WholeFile("views/activity/model.rs"),
+    LocalizedScope::WholeFile("views/activity/receipts.rs"),
 ];
 
 #[test]
@@ -1979,6 +1981,8 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         }
     "#;
     for (path, label) in [
+        ("jobs/activity.rs", "queue:"),
+        ("views/activity/receipts.rs", "profile-copy"),
         (activity, "Done"),
         (activity, "embedding split speakers"),
         (activity, "job-cancel"),
@@ -2454,6 +2458,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                         | "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals."
                 ) || super::glossary_protocol_literal(self.path, value)
             }
+            "views/activity/receipts.rs" => value == "captions.jsonl",
             "views/activity/cleanup.rs" => matches!(value, "item " | "items "),
             "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
             "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
@@ -2653,6 +2658,18 @@ impl<'a> HardcodedUiVisitor<'a> {
                             && let Lit::Str(s) = &lit.lit
                         {
                             // IDs built inside closures, selector comparisons and control keys.
+                            // Row IDs and the original Copy details diagnostic.
+                            if self.path == "jobs/activity.rs"
+                                && matches!(
+                                    s.value().as_str(),
+                                    "removal-result:{}"
+                                        | "discard-result:{session}"
+                                        | "settings-download:{model}:"
+                                        | "Recording session: {session}\n{details}"
+                                )
+                            {
+                                continue;
+                            }
                             if self.path == "views/activity/model.rs"
                                 && s.value() == "local:{}"
                                 && args.len() == 2
@@ -3075,11 +3092,13 @@ fn string_value(expr: &Expr) -> Option<String> {
 // words still fail the gate inside .child(), .label() and accessible names.
 #[rustfmt::skip]
 fn activity_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") { return false; }
+    if !path.starts_with("views/activity/") && path != "jobs/activity.rs" { return false; }
     let Some(value) = string_value(arg) else { return false };
     matches!((path, operation, value.as_str()),
         ("views/activity/actions.rs", "compare", "--attempt" | "--yes" | "--instructions-stdin" | "pending" | "playback-cache")
         | ("views/activity/actions.rs", "starts_with", "queue:" | "setup-model-download:" | "setup-linux-ocr-download:")
+        | ("jobs/activity.rs", "starts_with", "queue:")
+        | ("views/activity/receipts.rs", "split_once", "{n}")
         | ("views/activity/actions.rs", "get", "pending")
         | ("views/activity/actions.rs" | "views/activity/model.rs", "starts_with", "daemon-recording:")
         | ("views/activity/actions.rs" | "views/activity/model.rs", "strip_prefix", "import-sheet:")
@@ -3512,6 +3531,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     | "views/settings/maintenance.rs"
                     | "views/settings/update.rs"
                     | "views/settings/uninstall.rs"
+                    | "views/activity/receipts.rs"
                     | "views/activity/cleanup.rs"
                     | "views/activity/actions.rs"
                     | "views/activity/model.rs"

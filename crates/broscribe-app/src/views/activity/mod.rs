@@ -16,6 +16,7 @@ use crate::views::import_sheet::ImportRuns;
 mod actions;
 mod cleanup;
 mod model;
+mod receipts;
 mod render;
 
 pub(crate) use actions::{
@@ -25,8 +26,8 @@ pub(crate) use actions::{
 pub(crate) use cleanup::{pending_list_problem_in, pending_removal_label_in, removal_words_in};
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 pub(crate) use model::{
-    PendingPhase, PendingRecordingRow, TodayActivitySnapshot, pending_recordings,
-    stopped_tasks_ahead, today_activity_snapshot,
+    PendingPhase, PendingRecordingRow, TodayActivitySnapshot, generated_title, generated_title_in,
+    pending_recordings, stopped_tasks_ahead, today_activity_snapshot,
 };
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
@@ -775,6 +776,13 @@ mod tests {
             );
         });
         cx.run_until_parked();
+        cx.update(|cx| {
+            let rows = model::rows(controller.read(cx), cx);
+            for id in ["daemon-discard:s-disc", "daemon-discard:s-disc-attn"] {
+                let row = rows.iter().find(|r| r.item.id == id).unwrap();
+                assert!(row.item.target.is_none(), "title already in heading");
+            }
+        });
         announcements.read_with(cx, |ann, _| {
             let (_, _, disc_key) = ann
                 .last

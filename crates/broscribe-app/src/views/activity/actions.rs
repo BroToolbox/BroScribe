@@ -4,8 +4,8 @@ use std::ffi::OsString;
 
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
-    ActivityAction, ActivityItem, ActivityKind, ActivityVerb, SCHEDULED_STORAGE_ROW,
-    UNREADABLE_CLEANUP_LIST_ROW, UNREADABLE_QUEUE_ROW,
+    ActivityAction, ActivityItem, ActivityKind, ActivityVerb, GeneratedTitle,
+    SCHEDULED_STORAGE_ROW, UNREADABLE_CLEANUP_LIST_ROW, UNREADABLE_QUEUE_ROW,
 };
 use broscribe_core::cleanup::Target;
 use gpui::component::WindowExt as _;
@@ -257,10 +257,7 @@ fn activate_item(
                 .or_else(|| item.meeting.as_ref().map(|m| m.title.clone()))
                 .or_else(|| item.target.clone());
             let frozen = details.and_then(|d| d.frozen_journal_folder.clone());
-            let name = item
-                .copy_meta
-                .as_ref()
-                .and_then(|meta| meta.generated_title)
+            let name = model::generated_title(item)
                 .map(model::SemanticText::Generated)
                 .or_else(|| {
                     name.as_deref()
@@ -349,7 +346,7 @@ fn activate_item(
         let cancel_request = (item.id.clone(), action.clone());
         let (item, action) = (item.clone(), action.clone());
         if !confirm_cleanup_dismissal_with_actions(
-            (&target, name.as_deref()),
+            (&target, name.as_deref(), model::generated_title(&item)),
             kind,
             warning,
             details,
@@ -860,6 +857,7 @@ fn confirm_recording_discard(
 }
 
 pub(crate) struct DiscardReview {
+    generated: Option<GeneratedTitle>,
     target: Target,
     title: Option<String>,
     details: String,
@@ -892,6 +890,10 @@ impl DiscardReview {
         Some(Self {
             target: target.clone(),
             title: feed.cleanup_target_name(id).map(str::to_owned),
+            generated: feed
+                .pending_removals()
+                .find(|row| row.id == id)
+                .and_then(model::generated_title),
             details,
             command,
         })
@@ -915,7 +917,7 @@ impl DiscardReview {
     ) -> bool {
         let command = self.command;
         confirm_cleanup_dismissal_with_actions(
-            (&self.target, self.title.as_deref()),
+            (&self.target, self.title.as_deref(), self.generated),
             CleanupDismissKind::DiscardRecording,
             None,
             self.details,
@@ -973,7 +975,7 @@ fn dismissal_title_in(target: &Target, name: Option<&str>, locale: Locale) -> St
 }
 
 pub(crate) fn confirm_cleanup_dismissal(
-    request: (&Target, Option<&str>),
+    request: (&Target, Option<&str>, Option<GeneratedTitle>),
     kind: CleanupDismissKind,
     warning: Option<&'static str>,
     details: String,
@@ -993,7 +995,7 @@ pub(crate) fn confirm_cleanup_dismissal(
 }
 
 fn confirm_cleanup_dismissal_with_actions(
-    request: (&Target, Option<&str>),
+    request: (&Target, Option<&str>, Option<GeneratedTitle>),
     kind: CleanupDismissKind,
     warning: Option<&'static str>,
     details: String,
@@ -1007,7 +1009,7 @@ fn confirm_cleanup_dismissal_with_actions(
     if dialog_is_open(window, cx) {
         return false;
     }
-    let (target, name) = request;
+    let (target, name, generated) = request;
     let target = target.clone();
     let name = name.map(str::to_owned);
     let details = gpui::SharedString::from(details);
@@ -1017,13 +1019,15 @@ fn confirm_cleanup_dismissal_with_actions(
         window,
         cx,
         move |cx| {
+            let locale = i18n::locale(cx);
+            let localized = generated.map(|title| model::generated_title_in(title, locale));
             Some(cleanup_dismissal_spec_in(
                 &target,
-                name.as_deref(),
+                localized.as_deref().or(name.as_deref()),
                 kind,
                 warning,
                 &details,
-                i18n::locale(cx),
+                locale,
             ))
         },
         move |window, cx| {
@@ -1278,6 +1282,7 @@ mod tests {
         let confirmed = Rc::new(RefCell::new(Vec::new()));
         visual.update(|window, cx| {
             let review = DiscardReview {
+                generated: None,
                 target: Target::Session("s-0000a2".into()),
                 title: Some(name.into()),
                 details: details.clone(),

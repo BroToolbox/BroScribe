@@ -769,9 +769,9 @@ impl AppState {
         .detach();
         let mut was_running = false;
         cx.observe(&model_downloads, move |state, downloads, cx| {
-            let (items, running) = {
+            let (download, running) = {
                 let d = downloads.read(cx);
-                (d.activity_items(), d.running())
+                (d.activity_download(), d.running())
             };
             if was_running && !running {
                 let already_refreshed = downloads.update(cx, |d, _| d.take_terminal_refresh_done());
@@ -785,7 +785,7 @@ impl AppState {
             was_running = running;
             state
                 .activity
-                .update(cx, |feed, cx| feed.set_local_items("setup", items, cx));
+                .update(cx, |feed, cx| feed.set_setup_download(download, cx));
         })
         .detach();
         let imports = crate::views::import_sheet::ImportRuns::global(cx);

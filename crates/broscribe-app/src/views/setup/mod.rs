@@ -117,7 +117,7 @@ use super::settings::{
 };
 use crate::daemon::DaemonEvent;
 use crate::i18n::{self, Key, Locale};
-use crate::jobs::activity::{ActivityProvider, DownloadActivity, download_item};
+use crate::jobs::activity::{DownloadActivity, DownloadName, DownloadRow};
 use crate::jobs::{
     ChildKind, ChildrenStopping, CliError, CliRunner, core_user_text_in, failure_text,
     io_cause_key, sentence, unsendable_path,
@@ -496,16 +496,14 @@ pub(crate) struct ModelDownloads {
     stop: Option<Arc<AtomicBool>>,
     pull: Option<PullCancel>,
     started_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    finished_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
-impl ActivityProvider for ModelDownloads {
-    fn activity_items(&self) -> Vec<broscribe_core::activity::ActivityItem> {
-        let Some(started_at) = self.started_at else {
-            return Vec::new();
-        };
+impl ModelDownloads {
+    pub(crate) fn activity_download(&self) -> Option<DownloadRow> {
+        let started_at = self.started_at?;
         let activity = match &self.status {
-            DownloadStatus::Idle => return Vec::new(),
+            DownloadStatus::Idle => return None,
             DownloadStatus::Running { .. } if self.stopping() => DownloadActivity::Cancelling,
             DownloadStatus::Running { .. } if !self.can_cancel() => DownloadActivity::Finalizing,
             DownloadStatus::Running { percent, .. } => DownloadActivity::Running(Some(*percent)),
@@ -513,14 +511,21 @@ impl ActivityProvider for ModelDownloads {
             DownloadStatus::Cancelled => DownloadActivity::Cancelled,
             DownloadStatus::Failed(failure) => DownloadActivity::Failed(failure.clone()),
         };
-        let (id, label) = self.activity_identity(started_at);
-        vec![download_item(
-            id,
-            label,
+        let (prefix, name) = match self.purpose {
+            Some(DownloadPurpose::LinuxOcr) => {
+                ("setup-linux-ocr-download", Key::ActivityDownloadOcr)
+            }
+            Some(DownloadPurpose::SpeechProfile { .. }) | None => {
+                ("setup-model-download", Key::ActivityDownloadSpeech)
+            }
+        };
+        Some(DownloadRow {
+            id: format!("{prefix}:{}", started_at.to_rfc3339()),
+            name: DownloadName::Label(name),
             started_at,
-            self.finished_at,
-            activity,
-        )]
+            expires_at: self.expires_at,
+            status: activity,
+        })
     }
 }
 
@@ -577,29 +582,6 @@ async fn confirm_and_save_models_completion(
 }
 
 impl ModelDownloads {
-    fn activity_identity(
-        &self,
-        started_at: chrono::DateTime<chrono::FixedOffset>,
-    ) -> (String, &'static str) {
-        let (prefix, label) = match self.purpose {
-            Some(DownloadPurpose::LinuxOcr) => ("setup-linux-ocr-download", "Linux tile OCR model"),
-            Some(DownloadPurpose::SpeechProfile { .. }) | None => {
-                ("setup-model-download", "speech models")
-            }
-        };
-        (format!("{prefix}:{}", started_at.to_rfc3339()), label)
-    }
-
-    pub(crate) fn download_failure(
-        &self,
-        id: &str,
-    ) -> Option<&crate::model_catalog::DownloadFailure> {
-        let DownloadStatus::Failed(failure) = &self.status else {
-            return None;
-        };
-        (self.activity_identity(self.started_at?).0 == id).then_some(failure)
-    }
-
     pub(crate) fn running(&self) -> bool {
         matches!(self.status, DownloadStatus::Running { .. })
     }
@@ -713,14 +695,13 @@ impl ModelDownloads {
 
     fn set_status(&mut self, status: DownloadStatus, cx: &mut Context<Self>) {
         if self.status != status {
-            if matches!(status, DownloadStatus::Running { .. }) {
-                if !self.running() {
-                    self.started_at = Some(broscribe_core::schema::now());
-                    self.finished_at = None;
-                }
-            } else {
-                self.finished_at = Some(broscribe_core::schema::now());
+            if matches!(status, DownloadStatus::Running { .. }) && !self.running() {
+                self.started_at = Some(broscribe_core::schema::now());
             }
+            self.expires_at = matches!(status, DownloadStatus::Done(_) | DownloadStatus::Cancelled)
+                .then(
+                    || broscribe_core::activity::done_today_expiry(broscribe_core::schema::now()),
+                );
             self.status = status;
             cx.notify();
         }
@@ -7360,10 +7341,23 @@ mod tests {
             let profile = this.state.read(cx).config().profile.clone();
             this.download(cx).clone().update(cx, |downloads, cx| {
                 downloads.set_running_speech_profile_for_test(&profile, 55, 669_000_000, cx);
-                let activity = downloads.activity_items();
-                assert_eq!(activity[0].progress.fraction, Some(0.55));
+                let download = downloads.activity_download().unwrap();
+                let activity = download.item(Locale::EnUs);
+                assert_eq!(activity.progress.fraction, Some(0.55));
+                for locale in Locale::ALL {
+                    let row = download.item(locale);
+                    assert!(
+                        row.label
+                            .contains(i18n::t_in(locale, Key::ActivityDownloadSpeech))
+                    );
+                    assert!(
+                        row.progress
+                            .words
+                            .contains(&crate::ui::format::percent_in(locale, 55))
+                    );
+                }
                 assert_eq!(
-                    activity[0].actions[0].verb,
+                    activity.actions[0].verb,
                     broscribe_core::activity::ActivityVerb::Cancel
                 );
             });
@@ -13022,10 +13016,9 @@ mod tests {
                 let d = downloads.read(cx);
                 if d.saving_completion() {
                     assert!(!d.can_cancel());
-                    let items = d.activity_items();
-                    assert_eq!(items.len(), 1);
+                    let item = d.activity_download().unwrap().item(Locale::EnUs);
                     assert!(
-                        items[0].actions.is_empty(),
+                        item.actions.is_empty(),
                         "Activity must expose NO Cancel action during saving_completion"
                     );
                     saw_c.store(true, Ordering::SeqCst);
@@ -13143,9 +13136,8 @@ mod tests {
                     cx,
                 );
                 assert!(!d.can_cancel());
-                let items = d.activity_items();
-                assert_eq!(items.len(), 1);
-                assert!(items[0].actions.is_empty());
+                let item = d.activity_download().unwrap().item(Locale::EnUs);
+                assert!(item.actions.is_empty());
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -13198,9 +13190,14 @@ mod tests {
                     true,
                     cx,
                 );
-                let items = d.activity_items();
-                assert!(items[0].id.starts_with("setup-linux-ocr-download:"));
-                assert_eq!(items[0].label, "Downloading Linux tile OCR model");
+                let download = d.activity_download().unwrap();
+                assert!(download.id.starts_with("setup-linux-ocr-download:"));
+                for locale in Locale::ALL {
+                    let item = download.item(locale);
+                    assert!(
+                        item.label.contains(i18n::t_in(locale, Key::ActivityDownloadOcr))
+                    );
+                }
                 assert!(d.percent_for_speech_profile(&profile).is_none());
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);

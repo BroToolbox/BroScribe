@@ -9481,13 +9481,20 @@ mod tests {
             assert_eq!(item.id, "profile-copy");
         });
         open_activity(visual);
-        visual.update(|window, cx| {
-            let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("activity-job-profile-copy")),
-                ("ListItem", "Opened a copy of this profile, Done")
-            );
-        });
+        for locale in i18n::Locale::ALL {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let (role, label) = tree.read(tree.find("activity-job-profile-copy"));
+                assert_eq!(role, "ListItem");
+                assert!(label.contains(i18n::t_in(locale, i18n::Key::ActivityReceiptCopied)));
+                assert!(label.contains(i18n::t_in(locale, i18n::Key::ActivityBadgeDone)));
+                assert!(
+                    tree.nodes.iter().any(|node| node.name
+                        == i18n::t_in(locale, i18n::Key::ActivityReceiptCopiedScope))
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -17034,6 +17041,7 @@ impl TranscriptView {\n\
                         | "embedding the named transcript lines"
                         | "embedding split speakers"
                 ))
+            || (path == "views/activity/receipts.rs" && words == "Finished processing a recording.")
             || (path == "views/activity/cleanup.rs"
                 && matches!(
                     words,

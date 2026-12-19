@@ -5,17 +5,16 @@ entry.rs	15	6db171cc7dd3a765
 generation.rs	10	01cb567f904e1741
 i18n.rs	4	a52974fae3cf42ef
 jobs.rs	220	92bd7885f939f4cf
-jobs/activity.rs	17	75e7d45588560c6a
 launch.rs	14	74ed257a236dd613
 lib.rs	1	d0aa3eeb9c1a56ce
 menu.rs	10	936f71a04dfbeb88
 model_catalog.rs	40	17b2eebcc2f916a6
 notify.rs	5	c629532258fd94f6
 readers.rs	1	7cfac34b12f51178
-state.rs	9	5da07a0259241838
+state.rs	8	8edfe63fe936bcd1
 ui/assets.rs	12	c3fa27826df4e109
 ui/fonts.rs	2	b75ecdb4f29cd618
-ui/format.rs	212	628f77c0dc4a1d9e
+ui/format.rs	210	b2675657090a3a6e
 ui/kit.rs	9	701f2b08157a1da5
 ui/kit/date_field.rs	1	17aec9e4a1a2b107
 ui/kit/focus_scroll.rs	5	b3141f58c2c1f70a
@@ -29,4 +28,4 @@ ui/type_scale.rs	1	6322a6db1f0abaad
 ui_state.rs	29	8bae9b68b761f588
 views/mod.rs	1	77c6c1e2a3ba9de7
 views/settings/mod.rs	38	f13192f15b4e952a
-views/setup/mod.rs	61	5627007c64389722
+views/setup/mod.rs	59	21215d4a13b828ab

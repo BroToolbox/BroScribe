@@ -1,7 +1,7 @@
 //! Display the fixed cleanup vocabulary shared by Settings, Activity and
 //! retention previews. The CLI currently supplies English sentences here.
 //! Match whole phrases only, never titles, file names or Copy details.
-use broscribe_core::activity::ActivityItem;
+use broscribe_core::activity::{ActivityItem, GeneratedTitle};
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 
@@ -119,10 +119,17 @@ fn summary_in(words: &str, locale: Locale) -> Option<(String, &str)> {
 
 // Core prepends the exact saved target to session and People entries.
 // A name can itself contain colons, braces or a whole cleanup sentence.
-pub(super) fn detail_in(words: &str, name: Option<&str>, locale: Locale) -> String {
+pub(super) fn detail_in(
+    words: &str,
+    name: Option<&str>,
+    generated: Option<GeneratedTitle>,
+    locale: Locale,
+) -> String {
     if let Some(name) = name
         && let Some(reason) = words.strip_prefix(name).and_then(|s| s.strip_prefix(": "))
     {
+        let localized = generated.map(|title| super::model::generated_title_in(title, locale));
+        let name = localized.as_deref().unwrap_or(name);
         return i18n::fmt_in(
             locale,
             Key::RetentionItem,

@@ -9519,7 +9519,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
             let rem = visual.update(|window, _| window.rem_size());
             assert!(result.size.height >= rem * 5., "{size:?}: {result:?}");
-            let copy = retention_button_center(visual, "settings-retention-copy");
+            let copy = settings_button_bounds(visual, "settings-retention-copy").center();
             let pane = visual.debug_bounds("settings-page-content").unwrap();
             let result_box = visual.debug_bounds("settings-retention-result").unwrap();
             assert!(
@@ -9557,7 +9557,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         use broscribe_core::cleanup::{self, Doubt, Target};
 
         let dir = tempfile::tempdir().unwrap();
-        let target = Target::Session("s-0000a2".into());
+        let session = "s-20240718-154000-abcd";
+        let target = Target::Session(session.into());
+        let started = chrono::NaiveDate::from_ymd_opt(2024, 7, 18)
+            .unwrap()
+            .and_hms_opt(15, 40, 0)
+            .unwrap();
         let file = "synthetic/journal/mic/000000.f32";
         let reply = serde_json::json!({
             "target": target.key(),
@@ -9575,11 +9580,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), cli);
-        kit::resize(visual, 1440., 900.);
+        kit::resize(visual, 880., 720.);
+        kit::use_text_size(visual, ReadingSize::Largest);
         let entry_token = visual.update(|window, cx| {
             let lib = state.read(cx).library();
             let entry = serde_json::json!({
-                "target": target, "title": "Synthetic recording",
+                "target": target,
                 "items": [{"path": file, "reason": Doubt::ConfirmDiscard}],
                 "advice": cleanup::ADVICE, "at": broscribe_core::schema::now(),
             });
@@ -9593,13 +9599,44 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             entry.retry_token()
         });
         visual.run_until_parked();
-        visual.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("settings-cleanup-retry-0")).1,
-                "Review discard for Synthetic recording, Discard needs confirmation"
+        for locale in Locale::ALL {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                view.read(cx).page_scroll.scroll_to_top_of_item(4);
+                window.refresh();
+            });
+            draw_twice(visual);
+            let pane = visual.debug_bounds("settings-page-content").unwrap();
+            let status = visual.debug_bounds("settings-cleanup-item-0").unwrap();
+            let retry = settings_button_bounds(visual, "settings-cleanup-retry-0");
+            assert!(
+                status.size.width > pane.size.width * 0.5 && status.size.height < pane.size.height,
+                "collapsed removal notice ({locale:?})"
             );
-        });
+            assert!(retry.right() <= pane.right(), "clipped retry ({locale:?})");
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let title = crate::ui::format::recording_from_local_in(locale, started);
+                for (id, action) in [
+                    ("settings-cleanup-retry-0", Key::ActivityActionReviewDiscard),
+                    ("settings-cleanup-copy-0", Key::CommonCopyDetails),
+                ] {
+                    let verb = i18n::fmt_in(
+                        locale,
+                        Key::MaintenanceCleanupFor,
+                        &[("action", i18n::t_in(locale, action)), ("name", &title)],
+                    );
+                    let status = i18n::t_in(locale, Key::CleanupConfirmDiscard);
+                    assert_eq!(
+                        tree.read(tree.find(id)).1,
+                        format!("{verb}, {status}"),
+                        "{id} ({locale:?})"
+                    );
+                }
+            });
+        }
+        kit::use_text_size(visual, ReadingSize::Standard);
+        kit::resize(visual, 1440., 900.);
         for confirm in [false, true] {
             visual.update(|window, cx| {
                 view.read(cx).page_scroll.scroll_to_top_of_item(4);
@@ -9609,6 +9646,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 assert!(window.has_active_dialog(cx));
+                let title = crate::ui::format::recording_from_local_in(i18n::locale(cx), started);
+                assert!(
+                    tree.read(tree.find("cleanup-dismiss-title"))
+                        .1
+                        .contains(&title)
+                );
                 assert_eq!(tree.read(tree.find("cleanup-discard-file-0")).1, file);
                 let json: Value =
                     serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
@@ -9629,7 +9672,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
         }
         let command = format!(
-            "cleanup retry session:s-0000a2 --expect-entry {entry_token} --confirm-discard synthetic-preview-token"
+            "cleanup retry session:{session} --expect-entry {entry_token} --confirm-discard synthetic-preview-token"
         );
         assert!(cli_log(dir.path()).contains(&command));
     }
@@ -9687,7 +9730,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
             let rem = visual.update(|window, _| window.rem_size());
             assert!(result.size.height >= rem * 5., "{size:?}: {result:?}");
-            let copy = retention_button_center(visual, "settings-retention-copy");
+            let copy = settings_button_bounds(visual, "settings-retention-copy").center();
             let pane = visual.debug_bounds("settings-page-content").unwrap();
             let result_box = visual.debug_bounds("settings-retention-result").unwrap();
             assert!(
@@ -9714,7 +9757,6 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let lib = state.read(cx).library();
             let entry = serde_json::json!({
                 "target": Target::Meeting(broscribe_core::MeetingId::parse("m-000001").unwrap()),
-                "title": "Synthetic meeting",
                 "items": [{"path": lib.root().join(".deleting/m-000001.json"), "reason": Doubt::Legacy}],
                 "advice": cleanup::ADVICE, "at": broscribe_core::schema::now(),
             });
@@ -9731,7 +9773,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let (_, row) = tree.read(tree.find("settings-cleanup-item-0"));
             assert!(row.contains("Try again"), "{row}");
             assert!(!row.contains("only be retried"), "{row}");
-            tree.find("settings-cleanup-retry-0");
+            assert_eq!(
+                tree.read(tree.find("settings-cleanup-retry-0")).1,
+                "Try again, Meeting deletion needs attention · Untitled meeting"
+            );
             assert!(
                 tree.read(tree.find("settings-cleanup-dismiss-foreign-0"))
                     .1
@@ -10140,10 +10185,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
     }
 
-    fn retention_button_center(
+    fn settings_button_bounds(
         vcx: &mut gpui::VisualTestContext,
         id: &str,
-    ) -> gpui::Point<gpui::Pixels> {
+    ) -> gpui::Bounds<gpui::Pixels> {
         vcx.update(|window, _| {
             gpui::base::test_support::snapshots(window)
                 .into_iter()
@@ -10156,13 +10201,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 })
                 .unwrap_or_else(|| panic!("button {id} not painted"))
                 .bounds()
-                .center()
         })
     }
 
     pub(super) fn click_button(vcx: &mut gpui::VisualTestContext, id: &str) {
         draw_twice(vcx);
-        let center = retention_button_center(vcx, id);
+        let center = settings_button_bounds(vcx, id).center();
         vcx.simulate_click(center, gpui::Modifiers::none());
         vcx.run_until_parked();
         draw_twice(vcx);
@@ -12054,7 +12098,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         draw_twice(visual);
         let pane = visual.debug_bounds("settings-page-content").unwrap();
         let result_box = visual.debug_bounds("settings-retention-result").unwrap();
-        let copy = retention_button_center(visual, "settings-retention-copy");
+        let copy = settings_button_bounds(visual, "settings-retention-copy").center();
         assert!(
             pane.top() <= result_box.top()
                 && result_box.bottom() < copy.y

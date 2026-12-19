@@ -2110,7 +2110,7 @@ impl MeetingView {
                                 let entity = cx.weak_entity();
                                 let args = foreign_args.clone();
                                 crate::views::activity::confirm_cleanup_dismissal(
-                                    (&target, name.as_deref()),
+                                    (&target, name.as_deref(), None),
                                     crate::views::activity::CleanupDismissKind::Foreign,
                                     warning,
                                     dismissal.clone(),
