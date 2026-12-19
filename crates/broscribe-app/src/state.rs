@@ -704,13 +704,7 @@ impl AppState {
         let weak_state = cx.weak_entity();
         activity.update(cx, |feed, _| feed.attach_state(weak_state.clone()));
         let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
-        let model_catalog = cx.new(|cx| {
-            cx.observe_global::<crate::i18n::ActiveLocale>(
-                |catalog: &mut crate::model_catalog::ModelCatalog, cx| {
-                    catalog.dismiss_model_notices(cx);
-                },
-            )
-            .detach();
+        let model_catalog = cx.new(|_| {
             crate::model_catalog::ModelCatalog::new(
                 init.cli.clone(),
                 model_downloads.clone(),
@@ -3198,7 +3192,7 @@ impl AppState {
     /// import follows (`broscribe queue discard-setup`). Failures are logged.
     pub fn discard_abandoned_setup_imports(&self, cx: &App) {
         let task = self.run_cli(
-            vec!["queue".into(), "discard-setup".into()],
+            crate::views::settings::args(["queue", "discard-setup"]),
             ChildKind::Command,
             cx,
         );

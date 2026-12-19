@@ -4666,8 +4666,7 @@ impl ChoiceNodes {
     }
 }
 
-pub(crate) fn role_label(role: &str, cx: &App) -> &'static str {
-    use crate::i18n::{self, Key};
+pub(crate) fn role_label_in(role: &str, locale: Locale) -> &'static str {
     let key = match role {
         "vad" => Key::SpeechModelsRoleDetection,
         "asr" => Key::SpeechModelsRoleTranscription,
@@ -4679,10 +4678,9 @@ pub(crate) fn role_label(role: &str, cx: &App) -> &'static str {
         "llm" => Key::SpeechModelsRoleLanguageModel,
         _ => Key::SpeechModelsRoleOther,
     };
-    i18n::t(key, cx)
+    i18n::t_in(locale, key)
 }
 
-/// Roles `models use` accepts in this version.
 fn folder_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -7019,7 +7017,7 @@ mod tests {
                         .outcomes()
                         .get(&("asr".into(), "acorn".into()))
                         .unwrap()
-                        .1,
+                        .words_in(i18n::locale(cx)),
                     "Still using Clover."
                 );
             })
@@ -7206,14 +7204,19 @@ mod tests {
                 .contains("models remove --yes -- clover")
         );
         assert!(focused(vcx, details));
-        vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(
-                tree.nodes
-                    .iter()
-                    .any(|node| node.name == "Deleted the downloaded files for Clover.")
-            );
-        });
+        for locale in Locale::ALL {
+            // Let locale observers run before reading the completed action.
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let expected =
+                    i18n::fmt_in(locale, Key::FeedbackModelDeleted, &[("name", "Clover")]);
+                assert!(
+                    tree.nodes.iter().any(|node| node.name == expected),
+                    "removal ({locale:?})"
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -7490,7 +7493,9 @@ mod tests {
                 catalog.update(cx, |c, _| {
                     c.outcomes_mut_for_tests().insert(
                         ("text_embedding".into(), "bge-m3".into()),
-                        outcome(Ok("BGE-M3 is now used for search.".into())),
+                        crate::model_catalog::ModelOutcome::new(StatusKind::Done, |_| {
+                            "BGE-M3 is now used for search.".into()
+                        }),
                     );
                 });
                 this.use_model(
@@ -8706,14 +8711,19 @@ mod tests {
             "profile_models_error": "ASR model synthetic-asr declares no live_model"}));
         assert_eq!(
             list.profile_models.unwrap_err(),
-            "ASR model synthetic-asr declares no live_model"
+            crate::model_catalog::ProfileModelsError::Unknown(
+                "ASR model synthetic-asr declares no live_model".into()
+            )
         );
         // Not reported at all: an error, never a list rebuilt from the config.
-        assert!(
-            parse_models_list(&serde_json::json!({"models": []}))
-                .profile_models
-                .is_err()
-        );
+        let list = parse_models_list(&serde_json::json!({"models": []}));
+        let error = required_profile_models(&list).unwrap_err();
+        for locale in Locale::ALL {
+            assert_eq!(
+                error.text_in(locale),
+                i18n::t_in(locale, Key::SetupStepsModelsUnreported)
+            );
+        }
     }
 
     #[test]

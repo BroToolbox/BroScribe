@@ -775,15 +775,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/setup/render/step.rs"),
     LocalizedScope::WholeFile("views/setup/render/voice.rs"),
     LocalizedScope::WholeFile("views/setup/window.rs"),
-    LocalizedScope::Items(
-        "model_catalog.rs",
-        &[
-            "ModelsList::model_name_in",
-            "ProfileModelsError::text_in",
-            "transcription_block_in",
-            "required_profile_models",
-        ],
-    ),
+    LocalizedScope::WholeFile("model_catalog.rs"),
     LocalizedScope::WholeFile("ui/keymap.rs"),
     LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
@@ -878,16 +870,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "start_failure_in",
         ],
     ),
-    LocalizedScope::Items(
-        "state.rs",
-        &[
-            "SettingsPage::title_in",
-            "SettingsPage::description_in",
-            "IndexUpgrade::progress_key",
-            "MeetingDeletion::heading_in",
-            "MeetingDeletion::words_in",
-        ],
-    ),
+    LocalizedScope::WholeFile("state.rs"),
     LocalizedScope::WholeFile("views/generate.rs"),
     LocalizedScope::WholeFile("views/meeting/mod.rs"),
     LocalizedScope::WholeFile("views/meeting/history.rs"),
@@ -1952,6 +1935,13 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/settings/mod.rs", "library"),
         ("views/settings/mod.rs", "bytes"),
         ("views/settings/mod.rs", "not_a_library"),
+        ("model_catalog.rs", "installed"),
+        ("model_catalog.rs", "models"),
+        ("model_catalog.rs", "speaker_embedding"),
+        ("model_catalog.rs", "no"),
+        ("state.rs", "started"),
+        ("state.rs", "Settings reload was cancelled."),
+        ("state.rs", "imports"),
         ("views/setup/mod.rs", "voice"),
         ("views/setup/mod.rs", "microphone"),
         ("views/setup/mod.rs", "manifest"),
@@ -3033,7 +3023,7 @@ fn string_value(expr: &Expr) -> Option<String> {
 // words still fail the gate inside .child(), .label() and accessible names.
 #[rustfmt::skip]
 fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs" | "views/settings/mod.rs") { return false; }
+    if !path.starts_with("views/activity/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs" | "views/settings/mod.rs" | "model_catalog.rs" | "state.rs") { return false; }
     // Optional codes arrive in comparisons or in the permission request.
     if let Expr::Call(call) = arg
         && matches!(operation, "compare" | "refresh_permissions")
@@ -3046,7 +3036,11 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
     }
     let Some(value) = string_value(arg) else { return false };
     matches!((path, operation, value.as_str()),
-        ("views/settings/mod.rs", "compare", "asr" | "text_embedding" | "not_a_library")
+        ("model_catalog.rs", "compare", "cancelled" | "selection_changed" | "model_cache_has_other_files" | "ocr")
+        | ("model_catalog.rs", "push", "--require-installed" | "--allow-unverified-license")
+        | ("state.rs", "compare", "started" | "waiting")
+        | ("state.rs", "get", "baseline")
+        | ("views/settings/mod.rs", "compare", "asr" | "text_embedding" | "not_a_library")
         | ("views/settings/mod.rs", "remove", "retention" | "retention-days" | "library" | "word-list")
         | ("views/settings/mod.rs", "contains", "language")
         | ("views/settings/mod.rs", "count", "recordings" | "bytes" | "kept_for_live_jobs" | "kept_for_live_jobs_bytes"
@@ -3081,7 +3075,16 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
 #[rustfmt::skip]
 fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
     matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
-        ("views/settings/mod.rs", "SPEAKER_GROUPING_CONTROL", Some("speaker-grouping"))
+        ("model_catalog.rs", "ROLE_VAD", Some("vad"))
+        | ("model_catalog.rs", "ROLE_ASR", Some("asr"))
+        | ("model_catalog.rs", "ROLE_DIARIZATION", Some("diarization"))
+        | ("model_catalog.rs", "ROLE_SPEAKER_EMBEDDING", Some("speaker_embedding"))
+        | ("model_catalog.rs", "ROLE_LIVE", Some("live"))
+        | ("model_catalog.rs", "ROLE_TEXT_EMBEDDING", Some("text_embedding"))
+        | ("model_catalog.rs", "INSTALLED", Some("installed"))
+        | ("model_catalog.rs", "MISSING", Some("missing"))
+        | ("model_catalog.rs", "CORRUPT_PREFIX", Some("corrupt:"))
+        | ("views/settings/mod.rs", "SPEAKER_GROUPING_CONTROL", Some("speaker-grouping"))
         | ("views/settings/mod.rs", "PREFERRED_LANGUAGES_CONTROL", Some("preferred-languages"))
         | ("views/setup/mod.rs", "ASSISTANT_DONE", Some("assistant"))
         | ("views/setup/mod.rs", "CAPTURE_DIR", Some("setup-capture"))
@@ -3116,11 +3119,13 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
 // These service refusals are classified by code before rendering.
 #[rustfmt::skip]
 fn protocol_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
-    let Some("Service" | "Marker" | "SampleKeyboard" | "SystemCheckSpec" | "UseModelRequest") = owner else { return false };
+    let Some("Service" | "Marker" | "SampleKeyboard" | "SystemCheckSpec" | "UseModelRequest" | "Self") = owner else { return false };
     let syn::Member::Named(name) = &field.member else { return false };
     let Some(value) = string_value(&field.expr) else { return false };
     matches!((path, owner, name.to_string().as_str(), value.as_str()),
-        ("views/settings/mod.rs", Some("SystemCheckSpec"), "id", "microphone" | "system_audio" | "accessibility" | "notifications")
+        ("state.rs", Some("Self"), "code", "cancelled")
+        | ("state.rs", Some("Self"), "user_text", "Settings reload was cancelled.")
+        | ("views/settings/mod.rs", Some("SystemCheckSpec"), "id", "microphone" | "system_audio" | "accessibility" | "notifications")
         | ("views/settings/mod.rs", Some("Service"), "code", "cancelled" | "not_a_library")
         | ("views/settings/mod.rs", Some("Service"), "message", "superseded")
         | ("views/setup/mod.rs", Some("UseModelRequest"), "role", "asr")
@@ -3321,7 +3326,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             ) | (
                 "views/activity/model.rs",
                 "group_band_id" | "button_element_id"
-            )
+            ) | ("model_catalog.rs", "normalize_lang_tag")
         ) {
             self.visit_allowlisted_block(&func.block);
             return;
@@ -3556,6 +3561,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 self.path,
                 "generation.rs"
                     | "notify.rs"
+                    | "state.rs"
+                    | "model_catalog.rs"
                     | "views/setup/mod.rs"
                     | "views/settings/mod.rs"
                     | "views/today/mod.rs"
@@ -3724,6 +3731,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
         if call.args.len() == 1 && protocol_input(self.path, &method, &call.args[0]) {
+            return;
+        }
+        if self.path == "state.rs"
+            && method == "set_local_items"
+            && call.args.first().and_then(string_value).as_deref() == Some("imports")
+        {
+            for arg in call.args.iter().skip(1) {
+                self.visit_expr(arg);
+            }
             return;
         }
         if self.path == "views/activity/actions.rs" && call.args.len() == 1 {
@@ -4044,7 +4060,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // These fallback diagnostics are never used as UI text.
         if matches!(
             self.path,
-            "views/settings/integrations.rs"
+            "state.rs"
+                | "views/settings/integrations.rs"
                 | "views/settings/update.rs"
                 | "views/meeting/mod.rs"
                 | "views/people/mod.rs"
@@ -4059,7 +4076,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // These controls pass literal command words to settings::args.
         // Keep checking expressions inside argv and all of the button labels.
         let command = match self.path {
-            "views/mod.rs"
+            "state.rs"
+            | "views/mod.rs"
             | "views/meeting/mod.rs"
             | "views/library/mod.rs"
             | "views/people/editor.rs"
@@ -4068,7 +4086,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             | "views/about.rs"
             | "views/delete_meeting.rs"
             | "views/export.rs" => tail.as_deref() == Some("settings::args"),
-            "views/generate.rs"
+            "model_catalog.rs"
+            | "views/generate.rs"
             | "views/settings/mod.rs"
             | "views/setup/mod.rs"
             | "views/settings/agents.rs"

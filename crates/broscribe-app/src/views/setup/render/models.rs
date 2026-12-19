@@ -116,8 +116,13 @@ impl SetupAssistant {
             };
             Some(kit::status_line("setup-profile-status", Pending, words, cx))
         } else {
-            catalog.role_outcome("asr").map(|(kind, text)| {
-                kit::status_line("setup-profile-status", *kind, text.clone(), cx)
+            catalog.role_outcome("asr").map(|result| {
+                kit::status_line(
+                    "setup-profile-status",
+                    result.kind,
+                    result.words_in(i18n::locale(cx)),
+                    cx,
+                )
             })
         };
         body = body
@@ -279,7 +284,7 @@ impl SetupAssistant {
                         model
                             .roles
                             .iter()
-                            .map(|role| role_label(role, cx))
+                            .map(|role| role_label_in(role, i18n::locale(cx)))
                             .collect::<Vec<_>>()
                             .join(", "),
                         list.model_name_in(i18n::locale(cx), &model.id),

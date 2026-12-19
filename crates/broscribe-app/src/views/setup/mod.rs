@@ -130,7 +130,7 @@ use crate::ui::{Spoken as _, text_line};
 use crate::ui::{assets, kit};
 use crate::views::agents::AgentsView;
 use crate::views::providers::{ProviderScope, ProvidersView};
-use crate::views::settings::role_label;
+use crate::views::settings::role_label_in;
 
 mod render;
 
@@ -9667,8 +9667,8 @@ mod tests {
                 let catalog = state.read(cx).model_catalog().read(cx);
                 assert!(!catalog.has_action_in_flight());
                 assert!(matches!(
-                    catalog.role_outcome("asr"),
-                    Some((kit::StatusKind::Done, _))
+                    catalog.role_outcome("asr").map(|result| result.kind),
+                    Some(kit::StatusKind::Done)
                 ));
                 assert!(
                     catalog.loaded() && catalog.error().is_none(),

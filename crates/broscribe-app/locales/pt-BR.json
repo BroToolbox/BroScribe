@@ -1604,6 +1604,7 @@
   "setup.steps.models_first": "Baixe primeiro os modelos de transcrição.",
   "setup.steps.models_missing": "Falta um modelo obrigatório no registro.",
   "setup.steps.models_unknown": "Não foi possível encontrar os modelos necessários para a transcrição.",
+  "setup.steps.models_unreported": "Não foi possível encontrar os modelos necessários para a transcrição. A lista de modelos não indica quais modelos o perfil usa.",
   "setup.steps.models_wait": "Aguardando os modelos de transcrição · {percent}",
   "setup.steps.names": "Nomes nos apps de reunião (opcional)",
   "setup.steps.names_purpose": "Lê os nomes dos participantes nas janelas dos apps de reunião. A gravação funciona sem essa permissão.",

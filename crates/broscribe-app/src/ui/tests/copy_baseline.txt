@@ -7,9 +7,7 @@ jobs.rs	220	92bd7885f939f4cf
 launch.rs	14	74ed257a236dd613
 lib.rs	1	d0aa3eeb9c1a56ce
 menu.rs	10	936f71a04dfbeb88
-model_catalog.rs	40	17b2eebcc2f916a6
 readers.rs	1	7cfac34b12f51178
-state.rs	8	8edfe63fe936bcd1
 ui/assets.rs	12	c3fa27826df4e109
 ui/fonts.rs	2	b75ecdb4f29cd618
 ui/format.rs	210	b2675657090a3a6e

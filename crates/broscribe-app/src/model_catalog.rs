@@ -4,8 +4,7 @@
 //! Activity share one source of truth that survives closing any view and stays
 //! synchronized with external CLI changes.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::ChildStdin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -26,15 +25,11 @@ use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, sentence};
 use crate::state::AppState;
 use crate::ui::format::bytes_in;
 use crate::ui::kit::StatusKind;
-use crate::views::settings::{SettingsView, outcome, role_label};
+use crate::views::settings::{SettingsView, args, role_label_in};
 use crate::views::setup::ModelDownloads;
 
 /// Debounce delay coalescing rapid watcher/activation refreshes.
 pub(crate) const CATALOG_REFRESH_DEBOUNCE: Duration = Duration::from_millis(200);
-
-fn cli_args<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<OsString> {
-    items.into_iter().map(OsString::from).collect()
-}
 
 // ---------------------------------------------------------------------------
 // Registry view types & JSON parsing
@@ -46,6 +41,9 @@ pub(crate) const ROLE_DIARIZATION: &str = "diarization";
 pub(crate) const ROLE_SPEAKER_EMBEDDING: &str = "speaker_embedding";
 pub(crate) const ROLE_LIVE: &str = "live";
 pub(crate) const ROLE_TEXT_EMBEDDING: &str = "text_embedding";
+const INSTALLED: &str = "installed";
+const MISSING: &str = "missing";
+const CORRUPT_PREFIX: &str = "corrupt:";
 
 /// Display order for Helper Models by category inside Settings › Transcription.
 /// Kept separate from `MODEL_ROLES` so `role_usable("live")` stays false.
@@ -90,15 +88,15 @@ pub(crate) struct ModelRow {
 
 impl ModelRow {
     pub fn installed(&self) -> bool {
-        self.state == "installed"
+        self.state == INSTALLED
     }
 
     pub(crate) fn is_corrupt(&self) -> bool {
-        self.state.starts_with("corrupt:")
+        self.state.starts_with(CORRUPT_PREFIX)
     }
 
     pub(crate) fn is_incomplete(&self) -> bool {
-        self.state == "missing" && self.has_model_files
+        self.state == MISSING && self.has_model_files
     }
 
     pub(crate) fn has_role(&self, role: &str) -> bool {
@@ -124,9 +122,9 @@ impl ModelRow {
 pub(crate) fn model_state_label(state: &str, locale: crate::i18n::Locale) -> &'static str {
     use crate::i18n::{self, Key};
     let key = match state {
-        "installed" => Key::SpeechModelsDownloaded,
-        "missing" => Key::SpeechModelsNotDownloaded,
-        state if state.starts_with("corrupt:") => Key::SpeechModelsDamagedNote,
+        INSTALLED => Key::SpeechModelsDownloaded,
+        MISSING => Key::SpeechModelsNotDownloaded,
+        state if state.starts_with(CORRUPT_PREFIX) => Key::SpeechModelsDamagedNote,
         _ => Key::SpeechModelsStatusUnavailable,
     };
     i18n::t_in(locale, key)
@@ -159,7 +157,7 @@ pub(crate) struct ModelsList {
     /// Every model the active profile needs (VAD, ASR, live preview,
     /// diarization, speaker embedding, each once), as the CLI resolved them
     /// through the registry's `profile_models`; the error when it could not.
-    pub profile_models: std::result::Result<Vec<String>, String>,
+    pub profile_models: std::result::Result<Vec<String>, ProfileModelsError>,
     pub orphaned_models: Vec<OrphanedModelRow>,
     pub orphaned_models_error: Option<String>,
     pub migrations: Vec<ModelMigration>,
@@ -167,12 +165,69 @@ pub(crate) struct ModelsList {
     pub models_dir: Option<std::path::PathBuf>,
 }
 
+/// Keep only the display text for a completed action, never the CLI reply.
+/// There is at most one selection per role and one removal for the catalog.
+pub(crate) struct ModelOutcome {
+    pub kind: StatusKind,
+    words: HashMap<Locale, String>,
+}
+
+impl ModelOutcome {
+    pub(crate) fn new(kind: StatusKind, render: impl Fn(Locale) -> String) -> Self {
+        Self {
+            kind,
+            words: HashMap::from(Locale::ALL.map(|locale| (locale, render(locale)))),
+        }
+    }
+
+    fn selected(role: &str, name: Option<&str>, is_search_off: bool, v: &Value) -> Self {
+        Self::new(StatusKind::Done, |locale| {
+            let mut text = if is_search_off {
+                i18n::t_in(locale, Key::SpeechModelsSearchTurnedOff).to_owned()
+            } else {
+                let label = role_label_in(role, locale);
+                let role_name = if role == "ocr" {
+                    label.to_owned()
+                } else {
+                    label.to_lowercase()
+                };
+                let name = name.unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel));
+                i18n::fmt_in(
+                    locale,
+                    Key::SpeechModelsRoleSelected,
+                    &[("name", name), ("role", &role_name)],
+                )
+            };
+            let mut append = |key| {
+                text.push(' ');
+                text.push_str(i18n::t_in(locale, key));
+            };
+            if !is_search_off && v["installed"].as_bool() == Some(false) {
+                append(Key::SpeechModelsDownloadStillNeeded);
+            }
+            if v["live_model"]["platform_supported"].as_bool() == Some(false) {
+                append(Key::SpeechModelsLiveUnavailable);
+            } else if v["live_model"]["installed"].as_bool() == Some(false) {
+                append(Key::SpeechModelsLiveNeeded);
+            }
+            if v["thresholds_calibrated"].as_bool() == Some(false) {
+                append(Key::SpeechModelsCalibrationNeeded);
+            }
+            text
+        })
+    }
+
+    pub(crate) fn words_in(&self, locale: Locale) -> String {
+        self.words[&locale].clone()
+    }
+}
+
 type DoctorRowSnapshot = (String, String, bool, Option<u64>, Vec<String>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DoctorStateSnapshot {
     rows: Vec<DoctorRowSnapshot>,
-    profile_models: std::result::Result<Vec<String>, String>,
+    profile_models: std::result::Result<Vec<String>, ProfileModelsError>,
     orphaned_models: Vec<OrphanedModelRow>,
     orphaned_models_error: Option<String>,
 }
@@ -205,25 +260,9 @@ impl ModelsList {
             .filter(|name| !name.is_empty())
     }
 
-    /// Like [`Self::model_name`], but falls back to `id` when `id` is not in
-    /// the registry or profiles (for example, an orphaned model directory).
+    /// An orphaned model folder has only an ID to show.
     pub(crate) fn model_name_or_id(&self, id: &str) -> String {
-        self.rows
-            .iter()
-            .find(|row| row.id == id)
-            .and_then(|row| row.display_name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                self.profiles
-                    .iter()
-                    .find(|p| p.asr == id)
-                    .map(|p| p.description.as_str())
-            })
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(id)
-            .to_owned()
+        self.registry_name(id).unwrap_or(id).to_owned()
     }
 
     pub(crate) fn missing_profile_models(&self) -> Vec<&ModelRow> {
@@ -271,9 +310,10 @@ impl ModelsList {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileModelsError {
     Unknown(String),
+    Unreported,
     Missing,
 }
 
@@ -287,6 +327,7 @@ impl ProfileModelsError {
                 "",
             ),
             Self::Unknown(_) => i18n::t_in(locale, Key::SetupStepsModelsUnknown).into(),
+            Self::Unreported => i18n::t_in(locale, Key::SetupStepsModelsUnreported).into(),
             Self::Missing => i18n::t_in(locale, Key::SetupStepsModelsMissing).into(),
         }
     }
@@ -296,10 +337,7 @@ impl ProfileModelsError {
 pub(crate) fn required_profile_models(
     list: &ModelsList,
 ) -> std::result::Result<Vec<&ModelRow>, ProfileModelsError> {
-    let ids = list
-        .profile_models
-        .as_ref()
-        .map_err(|detail| ProfileModelsError::Unknown(detail.clone()))?;
+    let ids = list.profile_models.as_ref().map_err(Clone::clone)?;
     ids.iter()
         .map(|id| {
             list.rows
@@ -390,7 +428,7 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
                         languages: strings(&r["languages"]),
                         has_model_files: r["has_model_files"].as_bool().unwrap_or_else(|| {
                             r["state"].as_str().is_some_and(|state| {
-                                state == "installed" || state.starts_with("corrupt:")
+                                state == INSTALLED || state.starts_with(CORRUPT_PREFIX)
                             })
                         }),
                         platforms: strings(&r["platforms"]),
@@ -418,8 +456,8 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
         .unwrap_or_default();
     let profile_models = match (v["profile_models"].as_array(), &v["profile_models_error"]) {
         (Some(_), _) => Ok(strings(&v["profile_models"])),
-        (None, Value::String(e)) => Err(e.clone()),
-        (None, _) => Err("the model list does not name the profile's models".to_owned()),
+        (None, Value::String(e)) => Err(ProfileModelsError::Unknown(e.clone())),
+        (None, _) => Err(ProfileModelsError::Unreported),
     };
     let orphaned_models = v["orphaned_models"]
         .as_array()
@@ -487,7 +525,7 @@ pub(crate) fn hotword_note(
     let model = list
         .rows
         .iter()
-        .find(|r| r.active_for.iter().any(|role| role == "asr"))
+        .find(|r| r.active_for.iter().any(|role| role == ROLE_ASR))
         .map_or(configured_asr, |r| r.id.as_str());
     if accepts(model) != Some(false) {
         return None;
@@ -875,7 +913,7 @@ pub(crate) fn run_pull(
     cancel: &PullCancel,
     progress: &Arc<PullProgressSlot>,
 ) -> std::result::Result<Value, CliError> {
-    let mut pull = cli_args(["models", "pull", id, "--cancel-on-stdin-eof"]);
+    let mut pull = args(["models", "pull", id, "--cancel-on-stdin-eof"]);
     if allow_unverified_license {
         pull.push("--allow-unverified-license".into());
     }
@@ -971,8 +1009,8 @@ pub(crate) struct ModelCatalog {
     pull_cancels: BTreeMap<String, (PullCancel, String)>,
     using: Option<(String, String)>,
     removing: Option<String>,
-    removal: Option<(String, (StatusKind, String))>,
-    outcomes: BTreeMap<(String, String), (StatusKind, String)>,
+    removal: Option<(String, ModelOutcome)>,
+    outcomes: BTreeMap<(String, String), ModelOutcome>,
     batch_owner: Option<WeakEntity<SettingsView>>,
 
     doctor: Option<std::result::Result<Value, CliError>>,
@@ -1025,15 +1063,6 @@ impl ModelCatalog {
         }
     }
 
-    /// Switch and removal notices describe a completed interaction in the
-    /// previous language. Active work and retryable list, verification and
-    /// download failures keep their state and render in the new language.
-    pub(crate) fn dismiss_model_notices(&mut self, cx: &mut Context<Self>) {
-        self.outcomes.clear();
-        self.removal = None;
-        cx.notify();
-    }
-
     // ---- read accessors ----
 
     pub(crate) fn list(&self) -> &ModelsList {
@@ -1068,7 +1097,7 @@ impl ModelCatalog {
         self.removing.as_deref()
     }
 
-    pub(crate) fn removal(&self) -> Option<&(String, (StatusKind, String))> {
+    pub(crate) fn removal(&self) -> Option<&(String, ModelOutcome)> {
         self.removal.as_ref()
     }
 
@@ -1082,11 +1111,11 @@ impl ModelCatalog {
         }
     }
 
-    pub(crate) fn outcomes(&self) -> &BTreeMap<(String, String), (StatusKind, String)> {
+    pub(crate) fn outcomes(&self) -> &BTreeMap<(String, String), ModelOutcome> {
         &self.outcomes
     }
 
-    pub(crate) fn role_outcome(&self, role: &str) -> Option<&(StatusKind, String)> {
+    pub(crate) fn role_outcome(&self, role: &str) -> Option<&ModelOutcome> {
         self.outcomes
             .iter()
             .find(|((saved, _), _)| saved == role)
@@ -1265,7 +1294,7 @@ impl ModelCatalog {
         cx.notify();
         let cli = self.cli.clone();
         let task = cli.run(
-            cli_args(["models", "list"]),
+            args(["models", "list"]),
             ChildKind::Command,
             cx.background_executor(),
         );
@@ -1348,14 +1377,17 @@ impl ModelCatalog {
         cx: &mut Context<Self>,
     ) {
         let changed_roles: [(&str, bool); 5] = [
-            ("vad", old.vad != new.vad),
-            ("asr", old.asr != new.asr),
-            ("diarization", old.diarization != new.diarization),
+            (ROLE_VAD, old.vad != new.vad),
+            (ROLE_ASR, old.asr != new.asr),
+            (ROLE_DIARIZATION, old.diarization != new.diarization),
             (
-                "speaker_embedding",
+                ROLE_SPEAKER_EMBEDDING,
                 old.speaker_embedding != new.speaker_embedding,
             ),
-            ("text_embedding", old.text_embedding != new.text_embedding),
+            (
+                ROLE_TEXT_EMBEDDING,
+                old.text_embedding != new.text_embedding,
+            ),
         ];
         for (role, changed) in changed_roles {
             if changed {
@@ -1455,8 +1487,8 @@ impl ModelCatalog {
             if let Some(wait_reap) = wait_reap {
                 wait_reap.await;
             }
-            let result = if cancel.is_cancelled() {
-                Err(CliError::new("cancelled", "It was cancelled."))
+            let state = if cancel.is_cancelled() {
+                PullState::Cancelled
             } else {
                 let (task, mut progress) =
                     spawn_pull_with_cancel(cli, id.clone(), allow_unverified, cancel, &executor);
@@ -1474,10 +1506,8 @@ impl ModelCatalog {
                         }
                     });
                 }
-                task.await
+                PullState::finished(name.as_deref(), &task.await)
             };
-
-            let state = PullState::finished(name.as_deref(), &result);
             let status = match &state {
                 PullState::Done => DownloadActivity::Done,
                 PullState::Cancelled => DownloadActivity::Cancelled,
@@ -1514,7 +1544,7 @@ impl ModelCatalog {
         if state == PullState::Done {
             self.invalidate_doctor(cx);
             if let Some(row) = self.list.rows.iter_mut().find(|row| row.id == id) {
-                row.state = "installed".into();
+                row.state = INSTALLED.into();
                 row.has_model_files = true;
             }
             if let Some(role) = use_after_role {
@@ -1544,14 +1574,16 @@ impl ModelCatalog {
                 .list
                 .rows
                 .iter()
-                .find(|row| row.active_for.contains(&role))
-                .map(|row| self.list.model_name_in(i18n::locale(cx), &row.id));
-            let feedback = previous.map_or_else(
-                || i18n::t(Key::FeedbackModelUnchanged, cx).into(),
-                |previous| i18n::fmt(Key::FeedbackModelStillUsing, &[("name", &previous)], cx),
-            );
-            self.outcomes
-                .insert((role, id), (StatusKind::Info, feedback));
+                .find(|row| row.active_for.contains(&role));
+            let feedback = ModelOutcome::new(StatusKind::Info, |locale| match previous {
+                Some(row) => i18n::fmt_in(
+                    locale,
+                    Key::FeedbackModelStillUsing,
+                    &[("name", &self.list.model_name_in(locale, &row.id))],
+                ),
+                None => i18n::t_in(locale, Key::FeedbackModelUnchanged).into(),
+            });
+            self.outcomes.insert((role, id), feedback);
         }
         cx.notify();
     }
@@ -1593,16 +1625,16 @@ impl ModelCatalog {
         self.using = Some((role.clone(), id.clone()));
         self.clear_removal_for(&id);
         let name = display_name.or_else(|| self.list.registry_name(&id).map(str::to_owned));
-        let wait_reap = if role == "asr" {
+        let wait_reap = if role == ROLE_ASR {
             self.cancel_asr_test(false, cx)
         } else {
             None
         };
         cx.notify();
 
-        let mut a = cli_args(["models", "use", role.as_str(), id.as_str()]);
+        let mut a = args(["models", "use", role.as_str(), id.as_str()]);
         if let Some((expected, languages)) = &preselect_asr_from {
-            a.extend(cli_args([
+            a.extend(args([
                 "--preselect-asr-from",
                 expected,
                 "--preselect-languages",
@@ -1615,17 +1647,17 @@ impl ModelCatalog {
         if allow_unverified {
             a.push("--allow-unverified-license".into());
         }
-        if role == "text_embedding" {
+        if role == ROLE_TEXT_EMBEDDING {
             let expected = expected_search.unwrap_or_else(|| {
                 SearchDestination::local()
                     .preview()
                     .expect("the local Search destination is serializable")
                     .token
             });
-            a.extend(cli_args(["--expect-search", &expected]));
+            a.extend(args(["--expect-search", &expected]));
         }
         let is_search_off =
-            role == "text_embedding" && broscribe_core::config::is_text_embedding_off(&id);
+            role == ROLE_TEXT_EMBEDDING && broscribe_core::config::is_text_embedding_off(&id);
         let cli = self.cli.clone();
         let state_weak = self.state.clone();
         let executor = cx.background_executor().clone();
@@ -1679,65 +1711,38 @@ impl ModelCatalog {
                         active == id.as_str()
                     }
                 };
-                let name = name
-                    .as_deref()
-                    .unwrap_or_else(|| i18n::t(Key::SetupUnnamedModel, cx));
-                let message = match (&result, &reload_error) {
-                    (Ok(_), Some(error)) => Err(failure_text(
-                        &if is_search_off {
-                            i18n::t(Key::FeedbackModelReloadSearch, cx).to_owned()
-                        } else {
-                            i18n::fmt(Key::FeedbackModelReload, &[("name", name)], cx)
-                        },
-                        &error.user_text_in(i18n::locale(cx)),
-                        "",
-                    )),
+                let feedback = match (&result, &reload_error) {
                     (Ok(v), None) => {
                         this.invalidate_doctor(cx);
-                        let mut text = if is_search_off {
-                            i18n::t(Key::SpeechModelsSearchTurnedOff, cx).to_owned()
-                        } else {
-                            let label = role_label(&role, cx);
-                            let role_name = if role == "ocr" {
-                                label.to_owned()
-                            } else {
-                                label.to_lowercase()
-                            };
-                            i18n::fmt(
-                                Key::SpeechModelsRoleSelected,
-                                &[("name", name), ("role", &role_name)],
-                                cx,
-                            )
-                        };
-                        let mut append = |key| {
-                            text.push(' ');
-                            text.push_str(i18n::t(key, cx));
-                        };
-                        if !is_search_off && v["installed"].as_bool() == Some(false) {
-                            append(Key::SpeechModelsDownloadStillNeeded);
-                        }
-                        if v["live_model"]["platform_supported"].as_bool() == Some(false) {
-                            append(Key::SpeechModelsLiveUnavailable);
-                        } else if v["live_model"]["installed"].as_bool() == Some(false) {
-                            append(Key::SpeechModelsLiveNeeded);
-                        }
-                        if v["thresholds_calibrated"].as_bool() == Some(false) {
-                            append(Key::SpeechModelsCalibrationNeeded);
-                        }
-                        Ok(text)
+                        active_after
+                            .as_deref()
+                            .is_some_and(matches_target)
+                            .then(|| {
+                                ModelOutcome::selected(&role, name.as_deref(), is_search_off, v)
+                            })
                     }
-                    (Err(e), _) => Err(failure_text(
-                        &if is_search_off {
-                            i18n::t(Key::FeedbackModelDisableSearch, cx).to_owned()
-                        } else {
-                            i18n::fmt(Key::FeedbackModelSwitch, &[("name", name)], cx)
-                        },
-                        &e.user_text_in(i18n::locale(cx)),
-                        "",
-                    )),
+                    (Err(error), _) | (_, Some(error)) => {
+                        let heading = match (is_search_off, reload_error.is_some()) {
+                            (true, true) => Key::FeedbackModelReloadSearch,
+                            (true, false) => Key::FeedbackModelDisableSearch,
+                            (false, true) => Key::FeedbackModelReload,
+                            (false, false) => Key::FeedbackModelSwitch,
+                        };
+                        Some(ModelOutcome::new(StatusKind::Failed, |locale| {
+                            let what = if is_search_off {
+                                i18n::t_in(locale, heading).to_owned()
+                            } else {
+                                let name = name
+                                    .as_deref()
+                                    .unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel));
+                                i18n::fmt_in(locale, heading, &[("name", name)])
+                            };
+                            failure_text(&what, &error.user_text_in(locale), "")
+                        }))
+                    }
                 };
-                if message.is_err() || active_after.as_deref().is_some_and(matches_target) {
-                    this.outcomes.insert((role, id), outcome(message));
+                if let Some(feedback) = feedback {
+                    this.outcomes.insert((role, id), feedback);
                 }
                 this.refresh(cx);
                 cx.notify();
@@ -1753,10 +1758,9 @@ impl ModelCatalog {
         if self.is_busy(cx) {
             self.removal = Some((
                 id,
-                (
-                    StatusKind::Info,
-                    i18n::t(Key::SpeechModelsBusyWait, cx).into(),
-                ),
+                ModelOutcome::new(StatusKind::Info, |locale| {
+                    i18n::t_in(locale, Key::SpeechModelsBusyWait).into()
+                }),
             ));
             cx.notify();
             return false;
@@ -1781,7 +1785,7 @@ impl ModelCatalog {
             let result = executor
                 .spawn(async move {
                     cli.run_blocking(
-                        &cli_args(["models", "remove", "--yes", "--", &remove_id]),
+                        &args(["models", "remove", "--yes", "--", &remove_id]),
                         ChildKind::Command,
                     )
                 })
@@ -1791,25 +1795,30 @@ impl ModelCatalog {
                 let message = match result {
                     Ok(value) => {
                         if let Some(row) = this.list.rows.iter_mut().find(|row| row.id == id) {
-                            row.state = "missing".into();
+                            row.state = MISSING.into();
                             row.has_model_files = false;
                         }
                         this.pulls.remove(&id);
                         this.outcomes.retain(|(_, saved), _| saved != &id);
                         this.invalidate_doctor(cx);
-                        if value["removed"].as_bool() == Some(true) {
-                            Ok(i18n::fmt(Key::FeedbackModelDeleted, &[("name", &name)], cx))
+                        let key = if value["removed"].as_bool() == Some(true) {
+                            Key::FeedbackModelDeleted
                         } else {
-                            Ok(i18n::fmt(Key::FeedbackModelAbsent, &[("name", &name)], cx))
-                        }
+                            Key::FeedbackModelAbsent
+                        };
+                        ModelOutcome::new(StatusKind::Done, |locale| {
+                            i18n::fmt_in(locale, key, &[("name", &name)])
+                        })
                     }
-                    Err(error) => Err(failure_text(
-                        &i18n::fmt(Key::FeedbackModelDelete, &[("name", &name)], cx),
-                        &error.user_text_in(i18n::locale(cx)),
-                        "",
-                    )),
+                    Err(error) => ModelOutcome::new(StatusKind::Failed, |locale| {
+                        failure_text(
+                            &i18n::fmt_in(locale, Key::FeedbackModelDelete, &[("name", &name)]),
+                            &error.user_text_in(locale),
+                            "",
+                        )
+                    }),
                 };
-                this.removal = Some((id, outcome(message)));
+                this.removal = Some((id, message));
                 this.refresh(cx);
                 cx.notify();
             });
@@ -1829,7 +1838,7 @@ impl ModelCatalog {
         self.doctor_running = true;
         cx.notify();
         let task = self.cli.run(
-            cli_args(["models", "doctor"]),
+            args(["models", "doctor"]),
             ChildKind::Command,
             cx.background_executor(),
         );
@@ -1895,7 +1904,7 @@ impl ModelCatalog {
                 executor
                     .spawn(async move {
                         let out = cli.run_blocking_cancellable(
-                            &cli_args(["setup", "try", "--model-example", "--asr-only"]),
+                            &args(["setup", "try", "--model-example", "--asr-only"]),
                             ChildKind::Setup,
                             child_cancelled,
                         );
@@ -2027,7 +2036,7 @@ impl ModelCatalog {
     #[cfg(test)]
     pub(crate) fn outcomes_mut_for_tests(
         &mut self,
-    ) -> &mut BTreeMap<(String, String), (StatusKind, String)> {
+    ) -> &mut BTreeMap<(String, String), ModelOutcome> {
         &mut self.outcomes
     }
 
@@ -2085,11 +2094,11 @@ impl ModelCatalog {
 
 fn profile_role_value<'a>(profile: &'a Profile, role: &str) -> Option<&'a str> {
     match role {
-        "vad" => Some(profile.vad.as_str()),
-        "asr" => Some(profile.asr.as_str()),
-        "diarization" => Some(profile.diarization.as_str()),
-        "speaker_embedding" => Some(profile.speaker_embedding.as_str()),
-        "text_embedding" => Some(profile.text_embedding.as_str()),
+        ROLE_VAD => Some(profile.vad.as_str()),
+        ROLE_ASR => Some(profile.asr.as_str()),
+        ROLE_DIARIZATION => Some(profile.diarization.as_str()),
+        ROLE_SPEAKER_EMBEDDING => Some(profile.speaker_embedding.as_str()),
+        ROLE_TEXT_EMBEDDING => Some(profile.text_embedding.as_str()),
         _ => None,
     }
 }
@@ -2526,10 +2535,14 @@ mod tests {
             assert_eq!(c.pulls().get("acorn"), Some(&PullState::Cancelled));
             assert!(c.pull_cancels_empty_for_tests());
             assert_eq!(c.using(), None);
-            assert_eq!(
-                c.role_outcome("asr").map(|(_, s)| s.as_str()),
-                Some("Still using Clover.")
-            );
+            for locale in Locale::ALL {
+                let result = c.role_outcome("asr").unwrap();
+                assert_eq!(result.kind, StatusKind::Info);
+                assert_eq!(
+                    result.words_in(locale),
+                    i18n::fmt_in(locale, Key::FeedbackModelStillUsing, &[("name", "Clover")])
+                );
+            }
         });
     }
 
@@ -2626,23 +2639,29 @@ mod tests {
         }));
         cx.run_until_parked();
         catalog.read_with(cx, |c, _| {
-            let (kind, text) = c.role_outcome("text_embedding").unwrap();
-            assert_eq!(*kind, StatusKind::Done);
-            assert!(
-                text.contains("Acorn Cloud Embeddings"),
-                "expected preserved remote display name, got {text:?}"
-            );
+            for locale in Locale::ALL {
+                let result = c.role_outcome("text_embedding").unwrap();
+                let role = i18n::t_in(locale, Key::SettingsSpeechSearchHeading).to_lowercase();
+                let expected = i18n::fmt_in(
+                    locale,
+                    Key::SpeechModelsRoleSelected,
+                    &[("name", "Acorn Cloud Embeddings"), ("role", &role)],
+                );
+                assert_eq!(result.kind, StatusKind::Done);
+                assert_eq!(result.words_in(locale), expected);
+            }
         });
     }
 
     #[gpui::test]
     fn removal_after_asr_cancel_waits_for_the_child_even_when_idle(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let removed = Arc::new(AtomicBool::new(false));
-        let flag = removed.clone();
+        let requested = Arc::new(AtomicBool::new(false));
+        let flag = requested.clone();
         let state = state_with_cli(cx, dir.path(), move |req, _| {
             if req.joined() == "models remove --yes -- acorn" {
                 flag.store(true, Ordering::SeqCst);
+                return Err(CliError::answered("io", "/synthetic/private/acorn"));
             }
             Ok(serde_json::json!({}))
         });
@@ -2663,10 +2682,22 @@ mod tests {
         assert!(future.as_ref().unwrap().peek().is_none());
         assert!(catalog.update(cx, |c, cx| c.remove_model("acorn".into(), cx)));
         cx.run_until_parked();
-        assert!(!removed.load(Ordering::SeqCst));
+        assert!(!requested.load(Ordering::SeqCst));
         tx.send(()).unwrap();
         cx.run_until_parked();
         assert!(future.unwrap().peek().is_some());
-        assert!(removed.load(Ordering::SeqCst));
+        assert!(requested.load(Ordering::SeqCst));
+        catalog.read_with(cx, |catalog, _| {
+            let (id, result) = catalog.removal().unwrap();
+            assert_eq!(id, "acorn");
+            assert_eq!(result.kind, StatusKind::Failed);
+            for locale in Locale::ALL {
+                let what = i18n::fmt_in(locale, Key::FeedbackModelDelete, &[("name", "acorn")]);
+                assert_eq!(
+                    result.words_in(locale),
+                    failure_text(&what, i18n::t_in(locale, Key::FeedbackCauseFile), "")
+                );
+            }
+        });
     }
 }
