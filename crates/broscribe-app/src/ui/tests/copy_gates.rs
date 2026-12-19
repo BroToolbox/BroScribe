@@ -2651,8 +2651,16 @@ fn settings_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
     }
     if agents {
         return matches!(value, "agents" | "skills" | "skill:" | "link" | "ours" | "other"
-            | "foreign" | "unsupported" | "already_exists" | "[[agent]]"
-            | "timed out") || (kind == "hardcoded format template" && value.trim() == "mcp");
+            | "foreign" | "unsupported" | "already_exists" | "[[agent]]" | "timed out"
+            | "mcp-tools" | "gemini" | "setting:skill_enabled" | "current" | "outdated"
+            | "missing" | "copy" | "more_than_40_tools" | "more_than_128_tools"
+            | "not_found" | "agent_command_failed" | "mcp_add" | "basic" | "read" | "all"
+            | "preset" | "enabled_count" | "total_count" | "tokens" | "defaulted_from_upgrade"
+            | "enable" | "disable" | "register" | "unregister" | "path" | "state"
+            | "skill_enabled" | "mcp" | "groups" | "enabled_tools" | "warnings"
+            | "unknown_tools" | "mcp_enabled")
+            || (kind == "hardcoded format template"
+                && (value.trim() == "mcp" || value == "mcp-agent- "));
     }
     matches!(value,
         "integrations" | "status" | "setup" | "calendars" | "select-calendars" | "add-account" | "login" | "cancel-login" | "logout"
@@ -2726,6 +2734,7 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
         | ("daemon.rs", "strip_prefix", "Agent protocol " | "protocol version ")
         | ("daemon.rs", "split_once", "this side speaks ")
         | ("jobs.rs", "compare", "consent_required" | "cancelled" | "io")
+        | ("jobs.rs", "contains", "timed out")
         | ("jobs.rs", "strip_prefix", "invalid input: " | "consent required: " | "loading the models failed: ")
         | ("jobs.rs", "rsplit_once", "(os error ")
         | ("jobs.rs", "get", "error")

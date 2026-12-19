@@ -1,125 +1,167 @@
-//! Agent access: the shared view of Settings' AI tools pane and the setup
-//! assistant's AI tools step (design §4.1 step 11).
+//! AI tools section for Settings and Setup: BroScribe skill, MCP access, and `Choose tools`.
 //!
-//! Every action is a `broscribe` CLI child off the UI thread: `agents
-//! status|install|uninstall` (the Terminal command link and the agent
-//! skill) and `mcp enable|disable` (the MCP gate plus registration with the
-//! detected agent CLIs). The MCP switch gates agent access through MCP only;
-//! the installed CLI skill works without it. `mcp enable` always registers
-//! again, so "Register again" runs it too. Controls are
-//! disabled while a command runs; the view redraws only when an answer
-//! arrives.
-//!
-//! Mounting: `cx.new(|_| AgentsView::new(state))`, then
-//! [`AgentsView::reload`] whenever it is shown.
+//! Every action runs `broscribe` off the UI thread (`agents status|install|uninstall`,
+//! `mcp enable|disable|register|unregister`, `mcp tools show|set --spec-stdin`).
+//! Controls stay disabled while a CLI mutation runs; `Choose tools` edits update
+//! optimistically and drain through a serialized stdin save queue with rollback on failure.
 
 use std::borrow::Cow;
-use std::ffi::OsString;
+use std::collections::BTreeSet;
 
-use crate::ui::kit::Button;
-use crate::ui::kit::Switch;
+use chrono::{DateTime, FixedOffset, Utc};
 use gpui::component::button::ButtonVariants as _;
+use gpui::component::input::InputState;
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClickEvent, ClipboardItem, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Window, div,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Role, SharedString, Styled as _,
+    Subscription, Window, div, rems,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::{ChildKind, CliError, failure_text};
 use crate::state::AppState;
-use crate::ui::kit::{self, StatusKind};
+use crate::ui::format::{integer_in, local_date_time_in, token_count_in};
+use crate::ui::icons;
+use crate::ui::kit::{self, BadgeTone, Button, Checkbox, ChoiceGroup, Input, StatusKind, Switch};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::ui::{Spoken as _, text_line};
-use crate::views::settings::{args, muted, reload_config, row};
+use crate::ui::{Spoken as _, heading, text_line};
 
-/// An agent CLI `agents status` detected.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DetectedAgent {
-    /// The registry id (`claude`, `agy`).
-    pub name: String,
-    /// What people call it (`display_name`; else the registry's, else the id).
-    pub display_name: String,
-    pub path: String,
+use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
+use super::{args, muted, reload_config};
+
+const AGENTS_TOML: &str = include_str!("../../../../broscribe-cli/assets/agents.toml");
+const TOOLS_PRESET_CONTROL: &str = "mcp-tools";
+
+const TARGET_AGENTS: &str = "agents";
+const AGENT_GEMINI: &str = "gemini";
+
+const ITEM_LINK: &str = "link";
+const ITEM_SKILL_SETTING: &str = "setting:skill_enabled";
+const SKILL_ITEM_PREFIX: &str = "skill:";
+
+const LINK_OURS: &str = "ours";
+const LINK_OTHER: &str = "other";
+const LINK_UNSUPPORTED: &str = "unsupported";
+
+const SKILL_CURRENT: &str = "current";
+const SKILL_OUTDATED: &str = "outdated";
+const SKILL_FOREIGN: &str = "foreign";
+const SKILL_MISSING: &str = "missing";
+
+const LAYOUT_LINK: &str = "link";
+const LAYOUT_COPY: &str = "copy";
+
+const WARN_40: &str = "more_than_40_tools";
+const WARN_128: &str = "more_than_128_tools";
+
+const ERR_ALREADY_EXISTS: &str = "already_exists";
+const ERR_NOT_FOUND: &str = "not_found";
+const ERR_AGENT_COMMAND_FAILED: &str = "agent_command_failed";
+const ACTION_REGISTER: &str = "register";
+const ACTION_UNREGISTER: &str = "unregister";
+const TIMED_OUT_NEEDLE: &str = "timed out";
+const SKIPPED_UNSUPPORTED: &str = "unsupported";
+
+struct RegistryAgent {
+    id: &'static str,
+    name: &'static str,
+    has_mcp_add: bool,
 }
 
-/// One agent-skill target (`agents`, `claude`) and its state (`missing`,
-/// `current`, `outdated`, `foreign`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SkillTarget {
-    pub target: String,
-    pub path: String,
-    pub state: String,
+fn parse_agent_registry() -> Vec<RegistryAgent> {
+    let quoted = |line: &'static str, key: &str| -> Option<&'static str> {
+        line.strip_prefix(key)?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim()
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    };
+    let mut entries = Vec::new();
+    let mut current_id: Option<&'static str> = None;
+    let mut current_name: Option<&'static str> = None;
+    let mut current_mcp = false;
+
+    let flush = |entries: &mut Vec<RegistryAgent>,
+                 id: &mut Option<&'static str>,
+                 name: &mut Option<&'static str>,
+                 mcp: &mut bool| {
+        if let (Some(id_val), Some(name_val)) = (id.take(), name.take()) {
+            entries.push(RegistryAgent {
+                id: id_val,
+                name: name_val,
+                has_mcp_add: *mcp,
+            });
+        } else {
+            *id = None;
+            *name = None;
+        }
+        *mcp = false;
+    };
+
+    for line in AGENTS_TOML.lines().map(str::trim) {
+        if line == "[[agent]]" {
+            flush(
+                &mut entries,
+                &mut current_id,
+                &mut current_name,
+                &mut current_mcp,
+            );
+        } else if let Some(id) = quoted(line, "id") {
+            current_id = Some(id);
+        } else if let Some(name) = quoted(line, "name") {
+            current_name = Some(name);
+        } else if line.starts_with("mcp_add") && line.contains('=') {
+            current_mcp = true;
+        }
+    }
+    flush(
+        &mut entries,
+        &mut current_id,
+        &mut current_name,
+        &mut current_mcp,
+    );
+    entries
 }
 
-/// `broscribe agents status --json`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AgentsStatus {
-    /// The CLI the link, the skill and registrations point at.
-    pub cli: String,
-    pub link_path: String,
-    /// `missing`, `ours`, `other` or `unsupported` (no link off macOS and
-    /// Linux).
-    pub link_state: String,
-    pub agents: Vec<DetectedAgent>,
-    pub skills: Vec<SkillTarget>,
-    pub mcp_enabled: bool,
-    /// The saved result of the last `mcp enable|disable|register|unregister`
-    /// (`mcp.last`): what the vendor commands answered then, not live
-    /// registration state.
-    pub last_registration: Option<LastRegistration>,
+fn registry_name(id: &str) -> Option<&'static str> {
+    parse_agent_registry()
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.name)
 }
 
-/// `mcp.last` of `agents status`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LastRegistration {
-    /// `enable`, `disable`, `register`, or `unregister`.
-    pub action: String,
-    /// RFC 3339.
-    pub at: String,
-    pub agents: Vec<AgentResult>,
+fn mcp_capable_agent_ids() -> Vec<&'static str> {
+    parse_agent_registry()
+        .into_iter()
+        .filter(|entry| entry.has_mcp_add)
+        .map(|entry| entry.id)
+        .collect()
 }
 
-/// One item of `agents install|uninstall` (`link`, `skill:agents`,
-/// `skill:claude`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ItemResult {
-    pub item: String,
-    pub path: String,
-    pub error: Option<String>,
-    pub error_code: Option<String>,
-    /// Why an item that did not fail was left out (`unsupported`: this
-    /// system has no such item); `None` when it was done.
-    pub skipped: Option<String>,
+fn tool_name(id: &str) -> Cow<'static, str> {
+    registry_name(id).map_or_else(|| id.to_owned().into(), Cow::Borrowed)
 }
 
-/// One agent's `mcp enable|disable|register|unregister` outcome.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AgentResult {
-    pub name: String,
-    pub error: Option<String>,
-    pub action: Option<String>,
+fn agent_display_name<'a>(status: &'a AgentsStatus, id: &'a str) -> Cow<'a, str> {
+    if let Some(agent) = status
+        .agents
+        .iter()
+        .find(|a| a.name == id && !a.display_name.is_empty())
+    {
+        return Cow::Borrowed(agent.display_name.as_str());
+    }
+    tool_name(id)
 }
 
-/// The last `mcp enable|disable` answer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct McpOutcome {
-    pub enabled: bool,
-    pub at: Option<String>,
-    pub agents: Vec<AgentResult>,
+fn is_escape_key(event: &KeyDownEvent) -> bool {
+    event.keystroke.key == "escape" && !event.keystroke.modifiers.modified()
 }
 
-/// A command the view runs; one at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentsAction {
-    Install,
-    Uninstall,
-    EnableMcp,
-    DisableMcp,
-}
-
+/// Summary of agent connection state for Settings › Privacy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AiToolsPrivacyState {
     Loading,
@@ -131,267 +173,229 @@ pub(crate) enum AiToolsPrivacyState {
     Off,
 }
 
+/// A coding agent detected on this computer (`agents status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedAgent {
+    pub name: String,
+    pub display_name: String,
+    pub path: String,
+}
+
+/// One skill folder (`agents` or `<agent_id>`) and its reported state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillTarget {
+    pub target: String,
+    pub path: String,
+    /// `"missing"`, `"current"`, `"outdated"`, or `"foreign"`.
+    pub state: String,
+    /// `"canonical"`, `"link"`, `"copy"`, or `None`.
+    pub layout: Option<String>,
+}
+
+/// Named preset or explicit list reported by `mcp tools` and `agents status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpToolsPreset {
+    Basic,
+    Read,
+    All,
+    Custom,
+}
+
+impl McpToolsPreset {
+    fn from_wire(raw: &str) -> Self {
+        match raw {
+            "basic" => Self::Basic,
+            "read" => Self::Read,
+            "all" => Self::All,
+            _ => Self::Custom,
+        }
+    }
+
+    fn wire_spec(self) -> Option<&'static str> {
+        match self {
+            Self::Basic => Some("basic"),
+            Self::Read => Some("read"),
+            Self::All => Some("all"),
+            Self::Custom => None,
+        }
+    }
+
+    fn label_key(self) -> Key {
+        match self {
+            Self::Basic => Key::SettingsAiToolsChoosePresetBasic,
+            Self::Read => Key::SettingsAiToolsChoosePresetRead,
+            Self::All => Key::SettingsAiToolsChoosePresetAll,
+            Self::Custom => Key::SettingsAiToolsChoosePresetCustom,
+        }
+    }
+}
+
+/// Effect level of one MCP tool in the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpToolAccess {
+    Reads,
+    Changes,
+    Deletes,
+}
+
+impl McpToolAccess {
+    fn from_wire(raw: &str) -> Self {
+        match raw {
+            "changes" => Self::Changes,
+            "deletes" => Self::Deletes,
+            _ => Self::Reads,
+        }
+    }
+
+    fn badge_tone(self) -> BadgeTone {
+        match self {
+            Self::Reads => BadgeTone::Quiet,
+            Self::Changes => BadgeTone::Attention,
+            Self::Deletes => BadgeTone::Failed,
+        }
+    }
+
+    fn label_key(self) -> Key {
+        match self {
+            Self::Reads => Key::SettingsAiToolsChooseAccessReads,
+            Self::Changes => Key::SettingsAiToolsChooseAccessChanges,
+            Self::Deletes => Key::SettingsAiToolsChooseAccessDeletes,
+        }
+    }
+}
+
+/// Compact summary of `[mcp] tools` carried inside `agents status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolsSummary {
+    pub preset: McpToolsPreset,
+    pub enabled_count: usize,
+    pub total_count: usize,
+    pub tokens: usize,
+    pub defaulted_from_upgrade: bool,
+}
+
+/// Single MCP tool entry inside [`McpToolGroup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolEntry {
+    pub name: String,
+    pub description: String,
+    pub group: String,
+    pub access: McpToolAccess,
+    pub in_basic: bool,
+    pub enabled: bool,
+    pub tokens: usize,
+}
+
+/// Ordered subject group inside [`McpToolsReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolGroup {
+    pub name: String,
+    pub tools: Vec<McpToolEntry>,
+}
+
+/// Full report from `broscribe mcp tools [show|set]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolsReport {
+    pub mcp_enabled: bool,
+    pub preset: McpToolsPreset,
+    pub defaulted_from_upgrade: bool,
+    pub enabled_tools: Vec<String>,
+    pub enabled_count: usize,
+    pub total_count: usize,
+    pub tokens: usize,
+    pub warnings: Vec<String>,
+    pub unknown_tools: Vec<String>,
+    pub groups: Vec<McpToolGroup>,
+}
+
+/// Outcome recorded for one agent in `mcp.last` or `mcp enable|disable`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpRegistrationAgent {
+    pub name: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub action: Option<String>,
+}
+
+/// Latest MCP registration snapshot persisted by the CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpLastRegistration {
+    pub action: String,
+    pub at: DateTime<FixedOffset>,
+    pub agents: Vec<McpRegistrationAgent>,
+}
+
+/// MCP access section of [`AgentsStatus`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpState {
+    pub enabled: bool,
+    pub tools: Option<McpToolsSummary>,
+    pub last: Option<McpLastRegistration>,
+}
+
+/// Parsed snapshot from `broscribe agents status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentsStatus {
+    pub cli: String,
+    pub link_path: String,
+    /// `"missing"`, `"ours"`, `"other"`, or `"unsupported"`.
+    pub link_state: String,
+    pub agents: Vec<DetectedAgent>,
+    pub skills: Vec<SkillTarget>,
+    pub skill_enabled: bool,
+    pub mcp: McpState,
+}
+
+/// Per-item outcome returned by `broscribe agents install|uninstall`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemResult {
+    pub item: String,
+    pub path: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub error_code: Option<String>,
+    pub skipped: Option<String>,
+}
+
+/// Active CLI mutation in [`AgentsView`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentsAction {
+    Install,
+    Uninstall,
+    EnableMcp,
+    DisableMcp,
+    RegisterAgent(String),
+    UnregisterAgent(String),
+}
+
 impl AgentsAction {
-    fn args(self) -> Vec<OsString> {
+    fn cli_args(&self) -> Vec<std::ffi::OsString> {
         match self {
             Self::Install => args(["agents", "install"]),
             Self::Uninstall => args(["agents", "uninstall"]),
             Self::EnableMcp => args(["mcp", "enable"]),
             Self::DisableMcp => args(["mcp", "disable"]),
+            Self::RegisterAgent(agent) => args(["mcp", "register", agent.as_str()]),
+            Self::UnregisterAgent(agent) => args(["mcp", "unregister", agent.as_str()]),
         }
     }
-}
 
-fn text(v: &Value) -> String {
-    v.as_str().unwrap_or("").to_owned()
-}
-
-/// A row's failure; `None` when `ok` (done or `skipped`).
-fn error_of(v: &Value) -> Option<String> {
-    if v["ok"].as_bool() == Some(true) {
-        return None;
-    }
-    // Without words of its own the cause is left out, never "failed".
-    Some(v["error"].as_str().unwrap_or("").trim().to_owned())
-}
-
-/// `agents status`; `None` when the answer is not one.
-pub fn parse_status(v: &Value) -> Option<AgentsStatus> {
-    let cli = v["cli"]["path"].as_str()?.to_owned();
-    let link = &v["cli"]["link"];
-    let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
-    Some(AgentsStatus {
-        cli,
-        link_path: text(&link["path"]),
-        link_state: text(&link["state"]),
-        agents: list("agents")
-            .iter()
-            .filter_map(|a| {
-                let name = a["name"].as_str()?.to_owned();
-                Some(DetectedAgent {
-                    display_name: a["display_name"]
-                        .as_str()
-                        .filter(|d| !d.trim().is_empty())
-                        .map_or_else(|| tool_name(&name).into_owned(), str::to_owned),
-                    name,
-                    path: text(&a["path"]),
-                })
-            })
-            .collect(),
-        skills: list("skills")
-            .iter()
-            .filter_map(|s| {
-                Some(SkillTarget {
-                    target: s["target"].as_str()?.to_owned(),
-                    path: text(&s["path"]),
-                    state: text(&s["state"]),
-                })
-            })
-            .collect(),
-        mcp_enabled: v["mcp"]["enabled"].as_bool().unwrap_or(false),
-        last_registration: parse_last(&v["mcp"]["last"]),
-    })
-}
-
-/// `{action, at, agents}`; `None` when absent (`null`) or not one.
-fn parse_last(v: &Value) -> Option<LastRegistration> {
-    Some(LastRegistration {
-        action: v["action"].as_str()?.to_owned(),
-        at: text(&v["at"]),
-        agents: agent_results(&v["agents"]),
-    })
-}
-
-/// `[{name, ok, error, action?}]` rows; rows without a name are skipped.
-fn agent_results(v: &Value) -> Vec<AgentResult> {
-    v.as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| {
-                    Some(AgentResult {
-                        name: r["name"].as_str()?.to_owned(),
-                        error: error_of(r),
-                        action: r["action"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `agents install|uninstall`: per-item results and the status after them.
-pub fn parse_items(v: &Value) -> (Vec<ItemResult>, Option<AgentsStatus>) {
-    let items = v["results"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| {
-                    Some(ItemResult {
-                        item: r["item"].as_str()?.to_owned(),
-                        path: text(&r["path"]),
-                        error: error_of(r),
-                        error_code: r["error_code"].as_str().map(str::to_owned),
-                        skipped: r["skipped"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    (items, parse_status(&v["status"]))
-}
-
-/// `mcp enable|disable`; `None` when the answer has no `enabled` flag.
-pub fn parse_mcp(v: &Value) -> Option<McpOutcome> {
-    Some(McpOutcome {
-        enabled: v["enabled"].as_bool()?,
-        at: v["at"].as_str().map(str::to_owned),
-        agents: agent_results(&v["agents"]),
-    })
-}
-
-/// `'…'`-quotes `s` for a POSIX shell when needed.
-pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@,".contains(c))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
+    fn is_skill_action(&self) -> bool {
+        matches!(self, Self::Install | Self::Uninstall)
     }
 }
 
-/// An `agents install|uninstall` item (`link`, `skill:<target>`,
-/// `setting:skill_enabled`) as people read it.
-fn item_label_in(locale: Locale, item: &str) -> Cow<'static, str> {
-    match item {
-        "link" => i18n::t_in(locale, Key::FeedbackSettingsTerminal).into(),
-        "skill:agents" => i18n::t_in(locale, Key::FeedbackSettingsSkill).into(),
-        "setting:skill_enabled" => i18n::t_in(locale, Key::FeedbackSettingsSavedSkill).into(),
-        other => match other.strip_prefix("skill:") {
-            Some(id) => i18n::fmt_in(
-                locale,
-                Key::FeedbackSettingsToolSkill,
-                &[("tool", &tool_name(id))],
-            )
-            .into(),
-            None => other.to_owned().into(),
-        },
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AiToolsSubview {
+    Main,
+    ChooseTools,
 }
 
-/// A skill folder (`agents` or an agent id) as people read it.
-fn skill_label_in(locale: Locale, target: &str) -> Cow<'static, str> {
-    match target {
-        "agents" => i18n::t_in(locale, Key::FeedbackSettingsSkill).into(),
-        id => i18n::fmt_in(locale, Key::AiToolsSkillFor, &[("tool", &tool_name(id))]).into(),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopiedKind {
+    Command,
+    Json,
 }
-
-/// BroScribe's agent registry, the one the CLI embeds.
-const AGENTS_TOML: &str = include_str!("../../../../broscribe-cli/assets/agents.toml");
-
-/// The `name` of the `[[agent]]` whose `id` is `id` in [`AGENTS_TOML`]
-/// (each `id = "…"` line comes before its `name = "…"` line).
-fn registry_name(id: &str) -> Option<&'static str> {
-    let quoted = |line: &'static str, key: &str| {
-        line.strip_prefix(key)?
-            .trim_start()
-            .strip_prefix('=')?
-            .trim()
-            .strip_prefix('"')?
-            .strip_suffix('"')
-    };
-    let mut current = None;
-    for line in AGENTS_TOML.lines().map(str::trim) {
-        if line == "[[agent]]" {
-            current = None;
-        } else if let Some(found) = quoted(line, "id") {
-            current = Some(found);
-        } else if let Some(name) = quoted(line, "name")
-            && current == Some(id)
-        {
-            return Some(name);
-        }
-    }
-    None
-}
-
-/// An agent id's display name from BroScribe's agent registry; the id
-/// itself when the registry does not know it.
-fn tool_name(id: &str) -> Cow<'static, str> {
-    registry_name(id).map_or_else(|| id.to_owned().into(), Cow::Borrowed)
-}
-
-fn item_state(state: &str) -> (StatusKind, Key) {
-    match state {
-        "ours" | "current" => (StatusKind::Done, Key::AiToolsInstalled),
-        "outdated" => (StatusKind::Attention, Key::AiToolsOutdated),
-        "other" | "foreign" => (StatusKind::Attention, Key::AiToolsForeign),
-        _ => (StatusKind::Info, Key::AiToolsMissing),
-    }
-}
-
-fn installed_item(id: usize, title: &str, state: &str, path: &str, cx: &App) -> gpui::Div {
-    let (kind, key) = item_state(state);
-    let words = i18n::t(key, cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(kit::status_line(
-            ("agents-installed-state", id),
-            kind,
-            format!("{title} · {words}"),
-            cx,
-        ))
-        .when(!path.is_empty(), |el| {
-            el.child(
-                div()
-                    .id(("agents-installed-path", id))
-                    .spoken(Role::Label, path.to_owned())
-                    .text_role(TextRole::Mono)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .child(gpui::base::SelectableText::new(
-                        ("agents-path-text", id),
-                        path.to_owned(),
-                    )),
-            )
-        })
-}
-
-fn last_change_in(locale: Locale, at: &str) -> Option<String> {
-    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    let label = i18n::t_in(locale, Key::FeedbackSettingsLast);
-    let when = crate::ui::format::local_date_time_in(locale, &at);
-    Some(format!("{label} · {when}"))
-}
-
-/// A vendor's MCP reply may quote arbitrary stdout or stderr. Render only
-/// recognized causes and safe guidance, including for saved registrations.
-fn registration_failure(locale: Locale, what: &str, cause: &str) -> Line {
-    let detail = if cause.contains("timed out") {
-        i18n::t_in(locale, Key::AiToolsTimedOut)
-    } else {
-        ""
-    };
-    (
-        true,
-        failure_text(what, detail, i18n::t_in(locale, Key::AiToolsCheckTool)),
-    )
-}
-
-fn mcp_json(cli: &str) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {
-            "broscribe": { "command": cli, "args": ["mcp"] }
-        }
-    }))
-    .expect("MCP configuration contains only strings")
-}
-
-/// A line of the view: `(is_error, text)`.
-pub type Line = (bool, String);
 
 /// Keep failures in their original form until the view knows the current language.
 #[derive(Debug)]
@@ -410,60 +414,853 @@ impl AccessFailure {
     }
 }
 
-pub struct AgentsView {
-    state: gpui::Entity<AppState>,
-    status: Option<Result<AgentsStatus, AccessFailure>>,
-    in_setup: bool,
-    /// Bumped by every status load and command; an older answer is dropped.
-    generation: u64,
-    running: Option<AgentsAction>,
-    items: Option<Result<Vec<ItemResult>, AccessFailure>>,
-    mcp: Option<Result<McpOutcome, AccessFailure>>,
-    copied: bool,
+/// Safe localized guidance for vendor MCP failures without echoing raw stdout or stderr.
+fn registration_guidance_in(locale: Locale, cause: &str) -> String {
+    let detail = if cause.contains(TIMED_OUT_NEEDLE) {
+        i18n::t_in(locale, Key::SettingsAiToolsTimedOut)
+    } else {
+        ""
+    };
+    failure_text(
+        "",
+        detail,
+        i18n::t_in(locale, Key::SettingsAiToolsCheckTool),
+    )
 }
 
-impl AgentsView {
-    pub fn new(state: gpui::Entity<AppState>) -> Self {
-        Self {
-            state,
-            status: None,
-            in_setup: false,
-            generation: 0,
-            running: None,
-            items: None,
-            mcp: None,
-            copied: false,
+fn mcp_agent_error_text(
+    locale: Locale,
+    status: Option<&AgentsStatus>,
+    agent: &str,
+    error: &CliError,
+    headline_key: Key,
+) -> String {
+    let name = status
+        .map(|s| agent_display_name(s, agent))
+        .unwrap_or_else(|| tool_name(agent));
+    let headline = i18n::fmt_in(locale, headline_key, &[("agent", name.as_ref())]);
+    if error.code == ERR_NOT_FOUND {
+        return failure_text(
+            &headline,
+            &i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsMcpAgentNotFoundCause,
+                &[("agent", name.as_ref())],
+            ),
+            "",
+        );
+    }
+    if error.code == ERR_AGENT_COMMAND_FAILED {
+        let detail = if error.timed_out() {
+            i18n::t_in(locale, Key::SettingsAiToolsTimedOut)
+        } else {
+            ""
+        };
+        return failure_text(
+            &headline,
+            detail,
+            i18n::t_in(locale, Key::SettingsAiToolsCheckTool),
+        );
+    }
+    failure_text(&headline, &error.user_text_in(locale), "")
+}
+
+#[derive(Debug)]
+enum SkillNotice {
+    ChangeFailed(AccessFailure),
+    ItemFailed {
+        item: String,
+        cause: String,
+        error_code: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+enum McpNotice {
+    Toggle(AccessFailure),
+    Register { agent: String, error: CliError },
+    Unregister { agent: String, error: CliError },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolsSaveSpec {
+    Preset(McpToolsPreset),
+    Tools(Vec<String>),
+}
+
+impl ToolsSaveSpec {
+    fn from_report(report: &McpToolsReport) -> Self {
+        match report.preset {
+            McpToolsPreset::Custom => Self::Tools(report.enabled_tools.clone()),
+            preset => Self::Preset(preset),
         }
     }
 
+    fn encode_stdin(&self) -> Vec<u8> {
+        let s = match self {
+            Self::Preset(preset) => preset.wire_spec().unwrap_or("basic").to_owned(),
+            Self::Tools(tools) => serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_owned()),
+        };
+        s.into_bytes()
+    }
+}
+
+fn text_or_empty(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_owned()
+}
+
+fn error_of_agent(v: &Value) -> Option<String> {
+    if v["ok"].as_bool() == Some(true) || v["skipped"].is_string() {
+        None
+    } else {
+        Some(text_or_empty(&v["error"]))
+    }
+}
+
+fn parse_tools_summary_value(v: &Value) -> Option<McpToolsSummary> {
+    let tools = v.as_object()?;
+    Some(McpToolsSummary {
+        preset: tools
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(McpToolsPreset::from_wire)
+            .unwrap_or(McpToolsPreset::Basic),
+        enabled_count: tools
+            .get("enabled_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        total_count: tools
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        tokens: tools.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize,
+        defaulted_from_upgrade: tools
+            .get("defaulted_from_upgrade")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn parse_mcp_agents_array(v: &Value) -> Vec<McpRegistrationAgent> {
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a["name"].as_str()?;
+                    let ok = a["ok"].as_bool().unwrap_or(true);
+                    let error = error_of_agent(a);
+                    let action = a["action"].as_str().map(str::to_owned);
+                    Some(McpRegistrationAgent {
+                        name: name.to_owned(),
+                        ok,
+                        error,
+                        action,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_mcp_last(v: &Value) -> Option<McpLastRegistration> {
+    let action = v["action"].as_str()?.to_owned();
+    let at_raw = v["at"].as_str()?;
+    let at = DateTime::parse_from_rfc3339(at_raw).ok()?;
+    let agents = parse_mcp_agents_array(&v["agents"]);
+    Some(McpLastRegistration { action, at, agents })
+}
+
+fn parse_mcp_toggle_last(v: &Value, enabling: bool) -> Option<McpLastRegistration> {
+    let at_raw = v["at"].as_str()?;
+    let at = DateTime::parse_from_rfc3339(at_raw).ok()?;
+    let action = if enabling { "enable" } else { "disable" }.to_owned();
+    let agents = parse_mcp_agents_array(&v["agents"]);
+    Some(McpLastRegistration { action, at, agents })
+}
+
+/// Parses `broscribe agents status` output.
+pub fn parse_status(v: &Value) -> Option<AgentsStatus> {
+    let cli = v["cli"].as_object()?;
+    let cli_path = cli.get("path")?.as_str()?.to_owned();
+    let link = cli.get("link")?.as_object()?;
+    let link_path = text_or_empty(link.get("path")?);
+    let link_state = link.get("state")?.as_str()?.to_owned();
+
+    let agents = v["agents"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let id = a["name"].as_str()?;
+                    let display = a["display_name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| tool_name(id).into_owned(), str::to_owned);
+                    Some(DetectedAgent {
+                        name: id.to_owned(),
+                        display_name: display,
+                        path: text_or_empty(&a["path"]),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let skills: Vec<SkillTarget> = v["skills"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    Some(SkillTarget {
+                        target: s["target"].as_str()?.to_owned(),
+                        path: text_or_empty(&s["path"]),
+                        state: s["state"].as_str()?.to_owned(),
+                        layout: s["layout"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let skill_enabled = v
+        .get("skill_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mcp_val = v.get("mcp");
+    let enabled = mcp_val
+        .and_then(|m| m["enabled"].as_bool())
+        .unwrap_or(false);
+    let tools = mcp_val.and_then(|m| parse_tools_summary_value(&m["tools"]));
+    let last = mcp_val.and_then(|m| parse_mcp_last(&m["last"]));
+
+    Some(AgentsStatus {
+        cli: cli_path,
+        link_path,
+        link_state,
+        agents,
+        skills,
+        skill_enabled,
+        mcp: McpState {
+            enabled,
+            tools,
+            last,
+        },
+    })
+}
+
+/// Parses `broscribe agents install|uninstall` output.
+pub fn parse_items(v: &Value) -> (Vec<ItemResult>, Option<AgentsStatus>) {
+    let items = v["results"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let skipped = r["skipped"].as_str().map(str::to_owned);
+                    let ok = r["ok"].as_bool()?;
+                    let error = if ok || skipped.is_some() {
+                        None
+                    } else {
+                        Some(text_or_empty(&r["error"]))
+                    };
+                    Some(ItemResult {
+                        item: r["item"].as_str()?.to_owned(),
+                        path: text_or_empty(&r["path"]),
+                        ok,
+                        error,
+                        error_code: r["error_code"].as_str().map(str::to_owned),
+                        skipped,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (items, parse_status(&v["status"]))
+}
+
+/// Parses `broscribe mcp tools [show|set]` output.
+pub fn parse_tools_report(v: &Value) -> Option<McpToolsReport> {
+    let obj = v.as_object()?;
+    let groups = obj
+        .get("groups")?
+        .as_array()?
+        .iter()
+        .filter_map(|group| {
+            let g_name = group["name"].as_str()?.to_owned();
+            let tools = group["tools"]
+                .as_array()?
+                .iter()
+                .filter_map(|tool| {
+                    Some(McpToolEntry {
+                        name: tool["name"].as_str()?.to_owned(),
+                        description: text_or_empty(&tool["description"]),
+                        group: tool["group"].as_str().unwrap_or(&g_name).to_owned(),
+                        access: tool["access"]
+                            .as_str()
+                            .map(McpToolAccess::from_wire)
+                            .unwrap_or(McpToolAccess::Reads),
+                        in_basic: tool["in_basic"].as_bool().unwrap_or(false),
+                        enabled: tool["enabled"].as_bool().unwrap_or(false),
+                        tokens: tool["tokens"].as_u64().unwrap_or(0) as usize,
+                    })
+                })
+                .collect();
+            Some(McpToolGroup {
+                name: g_name,
+                tools,
+            })
+        })
+        .collect();
+
+    let enabled_tools = obj
+        .get("enabled_tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let warnings = obj
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let unknown_tools = obj
+        .get("unknown_tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(McpToolsReport {
+        mcp_enabled: obj
+            .get("mcp_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        preset: obj
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(McpToolsPreset::from_wire)
+            .unwrap_or(McpToolsPreset::Basic),
+        defaulted_from_upgrade: obj
+            .get("defaulted_from_upgrade")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        enabled_tools,
+        enabled_count: obj
+            .get("enabled_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        total_count: obj.get("total_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+        tokens: obj.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize,
+        warnings,
+        unknown_tools,
+        groups,
+    })
+}
+
+fn parse_single_agent_registration(
+    v: &Value,
+) -> Option<(String, String, bool, DateTime<FixedOffset>)> {
+    let agent = v["agent"].as_str()?.to_owned();
+    let action = v["action"].as_str()?.to_owned();
+    let ok = v["ok"].as_bool().unwrap_or(true);
+    let at_raw = v["at"].as_str()?;
+    let at = DateTime::parse_from_rfc3339(at_raw).ok()?;
+    Some((agent, action, ok, at))
+}
+
+fn merge_registration_update(
+    existing: Option<&McpLastRegistration>,
+    agent_id: &str,
+    action: &str,
+    ok: bool,
+    error: Option<String>,
+    at: DateTime<FixedOffset>,
+) -> McpLastRegistration {
+    let mut agents = existing.map(|last| last.agents.clone()).unwrap_or_default();
+    let updated = McpRegistrationAgent {
+        name: agent_id.to_owned(),
+        ok,
+        error,
+        action: Some(action.to_owned()),
+    };
+    if let Some(slot) = agents.iter_mut().find(|a| a.name == agent_id) {
+        *slot = updated;
+    } else {
+        agents.push(updated);
+    }
+    McpLastRegistration {
+        action: action.to_owned(),
+        at,
+        agents,
+    }
+}
+
+fn mcp_tools_show_args() -> Vec<std::ffi::OsString> {
+    args(["mcp", "tools", "show"])
+}
+
+fn mcp_tools_set_args() -> Vec<std::ffi::OsString> {
+    args(["mcp", "tools", "set", "--spec-stdin"])
+}
+
+fn agents_status_args() -> Vec<std::ffi::OsString> {
+    args(["agents", "status"])
+}
+
+fn mcp_last_action(status: &AgentsStatus) -> &str {
+    status
+        .mcp
+        .last
+        .as_ref()
+        .map(|l| l.action.as_str())
+        .unwrap_or("disable")
+}
+
+fn mcp_agent_selector(agent_id: &str) -> String {
+    format!("mcp-agent-{agent_id}")
+}
+
+fn mcp_json(cli_path: &str) -> String {
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "broscribe": {
+                "command": cli_path,
+                "args": ["mcp"],
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+fn mcp_command(cli_path: &str) -> String {
+    format!("{cli_path} mcp")
+}
+
+fn mcp_group_title_key(group_name: &str) -> Option<Key> {
+    match group_name {
+        "Meetings and transcripts" => Some(Key::SettingsAiToolsGroupMeetings),
+        "People and voices" => Some(Key::SettingsAiToolsGroupPeople),
+        "Actions and decisions" => Some(Key::SettingsAiToolsGroupActions),
+        "Summaries and templates" => Some(Key::SettingsAiToolsGroupSummaries),
+        "Calendars" => Some(Key::SettingsAiToolsGroupCalendars),
+        "Recording and activity" => Some(Key::SettingsAiToolsGroupRecording),
+        "Speaker review" => Some(Key::SettingsAiToolsGroupReview),
+        "Editing meetings" => Some(Key::SettingsAiToolsGroupEditing),
+        "Library and import" => Some(Key::SettingsAiToolsGroupLibrary),
+        "Speech models and AI" => Some(Key::SettingsAiToolsGroupModels),
+        "Settings" => Some(Key::SettingsAiToolsGroupSettings),
+        "System and diagnostics" => Some(Key::SettingsAiToolsGroupSystem),
+        _ => None,
+    }
+}
+
+fn show_legacy_gemini(status: &AgentsStatus) -> bool {
+    status.agents.iter().any(|a| a.name == AGENT_GEMINI)
+        || status
+            .skills
+            .iter()
+            .any(|s| s.target == AGENT_GEMINI && s.state != SKILL_MISSING)
+        || status
+            .mcp
+            .last
+            .as_ref()
+            .is_some_and(|l| l.agents.iter().any(|a| a.name == AGENT_GEMINI))
+}
+
+fn visible_mcp_agents(status: &AgentsStatus) -> Vec<&'static str> {
+    mcp_capable_agent_ids()
+        .into_iter()
+        .filter(|id| *id != AGENT_GEMINI || show_legacy_gemini(status))
+        .collect()
+}
+
+fn registration_is_active(reg: Option<&McpRegistrationAgent>, fallback_action: &str) -> bool {
+    reg.is_some_and(|entry| {
+        if !entry.ok {
+            return false;
+        }
+        let effective = entry.action.as_deref().unwrap_or(fallback_action);
+        matches!(effective, "enable" | "register")
+    })
+}
+
+fn any_skill_installed(status: &AgentsStatus) -> bool {
+    status
+        .skills
+        .iter()
+        .any(|s| matches!(s.state.as_str(), SKILL_CURRENT | SKILL_OUTDATED))
+}
+
+fn skill_needs_update(status: &AgentsStatus) -> bool {
+    status.skills.iter().any(|s| s.state == SKILL_OUTDATED)
+}
+
+fn skill_switch_on(status: &AgentsStatus) -> bool {
+    status.skill_enabled && (any_skill_installed(status) || status.link_state == LINK_OURS)
+}
+
+fn foreign_item(status: &AgentsStatus, item: &str) -> bool {
+    if item == ITEM_LINK {
+        return status.link_state == LINK_OTHER;
+    }
+    item.strip_prefix(SKILL_ITEM_PREFIX).is_some_and(|target| {
+        status
+            .skills
+            .iter()
+            .any(|skill| skill.target == target && skill.state == SKILL_FOREIGN)
+    })
+}
+
+fn skill_ready_agent_names(status: &AgentsStatus) -> Vec<String> {
+    let mut names = Vec::new();
+    let show_gemini = show_legacy_gemini(status);
+    let canonical_current = status
+        .skills
+        .iter()
+        .any(|s| s.target == TARGET_AGENTS && s.state == SKILL_CURRENT);
+
+    for agent in &status.agents {
+        if agent.name == AGENT_GEMINI && !show_gemini {
+            continue;
+        }
+        let target_state = status
+            .skills
+            .iter()
+            .find(|s| s.target == agent.name)
+            .map(|s| s.state.as_str());
+        if target_state == Some(SKILL_CURRENT) || (target_state.is_none() && canonical_current) {
+            names.push(agent.display_name.clone());
+        }
+    }
+    names
+}
+
+enum DetailsRowKind<'a> {
+    OwnSkill(&'a SkillTarget),
+    CanonicalReader { canonical_state: Option<&'a str> },
+}
+
+fn collect_details_agents<'a>(
+    status: &'a AgentsStatus,
+) -> Vec<(&'a str, bool, DetailsRowKind<'a>)> {
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    let show_gemini = show_legacy_gemini(status);
+    let canonical_state = status
+        .skills
+        .iter()
+        .find(|s| s.target == TARGET_AGENTS)
+        .map(|s| s.state.as_str());
+
+    for skill in &status.skills {
+        if skill.target == TARGET_AGENTS || (skill.target == AGENT_GEMINI && !show_gemini) {
+            continue;
+        }
+        let detected = status.agents.iter().any(|a| a.name == skill.target);
+        if seen.insert(skill.target.as_str()) {
+            rows.push((
+                skill.target.as_str(),
+                detected,
+                DetailsRowKind::OwnSkill(skill),
+            ));
+        }
+    }
+
+    for agent in &status.agents {
+        if agent.name == AGENT_GEMINI && !show_gemini {
+            continue;
+        }
+        if seen.insert(agent.name.as_str()) {
+            rows.push((
+                agent.name.as_str(),
+                true,
+                DetailsRowKind::CanonicalReader { canonical_state },
+            ));
+        }
+    }
+
+    rows
+}
+
+impl McpToolsReport {
+    fn to_summary(&self) -> McpToolsSummary {
+        McpToolsSummary {
+            preset: self.preset,
+            enabled_count: self.enabled_count,
+            total_count: self.total_count,
+            tokens: self.tokens,
+            defaulted_from_upgrade: self.defaulted_from_upgrade,
+        }
+    }
+
+    fn apply_preset(&mut self, preset: McpToolsPreset) {
+        for group in &mut self.groups {
+            for tool in &mut group.tools {
+                tool.enabled = match preset {
+                    McpToolsPreset::Basic => tool.in_basic,
+                    McpToolsPreset::Read => tool.access == McpToolAccess::Reads,
+                    McpToolsPreset::All => true,
+                    McpToolsPreset::Custom => tool.enabled,
+                };
+            }
+        }
+        self.recompute();
+    }
+
+    fn set_tool_enabled(&mut self, tool_name: &str, enabled: bool) {
+        for group in &mut self.groups {
+            for tool in &mut group.tools {
+                if tool.name == tool_name {
+                    tool.enabled = enabled;
+                }
+            }
+        }
+        self.recompute();
+    }
+
+    fn set_group_enabled(&mut self, group_name: &str, enabled: bool) {
+        for group in &mut self.groups {
+            if group.name == group_name {
+                for tool in &mut group.tools {
+                    tool.enabled = enabled;
+                }
+            }
+        }
+        self.recompute();
+    }
+
+    fn recompute(&mut self) {
+        let mut enabled_tools = Vec::new();
+        let mut total_count = 0usize;
+        let mut tokens = 0usize;
+        let mut matches_basic = true;
+        let mut matches_read = true;
+        let mut matches_all = true;
+
+        for group in &self.groups {
+            for tool in &group.tools {
+                total_count += 1;
+                if tool.enabled {
+                    enabled_tools.push(tool.name.clone());
+                    tokens += tool.tokens;
+                }
+                if tool.enabled != tool.in_basic {
+                    matches_basic = false;
+                }
+                if tool.enabled != (tool.access == McpToolAccess::Reads) {
+                    matches_read = false;
+                }
+                if !tool.enabled {
+                    matches_all = false;
+                }
+            }
+        }
+
+        self.enabled_count = enabled_tools.len();
+        self.total_count = total_count;
+        self.tokens = tokens;
+        self.enabled_tools = enabled_tools;
+        self.preset = if matches_basic {
+            McpToolsPreset::Basic
+        } else if matches_read {
+            McpToolsPreset::Read
+        } else if matches_all {
+            McpToolsPreset::All
+        } else {
+            McpToolsPreset::Custom
+        };
+
+        self.warnings.clear();
+        if self.enabled_count > 128 {
+            self.warnings.push(WARN_128.to_owned());
+        } else if self.enabled_count > 40 {
+            self.warnings.push(WARN_40.to_owned());
+        }
+    }
+}
+
+fn has_warning(report: &McpToolsReport, flag: &str) -> bool {
+    report.warnings.iter().any(|w| w == flag)
+}
+
+/// Interactive view for the AI tools Settings pane and Setup Assistant step.
+pub struct AgentsView {
+    state: Entity<AppState>,
+    in_setup: bool,
+    status: Option<Result<AgentsStatus, AccessFailure>>,
+    status_generation: u64,
+    running: Option<AgentsAction>,
+    skill_notice: Option<SkillNotice>,
+    mcp_notice: Option<McpNotice>,
+    skill_details_open: bool,
+    other_open: bool,
+    copied: Option<CopiedKind>,
+    subview: AiToolsSubview,
+
+    // `Choose tools` inline sub-screen state.
+    tools_report: Option<McpToolsReport>,
+    tools_last_saved: Option<McpToolsReport>,
+    tools_loading: bool,
+    tools_load_error: Option<AccessFailure>,
+    tools_load_generation: u64,
+    tools_saving: bool,
+    tools_revision: u64,
+    pending_tools_save: Option<(u64, ToolsSaveSpec)>,
+    tools_save_error: Option<AccessFailure>,
+    expanded_groups: BTreeSet<String>,
+    expanded_initialized: bool,
+    tools_search: Option<Entity<InputState>>,
+    tools_search_locale: Option<Locale>,
+    clear_tools_search_on_open: bool,
+    _tools_search_sub: Option<Subscription>,
+    choose_tools_focus: Option<FocusHandle>,
+    tools_back_focus: Option<FocusHandle>,
+}
+
+impl AgentsView {
+    /// Creates an AI tools view bound to `state`. Call [`AgentsView::reload`] when shown.
+    pub fn new(state: Entity<AppState>) -> Self {
+        Self {
+            state,
+            in_setup: false,
+            status: None,
+            status_generation: 0,
+            running: None,
+            skill_notice: None,
+            mcp_notice: None,
+            skill_details_open: false,
+            other_open: false,
+            copied: None,
+            subview: AiToolsSubview::Main,
+            tools_report: None,
+            tools_last_saved: None,
+            tools_loading: false,
+            tools_load_error: None,
+            tools_load_generation: 0,
+            tools_saving: false,
+            tools_revision: 0,
+            pending_tools_save: None,
+            tools_save_error: None,
+            expanded_groups: BTreeSet::new(),
+            expanded_initialized: false,
+            tools_search: None,
+            tools_search_locale: None,
+            clear_tools_search_on_open: false,
+            _tools_search_sub: None,
+            choose_tools_focus: None,
+            tools_back_focus: None,
+        }
+    }
+
+    /// Configures compact copy for the Setup Assistant step.
     pub(crate) fn in_setup(mut self) -> Self {
         self.in_setup = true;
         self
     }
 
+    /// Starts or refreshes the `agents status` read without blanking existing controls.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.status_generation += 1;
+        let generation = self.status_generation;
+        if self.status.as_ref().is_some_and(Result::is_err) {
+            self.status = None;
+        }
+        cx.notify();
+        self.spawn_status_fetch(generation, cx);
+    }
+
+    /// Returns to the main `AI tools` screen when leaving Settings › AI tools.
+    pub fn reset_subview(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.subview != AiToolsSubview::Main {
+            self.subview = AiToolsSubview::Main;
+            self.tools_load_generation += 1;
+            self.tools_loading = false;
+            self.tools_load_error = None;
+            self.tools_save_error = None;
+            self.clear_tools_search_on_open = true;
+            changed = true;
+        }
+        if self.copied.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Latest `agents status` snapshot.
     pub fn status(&self) -> Option<&Result<AgentsStatus, AccessFailure>> {
         self.status.as_ref()
     }
 
-    /// The command running, if any.
+    /// Active CLI operation, if any.
     pub fn running(&self) -> Option<AgentsAction> {
-        self.running
+        self.running.clone()
     }
 
-    /// Summary of agent connection state for Settings › Privacy.
+    /// Whether the controls accept input.
+    pub fn controls_enabled(&self) -> bool {
+        self.running.is_none()
+    }
+
+    /// Whether the inline `Choose tools` sub-screen is currently shown.
+    pub fn is_choosing_tools(&self) -> bool {
+        self.subview == AiToolsSubview::ChooseTools
+    }
+
+    /// `agents install`: installs the Terminal command link and shared BroScribe skill.
+    pub fn install(&mut self, cx: &mut Context<Self>) {
+        self.run_action(AgentsAction::Install, cx);
+    }
+
+    /// `agents uninstall`: removes only what BroScribe manages.
+    pub fn uninstall(&mut self, cx: &mut Context<Self>) {
+        self.run_action(AgentsAction::Uninstall, cx);
+    }
+
+    /// Enables or disables MCP access if different from the current status.
+    pub fn set_mcp(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self
+            .status
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_none_or(|s| s.mcp.enabled == on)
+        {
+            return;
+        }
+        let action = if on {
+            AgentsAction::EnableMcp
+        } else {
+            AgentsAction::DisableMcp
+        };
+        self.run_action(action, cx);
+    }
+
+    /// Summarises whether local AI tools (MCP and/or the command + skill) are enabled for Privacy.
     pub(crate) fn privacy_summary(&self) -> AiToolsPrivacyState {
         match &self.status {
             None => AiToolsPrivacyState::Loading,
             Some(Err(_)) => AiToolsPrivacyState::Unknown,
             Some(Ok(status)) => {
-                if status.mcp_enabled {
+                if status.mcp.enabled {
                     return AiToolsPrivacyState::On;
                 }
-                let has_link = status.link_state == "ours";
-                let has_skill = status
-                    .skills
-                    .iter()
-                    .any(|skill| matches!(skill.state.as_str(), "current" | "outdated"));
+                let has_link = status.link_state == LINK_OURS;
+                let has_skill = any_skill_installed(status);
                 match (has_link, has_skill) {
                     (true, true) => AiToolsPrivacyState::CommandAndSkill,
                     (true, false) => AiToolsPrivacyState::CommandOnly,
@@ -474,188 +1271,6 @@ impl AgentsView {
         }
     }
 
-    /// Whether the buttons and the switch accept a click.
-    pub fn controls_enabled(&self) -> bool {
-        self.running.is_none()
-    }
-
-    /// The MCP flag from the last answer (`None`: unknown).
-    pub fn mcp_enabled(&self) -> Option<bool> {
-        match &self.status {
-            Some(Ok(s)) => Some(s.mcp_enabled),
-            _ => None,
-        }
-    }
-
-    fn mcp_switch(&self, cx: &Context<Self>) -> Switch {
-        let enabled = self.mcp_enabled();
-        Switch::new("mcp-switch")
-            .accessibility_label(i18n::t(Key::AiToolsMcpLabel, cx))
-            .small()
-            .checked(enabled.unwrap_or(false))
-            .disabled(enabled.is_none() || !self.controls_enabled())
-            .on_click(cx.listener(|this, on: &bool, _, cx| this.set_mcp(*on, cx)))
-    }
-
-    fn install_label_in(&self, locale: Locale) -> &'static str {
-        let key = if self.running == Some(AgentsAction::Install) {
-            Key::AiToolsInstalling
-        } else if self.link_unsupported() {
-            Key::AiToolsInstallSkill
-        } else {
-            Key::AiToolsInstallBoth
-        };
-        i18n::t_in(locale, key)
-    }
-
-    fn link_unsupported(&self) -> bool {
-        matches!(&self.status, Some(Ok(s)) if s.link_state == "unsupported")
-    }
-
-    fn can_uninstall(&self) -> bool {
-        matches!(&self.status, Some(Ok(s)) if s.link_state == "ours" ||
-            s.skills.iter().any(|skill| matches!(skill.state.as_str(), "current" | "outdated")))
-    }
-
-    /// Lists the link, skill, agent and MCP state again.
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.running.is_some() {
-            // The command's own answer brings the state.
-            return;
-        }
-        self.copied = false;
-        if matches!(&self.status, Some(Err(_))) {
-            self.status = None;
-            cx.notify();
-        }
-        self.generation += 1;
-        let generation = self.generation;
-        let task = self
-            .state
-            .read(cx)
-            .run_cli(args(["agents", "status"]), ChildKind::Command, cx);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.status = Some(match result {
-                    Ok(v) => parse_status(&v).ok_or(AccessFailure::Unexpected),
-                    Err(e) => Err(AccessFailure::Command(e)),
-                });
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// `agents install`: the Terminal command link and the agent skill.
-    pub fn install(&mut self, cx: &mut Context<Self>) {
-        self.run(AgentsAction::Install, cx);
-    }
-
-    /// `agents uninstall`: removes only what BroScribe installed.
-    pub fn uninstall(&mut self, cx: &mut Context<Self>) {
-        if self.can_uninstall() {
-            self.run(AgentsAction::Uninstall, cx);
-        }
-    }
-
-    /// The MCP switch: `mcp enable` or `mcp disable`; nothing when the flag
-    /// already reads `on`.
-    pub fn set_mcp(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.mcp_enabled().is_none_or(|current| current == on) {
-            return;
-        }
-        self.run(
-            if on {
-                AgentsAction::EnableMcp
-            } else {
-                AgentsAction::DisableMcp
-            },
-            cx,
-        );
-    }
-
-    /// `mcp enable`, which (re)registers with every detected agent CLI.
-    pub fn register(&mut self, cx: &mut Context<Self>) {
-        if self.mcp_enabled() == Some(true) {
-            self.run(AgentsAction::EnableMcp, cx);
-        }
-    }
-
-    fn run(&mut self, action: AgentsAction, cx: &mut Context<Self>) {
-        if self.running.is_some() {
-            return;
-        }
-        self.running = Some(action);
-        self.copied = false;
-        self.generation += 1;
-        cx.notify();
-        let task = self
-            .state
-            .read(cx)
-            .run_cli(action.args(), ChildKind::Command, cx);
-        let state = self.state.clone();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            if matches!(action, AgentsAction::EnableMcp | AgentsAction::DisableMcp) {
-                // The child saved `[mcp] enabled`.
-                cx.update(|cx| reload_config(&state, cx)).await;
-            }
-            this.update(cx, |this, cx| {
-                this.running = None;
-                let mut stale = false;
-                match action {
-                    AgentsAction::Install | AgentsAction::Uninstall => {
-                        this.items = Some(match result {
-                            Ok(v) => {
-                                let (items, status) = parse_items(&v);
-                                match status {
-                                    Some(status) => this.status = Some(Ok(status)),
-                                    None => stale = true,
-                                }
-                                Ok(items)
-                            }
-                            Err(e) => {
-                                stale = true;
-                                Err(AccessFailure::Command(e))
-                            }
-                        });
-                    }
-                    AgentsAction::EnableMcp | AgentsAction::DisableMcp => {
-                        this.mcp = Some(match result.map(|v| parse_mcp(&v)) {
-                            Ok(Some(outcome)) => {
-                                match &mut this.status {
-                                    Some(Ok(s)) => s.mcp_enabled = outcome.enabled,
-                                    _ => stale = true,
-                                }
-                                Ok(outcome)
-                            }
-                            Ok(None) => {
-                                stale = true;
-                                Err(AccessFailure::Unexpected)
-                            }
-                            Err(e) => {
-                                stale = true;
-                                Err(AccessFailure::Command(e))
-                            }
-                        });
-                    }
-                }
-                if stale {
-                    this.reload(cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// The CLI path the status reported, else the one the app runs.
     fn cli_path(&self, cx: &App) -> String {
         match &self.status {
             Some(Ok(s)) if !s.cli.is_empty() => s.cli.clone(),
@@ -663,520 +1278,2202 @@ impl AgentsView {
         }
     }
 
-    fn installed_items(&self, s: &AgentsStatus, cx: &App) -> gpui::Div {
-        let locale = i18n::locale(cx);
-        let installed_tools = if s.agents.is_empty() {
-            i18n::t_in(locale, Key::AiToolsNoneFound).to_owned()
+    fn spawn_status_fetch(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let tools_rev = self.tools_revision;
+        let task = self
+            .state
+            .read(cx)
+            .run_cli(agents_status_args(), ChildKind::Command, cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.status_generation != generation {
+                    return;
+                }
+                this.status = Some(match result {
+                    Ok(v) => match parse_status(&v) {
+                        Some(mut status) => {
+                            if this.tools_saving
+                                || this.pending_tools_save.is_some()
+                                || this.tools_revision != tools_rev
+                            {
+                                status.mcp.tools = this
+                                    .tools_report
+                                    .as_ref()
+                                    .or(this.tools_last_saved.as_ref())
+                                    .map(McpToolsReport::to_summary)
+                                    .or(status.mcp.tools);
+                            }
+                            Ok(status)
+                        }
+                        None => Err(AccessFailure::Unexpected),
+                    },
+                    Err(e) => Err(AccessFailure::Command(e)),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_skill(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let action = if enable {
+            AgentsAction::Install
         } else {
-            s.agents
-                .iter()
-                .map(|agent| agent.display_name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            AgentsAction::Uninstall
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when(!self.link_unsupported(), |el| {
-                el.child(installed_item(
-                    0,
-                    i18n::t_in(locale, Key::FeedbackSettingsTerminal),
-                    &s.link_state,
-                    &s.link_path,
-                    cx,
-                ))
-            })
-            .children(s.skills.iter().enumerate().map(|(i, skill)| {
-                installed_item(
-                    i + 1,
-                    &skill_label_in(locale, &skill.target),
-                    &skill.state,
-                    &skill.path,
-                    cx,
-                )
-            }))
-            .child(kit::fact_row(
-                "agents-detected",
-                i18n::t_in(locale, Key::AiToolsDetected),
-                installed_tools,
-                cx,
-            ))
+        self.run_action(action, cx);
     }
 
-    fn foreign_item(&self, item: &str) -> bool {
-        let Some(Ok(status)) = &self.status else {
-            return false;
+    fn toggle_mcp(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let action = if enable {
+            AgentsAction::EnableMcp
+        } else {
+            AgentsAction::DisableMcp
         };
-        match item {
-            "link" => status.link_state == "other",
-            skill => skill.strip_prefix("skill:").is_some_and(|target| {
-                status
-                    .skills
-                    .iter()
-                    .any(|skill| skill.target == target && skill.state == "foreign")
-            }),
-        }
+        self.run_action(action, cx);
     }
 
-    /// The last install or uninstall, one line per item.
-    pub fn item_lines_in(&self, locale: Locale) -> Vec<Line> {
-        match &self.items {
-            None => Vec::new(),
-            Some(Err(e)) => vec![(true, e.text_in(locale, Key::FeedbackSettingsAgentAccess))],
-            Some(Ok(items)) => items
-                .iter()
-                .filter(|item| {
-                    item.skipped.as_deref() != Some("unsupported")
-                        && !(item.error_code.as_deref() == Some("already_exists")
-                            && self.foreign_item(&item.item))
-                })
-                .map(|item| {
-                    let label = item_label_in(locale, &item.item);
-                    if let Some(cause) = &item.error {
-                        // An older CLI may return an unclassified system error.
-                        // Report the failed item without echoing that detail.
-                        let detail = item.error_code.as_deref().map_or_else(String::new, |code| {
-                            crate::jobs::answer_in(locale, code, cause)
-                        });
-                        return (
-                            true,
-                            failure_text(
-                                &i18n::fmt_in(
-                                    locale,
-                                    Key::FeedbackSettingsChangeTool,
-                                    &[("item", &label)],
-                                ),
-                                &detail,
-                                "",
-                            ),
-                        );
-                    }
-                    let message = if item.skipped.is_some() {
-                        i18n::fmt_in(locale, Key::AiToolsItemUnavailable, &[("item", &label)])
-                    } else {
-                        i18n::fmt_in(
-                            locale,
-                            Key::AiToolsItemDone,
-                            &[("item", &label), ("path", &item.path)],
-                        )
-                    };
-                    (false, message)
-                })
-                .collect(),
-        }
+    fn toggle_agent_registration(&mut self, agent: String, register: bool, cx: &mut Context<Self>) {
+        let action = if register {
+            AgentsAction::RegisterAgent(agent)
+        } else {
+            AgentsAction::UnregisterAgent(agent)
+        };
+        self.run_action(action, cx);
     }
 
-    /// The `mcp enable|disable` run here, one line per agent; before one
-    /// runs, the saved result of the last one (from `agents status`).
-    pub fn mcp_lines_in(&self, locale: Locale) -> Vec<Line> {
-        match &self.mcp {
-            None => self.last_registration_lines_in(locale),
-            Some(Err(e)) => vec![(true, e.text_in(locale, Key::FeedbackSettingsMcpAccess))],
-            Some(Ok(outcome)) if outcome.agents.is_empty() => {
-                let key = if outcome.enabled {
-                    Key::AiToolsMcpEmpty
-                } else {
-                    Key::AiToolsMcpOff
-                };
-                vec![(false, i18n::t_in(locale, key).to_owned())]
+    fn run_action(&mut self, action: AgentsAction, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        if action.is_skill_action() {
+            self.skill_notice = None;
+        } else {
+            self.mcp_notice = None;
+        }
+        self.copied = None;
+        self.running = Some(action.clone());
+        self.status_generation += 1;
+        let expected_gen = self.status_generation;
+        cx.notify();
+
+        let state = self.state.clone();
+        let task = self
+            .state
+            .read(cx)
+            .run_cli(action.cli_args(), ChildKind::Command, cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if result.is_ok() {
+                cx.update(|cx| reload_config(&state, cx)).await;
             }
-            Some(Ok(outcome)) => outcome
-                .agents
-                .iter()
-                .map(|a| {
-                    let name = tool_name(&a.name);
-                    let words = |key| i18n::fmt_in(locale, key, &[("tool", name.as_ref())]);
-                    match &a.error {
-                        None => {
-                            let key = if outcome.enabled {
-                                Key::AiToolsRegistered
+            let _ = this.update(cx, |this, cx| {
+                this.running = None;
+                let mut need_refresh = false;
+                match action.clone() {
+                    AgentsAction::Install | AgentsAction::Uninstall => match result {
+                        Ok(v) => {
+                            let (items, status) = parse_items(&v);
+                            if let Some(s) = status {
+                                this.status = Some(Ok(s));
                             } else {
-                                Key::AiToolsUnregistered
-                            };
-                            (false, words(key))
+                                need_refresh = true;
+                            }
+                            let current_status = this.status.as_ref().and_then(|r| r.as_ref().ok());
+                            let failed = items.into_iter().find(|item| {
+                                !item.ok
+                                    && item.skipped.as_deref() != Some(SKIPPED_UNSUPPORTED)
+                                    && !(item.error_code.as_deref() == Some(ERR_ALREADY_EXISTS)
+                                        && current_status
+                                            .is_some_and(|s| foreign_item(s, &item.item)))
+                            });
+                            this.skill_notice = failed.map(|item| SkillNotice::ItemFailed {
+                                item: item.item,
+                                cause: item.error.unwrap_or_default(),
+                                error_code: item.error_code,
+                            });
                         }
-                        Some(cause) => {
-                            let key = if outcome.enabled {
-                                Key::FeedbackSettingsRegister
-                            } else {
-                                Key::FeedbackSettingsUnregister
-                            };
-                            registration_failure(locale, &words(key), cause)
+                        Err(e) => {
+                            this.skill_notice =
+                                Some(SkillNotice::ChangeFailed(AccessFailure::Command(e)));
+                            need_refresh = true;
+                        }
+                    },
+                    AgentsAction::EnableMcp | AgentsAction::DisableMcp => {
+                        let enabling = matches!(action, AgentsAction::EnableMcp);
+                        match result {
+                            Ok(v) => {
+                                let last = parse_mcp_toggle_last(&v, enabling);
+                                if let Some(Ok(status)) = this.status.as_mut() {
+                                    status.mcp.enabled = v["enabled"].as_bool().unwrap_or(enabling);
+                                    if last.is_some() {
+                                        status.mcp.last = last;
+                                    }
+                                    if status.mcp.tools.is_none() {
+                                        need_refresh = true;
+                                    }
+                                } else {
+                                    need_refresh = true;
+                                }
+                            }
+                            Err(e) => {
+                                this.mcp_notice =
+                                    Some(McpNotice::Toggle(AccessFailure::Command(e)));
+                                need_refresh = true;
+                            }
                         }
                     }
-                })
-                .collect(),
-        }
+                    AgentsAction::RegisterAgent(agent_id) => match result {
+                        Ok(v) => {
+                            if let Some((agent, action_str, ok, at)) =
+                                parse_single_agent_registration(&v)
+                            {
+                                if let Some(Ok(status)) = this.status.as_mut() {
+                                    status.mcp.last = Some(merge_registration_update(
+                                        status.mcp.last.as_ref(),
+                                        &agent,
+                                        &action_str,
+                                        ok,
+                                        None,
+                                        at,
+                                    ));
+                                } else {
+                                    need_refresh = true;
+                                }
+                            } else {
+                                need_refresh = true;
+                            }
+                        }
+                        Err(e) => {
+                            if e.code == ERR_AGENT_COMMAND_FAILED
+                                && let Some(Ok(status)) = this.status.as_mut()
+                            {
+                                let now: DateTime<FixedOffset> = Utc::now().into();
+                                status.mcp.last = Some(merge_registration_update(
+                                    status.mcp.last.as_ref(),
+                                    &agent_id,
+                                    ACTION_REGISTER,
+                                    false,
+                                    e.timed_out().then(|| TIMED_OUT_NEEDLE.to_owned()),
+                                    now,
+                                ));
+                            }
+                            this.mcp_notice = Some(McpNotice::Register {
+                                agent: agent_id,
+                                error: e,
+                            });
+                            need_refresh = true;
+                        }
+                    },
+                    AgentsAction::UnregisterAgent(agent_id) => match result {
+                        Ok(v) => {
+                            if let Some((agent, action_str, ok, at)) =
+                                parse_single_agent_registration(&v)
+                            {
+                                if let Some(Ok(status)) = this.status.as_mut() {
+                                    status.mcp.last = Some(merge_registration_update(
+                                        status.mcp.last.as_ref(),
+                                        &agent,
+                                        &action_str,
+                                        ok,
+                                        None,
+                                        at,
+                                    ));
+                                } else {
+                                    need_refresh = true;
+                                }
+                            } else {
+                                need_refresh = true;
+                            }
+                        }
+                        Err(e) => {
+                            if e.code == ERR_AGENT_COMMAND_FAILED
+                                && let Some(Ok(status)) = this.status.as_mut()
+                            {
+                                let now: DateTime<FixedOffset> = Utc::now().into();
+                                status.mcp.last = Some(merge_registration_update(
+                                    status.mcp.last.as_ref(),
+                                    &agent_id,
+                                    ACTION_UNREGISTER,
+                                    false,
+                                    e.timed_out().then(|| TIMED_OUT_NEEDLE.to_owned()),
+                                    now,
+                                ));
+                            }
+                            this.mcp_notice = Some(McpNotice::Unregister {
+                                agent: agent_id,
+                                error: e,
+                            });
+                            need_refresh = true;
+                        }
+                    },
+                }
+                if need_refresh && this.status_generation == expected_gen {
+                    this.spawn_status_fetch(expected_gen, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn last_registration_lines_in(&self, locale: Locale) -> Vec<Line> {
-        let Some(Ok(AgentsStatus {
-            last_registration: Some(last),
-            ..
-        })) = &self.status
-        else {
-            return Vec::new();
-        };
-        let record_head = match last.action.as_str() {
-            "enable" => i18n::t_in(locale, Key::FeedbackSettingsLastOn),
-            "disable" => i18n::t_in(locale, Key::FeedbackSettingsLastOff),
-            _ => i18n::t_in(locale, Key::FeedbackSettingsLast),
-        };
-        if last.agents.is_empty() {
-            return vec![(
-                false,
-                i18n::fmt_in(locale, Key::AiToolsLastEmpty, &[("action", record_head)]),
-            )];
+    fn open_tools_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.subview = AiToolsSubview::ChooseTools;
+        self.copied = None;
+        self.tools_load_error = None;
+        self.tools_save_error = None;
+        self.clear_tools_search_on_open = true;
+        self.ensure_tools_search(window, cx);
+        self.tools_back_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .focus(window, cx);
+        self.load_tools_picker(cx);
+        cx.notify();
+    }
+
+    fn close_tools_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.subview == AiToolsSubview::Main {
+            return;
         }
-        last.agents
-            .iter()
-            .map(|a| {
-                let name = tool_name(&a.name);
-                let row_head = if a.action.is_some() {
-                    i18n::t_in(locale, Key::FeedbackSettingsLast)
-                } else {
-                    record_head
-                };
-                let words = |key| {
-                    i18n::fmt_in(
-                        locale,
-                        key,
-                        &[("action", row_head), ("tool", name.as_ref())],
-                    )
-                };
-                match &a.error {
-                    None => {
-                        let key = match a.action.as_deref().unwrap_or(&last.action) {
-                            "enable" | "register" => Key::AiToolsLastRegistered,
-                            "disable" | "unregister" => Key::AiToolsLastUnregistered,
-                            _ => Key::AiToolsLastUpdated,
-                        };
-                        (false, words(key))
+        self.subview = AiToolsSubview::Main;
+        self.tools_load_generation += 1;
+        self.tools_loading = false;
+        self.tools_load_error = None;
+        self.clear_tools_search_on_open = false;
+        if let Some(input) = &self.tools_search {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if let Some(focus) = &self.choose_tools_focus {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_tools_picker(&mut self, cx: &mut Context<Self>) {
+        self.tools_load_generation += 1;
+        let generation = self.tools_load_generation;
+        self.tools_loading = self.tools_report.is_none();
+        self.tools_load_error = None;
+        let task = self
+            .state
+            .read(cx)
+            .run_cli(mcp_tools_show_args(), ChildKind::Command, cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let parsed = match result {
+                Ok(v) => parse_tools_report(&v).ok_or(AccessFailure::Unexpected),
+                Err(e) => Err(AccessFailure::Command(e)),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.tools_load_generation != generation
+                    || this.subview != AiToolsSubview::ChooseTools
+                {
+                    return;
+                }
+                this.tools_loading = false;
+                if this.tools_saving || this.pending_tools_save.is_some() {
+                    cx.notify();
+                    return;
+                }
+                match parsed {
+                    Ok(report) => {
+                        if !this.expanded_initialized {
+                            if let Some(first) = report.groups.first() {
+                                this.expanded_groups.insert(first.name.clone());
+                            }
+                            this.expanded_initialized = true;
+                        }
+                        let summary = report.to_summary();
+                        this.tools_last_saved = Some(report.clone());
+                        this.tools_report = Some(report);
+                        this.tools_load_error = None;
+                        if let Some(Ok(status)) = this.status.as_mut() {
+                            status.mcp.tools = Some(summary);
+                        }
                     }
-                    Some(cause) => {
-                        registration_failure(locale, &words(Key::FeedbackSettingsToolFailed), cause)
+                    Err(err) => {
+                        this.tools_load_error = Some(err);
                     }
                 }
-            })
-            .collect()
+                cx.notify();
+            });
+        })
+        .detach();
     }
-}
 
-/// `lines` as one named node each, identified as (`prefix`, index): an
-/// error is a Failed status line (announced as an alert); the others are
-/// status lines of kind `ok`, or labels read in place when `ok` is `None`.
-fn lines_el(prefix: &'static str, lines: Vec<Line>, ok: Option<StatusKind>, cx: &App) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .children(
-            lines
-                .into_iter()
-                .enumerate()
-                .map(|(i, (error, t))| match (error, ok) {
-                    (true, _) => kit::status_line((prefix, i), StatusKind::Failed, t, cx),
-                    (false, Some(kind)) => kit::status_line((prefix, i), kind, t, cx),
-                    (false, None) => muted((prefix, i), t, cx),
-                }),
+    fn ensure_tools_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let locale = i18n::locale(cx);
+        let placeholder = i18n::t_in(locale, Key::SettingsAiToolsChooseSearchPlaceholder);
+        if let Some(input) = &self.tools_search {
+            let need_clear = std::mem::take(&mut self.clear_tools_search_on_open);
+            let need_placeholder = self.tools_search_locale != Some(locale);
+            if need_clear || need_placeholder {
+                input.update(cx, |input, cx| {
+                    if need_placeholder {
+                        input.set_placeholder(placeholder, window, cx);
+                    }
+                    if need_clear {
+                        input.set_value("", window, cx);
+                    }
+                });
+                self.tools_search_locale = Some(locale);
+            }
+            return input.clone();
+        }
+        self.clear_tools_search_on_open = false;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        self._tools_search_sub = Some(cx.observe(&input, |_, _, cx| cx.notify()));
+        self.tools_search_locale = Some(locale);
+        self.tools_search = Some(input.clone());
+        input
+    }
+
+    fn apply_tools_edit(&mut self, edit: impl FnOnce(&mut McpToolsReport), cx: &mut Context<Self>) {
+        let Some(report) = self.tools_report.as_mut() else {
+            return;
+        };
+        edit(report);
+        report.defaulted_from_upgrade = false;
+        report.unknown_tools.clear();
+        let spec = ToolsSaveSpec::from_report(report);
+        let summary = report.to_summary();
+        if let Some(Ok(status)) = self.status.as_mut() {
+            status.mcp.tools = Some(summary);
+        }
+        self.tools_revision += 1;
+        let rev = self.tools_revision;
+        self.tools_save_error = None;
+        self.pending_tools_save = Some((rev, spec));
+        cx.notify();
+        if !self.tools_saving {
+            self.drain_tools_save(cx);
+        }
+    }
+
+    fn select_tools_preset(&mut self, preset: McpToolsPreset, cx: &mut Context<Self>) {
+        if preset == McpToolsPreset::Custom {
+            return;
+        }
+        self.apply_tools_edit(|report| report.apply_preset(preset), cx);
+    }
+
+    fn toggle_tool(&mut self, tool_name: String, enabled: bool, cx: &mut Context<Self>) {
+        self.apply_tools_edit(|report| report.set_tool_enabled(&tool_name, enabled), cx);
+    }
+
+    fn toggle_group_tools(&mut self, group_name: String, enabled: bool, cx: &mut Context<Self>) {
+        self.apply_tools_edit(|report| report.set_group_enabled(&group_name, enabled), cx);
+    }
+
+    fn drain_tools_save(&mut self, cx: &mut Context<Self>) {
+        let Some((rev, spec)) = self.pending_tools_save.take() else {
+            self.tools_saving = false;
+            return;
+        };
+        self.tools_saving = true;
+        let state = self.state.clone();
+        let task = self.state.read(cx).run_cli_with_stdin(
+            mcp_tools_set_args(),
+            ChildKind::Command,
+            spec.encode_stdin(),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            enum SaveOutcome {
+                Saved(McpToolsReport),
+                DecodeFailed,
+                Failed(CliError),
+            }
+
+            let result = task.await;
+            if result.is_ok() {
+                cx.update(|cx| reload_config(&state, cx)).await;
+            }
+            let outcome = match result {
+                Ok(v) => match parse_tools_report(&v) {
+                    Some(saved) => SaveOutcome::Saved(saved),
+                    None => SaveOutcome::DecodeFailed,
+                },
+                Err(e) => SaveOutcome::Failed(e),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                SaveOutcome::Saved(saved) => {
+                    let summary = saved.to_summary();
+                    this.tools_last_saved = Some(saved.clone());
+                    if this.pending_tools_save.is_some() {
+                        this.drain_tools_save(cx);
+                        return;
+                    }
+                    this.tools_saving = false;
+                    if this.tools_revision == rev {
+                        this.tools_report = Some(saved);
+                    }
+                    if let Some(Ok(status)) = this.status.as_mut() {
+                        status.mcp.tools = Some(summary);
+                    }
+                    this.tools_save_error = None;
+                    cx.notify();
+                }
+                SaveOutcome::DecodeFailed => {
+                    if this.pending_tools_save.is_some() {
+                        this.drain_tools_save(cx);
+                        return;
+                    }
+                    this.tools_saving = false;
+                    this.tools_save_error = Some(AccessFailure::Unexpected);
+                    if this.subview == AiToolsSubview::ChooseTools {
+                        this.load_tools_picker(cx);
+                    }
+                    cx.notify();
+                }
+                SaveOutcome::Failed(err) => {
+                    this.pending_tools_save = None;
+                    this.tools_saving = false;
+                    this.tools_save_error = Some(AccessFailure::Command(err));
+                    if let Some(saved) = this.tools_last_saved.clone() {
+                        let summary = saved.to_summary();
+                        this.tools_report = Some(saved);
+                        if let Some(Ok(status)) = this.status.as_mut() {
+                            status.mcp.tools = Some(summary);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_group_expanded(&mut self, group_name: String, cx: &mut Context<Self>) {
+        if !self.expanded_groups.insert(group_name.clone()) {
+            self.expanded_groups.remove(&group_name);
+        }
+        cx.notify();
+    }
+
+    fn item_display_label(
+        &self,
+        locale: Locale,
+        status: Option<&AgentsStatus>,
+        item: &str,
+    ) -> String {
+        if item == ITEM_LINK {
+            return i18n::t_in(locale, Key::SettingsAiToolsItemTerminalCommand).to_owned();
+        }
+        if item == ITEM_SKILL_SETTING {
+            return i18n::t_in(locale, Key::SettingsAiToolsItemSkillSetting).to_owned();
+        }
+        if let Some(target) = item.strip_prefix(SKILL_ITEM_PREFIX) {
+            if target == TARGET_AGENTS {
+                return i18n::t_in(locale, Key::SettingsAiToolsDetailsSharedFolder).to_owned();
+            }
+            let display = status
+                .map(|s| agent_display_name(s, target))
+                .unwrap_or_else(|| tool_name(target));
+            return i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsItemAgentSkill,
+                &[("agent", display.as_ref())],
+            );
+        }
+        item.to_owned()
+    }
+
+    fn skill_status_line(
+        &self,
+        locale: Locale,
+        status: &AgentsStatus,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        if matches!(self.running, Some(AgentsAction::Install)) {
+            return kit::status_line_role(
+                "agents-skill-status",
+                StatusKind::Pending,
+                Role::Status,
+                i18n::t_in(locale, Key::SettingsAiToolsSkillInstalling),
+                cx,
+            );
+        }
+        if matches!(self.running, Some(AgentsAction::Uninstall)) {
+            return kit::status_line_role(
+                "agents-skill-status",
+                StatusKind::Pending,
+                Role::Status,
+                i18n::t_in(locale, Key::SettingsAiToolsSkillRemoving),
+                cx,
+            );
+        }
+        if skill_switch_on(status) {
+            if skill_needs_update(status) {
+                return kit::status_line_role(
+                    "agents-skill-status",
+                    StatusKind::Attention,
+                    Role::Status,
+                    i18n::t_in(locale, Key::SettingsAiToolsSkillNeedsUpdate),
+                    cx,
+                );
+            }
+            let ready_agents = skill_ready_agent_names(status);
+            if !ready_agents.is_empty() {
+                let count_str = integer_in(locale, ready_agents.len());
+                let joined = ready_agents.join(", ");
+                let text = i18n::fmt_plural_in(
+                    locale,
+                    PluralKey::SettingsAiToolsSkillReady,
+                    ready_agents.len() as u64,
+                    &[("n", &count_str), ("agents", &joined)],
+                );
+                return kit::status_line_role(
+                    "agents-skill-status",
+                    StatusKind::Done,
+                    Role::Status,
+                    text,
+                    cx,
+                );
+            }
+            if any_skill_installed(status) {
+                return kit::status_line_role(
+                    "agents-skill-status",
+                    StatusKind::Done,
+                    Role::Status,
+                    i18n::t_in(locale, Key::SettingsAiToolsSkillReadyNoAgents),
+                    cx,
+                );
+            }
+        }
+        if status.link_state == LINK_OURS {
+            return kit::status_line_role(
+                "agents-skill-status",
+                StatusKind::Info,
+                Role::Status,
+                i18n::t_in(locale, Key::SettingsAiToolsSkillCommandOnly),
+                cx,
+            );
+        }
+        let off_key = if status.link_state == LINK_UNSUPPORTED {
+            Key::SettingsAiToolsSkillOffNoLink
+        } else {
+            Key::SettingsAiToolsSkillOff
+        };
+        kit::status_line_role(
+            "agents-skill-status",
+            StatusKind::Info,
+            Role::Status,
+            i18n::t_in(locale, off_key),
+            cx,
         )
+    }
+
+    fn skill_conflict_lines(
+        &self,
+        locale: Locale,
+        status: &AgentsStatus,
+        cx: &App,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        let mut lines = Vec::new();
+        let show_gemini = show_legacy_gemini(status);
+        for (ix, target) in status.skills.iter().enumerate() {
+            if target.state != SKILL_FOREIGN {
+                continue;
+            }
+            if target.target == AGENT_GEMINI && !show_gemini {
+                continue;
+            }
+            let text = if target.target == TARGET_AGENTS {
+                i18n::t_in(locale, Key::SettingsAiToolsSkillConflictShared).to_owned()
+            } else {
+                let name = agent_display_name(status, &target.target);
+                i18n::fmt_in(
+                    locale,
+                    Key::SettingsAiToolsSkillConflictAgent,
+                    &[("agent", name.as_ref())],
+                )
+            };
+            lines.push(kit::status_line_role(
+                ("agents-skill-conflict", ix),
+                StatusKind::Attention,
+                Role::Note,
+                text,
+                cx,
+            ));
+        }
+        if status.link_state == LINK_OTHER {
+            lines.push(kit::status_line_role(
+                "agents-link-conflict",
+                StatusKind::Attention,
+                Role::Note,
+                i18n::t_in(locale, Key::SettingsAiToolsLinkConflict),
+                cx,
+            ));
+        }
+        lines
+    }
+
+    fn skill_target_badge(
+        &self,
+        locale: Locale,
+        target: &SkillTarget,
+        detected: bool,
+    ) -> (BadgeTone, &'static str) {
+        match target.state.as_str() {
+            SKILL_CURRENT => match target.layout.as_deref() {
+                Some(LAYOUT_LINK) if target.target != TARGET_AGENTS => (
+                    BadgeTone::Strong,
+                    i18n::t_in(locale, Key::SettingsAiToolsBadgeLink),
+                ),
+                Some(LAYOUT_COPY) if target.target != TARGET_AGENTS => (
+                    BadgeTone::Strong,
+                    i18n::t_in(locale, Key::SettingsAiToolsBadgeSkillCopy),
+                ),
+                _ => (
+                    BadgeTone::Strong,
+                    i18n::t_in(locale, Key::SettingsAiToolsBadgeInstalled),
+                ),
+            },
+            SKILL_OUTDATED => (
+                BadgeTone::Attention,
+                i18n::t_in(locale, Key::SettingsAiToolsBadgeOutOfDate),
+            ),
+            SKILL_FOREIGN => (
+                BadgeTone::Attention,
+                i18n::t_in(locale, Key::SettingsAiToolsBadgeNameInUse),
+            ),
+            _ => {
+                if target.target != TARGET_AGENTS && !detected {
+                    (
+                        BadgeTone::Quiet,
+                        i18n::t_in(locale, Key::SettingsAiToolsBadgeNotFound),
+                    )
+                } else {
+                    (
+                        BadgeTone::Neutral,
+                        i18n::t_in(locale, Key::SettingsAiToolsBadgeNotInstalled),
+                    )
+                }
+            }
+        }
+    }
+
+    fn canonical_reader_badge(
+        &self,
+        locale: Locale,
+        canonical_state: Option<&str>,
+    ) -> (BadgeTone, &'static str) {
+        match canonical_state {
+            Some(SKILL_CURRENT) => (
+                BadgeTone::Strong,
+                i18n::t_in(locale, Key::SettingsAiToolsBadgeReadsDirectly),
+            ),
+            Some(SKILL_OUTDATED) => (
+                BadgeTone::Attention,
+                i18n::t_in(locale, Key::SettingsAiToolsBadgeOutOfDate),
+            ),
+            Some(SKILL_FOREIGN) => (
+                BadgeTone::Attention,
+                i18n::t_in(locale, Key::SettingsAiToolsBadgeNameInUse),
+            ),
+            _ => (
+                BadgeTone::Neutral,
+                i18n::t_in(locale, Key::SettingsAiToolsBadgeNotInstalled),
+            ),
+        }
+    }
+
+    fn render_skill_details(
+        &self,
+        locale: Locale,
+        status: &AgentsStatus,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut details = kit::stack()
+            .id("agents-details-body")
+            .items_stretch()
+            .w_full()
+            .min_w_0()
+            .gap(kit::SPACE_2)
+            .pt(kit::SPACE_2)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(kit::CONTROL_GAP)
+                    .child(muted(
+                        "agents-details-intro",
+                        i18n::t_in(locale, Key::SettingsAiToolsDetailsIntro),
+                        cx,
+                    ))
+                    .when(skill_needs_update(status), |row| {
+                        let busy = self.running.is_some();
+                        let update_btn = Button::new("agents-update-skill")
+                            .debug_selector(|| "agents-update-skill".into())
+                            .label(i18n::t_in(locale, Key::SettingsAiToolsDetailsUpdate))
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_action(AgentsAction::Install, cx);
+                            }));
+                        let update_btn = kit::disable_with_reason(
+                            update_btn,
+                            busy,
+                            i18n::t_in(locale, Key::SettingsAiToolsSkillInstalling),
+                            cx,
+                        );
+                        row.child(kit::focus_target(update_btn))
+                    }),
+            );
+
+        let mut list = kit::stack()
+            .items_stretch()
+            .w_full()
+            .min_w_0()
+            .gap(kit::SPACE_1);
+        let mut row_ix = 0usize;
+
+        if let Some(shared) = status.skills.iter().find(|s| s.target == TARGET_AGENTS) {
+            let title = i18n::t_in(locale, Key::SettingsAiToolsDetailsSharedFolder);
+            let (tone, badge_label) = self.skill_target_badge(locale, shared, true);
+            let spoken = i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsRowSpoken,
+                &[("name", title), ("status", badge_label)],
+            );
+            let mut row = settings_card_row(row_ix != 0, cx)
+                .id(("agents-installed-state", row_ix))
+                .spoken(Role::Group, spoken)
+                .gap(kit::SPACE_1)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(kit::CONTROL_GAP)
+                        .child(text_line(
+                            ("agents-installed-name", row_ix),
+                            Role::Label,
+                            title,
+                        ))
+                        .child(kit::badge(tone, badge_label, cx)),
+                );
+            if !shared.path.is_empty() {
+                row = row.child(
+                    div()
+                        .id(("agents-installed-path", row_ix))
+                        .spoken(Role::Label, shared.path.clone())
+                        .text_role(TextRole::Mono)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(gpui::base::SelectableText::new(
+                            ("agents-installed-path-text", row_ix),
+                            shared.path.clone(),
+                        )),
+                );
+            }
+            list = list.child(row);
+            row_ix += 1;
+        }
+
+        for (agent_id, detected, kind) in collect_details_agents(status) {
+            let title = agent_display_name(status, agent_id).into_owned();
+            let (tone, badge_label, path) = match kind {
+                DetailsRowKind::OwnSkill(skill) => {
+                    let (tone, badge_label) = self.skill_target_badge(locale, skill, detected);
+                    (tone, badge_label, skill.path.as_str())
+                }
+                DetailsRowKind::CanonicalReader { canonical_state } => {
+                    let (tone, badge_label) = self.canonical_reader_badge(locale, canonical_state);
+                    (tone, badge_label, "")
+                }
+            };
+            let spoken = i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsRowSpoken,
+                &[("name", &title), ("status", badge_label)],
+            );
+            let mut row = settings_card_row(row_ix != 0, cx)
+                .id(("agents-installed-state", row_ix))
+                .spoken(Role::Group, spoken)
+                .gap(kit::SPACE_1)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(kit::CONTROL_GAP)
+                        .child(text_line(
+                            ("agents-installed-name", row_ix),
+                            Role::Label,
+                            title,
+                        ))
+                        .child(kit::badge(tone, badge_label, cx)),
+                );
+            if !path.is_empty() {
+                row = row.child(
+                    div()
+                        .id(("agents-installed-path", row_ix))
+                        .spoken(Role::Label, path.to_owned())
+                        .text_role(TextRole::Mono)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(gpui::base::SelectableText::new(
+                            ("agents-installed-path-text", row_ix),
+                            path.to_owned(),
+                        )),
+                );
+            }
+            list = list.child(row);
+            row_ix += 1;
+        }
+
+        if status.link_state != LINK_UNSUPPORTED && !status.link_path.is_empty() {
+            let title = i18n::t_in(locale, Key::SettingsAiToolsItemTerminalCommand);
+            let (tone, state_label) = match status.link_state.as_str() {
+                LINK_OURS => (
+                    BadgeTone::Strong,
+                    i18n::t_in(locale, Key::SettingsAiToolsBadgeInstalled),
+                ),
+                LINK_OTHER => (
+                    BadgeTone::Attention,
+                    i18n::t_in(locale, Key::SettingsAiToolsBadgeNameInUse),
+                ),
+                _ => (
+                    BadgeTone::Neutral,
+                    i18n::t_in(locale, Key::SettingsAiToolsBadgeNotInstalled),
+                ),
+            };
+            let spoken = i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsRowSpoken,
+                &[("name", title), ("status", state_label)],
+            );
+            list = list.child(
+                settings_card_row(row_ix != 0, cx)
+                    .id(("agents-installed-state", row_ix))
+                    .spoken(Role::Group, spoken)
+                    .gap(kit::SPACE_1)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(kit::CONTROL_GAP)
+                            .child(text_line(
+                                ("agents-installed-name", row_ix),
+                                Role::Label,
+                                title,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(kit::CONTROL_GAP)
+                                    .child(kit::badge(
+                                        BadgeTone::Quiet,
+                                        i18n::t_in(locale, Key::SettingsAiToolsBadgeLink),
+                                        cx,
+                                    ))
+                                    .child(kit::badge(tone, state_label, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("agents-installed-path", row_ix))
+                            .spoken(Role::Label, status.link_path.clone())
+                            .text_role(TextRole::Mono)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(gpui::base::SelectableText::new(
+                                ("agents-installed-path-text", row_ix),
+                                status.link_path.clone(),
+                            )),
+                    ),
+            );
+        }
+
+        details = details.child(settings_card(cx).w_full().min_w_0().child(list));
+        details
+    }
+
+    fn format_tools_summary(&self, locale: Locale, summary: &McpToolsSummary) -> String {
+        let preset_name = i18n::t_in(locale, summary.preset.label_key());
+        let enabled = integer_in(locale, summary.enabled_count);
+        let total = integer_in(locale, summary.total_count);
+        let tokens = token_count_in(locale, summary.tokens);
+        i18n::fmt_in(
+            locale,
+            Key::SettingsAiToolsChooseSummary,
+            &[
+                ("preset", preset_name),
+                ("enabled", &enabled),
+                ("total", &total),
+                ("tokens", &tokens),
+            ],
+        )
+    }
+
+    fn render_skill_section(
+        &mut self,
+        locale: Locale,
+        status: Option<&AgentsStatus>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let busy = self.running.is_some();
+        let enabled = status.is_some_and(skill_switch_on);
+        let switch = Switch::new("agents-skill-switch")
+            .checked(enabled)
+            .disabled(status.is_none() || busy)
+            .on_change(cx.listener(|this, on, _, cx| {
+                this.toggle_skill(*on, cx);
+            }));
+
+        let mut switch_row = switch_setting(
+            "agents-skill-label",
+            "agents-skill-state",
+            i18n::t_in(locale, Key::SettingsAiToolsSkillUse),
+            (
+                "agents-skill-note",
+                i18n::t_in(locale, Key::SettingsAiToolsSkillSubtitle),
+            ),
+            enabled,
+            switch,
+            cx,
+        )
+        .debug_selector(|| "agents-actions".into());
+
+        if let Some(status) = status {
+            switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
+            for conflict in self.skill_conflict_lines(locale, status, cx) {
+                switch_row = switch_row.child(conflict);
+            }
+        }
+
+        if let Some(notice) = &self.skill_notice {
+            let msg = match notice {
+                SkillNotice::ChangeFailed(err) => {
+                    err.text_in(locale, Key::SettingsAiToolsSkillChangeFailed)
+                }
+                SkillNotice::ItemFailed {
+                    item,
+                    cause,
+                    error_code,
+                } => {
+                    let label = self.item_display_label(locale, status, item);
+                    let headline = i18n::fmt_in(
+                        locale,
+                        Key::SettingsAiToolsSkillItemFailed,
+                        &[("item", &label)],
+                    );
+                    let detail = error_code.as_deref().map_or_else(String::new, |code| {
+                        crate::jobs::answer_in(locale, code, cause)
+                    });
+                    failure_text(&headline, &detail, "")
+                }
+            };
+            switch_row = switch_row.child(kit::status_line_role(
+                "agents-skill-error",
+                StatusKind::Failed,
+                Role::Alert,
+                msg,
+                cx,
+            ));
+        }
+
+        let details_label = if self.skill_details_open {
+            i18n::t_in(locale, Key::SettingsAiToolsHideDetails)
+        } else {
+            i18n::t_in(locale, Key::SettingsAiToolsDetails)
+        };
+
+        let mut card = settings_card(cx)
+            .w_full()
+            .min_w_0()
+            .child(settings_card_row(false, cx).child(switch_row));
+
+        if let Some(status) = status {
+            let details_row = settings_card_row(true, cx)
+                .child(kit::focus_target(kit::disclosure(
+                    "agents-skill-details",
+                    details_label,
+                    self.skill_details_open,
+                    cx,
+                    |this, _, cx| {
+                        this.skill_details_open = !this.skill_details_open;
+                        cx.notify();
+                    },
+                )))
+                .when(self.skill_details_open, |row| {
+                    row.child(self.render_skill_details(locale, status, cx))
+                });
+            card = card.child(details_row);
+        }
+
+        kit::stack()
+            .items_stretch()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .gap(kit::SPACE_2)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::CONTROL_GAP)
+                    .child(heading(
+                        "agents-skill-heading",
+                        i18n::t_in(locale, Key::SettingsAiToolsSkillHeading),
+                    ))
+                    .child(kit::badge(
+                        BadgeTone::Strong,
+                        i18n::t_in(locale, Key::SettingsAiToolsRecommended),
+                        cx,
+                    )),
+            )
+            .child(card)
+    }
+
+    fn render_mcp_section(
+        &mut self,
+        locale: Locale,
+        status: Option<&AgentsStatus>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let busy = self.running.is_some();
+        let mcp_on = status.is_some_and(|s| s.mcp.enabled);
+        let subtitle_key = if self.in_setup {
+            Key::SettingsAiToolsMcpSubtitleSetup
+        } else {
+            Key::SettingsAiToolsMcpSubtitle
+        };
+
+        let mcp_switch = Switch::new("mcp-switch")
+            .checked(mcp_on)
+            .disabled(status.is_none() || busy)
+            .on_change(cx.listener(|this, on, _, cx| {
+                this.toggle_mcp(*on, cx);
+            }));
+
+        let mut switch_row = switch_setting(
+            "mcp-switch-label",
+            "mcp-switch-state",
+            i18n::t_in(locale, Key::SettingsAiToolsMcpSwitch),
+            (
+                "mcp-scope",
+                i18n::t_in(locale, Key::SettingsAiToolsMcpScope),
+            ),
+            mcp_on,
+            mcp_switch,
+            cx,
+        )
+        .debug_selector(|| "mcp-actions".into());
+
+        if let Some(status) = status
+            && !status.mcp.enabled
+        {
+            let off_key = if skill_switch_on(status) || any_skill_installed(status) {
+                Key::SettingsAiToolsMcpOffWithSkill
+            } else {
+                Key::SettingsAiToolsMcpOffNone
+            };
+            switch_row = switch_row.child(kit::status_line_role(
+                "mcp-off-note",
+                StatusKind::Info,
+                Role::Note,
+                i18n::t_in(locale, off_key),
+                cx,
+            ));
+        }
+
+        if let Some(notice) = &self.mcp_notice {
+            let msg = match notice {
+                McpNotice::Toggle(err) => err.text_in(locale, Key::SettingsAiToolsMcpChangeFailed),
+                McpNotice::Register { agent, error } => mcp_agent_error_text(
+                    locale,
+                    status,
+                    agent,
+                    error,
+                    Key::SettingsAiToolsMcpAgentRegisterFailed,
+                ),
+                McpNotice::Unregister { agent, error } => mcp_agent_error_text(
+                    locale,
+                    status,
+                    agent,
+                    error,
+                    Key::SettingsAiToolsMcpAgentUnregisterFailed,
+                ),
+            };
+            switch_row = switch_row.child(kit::status_line_role(
+                "mcp-error",
+                StatusKind::Failed,
+                Role::Alert,
+                msg,
+                cx,
+            ));
+        }
+
+        let mut card = settings_card(cx).child(settings_card_row(false, cx).child(switch_row));
+
+        if let Some(status) = status.filter(|s| s.mcp.enabled) {
+            if status
+                .mcp
+                .tools
+                .as_ref()
+                .is_some_and(|t| t.defaulted_from_upgrade)
+            {
+                card = card.child(settings_card_row(true, cx).child(kit::banner(
+                    "mcp-upgrade-notice",
+                    StatusKind::Info,
+                    Role::Note,
+                    i18n::t_in(locale, Key::SettingsAiToolsMcpUpgradeNotice),
+                    cx,
+                )));
+            }
+
+            let choose_focus = self
+                .choose_tools_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            let choose_btn = Button::new("mcp-choose-tools")
+                .debug_selector(|| "mcp-choose-tools".into())
+                .label(i18n::t_in(locale, Key::SettingsAiToolsMcpChooseTools))
+                .track_focus(&choose_focus)
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_tools_picker(window, cx);
+                }));
+
+            let tools_summary_el = status.mcp.tools.as_ref().map(|summary| {
+                muted(
+                    "mcp-tools-summary",
+                    self.format_tools_summary(locale, summary),
+                    cx,
+                )
+            });
+
+            card = card.child(
+                settings_card_row(true, cx).id("mcp-tools-row").child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(kit::CONTROL_GAP)
+                        .child(
+                            kit::stack()
+                                .items_stretch()
+                                .gap(kit::SPACE_1)
+                                .flex_1()
+                                .min_w_0()
+                                .child(text_line(
+                                    "mcp-tools-row-label",
+                                    Role::Label,
+                                    i18n::t_in(locale, Key::SettingsAiToolsMcpToolsRow),
+                                ))
+                                .when_some(tools_summary_el, |col, summary| col.child(summary)),
+                        )
+                        .child(kit::focus_target(choose_btn)),
+                ),
+            );
+
+            let last_action = mcp_last_action(status);
+
+            for (agent_ix, agent_id) in visible_mcp_agents(status).into_iter().enumerate() {
+                let name = agent_display_name(status, agent_id).into_owned();
+                let detected = status.agents.iter().any(|a| a.name == agent_id);
+                let reg_entry = status
+                    .mcp
+                    .last
+                    .as_ref()
+                    .and_then(|l| l.agents.iter().find(|a| a.name == agent_id));
+                let active = registration_is_active(reg_entry, last_action);
+                let failed = reg_entry.is_some_and(|e| !e.ok);
+
+                let (tone, badge_text) = if active {
+                    (
+                        BadgeTone::Strong,
+                        i18n::t_in(locale, Key::SettingsAiToolsMcpAgentRegistered),
+                    )
+                } else if failed {
+                    (
+                        BadgeTone::Failed,
+                        i18n::t_in(locale, Key::SettingsAiToolsMcpAgentFailed),
+                    )
+                } else if !detected {
+                    (
+                        BadgeTone::Quiet,
+                        i18n::t_in(locale, Key::SettingsAiToolsBadgeNotFound),
+                    )
+                } else {
+                    (
+                        BadgeTone::Neutral,
+                        i18n::t_in(locale, Key::SettingsAiToolsMcpAgentNotRegistered),
+                    )
+                };
+
+                let note_text: Option<SharedString> = if active {
+                    Some(SharedString::from(i18n::t_in(
+                        locale,
+                        Key::SettingsAiToolsMcpAgentSees,
+                    )))
+                } else if let Some(entry) = reg_entry.filter(|e| !e.ok) {
+                    Some(SharedString::from(registration_guidance_in(
+                        locale,
+                        entry.error.as_deref().unwrap_or(""),
+                    )))
+                } else if detected {
+                    Some(SharedString::from(i18n::t_in(
+                        locale,
+                        Key::SettingsAiToolsMcpAgentNotConnected,
+                    )))
+                } else {
+                    None
+                };
+
+                let agent_working = matches!(
+                    &self.running,
+                    Some(AgentsAction::RegisterAgent(id) | AgentsAction::UnregisterAgent(id))
+                        if id == agent_id
+                );
+
+                let btn_label: &str = if agent_working {
+                    i18n::t_in(locale, Key::SettingsAiToolsMcpAgentWorking)
+                } else if active {
+                    i18n::t_in(locale, Key::SettingsAiToolsMcpAgentRemove)
+                } else {
+                    i18n::t_in(locale, Key::SettingsAiToolsMcpAgentRegister)
+                };
+
+                let btn_a11y = if active {
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsAiToolsMcpAgentRemoveA11y,
+                        &[("agent", &name)],
+                    )
+                } else {
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsAiToolsMcpAgentRegisterA11y,
+                        &[("agent", &name)],
+                    )
+                };
+
+                let selector = mcp_agent_selector(agent_id);
+                let action_btn = Button::new(("mcp-agent-action", agent_ix))
+                    .debug_selector(move || selector.clone())
+                    .label(btn_label)
+                    .accessibility_label(btn_a11y)
+                    .outline()
+                    .small()
+                    .on_click({
+                        let id = agent_id.to_owned();
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_agent_registration(id.clone(), !active, cx);
+                        })
+                    });
+
+                let disabled_reason = if busy {
+                    Some(i18n::t_in(locale, Key::SettingsAiToolsMcpAgentWorking).to_owned())
+                } else if !active && !detected {
+                    Some(i18n::fmt_in(
+                        locale,
+                        Key::SettingsAiToolsMcpAgentNotFoundCause,
+                        &[("agent", &name)],
+                    ))
+                } else {
+                    None
+                };
+                let action_el = if let Some(reason) = disabled_reason {
+                    kit::focus_target(kit::disable_with_reason(action_btn, true, reason, cx))
+                        .into_any_element()
+                } else {
+                    kit::focus_target(action_btn).into_any_element()
+                };
+
+                let spoken = i18n::fmt_in(
+                    locale,
+                    Key::SettingsAiToolsRowSpoken,
+                    &[("name", &name), ("status", badge_text)],
+                );
+
+                card = card.child(
+                    settings_card_row(true, cx)
+                        .id(("mcp-agent-row", agent_ix))
+                        .spoken(Role::Group, spoken)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(kit::CONTROL_GAP)
+                                .child(
+                                    kit::stack()
+                                        .items_stretch()
+                                        .gap(kit::SPACE_1)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(kit::CONTROL_GAP)
+                                                .child(text_line(
+                                                    ("mcp-agent-name", agent_ix),
+                                                    Role::Label,
+                                                    name.clone(),
+                                                ))
+                                                .child(kit::badge(tone, badge_text, cx)),
+                                        )
+                                        .when_some(note_text, |col, note| {
+                                            col.child(muted(("mcp-agent-note", agent_ix), note, cx))
+                                        }),
+                                )
+                                .child(action_el),
+                        ),
+                );
+            }
+
+            if let Some(last) = &status.mcp.last {
+                let date = local_date_time_in(locale, &last.at);
+                card = card.child(settings_card_row(true, cx).child(muted(
+                    "mcp-last-change",
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsAiToolsMcpLastChange,
+                        &[("date", &date)],
+                    ),
+                    cx,
+                )));
+            }
+
+            let other_label = if self.other_open {
+                i18n::t_in(locale, Key::SettingsAiToolsOtherHide)
+            } else {
+                i18n::t_in(locale, Key::SettingsAiToolsOtherApp)
+            };
+
+            let cli_path = self.cli_path(cx);
+            let command_text = mcp_command(&cli_path);
+            let json_text = mcp_json(&cli_path);
+            let copied_cmd = self.copied == Some(CopiedKind::Command);
+            let copied_json = self.copied == Some(CopiedKind::Json);
+
+            card = card.child(
+                settings_card_row(true, cx)
+                    .child(kit::focus_target(kit::disclosure(
+                        "mcp-other-disclosure",
+                        other_label,
+                        self.other_open,
+                        cx,
+                        |this, _, cx| {
+                            this.other_open = !this.other_open;
+                            if !this.other_open {
+                                this.copied = None;
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .when(self.other_open, |row| {
+                        let copy_cmd_value = command_text.clone();
+                        let copy_json_value = json_text.clone();
+                        row.child(
+                            kit::stack()
+                                .id("mcp-other-body")
+                                .items_stretch()
+                                .w_full()
+                                .min_w_0()
+                                .gap(kit::SPACE_2)
+                                .pt(kit::SPACE_2)
+                                .child(muted(
+                                    "mcp-other-command-note",
+                                    i18n::t_in(locale, Key::SettingsAiToolsOtherCommandNote),
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(kit::CONTROL_GAP)
+                                        .child(
+                                            div()
+                                                .id("mcp-other-command-box")
+                                                .spoken(
+                                                    Role::Label,
+                                                    i18n::fmt_in(
+                                                        locale,
+                                                        Key::SettingsAiToolsOtherCommandA11y,
+                                                        &[("command", &command_text)],
+                                                    ),
+                                                )
+                                                .text_role(TextRole::Mono)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .flex_1()
+                                                .min_w(rems(12.))
+                                                .child(gpui::base::SelectableText::new(
+                                                    "mcp-other-command",
+                                                    command_text.clone(),
+                                                )),
+                                        )
+                                        .child(kit::focus_target(
+                                            Button::new("mcp-copy-command")
+                                                .debug_selector(|| "mcp-copy-command".into())
+                                                .label(if copied_cmd {
+                                                    i18n::t_in(
+                                                        locale,
+                                                        Key::SettingsAiToolsOtherCopied,
+                                                    )
+                                                } else {
+                                                    i18n::t_in(
+                                                        locale,
+                                                        Key::SettingsAiToolsOtherCopy,
+                                                    )
+                                                })
+                                                .outline()
+                                                .small()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_cmd_value.clone(),
+                                                        ),
+                                                    );
+                                                    this.copied = Some(CopiedKind::Command);
+                                                    cx.notify();
+                                                })),
+                                        )),
+                                )
+                                .child(muted(
+                                    "mcp-other-json-note",
+                                    i18n::t_in(locale, Key::SettingsAiToolsOtherJsonNote),
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(kit::CONTROL_GAP)
+                                        .child(
+                                            div()
+                                                .id("mcp-other-json-box")
+                                                .text_role(TextRole::Mono)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .flex_1()
+                                                .min_w(rems(12.))
+                                                .child(gpui::base::SelectableText::new(
+                                                    "mcp-other-json",
+                                                    json_text.clone(),
+                                                )),
+                                        )
+                                        .child(kit::focus_target(
+                                            Button::new("mcp-copy-json")
+                                                .debug_selector(|| "mcp-copy-json".into())
+                                                .label(if copied_json {
+                                                    i18n::t_in(
+                                                        locale,
+                                                        Key::SettingsAiToolsOtherCopied,
+                                                    )
+                                                } else {
+                                                    i18n::t_in(
+                                                        locale,
+                                                        Key::SettingsAiToolsOtherCopyJson,
+                                                    )
+                                                })
+                                                .outline()
+                                                .small()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_json_value.clone(),
+                                                        ),
+                                                    );
+                                                    this.copied = Some(CopiedKind::Json);
+                                                    cx.notify();
+                                                })),
+                                        )),
+                                ),
+                        )
+                    }),
+            );
+        }
+
+        settings_section(
+            "mcp-heading",
+            i18n::t_in(locale, Key::SettingsAiToolsMcpHeading),
+            Some((
+                "mcp-subtitle",
+                SharedString::from(i18n::t_in(locale, subtitle_key)),
+            )),
+            card,
+            cx,
+        )
+    }
+
+    fn render_choose_tools(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let back_focus = self
+            .tools_back_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let search_input = self.ensure_tools_search(window, cx);
+
+        let back_button = Button::new("mcp-tools-back")
+            .debug_selector(|| "mcp-tools-back".into())
+            .icon(icons::MOVE_EARLIER)
+            .label(i18n::t_in(locale, Key::SettingsAiToolsChooseBack))
+            .track_focus(&back_focus)
+            .ghost()
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_tools_picker(window, cx);
+            }));
+
+        let mut root = kit::stack()
+            .id("mcp-tools-view")
+            .items_stretch()
+            .w_full()
+            .min_w_0()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if is_escape_key(event) {
+                    this.close_tools_picker(window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
+            .flex_none()
+            .gap(kit::SPACE_4)
+            .child(
+                kit::stack()
+                    .items_stretch()
+                    .w_full()
+                    .min_w_0()
+                    .gap(kit::SPACE_2)
+                    .child(div().flex().child(kit::focus_target(back_button)))
+                    .child(heading(
+                        "mcp-tools-title",
+                        i18n::t_in(locale, Key::SettingsAiToolsChooseTitle),
+                    ))
+                    .child(muted(
+                        "mcp-tools-subtitle",
+                        i18n::t_in(locale, Key::SettingsAiToolsChooseSubtitle),
+                        cx,
+                    )),
+            );
+
+        if self.tools_loading && self.tools_report.is_none() {
+            return root.child(kit::status_line(
+                "mcp-tools-loading",
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::SettingsAiToolsChooseLoading),
+                cx,
+            ));
+        }
+
+        if let (Some(err), None) = (&self.tools_load_error, &self.tools_report) {
+            return root.child(kit::retry_line(
+                "mcp-tools-load-error",
+                err.text_in(locale, Key::SettingsAiToolsChooseLoadFailed),
+                cx,
+                |this, _, cx| {
+                    this.load_tools_picker(cx);
+                },
+            ));
+        }
+
+        let Some(report) = self.tools_report.clone() else {
+            return root;
+        };
+
+        if let Some(save_err) = &self.tools_save_error {
+            root = root.child(kit::banner(
+                "mcp-tools-save-error",
+                StatusKind::Failed,
+                Role::Alert,
+                save_err.text_in(locale, Key::SettingsAiToolsChooseSaveFailed),
+                cx,
+            ));
+        }
+
+        if let Some(load_err) = &self.tools_load_error {
+            root = root.child(kit::retry_line(
+                "mcp-tools-load-error",
+                load_err.text_in(locale, Key::SettingsAiToolsChooseLoadFailed),
+                cx,
+                |this, _, cx| {
+                    this.load_tools_picker(cx);
+                },
+            ));
+        }
+
+        let preset_group = ChoiceGroup::new(
+            kit::choice_row(),
+            TOOLS_PRESET_CONTROL,
+            i18n::t_in(locale, Key::SettingsAiToolsChooseTitle),
+        )
+        .segmented()
+        .option(kit::radio_option(
+            "mcp-preset-basic",
+            i18n::t_in(locale, Key::SettingsAiToolsChoosePresetBasic),
+            report.preset == McpToolsPreset::Basic,
+            true,
+            cx,
+            |this, _, cx| {
+                this.select_tools_preset(McpToolsPreset::Basic, cx);
+            },
+        ))
+        .option(kit::radio_option(
+            "mcp-preset-read",
+            i18n::t_in(locale, Key::SettingsAiToolsChoosePresetRead),
+            report.preset == McpToolsPreset::Read,
+            true,
+            cx,
+            |this, _, cx| {
+                this.select_tools_preset(McpToolsPreset::Read, cx);
+            },
+        ))
+        .option(kit::radio_option(
+            "mcp-preset-all",
+            i18n::t_in(locale, Key::SettingsAiToolsChoosePresetAll),
+            report.preset == McpToolsPreset::All,
+            true,
+            cx,
+            |this, _, cx| {
+                this.select_tools_preset(McpToolsPreset::All, cx);
+            },
+        ))
+        .option(kit::radio_option(
+            "mcp-preset-custom",
+            i18n::t_in(locale, Key::SettingsAiToolsChoosePresetCustom),
+            report.preset == McpToolsPreset::Custom,
+            report.preset == McpToolsPreset::Custom,
+            cx,
+            |_, _, _| {},
+        ));
+
+        let summary_text = self.format_tools_summary(locale, &report.to_summary());
+        root = root.child(
+            kit::stack()
+                .items_stretch()
+                .w_full()
+                .min_w_0()
+                .gap(kit::SPACE_2)
+                .child(preset_group)
+                .child(muted("mcp-tools-picker-summary", summary_text, cx)),
+        );
+
+        if report.defaulted_from_upgrade {
+            root = root.child(kit::banner(
+                "mcp-tools-upgrade-banner",
+                StatusKind::Info,
+                Role::Note,
+                i18n::t_in(locale, Key::SettingsAiToolsMcpUpgradeNotice),
+                cx,
+            ));
+        }
+
+        if !report.unknown_tools.is_empty() {
+            let count_str = integer_in(locale, report.unknown_tools.len());
+            let msg = i18n::fmt_plural_in(
+                locale,
+                PluralKey::SettingsAiToolsChooseUnknownTools,
+                report.unknown_tools.len() as u64,
+                &[("n", &count_str)],
+            );
+            root = root.child(kit::banner(
+                "mcp-tools-unknown-banner",
+                StatusKind::Attention,
+                Role::Note,
+                msg,
+                cx,
+            ));
+        }
+
+        if report.enabled_count == 0 {
+            root = root.child(kit::banner(
+                "mcp-tools-zero-banner",
+                StatusKind::Attention,
+                Role::Note,
+                i18n::t_in(locale, Key::SettingsAiToolsChooseWarnZero),
+                cx,
+            ));
+        } else if report.enabled_count > 128 || has_warning(&report, WARN_128) {
+            root = root.child(kit::banner(
+                "mcp-tools-limit-banner",
+                StatusKind::Attention,
+                Role::Note,
+                i18n::t_in(locale, Key::SettingsAiToolsChooseWarn128),
+                cx,
+            ));
+        } else if report.enabled_count > 40 || has_warning(&report, WARN_40) {
+            root = root.child(kit::banner(
+                "mcp-tools-limit-banner",
+                StatusKind::Info,
+                Role::Note,
+                i18n::t_in(locale, Key::SettingsAiToolsChooseWarn40),
+                cx,
+            ));
+        }
+
+        root = root.child(
+            div().w_full().max_w(rems(22.)).child(kit::focus_target(
+                Input::new(&search_input)
+                    .aria_label(i18n::t_in(
+                        locale,
+                        Key::SettingsAiToolsChooseSearchPlaceholder,
+                    ))
+                    .prefix(icons::icon(icons::SEARCH))
+                    .cleanable(true),
+            )),
+        );
+
+        let query = search_input.read(cx).value().trim().to_ascii_lowercase();
+        let searching = !query.is_empty();
+        let mut groups_col = kit::stack()
+            .items_stretch()
+            .w_full()
+            .min_w_0()
+            .gap(kit::SPACE_3);
+        let mut visible_groups = 0usize;
+        let mut tool_ix = 0usize;
+
+        for (group_ix, group) in report.groups.iter().enumerate() {
+            let matching_tools: Vec<(usize, &McpToolEntry)> = group
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    let current_ix = tool_ix;
+                    tool_ix += 1;
+                    let matches = !searching
+                        || tool.name.to_ascii_lowercase().contains(&query)
+                        || tool.description.to_ascii_lowercase().contains(&query);
+                    matches.then_some((current_ix, tool))
+                })
+                .collect();
+
+            if matching_tools.is_empty() {
+                continue;
+            }
+            visible_groups += 1;
+
+            let group_enabled = group.tools.iter().filter(|t| t.enabled).count();
+            let group_total = group.tools.len();
+            let all_on = group_total > 0 && group_enabled == group_total;
+            let some_on = group_enabled > 0 && group_enabled < group_total;
+            let expanded = searching || self.expanded_groups.contains(&group.name);
+
+            let group_title = mcp_group_title_key(&group.name)
+                .map(|k| i18n::t_in(locale, k))
+                .unwrap_or(group.name.as_str());
+            let enabled_str = integer_in(locale, group_enabled);
+            let total_str = integer_in(locale, group_total);
+            let group_count = i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsChooseGroupCount,
+                &[("enabled", &enabled_str), ("total", &total_str)],
+            );
+
+            let group_name_for_toggle = group.name.clone();
+            let group_name_for_check = group.name.clone();
+            let disclosure_btn = kit::disclosure(
+                ("mcp-tool-group-toggle", group_ix),
+                group_title,
+                expanded,
+                cx,
+                move |this, _, cx| {
+                    this.toggle_group_expanded(group_name_for_toggle.clone(), cx);
+                },
+            );
+
+            let checkbox_a11y = i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsRowSpoken,
+                &[("name", group_title), ("status", &group_count)],
+            );
+            let group_checkbox = Checkbox::new(("mcp-tool-group", group_ix))
+                .accessibility_label(checkbox_a11y)
+                .checked(all_on)
+                .indeterminate(some_on)
+                .on_change(cx.listener(move |this, checked, _, cx| {
+                    this.toggle_group_tools(group_name_for_check.clone(), *checked, cx);
+                }));
+
+            let mut card = settings_card(cx).child(
+                settings_card_row(false, cx).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(kit::CONTROL_GAP)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(kit::CONTROL_GAP)
+                                .child(kit::focus_target(disclosure_btn))
+                                .child(muted(("mcp-tool-group-count", group_ix), group_count, cx)),
+                        )
+                        .child(kit::focus_target(group_checkbox)),
+                ),
+            );
+
+            if expanded {
+                for (entry_ix, tool) in matching_tools {
+                    let tool_id = tool.name.clone();
+                    let access_text = i18n::t_in(locale, tool.access.label_key());
+                    let access_tone = tool.access.badge_tone();
+                    let token_str = integer_in(locale, tool.tokens);
+                    let token_badge_text = i18n::fmt_in(
+                        locale,
+                        Key::SettingsAiToolsChooseToolTokens,
+                        &[("n", &token_str)],
+                    );
+                    let desc = tool.description.clone();
+                    let checkbox = Checkbox::new(("mcp-tool", entry_ix))
+                        .label(tool.name.clone())
+                        .checked(tool.enabled)
+                        .on_change(cx.listener(move |this, checked, _, cx| {
+                            this.toggle_tool(tool_id.clone(), *checked, cx);
+                        }));
+
+                    card = card.child(
+                        settings_card_row(true, cx)
+                            .id(("mcp-tool-row", entry_ix))
+                            .gap(kit::SPACE_1)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(kit::CONTROL_GAP)
+                                    .child(kit::focus_target(checkbox))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(kit::SPACE_1)
+                                            .child(kit::badge(access_tone, access_text, cx))
+                                            .child(kit::badge(
+                                                BadgeTone::Quiet,
+                                                token_badge_text,
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                            .when(!desc.is_empty(), |row| {
+                                row.child(muted(("mcp-tool-desc", entry_ix), desc, cx))
+                            }),
+                    );
+                }
+            }
+
+            groups_col = groups_col.child(card);
+        }
+
+        if visible_groups == 0 {
+            groups_col = groups_col.child(muted(
+                "mcp-tools-empty",
+                i18n::t_in(locale, Key::SettingsAiToolsChooseEmpty),
+                cx,
+            ));
+        }
+
+        root = root.child(groups_col).child(
+            kit::stack()
+                .items_stretch()
+                .w_full()
+                .min_w_0()
+                .gap(kit::SPACE_1)
+                .child(muted(
+                    "mcp-tools-footer-live",
+                    i18n::t_in(locale, Key::SettingsAiToolsChooseFooterLive),
+                    cx,
+                ))
+                .child(muted(
+                    "mcp-tools-footer-estimate",
+                    i18n::t_in(locale, Key::SettingsAiToolsChooseFooterEstimate),
+                    cx,
+                )),
+        );
+        root
+    }
+
+    fn render_main(&mut self, locale: Locale, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut root = kit::stack()
+            .id("agents-view")
+            .items_stretch()
+            .w_full()
+            .min_w_0()
+            .spoken(Role::Group, i18n::t_in(locale, Key::SettingsAiToolsAria))
+            .flex_none()
+            .gap(kit::SPACE_4);
+
+        let status_error = match &self.status {
+            Some(Err(cause)) => Some(cause.text_in(locale, Key::SettingsAiToolsCheckFailed)),
+            _ => None,
+        };
+        let status_ok = match &self.status {
+            Some(Ok(status)) => Some(status.clone()),
+            _ => None,
+        };
+        match (self.status.is_none(), status_error, status_ok) {
+            (true, _, _) => {
+                root = root
+                    .child(kit::status_line(
+                        "agents-loading",
+                        StatusKind::Pending,
+                        i18n::t_in(locale, Key::SettingsAiToolsChecking),
+                        cx,
+                    ))
+                    .child(self.render_skill_section(locale, None, cx))
+                    .child(self.render_mcp_section(locale, None, cx));
+            }
+            (_, Some(cause), _) => {
+                root = root
+                    .child(kit::retry_line(
+                        "agents-status-error",
+                        cause,
+                        cx,
+                        |this, _, cx| {
+                            this.reload(cx);
+                        },
+                    ))
+                    .child(self.render_skill_section(locale, None, cx))
+                    .child(self.render_mcp_section(locale, None, cx));
+            }
+            (_, _, Some(status)) => {
+                root = root
+                    .child(self.render_skill_section(locale, Some(&status), cx))
+                    .child(self.render_mcp_section(locale, Some(&status), cx));
+            }
+            (false, None, None) => {}
+        }
+        root
+    }
 }
 
 impl Render for AgentsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
-        let mcp_label = i18n::t_in(locale, Key::AiToolsMcpLabel);
-        let busy = i18n::t_in(locale, Key::AiToolsBusy);
-        let idle = self.controls_enabled();
-        let cli = self.cli_path(cx);
-        let generic = format!("{} mcp", shell_quote(&cli));
-        let copy = generic.clone();
-        let group = || {
-            if self.in_setup {
-                kit::stack()
-            } else {
-                super::render::settings_group(cx)
-            }
-        };
-        let installation = group()
-            .when(!self.in_setup, |el| {
-                el.child(crate::ui::heading(
-                    "agents-install-heading",
-                    i18n::t(Key::AiToolsInstallHeading, cx),
-                ))
-            })
-            // Before the first answer the one line is a wait; afterwards each
-            // item's state is read in place, its failures as alerts.
-            .map(|el| match &self.status {
-                Some(Err(cause)) => el.child(kit::retry_line(
-                    "agents-status-error",
-                    cause.text_in(locale, Key::FeedbackSettingsTools),
-                    cx,
-                    |this, _, cx| this.reload(cx),
-                )),
-                None => el.child(kit::status_line(
-                    "agents-status-line-0",
-                    StatusKind::Pending,
-                    i18n::t(Key::AiToolsChecking, cx),
-                    cx,
-                )),
-                Some(Ok(status)) => el.child(self.installed_items(status, cx)),
-            })
-            .child(muted(
-                "agents-skill-note",
-                i18n::t(Key::AiToolsSkillNote, cx),
-                cx,
-            ))
-            .child(
-                row()
-                    .debug_selector(|| "agents-actions".into())
-                    .child(
-                        kit::wrapping_action(
-                            Button::new("agents-install"),
-                            self.install_label_in(locale),
-                            kit::CONTROL_MD,
-                        )
-                        .when(self.in_setup, Button::outline)
-                        .when(!self.in_setup, Button::primary)
-                        .map(|button| {
-                            crate::ui::kit::disable_with_reason(
-                                button,
-                                !idle || !matches!(&self.status, Some(Ok(_))),
-                                if idle {
-                                    i18n::t(Key::AiToolsWaitCheck, cx)
-                                } else {
-                                    busy
-                                },
-                                cx,
-                            )
-                        })
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install(cx))),
-                    )
-                    .child(
-                        kit::wrapping_action(
-                            Button::new("agents-uninstall"),
-                            i18n::t(
-                                if self.link_unsupported() {
-                                    Key::AiToolsRemoveSkill
-                                } else {
-                                    Key::AiToolsRemoveBoth
-                                },
-                                cx,
-                            ),
-                            kit::CONTROL_MD,
-                        )
-                        .outline()
-                        .map(|button| {
-                            crate::ui::kit::disable_with_reason(
-                                button,
-                                !idle || !self.can_uninstall(),
-                                if idle {
-                                    i18n::t(Key::AiToolsNothingToRemove, cx)
-                                } else {
-                                    busy
-                                },
-                                cx,
-                            )
-                        })
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.uninstall(cx))),
-                    ),
-            )
-            .child(lines_el(
-                "agents-item-line",
-                self.item_lines_in(locale),
-                Some(StatusKind::Done),
-                cx,
-            ));
-        let connections = group()
-            .when(!self.in_setup, |card| {
-                card.child(crate::ui::heading(
-                    "agents-connections-heading",
-                    i18n::t(Key::AiToolsConnections, cx),
-                ))
-            })
-            .child(
-                row()
-                    .debug_selector(|| "mcp-actions".into())
-                    .child(
-                        text_line("agents-mcp-title", Role::Label, mcp_label)
-                            .min_w_0()
-                            .max_w_full()
-                            .whitespace_normal(),
-                    )
-                    .when_some(self.mcp_enabled(), |row, enabled| {
-                        row.child(super::render::switch_with_words(
-                            "agents-mcp-state",
-                            mcp_label,
-                            enabled,
-                            self.mcp_switch(cx),
-                            cx,
-                        ))
-                    }),
-            )
-            .child(muted(
-                "agents-mcp-note",
-                i18n::t(Key::AiToolsMcpScope, cx),
-                cx,
-            ))
-            .when(self.mcp_enabled() == Some(true), |el| {
-                el.child(
-                    kit::wrapping_action(
-                        Button::new("mcp-register").ghost(),
-                        i18n::t(
-                            if self.running == Some(AgentsAction::EnableMcp) {
-                                Key::AiToolsRegistering
-                            } else {
-                                Key::AiToolsRegisterAgain
-                            },
-                            cx,
-                        ),
-                        kit::CONTROL_MD,
-                    )
-                    .map(|button| kit::disable_with_reason(button, !idle, busy, cx))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.register(cx))),
-                )
-            })
-            .child(lines_el(
-                "agents-mcp-line",
-                self.mcp_lines_in(locale),
-                Some(StatusKind::Done),
-                cx,
-            ))
-            .when_some(
-                match &self.mcp {
-                    Some(Ok(outcome)) => outcome.at.as_deref(),
-                    _ => self
-                        .status
-                        .as_ref()
-                        .and_then(|status| status.as_ref().ok())
-                        .and_then(|status| status.last_registration.as_ref())
-                        .map(|last| last.at.as_str()),
-                }
-                .and_then(|at| last_change_in(locale, at)),
-                |el, when| el.child(muted("agents-mcp-last-change", when, cx)),
-            );
-        let clients = group()
-            .child(crate::ui::heading(
-                "agents-mcp-generic-note",
-                i18n::t(Key::AiToolsOtherClients, cx),
-            ))
-            .child(
-                div()
-                    .id("mcp-generic")
-                    .spoken(
-                        Role::Code,
-                        i18n::fmt(Key::AiToolsMcpCommand, &[("command", &generic)], cx),
-                    )
-                    .px_2()
-                    .py_1()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_role(TextRole::Mono)
-                    .child(generic),
-            )
-            .child(
-                row()
-                    .child(
-                        Button::new("mcp-generic-copy")
-                            .debug_selector(|| "mcp-generic-copy".into())
-                            .label(i18n::t(Key::MenuEditCopy, cx))
-                            .outline()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                this.copied = true;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("mcp-json-copy")
-                            .debug_selector(|| "mcp-json-copy".into())
-                            .label(i18n::t(Key::AiToolsCopyJson, cx))
-                            .outline()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(mcp_json(&cli)));
-                                this.copied = true;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.copied, |el| {
-                        el.child(kit::status_line(
-                            "mcp-generic-copied",
-                            StatusKind::Done,
-                            i18n::t(Key::TemplatesCopied, cx),
-                            cx,
-                        ))
-                    }),
-            );
-        div()
-            .id("agents")
-            .role(Role::Group)
-            .aria_label(i18n::t(Key::AiToolsAccess, cx))
-            .flex()
-            .flex_col()
-            .gap(if self.in_setup {
-                kit::SPACE_2
-            } else {
-                kit::SPACE_6
-            })
-            .child(installation)
-            .child(connections)
-            .child(clients)
+        match self.subview {
+            AiToolsSubview::Main => self.render_main(locale, cx).into_any_element(),
+            AiToolsSubview::ChooseTools => self
+                .render_choose_tools(locale, window, cx)
+                .into_any_element(),
+        }
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::path::Path;
-
+pub mod tests {
+    use super::*;
     use broscribe_core::Library;
     use broscribe_core::config::Config;
     use broscribe_platform::fakes::FakePaths;
     use broscribe_platform::resolve_paths;
-    use gpui::{AppContext as _, Entity, TestAppContext};
+    use gpui::{Entity, TestAppContext};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
-    use super::*;
+    fn fake_catalog_tools() -> Vec<McpToolEntry> {
+        vec![
+            McpToolEntry {
+                name: "search_meetings".into(),
+                description: "Search meetings by keyword or meaning.".into(),
+                group: "Meetings and transcripts".into(),
+                access: McpToolAccess::Reads,
+                in_basic: true,
+                enabled: true,
+                tokens: 180,
+            },
+            McpToolEntry {
+                name: "get_meeting".into(),
+                description: "Read one meeting's metadata and notes.".into(),
+                group: "Meetings and transcripts".into(),
+                access: McpToolAccess::Reads,
+                in_basic: true,
+                enabled: true,
+                tokens: 160,
+            },
+            McpToolEntry {
+                name: "get_transcript".into(),
+                description: "Read timestamped lines from a transcript.".into(),
+                group: "Meetings and transcripts".into(),
+                access: McpToolAccess::Reads,
+                in_basic: true,
+                enabled: true,
+                tokens: 210,
+            },
+            McpToolEntry {
+                name: "export_meeting".into(),
+                description: "Render a meeting to Markdown or text.".into(),
+                group: "Meetings and transcripts".into(),
+                access: McpToolAccess::Reads,
+                in_basic: false,
+                enabled: false,
+                tokens: 190,
+            },
+            McpToolEntry {
+                name: "tag_meeting".into(),
+                description: "Add or remove tags on a meeting.".into(),
+                group: "Editing meetings".into(),
+                access: McpToolAccess::Changes,
+                in_basic: false,
+                enabled: false,
+                tokens: 150,
+            },
+            McpToolEntry {
+                name: "forget_person".into(),
+                description: "Remove a person and their saved voice data.".into(),
+                group: "People and voices".into(),
+                access: McpToolAccess::Deletes,
+                in_basic: false,
+                enabled: false,
+                tokens: 240,
+            },
+        ]
+    }
 
-    const MCP_LABEL: &str = "Let AI tools connect (MCP)";
+    fn seed_tools_report(dir: &Path) {
+        if dir.join("tools.json").is_file() {
+            return;
+        }
+        let catalog = fake_catalog_tools();
+        let enabled_tools: Vec<String> = catalog
+            .iter()
+            .filter(|t| t.in_basic)
+            .map(|t| t.name.clone())
+            .collect();
+        let tokens: usize = catalog
+            .iter()
+            .filter(|t| t.in_basic)
+            .map(|t| t.tokens)
+            .sum();
+        let mut groups_map: Vec<(&str, Vec<Value>)> = vec![
+            ("Meetings and transcripts", Vec::new()),
+            ("People and voices", Vec::new()),
+            ("Editing meetings", Vec::new()),
+        ];
+        for tool in &catalog {
+            let access = match tool.access {
+                McpToolAccess::Reads => "reads",
+                McpToolAccess::Changes => "changes",
+                McpToolAccess::Deletes => "deletes",
+            };
+            let entry = json!({
+                "name": tool.name,
+                "description": tool.description,
+                "group": tool.group,
+                "access": access,
+                "in_basic": tool.in_basic,
+                "enabled": tool.enabled,
+                "tokens": tool.tokens,
+            });
+            if let Some((_, list)) = groups_map.iter_mut().find(|(g, _)| *g == tool.group) {
+                list.push(entry);
+            }
+        }
+        let groups: Vec<Value> = groups_map
+            .into_iter()
+            .map(|(name, tools)| json!({ "name": name, "tools": tools }))
+            .collect();
+        let report = json!({
+            "mcp_enabled": false,
+            "preset": "basic",
+            "defaulted_from_upgrade": false,
+            "enabled_tools": enabled_tools,
+            "enabled_count": enabled_tools.len(),
+            "total_count": catalog.len(),
+            "tokens": tokens,
+            "warnings": [],
+            "unknown_tools": [],
+            "groups": groups,
+        });
+        std::fs::write(dir.join("tools.json"), report.to_string()).unwrap();
+    }
 
-    fn seed_agents_fixtures(dir: &Path) {
-        let status = serde_json::json!({
-            "cli": {"path": "/synthetic/BroScribe.app/Contents/MacOS/broscribe",
-                    "link": {"path": "/synthetic/home/.local/bin/broscribe", "state": "missing"}},
-            "agents": [{"name": "claude", "path": "/synthetic/bin/claude"},
-                       {"name": "codex", "path": "/synthetic/bin/codex"}],
-            "skills": [{"target": "agents", "path": "/synthetic/home/.agents/skills/broscribe",
-                        "state": "missing"},
-                       {"target": "claude", "path": "/synthetic/home/.claude/skills/broscribe",
-                        "state": "foreign"}],
-            "mcp": {"enabled": false}
+    /// Writes default fixture files consumed by [`synthetic_agents_fake`].
+    pub(crate) fn seed_agents_fixtures(dir: &Path) {
+        let status = json!({
+            "cli": {
+                "path": "/synthetic/BroScribe.app/Contents/MacOS/broscribe",
+                "link": { "path": "/synthetic/home/.local/bin/broscribe", "state": "missing" }
+            },
+            "agents": [
+                { "name": "claude", "display_name": "Claude Code", "path": "/synthetic/bin/claude" },
+                { "name": "codex", "display_name": "Codex", "path": "/synthetic/bin/codex" }
+            ],
+            "skills": [
+                {
+                    "target": "agents",
+                    "path": "/synthetic/home/.agents/skills/broscribe/SKILL.md",
+                    "state": "missing",
+                    "layout": "canonical"
+                },
+                {
+                    "target": "claude",
+                    "path": "/synthetic/home/.claude/skills/broscribe/SKILL.md",
+                    "state": "foreign"
+                }
+            ],
+            "skill_enabled": false,
+            "mcp": {
+                "enabled": false,
+                "tools": {
+                    "preset": "basic",
+                    "enabled_count": 3,
+                    "total_count": 6,
+                    "tokens": 550,
+                    "defaulted_from_upgrade": false
+                }
+            }
         });
         let mut installed = status.clone();
         installed["cli"]["link"]["state"] = "ours".into();
         installed["skills"][0]["state"] = "current".into();
-        let install = serde_json::json!({
+        installed["skill_enabled"] = true.into();
+        let install = json!({
             "results": [
-                {"item": "link", "path": "/synthetic/home/.local/bin/broscribe", "ok": true,
-                 "error": null},
-                {"item": "skill:agents", "path": "/synthetic/home/.agents/skills/broscribe",
-                 "ok": true, "error": null},
-                {"item": "skill:claude", "path": "/synthetic/home/.claude/skills/broscribe",
-                 "ok": false, "error_code": "io", "error": "/synthetic/private/file: synthetic failure"}
+                { "item": "link", "path": "/synthetic/home/.local/bin/broscribe", "ok": true, "error": null },
+                { "item": "skill:agents", "path": "/synthetic/home/.agents/skills/broscribe/SKILL.md", "ok": true, "error": null },
+                { "item": "skill:claude", "path": "/synthetic/home/.claude/skills/broscribe/SKILL.md", "ok": false, "error": "synthetic foreign skill", "error_code": "already_exists" }
             ],
             "status": installed
         });
-        let uninstall = serde_json::json!({
-            "results": [{"item": "link", "path": "/synthetic/home/.local/bin/broscribe",
-                         "ok": true, "error": null}],
+        let uninstall = json!({
+            "results": [
+                { "item": "link", "path": "/synthetic/home/.local/bin/broscribe", "ok": true, "error": null }
+            ],
             "status": status
         });
         let mcp = |enabled: bool| {
-            serde_json::json!({"enabled": enabled, "at": "2026-11-16T12:00:00Z", "agents": [
-                {"name": "claude", "ok": true, "error": null},
-                {"name": "codex", "ok": false, "error": "synthetic vendor failure /synthetic/private/tool"}
-            ]})
+            json!({
+                "enabled": enabled,
+                "at": "2026-11-16T12:00:00Z",
+                "agents": [
+                    { "name": "claude", "ok": true, "error": null, "action": if enabled { "register" } else { "unregister" } },
+                    { "name": "codex", "ok": false, "error": "synthetic vendor failure", "action": if enabled { "register" } else { "unregister" } }
+                ]
+            })
         };
         for (name, v) in [
             ("status.json", status),
@@ -1187,19 +3484,116 @@ pub(crate) mod tests {
         ] {
             std::fs::write(dir.join(name), v.to_string()).unwrap();
         }
+        seed_tools_report(dir);
+    }
+
+    fn apply_tools_spec_to_file(
+        dir: &Path,
+        stdin: Option<&[u8]>,
+    ) -> std::result::Result<Value, CliError> {
+        if dir.join("fail-tools-set").is_file() {
+            return Err(CliError::answered("config", "synthetic tools save failed"));
+        }
+        seed_tools_report(dir);
+        let bytes = std::fs::read(dir.join("tools.json"))
+            .map_err(|e| CliError::new("io", e.to_string()))?;
+        let report_val: Value =
+            serde_json::from_slice(&bytes).map_err(|e| CliError::new("decode", e.to_string()))?;
+        let mut report =
+            parse_tools_report(&report_val).ok_or_else(|| CliError::new("decode", "bad tools"))?;
+        let raw = stdin
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("basic")
+            .trim();
+        match raw {
+            "basic" => report.apply_preset(McpToolsPreset::Basic),
+            "read" => report.apply_preset(McpToolsPreset::Read),
+            "all" => report.apply_preset(McpToolsPreset::All),
+            json_array => {
+                let names: Vec<String> = serde_json::from_str(json_array)
+                    .map_err(|e| CliError::answered("invalid_input", e.to_string()))?;
+                let allowed: BTreeSet<String> = names.into_iter().collect();
+                for g in &mut report.groups {
+                    for t in &mut g.tools {
+                        t.enabled = allowed.contains(&t.name);
+                    }
+                }
+                report.recompute();
+            }
+        }
+        report.defaulted_from_upgrade = false;
+        report.unknown_tools.clear();
+        let groups: Vec<Value> = report
+            .groups
+            .iter()
+            .map(|g| {
+                let tools: Vec<Value> = g
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "group": t.group,
+                            "access": match t.access {
+                                McpToolAccess::Reads => "reads",
+                                McpToolAccess::Changes => "changes",
+                                McpToolAccess::Deletes => "deletes",
+                            },
+                            "in_basic": t.in_basic,
+                            "enabled": t.enabled,
+                            "tokens": t.tokens,
+                        })
+                    })
+                    .collect();
+                json!({ "name": g.name, "tools": tools })
+            })
+            .collect();
+        let preset_wire = match report.preset {
+            McpToolsPreset::Basic => "basic",
+            McpToolsPreset::Read => "read",
+            McpToolsPreset::All => "all",
+            McpToolsPreset::Custom => "custom",
+        };
+        let out = json!({
+            "mcp_enabled": report.mcp_enabled,
+            "preset": preset_wire,
+            "defaulted_from_upgrade": false,
+            "enabled_tools": report.enabled_tools,
+            "enabled_count": report.enabled_count,
+            "total_count": report.total_count,
+            "tokens": report.tokens,
+            "warnings": report.warnings,
+            "unknown_tools": [],
+            "groups": groups,
+        });
+        std::fs::write(dir.join("tools.json"), out.to_string()).unwrap();
+        // Keep status.json's mcp.tools summary synchronized when present.
+        if let Ok(status_bytes) = std::fs::read(dir.join("status.json"))
+            && let Ok(mut status_val) = serde_json::from_slice::<Value>(&status_bytes)
+        {
+            status_val["mcp"]["tools"] = json!({
+                "preset": preset_wire,
+                "enabled_count": report.enabled_count,
+                "total_count": report.total_count,
+                "tokens": report.tokens,
+                "defaulted_from_upgrade": false,
+            });
+            std::fs::write(dir.join("status.json"), status_val.to_string()).unwrap();
+        }
+        Ok(out)
     }
 
     /// In-process fake `broscribe` (argv logged to `args.log`) answering
-    /// `agents status|install|uninstall`, `mcp enable|disable`, `app
-    /// open-at-login on|off|status` and `models list` (`models.json` in
-    /// `dir` when present) with invented paths. Create `fail-cli` in `dir` to
-    /// simulate a spawn failure. Nothing reaches an agent CLI.
+    /// `agents status|install|uninstall`, `mcp enable|disable|register|unregister|tools`,
+    /// `app open-at-login on|off|status`, and `models list` with invented paths.
     pub(crate) fn synthetic_agents_fake(dir: &Path) -> impl crate::test_support::FakeCliFn {
         seed_agents_fixtures(dir);
         let dir = dir.to_path_buf();
+        let reg_lock = Arc::new(Mutex::new(()));
         move |req, _| {
             if dir.join("fail-cli").is_file() {
-                return Err(crate::jobs::CliError::new("spawn", "synthetic CLI failed"));
+                return Err(CliError::new("spawn", "synthetic CLI failed"));
             }
             crate::test_support::append_log_line(&dir.join("args.log"), &req.full_joined());
             let words = req.words();
@@ -1208,26 +3602,170 @@ pub(crate) mod tests {
             let third = words.get(2).map(|w| w.as_ref()).unwrap_or("");
             let read = |name: &str| {
                 let bytes = std::fs::read(dir.join(name))
-                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
                 crate::test_support::cli_result_raw(0, &bytes)
             };
-            match (first, second) {
-                ("agents", "status") => read("status.json"),
-                ("agents", "install") => read("install.json"),
-                ("agents", "uninstall") => read("uninstall.json"),
-                ("mcp", "enable") => read("mcp-enable.json"),
-                ("mcp", "disable") => read("mcp-disable.json"),
-                ("app", "open-at-login") => {
-                    Ok(serde_json::json!({"open_at_login": third != "off"}))
+            let update_status = |f: &dyn Fn(&mut Value)| {
+                let path = dir.join("status.json");
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return;
+                };
+                let Ok(mut status) = serde_json::from_slice::<Value>(&bytes) else {
+                    return;
+                };
+                f(&mut status);
+                std::fs::write(&path, status.to_string()).unwrap();
+            };
+            let persist_last_agent =
+                |agent: &str, action: &str, ok: bool, error: Option<&str>, at: &str| {
+                    update_status(&|status| {
+                        let mut last = status["mcp"]["last"].clone();
+                        if !last.is_object() {
+                            last = json!({
+                                "action": action,
+                                "at": at,
+                                "agents": [],
+                            });
+                        }
+                        last["at"] = json!(at);
+                        let mut agents = last["agents"].as_array().cloned().unwrap_or_default();
+                        agents.retain(|a| a["name"].as_str() != Some(agent));
+                        let mut entry = json!({
+                            "name": agent,
+                            "ok": ok,
+                            "action": action,
+                        });
+                        if let Some(err) = error {
+                            entry["error"] = json!(err);
+                        }
+                        agents.push(entry);
+                        last["agents"] = Value::Array(agents);
+                        status["mcp"]["last"] = last;
+                    });
+                };
+            match (first, second, third) {
+                ("agents", "status", _) => read("status.json"),
+                ("agents", "install", _) => read("install.json"),
+                ("agents", "uninstall", _) => read("uninstall.json"),
+                ("mcp", "enable", _) => {
+                    let _g = reg_lock.lock().unwrap();
+                    let out = read("mcp-enable.json")?;
+                    let enabled = out["enabled"].as_bool().unwrap_or(true);
+                    update_status(&|status| {
+                        status["mcp"]["enabled"] = json!(enabled);
+                        if out.get("at").is_some() || out.get("agents").is_some() {
+                            status["mcp"]["last"] = json!({
+                                "action": "enable",
+                                "at": out["at"].clone(),
+                                "agents": out["agents"].clone(),
+                            });
+                        }
+                    });
+                    Ok(out)
                 }
-                ("models", "list") => {
+                ("mcp", "disable", _) => {
+                    let _g = reg_lock.lock().unwrap();
+                    let out = read("mcp-disable.json")?;
+                    let enabled = out["enabled"].as_bool().unwrap_or(false);
+                    update_status(&|status| {
+                        status["mcp"]["enabled"] = json!(enabled);
+                        if out.get("at").is_some() || out.get("agents").is_some() {
+                            status["mcp"]["last"] = json!({
+                                "action": "disable",
+                                "at": out["at"].clone(),
+                                "agents": out["agents"].clone(),
+                            });
+                        }
+                    });
+                    Ok(out)
+                }
+                ("mcp", "register", agent) => {
+                    let _g = reg_lock.lock().unwrap();
+                    if dir.join("fail-register-not-found").is_file() {
+                        return Err(CliError::answered(ERR_NOT_FOUND, "missing binary"));
+                    }
+                    if dir.join("fail-register-vendor").is_file() {
+                        let msg = "synthetic vendor refusal";
+                        persist_last_agent(
+                            agent,
+                            ACTION_REGISTER,
+                            false,
+                            Some(msg),
+                            "2026-12-16T10:35:00+00:00",
+                        );
+                        return Err(CliError::answered(ERR_AGENT_COMMAND_FAILED, msg));
+                    }
+                    if dir.join("fail-register-timeout").is_file() {
+                        let msg = "codex mcp add timed out after 30s";
+                        persist_last_agent(
+                            agent,
+                            ACTION_REGISTER,
+                            false,
+                            Some(msg),
+                            "2026-12-16T10:35:00+00:00",
+                        );
+                        return Err(CliError::answered(ERR_AGENT_COMMAND_FAILED, msg));
+                    }
+                    persist_last_agent(
+                        agent,
+                        ACTION_REGISTER,
+                        true,
+                        None,
+                        "2026-12-16T10:35:00+00:00",
+                    );
+                    Ok(json!({
+                        "agent": agent,
+                        "action": ACTION_REGISTER,
+                        "ok": true,
+                        "at": "2026-12-16T10:35:00+00:00",
+                        "enabled": true,
+                    }))
+                }
+                ("mcp", "unregister", agent) => {
+                    let _g = reg_lock.lock().unwrap();
+                    if dir.join("fail-register-vendor").is_file() {
+                        let msg = "synthetic vendor refusal";
+                        persist_last_agent(
+                            agent,
+                            ACTION_UNREGISTER,
+                            false,
+                            Some(msg),
+                            "2026-12-16T10:36:00+00:00",
+                        );
+                        return Err(CliError::answered(ERR_AGENT_COMMAND_FAILED, msg));
+                    }
+                    persist_last_agent(
+                        agent,
+                        ACTION_UNREGISTER,
+                        true,
+                        None,
+                        "2026-12-16T10:36:00+00:00",
+                    );
+                    Ok(json!({
+                        "agent": agent,
+                        "action": ACTION_UNREGISTER,
+                        "ok": true,
+                        "at": "2026-12-16T10:36:00+00:00",
+                        "enabled": true,
+                    }))
+                }
+                ("mcp", "tools", "show") => {
+                    seed_tools_report(&dir);
+                    read("tools.json")
+                }
+                ("mcp", "tools", "set") => {
+                    let _g = reg_lock.lock().unwrap();
+                    apply_tools_spec_to_file(&dir, req.stdin)
+                }
+                ("app", "open-at-login", _) => Ok(json!({ "open_at_login": third != "off" })),
+                ("models", "list", _) => {
                     if dir.join("models.json").is_file() {
                         read("models.json")
                     } else {
-                        Ok(serde_json::json!({"models": [], "profiles": []}))
+                        Ok(json!({ "models": [], "profiles": [] }))
                     }
                 }
-                _ => Ok(serde_json::json!({})),
+                _ => Ok(json!({})),
             }
         }
     }
@@ -1256,891 +3794,716 @@ pub(crate) mod tests {
         })
     }
 
+    fn draw_twice(visual: &mut gpui::VisualTestContext) {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn mount_agents(
+        cx: &mut TestAppContext,
+        state: Entity<AppState>,
+    ) -> (Entity<AgentsView>, &mut gpui::VisualTestContext) {
+        cx.update(gpui::init);
+        cx.update(crate::ui::theme::init);
+        let (view, visual) = cx.add_window_view(|_, _| AgentsView::new(state));
+        visual.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1400.)));
+        view.update(visual, |this, cx| this.reload(cx));
+        visual.run_until_parked();
+        draw_twice(visual);
+        (view, visual)
+    }
+
+    fn has_node(visual: &mut gpui::VisualTestContext, id: &str) -> bool {
+        draw_twice(visual);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        tree.nodes
+            .iter()
+            .any(|node| node.element_id.as_deref() == Some(id))
+    }
+
+    fn snapshot_shown_id(debug: &str) -> String {
+        let quoted = |s: &str| s.trim().trim_matches('"').to_owned();
+        if let Some(inner) = debug
+            .strip_prefix("Name(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            quoted(inner)
+        } else if let Some(inner) = debug
+            .strip_prefix("NamedInteger(")
+            .and_then(|s| s.strip_suffix(')'))
+            && let Some((name, ix)) = inner.rsplit_once(',')
+        {
+            format!("{}-{}", quoted(name), ix.trim())
+        } else {
+            debug.to_owned()
+        }
+    }
+
+    fn click_id(visual: &mut gpui::VisualTestContext, id: &'static str) {
+        draw_twice(visual);
+        let center = visual
+            .debug_bounds(id)
+            .or_else(|| {
+                visual.update(|window, _| {
+                    gpui::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|node| {
+                            node.path().last().is_some_and(|part| {
+                                let raw = part.to_string();
+                                raw == id || snapshot_shown_id(&raw) == id
+                            })
+                        })
+                        .map(|node| node.bounds())
+                })
+            })
+            .unwrap_or_else(|| panic!("missing element bounds for `{id}`"))
+            .center();
+        visual.simulate_click(center, Default::default());
+        visual.run_until_parked();
+        draw_twice(visual);
+    }
+
     #[test]
     fn agents_read_by_their_display_names() {
-        let s = parse_status(&serde_json::json!({
-            "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
+        let s = parse_status(&json!({
+            "cli": { "path": "/x/broscribe", "link": { "path": "/l", "state": "ours" } },
             "agents": [
-                {"name": "agy", "display_name": "Antigravity CLI", "path": "/b/agy"},
-                {"name": "cursor", "path": "/h/.cursor"},
-                {"name": "newcomer", "display_name": "", "path": "/b/newcomer"}
+                { "name": "agy", "display_name": "Antigravity CLI", "path": "/b/agy" },
+                { "name": "cursor", "path": "/h/.cursor" },
+                { "name": "newcomer", "display_name": "", "path": "/b/newcomer" }
             ],
-            "mcp": {"enabled": false}
+            "mcp": { "enabled": false }
         }))
         .unwrap();
         let names: Vec<&str> = s.agents.iter().map(|a| a.display_name.as_str()).collect();
         assert_eq!(names, ["Antigravity CLI", "Cursor", "newcomer"]);
-        // Every registry agent has its name, never its id.
-        for (id, name) in [
-            ("claude", "Claude Code"),
-            ("codex", "Codex"),
-            ("gemini", "Gemini CLI"),
-            ("agy", "Antigravity CLI"),
-            ("cursor", "Cursor"),
-            ("copilot", "GitHub Copilot"),
-            ("opencode", "OpenCode"),
-            ("windsurf", "Windsurf"),
-        ] {
-            assert_eq!(tool_name(id), name);
-        }
-        let ids = AGENTS_TOML
-            .lines()
-            .filter(|l| l.trim() == "[[agent]]")
-            .count();
-        assert_eq!(ids, 8, "a new registry agent needs a line above");
-        assert_eq!(
-            skill_label_in(Locale::EnUs, "agy"),
-            "Skill for Antigravity CLI"
-        );
-        assert_eq!(skill_label_in(Locale::EnUs, "agents"), "BroScribe skill");
-        assert_eq!(
-            item_label_in(Locale::EnUs, "skill:copilot"),
-            "GitHub Copilot skill"
-        );
-        assert_eq!(
-            item_label_in(Locale::EnUs, "skill:agents"),
-            "BroScribe skill"
-        );
-        assert_eq!(item_label_in(Locale::EnUs, "link"), "Terminal command");
-        assert_eq!(
-            item_label_in(Locale::EnUs, "setting:skill_enabled"),
-            "the saved skill setting"
-        );
+    }
+
+    #[gpui::test]
+    fn tools_summary_formats_tokens_once_across_locales(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = agents_state(cx, dir.path());
+        let view = cx.new(|_| AgentsView::new(state));
+        let summary = McpToolsSummary {
+            preset: McpToolsPreset::Basic,
+            enabled_count: 12,
+            total_count: 197,
+            tokens: 1800,
+            defaulted_from_upgrade: false,
+        };
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.format_tools_summary(Locale::EnUs, &summary),
+                "Basic · 12 of 197 tools · about 1.8k tokens"
+            );
+            assert_eq!(
+                this.format_tools_summary(Locale::FrFr, &summary),
+                "De base · 12 sur 197 outils · environ 1,8\u{a0}k jetons"
+            );
+            assert_eq!(
+                this.format_tools_summary(Locale::PtBr, &summary),
+                "Básicas · 12 de 197 ferramentas · cerca de 1,8 mil tokens"
+            );
+        });
     }
 
     #[test]
-    fn answers_parse_leniently() {
-        assert_eq!(parse_status(&serde_json::json!({"providers": []})), None);
-        let s = parse_status(&serde_json::json!({
-            "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
-            "agents": [{"name": "codex", "path": "/b/codex"}, {"path": "/no-name"}],
-            "skills": [{"target": "agents", "path": "/s", "state": "outdated"}],
-            "mcp": {"enabled": true}
+    fn parse_status_handles_new_and_legacy_shapes() {
+        let full = parse_status(&json!({
+            "cli": {
+                "path": "/bin/broscribe",
+                "link": { "path": "/local/bin/broscribe", "state": "ours" }
+            },
+            "agents": [{ "name": "agy", "display_name": "Antigravity CLI", "path": "/bin/agy" }],
+            "skills": [{
+                "target": "agents",
+                "path": "/home/.agents/skills/broscribe/SKILL.md",
+                "state": "current",
+                "layout": "canonical"
+            }],
+            "skill_enabled": true,
+            "mcp": {
+                "enabled": true,
+                "tools": {
+                    "preset": "read",
+                    "enabled_count": 48,
+                    "total_count": 197,
+                    "tokens": 6400,
+                    "defaulted_from_upgrade": true
+                },
+                "last": {
+                    "action": "register",
+                    "at": "2026-12-16T09:00:00+00:00",
+                    "agents": [{ "name": "claude", "ok": true, "action": "register" }]
+                }
+            }
         }))
-        .unwrap();
-        assert_eq!(s.link_state, "ours");
-        assert_eq!(s.agents.len(), 1);
-        assert_eq!(s.skills[0].state, "outdated");
-        assert!(s.mcp_enabled);
-        assert_eq!(s.last_registration, None, "no `mcp.last`");
-        let s = parse_status(&serde_json::json!({
-            "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
-            "mcp": {"enabled": true, "last": {"action": "disable", "at": "2026-11-15T12:00:00Z",
-                    "agents": [{"name": "gemini", "ok": false, "error": "x"}, {"ok": true}]}}
+        .expect("full status");
+        assert!(full.skill_enabled);
+        let tools = full.mcp.tools.as_ref().expect("tools summary");
+        assert_eq!(tools.preset, McpToolsPreset::Read);
+        assert_eq!(tools.enabled_count, 48);
+        assert_eq!(tools.total_count, 197);
+        assert_eq!(tools.tokens, 6400);
+        assert!(tools.defaulted_from_upgrade);
+
+        assert_eq!(parse_status(&json!({ "providers": [] })), None);
+
+        let unsupported = parse_status(&json!({
+            "cli": { "path": "C:\\broscribe.exe", "link": { "path": "", "state": "unsupported" } },
+            "agents": [],
+            "skills": [{ "target": "agents", "path": "C:\\skills\\SKILL.md", "state": "missing" }],
+            "skill_enabled": false,
+            "mcp": { "enabled": false }
         }))
-        .unwrap();
-        let last = s.last_registration.unwrap();
-        assert_eq!(last.action, "disable");
-        assert_eq!(last.at, "2026-11-15T12:00:00Z");
-        assert_eq!(
-            last.agents,
-            [AgentResult {
-                name: "gemini".into(),
-                error: Some("x".into()),
-                action: None,
-            }]
-        );
-        let (items, status) = parse_items(&serde_json::json!({"results": [
-            {"item": "link", "path": "/l", "ok": true, "error": null},
-            {"item": "skill:claude", "path": "/c", "ok": false, "error": "x"},
-            {"item": "skill:agents", "path": "/a", "ok": false, "error": null},
-            {"item": "link", "path": "/l", "ok": true, "skipped": "unsupported", "error": null}
-        ]}));
-        assert_eq!(status, None);
-        assert_eq!(items[0].error, None);
-        assert_eq!(items[0].skipped, None);
-        assert_eq!(items[1].error.as_deref(), Some("x"));
-        assert!(
-            items[2].error.is_some(),
-            "a failure without text is still one"
-        );
-        assert_eq!(items[3].error, None, "a skipped item is not a failure");
-        assert_eq!(items[3].skipped.as_deref(), Some("unsupported"));
-        assert_eq!(parse_mcp(&serde_json::json!({"agents": []})), None);
-        let m = parse_mcp(&serde_json::json!({"enabled": false, "agents": [
-            {"name": "gemini", "ok": true, "error": null}]}))
-        .unwrap();
-        assert!(!m.enabled && m.agents[0].error.is_none());
-        assert_eq!(
-            shell_quote("/Apps/BroScribe.app/x"),
-            "/Apps/BroScribe.app/x"
-        );
-        assert_eq!(shell_quote("/a b/it's"), r"'/a b/it'\''s'");
-    }
-
-    fn agents_window<'a>(
-        cx: &'a mut TestAppContext,
-        dir: &Path,
-    ) -> (Entity<AgentsView>, &'a mut gpui::VisualTestContext) {
-        let state = agents_state(cx, dir);
-        cx.update(gpui::init);
-        let (view, cx) = cx.add_window_view(move |_, _| AgentsView::new(state));
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
-        (view, cx)
-    }
-
-    fn has_error(lines: &[Line], needle: &str) -> bool {
-        lines.iter().any(|(e, t)| *e && t.contains(needle))
-    }
-
-    fn has_ok(lines: &[Line], needle: &str) -> bool {
-        lines.iter().any(|(e, t)| !*e && t.contains(needle))
+        .expect("windows unsupported link status");
+        assert_eq!(unsupported.link_state, "unsupported");
+        assert!(!unsupported.skill_enabled);
     }
 
     #[gpui::test]
-    fn install_and_uninstall_run_the_cli_and_show_each_item(cx: &mut TestAppContext) {
+    fn install_uninstall_details_and_legacy_gemini_hiding(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        assert_eq!(commands(dir.path()), ["agents status"]);
-        view.read_with(cx, |this, _| {
-            let s = this.status().unwrap().as_ref().unwrap();
-            assert_eq!(s.link_state, "missing");
-            assert_eq!(s.agents[0].name, "claude");
-            assert_eq!(s.skills[1].state, "foreign");
-            assert!(!this.can_uninstall());
-        });
-        // The shared controls are drawn.
-        cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(600.)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("agents-actions").is_some());
-        assert!(cx.debug_bounds("mcp-actions").is_some());
+        let state = agents_state(cx, dir.path());
+        let (view, visual) = mount_agents(cx, state);
 
-        // Children run on the background executor: until it is driven, the
-        // install is still running.
-        view.update(cx, |this, cx| {
-            this.install(cx);
-            assert_eq!(this.running(), Some(AgentsAction::Install));
-            assert!(!this.controls_enabled());
-            // Nothing else starts while it runs.
-            this.uninstall(cx);
-            this.set_mcp(true, cx);
-            this.register(cx);
-            this.reload(cx);
-            assert_eq!(this.running(), Some(AgentsAction::Install));
-        });
-        cx.run_until_parked();
-        assert_eq!(commands(dir.path()), ["agents status", "agents install"]);
-        view.read_with(cx, |this, _| {
-            assert!(this.controls_enabled());
-            let s = this.status().unwrap().as_ref().unwrap();
-            assert_eq!(s.link_state, "ours", "the answer's status is taken in");
-            let items = this.item_lines_in(Locale::EnUs);
-            assert_eq!(items.len(), 3, "{items:?}");
-            assert!(has_ok(&items, "/synthetic/home/.local/bin/broscribe"));
-            assert!(has_ok(&items, "/synthetic/home/.agents/skills/broscribe"));
-            // The cause is a separate sentence without the private file path (WRT-08).
-            assert!(
-                has_error(&items, ". BroScribe couldn't read or write a file."),
-                "{items:?}"
-            );
-        });
-        view.update(cx, |this, cx| this.uninstall(cx));
-        cx.run_until_parked();
-        assert_eq!(
-            commands(dir.path()),
-            ["agents status", "agents install", "agents uninstall"]
-        );
-        view.read_with(cx, |this, _| {
-            assert_eq!(
-                this.status().unwrap().as_ref().unwrap().link_state,
-                "missing"
-            );
-            assert_eq!(this.item_lines_in(Locale::EnUs).len(), 1);
-        });
-    }
+        // Initial: skill off, foreign claude conflict (skills[1]) shown cleanly without already_exists error noise.
+        assert!(has_node(visual, "agents-skill-conflict-1"));
+        click_id(visual, "agents-skill-switch");
+        assert!(commands(dir.path()).iter().any(|c| c == "agents install"));
+        assert!(view.read_with(visual, |v, _| {
+            let s = v.status().unwrap().as_ref().unwrap();
+            skill_switch_on(s)
+        }));
 
-    #[gpui::test]
-    fn mcp_switch_and_register_run_the_cli_and_show_each_agent(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        view.update(cx, |this, cx| {
-            assert_eq!(this.mcp_enabled(), Some(false));
-            // Already off: nothing runs.
-            this.set_mcp(false, cx);
-            assert_eq!(this.running(), None);
-            this.set_mcp(true, cx);
-            assert_eq!(this.running(), Some(AgentsAction::EnableMcp));
-            assert!(!this.controls_enabled());
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.mcp_enabled(), Some(true));
-            let lines = this.mcp_lines_in(Locale::EnUs);
-            assert!(has_ok(&lines, "Claude Code"), "{lines:?}");
-            assert!(
-                has_error(&lines, "Check the tool’s MCP settings and try again."),
-                "{lines:?}"
-            );
-        });
-        // Registering again always runs `mcp enable`.
-        view.update(cx, |this, cx| this.register(cx));
-        cx.run_until_parked();
-        view.update(cx, |this, cx| this.set_mcp(false, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            commands(dir.path()),
-            ["agents status", "mcp enable", "mcp enable", "mcp disable"]
-        );
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.mcp_enabled(), Some(false));
-            assert!(has_ok(&this.mcp_lines_in(Locale::EnUs), "Claude Code"));
-            assert!(this.controls_enabled());
-        });
-    }
-
-    #[gpui::test]
-    fn mixed_install_and_mcp_results_follow_the_language_without_running_again(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        view.update(cx, |this, cx| this.install(cx));
-        cx.run_until_parked();
-        view.update(cx, |this, cx| this.set_mcp(true, cx));
-        cx.run_until_parked();
-
-        for (locale, registered, profiles, events) in [
-            (
-                Locale::PtBr,
-                "Claude Code: registro concluído",
-                "todos os perfis da biblioteca",
-                "próximos eventos",
-            ),
-            (
-                Locale::FrFr,
-                "Claude Code : enregistrement effectué",
-                "tous les profils de la bibliothèque",
-                "événements à venir",
-            ),
-            (
-                Locale::EnUs,
-                "Claude Code: registered",
-                "all profiles in your library",
-                "upcoming calendar events",
-            ),
-        ] {
-            cx.update(|_, cx| i18n::apply_locale(locale, cx));
-            cx.run_until_parked();
-            let tree = cx.update(crate::ui::a11y_tree::draw_and_read);
-            let name = |id| tree.nodes[tree.find(id)].name.as_str();
-            assert_eq!(name("mcp-switch"), i18n::t_in(locale, Key::AiToolsMcpLabel));
-            let scope = name("agents-mcp-note");
-            assert!(
-                scope.contains(profiles) && scope.contains(events),
-                "{scope}"
-            );
-            assert_eq!(name("agents-mcp-line-0"), registered);
-            assert!(name("agents-mcp-line-1").contains("Codex"));
-            assert!(name("agents-mcp-line-1").ends_with(i18n::t_in(locale, Key::AiToolsCheckTool)));
-            assert_eq!(
-                name("agents-mcp-last-change"),
-                last_change_in(locale, "2026-11-16T12:00:00Z").unwrap()
-            );
-            assert!(
-                name("agents-installed-state-2").ends_with(i18n::t_in(locale, Key::AiToolsForeign))
-            );
-            assert!(name("agents-item-line-0").contains("/synthetic/home/.local/bin/broscribe"));
-            assert!(
-                name("agents-item-line-2").ends_with(i18n::t_in(locale, Key::FeedbackCauseFile))
-            );
-            assert!(
-                tree.nodes
-                    .iter()
-                    .all(|node| !node.name.contains("/synthetic/private")
-                        && !node.name.contains("vendor failure"))
-            );
-        }
-        assert_eq!(
-            commands(dir.path()),
-            ["agents status", "agents install", "mcp enable"]
-        );
-    }
-
-    /// SET-05 and §4.2 Agent access: every line of the section is a named
-    /// node. The wait before the first answer is a status; each item's state
-    /// is a label read in place (a foreign item a status); a finished action's
-    /// lines are statuses and its failures alerts, one per item and agent.
-    #[gpui::test]
-    fn agent_access_lines_are_named_by_role(cx: &mut TestAppContext) {
-        use crate::ui::spoken_log::{self, assert_distinct, node};
-
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        let named = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    spoken_log::while_building(|| Render::render(this, window, cx)).1
-                })
-            })
-        };
-
-        view.update(cx, |this, _| this.status = None);
-        let waiting = named(cx);
-        assert_eq!(
-            node(&waiting, "agents-status-line-0"),
-            (Role::Status, "Checking AI tools…")
-        );
-
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
-        let loaded = named(cx);
-        assert_distinct(&loaded, &[]);
-        assert_eq!(node(&loaded, "agents-mcp-title"), (Role::Label, MCP_LABEL));
-        assert_eq!(
-            node(&loaded, "agents-installed-state-0"),
-            (Role::Status, "Terminal command · Not installed")
-        );
-        assert_eq!(
-            node(&loaded, "agents-installed-path-0"),
-            (Role::Label, "/synthetic/home/.local/bin/broscribe")
-        );
-        let state = loaded
+        // Expand Details: Shared folder + Claude Code (Name in use) + Codex (Reads it directly) visible, Gemini hidden.
+        click_id(visual, "agents-skill-details");
+        assert!(has_node(visual, "agents-details-intro"));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let dump = tree
+            .nodes
             .iter()
-            .position(|(id, ..)| id == "agents-installed-state-0")
-            .unwrap();
-        let path = loaded
-            .iter()
-            .position(|(id, ..)| id == "agents-installed-path-0")
-            .unwrap();
-        assert!(state < path);
-        assert_eq!(
-            node(&loaded, "agents-installed-state-2"),
-            (
-                Role::Status,
-                "Skill for Claude Code · Another program uses this name. BroScribe leaves it alone."
-            )
-        );
-        assert_eq!(
-            node(&loaded, "agents-detected").1,
-            "Installed AI tools: Claude Code, Codex"
-        );
-        view.update(cx, |this, cx| this.install(cx));
-        cx.run_until_parked();
-        let installed = named(cx);
-        assert_distinct(&installed, &[]);
-        assert_eq!(
-            node(&installed, "agents-item-line-0"),
-            (
-                Role::Status,
-                "Terminal command: /synthetic/home/.local/bin/broscribe done."
-            )
-        );
-        assert_eq!(
-            node(&installed, "agents-item-line-2"),
-            (
-                Role::Alert,
-                "Couldn't change Claude Code skill. BroScribe couldn't read or write a file."
-            )
-        );
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dump.contains("Shared folder"), "{dump}");
+        assert!(dump.contains("Claude Code"), "{dump}");
+        assert!(dump.contains("Codex"), "{dump}");
+        assert!(dump.contains("Reads it directly"), "{dump}");
+        assert!(!dump.contains("Gemini CLI"), "{dump}");
 
-        view.update(cx, |this, cx| this.set_mcp(true, cx));
-        cx.run_until_parked();
-        let registered = named(cx);
-        assert_eq!(
-            node(&registered, "agents-mcp-line-0"),
-            (Role::Status, "Claude Code: registered")
-        );
-        assert_eq!(
-            node(&registered, "agents-mcp-line-1"),
-            (
-                Role::Alert,
-                "Couldn't register MCP access with Codex. Check the tool’s MCP settings and try again."
-            )
-        );
-    }
-
-    /// SET-05: the generic MCP server command is read by the exact text Copy
-    /// puts on the clipboard, quoting included when the CLI's path has a space.
-    #[gpui::test]
-    fn leaving_a_foreign_skill_alone_uses_the_attention_row(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        let reply = dir.path().join("install.json");
-        let mut result: Value = serde_json::from_slice(&std::fs::read(&reply).unwrap()).unwrap();
-        result["results"][2]["error_code"] = "already_exists".into();
-        std::fs::write(reply, result.to_string()).unwrap();
-        view.update(cx, |this, cx| this.install(cx));
-        cx.run_until_parked();
-        let tree = cx.update(crate::ui::a11y_tree::draw_and_read);
-        let attention = &tree.nodes[tree.find("agents-installed-state-2")];
-        assert_eq!(attention.role, "Status");
-        assert!(attention.name.ends_with("BroScribe leaves it alone."));
-        assert!(tree.nodes.iter().all(|node| node.role != "Alert"));
-    }
-
-    #[gpui::test]
-    fn the_mcp_command_reads_as_what_copy_copies(cx: &mut TestAppContext) {
-        use crate::ui::spoken_log::{self, assert_distinct, node};
-
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        let spaced = "/Applications/Synthetic Scribe.app/Contents/MacOS/broscribe";
-        view.update(cx, |this, cx| {
-            let Some(Ok(status)) = &mut this.status else {
-                panic!("the synthetic status is read");
-            };
-            status.cli = spaced.into();
-            cx.notify();
-        });
-        let named = cx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                spoken_log::while_building(|| Render::render(this, window, cx)).1
-            })
-        });
-        assert_distinct(&named, &[]);
-        let (role, name) = node(&named, "mcp-generic");
-        assert_eq!(role, Role::Code);
-        let name = name.to_owned();
-
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let copy = cx.debug_bounds("mcp-generic-copy").unwrap();
-        cx.simulate_click(copy.center(), gpui::Modifiers::none());
-        let copied = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .expect("Copy wrote the command");
-        assert_eq!(copied, format!("'{spaced}' mcp"));
-        assert_eq!(name, format!("MCP server command: {copied}"));
-        let json_button = cx.debug_bounds("mcp-json-copy").unwrap();
-        cx.simulate_click(json_button.center(), gpui::Modifiers::none());
-        let json = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .unwrap();
-        let decoded: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            decoded["mcpServers"]["broscribe"],
-            serde_json::json!({"command": spaced, "args": ["mcp"]})
-        );
-
-        // A live language change should relabel the copy receipt, leaving the
-        // quoted command in the accessible name and clipboard JSON intact.
-        for locale in [Locale::PtBr, Locale::FrFr] {
-            cx.update(|_, cx| i18n::apply_locale(locale, cx));
-            let tree = cx.update(crate::ui::a11y_tree::draw_and_read);
-            assert_eq!(
-                tree.nodes[tree.find("mcp-generic")].name,
-                i18n::fmt_in(locale, Key::AiToolsMcpCommand, &[("command", &copied)])
-            );
-            assert_eq!(
-                tree.nodes[tree.find("mcp-generic-copied")].name,
-                i18n::t_in(locale, Key::TemplatesCopied)
-            );
-            assert_eq!(
-                cx.read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .as_deref(),
-                Some(json.as_str())
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn mcp_switch_and_disclosure_are_in_the_accessibility_tree(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        let read =
-            |cx: &mut gpui::VisualTestContext| cx.update(crate::ui::a11y_tree::draw_and_read);
-        let tree = read(cx);
-        let switch = &tree.nodes[tree.find("mcp-switch")];
-        assert_eq!(
-            (switch.role.as_str(), switch.name.as_str()),
-            ("Switch", MCP_LABEL)
-        );
-        let scope = &tree.nodes[tree.find("agents-mcp-note")].name;
-        assert!(scope.contains("transcripts") && scope.contains("summaries"));
-        assert!(scope.contains("email addresses") && scope.contains("AI service"));
-        assert!(
-            tree.nodes
-                .iter()
-                .all(|node| node.element_id.as_deref() != Some("mcp-register"))
-        );
-        view.update(cx, |this, cx| this.set_mcp(true, cx));
-        cx.run_until_parked();
-        let tree = read(cx);
-        assert_eq!(tree.nodes[tree.find("mcp-register")].name, "Register again");
-    }
-
-    #[gpui::test]
-    fn the_saved_last_registration_is_shown_until_one_runs(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        view.read_with(cx, |this, _| {
-            assert!(this.mcp_lines_in(Locale::EnUs).is_empty())
-        });
-        let mut status: Value =
+        // Outdated skill shows Update skill button inside Details.
+        let mut outdated: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
                 .unwrap();
-        status["mcp"]["last"] = serde_json::json!({
-            "action": "enable", "at": "2026-11-15T12:00:00Z",
-            "agents": [{"name": "claude", "ok": true, "error": null},
-                       {"name": "codex", "ok": false, "error": "synthetic vendor outage"}]
-        });
-        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            let lines = this.mcp_lines_in(Locale::EnUs);
-            assert!(
-                has_ok(&lines, "Last change (turned on): Claude Code registered"),
-                "{lines:?}"
-            );
-            assert!(
-                has_error(
-                    &lines,
-                    "Last change (turned on): Codex didn't finish. Check the tool’s MCP settings and try again."
-                ),
-                "{lines:?}"
-            );
-        });
-        let tree = cx.update(crate::ui::a11y_tree::draw_and_read);
+        outdated["skills"][0]["state"] = "outdated".into();
+        outdated["skill_enabled"] = true.into();
+        std::fs::write(dir.path().join("status.json"), outdated.to_string()).unwrap();
+        view.update(visual, |v, cx| v.reload(cx));
+        visual.run_until_parked();
+        assert!(has_node(visual, "agents-update-skill"));
+        click_id(visual, "agents-update-skill");
         assert_eq!(
-            tree.nodes[tree.find("agents-mcp-last-change")].name,
-            last_change_in(Locale::EnUs, "2026-11-15T12:00:00Z").unwrap()
-        );
-        // An explicit change here replaces the previous registration result.
-        view.update(cx, |this, cx| this.set_mcp(true, cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            let lines = this.mcp_lines_in(Locale::EnUs);
-            assert!(lines.iter().all(|(_, t)| !t.contains("Last change")));
-            assert!(
-                has_error(&lines, "Check the tool’s MCP settings and try again."),
-                "{lines:?}"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn a_failed_command_is_shown_and_the_status_reloaded(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        // The CLI answers `mcp enable` without its flag.
-        std::fs::write(dir.path().join("mcp-enable.json"), "{}").unwrap();
-        view.update(cx, |this, cx| this.set_mcp(true, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            commands(dir.path()),
-            ["agents status", "mcp enable", "agents status"]
-        );
-        // Preserve the malformed reply while a subsequent install and
-        // status reload both fail. None of these failures freeze English.
-        std::fs::write(dir.path().join("fail-cli"), "").unwrap();
-        view.update(cx, |this, cx| this.install(cx));
-        cx.run_until_parked();
-        assert!(view.read_with(cx, |this, _| this.controls_enabled()));
-        for locale in Locale::ALL {
-            cx.update(|_, cx| i18n::apply_locale(locale, cx));
-            let tree = cx.update(crate::ui::a11y_tree::draw_and_read);
-            for (id, what, cause) in [
-                (
-                    "agents-status-error",
-                    Key::FeedbackSettingsTools,
-                    Key::FeedbackCauseToolFailed,
-                ),
-                (
-                    "agents-item-line-0",
-                    Key::FeedbackSettingsAgentAccess,
-                    Key::FeedbackCauseToolFailed,
-                ),
-                (
-                    "agents-mcp-line-0",
-                    Key::FeedbackSettingsMcpAccess,
-                    Key::CommonUnexpectedAnswer,
-                ),
-            ] {
-                let node = &tree.nodes[tree.find(id)];
-                assert_eq!(node.role, "Alert");
-                assert_eq!(
-                    node.name,
-                    failure_text(i18n::t_in(locale, what), i18n::t_in(locale, cause), "")
-                );
-            }
-        }
-    }
-
-    /// Off macOS and Linux the CLI reports no link: status and install say
-    /// the Terminal command is not available instead of a path or "done".
-    #[gpui::test]
-    fn an_unsupported_link_is_hidden_and_only_owned_items_enable_remove(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        let read = |name: &str| -> Value {
-            serde_json::from_slice(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
-        };
-        let mut status = read("status.json");
-        status["cli"]["link"]["state"] = "unsupported".into();
-        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
-        let mut install = read("install.json");
-        install["results"][0] = serde_json::json!({"item": "link",
-            "path": "/synthetic/home/.local/bin/broscribe",
-            "ok": true, "skipped": "unsupported", "error": null});
-        install["status"] = status;
-        std::fs::write(dir.path().join("install.json"), install.to_string()).unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
-
-        let tree = cx.update(crate::ui::a11y_tree::draw_and_read);
-        assert_eq!(
-            tree.nodes[tree.find("agents-install")].name,
-            "Install skill"
-        );
-        assert!(
-            tree.nodes
+            commands(dir.path())
                 .iter()
-                .all(|node| node.element_id.as_deref() != Some("agents-installed-state-0"))
+                .filter(|c| *c == "agents install")
+                .count(),
+            2
         );
-        view.update(cx, |this, cx| {
-            assert!(!this.can_uninstall());
-            this.uninstall(cx);
+
+        // Windows unsupported link hides Terminal command row and chooses skill-only off message.
+        let win_status = json!({
+            "cli": { "path": "C:\\broscribe.exe", "link": { "path": "", "state": "unsupported" } },
+            "agents": [],
+            "skills": [{ "target": "agents", "path": "C:\\skills\\SKILL.md", "state": "missing" }],
+            "skill_enabled": false,
+            "mcp": { "enabled": false }
         });
-        assert!(
-            !commands(dir.path())
-                .iter()
-                .any(|command| command == "agents uninstall")
-        );
-        view.update(cx, |this, cx| this.install(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            let items = this.item_lines_in(Locale::EnUs);
-            assert!(
-                items
-                    .iter()
-                    .all(|(_, line)| !line.contains("Terminal command")),
-                "{items:?}"
-            );
-            assert!(has_ok(&items, "/synthetic/home/.agents/skills/broscribe"));
-            assert!(!this.can_uninstall());
-            assert_eq!(this.install_label_in(Locale::EnUs), "Install skill");
-        });
+        std::fs::write(dir.path().join("status.json"), win_status.to_string()).unwrap();
+        view.update(visual, |v, cx| v.reload(cx));
+        visual.run_until_parked();
+        draw_twice(visual);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let dump = tree
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dump.contains("no agent has the BroScribe skill."), "{dump}");
+        assert!(!dump.contains("Terminal command"), "{dump}");
     }
 
     #[gpui::test]
     fn skill_setting_failure_maps_unreadable_config_to_user_text(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
-        let reply = dir.path().join("uninstall.json");
-        let mut result: Value = serde_json::from_slice(&std::fs::read(&reply).unwrap()).unwrap();
-        result["results"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({
-                "item": "setting:skill_enabled",
-                "path": "/tmp/synthetic-secret/config.toml",
-                "ok": false,
-                "error_code": "invalid_input",
-                "error": "/tmp/synthetic-secret/config.toml: TOML parse error at line 1",
-                "skipped": null
-            }));
-        std::fs::write(reply, result.to_string()).unwrap();
-        view.update(cx, |this, cx| this.install(cx));
-        cx.run_until_parked();
-        view.update(cx, |this, cx| this.uninstall(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            let items = this.item_lines_in(Locale::EnUs);
-            let (_, line) = items
-                .iter()
-                .find(|(err, line)| *err && line.contains("the saved skill setting"))
-                .expect("mapped setting error row");
-            assert!(
-                line.contains(crate::jobs::SETTINGS_FILE_UNREADABLE),
-                "{line}"
-            );
-            assert!(!line.contains("synthetic-secret"), "{line}");
-            assert!(!line.contains("TOML parse error"), "{line}");
-        });
+        let state = agents_state(cx, dir.path());
+        let status: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
+                .unwrap();
+        std::fs::write(
+            dir.path().join("install.json"),
+            json!({
+                "results": [{
+                    "item": "setting:skill_enabled",
+                    "path": "/private/profile/config.toml",
+                    "ok": false,
+                    "error": "read /private/profile/config.toml: invalid toml",
+                    "error_code": "config"
+                }],
+                "status": status
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (_view, visual) = mount_agents(cx, state);
+        click_id(visual, "agents-skill-switch");
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let err_node = &tree.nodes[tree.find("agents-skill-error")];
+        assert!(
+            err_node.name.contains("the saved skill setting"),
+            "{}",
+            err_node.name
+        );
+        assert!(
+            !err_node.name.contains("/private/profile/config.toml"),
+            "{}",
+            err_node.name
+        );
+        assert!(!err_node.name.contains("(config)"), "{}", err_node.name);
     }
 
     #[gpui::test]
-    fn parse_status_and_render_respect_per_agent_registration_actions(cx: &mut TestAppContext) {
-        let s = parse_status(&serde_json::json!({
-            "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
-            "mcp": {"enabled": true, "last": {
-                "action": "enable",
-                "at": "2026-11-15T12:00:00Z",
-                "agents": [
-                    {"name": "codex", "ok": true, "error": null},
-                    {"name": "claude", "ok": true, "error": null, "action": "unregister"},
-                    {"name": "gemini", "ok": false, "error": "x", "action": "register"}
-                ]
-            }}
-        }))
-        .unwrap();
-        let last = s.last_registration.unwrap();
-        assert_eq!(last.agents[0].action, None);
-        assert_eq!(last.agents[1].action.as_deref(), Some("unregister"));
-        assert_eq!(last.agents[2].action.as_deref(), Some("register"));
-
+    fn mcp_switch_per_agent_registration_errors_and_copy(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = agents_window(cx, dir.path());
+        let state = agents_state(cx, dir.path());
+        let mut status: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
+                .unwrap();
+        status["mcp"]["tools"]["defaulted_from_upgrade"] = true.into();
+        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
 
-        // First-ever `mcp register codex` with no prior global enable/disable record.
-        std::fs::write(
-            dir.path().join("status.json"),
-            serde_json::json!({
-                "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
-                "agents": [],
-                "skills": [],
-                "mcp": {"enabled": false, "last": {
-                    "action": "register",
-                    "at": "2026-11-15T12:01:00Z",
-                    "agents": [{"name": "codex", "ok": true, "error": null, "action": "register"}]
-                }}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            let lines = this.last_registration_lines_in(Locale::EnUs);
-            assert_eq!(lines, [(false, "Last change: Codex registered".to_owned())]);
-        });
+        let (view, visual) = mount_agents(cx, state);
+        assert!(has_node(visual, "mcp-off-note"));
+        assert!(!has_node(visual, "mcp-choose-tools"));
 
-        // `mcp enable` followed by `mcp unregister claude` and a failed `mcp register gemini`.
-        std::fs::write(
-            dir.path().join("status.json"),
-            serde_json::json!({
-                "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
-                "agents": [],
-                "skills": [],
-                "mcp": {"enabled": true, "last": {
-                    "action": "enable",
-                    "at": "2026-11-15T12:02:00Z",
-                    "agents": [
-                        {"name": "codex", "ok": true, "error": null},
-                        {"name": "claude", "ok": true, "error": null, "action": "unregister"},
-                        {"name": "gemini", "ok": false, "error": "timed out", "action": "register"}
-                    ]
-                }}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, _| {
-            let lines = this.last_registration_lines_in(Locale::EnUs);
-            assert_eq!(
-                lines[0],
-                (
-                    false,
-                    "Last change (turned on): Codex registered".to_owned()
-                )
-            );
-            assert_eq!(
-                lines[1],
-                (
-                    false,
-                    "Last change: Claude Code registration removed".to_owned()
-                )
-            );
-            assert!(lines[2].0, "{:?}", lines[2]);
-            assert!(
-                lines[2]
-                    .1
-                    .starts_with("Last change: Gemini CLI didn't finish."),
-                "{:?}",
-                lines[2]
-            );
-            assert!(lines[2].1.contains("Timed out."), "{:?}", lines[2]);
-            for locale in [Locale::PtBr, Locale::FrFr] {
-                let lines = this.mcp_lines_in(locale);
-                let heading = i18n::t_in(locale, Key::FeedbackSettingsLast);
-                let action = i18n::t_in(locale, Key::FeedbackSettingsLastOn);
-                assert_eq!(
-                    lines[0].1,
-                    i18n::fmt_in(
-                        locale,
-                        Key::AiToolsLastRegistered,
-                        &[("action", action), ("tool", "Codex")]
-                    )
-                );
-                assert_eq!(
-                    lines[1].1,
-                    i18n::fmt_in(
-                        locale,
-                        Key::AiToolsLastUnregistered,
-                        &[("action", heading), ("tool", "Claude Code")]
-                    )
-                );
-                assert!(
-                    lines[2]
-                        .1
-                        .contains(i18n::t_in(locale, Key::AiToolsTimedOut))
-                );
-            }
+        // Turn MCP on: upgrade notice, Choose tools, per-agent rows, Last change, Connect another app appear.
+        click_id(visual, "mcp-switch");
+        assert!(commands(dir.path()).iter().any(|c| c == "mcp enable"));
+        assert!(has_node(visual, "mcp-upgrade-notice"));
+        assert!(has_node(visual, "mcp-choose-tools"));
+        assert!(has_node(visual, "mcp-last-change"));
+        assert!(has_node(visual, "mcp-other-disclosure"));
+
+        // Claude registered initially by fake `mcp enable`: clicking its button unregisters it.
+        click_id(visual, "mcp-agent-claude");
+        assert!(
+            commands(dir.path())
+                .iter()
+                .any(|c| c == "mcp unregister claude")
+        );
+
+        // Re-register Claude; simulate not_found error.
+        std::fs::write(dir.path().join("fail-register-not-found"), b"").unwrap();
+        click_id(visual, "mcp-agent-claude");
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let err = &tree.nodes[tree.find("mcp-error")];
+        assert!(
+            err.name.contains("wasn't found on this computer"),
+            "{}",
+            err.name
+        );
+        std::fs::remove_file(dir.path().join("fail-register-not-found")).unwrap();
+
+        // Successful register clears error.
+        click_id(visual, "mcp-agent-claude");
+        assert!(!has_node(visual, "mcp-error"));
+        assert!(
+            commands(dir.path())
+                .iter()
+                .any(|c| c == "mcp register claude")
+        );
+
+        // Vendor refusal never echoes raw stderr and shows safe guidance.
+        std::fs::write(dir.path().join("fail-register-vendor"), b"").unwrap();
+        click_id(visual, "mcp-agent-codex");
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let err = &tree.nodes[tree.find("mcp-error")];
+        assert!(
+            !err.name.contains("synthetic vendor refusal"),
+            "{}",
+            err.name
+        );
+        assert!(
+            err.name
+                .contains(i18n::t_in(Locale::EnUs, Key::SettingsAiToolsCheckTool)),
+            "{}",
+            err.name
+        );
+        std::fs::remove_file(dir.path().join("fail-register-vendor")).unwrap();
+
+        // Vendor timeout adds localized timed-out sentence without raw stderr.
+        std::fs::write(dir.path().join("fail-register-timeout"), b"").unwrap();
+        click_id(visual, "mcp-agent-codex");
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let err = &tree.nodes[tree.find("mcp-error")];
+        assert!(!err.name.contains("codex mcp add"), "{}", err.name);
+        assert!(
+            err.name
+                .contains(i18n::t_in(Locale::EnUs, Key::SettingsAiToolsTimedOut)),
+            "{}",
+            err.name
+        );
+        assert!(
+            err.name
+                .contains(i18n::t_in(Locale::EnUs, Key::SettingsAiToolsCheckTool)),
+            "{}",
+            err.name
+        );
+        std::fs::remove_file(dir.path().join("fail-register-timeout")).unwrap();
+
+        // Re-register Codex to clear error before copy checks.
+        click_id(visual, "mcp-agent-codex");
+        assert!(!has_node(visual, "mcp-error"));
+
+        // Expand Connect another app and test Copy command + Copy JSON.
+        click_id(visual, "mcp-other-disclosure");
+        assert!(has_node(visual, "mcp-copy-command"));
+        click_id(visual, "mcp-copy-command");
+        let expected_cmd = view.read_with(visual, |v, cx| mcp_command(&v.cli_path(cx)));
+        let clip_cmd = visual
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text().map(|s| s.to_string()));
+        assert_eq!(clip_cmd.as_deref(), Some(expected_cmd.as_str()));
+
+        click_id(visual, "mcp-copy-json");
+        let expected_json = view.read_with(visual, |v, cx| mcp_json(&v.cli_path(cx)));
+        let clip_json = visual
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text().map(|s| s.to_string()));
+        assert_eq!(clip_json.as_deref(), Some(expected_json.as_str()));
+    }
+
+    #[gpui::test]
+    fn choose_tools_presets_search_toggles_errors_and_locales(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = agents_state(cx, dir.path());
+        let mut status: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
+                .unwrap();
+        status["mcp"]["enabled"] = true.into();
+        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
+
+        seed_tools_report(dir.path());
+        let mut tools: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("tools.json")).unwrap()).unwrap();
+        tools["mcp_enabled"] = true.into();
+        tools["defaulted_from_upgrade"] = true.into();
+        tools["unknown_tools"] = json!(["removed_legacy_tool"]);
+        std::fs::write(dir.path().join("tools.json"), tools.to_string()).unwrap();
+
+        let (view, visual) = mount_agents(cx, state);
+        click_id(visual, "mcp-choose-tools");
+        assert!(view.read_with(visual, |v, _| v.is_choosing_tools()));
+        assert!(commands(dir.path()).iter().any(|c| c == "mcp tools show"));
+        assert!(has_node(visual, "mcp-tools-upgrade-banner"));
+        assert!(has_node(visual, "mcp-tools-unknown-banner"));
+
+        // Select Read only preset -> writes "read" via stdin, clears upgrade banner.
+        click_id(visual, "mcp-preset-read");
+        assert!(
+            commands(dir.path())
+                .iter()
+                .any(|c| c == "mcp tools set --spec-stdin")
+        );
+        assert_eq!(
+            view.read_with(visual, |v, _| v.tools_report.as_ref().unwrap().preset),
+            McpToolsPreset::Read
+        );
+        assert!(!has_node(visual, "mcp-tools-upgrade-banner"));
+
+        // Expand "Editing meetings" and toggle tag_meeting (tool index 5) -> switches to Custom.
+        click_id(visual, "mcp-tool-group-toggle-2");
+        click_id(visual, "mcp-tool-5");
+        assert_eq!(
+            view.read_with(visual, |v, _| v.tools_report.as_ref().unwrap().preset),
+            McpToolsPreset::Custom
+        );
+
+        // Save error rolls back to last confirmed state and displays alert banner.
+        std::fs::write(dir.path().join("fail-tools-set"), b"").unwrap();
+        click_id(visual, "mcp-preset-all");
+        assert!(has_node(visual, "mcp-tools-save-error"));
+        assert_eq!(
+            view.read_with(visual, |v, _| v.tools_report.as_ref().unwrap().preset),
+            McpToolsPreset::Custom
+        );
+        std::fs::remove_file(dir.path().join("fail-tools-set")).unwrap();
+
+        // Filter search hides non-matching groups and shows empty state for unknown query.
+        visual.update(|w, cx| {
+            let input = view.read(cx).tools_search.clone().unwrap();
+            input.update(cx, |input, cx| input.set_value("nonexistent_tool", w, cx));
         });
+        visual.run_until_parked();
+        assert!(has_node(visual, "mcp-tools-empty"));
+
+        // Clearing search via Back/close leaves search empty on next open.
+        click_id(visual, "mcp-tools-back");
+        assert!(!view.read_with(visual, |v, _| v.is_choosing_tools()));
+        click_id(visual, "mcp-choose-tools");
+        assert!(!has_node(visual, "mcp-tools-empty"));
+
+        // Locales render cleanly in French and Portuguese.
+        visual.update(|_, cx| {
+            let _ = i18n::apply_locale(Locale::FrFr, cx);
+        });
+        visual.run_until_parked();
+        let fr_tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let fr_dump = fr_tree
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(fr_dump.contains("De base"), "{fr_dump}");
+
+        visual.update(|_, cx| {
+            let _ = i18n::apply_locale(Locale::PtBr, cx);
+        });
+        visual.run_until_parked();
+        let pt_tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let pt_dump = pt_tree
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pt_dump.contains("Básicas"), "{pt_dump}");
     }
 
     #[gpui::test]
     fn privacy_summary_distinguishes_mcp_command_and_skill_states(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = agents_state(cx, dir.path());
-        let view = cx.new(|_| AgentsView::new(state));
+        cx.update(crate::ui::theme::init);
+        let (view, visual) = cx.add_window_view(|_, _| AgentsView::new(state));
 
-        view.read_with(cx, |this, _| {
+        view.update(visual, |this, _| {
             assert_eq!(this.privacy_summary(), AiToolsPrivacyState::Loading);
-        });
-
-        view.update(cx, |this, _| {
             this.status = Some(Err(AccessFailure::Unexpected));
-        });
-        view.read_with(cx, |this, _| {
             assert_eq!(this.privacy_summary(), AiToolsPrivacyState::Unknown);
         });
 
         let set_status = |view: &Entity<AgentsView>,
-                          cx: &mut TestAppContext,
+                          visual: &mut gpui::VisualTestContext,
                           mcp_enabled: bool,
                           link_state: &str,
-                          skill_state: Option<&str>| {
-            view.update(cx, |this, _| {
+                          skill_state: &str| {
+            view.update(visual, |this, _| {
                 this.status = Some(Ok(AgentsStatus {
                     cli: "/synthetic/broscribe".into(),
-                    link_path: "/synthetic/bin/broscribe".into(),
+                    link_path: "/synthetic/.local/bin/broscribe".into(),
                     link_state: link_state.into(),
                     agents: Vec::new(),
-                    skills: skill_state
-                        .map(|s| SkillTarget {
-                            target: "claude".into(),
-                            path: "/synthetic/.claude".into(),
-                            state: s.into(),
-                        })
-                        .into_iter()
-                        .collect(),
-                    mcp_enabled,
-                    last_registration: None,
+                    skills: vec![SkillTarget {
+                        target: "agents".into(),
+                        path: "/synthetic/.agents/skills/broscribe/SKILL.md".into(),
+                        state: skill_state.into(),
+                        layout: Some("canonical".into()),
+                    }],
+                    skill_enabled: skill_state != SKILL_MISSING,
+                    mcp: McpState {
+                        enabled: mcp_enabled,
+                        tools: None,
+                        last: None,
+                    },
                 }));
             });
         };
 
-        set_status(&view, cx, true, "missing", None);
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::On);
-        });
+        set_status(&view, visual, true, "missing", SKILL_MISSING);
+        assert_eq!(
+            view.read_with(visual, |this, _| this.privacy_summary()),
+            AiToolsPrivacyState::On
+        );
 
-        set_status(&view, cx, false, "ours", Some("current"));
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::CommandAndSkill);
-        });
+        set_status(&view, visual, false, LINK_OURS, SKILL_CURRENT);
+        assert_eq!(
+            view.read_with(visual, |this, _| this.privacy_summary()),
+            AiToolsPrivacyState::CommandAndSkill
+        );
 
-        set_status(&view, cx, false, "ours", Some("missing"));
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::CommandOnly);
-        });
+        set_status(&view, visual, false, LINK_OURS, SKILL_MISSING);
+        assert_eq!(
+            view.read_with(visual, |this, _| this.privacy_summary()),
+            AiToolsPrivacyState::CommandOnly
+        );
 
-        set_status(&view, cx, false, "missing", Some("outdated"));
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::SkillOnly);
-        });
+        set_status(&view, visual, false, "missing", SKILL_CURRENT);
+        assert_eq!(
+            view.read_with(visual, |this, _| this.privacy_summary()),
+            AiToolsPrivacyState::SkillOnly
+        );
 
-        set_status(&view, cx, false, "other", Some("foreign"));
-        view.read_with(cx, |this, _| {
-            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::Off);
+        set_status(&view, visual, false, "missing", SKILL_MISSING);
+        assert_eq!(
+            view.read_with(visual, |this, _| this.privacy_summary()),
+            AiToolsPrivacyState::Off
+        );
+    }
+
+    #[gpui::test]
+    fn retained_errors_and_results_follow_language_changes_without_rerunning(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = agents_state(cx, dir.path());
+        let mut status: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
+                .unwrap();
+        status["mcp"]["enabled"] = true.into();
+        status["mcp"]["last"] = json!({
+            "action": "enable",
+            "at": "2026-12-16T10:30:00+00:00",
+            "agents": [
+                {
+                    "name": "codex",
+                    "ok": false,
+                    "error": "synthetic vendor refusal timed out"
+                }
+            ]
         });
+        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
+
+        let (view, visual) = mount_agents(cx, state);
+        visual.update(|_, cx| {
+            let _ = i18n::apply_locale(Locale::EnUs, cx);
+        });
+        visual.run_until_parked();
+
+        // Trigger skill item failure (unclassified error must not echo raw text).
+        std::fs::write(
+            dir.path().join("install.json"),
+            json!({
+                "results": [{
+                    "item": "skill:agents",
+                    "path": "/private/skill",
+                    "ok": false,
+                    "error": "raw filesystem detail"
+                }],
+                "status": status
+            })
+            .to_string(),
+        )
+        .unwrap();
+        click_id(visual, "agents-skill-switch");
+
+        // Trigger MCP vendor timeout error.
+        std::fs::write(dir.path().join("fail-register-timeout"), b"").unwrap();
+        click_id(visual, "mcp-agent-codex");
+        std::fs::remove_file(dir.path().join("fail-register-timeout")).unwrap();
+
+        // Trigger MCP not_found error on a separate saved notice via direct state update
+        // after checking vendor timeout across locales.
+        let before_cmds = commands(dir.path()).len();
+
+        let check_locale = |visual: &mut gpui::VisualTestContext, locale: Locale| {
+            visual.update(|_, cx| {
+                let _ = i18n::apply_locale(locale, cx);
+            });
+            visual.run_until_parked();
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            let skill_err = &tree.nodes[tree.find("agents-skill-error")].name;
+            assert!(
+                !skill_err.contains("raw filesystem detail"),
+                "{locale:?}: {skill_err}"
+            );
+            let mcp_err = &tree.nodes[tree.find("mcp-error")].name;
+            assert!(!mcp_err.contains("codex mcp add"), "{locale:?}: {mcp_err}");
+            assert!(
+                mcp_err.contains(i18n::t_in(locale, Key::SettingsAiToolsTimedOut)),
+                "{locale:?}: {mcp_err}"
+            );
+            assert!(
+                mcp_err.contains(i18n::t_in(locale, Key::SettingsAiToolsCheckTool)),
+                "{locale:?}: {mcp_err}"
+            );
+            let row_note = &tree.nodes[tree.find("mcp-agent-note-1")].name;
+            assert!(
+                !row_note.contains("synthetic vendor refusal"),
+                "{locale:?}: {row_note}"
+            );
+            assert!(
+                row_note.contains(i18n::t_in(locale, Key::SettingsAiToolsCheckTool)),
+                "{locale:?}: {row_note}"
+            );
+        };
+
+        check_locale(visual, Locale::EnUs);
+        check_locale(visual, Locale::FrFr);
+        check_locale(visual, Locale::PtBr);
+        assert_eq!(commands(dir.path()).len(), before_cmds);
+
+        // Verify Choose tools save error and status error also switch languages without rerunning.
+        seed_tools_report(dir.path());
+        click_id(visual, "mcp-choose-tools");
+        std::fs::write(dir.path().join("fail-tools-set"), b"").unwrap();
+        click_id(visual, "mcp-preset-all");
+        std::fs::remove_file(dir.path().join("fail-tools-set")).unwrap();
+        let before_tools_cmds = commands(dir.path()).len();
+
+        for locale in [Locale::EnUs, Locale::FrFr, Locale::PtBr] {
+            visual.update(|_, cx| {
+                let _ = i18n::apply_locale(locale, cx);
+            });
+            visual.run_until_parked();
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            let save_err = &tree.nodes[tree.find("mcp-tools-save-error")].name;
+            assert!(
+                save_err.contains(i18n::t_in(locale, Key::SettingsAiToolsChooseSaveFailed)),
+                "{locale:?}: {save_err}"
+            );
+        }
+        assert_eq!(commands(dir.path()).len(), before_tools_cmds);
+
+        // Verify status load error and MCP not_found notice switch languages.
+        click_id(visual, "mcp-tools-back");
+        view.update(visual, |this, cx| {
+            this.status = Some(Err(AccessFailure::Unexpected));
+            this.mcp_notice = Some(McpNotice::Register {
+                agent: "claude".into(),
+                error: CliError::answered(ERR_NOT_FOUND, "missing"),
+            });
+            cx.notify();
+        });
+        let before_status_cmds = commands(dir.path()).len();
+        for locale in [Locale::EnUs, Locale::FrFr, Locale::PtBr] {
+            visual.update(|_, cx| {
+                let _ = i18n::apply_locale(locale, cx);
+            });
+            visual.run_until_parked();
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            let status_err = &tree.nodes[tree.find("agents-status-error")].name;
+            assert!(
+                status_err.contains(i18n::t_in(locale, Key::SettingsAiToolsCheckFailed)),
+                "{locale:?}: {status_err}"
+            );
+            assert!(
+                status_err.contains(i18n::t_in(locale, Key::CommonUnexpectedAnswer)),
+                "{locale:?}: {status_err}"
+            );
+            let mcp_err = &tree.nodes[tree.find("mcp-error")].name;
+            assert!(
+                mcp_err.contains(&i18n::fmt_in(
+                    locale,
+                    Key::SettingsAiToolsMcpAgentNotFoundCause,
+                    &[("agent", "Claude Code")],
+                )),
+                "{locale:?}: {mcp_err}"
+            );
+        }
+        assert_eq!(commands(dir.path()).len(), before_status_cmds);
     }
 }
