@@ -1,5 +1,6 @@
 use super::*;
 use crate::i18n::PluralKey;
+use crate::ui::Spoken as _;
 use crate::ui::format::{due_in, length_in};
 use crate::ui::kit::{InSet as _, SetSize as _};
 use gpui::Div;
@@ -760,13 +761,22 @@ impl PeopleView {
                 cx,
             )),
             Some(items) => card.children(items.iter().take(shown).enumerate().map(|(i, item)| {
-                let mut facts = Vec::new();
-                if let Some(day) = item.due {
-                    facts.push(due_in(i18n::locale(cx), day, today, day < today).0);
-                }
-                if let Some(title) = &item.meeting_title {
-                    facts.push(title.clone());
-                }
+                let meta = if let Some(day) = item.due {
+                    let overdue = day < today;
+                    let (mut shown, mut spoken) = due_in(i18n::locale(cx), day, today, overdue);
+                    if overdue {
+                        shown = format!("{shown} · {}", i18n::t(Key::ActionsOverdue, cx));
+                    }
+                    if let Some(title) = &item.meeting_title {
+                        shown = format!("{shown} · {title}");
+                        spoken = format!("{spoken} · {title}");
+                    }
+                    Some((shown, spoken))
+                } else {
+                    item.meeting_title
+                        .as_ref()
+                        .map(|title| (title.clone(), title.clone()))
+                };
                 kit::stack()
                     .gap(kit::SPACE_1)
                     .child(text_line(
@@ -774,11 +784,14 @@ impl PeopleView {
                         Role::Label,
                         item.text.clone(),
                     ))
-                    .when(!facts.is_empty(), |row| {
+                    .when_some(meta, |row, (shown, spoken)| {
                         row.child(
-                            text_line(("person-action-meta", i), Role::Label, facts.join(" · "))
+                            div()
+                                .id(("person-action-meta", i))
+                                .spoken(Role::Label, spoken)
                                 .text_role(TextRole::Caption)
-                                .text_color(cx.theme().muted_foreground),
+                                .text_color(cx.theme().muted_foreground)
+                                .child(shown),
                         )
                     })
             })),

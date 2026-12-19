@@ -477,7 +477,20 @@ pub(crate) fn due_in(
     today: NaiveDate,
     overdue: bool,
 ) -> (String, String) {
-    let (shown, spoken) = if today.succ_opt() == Some(day) {
+    due_labels_in(locale, day, today, overdue, None)
+}
+
+/// A caption such as “Due today” uses the spoken form of relative dates.
+/// Absolute dates stay abbreviated on screen, even inside a caption.
+pub(crate) fn due_labels_in(
+    locale: Locale,
+    day: NaiveDate,
+    today: NaiveDate,
+    overdue: bool,
+    caption: Option<Key>,
+) -> (String, String) {
+    let offset = (day - today).num_days();
+    let (shown, spoken) = if offset == 1 {
         (
             i18n::t_in(locale, Key::FormatTomorrow).to_owned(),
             i18n::t_in(locale, Key::FormatTomorrowLower).to_owned(),
@@ -487,6 +500,12 @@ pub(crate) fn due_in(
             date_for_in(locale, day, today),
             spoken_day_in(locale, day, today),
         )
+    };
+    let shown = if let Some(key) = caption {
+        let date = if offset.abs() <= 1 { &spoken } else { &shown };
+        i18n::fmt_in(locale, key, &[("date", date)])
+    } else {
+        shown
     };
     let key = if overdue {
         Key::FormatDueOverdue
@@ -1045,11 +1064,20 @@ mod localized_tests {
             due_in(Locale::FrFr, tomorrow, today, false),
             ("Demain".into(), "Échéance\u{00a0}: demain".into())
         );
+        let yesterday = today.pred_opt().unwrap();
+        assert_eq!(
+            due_in(Locale::PtBr, yesterday, today, true),
+            ("Ontem".into(), "Prazo: ontem, em atraso".into())
+        );
+        assert_eq!(
+            due_in(Locale::PtBr, yesterday, today, false).1,
+            "Prazo: ontem"
+        );
         assert_eq!(
             due_in(Locale::PtBr, past_year, today, true),
             (
                 "19 de nov. de 2025".into(),
-                "Vence quarta-feira, 19 de novembro de 2025, em atraso".into()
+                "Prazo: quarta-feira, 19 de novembro de 2025, em atraso".into()
             )
         );
         assert_eq!(
@@ -1058,6 +1086,34 @@ mod localized_tests {
                 "Thu, Nov 19".into(),
                 "Due Thursday, November 19, overdue".into()
             )
+        );
+    }
+
+    #[test]
+    fn due_captions_use_sentence_case_and_keep_absolute_dates_short() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let caption =
+            |locale, day, key| due_labels_in(locale, day, today, day < today, Some(key)).0;
+        assert_eq!(
+            caption(
+                Locale::PtBr,
+                today.pred_opt().unwrap(),
+                Key::ActionsOverdueDate
+            ),
+            "Em atraso · prazo: ontem"
+        );
+        assert_eq!(caption(Locale::EnUs, today, Key::FormatDueOn), "Due today");
+        assert_eq!(
+            caption(Locale::FrFr, today.succ_opt().unwrap(), Key::FormatDueOn),
+            "Échéance\u{00a0}: demain"
+        );
+        assert_eq!(
+            caption(
+                Locale::EnUs,
+                NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+                Key::FormatDueOn
+            ),
+            "Due Jan 2, 2027"
         );
     }
 
