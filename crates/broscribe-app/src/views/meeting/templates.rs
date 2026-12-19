@@ -31,7 +31,7 @@ use gpui::{
 };
 use markdown::mdast;
 
-use crate::generation::GenerationTarget;
+use crate::generation::{GenerationTarget, TemplateName};
 use crate::i18n::{self, Key, Locale};
 use crate::state::{AppEvent, AppState, SummarySettingsSection};
 use crate::ui::format::{
@@ -46,9 +46,7 @@ use crate::views::generate::{
     GenerateEvent, GeneratePanel, Phase, ProviderLookup, is_usable_provider, job_state,
     providers_fingerprint,
 };
-use crate::views::template_catalog::{
-    display_description_in, display_name_in, list_failure_in, list_templates,
-};
+use crate::views::template_catalog::{display_description_in, list_failure_in, list_templates};
 
 use super::{ResultNames, credit_text};
 
@@ -57,12 +55,21 @@ use super::{ResultNames, credit_text};
 pub struct TemplateRow {
     pub id: String,
     /// The definition's name, or the stored one when it was deleted.
-    pub name: String,
+    pub name: TemplateName,
     pub description: String,
     /// A definition exists (built-in or user): Run is possible.
     pub defined: bool,
     pub result: Option<TemplateResult>,
     pub stale: bool,
+}
+
+impl TemplateRow {
+    fn target(&self) -> GenerationTarget {
+        GenerationTarget::Template {
+            id: self.id.clone(),
+            name: self.name.clone(),
+        }
+    }
 }
 
 /// The current definitions in their order, then results whose definition
@@ -80,7 +87,7 @@ fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) ->
             let stored = result(&t.id);
             TemplateRow {
                 id: t.id.clone(),
-                name: display_name_in(locale, t).to_owned(),
+                name: TemplateName::from(t),
                 description: display_description_in(locale, t).to_owned(),
                 defined: true,
                 stale: stored.is_some_and(|r| ops::template_is_stale(meeting, r)),
@@ -92,7 +99,7 @@ fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) ->
         if !definitions.iter().any(|t| t.id == stored.template_id) {
             rows.push(TemplateRow {
                 id: stored.template_id.clone(),
-                name: stored.template_name.clone(),
+                name: TemplateName::Literal(stored.template_name.clone()),
                 description: String::new(),
                 defined: false,
                 stale: ops::template_is_stale(meeting, stored),
@@ -225,7 +232,7 @@ impl TemplatesTab {
                 .map(|id| {
                     let job = GenerationTarget::Template {
                         id: id.clone(),
-                        name: String::new(),
+                        name: "".into(),
                     }
                     .job_id(&meeting_id);
                     let state = job_state(lib.root(), &job).ok().flatten().map(|(s, _)| s);
@@ -319,10 +326,7 @@ impl TemplatesTab {
             if (!row.defined && !has_previous) || self.panels.contains_key(&row.id) {
                 continue;
             }
-            let target = GenerationTarget::Template {
-                id: row.id.clone(),
-                name: row.name.clone(),
-            };
+            let target = row.target();
             let state = self.state.clone();
             let meeting = self.meeting_id.clone();
             let entity = cx.new(|cx| GeneratePanel::new(state, meeting, target, window, cx));
@@ -617,7 +621,8 @@ impl TemplatesTab {
     ) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let text = |key| i18n::t_in(locale, key);
-        let named = |key| i18n::fmt_in(locale, key, &[("name", &row.name)]);
+        let name = row.name.text_in(locale);
+        let named = |key| i18n::fmt_in(locale, key, &[("name", name)]);
         let open = self.is_open(&row.id);
         let deleted = matches!(self.definitions, Some(Ok(_))) && !row.defined;
         let id = row.id.clone();
@@ -661,7 +666,7 @@ impl TemplatesTab {
             },
         };
         let automatic = row.defined && self.auto.contains(&row.id);
-        let mut disclosure_name = format!("{}, {spoken}", row.name);
+        let mut disclosure_name = format!("{name}, {spoken}");
         if automatic {
             disclosure_name.push_str(", ");
             disclosure_name.push_str(text(Key::TemplatesAutomaticSpoken));
@@ -676,7 +681,7 @@ impl TemplatesTab {
                 kit::disable_with_reason(
                     Button::new(SharedString::from(format!("template-run-{}", row.id)))
                         .label(format!("{}…", text(Key::TemplatesRun)))
-                        .accessibility_label(format!("{}… {}", text(Key::TemplatesRun), row.name))
+                        .accessibility_label(format!("{}… {name}", text(Key::TemplatesRun)))
                         .outline()
                         .small(),
                     true,
@@ -720,7 +725,7 @@ impl TemplatesTab {
                     .child(
                         kit::disclosure(
                             ("template-toggle", ix),
-                            row.name.clone(),
+                            name.to_owned(),
                             open,
                             cx,
                             move |this: &mut Self, _, cx| this.toggle(&id, cx),
@@ -842,9 +847,7 @@ impl TemplatesTab {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(result_document(
-                    "template", ix, &row.name, &blocks, open, cx,
-                )),
+                .children(result_document("template", ix, name, &blocks, open, cx)),
         )
         .child(kit::focus_target(self.render_result_actions(ix, row, cx)))
     }
@@ -856,7 +859,7 @@ impl TemplatesTab {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let locale = i18n::locale(cx);
-        let named = |key| i18n::fmt_in(locale, key, &[("name", &row.name)]);
+        let named = |key| i18n::fmt_in(locale, key, &[("name", row.name.text_in(locale))]);
         let exported = |file: &str| i18n::fmt_in(locale, Key::TemplatesExported, &[("file", file)]);
         let copy_id = row.id.clone();
         let export_id = row.id.clone();
@@ -1858,22 +1861,7 @@ impl Render for TemplatesTab {
         if self.window.is_none() {
             self.window = Some(window.window_handle());
             self.subscriptions = vec![
-                cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
-                    // Update only the labels. Rebinding the meeting would also
-                    // re-evaluate the provider selection and job state.
-                    if let Some(Ok(definitions)) = &this.definitions {
-                        let locale = i18n::locale(cx);
-                        for template in definitions {
-                            if let Some(panel) = this.panels.get(&template.id) {
-                                panel.entity.update(cx, |p, cx| {
-                                    p.set_template_name(display_name_in(locale, template));
-                                    cx.notify();
-                                });
-                            }
-                        }
-                    }
-                    cx.notify();
-                }),
+                cx.observe_global::<i18n::ActiveLocale>(|_, cx| cx.notify()),
                 cx.observe(&self.state, |this, state, cx| {
                     let config = state.read(cx).config();
                     let automatic = &config.templates.auto;
@@ -3513,6 +3501,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn generation_notices_keep_the_template_identity_across_languages(cx: &mut TestAppContext) {
+        use crate::generation::{GenerationNotice, Outcome, WatchedJob};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, lib, sample) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
+        let meeting = lib.load_meeting(&sample.meeting).unwrap();
+        let mut template = templates::get(dir.path(), "meeting-notes").unwrap();
+        // An override can have precisely the same name as the shipped template.
+        for overridden in [false, true] {
+            template.overridden = overridden;
+            let row =
+                template_rows(Locale::EnUs, std::slice::from_ref(&template), &meeting).remove(0);
+            let watched = WatchedJob {
+                generation_run: None,
+                meeting_id: sample.meeting.clone(),
+                target: row.target(),
+                baseline: None,
+                failures_before: 0,
+            };
+            for outcome in [Outcome::Ready, Outcome::Failed(None)] {
+                let notice = GenerationNotice {
+                    watched: watched.clone(),
+                    title: None,
+                    outcome,
+                };
+                let original = notice.request_in(Locale::EnUs);
+                for locale in Locale::ALL {
+                    let request = notice.request_in(locale);
+                    let name = if overridden {
+                        &template.name
+                    } else {
+                        i18n::t_in(locale, i18n::Key::TemplatesBuiltinNotes)
+                    };
+                    assert_eq!(request.id, original.id);
+                    assert_eq!(
+                        request.body.matches(name).count(),
+                        1,
+                        "template name ({locale:?}, override={overridden})"
+                    );
+                    if matches!(notice.outcome, Outcome::Failed(_)) {
+                        assert!(
+                            request.body.ends_with(i18n::t_in(
+                                locale,
+                                i18n::Key::FeedbackGenerationNoResult,
+                            ))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn tab_lists_definitions_and_results_of_deleted_templates(cx: &mut TestAppContext) {
         use broscribe_core::{PersonId, schema::Person};
 
@@ -3548,7 +3589,7 @@ mod tests {
                 );
                 let gone = rows.last().unwrap();
                 assert!(!gone.defined);
-                assert_eq!(gone.name, "Synthetic gone");
+                assert_eq!(gone.name.text_in(Locale::FrFr), "Synthetic gone");
                 assert!(rows[5].defined && rows[5].result.is_some());
                 assert!(rows[0].result.is_none());
                 // Its result stays readable; Run is disabled.

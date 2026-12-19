@@ -10,7 +10,7 @@
 //! is the route's view *and* its window is the active one, checked when the
 //! result is delivered. Titles stay on this machine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use broscribe_core::activity::ActivityKind;
@@ -24,13 +24,43 @@ use gpui::App;
 
 use crate::i18n::{self, Key, Locale};
 
+/// Keep the display name for a receipt even after the definition disappears.
+/// Never retain the instructions for that purpose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemplateName {
+    Builtin { key: Key, source: String },
+    Literal(String),
+}
+
+impl From<&str> for TemplateName {
+    fn from(name: &str) -> Self {
+        Self::Literal(name.to_owned())
+    }
+}
+
+impl TemplateName {
+    pub(crate) fn text_in(&self, locale: Locale) -> &str {
+        match self {
+            Self::Builtin { key, .. } => i18n::t_in(locale, *key),
+            Self::Literal(name) => name,
+        }
+    }
+
+    /// The queue stores the definition's name, which can differ even from en-US.
+    pub(crate) fn source(&self) -> &str {
+        match self {
+            Self::Builtin { source, .. } | Self::Literal(source) => source,
+        }
+    }
+}
+
 /// What a generation produces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenerationTarget {
     /// Summary, decisions and actions (`enrich`).
     Summary,
-    /// One template's result; `name` as shown when the run started.
-    Template { id: String, name: String },
+    /// Keep the submitted definition's name even if it is later edited or deleted.
+    Template { id: String, name: TemplateName },
 }
 
 impl GenerationTarget {
@@ -49,14 +79,6 @@ impl GenerationTarget {
             Self::Template { id, .. } => {
                 JobId::for_key(TEMPLATE_KIND, &template_job_key(meeting, id))
             }
-        }
-    }
-
-    /// "Summary", or the template's name.
-    pub fn noun(&self) -> &str {
-        match self {
-            Self::Summary => "Summary",
-            Self::Template { name, .. } => name,
         }
     }
 
@@ -152,20 +174,22 @@ pub fn read_job(
 }
 
 /// A model or provider that answered badly, as a generation's cause.
-pub const AI_UNUSABLE: &str = "The AI provider didn't give a usable answer.";
+#[cfg(test)]
+pub(crate) const AI_UNUSABLE: &str = "The AI provider didn't give a usable answer.";
 /// A generation's stored error that says nothing BroScribe can put in words.
-pub const SOMETHING_WRONG: &str = "Something went wrong.";
+#[cfg(test)]
+const SOMETHING_WRONG: &str = "Something went wrong.";
 
 /// A summary or template run's stored error as the {Cause} of its failure
 /// line (WRT-04), mapped where it is shown: the queue's record and a job
 /// event's message are `e.to_string()`, which can name files or quote a
 /// provider, and stay as they are (the job's record).
 /// - A model or provider that answered badly (`inference`, `schema`,
-///   `decode`) is [`AI_UNUSABLE`].
+///   `decode`) is described as an unusable answer.
 /// - The queue's own words (a run interrupted, a crashed worker, attempts
 ///   used up, a meeting deleted meanwhile) and every other library error are
 ///   said in words ([`crate::jobs::core_user_text`]).
-/// - Anything else is [`SOMETHING_WRONG`], never the text itself.
+/// - Anything else uses the generic failure message, never the text itself.
 ///
 /// Empty when nothing was recorded: the cause is left out.
 pub fn generation_cause(stored: &str) -> String {
@@ -285,14 +309,12 @@ pub(crate) fn finished_result<T>(
 }
 
 pub(crate) fn missing_result_in(locale: Locale, target: &GenerationTarget) -> String {
-    match target {
-        GenerationTarget::Summary => {
-            i18n::t_in(locale, Key::FeedbackGenerationNoSummary).to_owned()
-        }
-        GenerationTarget::Template { name, .. } => {
-            i18n::fmt_in(locale, Key::FeedbackGenerationNoResult, &[("name", name)])
-        }
-    }
+    // The failure heading already names the template, including in notifications.
+    let key = match target {
+        GenerationTarget::Summary => Key::FeedbackGenerationNoSummary,
+        GenerationTarget::Template { .. } => Key::FeedbackGenerationNoResult,
+    };
+    i18n::t_in(locale, key).to_owned()
 }
 
 /// A job the user started, as the watcher remembers it.
@@ -384,7 +406,7 @@ pub(crate) fn notification_in(
             i18n::fmt_in(
                 locale,
                 Key::FeedbackGenerationNotifyTemplateReadyBody,
-                &[("name", name), ("meeting", meeting)],
+                &[("name", name.text_in(locale)), ("meeting", meeting)],
             ),
         ),
         (GenerationTarget::Template { name, .. }, Outcome::Failed(message)) => (
@@ -394,7 +416,7 @@ pub(crate) fn notification_in(
                 locale,
                 Key::FeedbackGenerationNotifyTemplateFailedBody,
                 &[
-                    ("name", name),
+                    ("name", name.text_in(locale)),
                     ("meeting", meeting),
                     ("cause", &cause(message)),
                 ],
@@ -447,10 +469,40 @@ impl GenerationNotice {
     }
 }
 
+/// Progress events carry only a job ID. Queue rows and failures can outlive
+/// their run, so only a matching run can supply their template name.
+#[derive(Clone, Copy)]
+pub(crate) enum TemplateRun<'a> {
+    Progress,
+    Queue(Option<&'a str>),
+    Failure(Option<&'a str>),
+}
+
+impl TemplateRun<'_> {
+    fn matches(self, run: &str) -> bool {
+        if run.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Queue(Some(token)) => token == run,
+            // Job::failure_attempt starts with "queue:<run>:". Match the
+            // complete run, including any colons in legacy tokens.
+            Self::Failure(Some(attempt)) => attempt
+                .strip_prefix("queue:")
+                .and_then(|rest| rest.strip_prefix(run))
+                .is_some_and(|rest| rest.starts_with(':')),
+            _ => false,
+        }
+    }
+}
+
 /// The jobs the user started and not finished yet.
 #[derive(Default)]
 pub struct GenerationWatcher {
     jobs: BTreeMap<JobId, (u64, WatchedJob)>,
+    /// Only the identifiers and display name survive completion. Never use
+    /// old receipts for progress events that lack a run token.
+    recent_templates: VecDeque<(JobId, String, TemplateName)>,
     pending: BTreeMap<u64, JobId>,
     latest: BTreeMap<JobId, u64>,
     next_run: u64,
@@ -494,8 +546,12 @@ impl GenerationWatcher {
             self.cleanup(&job);
             return false;
         }
-        self.latest.insert(job.clone(), run);
-        self.jobs.insert(job, (run, watched));
+        // A rerun can replace a watch before its final queue read returns.
+        // Keep the earlier row's name without announcing that run.
+        if let Some((_, previous)) = self.jobs.insert(job.clone(), (run, watched)) {
+            self.remember_template(&job, &previous);
+        }
+        self.latest.insert(job, run);
         true
     }
 
@@ -538,25 +594,49 @@ impl GenerationWatcher {
         self.get(job, run)?;
         let (_, watched) = self.jobs.remove(job)?;
         self.cleanup(job);
+        self.remember_template(job, &watched);
         Some(watched)
     }
 
-    /// The template name of a watched template job (job progress events
-    /// carry only the kind; the footer names the template with it).
-    pub fn template_name(&self, job_id: &str) -> Option<&str> {
+    fn remember_template(&mut self, job: &JobId, watched: &WatchedJob) {
+        if let GenerationTarget::Template { name, .. } = &watched.target
+            && let Some(token) = &watched.generation_run
+            && !token.is_empty()
+        {
+            self.recent_templates
+                .push_front((job.clone(), token.clone(), name.clone()));
+            // Keep the same number of receipts as the recent worker failures.
+            self.recent_templates.truncate(20);
+        }
+    }
+
+    pub(crate) fn template_name(
+        &self,
+        job_id: &str,
+        source: TemplateRun<'_>,
+    ) -> Option<&TemplateName> {
+        if let Some(w) = self.watched(job_id)
+            && let GenerationTarget::Template { name, .. } = &w.target
+            && (matches!(source, TemplateRun::Progress)
+                || w.generation_run
+                    .as_deref()
+                    .is_some_and(|run| source.matches(run)))
+        {
+            return Some(name);
+        }
+        self.recent_templates.iter().find_map(|(id, run, name)| {
+            (id.as_str() == job_id && source.matches(run)).then_some(name)
+        })
+    }
+
+    fn watched(&self, job_id: &str) -> Option<&WatchedJob> {
         self.jobs
             .iter()
-            .find(|(id, _)| id.as_str() == job_id)
-            .and_then(|(_, (_, w))| match &w.target {
-                GenerationTarget::Template { name, .. } => Some(name.as_str()),
-                GenerationTarget::Summary => None,
-            })
+            .find_map(|(id, (_, job))| (id.as_str() == job_id).then_some(job))
     }
 
     pub(crate) fn meeting_for(&self, job_id: &str) -> Option<&MeetingId> {
-        self.jobs
-            .iter()
-            .find_map(|(id, (_, job))| (id.as_str() == job_id).then_some(&job.meeting_id))
+        self.watched(job_id).map(|job| &job.meeting_id)
     }
 }
 
@@ -1021,7 +1101,13 @@ mod tests {
         let job = bant.job_id(&m);
         let mut watcher = GenerationWatcher::default();
         watcher.watch(job.clone(), watched);
-        assert_eq!(watcher.template_name(job.as_str()), Some("Synthetic BANT"));
+        assert!(!TemplateRun::Failure(Some("queue::time:1")).matches(""));
+        assert_eq!(
+            watcher
+                .template_name(job.as_str(), TemplateRun::Progress)
+                .map(|name| name.text_in(Locale::EnUs)),
+            Some("Synthetic BANT")
+        );
         let run = watcher.snapshot()[0].1;
         assert!(watcher.finish(&job, run).is_some());
         assert!(watcher.is_empty());
@@ -1224,14 +1310,39 @@ mod submission_tests {
     #[test]
     fn a_previous_completion_cannot_finish_a_new_run_of_the_same_job() {
         let mut watcher = GenerationWatcher::default();
-        let watched = watched();
-        let job = watched.target.job_id(&watched.meeting_id);
+        let template = |token: &str, name| WatchedJob {
+            generation_run: Some(token.to_owned()),
+            target: GenerationTarget::Template {
+                id: "meeting-notes".into(),
+                name,
+            },
+            ..watched()
+        };
+        let builtin = TemplateName::Builtin {
+            key: Key::TemplatesBuiltinNotes,
+            source: "Meeting notes".into(),
+        };
+        let original = template("earlier", builtin.clone());
+        let job = original.target.job_id(&original.meeting_id);
         let first = watcher.reserve(job.clone());
-        assert!(watcher.accept(job.clone(), first, watched.clone()));
+        assert!(watcher.accept(job.clone(), first, original));
         let second = watcher.reserve(job.clone());
-        assert!(watcher.accept(job.clone(), second, watched));
+        let custom = TemplateName::from("Meeting notes");
+        assert!(watcher.accept(job.clone(), second, template("later", custom.clone())));
         assert!(watcher.finish(&job, first).is_none());
         assert!(watcher.is_watching(&job));
+        // A cached row or failure may remain visible while the next run
+        // uses an override with the same spelling.
+        for source in [
+            TemplateRun::Queue(Some("earlier")),
+            TemplateRun::Failure(Some("queue:earlier:time:1")),
+        ] {
+            assert_eq!(watcher.template_name(job.as_str(), source), Some(&builtin));
+        }
+        assert_eq!(
+            watcher.template_name(job.as_str(), TemplateRun::Progress),
+            Some(&custom)
+        );
         assert!(watcher.finish(&job, second).is_some());
     }
 

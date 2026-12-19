@@ -2,14 +2,12 @@
 # Refresh a row only after removing hardcoded copy or refining the detector.
 daemon.rs	11	d12c23081231b7d1
 entry.rs	15	6db171cc7dd3a765
-generation.rs	10	01cb567f904e1741
 i18n.rs	4	a52974fae3cf42ef
 jobs.rs	220	92bd7885f939f4cf
 launch.rs	14	74ed257a236dd613
 lib.rs	1	d0aa3eeb9c1a56ce
 menu.rs	10	936f71a04dfbeb88
 model_catalog.rs	40	17b2eebcc2f916a6
-notify.rs	5	c629532258fd94f6
 readers.rs	1	7cfac34b12f51178
 state.rs	8	8edfe63fe936bcd1
 ui/assets.rs	12	c3fa27826df4e109

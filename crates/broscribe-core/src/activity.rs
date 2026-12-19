@@ -255,6 +255,10 @@ pub enum GeneratedTitle {
 pub struct ActivityCopyMeta {
     /// Underlying queue job kind (e.g. `record-final`, `reprocess`).
     pub job_kind: Option<String>,
+    /// Match local template display names to this exact run, never just the reusable job ID.
+    pub template_run: Option<String>,
+    /// An explicit name can be identical to the unnamed job's fallback ("template").
+    pub template_name: Option<String>,
     /// Only present when the projector supplied the name.
     pub generated_title: Option<GeneratedTitle>,
     /// The counts behind a speaker recheck subtitle, without speaker details.
@@ -1857,6 +1861,19 @@ fn queue_activity<'a>(
                 .flatten(),
             missing_model_id,
             copy_meta: Some(ActivityCopyMeta {
+                template_name: if kind == ActivityKind::Template {
+                    job.input["template_name"]
+                        .as_str()
+                        .filter(|name| !name.trim().is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
+                template_run: if kind == ActivityKind::Template {
+                    job.generation_run
+                } else {
+                    None
+                },
                 job_kind: Some(job.kind),
                 generated_title,
                 recheck,
@@ -3041,7 +3058,7 @@ mod tests {
                     (ENRICH_KIND, json!({"meeting_id": meeting.id})),
                     (
                         TEMPLATE_KIND,
-                        json!({"meeting_id": meeting.id, "template_id": "demo"}),
+                        json!({"meeting_id": meeting.id, "template_id": "demo", "template_name": "template"}),
                     ),
                     (
                         REIDENTIFY_KIND,
@@ -3114,6 +3131,9 @@ mod tests {
         assert_eq!(get(summary).actions[0].verb, ActivityVerb::Cancel);
         assert_eq!(get(template).kind, ActivityKind::Template);
         assert_eq!(get(template).state, ActivityState::Stopped);
+        let meta = get(template).copy_meta.as_ref().unwrap();
+        assert_eq!(meta.template_run.as_deref(), Some(run.as_str()));
+        assert_eq!(meta.template_name.as_deref(), Some("template"));
         assert_eq!(get(template).actions[0].verb, ActivityVerb::Retry);
         assert_eq!(get(recheck).kind, ActivityKind::SpeakerRecheck);
         assert_eq!(get(recheck).state, ActivityState::DoneRecently);
@@ -3126,6 +3146,7 @@ mod tests {
         assert_eq!(get(playback).state, ActivityState::Queued);
         assert_eq!(get(playback).actions[0].verb, ActivityVerb::Open);
         let wire = serde_json::to_string(&items).unwrap();
+        assert!(!wire.contains(&run));
         assert!(!wire.contains("invented/private"));
 
         let later = snapshot(&lib, &Probe(false), done_today_expiry(now()))

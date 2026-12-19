@@ -2651,7 +2651,7 @@
   "feedback.generation.models_none": "O provedor {provider} não lista os modelos. Selecione Outro… para digitar um nome.",
   "feedback.generation.models_unreadable": "Não foi possível ler a lista de modelos do provedor.",
   "feedback.generation.next": "Na fila · próxima tarefa",
-  "feedback.generation.no_result": "A tarefa terminou sem gerar um novo resultado para “{name}”. Verifique o provedor e tente novamente.",
+  "feedback.generation.no_result": "Não há um novo resultado. Verifique o provedor e tente novamente.",
   "feedback.generation.no_summary": "A tarefa terminou sem gerar um novo resumo. Verifique o provedor e tente novamente.",
   "feedback.generation.nothing_saved": "A tarefa foi interrompida antes de terminar. Nada foi salvo.",
   "feedback.generation.notify_retry": "Abra a reunião para tentar novamente.",

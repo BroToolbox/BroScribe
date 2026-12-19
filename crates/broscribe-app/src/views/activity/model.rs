@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, FixedOffset};
 use gpui::App;
 
-use crate::generation::generation_recovery_in;
+use crate::generation::{TemplateName, TemplateRun, generation_recovery_in};
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::activity::{
     ActivityFeed, DaemonActivitySnapshot, DownloadActivity, DownloadName, StoppedSessionPhase,
@@ -214,7 +214,8 @@ impl JobEvents {
                             .kind
                             .as_deref()
                             .map_or(ActivityKind::Other, ActivityKind::for_job);
-                        let base = job_label(state, &failed.job_id, failed.kind.as_deref());
+                        let base =
+                            event_label(failed.kind.as_deref(), failed_template(state, failed));
                         match failed.kind.as_deref() {
                             Some(job_kind) => kind.failed_label_for_job(job_kind, &base),
                             None => kind.failed_label(&base),
@@ -273,9 +274,25 @@ struct JobFailureLine {
 /// template of a template job the user started from here (progress events
 /// carry only the kind).
 pub(crate) fn job_label(state: &AppState, job_id: &str, kind: Option<&str>) -> String {
+    event_label(
+        kind,
+        state
+            .generations()
+            .template_name(job_id, TemplateRun::Progress),
+    )
+}
+
+fn failed_template<'a>(state: &'a AppState, failed: &FailedJob) -> Option<&'a TemplateName> {
+    state.generations().template_name(
+        &failed.job_id,
+        TemplateRun::Failure(failed.failure_attempt.as_deref()),
+    )
+}
+
+fn event_label(kind: Option<&str>, template: Option<&TemplateName>) -> String {
     let kind = kind.unwrap_or_default();
-    let input = match state.generations().template_name(job_id) {
-        Some(name) => serde_json::json!({ "template_name": name }),
+    let input = match template {
+        Some(name) => serde_json::json!({ "template_name": name.source() }),
         None => serde_json::Value::Null,
     };
     kind_label(kind, &input)
@@ -294,10 +311,7 @@ fn failure_message(state: &AppState, failed: &FailedJob) -> SemanticText {
             .as_ref()
             .and_then(|id| state.job_meeting_title(id))
             .map(str::to_owned),
-        template: state
-            .generations()
-            .template_name(&failed.job_id)
-            .map(str::to_owned),
+        template: failed_template(state, failed).cloned(),
         stored: failed.message.clone().unwrap_or_default(),
     }
 }
@@ -310,23 +324,25 @@ fn worker_failure_in(
     stored: &str,
 ) -> String {
     let activity = ActivityKind::for_job(kind);
-    let what = match title {
-        Some(title) if activity != ActivityKind::Other => {
-            let title = format::job_meeting_title_in(locale, title);
+    let title = title.map(|title| format::job_meeting_title_in(locale, title));
+    let what = match (title, activity, template) {
+        (Some(title), ActivityKind::Template, Some(name)) => i18n::fmt_in(
+            locale,
+            Key::FeedbackGenerationActivityTemplate,
+            &[("title", title), ("name", name)],
+        ),
+        (None, ActivityKind::Template, Some(name)) => {
+            let failed = i18n::t_in(locale, Key::FeedbackGenerationActivityTemplateFailed);
+            format!("{failed} · {name}.")
+        }
+        (Some(title), _, _) if activity != ActivityKind::Other => {
             let key = match activity {
                 ActivityKind::Summary => Key::FeedbackGenerationActivitySummary,
                 ActivityKind::Translation => Key::FeedbackGenerationActivityTranslation,
-                ActivityKind::Template if template.is_some() => {
-                    Key::FeedbackGenerationActivityTemplate
-                }
                 ActivityKind::Template => Key::FeedbackGenerationActivityTemplateUnnamed,
                 _ => Key::FeedbackGenerationActivityFailure,
             };
-            if let (ActivityKind::Template, Some(name)) = (activity, template) {
-                i18n::fmt_in(locale, key, &[("title", title), ("name", name)])
-            } else {
-                i18n::fmt_in(locale, key, &[("title", title)])
-            }
+            i18n::fmt_in(locale, key, &[("title", title)])
         }
         _ => i18n::t_in(locale, Key::FeedbackGenerationActivityBackground).to_owned(),
     };
@@ -468,12 +484,16 @@ pub(super) enum SemanticText {
     WorkerFailure {
         kind: String,
         title: Option<String>,
-        template: Option<String>,
+        template: Option<TemplateName>,
         stored: String,
+    },
+    Template {
+        name: TemplateName,
+        terminal: Option<Key>,
     },
     GenerationFailure {
         kind: ActivityKind,
-        label: String,
+        heading: Box<Self>,
         stored: String,
     },
     FinalSave {
@@ -544,14 +564,30 @@ impl SemanticText {
                 title,
                 template,
                 stored,
-            } => worker_failure_in(locale, kind, title.as_deref(), template.as_deref(), stored),
+            } => worker_failure_in(
+                locale,
+                kind,
+                title.as_deref(),
+                template.as_ref().map(|name| name.text_in(locale)),
+                stored,
+            ),
+            Self::Template { name, terminal } => {
+                let name = name.text_in(locale);
+                match terminal {
+                    Some(key) => format!("{} · {name}", i18n::t_in(locale, *key)),
+                    None => i18n::fmt_in(
+                        locale,
+                        Key::FeedbackGenerationActivityTemplateNamed,
+                        &[("title", name)],
+                    ),
+                }
+            }
             Self::GenerationFailure {
                 kind,
-                label,
+                heading,
                 stored,
             } => {
-                let heading = job_heading(*kind, ActivityState::Failed, label, None)
-                    .map_or_else(|| label.clone(), |text| text.resolve(locale));
+                let heading = heading.resolve(locale);
                 let cause = generation_recovery_in(locale, stored, *kind);
                 failure_text(&format!("{heading}."), &cause, "")
             }
@@ -632,13 +668,14 @@ pub(super) fn is_active_recording(item: &ActivityItem) -> bool {
     item.id.starts_with("daemon-recording:")
 }
 
-/// A label from the English queue, before any formatting. Core has no
-/// separate field for the template name or translation language yet.
+/// Prefer the explicit name. A legacy label alone cannot distinguish
+/// a custom template called "template" from a run with no name.
 fn job_heading(
     kind: ActivityKind,
     state: ActivityState,
     label: &str,
     job_kind: Option<&str>,
+    template: Option<TemplateName>,
 ) -> Option<SemanticText> {
     use ActivityKind::*;
     use ActivityState::*;
@@ -700,16 +737,20 @@ fn job_heading(
         (Other, Running | Queued | Stopped) => Key::ActivityJobBackground,
         (Summary, Running | Queued | Stopped) => Key::FeedbackGenerationActivitySummaryRunning,
         (Template, Running | Queued | Stopped) => {
-            if let Some(name) = label
-                .strip_prefix("Running ")
-                .filter(|name| *name != "template")
-            {
-                return Some(SemanticText::Title {
-                    key: Key::FeedbackGenerationActivityTemplateNamed,
-                    title: Some(name.to_owned()),
+            if let Some(name) = template.or_else(|| {
+                label
+                    .strip_prefix("Running ")
+                    .filter(|name| *name != "template")
+                    .map(TemplateName::from)
+            }) {
+                return Some(SemanticText::Template {
+                    name,
+                    terminal: None,
                 });
             }
-            Key::FeedbackGenerationActivityTemplateRunning
+            return Some(SemanticText::Static(
+                Key::FeedbackGenerationActivityTemplateRunning,
+            ));
         }
         (Translation, Running | Queued | Stopped) => {
             if let Some(language) = label
@@ -725,6 +766,14 @@ fn job_heading(
         }
         _ => return None,
     };
+    if kind == Template
+        && let Some(name) = template
+    {
+        return Some(SemanticText::Template {
+            name,
+            terminal: Some(key),
+        });
+    }
     if matches!(kind, Template | Import)
         && let Some((_, name)) = label.split_once(" · ")
     {
@@ -1149,7 +1198,8 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
 fn queue_failure_detail(
     item: &ActivityItem,
     stored: Option<&str>,
-    event: Option<&JobFailureLine>,
+    event: Option<&SemanticText>,
+    heading: Option<&SemanticText>,
 ) -> Option<SemanticText> {
     let meta = item.copy_meta.as_ref();
     if meta.is_some_and(|meta| meta.daemon_managed_non_dismissible) {
@@ -1176,11 +1226,25 @@ fn queue_failure_detail(
     } else if let Some(event) = event
         && (generation || item.progress.words.is_empty())
     {
-        event.text.clone()
+        // This detail is also spoken on its own. Use the same template
+        // as the queue heading even when the worker had no matching watch.
+        let mut detail = event.clone();
+        if let (
+            SemanticText::WorkerFailure { template, .. },
+            Some(SemanticText::Template { name, .. }),
+        ) = (&mut detail, heading)
+        {
+            *template = Some(name.clone());
+        }
+        detail
     } else if generation && let Some(stored) = stored.filter(|s| !s.trim().is_empty()) {
         SemanticText::GenerationFailure {
             kind: item.kind,
-            label: item.label.clone(),
+            heading: Box::new(
+                heading
+                    .cloned()
+                    .unwrap_or_else(|| SemanticText::Raw(item.label.clone())),
+            ),
             stored: stored.to_owned(),
         }
     } else {
@@ -2103,7 +2167,7 @@ fn project_pending_recordings(
                         || conflict_paths.is_some()
                         || broscribe_core::activity::final_save_recovery(stopped_error).is_some()
                         || recording_words::recording_save_conflict(stopped_error).is_some();
-                    let cause = if let Some(detail) = queue_failure_detail(item, None, None) {
+                    let cause = if let Some(detail) = queue_failure_detail(item, None, None, None) {
                         Some(detail.resolve(locale))
                     } else if !item.progress.words.is_empty() {
                         Some(item.progress.words.clone())
@@ -2376,6 +2440,35 @@ pub(super) fn rows_from(
             } else {
                 is_generic_queued_words(&item.progress.words)
             };
+            let heading_for = |kind, job_kind| {
+                let template = if kind == ActivityKind::Template {
+                    let meta = item.copy_meta.as_ref();
+                    let source = if from_queue {
+                        TemplateRun::Queue(meta.and_then(|m| m.template_run.as_deref()))
+                    } else if item.state == ActivityState::Failed {
+                        TemplateRun::Failure(item.failure_attempt.as_deref())
+                    } else {
+                        TemplateRun::Progress
+                    };
+                    let stored = meta.and_then(|m| m.template_name.as_deref());
+                    let watches = state.generations();
+                    let mut known = watches
+                        .template_name(&item.id, source)
+                        .filter(|name| stored.is_none_or(|raw| raw == name.source()));
+                    // Live progress can overtake a known queue snapshot on
+                    // rerun. Keep unknown queue entries and terminal rows
+                    // bound to their own stored name.
+                    if from_queue && running.is_some() && known.is_some() {
+                        known = watches
+                            .template_name(&item.id, TemplateRun::Progress)
+                            .or(known);
+                    }
+                    known.cloned().or_else(|| stored.map(TemplateName::from))
+                } else {
+                    None
+                };
+                job_heading(kind, item.state, &item.label, job_kind, template)
+            };
             let queue_kind = item
                 .copy_meta
                 .as_ref()
@@ -2429,21 +2522,14 @@ pub(super) fn rows_from(
                     },
                 ))
             } else if from_queue && !daemon_managed && queue_kind.is_some() {
-                job_heading(item.kind, item.state, &item.label, queue_kind)
-            } else if !from_queue && let Some(failure) = failure {
+                heading_for(item.kind, queue_kind)
+            } else if !from_queue && (failure.is_some() || running.is_some()) {
                 let kind = failure
-                    .kind
-                    .as_deref()
-                    .map_or(ActivityKind::Other, ActivityKind::for_job);
-                job_heading(kind, item.state, &item.label, failure.kind.as_deref())
-            } else if !from_queue && let Some(job) = running {
-                job_heading(
-                    job.kind
-                        .as_deref()
-                        .map_or(ActivityKind::Other, ActivityKind::for_job),
-                    item.state,
-                    &item.label,
-                    job.kind.as_deref(),
+                    .and_then(|f| f.kind.as_deref())
+                    .or_else(|| running.and_then(|j| j.kind.as_deref()));
+                heading_for(
+                    kind.map_or(ActivityKind::Other, ActivityKind::for_job),
+                    kind,
                 )
             } else {
                 None
@@ -2468,7 +2554,12 @@ pub(super) fn rows_from(
             } else if let Some(download) = download_failure {
                 Some(SemanticText::DownloadFailure(download.clone()))
             } else if item.state == ActivityState::Failed {
-                queue_failure_detail(&item, feed.generation_failure(&item.id), failure)
+                queue_failure_detail(
+                    &item,
+                    feed.generation_failure(&item.id),
+                    failure.map(|event| &event.text),
+                    heading.as_ref(),
+                )
             } else {
                 None
             };
@@ -2640,9 +2731,16 @@ mod tests {
             ),
             ..Default::default()
         });
-        let detail = queue_failure_detail(&item, Some(&raw), None).unwrap();
+        let heading = job_heading(
+            item.kind,
+            item.state,
+            &item.label,
+            Some(broscribe_core::queue::TEMPLATE_KIND),
+            Some(TemplateName::from("Synthetic")),
+        );
+        let detail = queue_failure_detail(&item, Some(&raw), None, heading.as_ref()).unwrap();
         assert!(detail.includes_failure_heading());
-        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+        for locale in Locale::ALL {
             let text = detail.resolve(locale);
             assert!(text.starts_with(i18n::t_in(
                 locale,
@@ -2661,8 +2759,35 @@ mod tests {
             );
             assert!(text.ends_with(i18n::t_in(locale, Key::FeedbackCauseTranslationChanged)));
         }
+
+        // A worker can report an unwatched failure, or have an outdated
+        // name. The queue heading already identifies the failed template.
+        for (title, template) in [
+            (Some("Atlas"), None),
+            (Some("Atlas"), Some(TemplateName::from("Old name"))),
+            (None, None),
+        ] {
+            let event = SemanticText::WorkerFailure {
+                kind: broscribe_core::queue::TEMPLATE_KIND.into(),
+                title: title.map(str::to_owned),
+                template,
+                stored: raw.clone(),
+            };
+            let speech =
+                queue_failure_detail(&item, Some(&raw), Some(&event), heading.as_ref()).unwrap();
+            assert!(speech.includes_failure_heading());
+            for locale in Locale::ALL {
+                let text = speech.resolve(locale);
+                assert!(text.contains("Synthetic"), "{locale:?}");
+                assert_eq!(text.contains("Atlas"), title.is_some(), "{locale:?}");
+                assert!(!text.contains("Old name"));
+                if title.is_none() {
+                    assert_eq!(text, detail.resolve(locale));
+                }
+            }
+        }
         item.holds_only_copy = true;
-        assert!(queue_failure_detail(&item, Some(&raw), None).is_none());
+        assert!(queue_failure_detail(&item, Some(&raw), None, None).is_none());
     }
 
     #[test]
@@ -2678,7 +2803,7 @@ mod tests {
             missing_capture: true,
             ..Default::default()
         });
-        let missing = queue_failure_detail(&item, None, None).unwrap();
+        let missing = queue_failure_detail(&item, None, None, None).unwrap();
         item.copy_meta = Some(ActivityCopyMeta {
             final_save: Some((
                 activity::FINAL_SAVE_KEPT_CAPTURE,
@@ -2686,7 +2811,7 @@ mod tests {
             )),
             ..Default::default()
         });
-        let save = queue_failure_detail(&item, None, None).unwrap();
+        let save = queue_failure_detail(&item, None, None, None).unwrap();
         // A verification failure can still have retries left. The queue
         // appends the same capture status and advice to its waiting line.
         let mut retry = item.clone();
@@ -2707,11 +2832,11 @@ mod tests {
             profile_explanation: Some(warning),
             ..Default::default()
         });
-        let other_profile = queue_failure_detail(&foreign, None, None).unwrap();
+        let other_profile = queue_failure_detail(&foreign, None, None, None).unwrap();
         item.copy_meta = None;
         item.holds_only_copy = true;
         item.kind = ActivityKind::Import;
-        let kept = queue_failure_detail(&item, None, None).unwrap();
+        let kept = queue_failure_detail(&item, None, None, None).unwrap();
         for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
             let mut waiting = retry.clone();
             localize_queue_progress(&mut waiting, locale, Some(0));
@@ -3264,6 +3389,223 @@ mod tests {
     }
 
     #[test]
+    fn only_a_watched_builtin_relabels_the_template_in_cached_activity() {
+        use broscribe_core::queue::TEMPLATE_KIND;
+        let dir = tempfile::tempdir().unwrap();
+        let kind = ActivityKind::Template;
+        for mut definition in broscribe_core::templates::list(dir.path()).unwrap() {
+            let builtin = TemplateName::from(&definition);
+            let label = kind_label(
+                TEMPLATE_KIND,
+                &serde_json::json!({"template_name": definition.name}),
+            );
+            definition.overridden = true;
+            let literal = TemplateName::from(&definition);
+            for (state, words) in [
+                (ActivityState::Running, label.clone()),
+                (ActivityState::Failed, kind.failed_label(&label)),
+                (ActivityState::DoneRecently, kind.completed_label(&label)),
+            ] {
+                for watched in [Some(&builtin), Some(&literal), None] {
+                    let heading =
+                        job_heading(kind, state, &words, Some(TEMPLATE_KIND), watched.cloned())
+                            .unwrap();
+                    for locale in Locale::ALL {
+                        let expected = if watched == Some(&builtin) {
+                            builtin.text_in(locale)
+                        } else {
+                            &definition.name
+                        };
+                        assert!(
+                            heading.resolve(locale).contains(expected),
+                            "{} {state:?} {locale:?}",
+                            definition.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn template_activity_keeps_cached_and_live_run_names_distinct(cx: &mut gpui::TestAppContext) {
+        for cached in [
+            ActivityState::Failed,
+            ActivityState::Stopped,
+            ActivityState::Queued,
+        ] {
+            check_template_run(cx, cached);
+        }
+    }
+
+    fn check_template_run(cx: &mut gpui::TestAppContext, cached: ActivityState) {
+        use crate::generation::{GenerationTarget, WatchedJob};
+        use broscribe_core::queue::{JobState, Queue, TEMPLATE_KIND, template_job_key};
+        use gpui::AppContext as _;
+        let (dir, state) = activity_state(cx);
+        let definition = broscribe_core::templates::get(dir.path(), "follow-up-email").unwrap();
+        let meeting = MeetingId::parse("m-0000a1").unwrap();
+        let imports = cx.new(|_| ImportRuns::default());
+        let (lib, feed) = state.read_with(cx, |s, _| (s.library().clone(), s.activity().clone()));
+        let queue = Queue::open(lib.root()).unwrap();
+        let job = lib
+            .write(|tx| {
+                let id = queue.enqueue(
+                    tx,
+                    TEMPLATE_KIND,
+                    &template_job_key(&meeting, &definition.id),
+                    serde_json::json!({
+                        "template_name": definition.name, "template_id": definition.id,
+                        "meeting_id": meeting, "interactive": true,
+                    }),
+                )?;
+                if cached == ActivityState::Stopped {
+                    let token = queue.get(&id)?.generation_run.unwrap();
+                    queue.cancel_generation(tx, &id, &token)?;
+                } else if cached == ActivityState::Failed {
+                    queue.set_state(tx, &id, JobState::Failed, Some("worker crashed".into()))?;
+                }
+                Ok(id)
+            })
+            .unwrap();
+        let original = queue.get(&job).unwrap();
+        let attempt = original.failure_attempt();
+        feed.update(cx, |feed, cx| feed.refresh(&lib, cx));
+        cx.run_until_parked();
+        let watched = WatchedJob {
+            generation_run: original.generation_run,
+            meeting_id: meeting,
+            target: GenerationTarget::Template {
+                id: definition.id.clone(),
+                name: TemplateName::from(&definition),
+            },
+            baseline: None,
+            failures_before: 0,
+        };
+        let check = |s: &AppState, cx: &App, builtin: bool| {
+            let rows = rows_from(s, imports.read(cx), &JobEvents::of(s, false), cx);
+            let row = rows.iter().find(|r| r.item.id == job.as_str()).unwrap();
+            let expected = if builtin {
+                i18n::t_in(i18n::locale(cx), Key::TemplatesBuiltinEmail)
+            } else {
+                &definition.name
+            };
+            assert!(
+                row.item.label.contains(expected),
+                "template heading (builtin={builtin}, cached={cached:?})"
+            );
+            if cached == ActivityState::Queued && !builtin {
+                assert!(row.from_queue);
+                assert_eq!(row.item.state, ActivityState::Running);
+                assert_eq!(row.item.progress.fraction, Some(0.43));
+                assert!(
+                    row.announcement_label
+                        .as_ref()
+                        .unwrap()
+                        .resolve(Locale::FrFr)
+                        .contains(expected)
+                );
+            }
+            if cached == ActivityState::Failed {
+                let event_name = s
+                    .generations()
+                    .template_name(job.as_str(), TemplateRun::Failure(attempt.as_deref()));
+                assert_eq!(event_name.is_some(), builtin);
+                assert!(
+                    row.item.progress.words.contains(expected),
+                    "failure detail (builtin={builtin})"
+                );
+            }
+        };
+        state.update(cx, |s, cx| {
+            i18n::apply_locale(Locale::FrFr, cx);
+            if cached != ActivityState::Queued {
+                // An older failure or stopped row may belong to an override.
+                s.watch_generation(
+                    job.clone(),
+                    WatchedJob {
+                        generation_run: Some("next".into()),
+                        ..watched.clone()
+                    },
+                    cx,
+                );
+                check(s, cx, false);
+            }
+            s.watch_generation(job.clone(), watched.clone(), cx);
+            check(s, cx, true);
+            if cached == ActivityState::Queued {
+                use crate::jobs::{ProgressEvent, ProgressEventKind};
+                // A new override starts before Activity refreshes the old
+                // queue snapshot. Its live progress must use the literal name.
+                s.watch_generation(
+                    job.clone(),
+                    WatchedJob {
+                        generation_run: Some("new-request".into()),
+                        target: GenerationTarget::Template {
+                            id: definition.id.clone(),
+                            name: TemplateName::Literal(definition.name.clone()),
+                        },
+                        ..watched
+                    },
+                    cx,
+                );
+                s.jobs_mut().apply(
+                    ProgressEvent {
+                        event: ProgressEventKind::Progress,
+                        job_id: Some(job.to_string()),
+                        kind: Some(TEMPLATE_KIND.into()),
+                        meeting_id: None,
+                        failure_attempt: None,
+                        fraction: Some(0.43),
+                        message: None,
+                    },
+                    JobSource::LocalWorker,
+                );
+                check(s, cx, false);
+            }
+        });
+        if cached == ActivityState::Queued {
+            return;
+        }
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            assert!(s.generations().is_empty());
+            assert!(
+                s.generations()
+                    .template_name(job.as_str(), TemplateRun::Progress)
+                    .is_none()
+            );
+            i18n::apply_locale(Locale::PtBr, cx);
+            check(s, cx, true);
+        });
+    }
+
+    #[test]
+    fn a_literal_template_name_is_distinct_from_the_unnamed_fallback() {
+        use broscribe_core::queue::TEMPLATE_KIND;
+        let kind = ActivityKind::Template;
+        let name = TemplateName::from("template");
+        let label = event_label(Some(TEMPLATE_KIND), Some(&name));
+        assert_eq!(label, event_label(Some(TEMPLATE_KIND), None));
+        for (state, words) in [
+            (ActivityState::Running, label.clone()),
+            (ActivityState::Failed, kind.failed_label(&label)),
+            (ActivityState::DoneRecently, kind.completed_label(&label)),
+        ] {
+            let resolve = |value| {
+                job_heading(kind, state, &words, Some(TEMPLATE_KIND), value)
+                    .unwrap()
+                    .resolve(Locale::PtBr)
+            };
+            assert!(
+                resolve(Some(name.clone())).ends_with("template"),
+                "{state:?}"
+            );
+            assert!(!resolve(None).contains("template"), "{state:?}");
+        }
+    }
+
+    #[test]
     fn job_headings_follow_queue_kinds_and_keep_literal_import_names() {
         use broscribe_core::queue::*;
         for kind in [
@@ -3284,7 +3626,7 @@ mod tests {
                 (ActivityState::Running, base.clone()),
                 (ActivityState::DoneRecently, category.completed_label(&base)),
             ] {
-                let heading = job_heading(category, state, &label, Some(kind)).unwrap();
+                let heading = job_heading(category, state, &label, Some(kind), None).unwrap();
                 assert_eq!(heading.resolve(Locale::EnUs), label);
                 for locale in [Locale::PtBr, Locale::FrFr] {
                     assert_ne!(heading.resolve(locale), label);
@@ -3302,6 +3644,7 @@ mod tests {
                 state,
                 &format!("Importing {name}"),
                 Some(IMPORT_KIND),
+                None,
             )
             .unwrap();
             for locale in Locale::ALL {

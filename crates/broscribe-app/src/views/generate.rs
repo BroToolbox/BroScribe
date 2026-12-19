@@ -90,8 +90,8 @@ use gpui::{
 use serde_json::Value;
 
 use crate::generation::{
-    GenerationTarget, JobRead, PendingJob, WatchedJob, generation_recovery_in, missing_result_in,
-    read_job,
+    GenerationTarget, JobRead, PendingJob, TemplateName, WatchedJob, generation_recovery_in,
+    missing_result_in, read_job,
 };
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::{ChildKind, CliError, failure_text, sentence};
@@ -507,7 +507,7 @@ fn refusal_text_in(
             GenerationTarget::Template { name, .. } => i18n::fmt_in(
                 locale,
                 Key::FeedbackGenerationTemplateBusy,
-                &[("name", name)],
+                &[("name", name.text_in(locale))],
             ),
         },
         _ if approval_changed(e, target) => {
@@ -546,7 +546,7 @@ fn generation_failure_in(locale: Locale, target: &GenerationTarget, cause: &str)
         GenerationTarget::Template { name, .. } => i18n::fmt_in(
             locale,
             Key::FeedbackGenerationTemplateFailed,
-            &[("name", name)],
+            &[("name", name.text_in(locale))],
         ),
     };
     failure_text(&what, &sentence(cause), "")
@@ -937,11 +937,11 @@ impl GeneratePanel {
         self.ticker.is_some()
     }
 
-    pub(crate) fn set_template_name(&mut self, name: &str) {
+    pub(crate) fn set_template_name(&mut self, name: &TemplateName) {
         if let GenerationTarget::Template { name: current, .. } = &mut self.target
             && current != name
         {
-            *current = name.to_owned();
+            current.clone_from(name);
         }
     }
 
@@ -2113,7 +2113,7 @@ impl GeneratePanel {
                     GenerationTarget::Template { name, .. } => i18n::fmt_in(
                         locale,
                         Key::FeedbackGenerationTemplateDone,
-                        &[("name", name)],
+                        &[("name", name.text_in(locale))],
                     ),
                 },
                 false,
@@ -2536,7 +2536,7 @@ impl GeneratePanel {
                     cx,
                 );
                 (
-                    format!("{label} {name}"),
+                    format!("{label} {}", name.text_in(i18n::locale(cx))),
                     label,
                     has_result.then(|| i18n::t(Key::TemplatesReplaces, cx)),
                     i18n::t(Key::TemplatesEnableProvider, cx),
@@ -2674,6 +2674,7 @@ impl GeneratePanel {
         let GenerationTarget::Template { id, name } = &self.target else {
             unreachable!("only templates have Run controls");
         };
+        let name = name.text_in(i18n::locale(cx));
         let (verb, description) = if self.has_enrichment() {
             (
                 i18n::t(Key::TemplatesRunAgain, cx),

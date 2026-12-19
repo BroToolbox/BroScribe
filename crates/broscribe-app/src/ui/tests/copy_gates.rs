@@ -884,30 +884,9 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "track_meter",
         ],
     ),
-    LocalizedScope::Items(
-        "notify/words.rs",
-        &[
-            "configure",
-            "heading",
-            "agent_words",
-            "hide_title",
-            "localize_notice",
-            "quoted",
-            "prompt_subject",
-            "stop_reason_key",
-        ],
-    ),
-    LocalizedScope::Items(
-        "notify.rs",
-        &[
-            "AppNotice::request_in",
-            "FinalMeetingUnavailableReason::key",
-            "NotificationHost::post_menu_refusal",
-            "NotificationHost::main_window_closed",
-            "NotificationHost::recording_controls_closed",
-            "NotificationHost::post_update_if_ready",
-        ],
-    ),
+    LocalizedScope::WholeFile("generation.rs"),
+    LocalizedScope::WholeFile("notify/words.rs"),
+    LocalizedScope::WholeFile("notify.rs"),
     LocalizedScope::Items(
         "ui/select.rs",
         &[
@@ -2042,6 +2021,13 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/library/render.rs", "oldest"),
         ("views/library/render.rs", "person"),
         ("views/library/render.rs", "library-search-error"),
+        ("generation.rs", "worker crashed"),
+        ("generation.rs", "provider"),
+        ("generation.rs", "queue:"),
+        ("notify.rs", "record"),
+        ("notify.rs", "disk-low-"),
+        ("notify.rs", "__denied"),
+        ("notify.rs", "meeting_id"),
         ("jobs.rs", "the transcript changed; reload"),
     ] {
         let method = if path.starts_with("views/activity/") {
@@ -2659,6 +2645,14 @@ impl<'a> HardcodedUiVisitor<'a> {
                         {
                             // IDs built inside closures, selector comparisons and control keys.
                             // Row IDs and the original Copy details diagnostic.
+                            if self.path == "generation.rs"
+                                && matches!(
+                                    s.value().as_str(),
+                                    "generation-{}-summary" | "generation-{}-template-{id}"
+                                )
+                            {
+                                continue;
+                            }
                             if self.path == "jobs/activity.rs"
                                 && matches!(
                                     s.value().as_str(),
@@ -3091,11 +3085,17 @@ fn string_value(expr: &Expr) -> Option<String> {
 // Accepted only as inputs to a queue comparison or prefix test, so the same
 // words still fail the gate inside .child(), .label() and accessible names.
 #[rustfmt::skip]
-fn activity_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") && path != "jobs/activity.rs" { return false; }
+fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
+    if !path.starts_with("views/activity/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs") { return false; }
     let Some(value) = string_value(arg) else { return false };
     matches!((path, operation, value.as_str()),
-        ("views/activity/actions.rs", "compare", "--attempt" | "--yes" | "--instructions-stdin" | "pending" | "playback-cache")
+        ("generation.rs", "strip_suffix", " (stale_transcript)")
+        | ("generation.rs", "strip_prefix", "queue:")
+        | ("generation.rs", "ends_with", " was interrupted; nothing was saved")
+        | ("notify.rs", "compare", "__post_failed" | "__denied" | "not_found")
+        | ("notify.rs", "starts_with", "failed-")
+        | ("notify.rs", "get", "integration" | "recording_session" | "meeting_id")
+        | ("views/activity/actions.rs", "compare", "--attempt" | "--yes" | "--instructions-stdin" | "pending" | "playback-cache")
         | ("views/activity/actions.rs", "starts_with", "queue:" | "setup-model-download:" | "setup-linux-ocr-download:")
         | ("jobs/activity.rs", "starts_with", "queue:")
         | ("views/activity/receipts.rs", "split_once", "{n}")
@@ -3114,7 +3114,19 @@ fn activity_input(path: &str, operation: &str, arg: &Expr) -> bool {
 #[rustfmt::skip]
 fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
     matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
-        ("jobs.rs", "TRANSCRIPT_EDIT_CHANGED", Some("the transcript changed; reload"))
+        ("notify.rs", "RECORD", Some("record"))
+        | ("notify.rs", "IGNORE", Some("ignore"))
+        | ("notify.rs", "OPEN", Some("open"))
+        | ("notify.rs", "DISMISS", Some("dismiss"))
+        | ("notify.rs", "CAPTION_TIP", Some("caption-tip"))
+        | ("notify.rs", "MENU_REFUSAL_PREFIX", Some("menu-command-unavailable-"))
+        | ("notify.rs", "GENERATION_PREFIX", Some("generation-"))
+        | ("notify.rs", "REAUTH_PREFIX", Some("integration-reauth-"))
+        | ("notify.rs", "MAIN_WINDOW_CLOSED", Some("window-closed"))
+        | ("notify.rs", "PANEL_CLOSED_WHILE_RECORDING", Some("still-recording"))
+        | ("notify.rs", "UPDATE_AVAILABLE_PREFIX", Some("update-available-"))
+        | ("notify.rs", "FINAL_PREFIX", Some("final-"))
+        | ("jobs.rs", "TRANSCRIPT_EDIT_CHANGED", Some("the transcript changed; reload"))
         | ("views/review/mod.rs", "WAITING_ROW", Some("review-row"))
         | ("views/review/mod.rs", "DISMISSED_ROW", Some("review-dismissed"))
         | ("views/review/mod.rs", "PREVIEW_SAMPLE_PREFIX", Some("identify/"))
@@ -3526,7 +3538,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if self.app_wide
             || matches!(
                 self.path,
-                "views/setup/mod.rs"
+                "generation.rs"
+                    | "notify.rs"
+                    | "views/setup/mod.rs"
                     | "views/today/mod.rs"
                     | "views/settings/maintenance.rs"
                     | "views/settings/update.rs"
@@ -3605,7 +3619,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         | (Some("retry"), Some("retry"))
                         | (Some("flag"), Some("--session"))
                 ))
-                || activity_input(self.path, "compare", &expr.right)
+                || protocol_input(self.path, "compare", &expr.right)
                 || (self.path == "views/today/mod.rs"
                     && matches!(expr.left.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "code"))
                     && string_value(&expr.right).as_deref() == Some("library_changed"))
@@ -3669,9 +3683,30 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        // The recording preview matches a closed list of notification ID prefixes.
+        if self.path == "notify.rs"
+            && call.method == "iter"
+            && let Expr::Array(prefixes) = call.receiver.as_ref()
+            && prefixes.elems.iter().all(|e| {
+                matches!(
+                    string_value(e).as_deref(),
+                    Some(
+                        "stopped-"
+                            | "auto-stopped-"
+                            | "failed-"
+                            | "disk-low-"
+                            | "autorecord-"
+                            | "recording-"
+                            | "still-recording"
+                    )
+                )
+            })
+        {
+            return;
+        }
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
-        if call.args.len() == 1 && activity_input(self.path, &method, &call.args[0]) {
+        if call.args.len() == 1 && protocol_input(self.path, &method, &call.args[0]) {
             return;
         }
         if self.path == "views/activity/actions.rs" && call.args.len() == 1 {
@@ -3887,6 +3922,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.func);
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
+        if self.path == "generation.rs"
+            && last.as_deref() == Some("input_text")
+            && call.args.len() == 2
+            && matches!(
+                string_value(&call.args[1]).as_deref(),
+                Some("provider" | "model")
+            )
+        {
+            self.visit_expr(&call.args[0]);
+            return;
+        }
         if self.path == "views/activity/actions.rs"
             && tail.as_deref() == Some("CliError::answered")
             && call.args.len() == 2
