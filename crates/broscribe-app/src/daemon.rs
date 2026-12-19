@@ -407,7 +407,7 @@ impl Render for LiveMeters {
         div()
             .id("audio-levels")
             .role(gpui::Role::Group)
-            .aria_label("Audio levels")
+            .aria_label(i18n::t(Key::PanelLiveAudioLevels, cx))
             .flex()
             .flex_col()
             .gap_1()

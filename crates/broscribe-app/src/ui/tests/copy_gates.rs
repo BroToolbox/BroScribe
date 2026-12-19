@@ -5,7 +5,6 @@ use super::{copy_shipping_literals, interface_sources, retired_words, shipping_t
 use crate::i18n::{ALL_ENTRIES, Locale};
 use crate::ui::scroll_regions::test_only;
 use proc_macro2::TokenTree;
-use sha2::{Digest, Sha256};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Expr, Item, Lit, Macro, Pat, Stmt, Token, Type};
@@ -754,269 +753,6 @@ fn french_punctuation_checker_accepts_nbsp_and_rejects_missing_or_ascii_space() 
     assert!(fr_high_punctuation_error("Bonjour ?").is_some());
 }
 
-enum LocalizedScope {
-    #[allow(dead_code)]
-    WholeFile(&'static str),
-    #[allow(dead_code)]
-    Items(&'static str, &'static [&'static str]),
-}
-
-/// Sources governed by the default-deny UI string AST gate.
-/// Populated as views migrate in P0-3+.
-const LOCALIZED_SOURCES: &[LocalizedScope] = &[
-    LocalizedScope::WholeFile("views/mod.rs"),
-    LocalizedScope::WholeFile("views/setup/mod.rs"),
-    LocalizedScope::WholeFile("views/setup/render/access.rs"),
-    LocalizedScope::WholeFile("views/setup/render/chrome.rs"),
-    LocalizedScope::WholeFile("views/setup/render/landing.rs"),
-    LocalizedScope::WholeFile("views/setup/render/mod.rs"),
-    LocalizedScope::WholeFile("views/setup/render/models.rs"),
-    LocalizedScope::WholeFile("views/setup/render/recommended.rs"),
-    LocalizedScope::WholeFile("views/setup/render/step.rs"),
-    LocalizedScope::WholeFile("views/setup/render/voice.rs"),
-    LocalizedScope::WholeFile("views/setup/window.rs"),
-    LocalizedScope::WholeFile("model_catalog.rs"),
-    LocalizedScope::WholeFile("ui/keymap.rs"),
-    LocalizedScope::WholeFile("ui/preferred_languages.rs"),
-    LocalizedScope::WholeFile("ui/sidebar.rs"),
-    LocalizedScope::WholeFile("views/interim.rs"),
-    LocalizedScope::WholeFile("views/people/editor.rs"),
-    LocalizedScope::WholeFile("views/people/mod.rs"),
-    LocalizedScope::WholeFile("views/people/own_voice.rs"),
-    LocalizedScope::WholeFile("views/people/render.rs"),
-    LocalizedScope::WholeFile("views/people/sections.rs"),
-    LocalizedScope::WholeFile("ui/kit.rs"),
-    LocalizedScope::WholeFile("ui/kit/date_field.rs"),
-    LocalizedScope::WholeFile("ui/kit/focus_scroll.rs"),
-    LocalizedScope::WholeFile("ui/kit/layers.rs"),
-    LocalizedScope::WholeFile("ui/kit/list_tab.rs"),
-    LocalizedScope::WholeFile("ui/kit/menu.rs"),
-    LocalizedScope::WholeFile("ui/kit/people.rs"),
-    LocalizedScope::WholeFile("ui/select.rs"),
-    LocalizedScope::WholeFile("views/import_sheet/render.rs"),
-    LocalizedScope::WholeFile("views/import_sheet/flow.rs"),
-    LocalizedScope::WholeFile("views/import_sheet.rs"),
-    LocalizedScope::WholeFile("views/import_sheet/transcript.rs"),
-    LocalizedScope::WholeFile("views/settings/about_page.rs"),
-    LocalizedScope::WholeFile("views/settings/agents.rs"),
-    LocalizedScope::WholeFile("views/settings/integrations.rs"),
-    LocalizedScope::WholeFile("views/settings/calendars.rs"),
-    LocalizedScope::WholeFile("views/settings/general.rs"),
-    LocalizedScope::WholeFile("views/settings/notifications.rs"),
-    LocalizedScope::WholeFile("views/settings/privacy.rs"),
-    LocalizedScope::WholeFile("views/settings/recording.rs"),
-    LocalizedScope::WholeFile("views/settings/speaker_grouping.rs"),
-    LocalizedScope::WholeFile("views/settings/speech_and_voices.rs"),
-    LocalizedScope::WholeFile("views/settings/speech_models.rs"),
-    LocalizedScope::WholeFile("views/settings/storage.rs"),
-    LocalizedScope::WholeFile("views/settings/summaries.rs"),
-    LocalizedScope::WholeFile("views/settings/window.rs"),
-    LocalizedScope::WholeFile("ui/record_control.rs"),
-    LocalizedScope::Items(
-        "daemon.rs",
-        &["StartRefusal::cause_in", "StartRefusal::words_in"],
-    ),
-    LocalizedScope::Items(
-        "ui/chrome.rs",
-        &["framed", "framed_panel", "WindowBar::render", "control"],
-    ),
-    LocalizedScope::Items(
-        "ui/windows.rs",
-        &[
-            "title_for",
-            "title",
-            "maintenance_title_in",
-            "QuitPromptKind::build_spec",
-            "quit_dialog",
-        ],
-    ),
-    LocalizedScope::WholeFile("generation.rs"),
-    LocalizedScope::WholeFile("notify/words.rs"),
-    LocalizedScope::WholeFile("notify.rs"),
-    LocalizedScope::Items(
-        "launch.rs",
-        &[
-            "StartupFailure::title_in",
-            "StartupFailure::detail_in",
-            "StartupFailure::location_kind_in",
-            "StartupFailure::support_report_in",
-            "StartupFailure::guidance_in",
-            "AgentRecovery::label_in",
-            "AgentStartStatus::message_in",
-            "start_failure_in",
-        ],
-    ),
-    LocalizedScope::WholeFile("state.rs"),
-    LocalizedScope::WholeFile("views/generate.rs"),
-    LocalizedScope::WholeFile("views/meeting/mod.rs"),
-    LocalizedScope::WholeFile("views/meeting/history.rs"),
-    LocalizedScope::WholeFile("views/meeting/saved_transcript.rs"),
-    LocalizedScope::WholeFile("views/meeting/speakers.rs"),
-    LocalizedScope::WholeFile("views/settings/render.rs"),
-    LocalizedScope::WholeFile("views/settings/speaker_naming.rs"),
-    LocalizedScope::WholeFile("views/settings/render_maintenance.rs"),
-    LocalizedScope::WholeFile("views/settings/maintenance.rs"),
-    LocalizedScope::WholeFile("views/settings/uninstall.rs"),
-    LocalizedScope::WholeFile("views/settings/update.rs"),
-    LocalizedScope::Items(
-        "entry.rs",
-        &[
-            "Shell::menu_refused",
-            "already_running",
-            "maintenance_started",
-            "startup_failed",
-        ],
-    ),
-    LocalizedScope::Items(
-        "menu.rs",
-        &[
-            "install",
-            "DockRecording::items",
-            "install_dock_menu",
-            "StatusPresentation::new",
-            "sync_taskbar",
-            "unavailable_command",
-            "SelectionTarget::retired_reason",
-            "apply_context_selection",
-            "apply_window_selection",
-            "UpdateMenu::label_in",
-            "controls_label",
-            "pause_label",
-            "agent_label",
-            "recording_menu",
-            "status_look_in",
-            "toolbar_menu",
-            "popup_entries",
-            "unavailable_reason",
-            "show_shortcut_dialog",
-            "meeting_shortcut_rows",
-            "shortcut_rows",
-            "show_menu_refusal",
-            "command_menus",
-            "update_label",
-            "install_app_menu",
-        ],
-    ),
-    LocalizedScope::Items(
-        "ui.rs",
-        &[
-            "fixed_window_options",
-            "sync_window_title",
-            "TrayNoticeKind::key",
-            "CommandNotice::render_texts",
-            "MainWindow::new",
-            "MainWindow::open_main_menu",
-            "MainWindow::identify_toolbar",
-            "MainWindow::sync_route",
-            "MainWindow::window_title_text",
-            "MainWindow::history_destination",
-            "MainWindow::toolbar_title",
-            "MainWindow::search_field",
-            "MainWindow::main_menu_control",
-            "MainWindow::toolbar",
-            "MainWindow::app_banners",
-            "MainWindow::history_button",
-            "MainWindow::processing_notice",
-            "MainWindow::render",
-            "history_destination_in",
-            "StartupErrorView::render",
-            "MaintenanceView::render",
-            "already_running_text_in",
-            "AlreadyRunningView::render",
-            "open_startup_window",
-            "open_already_running_window",
-            "open_startup_error_window",
-            "open_maintenance_window",
-            "main_window_options",
-        ],
-    ),
-    LocalizedScope::WholeFile("views/settings/mod.rs"),
-    LocalizedScope::WholeFile("views/settings/providers.rs"),
-    LocalizedScope::WholeFile("views/settings/templates.rs"),
-    LocalizedScope::WholeFile("views/about.rs"),
-    LocalizedScope::WholeFile("views/search/mod.rs"),
-    LocalizedScope::WholeFile("views/search/read.rs"),
-    LocalizedScope::WholeFile("views/search/render.rs"),
-    LocalizedScope::WholeFile("views/search/shell.rs"),
-    LocalizedScope::WholeFile("views/template_catalog.rs"),
-    LocalizedScope::WholeFile("views/meeting/templates.rs"),
-    LocalizedScope::WholeFile("views/library/mod.rs"),
-    LocalizedScope::WholeFile("views/library/pages.rs"),
-    LocalizedScope::WholeFile("views/library/render.rs"),
-    LocalizedScope::WholeFile("views/delete_meeting.rs"),
-    LocalizedScope::WholeFile("views/export.rs"),
-    LocalizedScope::WholeFile("views/removal_result.rs"),
-    LocalizedScope::WholeFile("views/actions/render.rs"),
-    LocalizedScope::WholeFile("views/actions/mod.rs"),
-    LocalizedScope::WholeFile("views/actions/editor.rs"),
-    LocalizedScope::WholeFile("views/actions/filter_picker.rs"),
-    LocalizedScope::WholeFile("views/actions/data.rs"),
-    LocalizedScope::WholeFile("views/meeting/recording_actions.rs"),
-    LocalizedScope::WholeFile("views/meeting/header.rs"),
-    LocalizedScope::WholeFile("views/meeting/overview.rs"),
-    LocalizedScope::WholeFile("views/meeting/about.rs"),
-    LocalizedScope::WholeFile("views/meeting/render.rs"),
-    LocalizedScope::WholeFile("ui/kit/surfaces.rs"),
-    LocalizedScope::WholeFile("views/today/data.rs"),
-    LocalizedScope::WholeFile("views/today/mod.rs"),
-    LocalizedScope::WholeFile("views/today/render.rs"),
-    LocalizedScope::WholeFile("views/today/render/next.rs"),
-    LocalizedScope::WholeFile("views/today/render/now.rs"),
-    LocalizedScope::WholeFile("views/today/render/library.rs"),
-    LocalizedScope::WholeFile("views/person_picker.rs"),
-    LocalizedScope::Items(
-        "views/speaker_review.rs",
-        &[
-            "playback_status_line",
-            "sample_position",
-            "sample_label",
-            "sample_line_text",
-            "sample_aria",
-            "sample_number_in",
-            "SampleControls::clip_caption",
-        ],
-    ),
-    LocalizedScope::WholeFile("learning.rs"),
-    LocalizedScope::WholeFile("views/review/focus.rs"),
-    LocalizedScope::WholeFile("views/review/focus/decisions.rs"),
-    LocalizedScope::WholeFile("views/review/focus/render.rs"),
-    LocalizedScope::WholeFile("views/review/focus/waveform.rs"),
-    LocalizedScope::WholeFile("views/review/identity.rs"),
-    LocalizedScope::WholeFile("views/review/identity/render.rs"),
-    LocalizedScope::WholeFile("views/review/identity_checks.rs"),
-    LocalizedScope::WholeFile("views/review/identity_checks/render.rs"),
-    LocalizedScope::WholeFile("views/review/live_conflicts.rs"),
-    LocalizedScope::WholeFile("views/review/mod.rs"),
-    LocalizedScope::WholeFile("views/review/render.rs"),
-    LocalizedScope::WholeFile("views/review/render/list.rs"),
-    LocalizedScope::WholeFile("views/review/render/row.rs"),
-    LocalizedScope::WholeFile("views/review/short_reviews.rs"),
-    LocalizedScope::WholeFile("views/review/short_reviews/render.rs"),
-    LocalizedScope::WholeFile("ui/naming_popover.rs"),
-    LocalizedScope::WholeFile("views/panel/mod.rs"),
-    LocalizedScope::WholeFile("views/panel/view.rs"),
-    LocalizedScope::WholeFile("views/panel/view/render.rs"),
-    LocalizedScope::WholeFile("views/panel/dock.rs"),
-    LocalizedScope::WholeFile("views/panel/dock_view.rs"),
-    LocalizedScope::WholeFile("views/activity/render.rs"),
-    LocalizedScope::WholeFile("jobs/activity.rs"),
-    LocalizedScope::WholeFile("views/activity/cleanup.rs"),
-    LocalizedScope::WholeFile("views/activity/mod.rs"),
-    LocalizedScope::WholeFile("views/activity/actions.rs"),
-    LocalizedScope::WholeFile("views/activity/model.rs"),
-    LocalizedScope::WholeFile("views/activity/receipts.rs"),
-];
-
-#[test]
-fn no_hardcoded_ui_strings_in_localized_views() {
-    let findings = check_localized_scopes(interface_sources(), LOCALIZED_SOURCES);
-    assert!(
-        findings.is_empty(),
-        "Hardcoded UI strings or unresolved items in localized sources:\n{}",
-        findings.join("\n")
-    );
-}
-
 /// Agent notices keep an English fallback for older clients. Every current
 /// producer must also supply the operands needed by localized clients.
 #[test]
@@ -1073,59 +809,17 @@ fn agent_notices_include_display_data() {
 #[test]
 fn no_new_hardcoded_ui_copy_in_shipping_app() {
     let app = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let baseline = std::fs::read_to_string(app.join("src/ui/tests/copy_baseline.txt")).unwrap();
-    let expected: BTreeMap<_, _> = baseline
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| {
-            line.split_once('\t')
-                .expect("copy baseline row needs a path and signature")
-        })
-        .collect();
-    let actual = app_copy_findings(&app.join("src"));
-    let paths: BTreeSet<_> = expected
-        .keys()
-        .copied()
-        .chain(actual.keys().map(String::as_str))
-        .collect();
-    let mut changes = Vec::new();
-    for path in paths {
-        let literals = actual.get(path);
-        let signature = literals.map(|literals| copy_signature(literals));
-        let previous = expected.get(path).copied();
-        if signature.as_deref() == previous {
-            continue;
-        }
-        if let Some(signature) = signature {
-            changes.push(format!(
-                "{path}: previous copy baseline was {}",
-                previous.unwrap_or("absent")
-            ));
-            changes.push(format!("copy baseline row: {path}\t{signature}"));
-            for (line, message) in literals.into_iter().flatten() {
-                changes.push(format!("{path}:{line}: {message}"));
-            }
-        } else {
-            changes.push(format!("remove the copy baseline row for {path}"));
+    let mut findings = Vec::new();
+    for (path, literals) in app_copy_findings(&app.join("src")) {
+        for (line, message) in literals {
+            findings.push(format!("{path}:{line}: {message}"));
         }
     }
     assert!(
-        changes.is_empty(),
-        "App copy changed. Translate new copy through the catalogue. Refresh a baseline row only to record removals.\n{}",
-        changes.join("\n")
+        findings.is_empty(),
+        "Translate user-facing text through the catalogue.\n{}",
+        findings.join("\n")
     );
-}
-
-fn copy_signature(literals: &[(usize, String)]) -> String {
-    // Keep occurrences, including duplicates, while ignoring line numbers and source order.
-    let mut messages: Vec<_> = literals
-        .iter()
-        .map(|(_, message)| message.as_str())
-        .collect();
-    messages.sort_unstable();
-    let hash = Sha256::digest(messages.join("\n").as_bytes());
-    let signature = u64::from_be_bytes(hash[..8].try_into().unwrap());
-    format!("{}\t{signature:016x}", messages.len())
 }
 
 fn app_copy_findings(src: &Path) -> BTreeMap<String, Vec<(usize, String)>> {
@@ -1160,7 +854,6 @@ fn app_copy_findings(src: &Path) -> BTreeMap<String, Vec<(usize, String)>> {
         shipping_modules(&ast.items, parent, &module_dir, &mut pending);
 
         let mut visitor = HardcodedUiVisitor::new(&path);
-        visitor.app_wide = true;
         visitor.visit_file(&ast);
         let literals = visitor.findings;
         if !literals.is_empty() {
@@ -1211,24 +904,6 @@ fn shipping_modules(
 }
 
 #[test]
-fn app_copy_signature_ignores_lines_and_flags_replacement_and_duplicates() {
-    let first = "hardcoded UI string: \"Save\"".to_owned();
-    let second = "hardcoded UI string: \"Try again\"".to_owned();
-    assert_eq!(
-        copy_signature(&[(1, first.clone()), (2, second.clone())]),
-        copy_signature(&[(8, second.clone()), (10, first.clone())])
-    );
-    assert_ne!(
-        copy_signature(&[(1, first.clone())]),
-        copy_signature(&[(1, second)])
-    );
-    assert_ne!(
-        copy_signature(&[(1, first.clone())]),
-        copy_signature(&[(1, first.clone()), (2, first)])
-    );
-}
-
-#[test]
 fn app_copy_finds_new_shipping_modules_and_skips_test_modules() {
     let dir = tempfile::tempdir().unwrap();
     for (name, source) in [
@@ -1246,7 +921,7 @@ fn app_copy_finds_new_shipping_modules_and_skips_test_modules() {
                 button("button-id", "Save").tooltip(format!("Open {name}"));
                 button("meeting-title", format!("{title}", title = meeting.title));
                 div().id("meeting-container").child(meeting.title);
-                let protocol_id = "meeting_update";
+                button.label("meeting_update");
                 if matches!(meeting.status, "in_progress") {
                     show(i18n::t(Key::FormatToday, cx));
                 }
@@ -1263,14 +938,15 @@ fn app_copy_finds_new_shipping_modules_and_skips_test_modules() {
     let findings = app_copy_findings(dir.path());
     let literals = &findings["new-view.rs"];
     assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!(literals.len(), 2, "{literals:?}");
+    assert_eq!(literals.len(), 3, "{literals:?}");
     assert!(literals[0].1.contains("Save"), "{literals:?}");
     assert!(literals[1].1.contains("Open"), "{literals:?}");
+    assert!(literals[2].1.contains("meeting_update"), "{literals:?}");
 }
 
 #[test]
 fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
-    let sources = vec![
+    let sources = [
         (
             "views/example.rs".to_owned(),
             r#"
@@ -1390,6 +1066,11 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 });
                 out
             }
+        }
+        "#.to_owned(),
+        ),
+        ("views/example.rs".to_owned(),r#"
+        impl DemoView {
             fn render_bad(&self, cx: &mut App) {
                 let _cause = match error.code.as_str() {
                     "not_found" => "Missing person",
@@ -1466,36 +1147,14 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
         ),
     ];
 
-    let clean = check_localized_scopes(
-        &sources,
-        &[LocalizedScope::Items(
-            "views/example.rs",
-            &["DemoView::render_general", "DemoView::shortcuts"],
-        )],
-    );
-    assert!(
-        clean.is_empty(),
-        "expected allowlisted scope to pass: {clean:?}"
-    );
-
-    let clean_menu = check_localized_scopes(
-        &sources,
-        &[LocalizedScope::Items("menu.rs", &["build_window_menu"])],
-    );
-    assert!(
-        clean_menu.is_empty(),
-        "expected menu.rs Menu::new(\"Window\") to pass: {clean_menu:?}"
-    );
-
-    let bad = check_localized_scopes(
-        &sources,
-        &[
-            LocalizedScope::Items(
-                "views/example.rs",
-                &["DemoView::render_bad", "DemoView::render_bad_shortcuts"],
-            ),
-            LocalizedScope::Items("menu.rs", &["build_bad_menu"]),
-        ],
+    let clean = check_sources(&sources[..1]);
+    assert!(clean.is_empty(), "expected IDs and keys to pass: {clean:?}");
+    let bad = check_sources(&sources[1..]);
+    assert!(!bad.iter().any(|f| f.contains("BroScribeMain")), "{bad:?}");
+    assert_eq!(
+        bad.iter().filter(|f| f.starts_with("menu.rs:")).count(),
+        1,
+        "{bad:?}"
     );
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded button")),
@@ -1618,33 +1277,6 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
         !bad.iter().any(|f| f.contains("Test string only")),
         "expected #[cfg(test)] items to be skipped: {bad:?}"
     );
-
-    let unresolved = check_localized_scopes(
-        &sources,
-        &[LocalizedScope::Items(
-            "views/example.rs",
-            &["DemoView::nonexistent_fn", "ignored_test_helper"],
-        )],
-    );
-    assert_eq!(
-        unresolved.len(),
-        2,
-        "expected both nonexistent and #[cfg(test)] items to be unresolved: {unresolved:?}"
-    );
-
-    let whole = check_localized_scopes(&sources, &[LocalizedScope::WholeFile("views/example.rs")]);
-    assert!(
-        whole.iter().any(|f| f.contains("Hardcoded button")),
-        "expected WholeFile scan to catch hardcoded UI strings: {whole:?}"
-    );
-    assert!(
-        !whole.iter().any(|f| f.contains("BroScribeMain")),
-        "expected WholeFile scan to apply shortcuts impl context allowlist: {whole:?}"
-    );
-    assert!(
-        !whole.iter().any(|f| f.contains("Test string only")),
-        "expected WholeFile scan to skip #[cfg(test)]: {whole:?}"
-    );
 }
 
 #[test]
@@ -1654,7 +1286,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     let now = "views/today/render/now.rs";
     let library = "views/today/render/library.rs";
     let actions = "views/actions/data.rs";
-    let leaks = check_localized_scopes(
+    let leaks = check_sources(
         &[
             (people.into(),r#"fn ui() {
                 text("Visible name");
@@ -1687,14 +1319,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             }"#
                 .into(),
             ),
-        ],
-        &[
-            LocalizedScope::WholeFile(people),
-            LocalizedScope::WholeFile(library),
-            LocalizedScope::WholeFile(actions),
-            LocalizedScope::WholeFile(next),
-            LocalizedScope::WholeFile(now),
-        ],
+        ]
     );
     assert_eq!(leaks.len(), 10, "{leaks:?}");
     assert!(
@@ -1723,10 +1348,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             self.edit_line(target, ("action-status", ix), cx);
             Popover::new(format!("action-editor-{}", id));
         }"#;
-    let leaks = check_localized_scopes(
-        &[(overview.into(), controls.into())],
-        &[LocalizedScope::WholeFile(overview)],
-    );
+    let leaks = check_sources(&[(overview.into(), controls.into())]);
     assert_eq!(leaks.len(), 5, "{leaks:?}");
     assert!(
         leaks.iter().all(|finding| finding.contains("Visible ")),
@@ -1740,10 +1362,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             json!({"model": "model"});
         }
     "#;
-    let leaks = check_localized_scopes(
-        &[(meeting.into(), attributes.into())],
-        &[LocalizedScope::WholeFile(meeting)],
-    );
+    let leaks = check_sources(&[(meeting.into(), attributes.into())]);
     assert_eq!(leaks.len(), 2, "{leaks:?}");
     assert!(leaks[0].ends_with(r#""title""#) && leaks[1].ends_with(r#""model""#));
     let path = "views/review/render/row.rs";
@@ -1864,6 +1483,22 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         }
     "#;
     for (path, label) in [
+        ("jobs.rs", "queue"),
+        ("jobs.rs", "invalid input: "),
+        ("ui/format.rs", "Português"),
+        ("ui/format.rs", "Monday"),
+        ("ui_state.rs", "window"),
+        ("ui/theme.rs", "BroScribe Dark"),
+        ("ui/chrome.rs", "window-title"),
+        ("ui/fonts.rs", "Inter"),
+        ("ui/assets.rs", "brand/visor-smile.svg"),
+        ("ui/type_scale.rs", "tnum"),
+        ("i18n.rs", "fr"),
+        ("ui.rs", "first-launch"),
+        ("daemon.rs", "meter-me"),
+        ("entry.rs", "denied"),
+        ("launch.rs", "install"),
+        ("menu.rs", "record"),
         ("jobs/activity.rs", "queue:"),
         ("views/activity/receipts.rs", "profile-copy"),
         (activity, "Done"),
@@ -1885,6 +1520,10 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("ui/kit/people.rs", "static-person-chip-name"),
         ("ui/select.rs", "detect automatically"),
         (providers, "test"),
+        (agents, "skills"),
+        (models, "download"),
+        (models, "delete"),
+        (models, "asr"),
         (templates, "delete"),
         (generate, "other"),
         ("views/meeting/templates.rs", "template"),
@@ -1958,61 +1597,81 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("notify.rs", "meeting_id"),
         ("jobs.rs", "the transcript changed; reload"),
     ] {
-        let method = if path.starts_with("views/activity/") {
+        let method = if path.starts_with("views/activity/") || path.starts_with("views/library/") {
             "child"
         } else {
             "placeholder"
         };
         let snippet = format!(
-            r#"fn ui() {{ Button::new("id").label("{label}"); input.{method}("{label}"); }}"#
+            r#"fn ui() {{
+                Button::new("id").label("{label}");
+                input.{method}("{label}");
+                text_line("id", Role::Label, "{label}");
+                div().id("id").spoken(Role::Label, "{label}");
+                button("id", "{label}", true, cx, press);
+                kit::wrapping_action(button, SharedString::from("{label}"), size);
+                switch_with_words(id, "{label}", enabled, control, cx);
+            }}"#
         );
-        let leaks = check_localized_scopes(
-            &[(path.into(), snippet)],
-            &[LocalizedScope::WholeFile(path)],
-        );
+        let leaks = check_sources(&[(path.into(), snippet)]);
         assert_eq!(
             leaks
                 .iter()
                 .filter(|finding| finding.ends_with(&format!(r#""{label}""#)))
                 .count(),
-            2,
+            7,
             "{leaks:?}"
         );
     }
-    let findings = check_localized_scopes(
-        &[
-            (activity.into(), activity_rows.into()),
-            (maintenance.into(), maintenance_controls.into()),
-            (update.into(), update_controls.into()),
-            (calendars.into(), calendar_controls.into()),
-            (models.into(), model_controls.into()),
-            (naming.into(), naming_controls.into()),
-            (agents.into(), agent_controls.into()),
-            (providers.into(), provider_controls.into()),
-            (templates.into(), template_controls.into()),
-            (panel.into(), recording.into()),
-            (assistant.into(), assistant_controls.into()),
-            (setup.into(), voice.into()),
-            (path.into(), source.into()),
-            (generate.into(), controls.into()),
-        ],
-        &[
-            LocalizedScope::WholeFile(activity),
-            LocalizedScope::WholeFile(path),
-            LocalizedScope::WholeFile(generate),
-            LocalizedScope::WholeFile(panel),
-            LocalizedScope::WholeFile(maintenance),
-            LocalizedScope::WholeFile(update),
-            LocalizedScope::WholeFile(calendars),
-            LocalizedScope::WholeFile(models),
-            LocalizedScope::WholeFile(naming),
-            LocalizedScope::WholeFile(agents),
-            LocalizedScope::WholeFile(providers),
-            LocalizedScope::WholeFile(templates),
-            LocalizedScope::WholeFile(assistant),
-            LocalizedScope::WholeFile(setup),
-        ],
+    let findings = check_sources(&[
+        (
+            "views/library/render.rs".into(),
+            r#"fn ui() {
+            OptionItem::new("recorded", "recorded");
+            row.child("recorded".to_owned());
+        }"#
+            .into(),
+        ),
+        (
+            "jobs.rs".into(),
+            r#"fn run() {
+            CliError::new("io", format!("reading output: {e}"));
+            CliError::new("invalid_input", format!("Retry {x}"));
+            Error::InvalidInput("Visible refusal".into());
+        }"#
+            .into(),
+        ),
+    ]);
+    assert_eq!(
+        findings.iter().filter(|s| s.contains("recorded")).count(),
+        2,
+        "{findings:?}"
     );
+    assert!(findings.iter().any(|s| s.contains("Retry")), "{findings:?}");
+    assert!(
+        findings.iter().any(|s| s.contains("Visible refusal")),
+        "{findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|s| s.contains("reading output")),
+        "{findings:?}"
+    );
+    let findings = check_sources(&[
+        (activity.into(), activity_rows.into()),
+        (maintenance.into(), maintenance_controls.into()),
+        (update.into(), update_controls.into()),
+        (calendars.into(), calendar_controls.into()),
+        (models.into(), model_controls.into()),
+        (naming.into(), naming_controls.into()),
+        (agents.into(), agent_controls.into()),
+        (providers.into(), provider_controls.into()),
+        (templates.into(), template_controls.into()),
+        (panel.into(), recording.into()),
+        (assistant.into(), assistant_controls.into()),
+        (setup.into(), voice.into()),
+        (path.into(), source.into()),
+        (generate.into(), controls.into()),
+    ]);
     assert_eq!(findings.len(), 37, "{findings:?}");
     assert!(
         findings
@@ -2021,61 +1680,17 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     );
 }
 
-fn check_localized_scopes(sources: &[(String, String)], scopes: &[LocalizedScope]) -> Vec<String> {
+fn check_sources(sources: &[(String, String)]) -> Vec<String> {
     let mut findings = Vec::new();
-    for scope in scopes {
-        match scope {
-            LocalizedScope::WholeFile(path) => {
-                let Some((_, raw)) = sources.iter().find(|(p, _)| p == path) else {
-                    findings.push(format!("{path}: localized source file not found"));
-                    continue;
-                };
-                match syn::parse_file(raw) {
-                    Ok(file) => {
-                        let mut visitor = HardcodedUiVisitor::new(path);
-                        visitor.visit_file(&file);
-                        append_literal_findings(path, visitor, &mut findings);
-                    }
-                    Err(err) => findings.push(format!("{path}: failed to parse Rust AST: {err}")),
-                }
-            }
-            LocalizedScope::Items(path, item_names) => {
-                let Some((_, raw)) = sources.iter().find(|(p, _)| p == path) else {
-                    findings.push(format!("{path}: localized source file not found"));
-                    continue;
-                };
-                let file = match syn::parse_file(raw) {
-                    Ok(file) => file,
-                    Err(err) => {
-                        findings.push(format!("{path}: failed to parse Rust AST: {err}"));
-                        continue;
-                    }
-                };
-                let mut visitor = HardcodedUiVisitor::new(path);
-                for name in *item_names {
-                    let matched = visit_named_items(&file.items, name, &mut visitor);
-                    if matched == 0 {
-                        findings.push(format!("{path}: unresolved localized item {name:?}"));
-                    }
-                }
-                append_literal_findings(path, visitor, &mut findings);
-            }
+    for (path, raw) in sources {
+        let file = syn::parse_file(raw).unwrap();
+        let mut visitor = HardcodedUiVisitor::new(path);
+        visitor.visit_file(&file);
+        for (line, message) in visitor.findings {
+            findings.push(format!("{path}:{line}: {message}"));
         }
     }
     findings
-}
-
-fn append_literal_findings(
-    path: &str,
-    visitor: HardcodedUiVisitor<'_>,
-    findings: &mut Vec<String>,
-) {
-    findings.extend(
-        visitor
-            .findings
-            .into_iter()
-            .map(|(line, message)| format!("{path}:{line}: {message}")),
-    );
 }
 
 fn type_name(ty: &Type) -> Option<String> {
@@ -2086,62 +1701,10 @@ fn type_name(ty: &Type) -> Option<String> {
     }
 }
 
-fn visit_named_items(items: &[Item], target: &str, visitor: &mut HardcodedUiVisitor<'_>) -> usize {
-    let mut matched = 0;
-    for item in items {
-        match item {
-            Item::Fn(func) if !test_only(&func.attrs) && func.sig.ident == target => {
-                matched += 1;
-                visitor.visit_item_fn(func);
-            }
-            Item::Const(c) if !test_only(&c.attrs) && c.ident == target => {
-                matched += 1;
-                visitor.visit_item_const(c);
-            }
-            Item::Static(s) if !test_only(&s.attrs) && s.ident == target => {
-                matched += 1;
-                visitor.visit_item_static(s);
-            }
-            Item::Impl(imp) if !test_only(&imp.attrs) => {
-                let owner = type_name(&imp.self_ty);
-                for impl_item in &imp.items {
-                    match impl_item {
-                        syn::ImplItem::Fn(method) if !test_only(&method.attrs) => {
-                            let method_name = method.sig.ident.to_string();
-                            let qualified = owner.as_deref().map(|o| format!("{o}::{method_name}"));
-                            if method_name == target || qualified.as_deref() == Some(target) {
-                                matched += 1;
-                                visitor.visit_impl_item_fn(method);
-                            }
-                        }
-                        syn::ImplItem::Const(c) if !test_only(&c.attrs) => {
-                            let cname = c.ident.to_string();
-                            let qualified = owner.as_deref().map(|o| format!("{o}::{cname}"));
-                            if cname == target || qualified.as_deref() == Some(target) {
-                                matched += 1;
-                                visitor.visit_impl_item_const(c);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Item::Mod(m) if !test_only(&m.attrs) => {
-                if let Some((_, inner)) = &m.content {
-                    matched += visit_named_items(inner, target, visitor);
-                }
-            }
-            _ => {}
-        }
-    }
-    matched
-}
-
 struct HardcodedUiVisitor<'a> {
     path: &'a str,
     findings: Vec<(usize, String)>,
-    in_shortcuts_fn: bool,
-    app_wide: bool,
+    function: String,
 }
 
 impl<'a> HardcodedUiVisitor<'a> {
@@ -2149,8 +1712,7 @@ impl<'a> HardcodedUiVisitor<'a> {
         Self {
             path,
             findings: Vec::new(),
-            in_shortcuts_fn: false,
-            app_wide: false,
+            function: String::new(),
         }
     }
 
@@ -2164,19 +1726,53 @@ impl<'a> HardcodedUiVisitor<'a> {
             || !value.chars().any(char::is_alphabetic)
     }
 
+    // Keep literal exceptions local to the function that interprets the value.
+    // In particular a command word, font name or unit in a label is still copy.
+    #[rustfmt::skip]
+    fn shared_literal(&self, value: &str, kind: &str) -> bool {
+        let context = (self.path, self.function.as_str(), value);
+        if kind == "hardcoded format template" {
+            return matches!(context,
+                // Locale-specific date grammar and conventional units.
+                ("ui/format.rs", "month_day_year", "  de   de  ")
+                | ("ui/format.rs", "today_banner_date_in" | "date_for_in", " ,   de  ")
+                | ("ui/format.rs", "calendar_day_in", " ,   de   de  ")
+                | ("ui/format.rs", "length_in", "  s" | "  min" | "  h" | "  h   min")
+                | ("ui/format.rs", "seconds_in", "  s" | " \u{a0}s")
+                | ("ui/once.rs", "claim", " -shown")
+                // Pre-serialization diagnostics. Views map these to localized, path-free keys.
+                | ("jobs.rs", "unsendable_path", "  can't be  : its name isn't valid UTF-8. Rename it, then try again.")
+                | ("ui_state.rs", "save", "serialising UI state:  ")
+                | ("jobs.rs", "record_failure", "event: ")
+                | ("launch.rs", "copy_details", "Agent protocol:  " | "BroScribe   (protocol  )\n ")
+            );
+        }
+        matches!(context,
+            ("ui/format.rs", "bytes_in", "o" | "ko" | "Mo" | "Go" | "To")
+            | ("ui/format.rs", "time_in", "AM" | "PM")
+            | ("ui/type_scale.rs", "tabular", "tnum")
+            | ("ui_state.rs", "nested_fields", "x" | "y" | "width" | "height" | "main_window" | "window"
+                | "about_window" | "settings_window" | "mode" | "frame" | "display" | "recording_controls"
+                | "frames" | "last_display" | "update_notices" | "last_attempt" | "feed_scope"
+                | "outstanding_offer" | "notified_build" | "claimed_build" | "dismissed_build"
+                | "prior_notified_builds" | "prior_notified_order" | "at" | "failed" | "version" | "build")
+            // English-only fallback in the redactor for a free-form English refusal.
+            | ("jobs.rs", "file_name", "a folder")
+            | ("launch.rs", "fmt", "listening")
+            | ("daemon.rs", "record_start_pending", "record.start")
+            | ("entry.rs", "refresh_agent_skill", "agents" | "refresh")
+            | ("jobs.rs", "worker_args", "--library" | "queue" | "work" | "--json-progress")
+            | ("jobs.rs", "uninstall_after_exit", "--confirmation" | "--after-app-exit" | "--report-file")
+            | ("jobs.rs", "operation_name", "command")
+            | ("jobs.rs", "has_pending_jobs", "worker crashed")
+            | ("jobs.rs", "cli_result_inner", "internal" | "the command failed")
+            | ("launch.rs", "start_work", "daemon" | "install" | "start")
+            | ("launch.rs", "copy_details", "Unknown" | "Agent connection timed out after 20 seconds." | "Agent startup failed.")
+            | ("menu.rs", "from_id", "record" | "ignore")
+        )
+    }
+
     fn check_literal_str(&mut self, line: usize, value: &str, kind: &str) {
-        // shortcut: skip common machine tokens in the app-wide scan. If these
-        // become display copy, use typed UI APIs or extend the strict scope.
-        let token = value.trim();
-        let machine_token = self.app_wide
-            && !token.contains(char::is_whitespace)
-            && (token.starts_with("--")
-                || token.starts_with('/')
-                || token.contains("://")
-                || (token.contains(['_', '-'])
-                    && token.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
-                    })));
         // Wire values from permissions, detection policies, recording checks
         // and model roles. None are the captions of the corresponding controls.
         let wire_token = match self.path {
@@ -2319,14 +1915,6 @@ impl<'a> HardcodedUiVisitor<'a> {
                         | "asr"
                         | "missing"
                         | "corrupt:"
-                        | "use"
-                        | "download"
-                        | "delete"
-                        | "orphan-remove"
-                        | "test-5s"
-                        | "filter-all"
-                        | "filter-recommended"
-                        | "search-off"
                         | "settings-speaker-model"
                 ) || (kind == "hardcoded format template"
                     && matches!(
@@ -2385,12 +1973,39 @@ impl<'a> HardcodedUiVisitor<'a> {
 
             _ => false,
         };
-        if !Self::is_always_allowed_literal(value) && !machine_token && !wire_token {
+        if !Self::is_always_allowed_literal(value)
+            && !wire_token
+            && !self.shared_literal(value, kind)
+        {
             self.flag_literal(line, value, kind);
         }
     }
 
+    // Display arguments take precedence over a module's protocol vocabulary.
+    fn visit_caption(&mut self, expr: &Expr) {
+        if let Expr::Call(call) = expr
+            && call.args.len() == 1
+            && matches!(
+                path_tail_two(&call.func).as_deref(),
+                Some("SharedString::from" | "SharedString::new" | "Some")
+            )
+        {
+            self.visit_caption(&call.args[0]);
+        } else if let Some(text) = string_literal(expr) {
+            let value = text.value();
+            if !Self::is_always_allowed_literal(&value) {
+                self.flag_literal(text.span().start().line, &value, "hardcoded UI string");
+            }
+        } else {
+            self.visit_expr(expr);
+        }
+    }
+
     fn visit_allowlisted_string_expr(&mut self, expr: &Expr) {
+        self.visit_string_arg(expr, false);
+    }
+
+    fn visit_string_arg(&mut self, expr: &Expr, diagnostic: bool) {
         match expr {
             Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)) => {}
             Expr::Tuple(tuple)
@@ -2454,10 +2069,18 @@ impl<'a> HardcodedUiVisitor<'a> {
             Expr::Match(m) => {
                 self.visit_expr(&m.expr);
                 for arm in &m.arms {
+                    if let Some((_, guard)) = &arm.guard {
+                        self.visit_expr(guard);
+                    }
                     self.visit_allowlisted_string_expr(&arm.body);
                 }
             }
             Expr::Block(b) => self.visit_allowlisted_block(&b.block),
+            Expr::Return(r) if self.path == "menu.rs" => {
+                if let Some(value) = &r.expr {
+                    self.visit_allowlisted_string_expr(value);
+                }
+            }
             Expr::Macro(mac) if mac.mac.path.is_ident("format") => {
                 if let Ok(args) = mac
                     .mac
@@ -2468,6 +2091,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                             if let Expr::Lit(lit) = arg
                                 && let Lit::Str(s) = &lit.lit
                                 && (!s.value().contains(char::is_whitespace)
+                                    || diagnostic
                                     || (self.path == "ui/kit.rs"
                                         && s.value() == "choice-label: {label}"))
                             {
@@ -2526,6 +2150,12 @@ impl<'a> HardcodedUiVisitor<'a> {
     fn visit_macro(&mut self, mac: &Macro) {
         let last = mac.path.segments.last().map(|s| s.ident.to_string());
         let first = mac.path.segments.first().map(|s| s.ident.to_string());
+        if self.path == "lib.rs"
+            && first.as_deref() == Some("rust_i18n")
+            && last.as_deref() == Some("i18n")
+        {
+            return; // Widget catalog directory.
+        }
         if matches!(first.as_deref(), Some("tracing" | "log"))
             || matches!(
                 last.as_deref(),
@@ -2855,7 +2485,7 @@ fn import_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
         "views/import_sheet/transcript.rs" => matches!(value, "import" | "--spec-stdin"
             | "save-transcript" | "export-transcript" | "--handling" | "transcript.json" | "broscribe-"),
         "views/import_sheet.rs" => matches!(value,
-            "%Y-%m-%d" | "%Y-%m-%d %H:%M" | "copy" | "reference" | "move"
+            "%Y-%m-%d %H:%M" | "copy" | "reference" | "move"
             | "import" | "imported" | "show" | "--handling" | "--transcribe-only" | "--kind"
             | "other-audio" | "--lang" | "--auto-language" | "--date" | "--spec-stdin"
             | "mp4" | "mov" | "m4v" | "mkv" | "webm" | "json" | "\"format\""
@@ -2878,8 +2508,6 @@ fn library_protocol_literal(path: &str, value: &str) -> bool {
         "views/library/pages.rs" => matches!(value, "index_repair" | "library_changed" | "recording:"
             | "search" | "--query-stdin" | "--mode" | "auto" | "--page-size" | "--cursor" | "--app"
             | "--source" | "recorded" | "imported" | "--since" | "--until" | "--needs-names" | "--has-summary"),
-        "views/library/render.rs" => matches!(value, "custom" | "recorded" | "imported" | "oldest"
-            | "newest" | "index_repair" | "clear-library-filters"),
         _ => false,
     }
 }
@@ -2888,7 +2516,7 @@ fn library_protocol_literal(path: &str, value: &str) -> bool {
 fn generation_protocol_literal(value: &str) -> bool {
     matches!(value, "--instructions-stdin" | "llm" | "none" | "consent_required"
         | "BroScribeGenerationOptions" | "secondary-enter" | "default" | "other" | "model:"
-        | "providers-retry" | "generate-options" | "generate-options-layer" | "summary-no-provider-title"
+        | "generate-options" | "generate-options-layer" | "summary-no-provider-title"
         | "summary-empty" | "credit-instructions-popover" | "credit-instructions-layer" | "credit-instructions-run")
 }
 
@@ -2984,7 +2612,7 @@ fn settings_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
     }
     if agents {
         return matches!(value, "agents" | "skills" | "skill:" | "link" | "ours" | "other"
-            | "foreign" | "unsupported" | "already_exists" | "[[agent]]" | "name" | "id"
+            | "foreign" | "unsupported" | "already_exists" | "[[agent]]"
             | "timed out") || (kind == "hardcoded format template" && value.trim() == "mcp");
     }
     matches!(value,
@@ -3006,15 +2634,23 @@ fn is_str_literal(expr: &Expr) -> bool {
 
 // Protocol data can be borrowed or converted to String/OsString at the call site.
 fn string_value(expr: &Expr) -> Option<String> {
+    string_literal(expr).map(syn::LitStr::value)
+}
+
+fn string_literal(expr: &Expr) -> Option<&syn::LitStr> {
     match expr {
         Expr::Lit(syn::ExprLit {
             lit: Lit::Str(s), ..
-        }) => Some(s.value()),
-        Expr::Reference(r) => string_value(&r.expr),
+        }) => Some(s),
+        Expr::Reference(r) => string_literal(&r.expr),
+        Expr::Paren(p) => string_literal(&p.expr),
         Expr::MethodCall(call)
-            if call.args.is_empty() && (call.method == "into" || call.method == "to_owned") =>
+            if call.args.is_empty()
+                && (call.method == "into"
+                    || call.method == "to_owned"
+                    || call.method == "to_string") =>
         {
-            string_value(&call.receiver)
+            string_literal(&call.receiver)
         }
         _ => None,
     }
@@ -3024,7 +2660,13 @@ fn string_value(expr: &Expr) -> Option<String> {
 // words still fail the gate inside .child(), .label() and accessible names.
 #[rustfmt::skip]
 fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") && !path.starts_with("ui/kit/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs" | "views/settings/mod.rs" | "model_catalog.rs" | "state.rs") { return false; }
+    if !path.starts_with("views/activity/") && !path.starts_with("ui/kit/")
+        && !matches!(path, "jobs.rs" | "daemon.rs" | "launch.rs" | "menu.rs" | "watch.rs" | "ui/format.rs"
+            | "i18n.rs" | "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs"
+            | "views/settings/mod.rs" | "views/library/render.rs" | "model_catalog.rs" | "state.rs")
+    {
+        return false;
+    }
     // Optional codes arrive in comparisons or in the permission request.
     if let Expr::Call(call) = arg
         && matches!(operation, "compare" | "refresh_permissions")
@@ -3037,7 +2679,23 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
     }
     let Some(value) = string_value(arg) else { return false };
     matches!((path, operation, value.as_str()),
-        ("ui/kit/date_field.rs", "format", "%m/%d/%Y" | "%d/%m/%Y")
+        ("i18n.rs", "compare", "n")
+        | ("views/library/render.rs", "compare", "custom" | "oldest" | "index_repair" | "clear-library-filters")
+        | ("ui/format.rs", "eq_ignore_ascii_case", "auto")
+        | ("watch.rs", "ends_with", "-shm")
+        | ("menu.rs", "strip_prefix", "prompt:")
+        | ("daemon.rs", "strip_prefix", "Agent protocol " | "protocol version ")
+        | ("daemon.rs", "split_once", "this side speaks ")
+        | ("jobs.rs", "compare", "consent_required" | "cancelled" | "io")
+        | ("jobs.rs", "strip_prefix", "invalid input: " | "consent required: " | "loading the models failed: ")
+        | ("jobs.rs", "rsplit_once", "(os error ")
+        | ("jobs.rs", "get", "error")
+        | ("jobs.rs", "prefix", "broscribe-removal-")
+        | ("jobs.rs", "join", "report.json")
+        | ("jobs.rs", "name", "queue-worker-reader" | "queue-worker-progress" | "cli-input" | "cli-output" | "cli-stderr")
+        | ("launch.rs", "debug_struct", "AppInstance")
+        | ("launch.rs", "ok_or", "Unknown BroScribe taskbar action")
+        | ("ui/kit/date_field.rs", "format", "%m/%d/%Y" | "%d/%m/%Y")
         | ("ui/kit/focus_scroll.rs", "aria_keyshortcuts", "ArrowUp ArrowDown PageUp PageDown Home End")
         | ("ui/kit/list_tab.rs", "compare", "tab")
         | ("model_catalog.rs", "compare", "cancelled" | "selection_changed" | "model_cache_has_other_files" | "ocr")
@@ -3078,8 +2736,33 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
 // recognize stale edits. A matching sentence in a label is still a failure.
 #[rustfmt::skip]
 fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
-    matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
-        ("ui/kit/list_tab.rs", "CONTEXT", Some("KitList"))
+    // Localized date tables, language autonyms and permitted CLI commands.
+    let name = item.ident.to_string();
+    let value = string_value(&item.expr);
+    if matches!((path, name.as_str()),
+        ("ui/format.rs", "LANGUAGE_NAMES" | "EN" | "PT" | "FR") | ("jobs.rs", "OPERATIONS"))
+        && matches!(item.expr.as_ref(), Expr::Array(_) | Expr::Reference(_))
+    {
+        return true;
+    }
+    if path == "ui/assets.rs" && value.as_ref().is_some_and(|s| s.starts_with("brand/") && s.ends_with(".svg")) {
+        return true;
+    }
+    matches!((path, name.as_str(), value.as_deref()),
+        ("ui/assets.rs", "APP_ID", Some("org.broscribe.BroScribe"))
+        | ("ui/chrome.rs", "BAR" | "DRAG" | "DRAG_STATE" | "TITLE" | "CONTENT" | "MINIMIZE" | "MAXIMIZE" | "CLOSE",
+            Some("window-bar" | "window-bar-drag" | "window-bar-drag-state" | "window-title"
+                | "window-content" | "window-minimize" | "window-maximize" | "window-close"))
+        | ("ui/fonts.rs", "SANS" | "DISPLAY", Some("Inter" | "Manrope"))
+        | ("ui/theme.rs", "LIGHT" | "DARK" | "LIGHT_CONTRAST" | "DARK_CONTRAST",
+            Some("BroScribe Light" | "BroScribe Dark" | "BroScribe Light (more contrast)" | "BroScribe Dark (more contrast)"))
+        | ("daemon.rs", "AGENT_UNREACHABLE" | "AGENT_UNCERTAIN" | "CAPTURE_FAILED" | "AGENT_NOT_OPERATIONAL",
+            Some("daemon_unavailable" | "uncertain" | "capture_failed" | "agent_not_operational"))
+        | ("ui_state.rs", "FILE_NAME", Some("ui-state.json"))
+        | ("launch.rs", "MAINTENANCE_DISABLE_COMMAND", Some("broscribe maintenance disable"))
+        | ("jobs.rs", "CLI_BIN_ENV" | "CLI_BIN_NAME", Some("BROSCRIBE_CLI_BIN" | "broscribe"))
+        | ("jobs.rs", "SETTINGS_FILE_UNREADABLE" | "LIBRARY_SOURCE_REFUSED", Some(_))
+        | ("ui/kit/list_tab.rs", "CONTEXT", Some("KitList"))
         | ("ui/kit/menu.rs", "CONTEXT", Some("KitMenu"))
         | ("ui/kit/menu.rs", "MENU_ID", Some("kit-menu"))
         | ("ui/select.rs", "AUTO_LANGUAGE_TAG", Some("auto"))
@@ -3341,16 +3024,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 "views/activity/model.rs",
                 "group_band_id" | "button_element_id"
             ) | ("model_catalog.rs", "normalize_lang_tag")
+                | ("i18n.rs", "component_tag")
+                | ("ui_state.rs", "display_key")
         ) {
             self.visit_allowlisted_block(&func.block);
             return;
         }
-        let prev = self.in_shortcuts_fn;
-        if func.sig.ident == "shortcuts" {
-            self.in_shortcuts_fn = true;
-        }
+        let prev = std::mem::replace(&mut self.function, func.sig.ident.to_string());
         visit::visit_item_fn(self, func);
-        self.in_shortcuts_fn = prev;
+        self.function = prev;
     }
 
     fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
@@ -3359,7 +3041,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         }
         if matches!(
             (self.path, method.sig.ident.to_string().as_str()),
-            ("ui/kit/date_field.rs" | "ui/kit/list_tab.rs", "id") | ("ui/kit.rs", "glyph_path")
+            (
+                "ui/kit/date_field.rs" | "ui/kit/list_tab.rs" | "ui.rs",
+                "id"
+            ) | ("ui/kit.rs", "glyph_path")
+                | ("ui_state.rs", "key")
+                | ("menu.rs", "as_str" | "id" | "tray_word")
         ) {
             self.visit_allowlisted_block(&method.block);
             return;
@@ -3370,12 +3057,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         {
             return;
         }
-        let prev = self.in_shortcuts_fn;
-        if method.sig.ident == "shortcuts" {
-            self.in_shortcuts_fn = true;
-        }
+        let prev = std::mem::replace(&mut self.function, method.sig.ident.to_string());
         visit::visit_impl_item_fn(self, method);
-        self.in_shortcuts_fn = prev;
+        self.function = prev;
     }
 
     fn visit_item_macro(&mut self, mac: &'ast syn::ItemMacro) {
@@ -3388,6 +3072,40 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_local(&mut self, local: &'ast syn::Local) {
         if let Some(init) = &local.init {
             match (self.path, pat_ident_name(&local.pat).as_deref()) {
+                ("views/settings/render.rs", Some("suffix"))
+                    if self.function == "speech_card_focus" =>
+                {
+                    self.visit_allowlisted_string_expr(&init.expr);
+                    return;
+                }
+                ("views/library/render.rs", Some("selected_date"))
+                    if self.function == "filter_pickers" =>
+                {
+                    self.visit_allowlisted_string_expr(&init.expr);
+                    return;
+                }
+                ("jobs.rs", Some("kinds"))
+                    if self.function == "stored_error"
+                        && let Expr::Array(kinds) = init.expr.as_ref() =>
+                {
+                    for kind in &kinds.elems {
+                        self.visit_allowlisted_string_expr(kind);
+                    }
+                    return;
+                }
+                ("entry.rs", Some("status"))
+                    if matches!(init.expr.as_ref(), Expr::Match(m)
+                    if matches!(m.expr.as_ref(),Expr::MethodCall(call) if call.method == "authorization")) =>
+                {
+                    self.visit_allowlisted_string_expr(&init.expr);
+                    return;
+                }
+                ("views/speaker_review.rs", Some("play_id"))
+                    if self.function == "sample_buttons" =>
+                {
+                    self.visit_allowlisted_string_expr(&init.expr);
+                    return;
+                }
                 (
                     "views/people/own_voice.rs"
                     | "views/people/sections.rs"
@@ -3449,7 +3167,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 return;
             }
         }
-        if self.in_shortcuts_fn
+        if self.function == "shortcuts"
             && let Some(ident) = pat_ident_name(&local.pat)
             && matches!(
                 ident.as_str(),
@@ -3598,63 +3316,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         }
     }
 
-    fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
-        // Only the patterns are protocol values. Check guards and bodies.
-        if self.app_wide
-            || matches!(
-                self.path,
-                "ui/kit/date_field.rs"
-                    | "generation.rs"
-                    | "notify.rs"
-                    | "state.rs"
-                    | "model_catalog.rs"
-                    | "views/setup/mod.rs"
-                    | "views/settings/mod.rs"
-                    | "views/today/mod.rs"
-                    | "views/settings/maintenance.rs"
-                    | "views/settings/update.rs"
-                    | "views/settings/uninstall.rs"
-                    | "views/activity/receipts.rs"
-                    | "views/activity/cleanup.rs"
-                    | "views/activity/actions.rs"
-                    | "views/activity/model.rs"
-                    | "views/settings/agents.rs"
-                    | "views/settings/integrations.rs"
-            )
-            || matches!(
-                self.path,
-                "views/review/mod.rs" | "views/review/focus.rs" | "views/review/short_reviews.rs"
-            )
-            || self.path.starts_with("views/panel/")
-            || (self.path == "views/about.rs"
-                && path_last(&expr.expr).as_deref() == Some("license"))
-            || (self.path == "views/people/mod.rs"
-                && matches!(expr.expr.as_ref(), Expr::MethodCall(call)
-                if call.method == "as_str" && (path_last(&call.receiver).as_deref() == Some("message")
-                || matches!(call.receiver.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "key")))))
-            || (self.path == "views/search/read.rs"
-                && path_last(&expr.expr).as_deref() == Some("note"))
-            || (self.path == "views/search/mod.rs"
-                && matches!(expr.expr.as_ref(), Expr::Tuple(pair)
-                    if pair.elems.first().and_then(path_last).as_deref() == Some("direction")))
-            || expr_is_keystroke_key(&expr.expr)
-            || expr_is_error_code(&expr.expr)
-            || (self.path == "notify/words.rs"
-                && matches!(expr.expr.as_ref(), Expr::Path(p) if p.path.is_ident("code")))
-        {
-            self.visit_expr(&expr.expr);
-            for arm in &expr.arms {
-                if self.app_wide && test_only(&arm.attrs) {
-                    continue;
-                }
-                if let Some((_, guard)) = &arm.guard {
-                    self.visit_expr(guard);
-                }
-                self.visit_expr(&arm.body);
-            }
+    // A literal in a match pattern is input. Always check guards and outputs.
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if test_only(&arm.attrs) {
             return;
         }
-        visit::visit_expr_match(self, expr);
+        if let Some((_, guard)) = &arm.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&arm.body);
     }
 
     fn visit_expr_index(&mut self, expr: &'ast syn::ExprIndex) {
@@ -3775,6 +3445,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         }
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
+        if self.path == "entry.rs" && method == "reply" && call.args.len() == 1 {
+            self.visit_allowlisted_string_expr(&call.args[0]);
+            return;
+        }
         if call.args.len() == 1 && protocol_input(self.path, &method, &call.args[0]) {
             return;
         }
@@ -3822,36 +3496,25 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         {
             return;
         }
-        // A protocol verb in a visible button label is still UI copy.
         if matches!(
             method.as_str(),
-            "label" | "accessibility_label" | "aria_label" | "placeholder"
-        ) && let Some(Expr::Lit(syn::ExprLit {
-            lit: Lit::Str(text),
-            ..
-        })) = call.args.first()
-            && match self.path {
-                "views/import_sheet.rs" | "views/import_sheet/transcript.rs" => {
-                    import_protocol_literal(self.path, &text.value(), "hardcoded UI string")
-                }
-                "views/meeting/recording_actions.rs" => recording_protocol_literal(&text.value()),
-                path if path.starts_with("views/library/") => {
-                    library_protocol_literal(path, &text.value())
-                }
-                "views/generate.rs" => generation_protocol_literal(&text.value()),
-                "views/meeting/templates.rs" => text.value() == "template",
-                "views/meeting/header.rs" => text.value() == "reprocess",
-                "views/settings/providers.rs" | "views/settings/templates.rs" => {
-                    settings_protocol_literal(self.path, &text.value(), "hardcoded UI string")
-                }
-                _ => false,
-            }
+            "label"
+                | "accessibility_label"
+                | "aria_label"
+                | "aria_description"
+                | "aria_value"
+                | "placeholder"
+                | "child"
+                | "tooltip"
+        ) && call.args.len() == 1
         {
-            self.flag_literal(
-                text.span().start().line,
-                &text.value(),
-                "hardcoded UI string",
-            );
+            self.visit_caption(&call.args[0]);
+            return;
+        }
+        if method == "spoken" && call.args.len() == 2 {
+            self.visit_expr(&call.args[0]);
+            self.visit_caption(&call.args[1]);
+            return;
         }
         // Deletion appends a preview token and the selected disposition to argv.
         if self.path == "views/delete_meeting.rs"
@@ -4252,7 +3915,50 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         }
 
         let path = self.path;
+        // Only transport errors with fixed localized feedback can omit the
+        // diagnostic template. A refusal may be displayed in English.
+        let diagnostic = match (path, tail.as_deref()) {
+            ("jobs.rs", Some("CliError::new"))
+                if matches!(
+                    call.args.first().and_then(string_value).as_deref(),
+                    Some("io" | "spawn" | "exit" | "cancelled" | "bad_output" | "output_too_large")
+                ) =>
+            {
+                Some(1)
+            }
+            ("daemon.rs", Some("IpcError::new"))
+                if matches!(
+                    call.args.first().and_then(path_last).as_deref(),
+                    Some("AGENT_UNREACHABLE" | "AGENT_NOT_OPERATIONAL" | "UNSUPPORTED_VERSION")
+                ) =>
+            {
+                Some(1)
+            }
+            ("jobs.rs", Some("WorkerMsg::Crashed")) => Some(0),
+            _ => None,
+        };
         let allow_idx = |idx: usize| -> bool {
+            if matches!(
+                (path, last.as_deref(), idx),
+                ("daemon.rs", Some("recording_meter"), 0)
+                    | ("ui.rs", Some("claim_notice"), 0)
+                    | ("views/generate.rs", Some("retry_line_with_id"), 1)
+                    | (
+                        "views/import_sheet.rs",
+                        Some("parse_from_str" | "unsendable_path"),
+                        1
+                    )
+                    | ("views/settings/agents.rs", Some("quoted"), 1)
+                    | ("views/settings/render.rs", Some("local_model_option"), 2)
+            ) || matches!(
+                (path, tail.as_deref(), idx),
+                ("jobs.rs" | "entry.rs", Some("Error::io"), 0)
+                    | ("jobs.rs", Some("IoError::new"), 1)
+                    | ("jobs.rs", Some("CliError::new"), 0)
+                    | ("launch.rs", Some("EnvFilter::new"), 0)
+            ) {
+                return true;
+            }
             if path == "ui/kit.rs"
                 && tail.as_deref() == Some("StyledText::new")
                 && idx == 0
@@ -4310,7 +4016,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             if path == "views/library/render.rs"
                 && matches!(
                     (tail.as_deref(), idx),
-                    (Some("kit::virtual_rows"), 1) | (Some("kit::retry_line_with_id"), 0 | 1)
+                    (Some("kit::virtual_rows"), 1)
+                        | (Some("kit::retry_line_with_id"), 0 | 1)
+                        | (Some("Picker::new"), 3)
                 )
             {
                 return true;
@@ -4343,10 +4051,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         tail.as_deref() == Some("Error::NotFound")
                             && call.args.first().and_then(string_value).as_deref() == Some("job")
                     }
-                    "views/actions/data.rs" => {
+                    "views/actions/data.rs" | "jobs.rs" | "readers.rs" => {
                         tail.as_deref() == Some("Error::InvalidInput")
-                            && call.args.first().and_then(string_value).as_deref()
-                                == Some("Missing action meeting.")
+                            && matches!(
+                                (path, string_value(&call.args[0]).as_deref()),
+                                ("views/actions/data.rs", Some("Missing action meeting."))
+                                    | (
+                                        "jobs.rs",
+                                        Some("CLI profile does not match startup admission")
+                                    )
+                                    | ("readers.rs", Some("invalid reader timeline anchor"))
+                            )
                     }
                     // Only the ID argument, never the document name, title or field label.
                     "views/about.rs" => {
@@ -4599,8 +4314,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         };
 
         for (idx, arg) in call.args.iter().enumerate() {
-            if allow_idx(idx) {
+            if diagnostic == Some(idx) {
+                self.visit_string_arg(arg, true);
+            } else if allow_idx(idx) {
                 self.visit_allowlisted_string_expr(arg);
+            } else if idx > 0 {
+                // IDs and wire tokens commonly occupy the first slot. A
+                // later literal needs an explicit non-display role, even
+                // when a helper wraps another control instead of taking an ID.
+                self.visit_caption(arg);
             } else {
                 self.visit_expr(arg);
             }

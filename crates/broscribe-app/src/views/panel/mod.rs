@@ -12493,16 +12493,32 @@ mod tests {
                 received.borrow_mut().push(event.clone())
             })
         });
-        let tree = vcx.update(a11y_tree::draw_and_read);
-        assert_eq!(
-            tree.read(tree.find("audio-levels")),
-            ("Group", "Audio levels")
-        );
-        assert_eq!(tree.read(tree.find("meter-me")), ("Meter", "Me: no access"));
-        assert_eq!(
-            tree.read(tree.find("meter-others")),
-            ("Meter", "Others: recording, sound")
-        );
+        for (locale, group, me, others) in [
+            (
+                Locale::PtBr,
+                "Níveis de áudio",
+                "Eu: sem acesso",
+                "Outros: gravando, com som",
+            ),
+            (
+                Locale::FrFr,
+                "Niveaux audio",
+                "Moi : accès refusé",
+                "Autres : enregistrement en cours, son détecté",
+            ),
+            (
+                Locale::EnUs,
+                "Audio levels",
+                "Me: no access",
+                "Others: recording, sound",
+            ),
+        ] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            let tree = vcx.update(a11y_tree::draw_and_read);
+            assert_eq!(tree.read(tree.find("audio-levels")), ("Group", group));
+            assert_eq!(tree.read(tree.find("meter-me")), ("Meter", me));
+            assert_eq!(tree.read(tree.find("meter-others")), ("Meter", others));
+        }
         click(vcx, "track-problem-0", Role::Button);
         let tree = vcx.update(a11y_tree::draw_and_read);
         assert_eq!(

@@ -12263,6 +12263,51 @@ mod tests {
                 "A recording is active. Open recording controls to watch the live transcript and levels."
             );
         });
+        // The in-window menu can wrap in French, leaving less height for Live.
+        let host = main.read_with(visual, |main, _| main.host);
+        main.update(visual, |main, cx| {
+            main.set_host_for_test(HostPlatform::Linux, cx)
+        });
+        visual.simulate_resize(size(px(880.), px(720.)));
+        for locale in crate::i18n::Locale::ALL {
+            visual.update(|_, cx| crate::i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let show = visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let controls = gpui::base::test_support::snapshots(window);
+                let bounds = |id: &str| {
+                    controls
+                        .iter()
+                        .find(|node| {
+                            node.path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == id)
+                        })
+                        .unwrap_or_else(|| panic!("missing {id}"))
+                        .bounds()
+                };
+                let show = bounds("live-show-controls");
+                for id in [
+                    "live-record-active",
+                    "live-record-pause",
+                    "live-record-stop",
+                ] {
+                    assert!(
+                        bounds(id).bottom() <= show.top(),
+                        "{id} overlaps Show controls ({locale:?})"
+                    );
+                }
+                show
+            });
+            let page = visual.debug_bounds("live-page").unwrap();
+            assert!(
+                show.bottom() + kit::RING_OUTSET <= page.bottom(),
+                "Show controls clipped ({locale:?})"
+            );
+        }
+        main.update(visual, |main, cx| main.set_host_for_test(host, cx));
+        visual.update(|_, cx| crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx));
+        visual.simulate_resize(size(px(760.), px(560.)));
         daemon.update(visual, |daemon, cx| {
             daemon.lost(None, cx);
         });

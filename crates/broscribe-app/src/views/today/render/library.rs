@@ -538,7 +538,18 @@ impl TodayView {
                             })
                             .children(item.due.map(|date| {
                                 let overdue = date < today;
-                                let (shown, spoken) = format::due_in(locale, date, today, overdue);
+                                let caption = if overdue {
+                                    Key::ActionsOverdueDate
+                                } else {
+                                    Key::FormatDueOn
+                                };
+                                let (shown, spoken) = format::due_labels_in(
+                                    locale,
+                                    date,
+                                    today,
+                                    overdue,
+                                    Some(caption),
+                                );
                                 div()
                                     .id(("today-action-due", i))
                                     .spoken(Role::Label, spoken)
@@ -549,15 +560,7 @@ impl TodayView {
                                     } else {
                                         cx.theme().muted_foreground
                                     })
-                                    .child(i18n::fmt(
-                                        if overdue {
-                                            Key::ActionsOverdueDate
-                                        } else {
-                                            Key::FormatDueOn
-                                        },
-                                        &[("date", &shown)],
-                                        cx,
-                                    ))
+                                    .child(shown)
                             }))
                             .children(meeting.map(kit::focus_target)),
                     ),
