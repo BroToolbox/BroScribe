@@ -12263,7 +12263,11 @@ mod tests {
                 "A recording is active. Open recording controls to watch the live transcript and levels."
             );
         });
-        // A wrapped row must reserve its full height above Show controls.
+        // The in-window menu can wrap in French, leaving less height for Live.
+        let host = main.read_with(visual, |main, _| main.host);
+        main.update(visual, |main, cx| {
+            main.set_host_for_test(HostPlatform::Linux, cx)
+        });
         visual.simulate_resize(size(px(880.), px(720.)));
         for locale in crate::i18n::Locale::ALL {
             visual.update(|_, cx| crate::i18n::apply_locale(locale, cx));
@@ -12301,6 +12305,7 @@ mod tests {
                 "Show controls clipped ({locale:?})"
             );
         }
+        main.update(visual, |main, cx| main.set_host_for_test(host, cx));
         visual.update(|_, cx| crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx));
         visual.simulate_resize(size(px(760.), px(560.)));
         daemon.update(visual, |daemon, cx| {

@@ -3609,7 +3609,7 @@
   "record.status.paused": "En pause",
   "record.status.recording": "Enregistrement",
   "record.action.resume": "Reprendre",
-  "record.action.pause": "Mettre en pause",
+  "record.action.pause": "Pause",
   "record.tooltip.resume": "Reprendre l’enregistrement",
   "record.tooltip.pause": "Mettre l’enregistrement en pause",
   "record.action.stop_and_save": "Arrêter et enregistrer",
