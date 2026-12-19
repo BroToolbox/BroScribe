@@ -2961,6 +2961,9 @@ impl MainWindow {
                         i18n::t(kind.key(), cx),
                         cx,
                     )
+                    .when(kind == TrayNoticeKind::NoTray, |banner| {
+                        banner.p(kit::SPACE_1).gap(kit::SPACE_1)
+                    })
                     .child(
                         Button::new("dismiss-tray-notice")
                             .label(i18n::t(Key::CommonDismiss, cx))
@@ -12263,6 +12266,62 @@ mod tests {
                 "A recording is active. Open recording controls to watch the live transcript and levels."
             );
         });
+        // A Linux desktop without a tray shows a notice below the in-window
+        // menu, which can itself wrap in French at Largest.
+        let (host, tray_notice) = main.read_with(visual, |main, _| (main.host, main.tray_notice));
+        main.update(visual, |main, cx| {
+            main.tray_notice = Some(TrayNoticeKind::NoTray);
+            main.set_host_for_test(HostPlatform::Linux, cx);
+        });
+        visual.simulate_resize(size(px(880.), px(720.)));
+        for locale in crate::i18n::Locale::ALL {
+            visual.update(|_, cx| crate::i18n::apply_locale(locale, cx));
+            visual.run_until_parked();
+            let (show, notice, dismiss) = visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let controls = gpui::base::test_support::snapshots(window);
+                let bounds = |id: &str| {
+                    controls
+                        .iter()
+                        .find(|node| {
+                            node.path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == id)
+                        })
+                        .unwrap_or_else(|| panic!("missing {id}"))
+                        .bounds()
+                };
+                let show = bounds("live-show-controls");
+                for id in [
+                    "live-record-active",
+                    "live-record-pause",
+                    "live-record-stop",
+                ] {
+                    assert!(
+                        bounds(id).bottom() <= show.top(),
+                        "{id} overlaps Show controls ({locale:?})"
+                    );
+                }
+                (show, bounds("no-tray"), bounds("dismiss-tray-notice"))
+            });
+            let banners = visual.debug_bounds("app-banners").unwrap();
+            assert!(
+                notice.bottom() <= banners.bottom()
+                    && dismiss.bottom() + kit::RING_OUTSET <= banners.bottom(),
+                "No-tray notice or dismiss action clipped ({locale:?})"
+            );
+            let page = visual.debug_bounds("live-page").unwrap();
+            assert!(
+                show.bottom() + kit::RING_OUTSET <= page.bottom(),
+                "Show controls clipped ({locale:?})"
+            );
+        }
+        main.update(visual, |main, cx| {
+            main.tray_notice = tray_notice;
+            main.set_host_for_test(host, cx);
+        });
+        visual.update(|_, cx| crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx));
+        visual.simulate_resize(size(px(760.), px(560.)));
         daemon.update(visual, |daemon, cx| {
             daemon.lost(None, cx);
         });

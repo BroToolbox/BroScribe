@@ -2,7 +2,7 @@
 
 use super::templates::{ParsedResult, result_document};
 use super::*;
-use crate::ui::format::{due_in, integer_in};
+use crate::ui::format::{due_labels_in, integer_in};
 use crate::ui::kit::{Checkbox, DateField};
 use crate::ui::rich_text::OpenLink;
 use gpui::FocusHandle;
@@ -309,7 +309,8 @@ impl MeetingView {
         let due_date = |row: &ActionRow| {
             row.due.map(|day| {
                 let overdue = row.open && day < today;
-                let (shown, spoken) = due_in(locale, day, today, overdue);
+                let caption = (!wide).then_some(Key::FormatDueOn);
+                let (shown, spoken) = due_labels_in(locale, day, today, overdue, caption);
                 (shown, spoken, overdue)
             })
         };
@@ -336,7 +337,6 @@ impl MeetingView {
                         ));
                     }
                     if let Some((shown, spoken, overdue)) = due_date(row) {
-                        let shown = i18n::fmt(Key::FormatDueOn, &[("date", &shown)], cx);
                         caption = caption
                             .child(
                                 div()

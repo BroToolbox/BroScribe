@@ -189,7 +189,7 @@ impl WorkerSpawnFailure {
         Self {
             executable: executable
                 .file_name()
-                .unwrap_or("broscribe".as_ref())
+                .unwrap_or(CLI_BIN_NAME.as_ref())
                 .to_owned(),
             kind,
         }
@@ -1453,7 +1453,7 @@ pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
         "model_missing" => Key::FeedbackCauseModelMissing,
         "daemon_unavailable" => Key::AgentStatusStopped,
         "consent_required" => {
-            if locale == Locale::EnUs && !message.is_empty() {
+            if locale == Locale::EnUs && !refusal_body(message).is_empty() {
                 return refusal_text(message);
             }
             known_refusal(message).unwrap_or(Key::FeedbackCauseConsent)
@@ -1495,14 +1495,19 @@ const LIBRARY_SOURCE_REFUSED: &str = "it is inside the library folder, in a fold
 /// The same stale-line refusal comes from local edits and `transcript attribute`.
 pub(crate) const TRANSCRIPT_EDIT_CHANGED: &str = "the transcript changed; reload";
 
-pub(crate) fn known_refusal(message: &str) -> Option<Key> {
-    use broscribe_core::publication;
-    let message = message.trim();
-    let message = message
+// The CLI prefix ends in a space even when there is no further advice.
+fn refusal_body(message: &str) -> &str {
+    let message = message.trim_start();
+    message
         .strip_prefix("invalid input: ")
         .or_else(|| message.strip_prefix("consent required: "))
         .unwrap_or(message)
-        .trim();
+        .trim()
+}
+
+pub(crate) fn known_refusal(message: &str) -> Option<Key> {
+    use broscribe_core::publication;
+    let message = refusal_body(message);
     Some(match message {
         publication::PROVIDER_APPROVAL_CHANGED | publication::TEMPLATE_PROVIDER_CHANGED => {
             Key::FeedbackCauseProviderChanged
@@ -1533,7 +1538,10 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
 /// Unknown English advice remains available in the original error for
 /// diagnostics. Never interpolate a free-form refusal into translated copy.
 pub fn refusal_text_in(locale: Locale, message: &str) -> String {
-    if locale == Locale::EnUs || message.trim().is_empty() {
+    if refusal_body(message).is_empty() {
+        return String::new();
+    }
+    if locale == Locale::EnUs {
         return refusal_text(message);
     }
     i18n::t_in(
@@ -1557,7 +1565,7 @@ pub fn refusal_text_in(locale: Locale, message: &str) -> String {
 ///   Limit: a path with a space in the middle of a message keeps the words
 ///   after its first space.
 pub fn refusal_text(message: &str) -> String {
-    let message = message.trim();
+    let message = message.trim_start();
     let message = message
         .strip_prefix("invalid input: ")
         .unwrap_or(message)
@@ -1790,7 +1798,7 @@ pub fn io_user_text(error: &std::io::Error) -> String {
 /// input: ", the first letter in upper case and ending in a full stop (or
 /// the `.`, `!` or `?` it already ends in). Empty text stays empty.
 pub fn sentence(text: &str) -> String {
-    let text = text.trim();
+    let text = text.trim_start();
     let text = text.strip_prefix("invalid input: ").unwrap_or(text).trim();
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
@@ -3128,6 +3136,21 @@ mod tests {
             LIBRARY_SOURCE_REFUSED,
             broscribe_pipeline::import::LIBRARY_SOURCE_REFUSED
         );
+        // A CLI prefix alone is not advice. Match the equivalent local failure.
+        assert_eq!(refusal_text("invalid input: "), "");
+        assert_eq!(sentence("invalid input: "), "");
+        for error in [
+            Error::InvalidInput(String::new()),
+            Error::ConsentRequired("  ".into()),
+        ] {
+            let reply = CliError::answered(error.code(), error.to_string());
+            for locale in Locale::ALL {
+                assert_eq!(
+                    reply.user_text_in(locale),
+                    core_user_text_in(locale, &error)
+                );
+            }
+        }
         for locale in [Locale::PtBr, Locale::FrFr] {
             let private = r"C:\Users\Synthetic Name\private.wav: os error 77";
             let file = CliError::answered("io", private);

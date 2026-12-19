@@ -489,7 +489,7 @@ fn filtered_contacts_open_assigned_actions_and_return_to_the_same_row(cx: &mut T
                 manual_actions::Create {
                     text: format!("Check gallery {number}"),
                     owner: Some(person.id.clone()),
-                    due: None,
+                    due: chrono::NaiveDate::from_ymd_opt(2000, 1, 1),
                     meeting_id: None,
                 },
             )?;
@@ -521,6 +521,10 @@ fn filtered_contacts_open_assigned_actions_and_return_to_the_same_row(cx: &mut T
             tree.read(tree.find("person-action-0"))
                 .1
                 .starts_with("Check gallery ")
+        );
+        assert_eq!(
+            tree.read(tree.find("person-action-meta-0")),
+            ("Label", "Due Saturday, January 1, 2000, overdue")
         );
         assert!(tree.all("person-action-5").is_empty());
     });
