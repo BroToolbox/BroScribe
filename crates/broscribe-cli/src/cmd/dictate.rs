@@ -70,30 +70,54 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             action: DictateRecentsCmd::Clear,
         } => Call::DictationRecentsClear,
     };
-    let mcp_status = ctx.request_library.is_some() && matches!(call, Call::DictationStatus);
+    let status_call = matches!(call, Call::DictationStatus);
+    let mcp_status = ctx.request_library.is_some() && status_call;
     let unload = matches!(call, Call::DictationUnload);
     let response = if call.is_connection_dictation() {
         client.call(call)
     } else {
         client.call_connected_mutating(&Endpoint::new(ctx.data_dir()), call, &CancelToken::new())
     }
-    .map_err(call_error)?;
-    if mcp_status {
-        // Allow only typed metadata. Diagnostics and future IPC fields may contain private text.
+    .map_err(|error| {
+        if mcp_status {
+            sanitize_mcp_status_error(error)
+        } else {
+            call_error(error)
+        }
+    })?;
+    if status_call {
         let status: DictationStatus = from_value(response)?;
-        let config = ctx.config()?.dictation;
-        let recents = broscribe_core::dictation::DictationStore::new(ctx.data_dir());
-        return ctx.emit_json(serde_json::json!({
-            "state": status.state,
-            "worker": status.worker,
-            "metrics": status.metrics,
-            "shortcuts": {
-                "hold_enabled": config.hold_enabled,
-                "toggle_enabled": config.toggle_enabled,
-                "ai_enabled": config.ai_enabled,
-            },
-            "recents_count": recents.recents_count().ok(),
-        }));
+        let shortcuts = ctx.raw_config().ok().map(|config| {
+            serde_json::json!({
+                "hold_enabled": config.dictation.hold_enabled,
+                "toggle_enabled": config.dictation.toggle_enabled,
+                "ai_enabled": config.dictation.ai_enabled,
+            })
+        });
+        let recents_count = broscribe_core::dictation::DictationStore::new(ctx.data_dir())
+            .recents_count()
+            .ok();
+        let payload = if mcp_status {
+            // Allow only typed metadata. Diagnostics and future IPC fields may contain private text.
+            serde_json::json!({
+                "state": status.state,
+                "worker": status.worker,
+                "metrics": status.metrics,
+                "shortcuts": shortcuts,
+                "recents_count": recents_count,
+            })
+        } else {
+            serde_json::json!({
+                "state": status.state,
+                "dictation_id": status.dictation_id,
+                "worker": status.worker,
+                "last_issue": status.last_issue,
+                "metrics": status.metrics,
+                "shortcuts": shortcuts,
+                "recents_count": recents_count,
+            })
+        };
+        return ctx.emit(payload.clone(), |out| super::write_value(out, &payload, 0));
     }
     let message = if unload {
         let status: DictationStatus = from_value(response.clone())?;
@@ -254,6 +278,16 @@ fn start(
 
 fn unavailable() -> Error {
     service("daemon_unavailable", "BroScribe Agent is not reachable.")
+}
+
+fn sanitize_mcp_status_error(error: CallError) -> Error {
+    match error {
+        CallError::Remote(remote) => {
+            let code = call_error(CallError::Remote(remote)).code();
+            service(code, "BroScribe Agent could not report dictation status.")
+        }
+        other => call_error(other),
+    }
 }
 
 fn service(code: &'static str, message: &str) -> Error {

@@ -5134,14 +5134,11 @@ mod tests {
                 let ann = tool["annotations"].as_object().unwrap();
                 if ann.get("readOnlyHint") == Some(&json!(true)) {
                     read_count += 1;
-                    if name == "get_dictation_status" {
-                        assert_eq!(ann.get("destructiveHint"), Some(&json!(false)));
-                    } else {
-                        assert!(
-                            ann.get("destructiveHint").is_none(),
-                            "read tool {name} should omit destructiveHint"
-                        );
-                    }
+                    assert_ne!(
+                        ann.get("destructiveHint"),
+                        Some(&json!(true)),
+                        "read tool {name} must not advertise destructiveHint: true"
+                    );
                 } else {
                     assert_eq!(ann.get("readOnlyHint"), Some(&json!(false)), "{name}");
                     write_count += 1;

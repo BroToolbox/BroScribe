@@ -157,7 +157,13 @@ impl DictationStore {
         }
     }
 
-    fn read_snapshot<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>> {
+    /// Count valid saved records without creating any files.
+    pub fn recents_count(&self) -> Result<usize> {
+        Ok(self.list()?.len())
+    }
+
+    /// Read the atomically published snapshot without creating any files.
+    pub fn list(&self) -> Result<Vec<DictationEntry>> {
         if !self.root_exists()? {
             return Ok(Vec::new());
         }
@@ -165,19 +171,8 @@ impl DictationStore {
         let Some(file) = open_regular(&path, OpenOptions::new().read(true))? else {
             return Ok(Vec::new());
         };
-        serde_json::from_reader(io::BufReader::new(file))
-            .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))
-    }
-
-    /// Count saved records without materializing dictated text or opening audio.
-    pub fn recents_count(&self) -> Result<usize> {
-        Ok(self.read_snapshot::<serde::de::IgnoredAny>()?.len())
-    }
-
-    /// Read the atomically published snapshot without creating any files.
-    pub fn list(&self) -> Result<Vec<DictationEntry>> {
-        let path = self.root.join(RECENTS);
-        let entries = self.read_snapshot::<DictationEntry>()?;
+        let entries: Vec<DictationEntry> = serde_json::from_reader(io::BufReader::new(file))
+            .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))?;
         let mut ids = HashSet::new();
         for entry in &entries {
             entry.validate().map_err(|error| match error {
@@ -878,6 +873,12 @@ mod tests {
             assert!(DictationId::parse(bad).is_err(), "{bad}");
         }
         assert!(serde_json::from_str::<DictationId>(r#""d-0123456789ABCDEf""#).is_err());
+
+        std::fs::create_dir_all(&store.root).unwrap();
+        std::fs::write(store.root.join(RECENTS), br#"[{"text":"incomplete"}]"#).unwrap();
+        assert!(matches!(store.recents_count(), Err(Error::Schema(_))));
+        std::fs::write(store.root.join(RECENTS), b"{not json").unwrap();
+        assert!(matches!(store.recents_count(), Err(Error::Schema(_))));
     }
 
     #[test]
