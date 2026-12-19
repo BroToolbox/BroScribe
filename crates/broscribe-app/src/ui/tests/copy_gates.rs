@@ -764,41 +764,8 @@ enum LocalizedScope {
 /// Sources governed by the default-deny UI string AST gate.
 /// Populated as views migrate in P0-3+.
 const LOCALIZED_SOURCES: &[LocalizedScope] = &[
-    // Keep CLI builders and reply parsing outside the strict UI scope.
-    LocalizedScope::Items(
-        "views/setup/mod.rs",
-        &[
-            "Step::title_in",
-            "SetupAssistant::new",
-            "SetupAssistant::voice_identity",
-            "SetupAssistant::save_retention_days",
-            "SetupAssistant::choose_recordings",
-            "SetupAssistant::import_manifest",
-            "RecordingPermission::title_in",
-            "RecordingPermission::purpose_in",
-            "Outcome::text_in",
-            "SetupCause::text_in",
-            "SetupCause::failure_in",
-            "PhraseComparison::details",
-            "meter_time_text",
-            "warning_text",
-            "enrolled_confirmation_line",
-            "speech_seconds",
-            "unconfirmed_lines",
-            "phrase_instruction",
-            "try_failure_in",
-            "reading_feedback_lines",
-            "me_fields",
-            "meeting_apps_notice_in",
-            "audio_check_measurements_in",
-            "setup_label_in",
-            "progress_failure",
-            "active_microphone_in",
-            "permission_words_in",
-            "microphone_instructions",
-            "system_audio_instructions",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/mod.rs"),
+    LocalizedScope::WholeFile("views/setup/mod.rs"),
     LocalizedScope::WholeFile("views/setup/render/access.rs"),
     LocalizedScope::WholeFile("views/setup/render/chrome.rs"),
     LocalizedScope::WholeFile("views/setup/render/landing.rs"),
@@ -1004,39 +971,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "main_window_options",
         ],
     ),
-    LocalizedScope::Items(
-        "views/settings/mod.rs",
-        &[
-            "RetentionWaiting::words_in",
-            "RetentionStatus::text_in",
-            "retention_other_library_line_in",
-            "retention_confirm_text_in",
-            "related_retention_files_in",
-            "kept_recordings_change_in",
-            "retention_rule_name_in",
-            "open_retention_confirm_dialog",
-            "SettingsView::new_inner",
-            "SettingsView::setting_notice",
-            "SettingNotice::text_in",
-            "BatchText::text_in",
-            "model_label",
-            "SettingsView::save_language",
-            "SettingsView::save_words",
-            "SettingsView::choose_library",
-            "SettingsView::confirm_library",
-            "SettingsView::select_library",
-            "SettingsView::cancel_library_switch",
-            "SettingsView::confirm_enrollment_delete",
-            "SettingsView::delete_enrollment",
-            "SettingsView::confirm_model_removal",
-            "SettingsView::request_model",
-            "SettingsView::next_model_download",
-            "SettingsView::pull_model",
-            "SettingsView::set_page",
-            "SettingsView::resolve_exit_draft",
-            "SettingsView::save_summary_instructions",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/settings/mod.rs"),
     LocalizedScope::WholeFile("views/settings/providers.rs"),
     LocalizedScope::WholeFile("views/settings/templates.rs"),
     LocalizedScope::WholeFile("views/about.rs"),
@@ -1879,6 +1814,16 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             format!("stop-{suffix}-{}-{}", id, "Hardcoded argument");
         }
     "#;
+    let assistant = "views/setup/mod.rs";
+    let assistant_controls = r#"
+        impl Preview {
+            fn id(self) -> &'static str { "Hardcoded caption" }
+            fn render(self) {
+                let args = [("Hardcoded action", true)];
+                button.label(args[0].0);
+            }
+        }
+    "#;
     let setup = "views/setup/render/voice.rs";
     let voice = r#"
         fn voice() {
@@ -2002,6 +1947,15 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/search/read.rs", "no text vectors yet"),
         ("views/search/read.rs", "cancelled"),
         ("views/search/render.rs", "search-people"),
+        ("views/mod.rs", "apply-publications"),
+        ("views/settings/mod.rs", "system-checks"),
+        ("views/settings/mod.rs", "library"),
+        ("views/settings/mod.rs", "bytes"),
+        ("views/settings/mod.rs", "not_a_library"),
+        ("views/setup/mod.rs", "voice"),
+        ("views/setup/mod.rs", "microphone"),
+        ("views/setup/mod.rs", "manifest"),
+        ("views/setup/mod.rs", "Ocrs Tile OCR (Linux)"),
         ("views/about.rs", "Unresolved"),
         ("views/about.rs", "diagnostics"),
         ("views/delete_meeting.rs", "delete"),
@@ -2063,6 +2017,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             (providers.into(), provider_controls.into()),
             (templates.into(), template_controls.into()),
             (panel.into(), recording.into()),
+            (assistant.into(), assistant_controls.into()),
             (setup.into(), voice.into()),
             (path.into(), source.into()),
             (generate.into(), controls.into()),
@@ -2080,10 +2035,11 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             LocalizedScope::WholeFile(agents),
             LocalizedScope::WholeFile(providers),
             LocalizedScope::WholeFile(templates),
+            LocalizedScope::WholeFile(assistant),
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 35, "{findings:?}");
+    assert_eq!(findings.len(), 37, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2359,20 +2315,11 @@ impl<'a> HardcodedUiVisitor<'a> {
                 control_id(value, "retention-confirm-")
                     || matches!(
                         value,
-                        "language"
-                            | "word-list"
-                            | "library"
-                            | "not_a_library"
-                            | "enrollment"
-                            | "enrollment-confirm"
+                        "enrollment-confirm"
                             | "enrollment-confirm-changes"
                             | "enrollment-confirm-question"
                             | "enrollment-confirm-stays"
                             | "enrollment-delete-yes"
-                            | "speaker_embedding"
-                            | "setup"
-                            | "voice"
-                            | "--delete-enrollment"
                     )
             }
             "views/settings/speaker_naming.rs" => {
@@ -2446,7 +2393,6 @@ impl<'a> HardcodedUiVisitor<'a> {
             }
             "views/activity/receipts.rs" => value == "captions.jsonl",
             "views/activity/cleanup.rs" => matches!(value, "item " | "items "),
-            "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
             "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
                 value,
                 "microphone"
@@ -2774,6 +2720,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                                         "views/import_sheet/transcript.rs",
                                         "transcript" | "out" | "format" | "timestamps" | "path"
                                     )
+                                    | ("views/setup/mod.rs", "emails" | "people_file" | "manifest")
                                     | ("views/library/pages.rs", "query" | "person")
                                     | ("views/activity/model.rs", "template_name")
                                     | ("views/people/mod.rs", "query")
@@ -3082,14 +3029,34 @@ fn string_value(expr: &Expr) -> Option<String> {
     }
 }
 
-// Accepted only as inputs to a queue comparison or prefix test, so the same
+// Accepted only as inputs to the named protocol operations, so the same
 // words still fail the gate inside .child(), .label() and accessible names.
 #[rustfmt::skip]
 fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs") { return false; }
+    if !path.starts_with("views/activity/") && !matches!(path, "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs" | "views/settings/mod.rs") { return false; }
+    // Optional codes arrive in comparisons or in the permission request.
+    if let Expr::Call(call) = arg
+        && matches!(operation, "compare" | "refresh_permissions")
+        && path_last(&call.func).as_deref() == Some("Some") && call.args.len() == 1
+    {
+        return matches!((path, operation, string_value(&call.args[0]).as_deref()),
+            ("views/setup/mod.rs", "compare", Some("confirmation_unconfirmed"))
+            | ("views/setup/mod.rs", "refresh_permissions", Some("microphone" | "system_audio"))
+            | ("views/settings/mod.rs", "compare", Some("speaker_embedding")));
+    }
     let Some(value) = string_value(arg) else { return false };
     matches!((path, operation, value.as_str()),
-        ("generation.rs", "strip_suffix", " (stale_transcript)")
+        ("views/settings/mod.rs", "compare", "asr" | "text_embedding" | "not_a_library")
+        | ("views/settings/mod.rs", "remove", "retention" | "retention-days" | "library" | "word-list")
+        | ("views/settings/mod.rs", "contains", "language")
+        | ("views/settings/mod.rs", "count", "recordings" | "bytes" | "kept_for_live_jobs" | "kept_for_live_jobs_bytes"
+            | "enrollment_files_removed" | "unreadable" | "unreadable_people" | "recordings_left_in_place" | "recording_files")
+        | ("views/setup/mod.rs", "compare", "short_speech" | "low_level" | "sample.wav")
+        | ("views/setup/mod.rs", "get", "confirmation")
+        | ("views/setup/mod.rs", "permission_state", "microphone" | "system_audio")
+        | ("views/setup/mod.rs", "push", "--confirm-file" | "--report-unconfirmed" | "--session"
+            | "--keep-as-enrollment" | "--device" | "--spec-stdin" | "--lang" | "--save-as-meeting")
+        | ("generation.rs", "strip_suffix", " (stale_transcript)")
         | ("generation.rs", "strip_prefix", "queue:")
         | ("generation.rs", "ends_with", " was interrupted; nothing was saved")
         | ("notify.rs", "compare", "__post_failed" | "__denied" | "not_found")
@@ -3114,7 +3081,12 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
 #[rustfmt::skip]
 fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
     matches!((path, item.ident.to_string().as_str(), string_value(&item.expr).as_deref()),
-        ("notify.rs", "RECORD", Some("record"))
+        ("views/settings/mod.rs", "SPEAKER_GROUPING_CONTROL", Some("speaker-grouping"))
+        | ("views/settings/mod.rs", "PREFERRED_LANGUAGES_CONTROL", Some("preferred-languages"))
+        | ("views/setup/mod.rs", "ASSISTANT_DONE", Some("assistant"))
+        | ("views/setup/mod.rs", "CAPTURE_DIR", Some("setup-capture"))
+        | ("views/setup/mod.rs", "LINUX_OCR_NAME", Some("Ocrs Tile OCR (Linux)"))
+        | ("notify.rs", "RECORD", Some("record"))
         | ("notify.rs", "IGNORE", Some("ignore"))
         | ("notify.rs", "OPEN", Some("open"))
         | ("notify.rs", "DISMISS", Some("dismiss"))
@@ -3144,11 +3116,15 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
 // These service refusals are classified by code before rendering.
 #[rustfmt::skip]
 fn protocol_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
-    let Some("Service" | "Marker" | "SampleKeyboard") = owner else { return false };
+    let Some("Service" | "Marker" | "SampleKeyboard" | "SystemCheckSpec" | "UseModelRequest") = owner else { return false };
     let syn::Member::Named(name) = &field.member else { return false };
     let Some(value) = string_value(&field.expr) else { return false };
     matches!((path, owner, name.to_string().as_str(), value.as_str()),
-        ("views/actions/data.rs", Some("Service"), "code", "actions_index_missing" | "action_changed")
+        ("views/settings/mod.rs", Some("SystemCheckSpec"), "id", "microphone" | "system_audio" | "accessibility" | "notifications")
+        | ("views/settings/mod.rs", Some("Service"), "code", "cancelled" | "not_a_library")
+        | ("views/settings/mod.rs", Some("Service"), "message", "superseded")
+        | ("views/setup/mod.rs", Some("UseModelRequest"), "role", "asr")
+        | ("views/actions/data.rs", Some("Service"), "code", "actions_index_missing" | "action_changed")
         | ("views/actions/data.rs", Some("Service"), "message",
             "The library index is missing or incomplete." | "The action changed."
             | "This action item changed. Check its current status and try again.")
@@ -3253,6 +3229,39 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             _ => None,
         };
         if attrs.is_some_and(|a| test_only(a)) {
+            return;
+        }
+        // Only Step::id returns the saved step names. Check every other method.
+        if self.path == "views/setup/mod.rs"
+            && let Item::Impl(block) = item
+            && type_name(&block.self_ty).as_deref() == Some("Step")
+        {
+            for member in &block.items {
+                if let syn::ImplItem::Fn(method) = member
+                    && method.sig.ident == "id"
+                {
+                    self.visit_allowlisted_block(&method.block);
+                } else {
+                    self.visit_impl_item(member);
+                }
+            }
+            return;
+        }
+        // Each entry is either a wire value or an ID followed by localized keys.
+        if let Item::Const(c) = item
+            && let Expr::Array(items) = c.expr.as_ref()
+            && matches!(
+                (self.path, c.ident.to_string().as_str()),
+                ("views/settings/mod.rs", "MODEL_ROLES")
+                    | (
+                        "views/setup/mod.rs",
+                        "DETECT_POLICIES" | "VOICE_LANGUAGES" | "SETUP_LABELS" | "ECHO_HANDLINGS"
+                    )
+            )
+        {
+            for entry in &items.elems {
+                self.visit_allowlisted_string_expr(entry);
+            }
             return;
         }
         if let Item::Const(c) = item
@@ -3452,6 +3461,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "views/meeting/overview.rs",
                     "sort-action-owner" | "sort-action-due"
                 ) | ("views/meeting/mod.rs", "voice-review-other")
+                    | (
+                        "views/setup/mod.rs",
+                        "setup-linux-ocr-download" | "setup-model-download" | "voice" | "needed"
+                    )
                     | ("views/today/render/next.rs", "auto" | "ask" | "never")
                     | (
                         "views/library/render.rs",
@@ -3502,6 +3515,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     _ => false,
                 };
             let is_allowed = panel_id
+                || (self.path == "views/setup/mod.rs"
+                    && struct_name.as_deref() == Some("CaptureSample")
+                    && matches!(&field.member, syn::Member::Named(id) if id == "purpose"))
                 || (self.path == "views/activity/actions.rs"
                     && struct_name.as_deref() == Some("DiscardItemIds"))
                 || (self.path == "views/activity/model.rs"
@@ -3541,6 +3557,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 "generation.rs"
                     | "notify.rs"
                     | "views/setup/mod.rs"
+                    | "views/settings/mod.rs"
                     | "views/today/mod.rs"
                     | "views/settings/maintenance.rs"
                     | "views/settings/update.rs"
@@ -3782,11 +3799,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let speaker = self.path == "views/meeting/speakers.rs";
         let transcript = self.path == "views/meeting/saved_transcript.rs";
         let clip_ids = self.path == "views/people/sections.rs" && method == "kept_clip_button";
-        let allow_arg0 = clip_ids || (review
-            && matches!(
-                method.as_str(),
-                "decision_button" | "identity_play" | "identify_list" | "aria_keyshortcuts"
-            ))
+        let allow_arg0 = clip_ids
+            || (self.path == "views/settings/mod.rs"
+                && (matches!(method.as_str(), "report_setting" | "begin_save" | "finish_save_cause")
+                    || (method == "insert" && matches!(call.receiver.as_ref(), Expr::Field(f)
+                        if matches!(&f.member, syn::Member::Named(n) if n == "setting_notices")))))
+            || (method == "refresh_permissions" && call.args.first().is_some_and(|arg| protocol_input(self.path, &method, arg)))
+            || (review
+                && matches!(
+                    method.as_str(),
+                    "decision_button" | "identity_play" | "identify_list" | "aria_keyshortcuts"
+                ))
             || ((review || speaker)
                 && matches!(method.as_str(), "line" | "status")
                 && path_last(&call.receiver).as_deref() == Some("samples"))
@@ -3922,6 +3945,27 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.func);
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
+        if self.path == "views/setup/mod.rs" && call.args.len() == 2 {
+            match last.as_deref() {
+                Some("unique_name") if is_str_literal(&call.args[0]) => {
+                    self.visit_expr(&call.args[1]);
+                    return;
+                }
+                Some("unsendable_path")
+                    if string_value(&call.args[1]).as_deref() == Some("used") =>
+                {
+                    self.visit_expr(&call.args[0]);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if last.as_deref() == Some("count")
+            && call.args.len() == 1
+            && protocol_input(self.path, "count", &call.args[0])
+        {
+            return;
+        }
         if self.path == "generation.rs"
             && last.as_deref() == Some("input_text")
             && call.args.len() == 2
@@ -4015,7 +4059,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // These controls pass literal command words to settings::args.
         // Keep checking expressions inside argv and all of the button labels.
         let command = match self.path {
-            "views/meeting/mod.rs"
+            "views/mod.rs"
+            | "views/meeting/mod.rs"
             | "views/library/mod.rs"
             | "views/people/editor.rs"
             | "views/people/mod.rs"
@@ -4024,6 +4069,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             | "views/delete_meeting.rs"
             | "views/export.rs" => tail.as_deref() == Some("settings::args"),
             "views/generate.rs"
+            | "views/settings/mod.rs"
+            | "views/setup/mod.rs"
             | "views/settings/agents.rs"
             | "views/settings/update.rs"
             | "views/settings/maintenance.rs"
@@ -4036,7 +4083,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             && let Expr::Array(argv) = &call.args[0]
         {
             for arg in &argv.elems {
-                if self.path == "views/delete_meeting.rs" && matches!(arg, Expr::If(_)) {
+                if matches!(
+                    self.path,
+                    "views/delete_meeting.rs" | "views/settings/mod.rs"
+                ) && matches!(arg, Expr::If(_))
+                {
                     self.visit_allowlisted_string_expr(arg);
                 } else if !is_str_literal(arg) {
                     self.visit_expr(arg);
