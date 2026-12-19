@@ -966,6 +966,10 @@ actions!(
         ShowActionItems,
         ShowRecordingControls,
         ShowRecordingControlsFromStatus,
+        /// The Live view's Compact: the recording controls, compact.
+        ShowCompactRecordingControls,
+        /// The Live view's Floating controls: the recording controls, full.
+        ShowFullRecordingControls,
         ShowSetupAssistant,
         CheckForUpdates,
         CheckForUpdatesFromStatus,
@@ -1213,7 +1217,9 @@ pub enum AppCommand {
     Licences,
     OpenMain,
     Search,
-    Import { folder: bool },
+    Import {
+        folder: bool,
+    },
     Shortcuts,
     Settings,
     Today,
@@ -1223,6 +1229,8 @@ pub enum AppCommand {
     ActionItems,
     RecordingControls,
     RecordingControlsFromStatus,
+    /// The recording controls in a layout the Live view asked for.
+    RecordingControlsLayout(crate::views::panel::PanelLayout),
     Setup,
     Updates,
     UpdatesFromStatus,
@@ -3166,6 +3174,14 @@ pub fn install_app_menu(
     cx.on_action(move |_: &ShowRecordingControls, cx| controls(cx));
     let controls_from_status = send(AppCommand::RecordingControlsFromStatus);
     cx.on_action(move |_: &ShowRecordingControlsFromStatus, cx| controls_from_status(cx));
+    let compact_controls = send(AppCommand::RecordingControlsLayout(
+        crate::views::panel::PanelLayout::Compact,
+    ));
+    cx.on_action(move |_: &ShowCompactRecordingControls, cx| compact_controls(cx));
+    let full_controls = send(AppCommand::RecordingControlsLayout(
+        crate::views::panel::PanelLayout::Full,
+    ));
+    cx.on_action(move |_: &ShowFullRecordingControls, cx| full_controls(cx));
     let larger = send(AppCommand::TextSize(TextSizeChange::Larger));
     cx.on_action(move |_: &LargerText, cx| larger(cx));
     let smaller = send(AppCommand::TextSize(TextSizeChange::Smaller));

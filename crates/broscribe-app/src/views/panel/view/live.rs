@@ -18,7 +18,7 @@
 
 use broscribe_integrations::calendar::upcoming::{UpcomingCalendar, UpcomingEvent};
 use gpui::assets::IconName;
-use gpui::{Task, rems};
+use gpui::{FocusHandle, Task, rems};
 
 use super::render::visor;
 use super::*;
@@ -34,31 +34,30 @@ const CALENDAR_REFRESH: Duration = Duration::from_secs(30);
 /// the next calendar event, and whether the view is the route.
 pub(in crate::views::panel) struct LiveSurface {
     title: Entity<InputState>,
-    /// The calendar title last written into `title`: a draft that differs
-    /// is the user's, and a new event never replaces it.
+    /// The calendar title (trimmed) last written into `title`: a draft that
+    /// differs is the user's, and a new event never replaces it.
     title_seed: String,
     /// The spoken language chosen for the next recording; `None` follows
-    /// the configured default.
+    /// the configured default, `Some("")` is Automatic.
     language: Option<String>,
     next: Option<UpcomingEvent>,
     calendar_read: Option<Task<()>>,
     calendar_tick: Option<Task<()>>,
-    meters: Entity<CompactLiveMeters>,
+    /// Whether the agent was connected when the calendar was last followed:
+    /// a reconnection reads it again at once.
+    calendar_online: bool,
+    /// Discard's own focus: Escape in the title field never lands on it.
+    discard_focus: FocusHandle,
     pub(in crate::views::panel) presented: bool,
 }
 
 impl LiveSurface {
-    fn new(
-        daemon: &Entity<DaemonClient>,
+    pub(in crate::views::panel) fn new(
         window: &mut Window,
         cx: &mut Context<RecordingPanel>,
     ) -> Self {
         let title =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::PanelTitleInput, cx)));
-        let meters = {
-            let meters = daemon.read(cx).meters().clone();
-            cx.new(|cx| CompactLiveMeters::labelled(meters, cx))
-        };
         Self {
             title,
             title_seed: String::new(),
@@ -66,18 +65,89 @@ impl LiveSurface {
             next: None,
             calendar_read: None,
             calendar_tick: None,
-            meters,
+            calendar_online: false,
+            discard_focus: cx.focus_handle(),
             presented: false,
         }
     }
-}
 
-impl LiveSurface {
+    /// The next recording's title field.
+    pub(in crate::views::panel) fn title_input(&self) -> &Entity<InputState> {
+        &self.title
+    }
+
     /// The title the next recording starts with.
     #[cfg(test)]
     pub(in crate::views::panel) fn title_draft(&self, cx: &App) -> String {
         self.title.read(cx).value().to_string()
     }
+
+    /// Whether the next calendar event is being followed (read now and
+    /// every 30 s).
+    #[cfg(test)]
+    pub(in crate::views::panel) fn calendar_polling(&self) -> bool {
+        self.calendar_tick.is_some()
+    }
+
+    #[cfg(test)]
+    pub(in crate::views::panel) fn discard_focus(&self) -> &FocusHandle {
+        &self.discard_focus
+    }
+
+    /// The spoken language chosen for the next recording.
+    #[cfg(test)]
+    pub(in crate::views::panel) fn language_draft(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(in crate::views::panel) fn choose_language(&mut self, language: &str) {
+        self.language = Some(language.to_owned());
+    }
+}
+
+impl RecordingPanel {
+    /// Whether the Live view follows the next calendar event.
+    #[cfg(test)]
+    pub(crate) fn live_calendar_polling(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(LiveSurface::calendar_polling)
+    }
+
+    /// Whether this panel sent (or is sending) a start.
+    #[cfg(test)]
+    pub(crate) fn start_requested(&self) -> bool {
+        self.controls
+            .contains_key(&ControlKey::new(Control::Start, None))
+    }
+
+    /// The Live view's title field for the next recording.
+    #[cfg(test)]
+    pub(crate) fn live_title_input(&self) -> Option<Entity<InputState>> {
+        self.live.as_ref().map(|live| live.title.clone())
+    }
+}
+
+/// The main windows' Live views, so Quit and Uninstall find their drafts.
+#[derive(Default)]
+struct LivePanels(Vec<(gpui::AnyWindowHandle, WeakEntity<RecordingPanel>)>);
+
+impl gpui::Global for LivePanels {}
+
+/// Every Live view still open, with its window.
+pub(in crate::views::panel) fn live_panels(
+    cx: &App,
+) -> Vec<(gpui::AnyWindowHandle, Entity<RecordingPanel>)> {
+    cx.try_global::<LivePanels>()
+        .map(|panels| {
+            panels
+                .0
+                .iter()
+                .filter_map(|(window, panel)| Some((*window, panel.upgrade()?)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// "14:00 · 30 min · Ana, Ben, Cleo · App" for the next calendar event.
@@ -126,11 +196,11 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let live = LiveSurface::new(&daemon, window, cx);
-        let mut panel = Self::new(daemon, notifications, state, agent, window, cx);
-        panel.live = Some(live);
-        panel.visible = false;
-        panel.sync_ticker(cx);
+        let panel = Self::build(daemon, notifications, state, agent, true, window, cx);
+        let entry = (window.window_handle(), cx.entity().downgrade());
+        let panels = &mut cx.default_global::<LivePanels>().0;
+        panels.retain(|(_, panel)| panel.upgrade().is_some());
+        panels.push(entry);
         panel
     }
 
@@ -151,16 +221,45 @@ impl RecordingPanel {
         live.presented = presented;
         self.visible = presented && window.is_visible();
         self.sync_ticker(cx);
+        self.sync_live_calendar(window, cx);
+        cx.notify();
+    }
+
+    /// The next calendar event matters only while the Live view is shown
+    /// and nothing is recording.
+    fn live_calendar_wanted(&self, cx: &App) -> bool {
+        self.visible
+            && self.model(cx).recording.is_none()
+            && self.live.as_ref().is_some_and(|live| live.presented)
+    }
+
+    /// Follows the next calendar event while it matters: read at once, then
+    /// every 30 s; read again at once when the agent reconnects without an
+    /// event shown. Otherwise nothing is read.
+    pub(in crate::views::panel) fn sync_live_calendar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = self.live_calendar_wanted(cx);
+        let connected = self.daemon.read(cx).connected;
         let Some(live) = self.live.as_mut() else {
             return;
         };
-        if !presented {
+        let reconnected = connected && !live.calendar_online;
+        live.calendar_online = connected;
+        if !wanted {
             live.calendar_tick = None;
             live.calendar_read = None;
             return;
         }
-        self.refresh_live_calendar(window, cx);
-        let tick = cx.spawn_in(window, async move |this, cx| {
+        if live.calendar_tick.is_some() {
+            if reconnected && live.next.is_none() {
+                self.refresh_live_calendar(window, cx);
+            }
+            return;
+        }
+        live.calendar_tick = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(CALENDAR_REFRESH).await;
                 if this
@@ -172,19 +271,19 @@ impl RecordingPanel {
                     break;
                 }
             }
-        });
-        if let Some(live) = self.live.as_mut() {
-            live.calendar_tick = Some(tick);
-        }
-        cx.notify();
+        }));
+        self.refresh_live_calendar(window, cx);
     }
 
     /// Reads the next calendar event (the first that has not ended) from the
     /// agent's calendar snapshot. Without the agent there is none to show.
     fn refresh_live_calendar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live_calendar_wanted(cx) {
+            return;
+        }
         let daemon = self.daemon.read(cx);
         let connected = daemon.connected;
-        let Some(live) = self.live.as_ref().filter(|live| live.presented) else {
+        let Some(live) = self.live.as_ref() else {
             return;
         };
         if live.calendar_read.is_some() {
@@ -223,7 +322,7 @@ impl RecordingPanel {
 
     /// Shows `next` and offers its title for the next recording, unless the
     /// user typed their own.
-    fn set_next_event(
+    pub(in crate::views::panel) fn set_next_event(
         &mut self,
         next: Option<UpcomingEvent>,
         window: &mut Window,
@@ -239,6 +338,7 @@ impl RecordingPanel {
             .as_ref()
             .and_then(event_title)
             .unwrap_or_default()
+            .trim()
             .to_owned();
         let draft = live.title.read(cx).value().trim().to_owned();
         if draft == live.title_seed && seed != live.title_seed {
@@ -251,38 +351,97 @@ impl RecordingPanel {
     }
 
     /// Starts a recording with the title and language shown in the header.
-    fn start_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Automatic is sent as `auto`, which overrides a configured default
+    /// language at start.
+    pub(in crate::views::panel) fn start_live(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(live) = self.live.as_ref() else {
             return;
         };
-        let title = live.title.read(cx).value().trim().to_owned();
+        let typed = live.title.read(cx).value().to_string();
         let chosen = live.language.clone();
-        // The agent takes a language tag at start; Automatic is set on the
-        // new session when the configured default names a language.
-        let (language, auto_after) = match chosen.as_deref() {
-            None => (None, false),
-            Some("") => (None, !self.idle_language(cx).is_empty()),
-            Some(tag) => (Some(tag.to_owned()), false),
-        };
+        let title = typed.trim().to_owned();
+        let language = chosen.as_deref().map(|tag| {
+            if tag.is_empty() {
+                AUTO_LANGUAGE_TAG.to_owned()
+            } else {
+                tag.to_owned()
+            }
+        });
         let params = broscribe_ipc::RecordStartParams {
             title: (!title.is_empty()).then_some(title),
             language,
             ..Default::default()
         };
-        self.start_recording_with(params, window, cx, move |this, session, window, cx| {
-            // The next recording starts from the defaults again.
-            if let Some(live) = this.live.as_mut() {
+        self.start_recording_with(params, window, cx, move |this, _, window, cx| {
+            // The next recording starts from the defaults again; only what
+            // was submitted is cleared.
+            let Some(live) = this.live.as_mut() else {
+                return;
+            };
+            if live.language == chosen {
                 live.language = None;
+            }
+            if *live.title.read(cx).value() == *typed {
                 live.title_seed.clear();
                 live.next = None;
                 live.title
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
-            if auto_after {
-                let call = PanelModel::language_action(session, AUTO_LANGUAGE_TAG);
-                this.daemon.read(cx).request(call, cx).detach();
-            }
         });
+    }
+
+    /// A title typed for the next recording (not the calendar's).
+    pub(in crate::views::panel) fn live_title_edited(&self, cx: &App) -> bool {
+        self.model(cx).recording.is_none()
+            && self.live.as_ref().is_some_and(|live| {
+                let draft = live.title.read(cx).value().trim().to_owned();
+                !draft.is_empty() && draft != live.title_seed
+            })
+    }
+
+    /// Puts the calendar's title back in place of a typed one.
+    pub(in crate::views::panel) fn reset_live_title(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(live) = self.live.as_ref() {
+            let seed = live.title_seed.clone();
+            live.title
+                .update(cx, |input, cx| input.set_value(seed, window, cx));
+        }
+    }
+
+    /// Start recording from the keyboard or menu while the Live view is
+    /// shown: the same start as its button, with its title and language.
+    /// `false` when the view can't take it (recording, or no Live view).
+    pub(crate) fn live_begin_recording(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() || self.model(cx).recording.is_some() {
+            return false;
+        }
+        self.start_live(window, cx);
+        true
+    }
+
+    /// Bookmark from the keyboard or menu while the Live view is shown: the
+    /// same as its visor button, which leaves the note draft alone.
+    pub(crate) fn live_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.model(cx).active_session().map(str::to_owned) else {
+            return false;
+        };
+        if self.live.is_none() || !self.daemon.read(cx).connected {
+            return false;
+        }
+        self.bookmark_for(&session, true, window, cx);
+        true
     }
 
     /// The configured default language, or "" for Automatic.
@@ -310,7 +469,9 @@ impl RecordingPanel {
         Some(i18n::t(reason, cx).into())
     }
 
-    fn live_start_button(&self, primary: bool, cx: &Context<Self>) -> Button {
+    /// Start recording: on the visor it uses the visor's buttons, below it
+    /// (after a recording) the desk's.
+    fn live_start_button(&self, primary: bool, on_visor: bool, cx: &Context<Self>) -> Button {
         let disabled_reason = self.start_disabled_reason(cx);
         let starting =
             self.pending(Control::Start, None) || self.daemon.read(cx).record_start_pending();
@@ -328,10 +489,11 @@ impl RecordingPanel {
             kit::ActionStyle {
                 // A held Start is a plain outline: a disabled visor button
                 // would show no focus ring.
-                variant: match (show_tooltip, primary) {
-                    (false, _) => kit::ActionVariant::Outline,
-                    (true, true) => kit::ActionVariant::VisorPrimary,
-                    (true, false) => kit::ActionVariant::Visor,
+                variant: match (show_tooltip, primary, on_visor) {
+                    (false, _, _) | (true, false, false) => kit::ActionVariant::Outline,
+                    (true, true, true) => kit::ActionVariant::VisorPrimary,
+                    (true, false, true) => kit::ActionVariant::Visor,
+                    (true, true, false) => kit::ActionVariant::Primary,
                 },
                 disabled_reason,
                 ..Default::default()
@@ -483,8 +645,10 @@ impl RecordingPanel {
                         },
                         cx,
                         |_, window, cx| {
-                            window
-                                .dispatch_action(Box::new(crate::menu::ShowRecordingControls), cx);
+                            window.dispatch_action(
+                                Box::new(crate::menu::ShowFullRecordingControls),
+                                cx,
+                            );
                         },
                     )
                     .debug_selector(|| "live-floating-controls".into())
@@ -501,9 +665,10 @@ impl RecordingPanel {
                         },
                         cx,
                         |_, window, cx| {
-                            super::super::request_compact(cx);
-                            window
-                                .dispatch_action(Box::new(crate::menu::ShowRecordingControls), cx);
+                            window.dispatch_action(
+                                Box::new(crate::menu::ShowCompactRecordingControls),
+                                cx,
+                            );
                         },
                     )
                     .debug_selector(|| "live-compact".into())
@@ -550,11 +715,7 @@ impl RecordingPanel {
                 .child(
                     self.recording_visor(&recording, cx)
                         .when(connected, |visor| {
-                            visor.children(
-                                self.live
-                                    .as_ref()
-                                    .map(|live| div().flex_none().child(live.meters.clone())),
-                            )
+                            visor.child(div().flex_none().child(self.compact_meters.clone()))
                         })
                         .child(
                             div()
@@ -598,7 +759,7 @@ impl RecordingPanel {
                 None,
                 cx,
             )
-            .child(kit::focus_target(self.live_start_button(true, cx)))
+            .child(kit::focus_target(self.live_start_button(true, true, cx)))
             .into_any_element();
         }
         let (saved, stopped) = self.idle_selection(model);
@@ -621,7 +782,11 @@ impl RecordingPanel {
                         fraction as f32,
                     )
                 }))
-                .child(kit::focus_target(self.live_start_button(!has_primary, cx)))
+                .child(kit::focus_target(self.live_start_button(
+                    !has_primary,
+                    false,
+                    cx,
+                )))
                 .into_any_element();
         }
         let access = model.access;
@@ -635,7 +800,7 @@ impl RecordingPanel {
             ready.then(|| i18n::t_in(locale, Key::LiveReadyDetail).to_owned()),
             cx,
         )
-        .child(kit::focus_target(self.live_start_button(true, cx)))
+        .child(kit::focus_target(self.live_start_button(true, true, cx)))
         .into_any_element()
     }
 
@@ -724,7 +889,47 @@ impl RecordingPanel {
             .flex_col()
             .gap(kit::SPACE_4)
             .children((!attention.is_empty()).then(|| live_attention(attention, cx)))
+            .children({
+                // Drafts left from the recording that ended, so the next
+                // start never drops them unseen.
+                let drafts = self.unsent_drafts(cx);
+                (!drafts.is_empty()).then(|| {
+                    div()
+                        .id("live-unsent")
+                        .debug_selector(|| "live-unsent".into())
+                        .flex()
+                        .flex_col()
+                        .gap(SPACE_2)
+                        .children(drafts)
+                })
+            })
             .children(next)
+            .children({
+                // Stopped and saved recordings with their own results, and
+                // results about recordings the agent no longer lists.
+                let rows: Vec<AnyElement> = self
+                    .stopped_rows(cx)
+                    .into_iter()
+                    .map(|row| kit::focus_target(row).into_any_element())
+                    .chain(self.unlisted_statuses(cx))
+                    .collect();
+                (!rows.is_empty()).then(|| {
+                    div()
+                        .id("live-recordings")
+                        .debug_selector(|| "live-recordings".into())
+                        .flex()
+                        .flex_col()
+                        .gap(SPACE_2)
+                        .child(
+                            crate::ui::heading(
+                                "live-recordings-heading",
+                                i18n::t_in(locale, Key::PanelControlsRecordings),
+                            )
+                            .text_role(TextRole::Label),
+                        )
+                        .children(rows)
+                })
+            })
             .child(
                 text_line(
                     "live-privacy",
@@ -911,15 +1116,19 @@ impl RecordingPanel {
             },
             cx,
             move |this, window, cx| {
-                if this.discard_confirm.is_none() && this.model(cx).discardable(&target) {
-                    let opener = this.more_focus.clone();
+                if this.discard_confirm.is_none()
+                    && this.model(cx).discardable(&target)
+                    && let Some(opener) = this.live.as_ref().map(|live| live.discard_focus.clone())
+                {
                     this.present_discard(target.clone(), opener, window, cx);
                     cx.notify();
                 }
             },
         )
         .debug_selector(|| "live-discard".into())
-        .track_focus(&self.more_focus)
+        .when_some(self.live.as_ref(), |button, live| {
+            button.track_focus(&live.discard_focus)
+        })
     }
 
     /// The Live view, drawn in place of the recording window's layout.
@@ -934,7 +1143,7 @@ impl RecordingPanel {
         let capturing = self.model(cx).recording.is_some();
         // Stacked in the rail; wrapped in the strip under the transcript.
         let dock = capturing
-            .then(|| self.speaking_dock(wide, window, cx))
+            .then(|| self.speaking_dock(wide, false, window, cx))
             .flatten();
         let (mut attention, informational, _) = self.attention_items(journal_rows, false, cx);
         let connected = self.daemon.read(cx).connected;
@@ -960,6 +1169,11 @@ impl RecordingPanel {
                     )))
                     .into_any_element(),
             );
+        }
+        if let Some(recording) = self.model(cx).recording.clone().filter(|_| connected) {
+            // What a track lost, with its explanation and recovery.
+            let problems = self.track_problems(&recording, cx);
+            attention.splice(0..0, problems);
         }
         if !capturing {
             attention.extend(self.status_line(&ControlKey::new(Control::Start, None), cx));

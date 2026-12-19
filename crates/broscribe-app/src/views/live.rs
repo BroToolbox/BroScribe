@@ -6,6 +6,9 @@
 //! the agent's state and requests, and none of them owns capture. The panel is
 //! made the first time the page is shown with the agent attached.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::component::ActiveTheme as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -23,6 +26,9 @@ pub struct LiveView {
     panel: Option<Entity<RecordingPanel>>,
     active: bool,
     focus: FocusHandle,
+    /// Set while a close the user confirmed runs the window's close guards
+    /// again.
+    close_approved: Rc<Cell<bool>>,
 }
 
 impl LiveView {
@@ -32,7 +38,51 @@ impl LiveView {
             panel: None,
             active: false,
             focus: cx.focus_handle(),
+            close_approved: Rc::default(),
         }
+    }
+
+    /// Start recording from the keyboard or menu, as the view's Start
+    /// button would; `false` when the view can't take it.
+    pub fn begin_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.panel.as_ref().is_some_and(|panel| {
+            panel.update(cx, |panel, cx| panel.live_begin_recording(window, cx))
+        })
+    }
+
+    /// Bookmark from the keyboard or menu, as the visor's Bookmark would;
+    /// `false` when nothing is recording here.
+    pub fn bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.panel
+            .as_ref()
+            .is_some_and(|panel| panel.update(cx, |panel, cx| panel.live_bookmark(window, cx)))
+    }
+
+    /// A typed title or note, tag or participant draft not sent yet.
+    pub fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.panel
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).has_unsaved_edits(cx))
+    }
+
+    /// Whether the main window may close now: with drafts it asks first
+    /// and closes once the user discards them.
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = self.panel.clone() else {
+            return true;
+        };
+        if self.close_approved.replace(false) || !panel.read(cx).has_unsaved_edits(cx) {
+            return true;
+        }
+        let approved = self.close_approved.clone();
+        panel.update(cx, |panel, cx| {
+            panel.confirm_draft_close(Key::PanelDiscardClose, window, cx, move |window, cx| {
+                approved.set(true);
+                crate::ui::windows::close_window_checked(window, cx);
+                approved.set(false);
+            });
+        });
+        false
     }
 
     /// The route changed: the Live layout ticks and reads the calendar only

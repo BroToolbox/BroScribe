@@ -1022,7 +1022,7 @@ impl MainWindow {
                 return;
             }
         } else {
-            self.enter_settings(cx);
+            self.enter_settings(window, cx);
             settings.update(cx, |view, cx| {
                 view.on_enter_embedded(page, follow_up, focus_content, window, cx)
             });
@@ -1034,8 +1034,9 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn enter_settings(&mut self, cx: &App) {
+    fn enter_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.sync_live_active(window, cx);
         // Settings temporarily replaces the page without changing Route.
         // Never keep a private transcription hidden behind it.
         if self
@@ -1059,7 +1060,7 @@ impl MainWindow {
         if self.settings_open {
             return;
         }
-        self.enter_settings(cx);
+        self.enter_settings(window, cx);
         if let Some(page) = self.settings.as_ref().map(|s| s.read(cx).current_page()) {
             self.reveal_settings_page_if_changed(page, window);
         }
@@ -1142,6 +1143,7 @@ impl MainWindow {
             settings.update(cx, |view, cx| view.on_leave_embedded(window, cx));
         }
         self.settings_open = false;
+        self.sync_live_active(window, cx);
         if self.import_page.is_none() && self.state.read(cx).route() == &Route::Import {
             let page = cx.new(|cx| ImportSheet::page(self.state.clone(), window, cx));
             self.settings_return_focus = Some(page.focus_handle(cx));
@@ -1350,6 +1352,30 @@ impl MainWindow {
     }
 
     /// Creates the view for the current route and drops route-scoped views.
+    /// Whether the Live view is what the window shows (its route, not
+    /// covered by Settings).
+    fn live_presented(&self, cx: &App) -> bool {
+        !self.settings_open && self.state.read(cx).route() == &Route::Live
+    }
+
+    /// The Live view ticks and reads the calendar only while it is shown.
+    fn sync_live_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.live_presented(cx);
+        self.live_page
+            .update(cx, |live, cx| live.set_active(active, window, cx));
+    }
+
+    /// Closing the window with Live drafts asks first, as Recording
+    /// controls does.
+    pub(crate) fn should_close_live(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.live_page
+            .update(cx, |live, cx| live.should_close(window, cx))
+    }
+
     fn sync_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let route = self.state.read(cx).route().clone();
         if self.last_route.as_ref() == Some(&route) {
@@ -1431,9 +1457,7 @@ impl MainWindow {
         self.activity.sync(&route, window, cx);
         self.search.sync(&route, window, cx);
         self.today.sync(&route, window, cx);
-        self.live_page.update(cx, |live, cx| {
-            live.set_active(route == Route::Live, window, cx)
-        });
+        self.sync_live_active(window, cx);
         // Temporary transcripts belong to one visit. History stores the
         // route, never the draft, result, or a reference to its directory.
         self.import_page = (route == Route::Import).then(|| {
@@ -3743,6 +3767,31 @@ impl Render for MainWindow {
                 }),
             )
             .on_action(
+                cx.listener(|this, _: &crate::menu::BeginRecording, window, cx| {
+                    // While the Live view is shown, its shortcut starts what its
+                    // Start button would: with the header's title and language.
+                    let started = this.live_presented(cx)
+                        && this
+                            .live_page
+                            .update(cx, |live, cx| live.begin_recording(window, cx));
+                    if !started {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::menu::AddBookmark, window, cx| {
+                    // As the Live visor's Bookmark: the note draft stays.
+                    let marked = this.live_presented(cx)
+                        && this
+                            .live_page
+                            .update(cx, |live, cx| live.bookmark(window, cx));
+                    if !marked {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
                 cx.listener(|this, _: &crate::menu::SearchMeetings, window, cx| {
                     if this.settings_open {
                         return;
@@ -4429,7 +4478,9 @@ fn open_main_window_with_focus(
         windows::register_close_guard(window, cx, move |window, cx| {
             crate::views::people::prepare_to_close(window, cx)
                 && close_view
-                    .update(cx, |main, cx| main.should_close_settings(window, cx))
+                    .update(cx, |main, cx| {
+                        main.should_close_settings(window, cx) && main.should_close_live(window, cx)
+                    })
                     .unwrap_or(true)
         });
         if focus {
@@ -12213,6 +12264,134 @@ mod tests {
                 .as_deref()
                 .is_some_and(|id| id.contains("delete-meeting-cancel"))
         );
+    }
+
+    /// Settings over Live stops its clock and calendar; leaving Settings
+    /// resumes them. Closing the window asks first about a typed Live
+    /// title, never about the calendar's.
+    #[gpui::test]
+    fn live_view_rests_under_settings_and_guards_its_drafts_on_close(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
+                cx,
+            )
+        });
+        daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        let notifications = visual.update(|_, cx| {
+            crate::notify::NotificationHost::attach(
+                daemon.clone(),
+                Box::new(broscribe_platform::fakes::FakeNotifier::default()),
+                data_dir.clone(),
+                cx,
+            )
+        });
+        let agent = visual.update(|_, cx| {
+            cx.new(|cx| crate::launch::AgentStarter::new(state.clone(), daemon.clone(), cx))
+        });
+        state.update(visual, |state, _| {
+            state.attach_notifications(&notifications);
+            state.attach_agent_starter(&agent);
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.connected = true;
+            cx.notify();
+        });
+        state.update(visual, |state, cx| state.navigate(Route::Live, cx));
+        visual.run_until_parked();
+        let panel = main.read_with(visual, |main, cx| {
+            main.live_page
+                .read(cx)
+                .panel()
+                .cloned()
+                .expect("the Live view")
+        });
+        let open_settings = |visual: &mut gpui::VisualTestContext| {
+            main.update_in(visual, |main, window, cx| {
+                main.open_settings_with_follow_up(
+                    None,
+                    false,
+                    crate::views::settings::SettingsPageFollowUp::None,
+                    window,
+                    cx,
+                )
+            });
+            visual.run_until_parked();
+        };
+        let leave_settings = |visual: &mut gpui::VisualTestContext| {
+            main.update_in(visual, |main, window, cx| {
+                assert!(main.leave_settings(window, cx));
+            });
+            visual.run_until_parked();
+        };
+
+        // Idle: the calendar is followed only while Live is what is shown.
+        assert!(panel.read_with(visual, |panel, _| panel.live_calendar_polling()));
+        open_settings(visual);
+        assert!(!panel.read_with(visual, |panel, _| panel.live_calendar_polling()));
+        leave_settings(visual);
+        assert!(panel.read_with(visual, |panel, _| panel.live_calendar_polling()));
+
+        // Capturing: the clock ticks, and Settings stops it.
+        let active: broscribe_ipc::RecordingState = serde_json::from_value(serde_json::json!({
+            "session_id": "synthetic-live",
+            "status": "recording",
+            "elapsed_s": 4,
+            "started_at": "2026-11-23T00:00:00Z",
+            "health": broscribe_ipc::CaptureHealth::starting(),
+        }))
+        .unwrap();
+        daemon.update(visual, |daemon, cx| {
+            daemon.panel.recording = Some(active);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(panel.read_with(visual, |panel, _| panel.ticking()));
+        assert!(!panel.read_with(visual, |panel, _| panel.live_calendar_polling()));
+        open_settings(visual);
+        assert!(!panel.read_with(visual, |panel, _| panel.ticking()));
+        leave_settings(visual);
+        assert!(panel.read_with(visual, |panel, _| panel.ticking()));
+        daemon.update(visual, |daemon, cx| {
+            daemon.panel.recording = None;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        // Back to idle, the calendar is read again at once.
+        assert!(panel.read_with(visual, |panel, _| panel.live_calendar_polling()));
+
+        // While Live is shown, the Start shortcut starts from Live.
+        assert!(!panel.read_with(visual, |panel, _| panel.start_requested()));
+        visual.update(|window, cx| {
+            let focus = main.read(cx).content_focus.clone();
+            focus.focus(window, cx);
+        });
+        visual.dispatch_action(crate::menu::BeginRecording);
+        visual.run_until_parked();
+        assert!(panel.read_with(visual, |panel, _| panel.start_requested()));
+
+        // An untouched title lets the window close; a typed one asks.
+        assert!(main.update_in(visual, |main, window, cx| {
+            main.should_close_live(window, cx)
+        }));
+        visual.update(|window, cx| {
+            let input = panel.read(cx).live_title_input().unwrap();
+            input.update(cx, |input, cx| {
+                input.set_value("Synthetic title", window, cx)
+            });
+        });
+        assert!(!main.update_in(visual, |main, window, cx| {
+            main.should_close_live(window, cx)
+        }));
+        visual.run_until_parked();
+        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+        visual.update(|window, cx| window.close_dialog(cx));
+        visual.run_until_parked();
     }
 
     #[gpui::test]

@@ -1707,10 +1707,7 @@ impl Daemon {
                 session_id,
                 language,
             } => {
-                let language = language.trim().to_owned();
-                if !valid_language(&language) {
-                    return Err(invalid_language());
-                }
+                let language = session_language(&language)?;
                 blocking(move || {
                     with_active_session(&s, &session_id, |active| {
                         let at_s = active.handle.set_language(&language)?;
@@ -4677,10 +4674,9 @@ fn start_recording(
     admit: Admit,
 ) -> Result<Value, IpcError> {
     let remote_confirmed = remote_confirmed(s, &params);
-    if let Some(language) = &params.language
-        && !valid_language(language)
-    {
-        return Err(invalid_language());
+    let mut params = params;
+    if let Some(language) = &params.language {
+        params.language = Some(session_language(language)?);
     }
     let started_at = schema::now();
     let session_id = new_session_id(&started_at);
@@ -5001,9 +4997,27 @@ fn valid_language(tag: &str) -> bool {
         && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// The tag that asks recognition to detect the language. As a start or
+/// session language it overrides the configured default: the journal keeps
+/// it, so processing does not fall back to `default_language` either.
+const AUTO_LANGUAGE: &str = "auto";
+
+/// A session language from a request: [`AUTO_LANGUAGE`] (any case), or a
+/// language tag ([`valid_language`]), trimmed.
+fn session_language(tag: &str) -> Result<String, IpcError> {
+    let tag = tag.trim();
+    if tag.eq_ignore_ascii_case(AUTO_LANGUAGE) {
+        Ok(AUTO_LANGUAGE.to_owned())
+    } else if valid_language(tag) {
+        Ok(tag.to_owned())
+    } else {
+        Err(invalid_language())
+    }
+}
+
 fn invalid_language() -> IpcError {
     IpcError::from_core(&Error::InvalidInput(format!(
-        "the language must be a BCP 47 tag such as en or pt-BR, at most {} bytes",
+        "the language must be auto or a BCP 47 tag such as en or pt-BR, at most {} bytes",
         broscribe_ipc::live::MAX_LANGUAGE_BYTES
     )))
 }
@@ -9307,6 +9321,65 @@ pub(crate) mod tests {
         .outcome
         .unwrap();
         assert_eq!(queue.languages_after(0), [(0, "zh-Hant-TW".to_owned())]);
+        d.finish().await;
+    }
+
+    /// `auto` at start overrides a configured default language, and as a
+    /// session language switches the running recording back to detection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn record_auto_language_overrides_the_default_at_start_and_mid_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+        write_config(tmp.path(), "default_language = \"pt-BR\"\n");
+        let started = d
+            .handle(Request::new(Call::RecordStart(RecordStartParams {
+                language: Some("Auto".into()),
+                ..Default::default()
+            })))
+            .await
+            .outcome;
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(
+            lock(&engine.started)[0].language.as_deref(),
+            Some(AUTO_LANGUAGE)
+        );
+        let queue = Arc::clone(&lock(&d.shared.session).as_ref().unwrap().live_queue);
+        assert_eq!(queue.languages_after(0), [(0, AUTO_LANGUAGE.to_owned())]);
+        d.handle(Request::new(Call::RecordLanguage {
+            session_id: current(&d),
+            language: "fr".into(),
+        }))
+        .await
+        .outcome
+        .unwrap();
+        let reply = d
+            .handle(Request::new(Call::RecordLanguage {
+                session_id: current(&d),
+                language: " AUTO ".into(),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(reply["language"], AUTO_LANGUAGE);
+        assert_eq!(
+            queue.languages_after(1),
+            [(0, "fr".to_owned()), (0, AUTO_LANGUAGE.to_owned())]
+        );
+        d.finish().await;
+
+        // Without an override the configured default still applies.
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+        write_config(tmp.path(), "default_language = \"pt-BR\"\n");
+        d.handle(Request::new(
+            Call::RecordStart(RecordStartParams::default()),
+        ))
+        .await
+        .outcome
+        .unwrap();
+        assert_eq!(lock(&engine.started)[0].language.as_deref(), Some("pt-BR"));
         d.finish().await;
     }
 

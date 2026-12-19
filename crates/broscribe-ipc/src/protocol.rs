@@ -218,7 +218,8 @@ pub struct RecordStartParams {
     /// The meeting app (bundle ID) that triggered the recording, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
-    /// BCP 47 tag of the first language span; the configured default when absent.
+    /// BCP 47 tag of the first language span; the configured default when
+    /// absent; `auto` detects the language even when a default is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// Audio setup override (`headphones`, `speakers_mic` …); detected when absent.
@@ -317,7 +318,8 @@ pub enum Call {
     /// Result: `{"recording": RecordingState | null}`.
     #[serde(rename = "record.status")]
     RecordStatus,
-    /// Starts a new language span now; fenced like [`Call::RecordStop`].
+    /// Starts a new language span now (`auto`: detect from now on); fenced
+    /// like [`Call::RecordStop`].
     #[serde(rename = "record.lang")]
     RecordLanguage {
         session_id: String,

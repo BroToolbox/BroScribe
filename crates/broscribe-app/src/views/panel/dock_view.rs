@@ -466,9 +466,13 @@ impl RecordingPanel {
     }
 
     /// The current line at the foot of the transcript and its people controls.
+    /// `narrow` stacks the person cards (a narrow panel, or the Live rail);
+    /// `hide_blocked` leaves out why they can't be used (a narrow panel only,
+    /// unless the line was retargeted).
     pub(super) fn speaking_dock(
         &mut self,
         narrow: bool,
+        hide_blocked: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<SpeakingDock> {
@@ -785,7 +789,7 @@ impl RecordingPanel {
                     .text_color(muted),
                 )
             })
-            .when(!narrow || view.retargeted, |el| {
+            .when(!hide_blocked || view.retargeted, |el| {
                 el.when_some(blocked.filter(|_| target.is_some()), |el, why| {
                     el.child(
                         text_line("dock-blocked", Role::Label, i18n::t_in(locale, why))

@@ -139,9 +139,11 @@ impl Render for CompactLiveMeters {
             .role(Role::Group)
             .aria_label(i18n::t(Key::PanelLiveAudioLevels, cx))
             .flex()
-            .when(self.labelled, |el| el.flex_col().items_start())
-            .flex_wrap()
-            .items_center()
+            .when_else(
+                self.labelled,
+                |el| el.flex_col().items_start(),
+                |el| el.flex_wrap().items_center(),
+            )
             .min_w_0()
             .max_w_full()
             .gap(SPACE_2)
@@ -360,7 +362,11 @@ impl RecordingPanel {
             .collect()
     }
 
-    fn track_problems(&self, recording: &RecordingState, cx: &Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn track_problems(
+        &self,
+        recording: &RecordingState,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         use gpui::component::popover::Popover;
         let locale = i18n::locale(cx);
         let model = self.model(cx);
@@ -4963,6 +4969,75 @@ impl Render for TranscriptView {
     }
 }
 
+impl RecordingPanel {
+    /// Drafts typed for a recording that ended before they were sent, with
+    /// Clear; nothing when there are none.
+    pub(super) fn unsent_drafts(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        if !self.has_unsent_drafts(cx) {
+            return Vec::new();
+        }
+        let locale = i18n::locale(cx);
+        let note = self.drafts.note.read(cx).value().trim().to_owned();
+        let tags = self.drafts.tag.read(cx).value().trim().to_owned();
+        let participant = self.participant_query(cx).trim();
+        let mut items = vec![
+            crate::ui::heading(
+                "unsent-drafts",
+                i18n::t_in(locale, Key::PanelControlsUnsent),
+            )
+            .into_any_element(),
+        ];
+        if !note.is_empty() {
+            items.push(
+                text_line(
+                    "unsent-note",
+                    Role::Label,
+                    i18n::fmt_in(locale, Key::PanelControlsNoteDraft, &[("note", &note)]),
+                )
+                .into_any_element(),
+            );
+        }
+        if !tags.is_empty() {
+            items.push(
+                text_line(
+                    "unsent-tags",
+                    Role::Label,
+                    i18n::fmt_in(locale, Key::PanelControlsTagsDraft, &[("tags", &tags)]),
+                )
+                .into_any_element(),
+            );
+        }
+        if !participant.is_empty() {
+            items.push(
+                text_line(
+                    "unsent-participant",
+                    Role::Label,
+                    i18n::fmt_in(
+                        locale,
+                        Key::PanelControlsSearchDraft,
+                        &[("participant", participant)],
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        items.push(
+            Button::new("clear-unsent-drafts")
+                .map(|button| {
+                    kit::wrapping_action(
+                        button,
+                        i18n::t_in(locale, Key::PanelControlsClearDrafts),
+                        kit::CONTROL_MD,
+                    )
+                })
+                .self_start()
+                .on_click(cx.listener(|this, _, window, cx| this.clear_unsent_drafts(window, cx)))
+                .into_any_element(),
+        );
+        items
+    }
+}
+
 impl Render for RecordingPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -4982,7 +5057,7 @@ impl Render for RecordingPanel {
         let narrow = window.viewport_size().width <= gpui::rems(24.).to_pixels(window.rem_size());
         let (speaking_now, people, dock_keys) = (!self.compact_layout()
             && self.tab == RecordingPanelTab::Transcript)
-            .then(|| self.speaking_dock(narrow, window, cx))
+            .then(|| self.speaking_dock(narrow, narrow, window, cx))
             .flatten()
             .map_or_else(
                 || (None, None, dock_view::DockKeys::default()),
@@ -5578,54 +5653,8 @@ impl Render for RecordingPanel {
                     ))
                 });
         }
-        if !compact && !active && self.has_unsent_drafts(cx) {
-            let note = self.drafts.note.read(cx).value().trim().to_owned();
-            let tags = self.drafts.tag.read(cx).value().trim().to_owned();
-            let participant = self.participant_query(cx).trim();
-            content = content
-                .child(crate::ui::heading(
-                    "unsent-drafts",
-                    i18n::t_in(locale, Key::PanelControlsUnsent),
-                ))
-                .when(!note.is_empty(), |el| {
-                    el.child(text_line(
-                        "unsent-note",
-                        Role::Label,
-                        i18n::fmt_in(locale, Key::PanelControlsNoteDraft, &[("note", &note)]),
-                    ))
-                })
-                .when(!tags.is_empty(), |el| {
-                    el.child(text_line(
-                        "unsent-tags",
-                        Role::Label,
-                        i18n::fmt_in(locale, Key::PanelControlsTagsDraft, &[("tags", &tags)]),
-                    ))
-                })
-                .when(!participant.is_empty(), |el| {
-                    el.child(text_line(
-                        "unsent-participant",
-                        Role::Label,
-                        i18n::fmt_in(
-                            locale,
-                            Key::PanelControlsSearchDraft,
-                            &[("participant", participant)],
-                        ),
-                    ))
-                })
-                .child(
-                    Button::new("clear-unsent-drafts")
-                        .map(|button| {
-                            kit::wrapping_action(
-                                button,
-                                i18n::t_in(locale, Key::PanelControlsClearDrafts),
-                                kit::CONTROL_MD,
-                            )
-                        })
-                        .self_start()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.clear_unsent_drafts(window, cx)),
-                        ),
-                );
+        if !compact && !active {
+            content = content.children(self.unsent_drafts(cx));
         }
         if self.overlay_warning {
             attention.push(

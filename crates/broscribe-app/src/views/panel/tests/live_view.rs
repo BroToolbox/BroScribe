@@ -4,6 +4,7 @@
 mod cases {
     use super::super::*;
     use crate::ui::a11y_tree;
+    use gpui::Focusable as _;
     use gpui::VisualTestContext;
     use gpui::component::WindowExt as _;
 
@@ -252,29 +253,71 @@ mod cases {
     }
 
     #[gpui::test]
-    fn live_floating_and_compact_open_the_same_panel(cx: &mut TestAppContext) {
+    fn live_compact_and_floating_controls_switch_the_panel_layout(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::FakeRecordingOverlay;
+
         let h = Harness::new(cx);
         h.event(cx, recording("s1"));
         let (_, visual) = live(&h, cx, 1200.);
-        let shown = std::rc::Rc::new(std::cell::Cell::new(0));
+        let overlay: Rc<dyn RecordingOverlay> =
+            Rc::new(FakeRecordingOverlay::new(OverlayCapability::Standard));
+        let open: Rc<std::cell::RefCell<Option<PanelWindow>>> = Rc::default();
         visual.update(|_, cx| {
-            let shown = shown.clone();
-            cx.on_action(move |_: &crate::menu::ShowRecordingControls, _| {
-                shown.set(shown.get() + 1)
-            });
+            for layout in [PanelLayout::Compact, PanelLayout::Full] {
+                let (open, overlay) = (open.clone(), overlay.clone());
+                let (daemon, notifications, state, starter) = (
+                    h.daemon.clone(),
+                    h.notifications.clone(),
+                    h.state.clone(),
+                    h.starter.clone(),
+                );
+                let show_in = move |cx: &mut App| {
+                    show(
+                        &mut open.borrow_mut(),
+                        &overlay,
+                        PanelReason::Command,
+                        layout,
+                        None,
+                        &daemon,
+                        &notifications,
+                        &state,
+                        &starter,
+                        cx,
+                    )
+                };
+                match layout {
+                    PanelLayout::Compact => {
+                        cx.on_action(move |_: &crate::menu::ShowCompactRecordingControls, cx| {
+                            show_in(cx)
+                        })
+                    }
+                    _ => cx.on_action(move |_: &crate::menu::ShowFullRecordingControls, cx| {
+                        show_in(cx)
+                    }),
+                };
+            }
         });
-        click(visual, "live-floating-controls");
-        assert_eq!(shown.get(), 1);
-        assert!(!visual.update(|_, cx| {
-            cx.try_global::<CompactRequested>()
-                .is_some_and(|requested| requested.0)
-        }));
+        let compact = |visual: &mut VisualTestContext| {
+            let panel = open
+                .borrow()
+                .as_ref()
+                .and_then(|open| open.panel.upgrade())
+                .expect("the recording controls are open");
+            panel.read_with(visual, |panel, _| panel.compact_layout())
+        };
+        // Compact opens the recording controls compact...
         click(visual, "live-compact");
-        assert_eq!(shown.get(), 2);
-        assert!(visual.update(|_, cx| {
-            cx.try_global::<CompactRequested>()
-                .is_some_and(|requested| requested.0)
-        }));
+        assert!(compact(visual));
+        let first = open.borrow().as_ref().map(|open| open.handle.window_id());
+        // ...and Floating controls expands that same panel again.
+        click(visual, "live-floating-controls");
+        assert!(!compact(visual));
+        click(visual, "live-compact");
+        assert!(compact(visual));
+        assert_eq!(
+            open.borrow().as_ref().map(|open| open.handle.window_id()),
+            first
+        );
         // Neither touches the recording.
         assert!(
             !h.agent
@@ -282,6 +325,255 @@ mod cases {
                 .iter()
                 .any(|call| matches!(call, Call::RecordStop { .. } | Call::RecordPause { .. }))
         );
+    }
+
+    /// Automatic goes with the start as `auto`; the start's answer clears
+    /// the drafts it sent whether the agent's state announced the session
+    /// before or after it.
+    #[gpui::test]
+    fn live_start_sends_auto_and_settles_in_either_order(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.agent.answer(|call| match call {
+            Call::CalendarUpcoming { .. } => Ok(no_events()),
+            Call::RecordStart(_) => Ok(json!({ "session_id": "s1" })),
+            _ => Ok(json!({})),
+        });
+        h.event(cx, idle());
+        let (panel, visual) = live(&h, cx, 1200.);
+        for event_first in [true, false] {
+            visual.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    let live = panel.live.as_mut().unwrap();
+                    live.choose_language("");
+                    live.title_input().update(cx, |input, cx| {
+                        input.set_value("Synthetic start", window, cx)
+                    });
+                    // Submitted without letting the request run yet.
+                    panel.start_live(window, cx);
+                });
+            });
+            if event_first {
+                h.daemon
+                    .update(visual, |d, cx| d.received(recording("s1"), cx));
+                visual.run_until_parked();
+            } else {
+                visual.run_until_parked();
+                h.event(visual, recording("s1"));
+            }
+            assert!(
+                matches!(
+                    h.agent.calls().iter().rev().find(|call| matches!(call, Call::RecordStart(_))),
+                    Some(Call::RecordStart(params))
+                        if params.language.as_deref() == Some("auto")
+                            && params.title.as_deref() == Some("Synthetic start")
+                ),
+                "event first: {event_first}"
+            );
+            visual.update(|_, cx| {
+                let panel = panel.read(cx);
+                let live = panel.live.as_ref().unwrap();
+                assert_eq!(live.language_draft(), None, "event first: {event_first}");
+                assert_eq!(live.title_draft(cx), "", "event first: {event_first}");
+                // Settled: an answer after the event is kept until the
+                // recording ends; one before it ended with the idle state.
+                assert!(!panel.pending(Control::Start, None));
+                assert!(
+                    !event_first
+                        || matches!(
+                            panel.controls.get(&ControlKey::new(Control::Start, None)),
+                            Some(state) if matches!(state.status, ControlStatus::Done { .. })
+                        ),
+                    "event first: {event_first}"
+                );
+            });
+            // No follow-up language change: `auto` went with the start.
+            assert!(
+                !h.agent
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, Call::RecordLanguage { .. }))
+            );
+            h.event(visual, idle());
+        }
+    }
+
+    /// A calendar title is not the user's: only a typed title or an unsent
+    /// note holds Quit (and Uninstall); the note is shown after capture
+    /// ends with Clear.
+    #[gpui::test]
+    fn live_drafts_hold_quit_but_a_calendar_title_does_not(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.agent.answer(|call| match call {
+            Call::CalendarUpcoming { .. } => Ok(upcoming_calendar()),
+            _ => Ok(json!({})),
+        });
+        h.event(cx, idle());
+        let (panel, visual) = live(&h, cx, 1200.);
+        // Quit runs outside any window, as the app's menu does.
+        let quit_ready = |visual: &mut VisualTestContext| {
+            visual
+                .cx
+                .update(|cx| super::super::super::prepare_to_quit(|_| {}, cx))
+        };
+        let drafts = |visual: &mut VisualTestContext| {
+            visual.update(|_, cx| super::super::super::has_unsaved_edits(cx))
+        };
+        assert_eq!(
+            visual.update(|_, cx| panel.read(cx).live.as_ref().unwrap().title_draft(cx)),
+            "Orbit sync"
+        );
+        assert!(!drafts(visual));
+        assert!(quit_ready(visual));
+
+        // A typed title asks before Quit discards it.
+        visual.update(|window, cx| {
+            let input = panel.read(cx).live_title_input().unwrap();
+            input.update(cx, |input, cx| {
+                input.set_value("Synthetic title", window, cx)
+            });
+        });
+        assert!(drafts(visual));
+        assert!(!quit_ready(visual));
+        visual.run_until_parked();
+        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+        visual.update(|window, cx| window.close_dialog(cx));
+        visual.run_until_parked();
+        // A new event never replaces it either.
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.set_next_event(None, window, cx))
+        });
+        assert_eq!(
+            visual.update(|_, cx| panel.read(cx).live.as_ref().unwrap().title_draft(cx)),
+            "Synthetic title"
+        );
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.discard_unsaved_edits(window, cx))
+        });
+        assert!(!drafts(visual));
+
+        // An unsent note holds Quit, and stays in view once capture ends.
+        h.event(visual, recording("s1"));
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.drafts.note.update(cx, |input, cx| {
+                    input.set_value("Synthetic note", window, cx)
+                })
+            })
+        });
+        assert!(drafts(visual));
+        h.event(visual, idle());
+        assert!(shown(visual, "live-unsent"));
+        assert_eq!(text(visual, "unsent-note"), "Note: Synthetic note");
+        click(visual, "clear-unsent-drafts");
+        assert!(!drafts(visual));
+        assert!(!shown(visual, "live-unsent"));
+    }
+
+    /// Escape in an untitled recording's title field never focuses Discard.
+    #[gpui::test]
+    fn live_title_escape_keeps_focus_off_discard(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        let untitled = {
+            let Event::State(mut state) = recording("s1") else {
+                unreachable!()
+            };
+            state.recording.as_mut().unwrap().title = None;
+            Event::State(state)
+        };
+        h.event(cx, untitled);
+        let (panel, visual) = live(&h, cx, 1200.);
+        let input = panel.read_with(visual, |panel, _| panel.title_input("s1").unwrap());
+        visual.update(|window, cx| {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            panel.update(cx, |panel, cx| panel.cancel_title("s1", window, cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let panel = panel.read(cx);
+            assert!(
+                !panel
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .discard_focus()
+                    .is_focused(window)
+            );
+            assert!(!panel.more_focus.is_focused(window));
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    /// What a track lost shows its explanation in Live's attention list;
+    /// the speaking dock's blocked hint stays in the wide rail.
+    #[gpui::test]
+    fn live_shows_track_problems_while_capturing(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        let restarting = {
+            let Event::State(mut state) = recording("s1") else {
+                unreachable!()
+            };
+            state.recording.as_mut().unwrap().health = serde_json::from_value(json!({ "tracks": [
+                { "track": "mic", "state": "restarting", "dropped_frames": 0, "failures": 1 },
+                { "track": "system", "state": "capturing", "dropped_frames": 3, "failures": 0 }
+            ] }))
+            .unwrap();
+            Event::State(state)
+        };
+        h.event(cx, restarting);
+        let (_, visual) = live(&h, cx, 1200.);
+        assert!(shown(visual, "live-attention"));
+        assert!(shown(visual, "track-problem-0"));
+        assert!(shown(visual, "track-problem-1"));
+    }
+
+    /// The stopped recording's row (with its own results) stays in view in
+    /// Live after capture.
+    #[gpui::test]
+    fn live_idle_lists_stopped_recordings_with_their_results(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.agent.answer(|call| match call {
+            Call::CalendarUpcoming { .. } => Ok(no_events()),
+            _ => Ok(json!({})),
+        });
+        h.event(
+            cx,
+            daemon_state(
+                None,
+                json!([stopped_entry("s1", Some("Synthetic stopped"))]),
+                json!([]),
+            ),
+        );
+        let (_, visual) = live(&h, cx, 1200.);
+        assert!(shown(visual, "live-recordings"));
+        assert!(shown(visual, "stopped-s1"));
+    }
+
+    /// Idle, the next recording's title field follows the language too.
+    #[gpui::test]
+    fn live_idle_title_placeholder_follows_the_locale(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.agent.answer(|call| match call {
+            Call::CalendarUpcoming { .. } => Ok(no_events()),
+            _ => Ok(json!({})),
+        });
+        h.event(cx, idle());
+        let (panel, visual) = live(&h, cx, 1200.);
+        let has_placeholder = |visual: &mut VisualTestContext, locale: Locale| {
+            let hint = i18n::t_in(locale, Key::PanelTitleInput);
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .any(|node| node.placeholder() == Some(hint))
+            })
+        };
+        assert!(has_placeholder(visual, Locale::EnUs));
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        visual.run_until_parked();
+        assert!(has_placeholder(visual, Locale::FrFr));
+        assert!(!has_placeholder(visual, Locale::EnUs));
+        let _ = &panel;
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
     }
 
     #[gpui::test]

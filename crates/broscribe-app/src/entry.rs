@@ -97,6 +97,9 @@ impl Shell {
             }
             AppCommand::Settings => self.show_settings(None, cx),
             AppCommand::RecordingControls => self.show_panel(PanelReason::Command, cx),
+            AppCommand::RecordingControlsLayout(layout) => {
+                self.show_panel_in(PanelReason::Command, layout, cx)
+            }
             AppCommand::RecordingControlsFromStatus => self.show_panel(PanelReason::Explicit, cx),
             AppCommand::Setup => {
                 if let Err(error) = ui::show_setup_window(&self.state, &self.deps, cx) {
@@ -301,6 +304,10 @@ impl Shell {
     }
 
     fn show_panel(&mut self, reason: PanelReason, cx: &mut App) {
+        self.show_panel_in(reason, panel::PanelLayout::Keep, cx);
+    }
+
+    fn show_panel_in(&mut self, reason: PanelReason, layout: panel::PanelLayout, cx: &mut App) {
         if self.quit_prompt.get() {
             if reason != PanelReason::Automatic || self.panel_after_quit.is_none() {
                 self.panel_after_quit = Some(reason);
@@ -314,6 +321,7 @@ impl Shell {
             &mut self.panel,
             &self.overlay,
             reason,
+            layout,
             main,
             &self.daemon,
             &self.notifications,
