@@ -2705,7 +2705,7 @@
   "feedback.generation.models_none": "{provider} doesn't list its models. Choose Other… to type one.",
   "feedback.generation.models_unreadable": "The provider's model list was not understood.",
   "feedback.generation.next": "Queued · next to run",
-  "feedback.generation.no_result": "It finished without a new {name} result. Check the provider and try again.",
+  "feedback.generation.no_result": "No new result was generated. Check the provider and try again.",
   "feedback.generation.no_summary": "It finished without a new summary. Check the provider and try again.",
   "feedback.generation.nothing_saved": "It was stopped before it finished. Nothing was saved.",
   "feedback.generation.notify_retry": "Open the meeting to try again.",

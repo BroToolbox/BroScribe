@@ -22,6 +22,7 @@ use gpui::{
     Styled as _, Subscription, Window, div,
 };
 
+use crate::generation::TemplateName;
 use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text};
 use crate::state::{AppEvent, AppState, SummarySettingsSection};
@@ -34,7 +35,7 @@ use crate::views::settings::render::{settings_card, settings_card_row};
 use crate::views::settings::{args, muted, reload_config};
 use crate::views::setup::SetupCause;
 use crate::views::template_catalog::{
-    builtin_name_key, display_description_in, display_name_in, list_failure_in, list_templates,
+    display_description_in, display_name_in, list_failure_in, list_templates,
 };
 
 /// `{"name","description","body"[,"baseline"]}`: what `templates new | edit
@@ -167,29 +168,6 @@ pub enum Conflict {
     Changed(Template),
     /// It was deleted elsewhere.
     Deleted,
-}
-
-/// Keep the display name for a receipt even after the definition disappears.
-/// Never retain the instructions for that purpose.
-enum TemplateName {
-    Builtin(Key),
-    Literal(String),
-}
-
-impl From<&Template> for TemplateName {
-    fn from(template: &Template) -> Self {
-        builtin_name_key(template)
-            .map_or_else(|| Self::Literal(template.name.clone()), Self::Builtin)
-    }
-}
-
-impl TemplateName {
-    fn text_in(&self, locale: Locale) -> &str {
-        match self {
-            Self::Builtin(key) => i18n::t_in(locale, *key),
-            Self::Literal(name) => name,
-        }
-    }
 }
 
 enum Feedback {

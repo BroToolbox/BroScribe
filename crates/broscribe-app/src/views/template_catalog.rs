@@ -1,5 +1,6 @@
 //! Shared template definition reads for Meeting and Settings.
 
+use crate::generation::TemplateName;
 use crate::i18n::{self, Key, Locale};
 use crate::jobs::{core_user_text_in, failure_text};
 use broscribe_core::templates::{self, Template};
@@ -36,7 +37,17 @@ fn builtin_keys(template: &Template) -> Option<(Key, Key)> {
     })
 }
 
-pub(super) fn builtin_name_key(template: &Template) -> Option<Key> {
+impl From<&Template> for TemplateName {
+    fn from(template: &Template) -> Self {
+        let source = template.name.clone();
+        match builtin_name_key(template) {
+            Some(key) => Self::Builtin { key, source },
+            None => Self::Literal(source),
+        }
+    }
+}
+
+fn builtin_name_key(template: &Template) -> Option<Key> {
     builtin_keys(template).map(|(name, _)| name)
 }
 

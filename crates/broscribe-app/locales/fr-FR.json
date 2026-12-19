@@ -2651,7 +2651,7 @@
   "feedback.generation.models_none": "Le fournisseur {provider} ne propose aucune liste de modèles. Choisissez Autre… pour saisir un nom.",
   "feedback.generation.models_unreadable": "La liste des modèles du fournisseur est illisible.",
   "feedback.generation.next": "En attente · prochaine tâche",
-  "feedback.generation.no_result": "La tâche s’est terminée sans produire de nouveau résultat pour « {name} ». Vérifiez le fournisseur et réessayez.",
+  "feedback.generation.no_result": "Aucun nouveau résultat. Vérifiez le fournisseur et réessayez.",
   "feedback.generation.no_summary": "La tâche s’est terminée sans produire de nouveau résumé. Vérifiez le fournisseur et réessayez.",
   "feedback.generation.nothing_saved": "La tâche a été interrompue avant la fin. Rien n’a été enregistré.",
   "feedback.generation.notify_retry": "Ouvrez la réunion pour réessayer.",
