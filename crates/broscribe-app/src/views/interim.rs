@@ -47,12 +47,13 @@ impl LiveView {
         } else {
             Key::InterimLiveIdleBody
         };
+        // Leave room for all three recording controls to wrap at large text.
         let body = div()
-            .p(kit::SPACE_6)
+            .p(kit::SPACE_4)
             .flex()
             .flex_col()
             .items_start()
-            .gap(kit::SPACE_4)
+            .gap(kit::SPACE_2)
             .child(
                 heading("live-page-heading", i18n::t(Key::InterimLiveHeading, cx))
                     .text_role(TextRole::Title),

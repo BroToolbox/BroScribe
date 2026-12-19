@@ -1283,12 +1283,13 @@ impl Render for LiveRecordControls {
         let locale = i18n::locale(cx);
         let elapsed = self.clock.read(cx).display();
         let control = self.control.read(cx);
+        // Measure wrapped rows at the page width so the next action clears them.
         let mut layout = div()
+            .w_full()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(kit::SPACE_2)
-            .max_w_full();
+            .gap(kit::SPACE_2);
         if control.snapshot.connected
             && let Some((session, status)) = &control.snapshot.active
         {
