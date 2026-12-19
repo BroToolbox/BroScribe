@@ -93,11 +93,13 @@ impl ReviewView {
             Ok(preview) => preview.clone(),
             Err(error) => {
                 self.message_kind = StatusKind::Failed;
-                self.message = Some(failure_text(
-                    i18n::t(Key::ReviewShortPreviewError, cx),
-                    &review_cause_in(i18n::locale(cx), error),
-                    i18n::t(Key::ReviewReload, cx),
-                ));
+                self.message = Some(ReviewText::new(|locale| {
+                    failure_text(
+                        i18n::t_in(locale, Key::ReviewShortPreviewError),
+                        &review_cause_in(locale, error),
+                        i18n::t_in(locale, Key::ReviewReload),
+                    )
+                }));
                 cx.notify();
                 return;
             }
@@ -113,22 +115,25 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) {
         let approval = preview.confirmation();
-        let mut spec = short_confirmation(&approval.label, self.focus_handle.clone(), cx);
-        if changed {
-            spec.status = Some((
-                kit::confirm_line(
-                    "review-short-retention-changed",
-                    i18n::t(Key::ReviewShortChanged, cx),
-                ),
-                StatusKind::Attention,
-            ));
-        }
+        let focus = self.focus_handle.clone();
         let view = cx.weak_entity();
         kit::confirm_dialog(
             self.short_action_focus.clone(),
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                let mut spec = short_confirmation(&approval.label, focus.clone(), cx);
+                if changed {
+                    spec.status = Some((
+                        kit::confirm_line(
+                            "review-short-retention-changed",
+                            i18n::t(Key::ReviewShortChanged, cx),
+                        ),
+                        StatusKind::Attention,
+                    ));
+                }
+                Some(spec)
+            },
             |_, _| true,
             move |window, cx| {
                 view.update(cx, |this, cx| {
@@ -152,7 +157,7 @@ impl ReviewView {
         self.begin_identity_edit(cx);
         self.end_naming(cx);
         self.message_kind = StatusKind::Pending;
-        self.message = Some(i18n::t(Key::ReviewShortChecking, cx).into());
+        self.message = Some(Key::ReviewShortChecking.into());
         let state = self.state.read(cx);
         let library = state.library().clone();
         let data_dir = state.paths().data_dir.clone();
@@ -192,16 +197,12 @@ impl ReviewView {
                         cx.notify();
                     }
                     Ok(ShortDismissal::Applied(outcome, receipt)) => {
-                        view.identity.remember_short(receipt, cx);
+                        view.identity.remember_short(receipt);
                         view.finish_short_decision(true, &outcome, cx);
                     }
                     Err(error) => {
                         view.message_kind = StatusKind::Failed;
-                        view.message = Some(review_failure_in(
-                            i18n::locale(cx),
-                            Key::ReviewShortError,
-                            &error,
-                        ));
+                        view.message = Some(ReviewText::failure(Key::ReviewShortError, &error));
                         view.reload(cx);
                     }
                 }
@@ -217,65 +218,59 @@ impl ReviewView {
         outcome: &ops::ShortReviewOutcome,
         cx: &mut Context<Self>,
     ) {
-        let mut words = i18n::plural(
-            if dismiss {
-                PluralKey::ReviewDismissOccurrences
-            } else {
-                PluralKey::ReviewRestoreOccurrences
-            },
-            outcome.changed.len() as u64,
-            cx,
-        );
-        let mut reasons = BTreeMap::new();
-        for skip in &outcome.skipped {
-            let reason = match skip.reason {
-                "new_suggestion" => i18n::t(Key::ReviewNewSuggestion, cx),
-                "library_busy" => i18n::t(Key::ReviewBusy, cx),
-                "recording_hold_changed" => i18n::t(Key::ReviewHoldChanged, cx),
-                _ => i18n::t(Key::ReviewVoiceChanged, cx),
-            };
-            *reasons.entry(reason).or_insert(0u64) += 1;
-        }
-        for (reason, n) in reasons {
-            words.push(' ');
-            words.push_str(&i18n::fmt(
-                Key::ReviewShortSkipped,
-                &[
-                    ("count", &i18n::plural(PluralKey::ReviewOccurrences, n, cx)),
-                    ("reason", reason),
-                ],
-                cx,
-            ));
-        }
-        if outcome.skipped.iter().any(|skip| skip.retryable) {
-            words.push(' ');
-            words.push_str(i18n::t(Key::ReviewRetryBusy, cx));
-        }
-        if outcome.error.is_some() {
-            words.push(' ');
-            words.push_str(&i18n::fmt(
-                Key::ReviewShortUnverified,
-                &[(
-                    "count",
-                    &i18n::plural(
-                        PluralKey::ReviewOccurrences,
-                        outcome.incomplete.len() as u64,
-                        cx,
-                    ),
-                )],
-                cx,
-            ));
-        }
         self.message_kind = if outcome.error.is_some() || !outcome.skipped.is_empty() {
             StatusKind::Attention
         } else {
             StatusKind::Done
         };
-        self.message = Some(words);
+        self.message = Some(ReviewText::new(|locale| {
+            short_decision_in(locale, dismiss, outcome)
+        }));
         self.state
             .update(cx, |state, cx| state.refresh_review_count(cx));
         self.reload(cx);
     }
+}
+
+fn short_decision_in(locale: Locale, dismiss: bool, outcome: &ops::ShortReviewOutcome) -> String {
+    let action = if dismiss {
+        PluralKey::ReviewDismissOccurrences
+    } else {
+        PluralKey::ReviewRestoreOccurrences
+    };
+    let mut words = i18n::plural_in(locale, action, outcome.changed.len() as u64);
+    let mut reasons = BTreeMap::new();
+    for skip in &outcome.skipped {
+        let key = match skip.reason {
+            "new_suggestion" => Key::ReviewNewSuggestion,
+            "library_busy" => Key::ReviewBusy,
+            "recording_hold_changed" => Key::ReviewHoldChanged,
+            _ => Key::ReviewVoiceChanged,
+        };
+        *reasons.entry(i18n::t_in(locale, key)).or_insert(0u64) += 1;
+    }
+    let occurrences = |n| i18n::plural_in(locale, PluralKey::ReviewOccurrences, n);
+    for (reason, n) in reasons {
+        words.push(' ');
+        words.push_str(&i18n::fmt_in(
+            locale,
+            Key::ReviewShortSkipped,
+            &[("count", &occurrences(n)), ("reason", reason)],
+        ));
+    }
+    if outcome.skipped.iter().any(|skip| skip.retryable) {
+        words.push(' ');
+        words.push_str(i18n::t_in(locale, Key::ReviewRetryBusy));
+    }
+    if outcome.error.is_some() {
+        words.push(' ');
+        words.push_str(&i18n::fmt_in(
+            locale,
+            Key::ReviewShortUnverified,
+            &[("count", &occurrences(outcome.incomplete.len() as u64))],
+        ));
+    }
+    words
 }
 
 #[cfg(test)]
@@ -439,15 +434,52 @@ mod tests {
                         && node.focused() == Some(true))
             );
         });
+        // The revised preview must stay open and keep the same approved holds.
+        for (locale, scope, delay) in [
+            (Locale::PtBr, "53 vozes em 2 reuniões", "10 minutos"),
+            (Locale::FrFr, "53 voix dans 2 réunions", "10 minutes"),
+            (Locale::EnUs, "53 voices in 2 meetings", "10 minutes"),
+        ] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let label = |id| tree.read(tree.all(id)[0]).1;
+                assert!(label("review-short-confirm-title") == i18n::t(Key::ReviewShortTitle, cx));
+                assert!(label("review-short-confirm-action") == i18n::t(Key::ReviewDismissAll, cx));
+                assert!(
+                    label("review-short-retention-changed") == i18n::t(Key::ReviewShortChanged, cx)
+                );
+                assert!(label("review-short-confirm-count").contains(scope));
+                assert!(
+                    label("review-short-confirm-holds")
+                        == i18n::plural(PluralKey::ReviewHolds, 1, cx)
+                );
+                let grace = i18n::fmt_plural(PluralKey::ReviewGrace, 1, &[("delay", delay)], cx);
+                assert!(label("review-short-confirm-grace-0") == grace);
+                assert!(label("review-short-confirm-audio") == i18n::t(Key::ReviewShortCaveat, cx));
+            });
+        }
         assert_eq!(ops::review_dismissed_count(&lib).unwrap(), 0);
         click(&mut visual, "review-short-confirm-action", Role::Button);
         visual.run_until_parked();
         draw(&mut visual);
         assert_eq!(ops::review_dismissed_count(&lib).unwrap(), 53);
+        let check_result = |visual: &mut VisualTestContext, key| {
+            for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+                visual.update(|window, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    let message = tree.read(tree.all("review-message")[0]).1;
+                    assert!(message == i18n::plural(key, 53, cx));
+                });
+            }
+        };
+        check_result(&mut visual, PluralKey::ReviewDismissOccurrences);
         click(&mut visual, "review-identity-undo", Role::Button);
         visual.run_until_parked();
         draw(&mut visual);
         assert_eq!(ops::review_dismissed_count(&lib).unwrap(), 0);
+        check_result(&mut visual, PluralKey::ReviewRestoreOccurrences);
         visual.update(|_, cx| {
             let view = view.read(cx);
             assert_eq!(view.short_count(), 53);

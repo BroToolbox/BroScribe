@@ -84,8 +84,8 @@ impl ReviewView {
             .aria_value(i18n::fmt(
                 Key::ReviewProgressAt,
                 &[
-                    ("answered", &answered.to_string()),
-                    ("total", &total.to_string()),
+                    ("answered", &count_text(answered, cx)),
+                    ("total", &count_text(total, cx)),
                 ],
                 cx,
             ))
@@ -157,12 +157,24 @@ impl ReviewView {
             });
         });
         let theme = cx.theme();
-        let scope_title = self.focus.as_ref().and_then(|f| f.scope.clone()).map(|m| {
+        let scope_title = self.focus.as_ref().and_then(|f| f.scope.as_ref()).map(|m| {
             self.rows
                 .iter()
-                .find(|r| r.entry.item.meeting_id == m)
-                .and_then(|r| r.entry.item.meeting_title.clone())
-                .unwrap_or_else(|| i18n::t(Key::ReviewThisMeeting, cx).to_owned())
+                .find(|r| &r.entry.item.meeting_id == m)
+                .and_then(|r| r.entry.item.meeting_title.as_deref())
+                .or_else(|| {
+                    // Only the first occurrence of a group has its own queue row.
+                    self.identity
+                        .snapshot
+                        .groups
+                        .values()
+                        .flat_map(|group| &group.members)
+                        .find(|(member, _)| &member.meeting_id == m)
+                        .and_then(|(member, _)| member.meeting_title.as_deref())
+                })
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| i18n::t(Key::ReviewThisMeeting, cx))
+                .to_owned()
         });
         let rows: Vec<_> = self
             .scoped_rows()
@@ -175,7 +187,10 @@ impl ReviewView {
                 let (at, total) = progress.unwrap_or((1, 1));
                 i18n::fmt(
                     Key::ReviewFocusAt,
-                    &[("at", &at.to_string()), ("total", &total.to_string())],
+                    &[
+                        ("at", &count_text(at, cx)),
+                        ("total", &count_text(total, cx)),
+                    ],
                     cx,
                 )
             }
@@ -183,7 +198,10 @@ impl ReviewView {
                 let total = self.identity.snapshot.duplicates.len();
                 i18n::fmt(
                     Key::ReviewDuplicatesAt,
-                    &[("at", &(ix + 1).to_string()), ("total", &total.to_string())],
+                    &[
+                        ("at", &count_text(ix + 1, cx)),
+                        ("total", &count_text(total, cx)),
+                    ],
                     cx,
                 )
             }
@@ -491,7 +509,7 @@ impl ReviewView {
                     .role(Role::Group)
                     .aria_label(i18n::fmt(
                         Key::ReviewExcerpt,
-                        &[("idx", &(qi + 1).to_string())],
+                        &[("idx", &count_text(qi + 1, cx))],
                         cx,
                     ))
                     .flex_1()
@@ -1059,7 +1077,7 @@ impl ReviewView {
             0 => Some(i18n::t(Key::ReviewExclude, cx).into()),
             n if n < total => Some(i18n::fmt(
                 Key::ReviewPartialLink,
-                &[("n", &n.to_string()), ("total", &total.to_string())],
+                &[("n", &count_text(n, cx)), ("total", &count_text(total, cx))],
                 cx,
             )),
             _ => None,
@@ -1216,7 +1234,7 @@ impl ReviewView {
         if skipped > 0 {
             words.push(i18n::fmt(
                 Key::ReviewSkipped,
-                &[("skipped", &skipped.to_string())],
+                &[("skipped", &count_text(skipped, cx))],
                 cx,
             ));
         }
@@ -1230,7 +1248,11 @@ impl ReviewView {
         let again = (skipped > 0).then(|| {
             button(
                 "identify-finish-skipped",
-                i18n::fmt(Key::ReviewRevisit, &[("skipped", &skipped.to_string())], cx),
+                i18n::fmt(
+                    Key::ReviewRevisit,
+                    &[("skipped", &count_text(skipped, cx))],
+                    cx,
+                ),
                 true,
                 cx,
                 |this: &mut Self, _, cx| {

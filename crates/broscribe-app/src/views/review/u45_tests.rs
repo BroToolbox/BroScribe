@@ -1266,7 +1266,7 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
                     review_key: "synthetic-review".into(),
                 }],
             });
-            view.message = Some("A review update.".into());
+            view.message = Some(ReviewText::new(|_| "A review update.".into()));
             cx.notify();
         })
         .unwrap();
@@ -1802,11 +1802,14 @@ fn review_identity_buttons_undo_and_redo_an_accepted_name(cx: &mut TestAppContex
     assert_eq!(named(&lib, &s, 2), (Assignment::Confirmed, Some(s.jose)));
 }
 
-#[gpui::test]
-fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_removal(
+fn open_double_check_review(
     cx: &mut TestAppContext,
+) -> (
+    WindowHandle<ReviewView>,
+    Library,
+    fixtures::Synthetic,
+    tempfile::TempDir,
 ) {
-    use crate::ui::kit::dialog_gate::click;
     use broscribe_core::schema::{
         Centroid, Meeting, ProcessingStatus, Source, Speaker, Strength, Voiceprint, VoiceprintKind,
         VoiceprintSource, encode_vector, now,
@@ -1817,7 +1820,7 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
         .speaker_embedding;
     let m_outlier_1 = MeetingId::parse("m-000101").unwrap();
     let m_outlier_2 = MeetingId::parse("m-000102").unwrap();
-    let (window, _app, lib, s, _dir) = open_review_with(cx, |lib, s| {
+    let (window, _app, lib, s, dir) = open_review_with(cx, |lib, s| {
         let seed_confirmed = |id_str: &str, title: &str, person: &PersonId, voice: [f32; 2]| {
             let id = MeetingId::parse(id_str).unwrap();
             let mut m = Meeting::new(
@@ -1877,6 +1880,225 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
         })
         .unwrap();
     });
+    (window, lib, s, dir)
+}
+
+#[gpui::test]
+fn double_check_picker_relabels_the_target_without_losing_the_query(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+
+    let (window, _lib, s, _dir) = open_double_check_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+    click(
+        &mut visual,
+        &format!("identity-check-toggle/{}", s.ana),
+        Role::Button,
+    );
+    click(&mut visual, "identity-check/m-000101/S1/name", Role::Button);
+    let picker = window
+        .read_with(&visual, |view, _| {
+            view.check_naming.as_ref().unwrap().picker.clone()
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        picker.update(cx, |picker, cx| picker.set_query("Pereira", window, cx));
+    });
+    for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+        visual.update(|_, cx| i18n::apply_locale(locale, cx));
+        visual.run_until_parked();
+        let expected = visual.update(|_, cx| voice_in(sid(1), Some("Wrong sync one"), cx));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for id in ["identity-check-naming/m-000101/S1/voice", "person-picker"] {
+            assert!(
+                tree.nodes.iter().any(|node| {
+                    node.element_id.as_deref() == Some(id) && node.name == expected
+                })
+            );
+        }
+        picker.read_with(&visual, |picker, _| {
+            assert!(picker.query() == "Pereira");
+            assert!(picker.candidates().any(|p| p.id == s.jose));
+        });
+    }
+
+    // Both profiles have the same saved name. Keep the chosen person's
+    // identifier when the picker closes and the history changes language.
+    visual.update(|window, cx| {
+        picker.update(cx, |picker, cx| {
+            picker.set_query("Ana Silva", window, cx);
+            let ix = picker
+                .candidates()
+                .position(|p| p.id == s.ana_other)
+                .unwrap();
+            picker.pick(ix, cx);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
+    visual.run_until_parked();
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    let expected = profile_name_in(Locale::PtBr, &s.ana_other, "Ana Silva");
+    for id in ["review-message", "review-history-decision-0"] {
+        assert!(tree.read(tree.find(id)).1.contains(&expected), "{id}");
+    }
+}
+
+#[gpui::test]
+fn double_check_history_relabels_the_saved_name_and_undone_decision(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+
+    let (window, _lib, s, _dir) = open_double_check_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+    click(
+        &mut visual,
+        &format!("identity-check-toggle/{}", s.ana),
+        Role::Button,
+    );
+    click(
+        &mut visual,
+        "identity-check/m-000101/S1/change-closer",
+        Role::Button,
+    );
+    for (locale, undone) in [(Locale::PtBr, false), (Locale::FrFr, true)] {
+        if undone {
+            click(&mut visual, "review-identity-undo", Role::Button);
+        }
+        visual.update(|_, cx| i18n::apply_locale(locale, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let label = voice_in(sid(1), Some("Wrong sync one"), cx);
+            let outcome = i18n::fmt(
+                Key::ReviewNewName,
+                &[("label", &label), ("person", "José Pereira")],
+                cx,
+            );
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let expected = if undone {
+                i18n::fmt(Key::ReviewUndone, &[("outcome", &outcome)], cx)
+            } else {
+                assert!(tree.nodes.iter().any(|node| {
+                    node.element_id.as_deref() == Some("review-message") && node.name == outcome
+                }));
+                outcome
+            };
+            assert!(tree.nodes.iter().any(|node| {
+                node.element_id.as_deref() == Some("review-history-decision-0")
+                    && node.name == expected
+            }));
+        });
+    }
+}
+
+#[gpui::test]
+fn double_check_distinguishes_a_contact_named_like_the_translated_self(cx: &mut TestAppContext) {
+    let (window, _lib, s, _dir) = open_double_check_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.open_identity_check = Some(s.ana.clone());
+            let checks = view.identity_checks.as_mut().unwrap().as_mut().unwrap();
+            let group = checks
+                .groups
+                .iter_mut()
+                .find(|g| g.person_id == s.ana)
+                .unwrap();
+            group.person_name = "Moi".into();
+            checks.groups.push(ops::IdentityCheckGroup {
+                person_id: s.me.clone(),
+                person_name: "Me".into(),
+                meeting_count: 1,
+                alert_indices: vec![],
+                sample_outlier_indices: vec![],
+            });
+            let check = checks
+                .alerts
+                .iter_mut()
+                .find(|check| check.decision.meeting_id.as_str() == "m-000101")
+                .unwrap();
+            check.person_name = "Moi".into();
+            let closer = check.closer_person.as_mut().unwrap();
+            closer.person_id = s.me.clone();
+            closer.person_name = "Me".into();
+            cx.notify();
+        })
+        .unwrap();
+    for locale in [Locale::FrFr, Locale::EnUs] {
+        visual.update(|_, cx| i18n::apply_locale(locale, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for (person, name, parts) in [
+            (&s.ana, "Moi", &["not-person"][..]),
+            (
+                &s.me,
+                i18n::t_in(locale, Key::PeopleListMe),
+                &["change-closer", "closer"][..],
+            ),
+        ] {
+            let expected = if locale == Locale::FrFr {
+                profile_name_in(locale, person, name)
+            } else {
+                name.to_owned()
+            };
+            let check_label = |id: String| {
+                assert!(
+                    tree.nodes.iter().any(|node| {
+                        node.element_id.as_deref() == Some(id.as_str())
+                            && node.name.contains(&expected)
+                    }),
+                    "{id} ({})",
+                    locale.tag()
+                );
+            };
+            check_label(format!("identity-check-toggle/{person}"));
+            for part in parts {
+                check_label(format!("identity-check/m-000101/S1/{part}"));
+            }
+        }
+    }
+    crate::ui::kit::dialog_gate::click(
+        &mut visual,
+        "identity-check/m-000101/S1/change-closer",
+        Role::Button,
+    );
+    for locale in [Locale::FrFr, Locale::EnUs] {
+        visual.update(|_, cx| i18n::apply_locale(locale, cx));
+        visual.run_until_parked();
+        let person = if locale == Locale::FrFr {
+            profile_name_in(locale, &s.me, "Moi")
+        } else {
+            "Me".to_owned()
+        };
+        let label = voice_label_in(sid(1), Some("Wrong sync one"), locale);
+        let expected = i18n::fmt_in(
+            locale,
+            Key::ReviewNewName,
+            &[("label", &label), ("person", &person)],
+        );
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for id in ["review-message", "review-history-decision-0"] {
+            assert!(
+                tree.nodes.iter().any(|node| {
+                    node.element_id.as_deref() == Some(id) && node.name == expected
+                }),
+                "{id} ({})",
+                locale.tag()
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_removal(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::kit::dialog_gate::click;
+
+    let (window, lib, s, _dir) = open_double_check_review(cx);
+    let m_outlier_1 = MeetingId::parse("m-000101").unwrap();
+    let m_outlier_2 = MeetingId::parse("m-000102").unwrap();
 
     let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
     visual.simulate_resize(gpui::size(1280.0.into(), 1200.0.into()));

@@ -7,7 +7,6 @@ i18n.rs	4	a52974fae3cf42ef
 jobs.rs	220	92bd7885f939f4cf
 jobs/activity.rs	17	75e7d45588560c6a
 launch.rs	14	74ed257a236dd613
-learning.rs	3	7f778162cca6e9f9
 lib.rs	1	d0aa3eeb9c1a56ce
 menu.rs	10	936f71a04dfbeb88
 model_catalog.rs	40	17b2eebcc2f916a6
@@ -31,10 +30,5 @@ ui_state.rs	29	8bae9b68b761f588
 views/activity/actions.rs	7	80ff3fc51b28e3bd
 views/activity/model.rs	37	fb55775055df7a6c
 views/mod.rs	1	77c6c1e2a3ba9de7
-views/review/focus.rs	1	a821e348a85cf170
-views/review/focus/waveform.rs	1	0c3a70cf5d0a60c3
-views/review/identity_checks.rs	6	a09c3f55c81577bc
-views/review/live_conflicts.rs	1	cf8a3e52e41f6498
-views/review/mod.rs	1	bcb41218168814e9
 views/settings/mod.rs	38	f13192f15b4e952a
 views/setup/mod.rs	61	5627007c64389722

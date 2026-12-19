@@ -67,7 +67,7 @@ impl ReviewView {
                     apply(this, window, cx);
                 } else {
                     this.message_kind = StatusKind::Attention;
-                    this.message = Some(i18n::t(Key::ReviewChanged, cx).into());
+                    this.message = Some(Key::ReviewChanged.into());
                     cx.notify();
                 }
             },

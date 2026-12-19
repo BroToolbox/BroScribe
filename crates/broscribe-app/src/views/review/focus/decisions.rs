@@ -28,6 +28,33 @@ struct RestoreResult {
     retry_cause: Option<broscribe_core::Error>,
 }
 
+impl RestoreResult {
+    fn message_in(&self, locale: Locale, can_retry: bool) -> String {
+        let counted = |key, n: usize| {
+            let voices = i18n::plural_in(locale, PluralKey::ReviewVoices, n as u64);
+            i18n::fmt_in(locale, key, &[("count", &voices)])
+        };
+        let mut message = counted(Key::ReviewBatchRestored, self.restored);
+        if self.conflicts > 0 {
+            message.push(' ');
+            message.push_str(&counted(Key::ReviewBatchSkipped, self.conflicts));
+        }
+        if let Some(cause) = &self.retry_cause {
+            message.push(' ');
+            message.push_str(&failure_text(
+                &counted(Key::ReviewBatchFailed, self.retry.len()),
+                &review_cause_in(locale, cause),
+                "",
+            ));
+        }
+        if can_retry && !self.retry.is_empty() {
+            message.push(' ');
+            message.push_str(i18n::t_in(locale, Key::ReviewBatchRetry));
+        }
+        message
+    }
+}
+
 impl ReviewView {
     pub(in crate::views::review::focus) fn focus_group_decision(
         &mut self,
@@ -98,7 +125,7 @@ impl ReviewView {
         };
         if selected.is_empty() {
             self.message_kind = StatusKind::Info;
-            self.message = Some(i18n::t(Key::ReviewSelectMeeting, cx).into());
+            self.message = Some(Key::ReviewSelectMeeting.into());
             cx.notify();
             return;
         }
@@ -141,11 +168,11 @@ impl ReviewView {
                     Ok(outcome) => {
                         let count = outcome.changed.len();
                         let action = if reject {
-                            i18n::t(Key::ReviewRejectBatch, cx)
+                            Key::ReviewRejectBatch
                         } else {
-                            i18n::t(Key::ReviewDeferBatch, cx)
+                            Key::ReviewDeferBatch
                         };
-                        view.show_batch_result(action, count, &outcome.failed, cx);
+                        view.show_batch_result(action, count, &outcome.failed);
                         if !reject && count > 0 && view.route_generation == route {
                             view.focus_intend(&key, Outcome::CantTell);
                             view.offer_undo(key, meeting_title, fence, None, cx);
@@ -154,7 +181,7 @@ impl ReviewView {
                             }
                         }
                     }
-                    Err(error) => view.show_batch_error(Key::ReviewBatchError, &error, cx),
+                    Err(error) => view.show_batch_error(Key::ReviewBatchError, &error),
                 }
                 view.clear_focus_selection();
                 view.refresh_after_group(cx);
@@ -231,50 +258,22 @@ impl ReviewView {
                         } else {
                             StatusKind::Attention
                         };
-                        let voices = |n: usize| i18n::plural(PluralKey::ReviewVoices, n as u64, cx);
-                        let mut message = i18n::fmt(
-                            Key::ReviewBatchRestored,
-                            &[("count", &voices(batch.restored))],
-                            cx,
-                        );
-                        if batch.conflicts > 0 {
-                            message.push(' ');
-                            message.push_str(&i18n::fmt(
-                                Key::ReviewBatchSkipped,
-                                &[("count", &voices(batch.conflicts))],
-                                cx,
-                            ));
-                        }
-                        if let Some(cause) = batch.retry_cause {
-                            let heading = i18n::fmt(
-                                Key::ReviewBatchFailed,
-                                &[("count", &voices(batch.retry.len()))],
-                                cx,
-                            );
-                            message.push(' ');
-                            message.push_str(&failure_text(
-                                &heading,
-                                &review_cause_in(i18n::locale(cx), &cause),
-                                "",
-                            ));
-                        }
-                        if view
+                        let current = view
                             .undo
                             .as_ref()
-                            .is_some_and(|undo| undo.generation == generation)
-                        {
+                            .is_some_and(|undo| undo.generation == generation);
+                        view.message =
+                            Some(ReviewText::new(|locale| batch.message_in(locale, current)));
+                        if current {
                             view.reselect = batch.first_restored;
                             if batch.retry.is_empty() {
                                 view.undo = None;
                             } else if let Some(undo) = &mut view.undo {
                                 undo.group = Some(batch.retry);
-                                message.push(' ');
-                                message.push_str(i18n::t(Key::ReviewBatchRetry, cx));
                             }
                         }
-                        view.message = Some(message);
                     }
-                    Err(error) => view.show_batch_error(Key::ReviewBatchRestoreError, &error, cx),
+                    Err(error) => view.show_batch_error(Key::ReviewBatchRestoreError, &error),
                 }
                 view.refresh_after_group(cx);
             })
@@ -283,42 +282,35 @@ impl ReviewView {
         .detach();
     }
 
-    fn show_batch_result(
-        &mut self,
-        action: &str,
-        count: usize,
-        failures: &[broscribe_core::Error],
-        cx: &App,
-    ) {
-        let changed = i18n::plural(PluralKey::ReviewVoices, count as u64, cx);
+    fn show_batch_result(&mut self, action: Key, count: usize, failures: &[broscribe_core::Error]) {
         self.message_kind = if failures.is_empty() {
             StatusKind::Done
         } else {
             StatusKind::Attention
         };
-        self.message = Some(failures.first().map_or_else(
-            || format!("{action} {changed}."),
-            |first| {
-                i18n::fmt(
-                    Key::ReviewBatchPartial,
-                    &[
-                        ("action", action),
-                        ("changed", &changed),
-                        (
-                            "count",
-                            &i18n::plural(PluralKey::ReviewVoices, failures.len() as u64, cx),
-                        ),
-                        ("first", &review_cause_in(i18n::locale(cx), first)),
-                    ],
-                    cx,
-                )
-            },
-        ));
+        self.message = Some(ReviewText::new(|locale| {
+            let action = i18n::t_in(locale, action);
+            let changed = i18n::plural_in(locale, PluralKey::ReviewVoices, count as u64);
+            let Some(first) = failures.first() else {
+                return format!("{action} {changed}.");
+            };
+            let failed = i18n::plural_in(locale, PluralKey::ReviewVoices, failures.len() as u64);
+            i18n::fmt_in(
+                locale,
+                Key::ReviewBatchPartial,
+                &[
+                    ("action", action),
+                    ("changed", &changed),
+                    ("count", &failed),
+                    ("first", &review_cause_in(locale, first)),
+                ],
+            )
+        }));
     }
 
-    fn show_batch_error(&mut self, heading: Key, error: &broscribe_core::Error, cx: &App) {
+    fn show_batch_error(&mut self, heading: Key, error: &broscribe_core::Error) {
         self.message_kind = StatusKind::Failed;
-        self.message = Some(review_failure_in(i18n::locale(cx), heading, error));
+        self.message = Some(ReviewText::failure(heading, error));
     }
 
     fn refresh_after_group(&mut self, cx: &mut Context<Self>) {

@@ -98,7 +98,8 @@ impl ReviewView {
                                 cx,
                             ))
                         })
-                        .children(self.message.clone().map(|words| {
+                        .children(self.message.as_ref().map(|message| {
+                            let words = message.text_in(i18n::locale(cx)).to_owned();
                             kit::status_line("review-message", self.message_kind, words, cx)
                         }))
                         .when(restoring, |el| {
@@ -184,7 +185,7 @@ impl ReviewView {
                     "review-live-heading",
                     i18n::fmt(
                         Key::ReviewLiveHeading,
-                        &[("count", &self.live.len().to_string())],
+                        &[("count", &count_text(self.live.len(), cx))],
                         cx,
                     ),
                 ))
@@ -283,7 +284,7 @@ impl ReviewView {
         let heading = i18n::fmt(
             Key::ReviewWithoutHeading,
             &[
-                ("count", &self.without_transcript.len().to_string()),
+                ("count", &count_text(self.without_transcript.len(), cx)),
                 ("duration", &duration(total, false, cx)),
             ],
             cx,
@@ -533,7 +534,7 @@ impl ReviewView {
             i18n::t(Key::NavReview, cx),
             options.map(|(tab, key)| {
                 let name = i18n::t(key, cx);
-                let count = crate::ui::format::integer_in(i18n::locale(cx), self.tab_count(tab));
+                let count = count_text(self.tab_count(tab), cx);
                 let label = format!("{name} ({count})");
                 let content = div()
                     .flex()
