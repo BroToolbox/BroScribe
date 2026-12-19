@@ -2435,7 +2435,7 @@ mod tests {
         assert!(
             panel_notice
                 .body
-                .contains("Window › Afficher les contrôles d’enregistrement"),
+                .contains("Window › Ouvrir les contrôles d’enregistrement"),
             "{panel_notice:?}"
         );
     }

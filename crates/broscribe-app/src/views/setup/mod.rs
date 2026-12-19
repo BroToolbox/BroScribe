@@ -9222,7 +9222,7 @@ mod tests {
                 assert_eq!(*role, Role::Label);
                 assert_eq!(
                     help,
-                    "In order of use. They score speech models, appear first in language pickers, and pick the reading text in Your voice unless a meeting language is set. Kept in Settings › General."
+                    "List your languages in order of use. They appear first in language pickers and help BroScribe rate speech models. If no meeting language is set, the list also determines the passage in Your voice. Edit the list in Settings › General."
                 );
                 assert!(named.iter().all(|(id, ..)| id != "setup-message"));
             })

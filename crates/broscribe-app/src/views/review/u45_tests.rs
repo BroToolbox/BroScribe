@@ -2,6 +2,7 @@ use super::tests::{dismissed_at, named, open_review, open_review_with, with_audi
 use super::*;
 use crate::views::person_picker::fixtures::{self, sid};
 use broscribe_core::index::Index;
+use broscribe_core::live_identity::{LiveOutcome, LiveReviewItem};
 use broscribe_platform::PlayerState;
 use gpui::{TestAppContext, WindowHandle};
 
@@ -936,13 +937,28 @@ fn r14_review_naming_keeps_focus_when_the_wheel_moves_its_row_away(cx: &mut Test
     }
 }
 
+fn live_review_item(i: u32) -> LiveReviewItem {
+    LiveReviewItem {
+        turn_id: format!("synthetic-{i}"),
+        decision: u64::from(i) + 1,
+        outcome: LiveOutcome::Unmapped,
+        person_id: None,
+        track: "t0".into(),
+        from_s: 0.,
+        to_s: 1.,
+        mapped: false,
+        supported: Vec::new(),
+        lines: Vec::new(),
+        review_key: format!("synthetic-review-{i}"),
+    }
+}
+
 /// Fill the dismissed, short, live and coverage lists with `n` entries
 /// each, copies of the queue's first row, so each is a virtual list; select
 /// the sixth dismissed and the sixth short voice. Returns the labels Tab must
 /// reach: the selected rows' last stops and the first and last rows' stops
 /// of the lists whose every row holds one.
 fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
-    use broscribe_core::live_identity::{LiveOutcome, LiveReviewItem};
     let row = view.rows[0].clone();
     let item = &row.entry.item;
     let mut short = Vec::new();
@@ -981,19 +997,7 @@ fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
             title: Some(format!("Synthetic sync {i}")),
             started_at: item.started_at,
             recording_sha256: None,
-            items: vec![LiveReviewItem {
-                turn_id: format!("synthetic-{i}"),
-                decision: u64::from(i) + 1,
-                outcome: LiveOutcome::Unmapped,
-                person_id: None,
-                track: "t0".into(),
-                from_s: 0.,
-                to_s: 1.,
-                mapped: false,
-                supported: Vec::new(),
-                lines: Vec::new(),
-                review_key: format!("synthetic-review-{i}"),
-            }],
+            items: vec![live_review_item(i)],
         })
         .collect();
     view.without_transcript = (0..n)
@@ -1205,7 +1209,6 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
     cx: &mut TestAppContext,
 ) {
     use crate::ui::kit::dialog_gate::click;
-    use broscribe_core::live_identity::{LiveOutcome, LiveReviewItem};
 
     let (window, _app, _lib, s, _dir) = open_review(cx);
     let mut initial = None;
@@ -1252,19 +1255,7 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
                 title: Some("Synthetic sync".into()),
                 started_at: view.rows[0].entry.item.started_at,
                 recording_sha256: None,
-                items: vec![LiveReviewItem {
-                    turn_id: "synthetic-1".into(),
-                    decision: 1,
-                    outcome: LiveOutcome::Unmapped,
-                    person_id: None,
-                    track: "t0".into(),
-                    from_s: 0.,
-                    to_s: 1.,
-                    mapped: false,
-                    supported: Vec::new(),
-                    lines: Vec::new(),
-                    review_key: "synthetic-review".into(),
-                }],
+                items: (0..3).map(live_review_item).collect(),
             });
             view.message = Some(ReviewText::new(|_| "A review update.".into()));
             cx.notify();
@@ -1289,7 +1280,13 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
     assert!(closed.find("review-conflicts-heading") < closed.find("review-quality-heading"));
     assert_eq!(
         closed.read(closed.find("review-live-heading")),
-        ("Heading", "Names from recordings (1)")
+        ("Heading", "Meetings with names to review (1)")
+    );
+    assert!(
+        closed
+            .read(closed.find("review-live-caption-0"))
+            .1
+            .starts_with("3 names you gave while recording need review")
     );
     assert_eq!(
         closed.read(closed.find("review-quality-heading")),

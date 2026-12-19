@@ -12519,15 +12519,38 @@ mod tests {
             assert_eq!(tree.read(tree.find("meter-me")), ("Meter", me));
             assert_eq!(tree.read(tree.find("meter-others")), ("Meter", others));
         }
+        vcx.update(|window, cx| {
+            crate::ui::apply_reading_size(broscribe_core::config::ReadingSize::Largest, cx);
+            window.draw(cx).clear(cx);
+        });
         click(vcx, "track-problem-0", Role::Button);
-        let tree = vcx.update(a11y_tree::draw_and_read);
-        assert_eq!(
-            tree.read(tree.find("capture-access-0")),
+        for (locale, expected) in [
             (
-                "Alert",
-                "BroScribe Agent can't use the microphone, so Me is recording silence."
-            )
-        );
+                Locale::PtBr,
+                "O BroScribe Agent não pode usar o microfone, então a faixa “Eu” está gravando silêncio.",
+            ),
+            (
+                Locale::FrFr,
+                "BroScribe Agent ne peut pas utiliser le micro, donc la piste « Moi » enregistre du silence.",
+            ),
+            (
+                Locale::EnUs,
+                "BroScribe Agent can't use the microphone, so the “Me” track is recording silence.",
+            ),
+        ] {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            let tree = vcx.update(a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.read(tree.find("capture-access-0")),
+                ("Alert", expected)
+            );
+            let message = vcx.debug_bounds("capture-access-message").unwrap();
+            let width = vcx.update(|window, _| window.viewport_size().width);
+            assert!(
+                message.left() >= px(0.) && message.right() <= width,
+                "Track warning clipped ({locale:?})"
+            );
+        }
         click(vcx, "open-capture-privacy-0", Role::Button);
         events.append(&mut received.borrow_mut());
         assert_eq!(events, [crate::state::AppEvent::OpenMicrophonePrivacy]);

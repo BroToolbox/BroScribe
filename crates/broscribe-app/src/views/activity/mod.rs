@@ -837,7 +837,7 @@ mod tests {
             );
             assert_eq!(
                 render::format_announcement(save_key, i18n::Locale::FrFr),
-                "Enregistrement · Retro"
+                "Sauvegarde · Retro"
             );
 
             // Failed announcements re-translate BOTH semantic label and semantic detail live.
@@ -857,7 +857,7 @@ mod tests {
             );
             assert_eq!(
                 render::format_announcement(fail_key, i18n::Locale::FrFr),
-                "Impossible d’enregistrer l’enregistrement."
+                "Impossible de sauvegarder l’enregistrement."
             );
 
             let conflict_id = broscribe_core::queue::JobId::for_key(
