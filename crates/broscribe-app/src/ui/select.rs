@@ -695,7 +695,7 @@ impl RenderOnce for Picker {
     }
 }
 
-const AUTO_LANGUAGE_TAG: &str = "auto";
+pub(crate) const AUTO_LANGUAGE_TAG: &str = "auto";
 const AUTOMATIC_SEARCH_TERMS: [&str; 3] = [AUTO_LANGUAGE_TAG, "automatic", "detect automatically"];
 
 fn add_language_options(excluded: &[String], locale: crate::i18n::Locale) -> Vec<OptionItem> {

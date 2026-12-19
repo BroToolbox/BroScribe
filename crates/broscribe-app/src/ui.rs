@@ -334,7 +334,7 @@ pub struct MainWindow {
     activity: crate::views::activity::Surface,
     search: crate::views::search::Surface,
     today: crate::views::today::Surface,
-    live_page: Entity<crate::views::interim::LiveView>,
+    live_page: Entity<crate::views::live::LiveView>,
     import_page: Option<Entity<ImportSheet>>,
     dictation_page: Entity<crate::views::interim::DictationView>,
     settings: Option<Entity<crate::views::settings::SettingsView>>,
@@ -785,7 +785,7 @@ impl MainWindow {
             activity: crate::views::activity::Surface::new(&state, cx),
             search: crate::views::search::Surface::new(&state, window, cx),
             today: crate::views::today::Surface::new(&state, window, cx),
-            live_page: cx.new(|cx| crate::views::interim::LiveView::new(&recording_control, cx)),
+            live_page: cx.new(|cx| crate::views::live::LiveView::new(state.clone(), cx)),
             import_page: None,
             dictation_page: cx.new(crate::views::interim::DictationView::new),
             settings: None,
@@ -1431,6 +1431,9 @@ impl MainWindow {
         self.activity.sync(&route, window, cx);
         self.search.sync(&route, window, cx);
         self.today.sync(&route, window, cx);
+        self.live_page.update(cx, |live, cx| {
+            live.set_active(route == Route::Live, window, cx)
+        });
         // Temporary transcripts belong to one visit. History stores the
         // route, never the draft, result, or a reference to its directory.
         self.import_page = (route == Route::Import).then(|| {
@@ -12230,20 +12233,40 @@ mod tests {
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
         visual.simulate_resize(size(px(760.), px(560.)));
 
+        // Without the agent's starter and notifications the Live view says
+        // it can't record, and makes no recording panel.
         state.update(visual, |state, cx| state.navigate(Route::Live, cx));
         visual.run_until_parked();
-        kit::assert_tab_region(
-            visual,
-            "Live recording",
-            "live-page",
-            &[
-                "Start recording, unavailable. Can't reach BroScribe Agent.",
-                "Show recording controls",
-            ],
-        );
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("live-unavailable")),
+                ("Status", "Can’t reach BroScribe Agent")
+            );
+            assert!(main.read(cx).live_page.read(cx).panel().is_none());
+        });
+        let notifications = visual.update(|_, cx| {
+            crate::notify::NotificationHost::attach(
+                daemon.clone(),
+                Box::new(broscribe_platform::fakes::FakeNotifier::default()),
+                data_dir.clone(),
+                cx,
+            )
+        });
+        let agent = visual.update(|_, cx| {
+            cx.new(|cx| crate::launch::AgentStarter::new(state.clone(), daemon.clone(), cx))
+        });
+        state.update(visual, |state, _| {
+            state.attach_notifications(&notifications);
+            state.attach_agent_starter(&agent);
+        });
+        // The agent attaching while the page is shown makes the Live view.
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        kit::assert_tab_region(visual, "Live recording", "live-page", &["Start recording"]);
 
-        // Verify LiveView active body flips back to idle when the daemon
-        // disconnects even with cached `panel.recording`.
+        // An active recording shows the floating and compact actions; a lost
+        // agent says so in the visor.
         let active: broscribe_ipc::RecordingState = serde_json::from_value(serde_json::json!({
             "session_id": "synthetic-live",
             "status": "recording",
@@ -12260,10 +12283,10 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("live-page-body")).1,
-                "A recording is active. Open recording controls to watch the live transcript and levels."
-            );
+            assert_eq!(tree.read(tree.find("visor-state")).1, "Recording");
+            tree.find("live-floating-controls");
+            tree.find("live-compact");
+            tree.find("panel-stop");
         });
         // A tray notice and the in-window menu both take space above Live.
         let (host, tray_notice) = main.read_with(visual, |main, _| (main.host, main.tray_notice));
@@ -12279,7 +12302,7 @@ mod tests {
             for locale in crate::i18n::Locale::ALL {
                 visual.update(|_, cx| crate::i18n::apply_locale(locale, cx));
                 visual.run_until_parked();
-                let (show, notice, dismiss) = visual.update(|window, cx| {
+                let (stop, notice, dismiss) = visual.update(|window, cx| {
                     window.draw(cx).clear(cx);
                     let controls = gpui::base::test_support::snapshots(window);
                     let bounds = |id: &str| {
@@ -12293,18 +12316,11 @@ mod tests {
                             .unwrap_or_else(|| panic!("missing {id}"))
                             .bounds()
                     };
-                    let show = bounds("live-show-controls");
-                    for id in [
-                        "live-record-active",
-                        "live-record-pause",
-                        "live-record-stop",
-                    ] {
-                        assert!(
-                            bounds(id).bottom() <= show.top(),
-                            "{id} overlaps Show controls ({locale:?})"
-                        );
-                    }
-                    (show, bounds(kind.id()), bounds("dismiss-tray-notice"))
+                    (
+                        bounds("panel-stop"),
+                        bounds(kind.id()),
+                        bounds("dismiss-tray-notice"),
+                    )
                 });
                 let banners = visual.debug_bounds("app-banners").unwrap();
                 assert!(
@@ -12314,8 +12330,8 @@ mod tests {
                 );
                 let page = visual.debug_bounds("live-page").unwrap();
                 assert!(
-                    show.bottom() + kit::RING_OUTSET <= page.bottom(),
-                    "Show controls clipped ({platform:?}, {locale:?})"
+                    stop.top() >= page.top() && stop.right() <= page.right(),
+                    "Stop and save clipped ({platform:?}, {locale:?})"
                 );
             }
         }
@@ -12331,10 +12347,8 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("live-page-body")).1,
-                "Start a recording here or open recording controls to see live status."
-            );
+            // The cached recording stays shown as its last known state.
+            assert_eq!(tree.read(tree.find("visor-state")).1, "Not connected");
         });
 
         state.update(visual, |state, cx| state.navigate(Route::Import, cx));

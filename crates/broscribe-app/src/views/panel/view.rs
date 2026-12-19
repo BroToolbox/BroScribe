@@ -1,6 +1,7 @@
 //! Recording panel state, focus and actions. The render module consumes these
 //! without owning the agent requests or their fences.
 
+pub(super) mod live;
 mod render;
 pub(super) use render::{CompactLiveMeters, TranscriptView};
 
@@ -313,7 +314,9 @@ impl RecordingPanel {
                 }
             }),
             cx.observe_window_visibility(window, |this, visibility, _, cx| {
-                let visible = visibility.is_visible();
+                // The Live view counts as shown only while it is the route.
+                let visible =
+                    visibility.is_visible() && this.live.as_ref().is_none_or(|live| live.presented);
                 if this.visible != visible {
                     this.visible = visible;
                     this.sync_ticker(cx);
@@ -432,6 +435,7 @@ impl RecordingPanel {
             overlay_warning: false,
             overlay_note: false,
             menu_refusal: None,
+            live: None,
             ticker: None,
             #[cfg(test)]
             renders: 0,
@@ -577,6 +581,13 @@ impl RecordingPanel {
         self.compact && !self.temporarily_expanded
     }
 
+    /// The Live view's Compact button: the panel shows its compact layout.
+    pub(super) fn enter_compact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.compact_layout() {
+            self.change_compact_mode(window, cx);
+        }
+    }
+
     fn change_compact_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_dock_attendance(window, cx);
         self.compact = !self.compact_layout();
@@ -685,6 +696,10 @@ impl RecordingPanel {
     /// and recovery stay with the agent and the app; the menu or a
     /// notification opens the panel again.
     fn close_if_capture_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The Live view lives in the main window, which it never closes.
+        if self.live.is_some() {
+            return;
+        }
         let Some(ended) = &self.capture_ended else {
             return;
         };
@@ -1301,6 +1316,18 @@ impl RecordingPanel {
     // ---- recording controls ----
 
     pub(super) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_recording_with(Default::default(), window, cx, |_, _, _, _| {});
+    }
+
+    /// Starts a recording with these parameters; `started` runs with the new
+    /// session's ID once the agent accepted it.
+    pub(super) fn start_recording_with(
+        &mut self,
+        params: broscribe_ipc::RecordStartParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        started: impl FnOnce(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let daemon = self.daemon.read(cx);
         if !daemon.connected
             || daemon.panel.active_session().is_some()
@@ -1312,10 +1339,15 @@ impl RecordingPanel {
         self.start_refusal = None;
         self.submit(
             ControlKey::new(Control::Start, None),
-            Call::RecordStart(Default::default()),
+            Call::RecordStart(params),
             window,
             cx,
-            |_, _, _, _, _| ControlStatus::done(Key::PanelStarted),
+            move |this, value, _, window, cx| {
+                if let Some(session) = value.get("session_id").and_then(Value::as_str) {
+                    started(this, session, window, cx);
+                }
+                ControlStatus::done(Key::PanelStarted)
+            },
         );
     }
 

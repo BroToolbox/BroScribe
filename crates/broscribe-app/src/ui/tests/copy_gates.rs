@@ -1967,7 +1967,12 @@ impl<'a> HardcodedUiVisitor<'a> {
                     | "ask"
             ),
             "views/setup/render/models.rs" => value == "asr",
-            "views/panel/view.rs" => matches!(value, "auto" | "stale_" | "not_found" | "at_s"),
+            "views/panel/view.rs" => {
+                matches!(
+                    value,
+                    "auto" | "stale_" | "not_found" | "at_s" | "session_id"
+                )
+            }
             "views/panel/view/render.rs" => matches!(value, "visor-retry" | "attention" | "row"),
             "views/panel/dock_view.rs" => value == "Enter", // aria-keyshortcuts
 

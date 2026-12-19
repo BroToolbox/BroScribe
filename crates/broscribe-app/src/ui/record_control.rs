@@ -1256,168 +1256,6 @@ impl Render for SidebarRecordSlot {
     }
 }
 
-/// Session-bound capture controls for the interim (and P8) `Route::Live` page.
-pub struct LiveRecordControls {
-    control: Entity<RecordControl>,
-    clock: Entity<CaptureClock>,
-    _control: Subscription,
-    _clock: Subscription,
-}
-
-impl LiveRecordControls {
-    pub fn new(control: &Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
-        let clock = control.read(cx).clock.clone();
-        let control_watch = cx.observe(control, |_, _, cx| cx.notify());
-        let clock_watch = cx.observe(&clock, |_, _, cx| cx.notify());
-        Self {
-            control: control.clone(),
-            clock,
-            _control: control_watch,
-            _clock: clock_watch,
-        }
-    }
-}
-
-impl Render for LiveRecordControls {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let locale = i18n::locale(cx);
-        let elapsed = self.clock.read(cx).display();
-        let control = self.control.read(cx);
-        // Measure wrapped rows at the page width so the next action clears them.
-        let mut layout = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(kit::SPACE_2);
-        if control.snapshot.connected
-            && let Some((session, status)) = &control.snapshot.active
-        {
-            let paused = *status == RecordingStatus::Paused;
-            let status_label = i18n::t_in(
-                locale,
-                if paused {
-                    Key::RecordStatusPaused
-                } else {
-                    Key::RecordStatusRecording
-                },
-            );
-            let a11y_label = i18n::fmt_in(
-                locale,
-                Key::RecordToolbarActiveA11y,
-                &[("status", status_label), ("elapsed", &elapsed)],
-            );
-            layout = layout.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "live-controls-{session}-{paused}"
-                    )))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .max_w_full()
-                    .child(open_controls(
-                        Button::new("live-record-active")
-                            .ghost()
-                            .accessibility_label(a11y_label)
-                            .child(active_mark(paused, cx))
-                            .child(text_line("live-record-state", Role::Label, status_label))
-                            .child(format!("· {elapsed}")),
-                    ))
-                    .child(wire_capture_pause_resume_button(
-                        &self.control,
-                        if paused {
-                            Button::new("live-record-resume")
-                                .debug_selector(|| "live-record-resume".into())
-                        } else {
-                            Button::new("live-record-pause")
-                                .debug_selector(|| "live-record-pause".into())
-                        },
-                        session.clone(),
-                        paused,
-                        control.pending,
-                        false,
-                        locale,
-                    ))
-                    .child(wire_capture_stop_button(
-                        &self.control,
-                        Button::new("live-record-stop")
-                            .debug_selector(|| "live-record-stop".into()),
-                        session.clone(),
-                        control.pending,
-                        false,
-                        locale,
-                    )),
-            );
-        } else {
-            let reason = control.start_disabled_reason(cx);
-            let starting = control.pending || control.snapshot.start_pending;
-            let held = reason.is_some() || starting;
-            let words = i18n::t_in(
-                locale,
-                if starting {
-                    Key::RecordButtonStarting
-                } else {
-                    Key::RecordButtonStart
-                },
-            );
-            let leading = if starting {
-                kit::glyph(assets::STATUS_PENDING, cx.theme().muted_foreground).into_any_element()
-            } else {
-                kit::record_dot(false, held, cx).into_any_element()
-            };
-            let entity = self.control.clone();
-            let start = kit::disable_action(
-                Button::new("live-record-start")
-                    .outline()
-                    .accessibility_label(words)
-                    .child(leading)
-                    .child(words)
-                    .tooltip_with_action(
-                        i18n::t_in(locale, Key::RecordButtonStart),
-                        &BeginRecording,
-                        None,
-                    )
-                    .when_some(reason, |button, reason| {
-                        button
-                            .accessibility_label(i18n::fmt_in(
-                                locale,
-                                Key::RecordButtonUnavailableA11y,
-                                &[("label", words), ("reason", &reason)],
-                            ))
-                            .tooltip(reason)
-                    })
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |control, cx| {
-                            control.request(Call::RecordStart(Default::default()), None, cx);
-                        });
-                    }),
-                held,
-                cx,
-            );
-            layout = layout.child(start);
-        }
-        if let Some(saving) = control.saving_display(locale) {
-            layout = layout.child(open_controls(
-                Button::new("live-record-saving")
-                    .ghost()
-                    .accessibility_label(i18n::fmt_in(
-                        locale,
-                        Key::RecordShowControlsSuffix,
-                        &[("status", &saving.visible)],
-                    ))
-                    .child(tabular(text_line(
-                        "live-record-saving-status",
-                        Role::Label,
-                        saving.visible,
-                    ))),
-            ));
-        }
-        layout
-    }
-}
-
 /// Compact session-bound capture controls shown inside `identify_toolbar`
 /// whenever capture is active or a recording is saving.
 pub struct IdentifyRecordControls {
@@ -2531,14 +2369,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn live_and_identify_record_controls_enforce_session_fencing_and_rail_mode(
-        cx: &mut TestAppContext,
-    ) {
+    fn identify_record_controls_enforce_session_fencing_and_rail_mode(cx: &mut TestAppContext) {
         struct Surfaces {
             control: Entity<RecordControl>,
             announcements: Entity<RecordAnnouncements>,
             slot: Entity<SidebarRecordSlot>,
-            live: Entity<LiveRecordControls>,
             identify: Entity<IdentifyRecordControls>,
         }
         impl Render for Surfaces {
@@ -2550,7 +2385,6 @@ mod tests {
                     .gap_2()
                     .child(self.announcements.clone())
                     .child(div().w(px(220.)).child(self.slot.clone()))
-                    .child(self.live.clone())
                     .child(self.identify.clone())
             }
         }
@@ -2580,7 +2414,6 @@ mod tests {
             Surfaces {
                 announcements: cx.new(|cx| RecordAnnouncements::new(control.clone(), cx)),
                 slot: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
-                live: cx.new(|cx| LiveRecordControls::new(&control, cx)),
                 identify: cx.new(|cx| IdentifyRecordControls::new(&control, cx)),
                 control,
             }
@@ -2593,16 +2426,12 @@ mod tests {
             daemon.connected = true;
             cx.notify();
         });
-        // Idle state: IdentifyRecordControls is empty; Live & Sidebar show Start/Record.
+        // Idle state: IdentifyRecordControls is empty; the sidebar shows Start.
         VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("identify-record-active").is_empty());
             assert!(tree.all("identify-record-pause").is_empty());
             assert!(tree.all("identify-record-stop").is_empty());
-            assert_eq!(
-                tree.nodes[tree.find("live-record-start")].name,
-                "Start recording"
-            );
             assert_eq!(
                 tree.nodes[tree.find("sidebar-record-start")].name,
                 "Start recording"
@@ -2618,13 +2447,9 @@ mod tests {
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(tree.nodes[tree.find("live-record-pause")].name, "Pause");
-            // Live and Identify controls mirror state as non-live Labels so
+            assert_eq!(tree.nodes[tree.find("identify-record-pause")].name, "Pause");
+            // Identify controls mirror state as non-live Labels so
             // RecordAnnouncements stays the sole live Status owner across routes.
-            assert_eq!(
-                tree.read(tree.find("live-record-state")),
-                ("Label", "Recording")
-            );
             assert_eq!(
                 tree.read(tree.find("sidebar-record-state")),
                 ("Status", "Recording")
@@ -2639,24 +2464,36 @@ mod tests {
             );
         });
         assert!(control.read_with(&visual, |c, _| c.in_capture()));
-        let live_pause = visual.debug_bounds("live-record-pause").unwrap().center();
+        let stale_pause = visual
+            .debug_bounds("identify-record-pause")
+            .unwrap()
+            .center();
 
         daemon.update(cx, |daemon, _| {
             daemon.panel.recording = Some(recording("synthetic-b", "recording"));
         });
         // Click stale session-a Pause before window redraw: must no-op (K29/K30).
-        visual.simulate_mouse_down(live_pause, gpui::MouseButton::Left, gpui::Modifiers::none());
-        visual.simulate_mouse_up(live_pause, gpui::MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_down(
+            stale_pause,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            stale_pause,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
         visual.run_until_parked();
         assert!(transport.0.lock().unwrap().is_empty());
 
-        // Held mouse-down on live-record-stop and identify-record-stop across
+        // Held mouse-down on identify-record-stop across
         // a notified session replacement and pause transition must not fire on mouse-up.
         daemon.update(cx, |_, cx| cx.notify());
         visual.update(|window, cx| {
             crate::ui::a11y_tree::draw_and_read(window, cx);
         });
-        for stop_id in ["live-record-stop", "identify-record-stop"] {
+        {
+            let stop_id = "identify-record-stop";
             let center = visual.debug_bounds(stop_id).unwrap().center();
             visual.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::none());
             daemon.update(&mut visual, |daemon, cx| {
@@ -2705,7 +2542,7 @@ mod tests {
             );
         }
 
-        // Fresh click on Identify Stop sends for the current session ("synthetic-d").
+        // Fresh click on Identify Stop sends for the current session ("synthetic-c").
         let identify_stop = visual
             .debug_bounds("identify-record-stop")
             .unwrap()
@@ -2723,9 +2560,14 @@ mod tests {
         visual.run_until_parked();
         assert!(matches!(
             &transport.0.lock().unwrap()[..],
-            [Call::RecordStop { session_id }] if session_id == "synthetic-d"
+            [Call::RecordStop { session_id }] if session_id == "synthetic-c"
         ));
 
+        // The held-Stop checks left the recording paused; resume it.
+        daemon.update(&mut visual, |daemon, cx| {
+            daemon.panel.recording.as_mut().unwrap().status = RecordingStatus::Recording;
+            cx.notify();
+        });
         // Verify SidebarRecordSlot renders live state across Full, Rail and CompactToolbar modes.
         control.update(cx, |control, cx| {
             control.set_slot_style(SidebarSlotStyle::Rail, cx);

@@ -2297,6 +2297,9 @@ pub struct RecordingPanel {
     /// That this platform has no persistent overlay (informational).
     overlay_note: bool,
     menu_refusal: Option<crate::i18n::Key>,
+    /// Set when this panel is the main window's Live view (D13) rather than
+    /// the recording controls window: it never closes or resizes a window.
+    live: Option<view::live::LiveSurface>,
     _subscriptions: Vec<Subscription>,
     /// The once-a-second redraw, only while something shown counts (the
     /// recording clock, an automatic-stop or retry countdown) and the
@@ -2921,14 +2924,71 @@ fn open_panel(
     }
 }
 
-/// Shows the recording panel, creating it when needed. Where the platform
+/// Presents the recording panel, creating it when needed. Where the platform
 /// has a nonactivating panel, nothing here activates BroScribe. When the
 /// overlay fails, it fails closed: the still-hidden popup is closed unseen,
 /// an ordinary window takes its place (focused only when the user asked),
 /// and the panel and a durable notice say why. Closing the panel never stops
 /// capture.
+/// The Live view asked for the compact panel: the next time the recording
+/// panel is shown it switches to its compact layout.
+#[derive(Default)]
+struct CompactRequested(bool);
+
+impl gpui::Global for CompactRequested {}
+
+/// Asks the next [`show`] to present the recording panel compact (the Live
+/// view's Compact button). Showing it is a separate command.
+pub(crate) fn request_compact(cx: &mut App) {
+    cx.set_global(CompactRequested(true));
+}
+
+/// Shows the recording panel, creating it when needed, then applies a
+/// compact request from the Live view.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
+    window: &mut Option<PanelWindow>,
+    overlay: &Rc<dyn RecordingOverlay>,
+    reason: PanelReason,
+    main: Option<Bounds<gpui::Pixels>>,
+    daemon: &Entity<DaemonClient>,
+    notifications: &Entity<NotificationHost>,
+    state: &Entity<AppState>,
+    agent: &Entity<AgentStarter>,
+    cx: &mut App,
+) {
+    present(
+        window,
+        overlay,
+        reason,
+        main,
+        daemon,
+        notifications,
+        state,
+        agent,
+        cx,
+    );
+    let compact = cx
+        .try_global::<CompactRequested>()
+        .is_some_and(|requested| requested.0);
+    if !compact {
+        return;
+    }
+    cx.set_global(CompactRequested(false));
+    if let Some(open) = window.as_ref() {
+        let panel = open.panel.clone();
+        open.handle
+            .update(cx, |_, window, cx| {
+                panel
+                    .update(cx, |panel, cx| panel.enter_compact(window, cx))
+                    .ok();
+            })
+            .ok();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present(
     window: &mut Option<PanelWindow>,
     overlay: &Rc<dyn RecordingOverlay>,
     reason: PanelReason,
@@ -3119,6 +3179,8 @@ mod tests {
 
     use crate::daemon::{EventStream, Transport};
     use crate::views::person_picker::fixtures::{self, Synthetic};
+
+    mod live_view;
 
     #[test]
     fn meters_throttle_to_ten_hz_and_ignore_unchanged_values() {
