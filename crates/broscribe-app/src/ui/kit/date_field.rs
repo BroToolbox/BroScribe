@@ -449,30 +449,21 @@ impl DateField {
         self.popover.dismiss(window, cx);
     }
 
-    /// What the button shows: the value, or the placeholder while empty.
-    fn label(&self, cx: &App) -> SharedString {
-        self.shown(cx).unwrap_or_else(|| self.placeholder.clone())
-    }
-
-    /// [`Self::label`], for a test of what the button shows.
-    #[cfg(test)]
+    /// Keep a range compact on the button. The spoken value names both months.
     pub(crate) fn shown_label(&self, cx: &App) -> SharedString {
-        self.label(cx)
-    }
-
-    /// The value as shown, or `None` while the field is empty.
-    fn shown(&self, cx: &App) -> Option<SharedString> {
-        let date = self.date(cx);
-        if !date.is_complete() {
-            return None;
+        let locale = i18n::locale(cx);
+        match self.applied {
+            Date::Single(Some(_)) if self.time.is_some() => self
+                .date_time_value(cx)
+                .map(|value| crate::ui::format::calendar_date_time_in(locale, value).into()),
+            Date::Single(Some(day)) => Some(month_day_year(locale, day).into()),
+            Date::Range(..) => match locale {
+                i18n::Locale::EnUs => self.applied.format("%m/%d/%Y"),
+                i18n::Locale::PtBr | i18n::Locale::FrFr => self.applied.format("%d/%m/%Y"),
+            },
+            Date::Single(None) => None,
         }
-        match (&self.time, date.start()) {
-            (Some(_), Some(_)) => self.date_time_value(cx).map(|value| {
-                crate::ui::format::calendar_date_time_in(i18n::locale(cx), value).into()
-            }),
-            (None, Some(day)) if !self.range => Some(month_day_year(i18n::locale(cx), day).into()),
-            _ => date.format("%Y/%m/%d"),
-        }
+        .unwrap_or_else(|| self.placeholder.clone())
     }
 }
 
@@ -820,17 +811,16 @@ impl Focusable for DateField {
 
 impl Render for DateField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.shown(cx);
+        let locale = i18n::locale(cx);
         let empty = if self.speak_placeholder {
             self.placeholder.as_ref()
         } else {
             t(Key::CalendarEmpty, cx)
         };
-        let spoken_day = match self.applied {
+        let value = match self.applied {
             Date::Single(Some(day)) => {
-                let locale = i18n::locale(cx);
                 let date = calendar_day_in(locale, day);
-                Some(if let Some(time) = &self.time {
+                if let Some(time) = &self.time {
                     let clock = crate::ui::format::time_in(locale, &time.read(cx).time());
                     i18n::fmt_in(
                         locale,
@@ -839,14 +829,21 @@ impl Render for DateField {
                     )
                 } else {
                     date
-                })
+                }
             }
-            _ => None,
+            Date::Range(Some(start), Some(end)) => i18n::fmt(
+                Key::CalendarRange,
+                &[
+                    ("start", &calendar_day_in(locale, start)),
+                    ("end", &calendar_day_in(locale, end)),
+                ],
+                cx,
+            ),
+            _ => empty.to_owned(),
         };
-        let value = spoken_day.as_deref().or(shown.as_deref()).unwrap_or(empty);
         let spoken = format!("{}, {value}", self.name);
         let trigger = Button::new(SharedString::from(format!("{}-button", self.id)))
-            .label(self.label(cx))
+            .label(self.shown_label(cx))
             .accessibility_label(spoken)
             .icon(gpui::component::IconName::Calendar)
             .outline()
@@ -855,7 +852,7 @@ impl Render for DateField {
         let today = Local::now().date_naive();
         let presets = self.presets.as_ref().map(|presets| presets(today));
         // A value in effect, or one end of a range chosen.
-        let can_clear = shown.is_some() || self.calendar.read(cx).date().is_some();
+        let can_clear = self.applied.is_complete() || self.calendar.read(cx).date().is_some();
         let open = self.popover.is_open(cx);
         let calendar = open.then(|| self.render_calendar(cx));
         let time = self
@@ -1172,6 +1169,47 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn range_button_relabels_both_dates_without_changing_the_filter(cx: &mut gpui::TestAppContext) {
+        use crate::i18n::{self, Locale};
+
+        let (probe, visual) = range(cx);
+        let field = probe.read_with(visual, |probe, _| probe.field.clone());
+        let dates = Date::Range(
+            NaiveDate::from_ymd_opt(2025, 9, 23),
+            NaiveDate::from_ymd_opt(2026, 12, 31),
+        );
+        visual.update(|window, cx| field.update(cx, |field, cx| field.set_date(dates, window, cx)));
+        for (locale, shown, spoken) in [
+            (
+                Locale::EnUs,
+                "09/23/2025 - 12/31/2026",
+                "from Tuesday, September 23, 2025 to Thursday, December 31, 2026",
+            ),
+            (
+                Locale::PtBr,
+                "23/09/2025 - 31/12/2026",
+                "de terça-feira, 23 de setembro de 2025 a quinta-feira, 31 de dezembro de 2026",
+            ),
+            (
+                Locale::FrFr,
+                "23/09/2025 - 31/12/2026",
+                "du mardi 23 septembre 2025 au jeudi 31 décembre 2026",
+            ),
+        ] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(field.read(cx).date(cx), dates);
+                assert_eq!(field.read(cx).shown_label(cx).as_ref(), shown);
+                assert_eq!(
+                    tree.nodes[tree.find("probe-dates-button")].name,
+                    format!("Meeting date range, {spoken}")
+                );
+            });
+        }
+    }
+
     /// Round 15, council (R15C-2): with a range in effect, choosing one end
     /// of another and leaving made the button read "not set" while the
     /// first range still filtered. The button, the field's value and the
@@ -1197,7 +1235,7 @@ mod tests {
         assert_eq!(value(visual), week);
         let applied = button(visual);
         assert!(
-            applied.contains(&(today - Days::new(6)).format("%Y/%m/%d").to_string()),
+            applied.contains(&day_name(today - Days::new(6))),
             "{applied}"
         );
         // Another range's first end, then away.
