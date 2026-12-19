@@ -195,11 +195,11 @@ impl TodayView {
 
         let update = match &self.update {
             UpdateMenu::Available(version) => Some((
-                i18n::fmt_menu(
+                i18n::fmt_menu_in(
+                    locale,
                     MenuKey::NotifyUpdateAvailableTitle,
                     false,
                     &[("version", version)],
-                    cx,
                 ),
                 t(Key::TodayNeedsReviewUpdate),
             )),

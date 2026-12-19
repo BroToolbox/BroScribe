@@ -413,6 +413,10 @@ pub trait Notifier: Send + Sync {
     /// notifications left by an earlier process keep their actions.
     fn set_notification_labels(&self, _labels: NotificationLabels) {}
 
+    /// Change the wording on the UI loop only while a post is waiting for
+    /// authorization. Never resubmit or change a notice already sent to the OS.
+    fn update_pending_text(&self, _id: &str, _title: String, _body: String) {}
+
     /// Reads notification access without showing an OS prompt.
     fn authorization(&self) -> NotificationAuthorization {
         NotificationAuthorization::Unsupported

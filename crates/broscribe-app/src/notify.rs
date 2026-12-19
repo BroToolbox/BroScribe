@@ -245,6 +245,7 @@ enum AppNotice {
     MainClosed(Key),
     ControlsClosed { mac: bool, reopen: Key },
     Generation(Box<crate::generation::GenerationNotice>),
+    Update { id: String, version: String },
 }
 
 impl AppNotice {
@@ -253,22 +254,22 @@ impl AppNotice {
         let (id, title, body) = match self {
             Self::CaptionTip => (
                 CAPTION_TIP,
-                words::heading(locale, MenuKey::NotifyCaptionTitle),
+                words::heading(locale, MenuKey::NotifyCaptionTitle).to_owned(),
                 t(Key::NotifyCaptionBody).to_owned(),
             ),
             Self::Overlay => (
                 crate::views::panel::OVERLAY_NOTICE_ID,
-                words::heading(locale, MenuKey::NotifyOverlayTitle),
+                words::heading(locale, MenuKey::NotifyOverlayTitle).to_owned(),
                 t(Key::NotifyOverlayBody).to_owned(),
             ),
             Self::MenuRefusal { id, reason } => (
                 id.as_str(),
-                words::heading(locale, MenuKey::NotifyMenuRefusalTitle),
+                words::heading(locale, MenuKey::NotifyMenuRefusalTitle).to_owned(),
                 t(*reason).to_owned(),
             ),
             Self::MainClosed(body) => (
                 MAIN_WINDOW_CLOSED,
-                t(Key::NotifyMainWindowClosedTitle),
+                t(Key::NotifyMainWindowClosedTitle).to_owned(),
                 t(*body).to_owned(),
             ),
             Self::ControlsClosed { mac, reopen } => {
@@ -280,7 +281,8 @@ impl AppNotice {
                 };
                 (
                     PANEL_CLOSED_WHILE_RECORDING,
-                    i18n::t_menu_in(locale, MenuKey::NotifyRecordingControlsClosedTitle, *mac),
+                    i18n::t_menu_in(locale, MenuKey::NotifyRecordingControlsClosedTitle, *mac)
+                        .to_owned(),
                     i18n::fmt_in(
                         locale,
                         Key::NotifyRecordingControlsClosedBody,
@@ -289,10 +291,21 @@ impl AppNotice {
                 )
             }
             Self::Generation(notice) => return notice.request_in(locale),
+            Self::Update { id, version } => (
+                id.as_str(),
+                i18n::fmt_menu_in(
+                    locale,
+                    MenuKey::NotifyUpdateAvailableTitle,
+                    broscribe_platform_native::NativePlatform::host_platform()
+                        == broscribe_platform::HostPlatform::MacOs,
+                    &[("version", version)],
+                ),
+                t(Key::NotifyUpdateAvailableBody).to_owned(),
+            ),
         };
         NotificationRequest {
             id: id.to_owned(),
-            title: title.to_owned(),
+            title,
             body,
             actions: Vec::new(),
             meeting_id: None,
@@ -380,9 +393,18 @@ impl NotificationHost {
         words::configure(&*notifier, i18n::locale(cx));
         cx.new(|cx: &mut Context<Self>| {
             cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
-                words::configure(&*this.notifier, i18n::locale(cx));
-                // Redrawing is enough. Emitting FallbackChanged here would
-                // reopen the panel for an already pending prompt.
+                let locale = i18n::locale(cx);
+                words::configure(&*this.notifier, locale);
+                for (id, delivery) in &this.deliveries {
+                    if delivery.native_pending
+                        && let Some(request) = this.state.pending.get(id)
+                    {
+                        let shown = this.display_notice(request, locale);
+                        this.notifier
+                            .update_pending_text(id, shown.title, shown.body);
+                    }
+                }
+                // Emitting FallbackChanged would reopen an existing prompt.
                 cx.notify();
             })
             .detach();
@@ -662,25 +684,14 @@ impl NotificationHost {
             if !matches!(claim.delivery, UpdateDelivery::Claimed) {
                 return;
             }
-            let title = i18n::fmt_menu(
-                MenuKey::NotifyUpdateAvailableTitle,
-                broscribe_platform_native::NativePlatform::host_platform()
-                    == broscribe_platform::HostPlatform::MacOs,
-                &[("version", &release.version)],
-                cx,
-            );
-            let body = crate::i18n::t(crate::i18n::Key::NotifyUpdateAvailableBody, cx).into();
+            let local = AppNotice::Update {
+                id: id.clone(),
+                version: release.version,
+            };
             let settings = self.settings(cx);
             let delivery = self.submit(
-                NotificationRequest {
-                    notice: None,
-                    id: id.clone(),
-                    title,
-                    body,
-                    actions: Vec::new(),
-                    meeting_id: None,
-                },
-                None,
+                local.request_in(i18n::locale(cx)),
+                Some(local),
                 &settings,
                 cx,
             );
@@ -1435,6 +1446,19 @@ mod tests {
         };
         daemon.update(cx, |agent, cx| agent.received(snapshot(Some("Atlas")), cx));
         assert!(notifier.actions.lock().unwrap()[0].body.contains("Atlas"));
+        let original = host.read_with(cx, |host, _| host.state.pending[id].clone());
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            cx.update(|cx| i18n::apply_locale(locale, cx));
+            let shown = localize_notice(&original, locale);
+            let posts = notifier.actions.lock().unwrap();
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].title, shown.title);
+            assert_eq!(posts[0].body, shown.body);
+        }
+        host.read_with(cx, |host, _| {
+            assert_eq!(host.state.pending[id], original);
+            assert!(host.fallbacks.is_empty());
+        });
         daemon.update(cx, |agent, cx| {
             assert!(notifier.act(id, "__delivered"));
             agent.received(snapshot(None), cx);
