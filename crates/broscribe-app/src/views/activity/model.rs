@@ -20,10 +20,12 @@ use crate::views::import_sheet::{ImportRunStatus, ImportRuns, file_label};
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
     self, ActivityAction, ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting,
-    ActivityProgress, ActivityState, ActivityVerb, UNREADABLE_QUEUE_ROW,
+    ActivityProgress, ActivityState, ActivityVerb, GeneratedTitle, UNREADABLE_QUEUE_ROW,
 };
 use broscribe_core::learning::REIDENTIFY_KIND;
-use broscribe_core::queue::{JobId, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, kind_label};
+use broscribe_core::queue::{
+    JobId, MANIFEST_KIND, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REPROCESS_KIND, kind_label,
+};
 use broscribe_ipc::protocol::JournalIssue;
 use broscribe_ipc::recording_words;
 
@@ -246,12 +248,11 @@ impl JobEvents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct JobLine {
     id: String,
-    kind: ActivityKind,
+    kind: Option<String>,
     label: String,
     meeting: Option<ActivityMeeting>,
-    words: String,
+    phase: Option<SemanticText>,
     percent: Option<u8>,
-    counting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,9 +272,7 @@ struct JobFailureLine {
 /// template of a template job the user started from here (progress events
 /// carry only the kind).
 pub(crate) fn job_label(state: &AppState, job_id: &str, kind: Option<&str>) -> String {
-    let Some(kind) = kind else {
-        return "Background job".to_owned();
-    };
+    let kind = kind.unwrap_or_default();
     let input = match state.generations().template_name(job_id) {
         Some(name) => serde_json::json!({ "template_name": name }),
         None => serde_json::Value::Null,
@@ -312,6 +311,7 @@ fn worker_failure_in(
     let activity = ActivityKind::for_job(kind);
     let what = match title {
         Some(title) if activity != ActivityKind::Other => {
+            let title = format::job_meeting_title_in(locale, title);
             let key = match activity {
                 ActivityKind::Summary => Key::FeedbackGenerationActivitySummary,
                 ActivityKind::Translation => Key::FeedbackGenerationActivityTranslation,
@@ -388,17 +388,51 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
         })
         .map(|job| JobLine {
             id: job.job_id.clone(),
-            kind: job
-                .kind
-                .as_deref()
-                .map_or(ActivityKind::Other, ActivityKind::for_job),
+            kind: job.kind.clone(),
             label: job_label(state, &job.job_id, job.kind.as_deref()),
             meeting: job_meeting(state, job.meeting_id.as_ref()),
-            words: job.message.as_deref().unwrap_or_default().trim().to_owned(),
+            phase: job
+                .message
+                .as_deref()
+                .filter(|_| job.kind.as_deref() != Some(REIDENTIFY_KIND))
+                .map(str::trim)
+                .filter(|words| !words.is_empty())
+                .map(worker_phase),
             percent: job.fraction.and_then(format::progress_value),
-            counting: job.kind.as_deref() == Some(REIDENTIFY_KIND),
         })
         .collect()
+}
+
+/// Closed worker phases only. Preserve unrecognized progress from older
+/// agents, but never show the diagnostic suffix of a retention error.
+fn worker_phase(words: &str) -> SemanticText {
+    let key = match words {
+        "embedding the speaker's turns" => Key::ActivityPhaseSpeaker,
+        "embedding the named transcript lines" => Key::ActivityPhaseLines,
+        "embedding split speakers" => Key::ActivityPhaseSplit,
+        "saving voice samples" => Key::ActivityPhaseSamples,
+        "saving updated speaker centroids" => Key::ActivityPhaseVoices,
+        "decoding" => Key::ActivityPhaseDecode,
+        "writing the playback cache" => Key::ActivityPhaseCache,
+        "Transcribing" => Key::RecordSavingTranscribing,
+        _ if words.starts_with("retention after completion failed: ") => {
+            Key::ActivityPhaseRetentionFailed
+        }
+        _ => {
+            return [
+                Key::MaintenanceStopRecording,
+                Key::MaintenanceStopPolicy,
+                Key::MaintenanceStopPending,
+                Key::MaintenanceStopProgress,
+                Key::MaintenanceStopBusy,
+                Key::MaintenanceStopFailed,
+            ]
+            .into_iter()
+            .find(|key| words == i18n::t_in(Locale::EnUs, *key))
+            .map_or_else(|| SemanticText::Raw(words.to_owned()), SemanticText::Static);
+        }
+    };
+    SemanticText::Static(key)
 }
 
 /// Locale-independent semantic text for app-authored Activity rows so
@@ -415,7 +449,12 @@ pub(super) enum SemanticText {
     Static(Key),
     Title {
         key: Key,
-        title: String,
+        title: Option<String>,
+    },
+    Generated(GeneratedTitle),
+    Recheck {
+        status: Box<Self>,
+        counts: Box<broscribe_core::learning::LearningCounts>,
     },
     FolderConflict {
         folders: String,
@@ -457,7 +496,9 @@ impl SemanticText {
             | Self::ImportFailure { .. }
             | Self::DownloadFailure(_)
             | Self::Static(Key::ActivityDaemonFailedWords) => true,
-            Self::WithProfile(detail) => detail.includes_failure_heading(),
+            Self::WithProfile(detail) | Self::Recheck { status: detail, .. } => {
+                detail.includes_failure_heading()
+            }
             _ => false,
         }
     }
@@ -469,11 +510,24 @@ impl SemanticText {
                 super::cleanup::detail_in(words, name.as_deref(), locale)
             }
             Self::RemovalList { damaged } => super::cleanup::list_problem_in(*damaged, locale),
-            Self::Title { key, title } => i18n::fmt_in(locale, *key, &[("title", title)]),
+            Self::Title { key, title } => i18n::fmt_in(
+                locale,
+                *key,
+                &[(
+                    "title",
+                    title
+                        .as_deref()
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting)),
+                )],
+            ),
+            Self::Generated(title) => generated_title_in(*title, locale),
+            Self::Recheck { status, counts } => {
+                with_counts(locale, status.resolve(locale), counts, true)
+            }
             Self::FolderConflict { folders } => i18n::fmt_in(
                 locale,
                 Key::ActivityDaemonFolderConflict,
-                &[("folders", folders)],
+                &[("folders", &format_conflict_folders(folders, locale))],
             ),
             Self::WorkerFailure {
                 kind,
@@ -498,11 +552,7 @@ impl SemanticText {
                 crate::views::import_sheet::failure_words(locale, name, cause)
             }
             Self::DownloadFailure(failure) => failure.words_in(locale),
-            Self::WithProfile(detail) => failure_text(
-                &crate::jobs::sentence(&detail.resolve(locale)),
-                "",
-                i18n::t_in(locale, Key::FeedbackGenerationActivityForeign),
-            ),
+            Self::WithProfile(detail) => with_profile(locale, &detail.resolve(locale)),
             Self::WithMissingCapture(detail) => failure_text(
                 &detail.resolve(locale),
                 "",
@@ -524,7 +574,7 @@ pub(super) struct Row {
     pub(super) announcement_label: Option<SemanticText>,
     /// Stable, non-counting running detail (without changing progress
     /// percentages) for locale-independent screen-reader announcements.
-    pub(super) announcement_detail: Option<String>,
+    pub(super) announcement_detail: Option<SemanticText>,
     /// Pre-enrichment failure detail (semantic for app-authored daemon/journal
     /// fallback text, raw for core/diagnostic text) so lazy `ModelDisplayNames`
     /// resolution updates visible copy without triggering a duplicate `Role::Alert`
@@ -598,9 +648,45 @@ fn job_heading(
         (SpeakerRecheck, Failed) => Key::FeedbackGenerationActivitySpeakerFailed,
         (PlaybackPreparation, Failed) => Key::FeedbackGenerationActivityPlaybackFailed,
         (Other, Failed) => Key::FeedbackGenerationActivityJobFailed,
+        (Transcription, DoneRecently) => Key::ActivityJobTranscribed,
+        (Import, DoneRecently) => match label {
+            "Meeting import complete" => Key::FeedbackImportMeetingsDone,
+            "Recording import complete" => Key::FeedbackImportRecordingDone,
+            _ => Key::ActivityJobImported,
+        },
+        (VoiceLearning, DoneRecently) => Key::ActivityJobLearned,
+        (SpeakerRecheck, DoneRecently) => Key::ActivityJobRechecked,
+        (PlaybackPreparation, DoneRecently) => Key::ActivityJobPlaybackReady,
+        (SearchRefresh, DoneRecently) => Key::ActivityJobRefreshed,
+        (Other, DoneRecently) => Key::ActivityJobFinished,
         (Summary, DoneRecently) => Key::FeedbackGenerationActivitySummaryDone,
         (Template, DoneRecently) => Key::FeedbackGenerationActivityTemplateDone,
         (Translation, DoneRecently) => Key::FeedbackGenerationActivityTranslationDone,
+        (Transcription, Running | Queued | Stopped) => match job_kind {
+            Some(RECORD_PROVISIONAL_KIND) => Key::ActivityJobDraft,
+            Some(REPROCESS_KIND) => Key::ActivityJobReprocess,
+            _ => Key::ActivityJobRecording,
+        },
+        (Import, Running | Queued | Stopped) => {
+            if job_kind == Some(MANIFEST_KIND) {
+                Key::FeedbackImportMeetings
+            } else if let Some(name) = label
+                .strip_prefix("Importing ")
+                .filter(|name| *name != "and transcribing a recording")
+            {
+                return Some(SemanticText::Title {
+                    key: Key::ActivityJobImportFile,
+                    title: Some(name.into()),
+                });
+            } else {
+                Key::ActivityJobImport
+            }
+        }
+        (VoiceLearning, Running | Queued | Stopped) => Key::ActivityJobLearn,
+        (SpeakerRecheck, Running | Queued | Stopped) => Key::PeopleRecheckChecking,
+        (PlaybackPreparation, Running | Queued | Stopped) => Key::ActivityJobPlayback,
+        (SearchRefresh, Running | Queued | Stopped) => Key::ActivityJobRefresh,
+        (Other, Running | Queued | Stopped) => Key::ActivityJobBackground,
         (Summary, Running | Queued | Stopped) => Key::FeedbackGenerationActivitySummaryRunning,
         (Template, Running | Queued | Stopped) => {
             if let Some(name) = label
@@ -609,7 +695,7 @@ fn job_heading(
             {
                 return Some(SemanticText::Title {
                     key: Key::FeedbackGenerationActivityTemplateNamed,
-                    title: name.to_owned(),
+                    title: Some(name.to_owned()),
                 });
             }
             Key::FeedbackGenerationActivityTemplateRunning
@@ -621,7 +707,7 @@ fn job_heading(
             {
                 return Some(SemanticText::Title {
                     key: Key::FeedbackGenerationActivityTranslationNamed,
-                    title: language.to_owned(),
+                    title: Some(language.to_owned()),
                 });
             }
             Key::FeedbackGenerationActivityTranslationRunning
@@ -642,9 +728,20 @@ fn job_heading(
 /// Only wire copy from the core queue is interpreted here. App-generated
 /// daemon rows use their StoppedSessionPhase directly.
 fn is_generic_queued_words(words: &str) -> bool {
-    matches!(words, "" | "Queued" | "Waiting" | "Waiting to save")
-        || words.starts_with("Queued · ")
-        || words.starts_with("Waiting · ")
+    if matches!(words, "" | "Queued" | "Waiting" | "Waiting to save") {
+        return true;
+    }
+    let Some((prefix, rank)) = words.split_once(" · ") else {
+        return false;
+    };
+    let Some((n, suffix)) = rank.split_once(' ') else {
+        return false;
+    };
+    n.parse::<usize>().is_ok()
+        && matches!(
+            (prefix, suffix),
+            ("Queued", "job ahead" | "jobs ahead") | ("Waiting", "task ahead" | "tasks ahead")
+        )
 }
 
 /// Shared non-empty folder lookup used by both `render.rs` (button visibility)
@@ -782,12 +879,19 @@ fn transient(
     }
 }
 
-fn recording_display_title(title: Option<&str>) -> String {
-    title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| recording_words::UNTITLED_MEETING.to_owned())
+fn recording_display_title(title: Option<&str>, locale: Locale) -> &str {
+    format::job_meeting_title_in(locale, title.unwrap_or_default().trim())
+}
+
+pub(super) fn generated_title_in(title: GeneratedTitle, locale: Locale) -> String {
+    match title {
+        GeneratedTitle::Meeting | GeneratedTitle::Recording(None) => {
+            i18n::t_in(locale, Key::CommonUntitledMeeting).into()
+        }
+        GeneratedTitle::Recording(Some(started)) => {
+            format::recording_from_local_in(locale, started)
+        }
+    }
 }
 
 fn apply_journal_issue_overlay(
@@ -835,14 +939,14 @@ fn apply_journal_issue_overlay(
     if item.label.is_empty()
         && let Some(stopped) = stopped
     {
-        item.label = recording_display_title(stopped.title.as_deref());
+        item.label = recording_display_title(stopped.title.as_deref(), locale).into();
     }
 }
 
-fn format_conflict_folders(paths: &str) -> String {
+fn format_conflict_folders(paths: &str, locale: Locale) -> String {
     paths
         .lines()
-        .map(|p| format!("“{p}”"))
+        .map(|p| i18n::fmt_in(locale, Key::NotifyDetectedNamed, &[("title", p)]))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -852,14 +956,14 @@ fn daemon_discarding_item(
     inspection_error: Option<&str>,
     locale: Locale,
 ) -> ActivityItem {
-    let title = recording_display_title(stopped.title.as_deref());
+    let title = recording_display_title(stopped.title.as_deref(), locale);
     let (state, label, words) = match inspection_error {
         None => (
             ActivityState::Running,
             i18n::fmt_in(
                 locale,
                 Key::ActivityDaemonDiscardingTitle,
-                &[("title", &title)],
+                &[("title", title)],
             ),
             i18n::t_in(locale, Key::ActivityDaemonDiscardingWords).to_owned(),
         ),
@@ -868,7 +972,7 @@ fn daemon_discarding_item(
             i18n::fmt_in(
                 locale,
                 Key::ActivityDaemonDiscardAttentionTitle,
-                &[("title", &title)],
+                &[("title", title)],
             ),
             crate::jobs::refusal_text_in(locale, err),
         ),
@@ -908,7 +1012,7 @@ fn stopped_failure_detail(
 ) -> Option<SemanticText> {
     if let Some(paths) = stopped.conflict_paths.as_deref() {
         return Some(SemanticText::FolderConflict {
-            folders: format_conflict_folders(paths),
+            folders: paths.to_owned(),
         });
     }
     if let Some((prefix, recovery)) = activity::final_save_recovery(error) {
@@ -920,10 +1024,9 @@ fn stopped_failure_detail(
 }
 
 fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale) -> ActivityItem {
-    let title = recording_display_title(stopped.title.as_deref());
+    let title = recording_display_title(stopped.title.as_deref(), locale);
     let final_job_id = JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string();
-    let saving_title =
-        || i18n::fmt_in(locale, Key::ActivityDaemonSavingTitle, &[("title", &title)]);
+    let saving_title = || i18n::fmt_in(locale, Key::ActivityDaemonSavingTitle, &[("title", title)]);
     let (state, label, words, needs_model, missing_model_id) = match &stopped.phase {
         StoppedSessionPhase::Queued { ahead } => {
             let words = if *ahead == 0 {
@@ -954,7 +1057,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
             } else {
                 let cause = stopped_failure_detail(stopped, error.as_deref())
                     .map(|detail| detail.resolve(locale));
-                let attempts_str = attempts.to_string();
+                let attempts_str = format::integer_in(locale, *attempts as usize);
                 let words = match cause {
                     Some(c) => i18n::fmt_in(
                         locale,
@@ -985,7 +1088,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
                 .resolve(locale);
             (
                 ActivityState::Failed,
-                i18n::fmt_in(locale, Key::ActivityDaemonFailedTitle, &[("title", &title)]),
+                i18n::fmt_in(locale, Key::ActivityDaemonFailedTitle, &[("title", title)]),
                 cause,
                 activity::error_needs_model(error.as_deref()),
                 error
@@ -1003,7 +1106,8 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
         kind: ActivityKind::Transcription,
         label,
         meeting: None,
-        target: stopped.title.clone(),
+        // The daemon-only heading already names the recording.
+        target: None,
         state,
         confirmation: None,
         progress: ActivityProgress {
@@ -1067,20 +1171,40 @@ fn queue_failure_detail(
     } else {
         // Keep richer recovery instructions from the core projector intact.
         // Match only the closed English forms from that projector.
-        let cause = meta?.cause.as_deref()?;
-        let key = queue_cause_key(cause)?;
-        let words = &item.progress.words;
-        let rest = words.strip_prefix(cause)?;
-        if rest.is_empty()
-            || meta?
-                .profile_explanation
-                .is_some_and(|text| rest.trim() == text)
+        let meta = meta?;
+        // A final save on another profile has a recovery cause in metadata,
+        // but the queue withholds the local instructions from its subtitle.
+        let cause =
+            if item.label == activity::FINAL_SAVE_FAILED && meta.profile_explanation.is_some() {
+                activity::FAILED_PLACEHOLDER
+            } else {
+                meta.cause
+                    .as_deref()
+                    .unwrap_or(activity::FAILED_PLACEHOLDER)
+            };
+        let suffix = item
+            .progress
+            .words
+            .strip_prefix(cause)?
+            .trim_start_matches('.')
+            .trim();
+        if !suffix.is_empty() && meta.recheck.is_none() && meta.profile_explanation != Some(suffix)
         {
-            SemanticText::Static(key)
-        } else {
             return None;
         }
+        let key = if cause == activity::FAILED_PLACEHOLDER {
+            Key::ActivityBadgeFailed
+        } else {
+            queue_cause_key(cause)?
+        };
+        SemanticText::Static(key)
     };
+    if let Some(counts) = meta.and_then(|m| m.recheck.as_ref()) {
+        detail = SemanticText::Recheck {
+            status: Box::new(detail),
+            counts: counts.clone(),
+        };
+    }
     if meta.is_some_and(|meta| meta.profile_explanation.is_some()) {
         detail = SemanticText::WithProfile(Box::new(detail));
     }
@@ -1113,12 +1237,57 @@ fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem, locale:
     }
 }
 
-fn localize_queue_progress(item: &mut ActivityItem, locale: Locale) {
+fn with_counts(
+    locale: Locale,
+    status: String,
+    counts: &broscribe_core::learning::LearningCounts,
+    pending: bool,
+) -> String {
+    let report = crate::learning::activity_recheck_in(locale, counts, pending);
+    if report.is_empty() {
+        status
+    } else {
+        format!("{} {report}", crate::jobs::sentence(&status))
+    }
+}
+
+fn with_profile(locale: Locale, status: &str) -> String {
+    failure_text(
+        &crate::jobs::sentence(status),
+        "",
+        i18n::t_in(locale, Key::FeedbackGenerationActivityForeign),
+    )
+}
+
+pub(super) fn queue_position_in(locale: Locale, ahead: usize) -> String {
+    if ahead == 0 {
+        i18n::t_in(locale, Key::ActivityQueuedNext).to_owned()
+    } else {
+        i18n::plural_in(locale, PluralKey::ActivityQueuedAhead, ahead as u64)
+    }
+}
+
+/// Queue subtitles can append recovery advice, a speaker report or a profile warning.
+/// Rebuild them from display metadata, without parsing names or report prose.
+fn localize_queue_progress(item: &mut ActivityItem, locale: Locale, ahead: Option<usize>) {
+    let Some(meta) = item.copy_meta.as_ref() else {
+        return;
+    };
     let words = &item.progress.words;
+    let base = if meta.final_save.is_some()
+        || meta.recheck.is_some()
+        || meta.profile_explanation.is_some()
+    {
+        words
+            .split_once(". ")
+            .map_or(words.as_str(), |(status, _)| status)
+    } else {
+        words
+    };
     let text = match item.state {
         ActivityState::Running
-            if words == "In progress"
-                || (item.progress.fraction.is_some() && words.ends_with("% complete")) =>
+            if base == "In progress"
+                || (item.progress.fraction.is_some() && base.ends_with("% complete")) =>
         {
             format_running_progress_words(
                 "",
@@ -1128,23 +1297,49 @@ fn localize_queue_progress(item: &mut ActivityItem, locale: Locale) {
                 locale,
             )
         }
-        ActivityState::Queued if words == "Waiting to retry" => {
+        ActivityState::Queued if base == "Waiting to retry" => {
             i18n::t_in(locale, Key::FeedbackGenerationActivityRetrying).to_owned()
         }
-        ActivityState::Queued if words == "Waiting for the previous worker to release the job" => {
+        ActivityState::Queued if base == "Waiting for the previous worker to release the job" => {
             i18n::t_in(locale, Key::FeedbackGenerationActivityStalled).to_owned()
         }
-        ActivityState::Queued if is_generic_queued_words(words) => {
-            i18n::t_in(locale, Key::ActivityBadgeQueued).to_owned()
-        }
-        ActivityState::Stopped if words == "Stopped" => {
+        ActivityState::Queued if is_generic_queued_words(base) => ahead
+            .filter(|_| meta.profile_explanation.is_none())
+            .map_or_else(
+                || i18n::t_in(locale, Key::ActivityBadgeQueued).to_owned(),
+                |ahead| queue_position_in(locale, ahead),
+            ),
+        ActivityState::Stopped if base == "Stopped" => {
             i18n::t_in(locale, Key::ActivityBadgeStopped).to_owned()
         }
-        ActivityState::DoneRecently if words == "Done" => {
+        ActivityState::DoneRecently if base == "Done" => {
             i18n::t_in(locale, Key::ActivityBadgeDone).to_owned()
         }
         _ => return,
     };
+    let text = if let Some((prefix, recovery)) = meta.final_save {
+        let advice = crate::views::panel::final_save_text_in(locale, prefix, recovery);
+        format!("{} {advice}", crate::jobs::sentence(&text))
+    } else {
+        text
+    };
+    set_progress_with_report(item, text, locale);
+}
+
+fn set_progress_with_report(item: &mut ActivityItem, mut text: String, locale: Locale) {
+    if let Some(meta) = &item.copy_meta {
+        if let Some(counts) = &meta.recheck {
+            text = with_counts(
+                locale,
+                text,
+                counts,
+                item.state != ActivityState::DoneRecently,
+            );
+        }
+        if meta.profile_explanation.is_some() {
+            text = with_profile(locale, &text);
+        }
+    }
     item.progress.words = text;
 }
 
@@ -1323,7 +1518,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
     if let Some(daemon) = daemon {
         // Active live recording (coexists with RECORD_PROVISIONAL_KIND drafts).
         if let Some(active) = &daemon.active {
-            let title = recording_display_title(active.title.as_deref());
+            let title = recording_display_title(active.title.as_deref(), locale).to_owned();
             let words = if active.paused {
                 i18n::t_in(locale, Key::ActivityStateRecordingPaused)
             } else {
@@ -1384,7 +1579,8 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 .insert(JobId::for_key(RECORD_FINAL_KIND, &issue.session_id).to_string());
             covered_sessions.insert(issue.session_id.clone());
             let stopped = daemon_stopped.get(issue.session_id.as_str()).copied();
-            let title = recording_display_title(stopped.and_then(|s| s.title.as_deref()));
+            let title = recording_display_title(stopped.and_then(|s| s.title.as_deref()), locale)
+                .to_owned();
             let mut item = ActivityItem {
                 id: format!("daemon-issue:{}", issue.session_id),
                 kind: ActivityKind::Transcription,
@@ -1487,24 +1683,25 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         };
         // An event can arrive before the fresh queue snapshot. Use its
         // finer detail while keeping durable terminal outcomes authoritative.
-        // Rechecks already have readable counts in the snapshot. Their
-        // progress messages are worker diagnostics, so keep them out of rows.
-        let keep_report =
-            job.counting && item.state == ActivityState::Running && !item.progress.words.is_empty();
+        // A recheck event has no display phase. Keep its saved counts
+        // even when the queue snapshot is still one step behind.
         item.state = ActivityState::Running;
         if let Some(percent) = job.percent {
             item.progress.fraction = Some(f64::from(percent) / 100.);
         }
-        if !keep_report {
-            let words = if job.counting { "" } else { job.words.as_str() };
-            item.progress.words = format_running_progress_words(
-                words,
-                item.progress
-                    .fraction
-                    .and_then(|fraction| format::progress_percent_in(locale, fraction)),
-                locale,
-            );
-        }
+        let words = job
+            .phase
+            .as_ref()
+            .map(|text| text.resolve(locale))
+            .unwrap_or_default();
+        let progress = format_running_progress_words(
+            &words,
+            item.progress
+                .fraction
+                .and_then(|fraction| format::progress_percent_in(locale, fraction)),
+            locale,
+        );
+        set_progress_with_report(item, progress, locale);
         if item.meeting.is_none()
             && let Some(meeting) = &job.meeting
         {
@@ -1543,6 +1740,24 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         item.needs_model = failure.needs_model;
         item.missing_model_id.clone_from(&failure.missing_model_id);
         items.push(item);
+    }
+    // Resolve only fallback titles on these display copies. A user can
+    // deliberately name a meeting “Untitled meeting” in any language.
+    for item in &mut items {
+        if let Some(meeting) = &item.meeting
+            && meeting.title.trim().is_empty()
+        {
+            item.copy_meta
+                .get_or_insert_with(Default::default)
+                .generated_title = Some(GeneratedTitle::Meeting);
+        }
+        if let Some(title) = item.copy_meta.as_ref().and_then(|m| m.generated_title) {
+            if let Some(meeting) = &mut item.meeting {
+                meeting.title = generated_title_in(title, locale);
+            } else if item.target.is_some() {
+                item.target = Some(generated_title_in(title, locale));
+            }
+        }
     }
     items.retain(|item| {
         !dismissible(item)
@@ -2108,20 +2323,36 @@ pub(super) fn rows_from(
     items
         .into_iter()
         .map(|mut item| {
+            // A stopped session can share the worker's final job ID. Keep
+            // the daemon's title and announcement together until the queue loads.
+            let daemon_managed = item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|meta| meta.daemon_managed_non_dismissible);
             let failure = events.job_failure.as_ref().filter(|failure| {
-                item.state == ActivityState::Failed
+                !daemon_managed
+                    && item.state == ActivityState::Failed
                     && failure.job_id == item.id
                     && item.failure_attempt == failure.attempt
             });
+            // Post-completion retention can still emit progress for a finished job.
+            let running = running_by_id
+                .get(item.id.as_str())
+                .copied()
+                .filter(|_| !daemon_managed && item.state == ActivityState::Running);
             let from_queue = feed.is_queue_item(&item.id);
             let stopped = item
                 .session_id
                 .as_deref()
                 .and_then(|id| daemon_stopped_by_session.get(id).copied());
-            let daemon_managed = item
-                .copy_meta
-                .as_ref()
-                .is_some_and(|meta| meta.daemon_managed_non_dismissible);
+            let ahead = tasks_ahead(
+                &item,
+                &ranks.daemon_queued_ahead,
+                ranks.capturing,
+                &ranks.excluded_running_ranks,
+                &ranks.excluded_provisional_running_ranks,
+                ranks.any_running,
+            );
             let rankable = if daemon_managed {
                 !from_queue
                     && !item.id.starts_with("daemon-issue:")
@@ -2130,7 +2361,6 @@ pub(super) fn rows_from(
             } else {
                 is_generic_queued_words(&item.progress.words)
             };
-            let running = running_by_id.get(item.id.as_str()).copied();
             let queue_kind = item
                 .copy_meta
                 .as_ref()
@@ -2172,6 +2402,15 @@ pub(super) fn rows_from(
                     },
                     None => SemanticText::Static(key),
                 })
+            } else if from_queue && daemon_managed && queue_kind == Some(RECORD_FINAL_KIND) {
+                // A journal issue supersedes the job's original state and title.
+                Some(SemanticText::Static(
+                    if item.state == ActivityState::Queued {
+                        Key::ActivityDaemonWaitingToSave
+                    } else {
+                        Key::FeedbackAgentSaveAttention
+                    },
+                ))
             } else if from_queue && !daemon_managed && queue_kind.is_some() {
                 job_heading(item.kind, item.state, &item.label, queue_kind)
             } else if !from_queue && let Some(failure) = failure {
@@ -2181,7 +2420,14 @@ pub(super) fn rows_from(
                     .map_or(ActivityKind::Other, ActivityKind::for_job);
                 job_heading(kind, item.state, &item.label, failure.kind.as_deref())
             } else if !from_queue && let Some(job) = running {
-                job_heading(job.kind, item.state, &item.label, None)
+                job_heading(
+                    job.kind
+                        .as_deref()
+                        .map_or(ActivityKind::Other, ActivityKind::for_job),
+                    item.state,
+                    &item.label,
+                    job.kind.as_deref(),
+                )
             } else {
                 None
             };
@@ -2209,7 +2455,7 @@ pub(super) fn rows_from(
             if let Some(detail) = &failure_detail {
                 item.progress.words = detail.resolve(locale);
             } else if from_queue && !daemon_managed && queue_kind.is_some() && running.is_none() {
-                localize_queue_progress(&mut item, locale);
+                localize_queue_progress(&mut item, locale, ahead);
             }
             // Capture pre-enrichment failure words so lazy ModelDisplayNames
             // resolution updates visible copy without re-announcing Role::Alert.
@@ -2242,14 +2488,20 @@ pub(super) fn rows_from(
                     !item.label.contains(file) && !item.progress.words.contains(file)
                 })
             };
-            let announcement_detail = running_by_id
-                .get(item.id.as_str())
-                .filter(|job| !job.counting && !job.words.is_empty())
-                .map(|job| job.words.clone());
+            let announcement_detail = running.and_then(|job| job.phase.clone());
             let announcement_label = if item.id == WORKER_STARTING_ROW {
                 Some(SemanticText::Static(Key::ActivityStateWorkerStarting))
+            } else if is_active_recording(&item)
+                && daemon
+                    .and_then(|d| d.active.as_ref())
+                    .and_then(|a| a.title.as_deref())
+                    .is_none_or(|t| t.trim().is_empty())
+                || item.id.starts_with("daemon-issue:")
+                    && item.target.as_deref().is_none_or(|t| t.trim().is_empty())
+            {
+                Some(SemanticText::Static(Key::CommonUntitledMeeting))
             } else if item.id.starts_with("daemon-discard:") {
-                let title = recording_display_title(item.target.as_deref());
+                let title = item.target.clone().filter(|title| !title.trim().is_empty());
                 let key = match item.state {
                     ActivityState::DoneWithProblems => Key::ActivityDaemonDiscardAttentionTitle,
                     _ => Key::ActivityDaemonDiscardingTitle,
@@ -2262,7 +2514,10 @@ pub(super) fn rows_from(
                 && !item.id.starts_with("cleanup-session:")
                 && !is_active_recording(&item)
             {
-                let title = recording_display_title(stopped.title.as_deref());
+                let title = stopped
+                    .title
+                    .clone()
+                    .filter(|title| !title.trim().is_empty());
                 let key = match item.state {
                     ActivityState::Failed => Key::ActivityDaemonFailedTitle,
                     _ => Key::ActivityDaemonSavingTitle,
@@ -2295,22 +2550,11 @@ pub(super) fn rows_from(
             } else {
                 SemanticText::Raw(announcement_failure_words)
             };
-            let has_durable_dismiss = !item
-                .copy_meta
-                .as_ref()
-                .is_some_and(|m| m.daemon_managed_non_dismissible)
+            let has_durable_dismiss = !daemon_managed
                 && item
                     .actions
                     .iter()
                     .any(|action| action.verb == ActivityVerb::Dismiss);
-            let ahead = tasks_ahead(
-                &item,
-                &ranks.daemon_queued_ahead,
-                ranks.capturing,
-                &ranks.excluded_running_ranks,
-                &ranks.excluded_provisional_running_ranks,
-                ranks.any_running,
-            );
             Row {
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
@@ -2319,7 +2563,7 @@ pub(super) fn rows_from(
                 announcement_detail,
                 announcement_failure_detail,
                 show_import: import.is_some(),
-                open_models: !daemon_managed && failure.is_some_and(|failure| failure.needs_model),
+                open_models: failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
                 has_durable_dismiss,
                 tasks_ahead: ahead.filter(|_| rankable),
@@ -2410,11 +2654,50 @@ mod tests {
             ..Default::default()
         });
         let save = queue_failure_detail(&item, None, None).unwrap();
+        // A verification failure can still have retries left. The queue
+        // appends the same capture status and advice to its waiting line.
+        let mut retry = item.clone();
+        retry.state = ActivityState::Queued;
+        retry.progress.words = format!(
+            "Waiting to retry. {} {}",
+            activity::FINAL_SAVE_KEPT_CAPTURE,
+            activity::FINAL_SAVE_AUDIO_MISSING
+        );
+        // A recovery command is local to the owning profile. The queue
+        // still carries the cause, but shows only the warning here.
+        let warning = "This job belongs to another or unconfirmed BroScribe profile.";
+        let mut foreign = item.clone();
+        foreign.label = activity::FINAL_SAVE_FAILED.into();
+        foreign.progress.words = format!("{}. {warning}", activity::FAILED_PLACEHOLDER);
+        foreign.copy_meta = Some(ActivityCopyMeta {
+            cause: Some(activity::FINAL_SAVE_AUDIO_MISSING.into()),
+            profile_explanation: Some(warning),
+            ..Default::default()
+        });
+        let other_profile = queue_failure_detail(&foreign, None, None).unwrap();
         item.copy_meta = None;
         item.holds_only_copy = true;
         item.kind = ActivityKind::Import;
         let kept = queue_failure_detail(&item, None, None).unwrap();
         for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let mut waiting = retry.clone();
+            localize_queue_progress(&mut waiting, locale, Some(0));
+            assert_eq!(
+                waiting.progress.words,
+                format!(
+                    "{}. {}",
+                    i18n::t_in(locale, Key::FeedbackGenerationActivityRetrying),
+                    save.resolve(locale),
+                )
+            );
+            assert_eq!(
+                other_profile.resolve(locale),
+                format!(
+                    "{}. {}",
+                    i18n::t_in(locale, Key::ActivityBadgeFailed),
+                    i18n::t_in(locale, Key::FeedbackGenerationActivityForeign)
+                )
+            );
             assert_eq!(
                 missing.resolve(locale),
                 i18n::t_in(locale, Key::FeedbackGenerationActivityCaptureMissing)
@@ -2451,6 +2734,8 @@ mod tests {
         }
         for informative in [
             "Queued. 1 meeting waits until its other jobs finish.",
+            "Queued · 2 jobs ahead. 1 meeting waits until its other jobs finish.",
+            "Queued · custom advice",
             "Waiting to retry",
             "Waiting for the previous worker to release the job",
             "Retrying (attempt 2)",
@@ -2459,6 +2744,29 @@ mod tests {
                 !is_generic_queued_words(informative),
                 "must preserve informative subtitle: {informative}"
             );
+        }
+        let mut item = transient("speaker".into(), String::new(), ActivityState::Queued, None);
+        item.copy_meta = Some(ActivityCopyMeta {
+            recheck: Some(Box::new(broscribe_core::learning::LearningCounts {
+                deferred: 1,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        for locale in Locale::ALL {
+            item.progress.words =
+                "Queued · 2 jobs ahead. 1 meeting waits until its other jobs finish.".into();
+            localize_queue_progress(&mut item, locale, Some(2));
+            assert!(item.progress.words.starts_with(&i18n::plural_in(
+                locale,
+                PluralKey::ActivityQueuedAhead,
+                2
+            )));
+            assert!(item.progress.words.ends_with(&i18n::plural_in(
+                locale,
+                PluralKey::PeopleRecheckDeferred,
+                1
+            )));
         }
     }
 
@@ -2922,15 +3230,56 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn p3a_transient_events_respect_seven_tier_and_any_running_excludes_capture_and_discard(
+    #[test]
+    fn job_headings_follow_queue_kinds_and_keep_literal_import_names() {
+        use broscribe_core::queue::*;
+        for kind in [
+            RECORD_PROVISIONAL_KIND,
+            RECORD_FINAL_KIND,
+            REPROCESS_KIND,
+            CONFIRM_KIND,
+            PLAYBACK_KIND,
+            REIDENTIFY_KIND,
+            VECTORS_KIND,
+            MANIFEST_KIND,
+            IMPORT_KIND,
+            "synthetic",
+        ] {
+            let category = ActivityKind::for_job(kind);
+            let base = kind_label(kind, &serde_json::Value::Null);
+            for (state, label) in [
+                (ActivityState::Running, base.clone()),
+                (ActivityState::DoneRecently, category.completed_label(&base)),
+            ] {
+                let heading = job_heading(category, state, &label, Some(kind)).unwrap();
+                assert_eq!(heading.resolve(Locale::EnUs), label);
+                for locale in [Locale::PtBr, Locale::FrFr] {
+                    assert_ne!(heading.resolve(locale), label);
+                }
+            }
+        }
+        let name = "Synthetic · {name}.wav";
+        for state in [
+            ActivityState::Running,
+            ActivityState::Queued,
+            ActivityState::Stopped,
+        ] {
+            let heading = job_heading(
+                ActivityKind::Import,
+                state,
+                &format!("Importing {name}"),
+                Some(IMPORT_KIND),
+            )
+            .unwrap();
+            for locale in Locale::ALL {
+                assert!(heading.resolve(locale).ends_with(name));
+            }
+        }
+    }
+
+    fn activity_state(
         cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::jobs::activity::{
-            ActiveRecordingSnapshot, DaemonActivitySnapshot, QueueSnapshotState,
-            SavedSessionSnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
-        };
-        use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
+    ) -> (tempfile::TempDir, gpui::Entity<AppState>) {
         use crate::state::{AppState, AppStateInit};
         use broscribe_core::config::Config;
         use broscribe_core::maintenance::ModeLease;
@@ -2960,6 +3309,190 @@ mod tests {
         )
         .unwrap();
         let state = cx.new(|cx| AppState::new(init, cx));
+        (dir, state)
+    }
+
+    #[test]
+    fn retention_progress_recognizes_worker_sentences_and_hides_diagnostics() {
+        use broscribe_core::retention::StopReason;
+        let failure = |code: &str| StopReason::Failed {
+            code: code.into(),
+            message: String::new(),
+        };
+        for reason in [
+            StopReason::TargetChanged,
+            StopReason::PolicyChanged,
+            StopReason::PendingWriteFailed,
+            StopReason::ProgressWriteFailed,
+            failure("library_busy"),
+            failure("io"),
+        ] {
+            let note = reason.summary(None, []);
+            assert!(
+                matches!(worker_phase(&note), SemanticText::Static(_)),
+                "{note}"
+            );
+        }
+        let failure = worker_phase("retention after completion failed: /private/synthetic");
+        for locale in Locale::ALL {
+            assert_eq!(
+                failure.resolve(locale),
+                i18n::t_in(locale, Key::ActivityPhaseRetentionFailed)
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn worker_phases_and_generated_recording_names_relabel_without_changing_the_queue(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jobs::{ProgressEvent, ProgressEventKind};
+        use broscribe_core::queue::{IMPORT_KIND, JobState, PLAYBACK_KIND, Queue};
+        use gpui::AppContext as _;
+        let (_dir, state) = activity_state(cx);
+        let imports = cx.new(|_| ImportRuns::default());
+        let session = "s-20240718-154000-abcd";
+        let library = state.read_with(cx, |s, _| s.library().clone());
+        let queue = Queue::open(library.root()).unwrap();
+        let id = library
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({"session_id":session}),
+                )
+            })
+            .unwrap();
+        let done = library
+            .write(|tx| {
+                let id = queue.enqueue(tx, IMPORT_KIND, "finished", serde_json::json!({}))?;
+                queue.set_state(tx, &id, JobState::Done, None)?;
+                Ok(id)
+            })
+            .unwrap();
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+        feed.update(cx, |f, cx| f.refresh(&library, cx));
+        cx.run_until_parked();
+        state.update(cx, |s, _| {
+            // Retention can report progress after the import has completed.
+            s.jobs_mut().apply(
+                ProgressEvent {
+                    event: ProgressEventKind::Progress,
+                    job_id: Some(done.to_string()),
+                    kind: Some(IMPORT_KIND.into()),
+                    meeting_id: None,
+                    failure_attempt: None,
+                    fraction: None,
+                    message: Some("retention after completion failed: /private/synthetic".into()),
+                },
+                JobSource::LocalWorker,
+            );
+            s.jobs_mut().apply(
+                ProgressEvent {
+                    event: ProgressEventKind::JobStarted,
+                    job_id: Some("j-play".into()),
+                    kind: Some(PLAYBACK_KIND.into()),
+                    meeting_id: None,
+                    failure_attempt: None,
+                    fraction: Some(0.5),
+                    message: Some("decoding".into()),
+                },
+                JobSource::LocalWorker,
+            );
+        });
+        let mut cached = None;
+        for (locale, phase, stamp) in [
+            (Locale::EnUs, "Decoding audio", "3:40 PM"),
+            (Locale::PtBr, "Decodificando áudio", "15:40"),
+            (Locale::FrFr, "Décodage de l’audio", "15:40"),
+        ] {
+            cx.update(|cx| {
+                i18n::apply_locale(locale, cx);
+                let app = state.read(cx);
+                let rows = rows_from(app, imports.read(cx), &JobEvents::of(app, true), cx);
+                let completed = rows.iter().find(|r| r.item.id == done.as_str()).unwrap();
+                assert_eq!(completed.item.state, ActivityState::DoneRecently);
+                assert_eq!(
+                    completed.item.progress.words,
+                    i18n::t_in(locale, Key::ActivityBadgeDone)
+                );
+                let playing = rows.iter().find(|r| r.item.id == "j-play").unwrap();
+                let (_, _, speech) = super::super::render::announcement_key(playing).unwrap();
+                assert!(playing.item.progress.words.starts_with(phase));
+                let speech = cached.get_or_insert(speech);
+                assert!(super::super::render::format_announcement(speech, locale).ends_with(phase));
+                let saved = rows.iter().find(|r| r.item.id == id.as_str()).unwrap();
+                let target = saved.item.target.as_deref().unwrap();
+                assert!(target.contains(stamp));
+                if locale != Locale::EnUs {
+                    assert!(!target.contains("Recording from"));
+                }
+                assert!(
+                    saved
+                        .item
+                        .progress
+                        .words
+                        .contains(i18n::t_in(locale, Key::FeedbackGenerationActivityForeign))
+                );
+                assert!(saved.tasks_ahead.is_none());
+            });
+        }
+        // The agent's issue replaces the job status even if its queue
+        // snapshot still says "Transcribing a recording".
+        for (code, corrupt, key) in [
+            ("corrupt", true, Key::FeedbackAgentSaveAttention),
+            (
+                recording_words::JOURNAL_LIBRARY_UNKNOWN,
+                false,
+                Key::FeedbackAgentSaveAttention,
+            ),
+            ("io", false, Key::ActivityDaemonWaitingToSave),
+        ] {
+            feed.update(cx, |f, cx| {
+                f.authorize_daemon_for_tests(
+                    DaemonActivitySnapshot {
+                        journal_issues: vec![JournalIssue {
+                            session_id: session.into(),
+                            code: code.into(),
+                            corrupt,
+                        }],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            cx.update(|cx| {
+                let app = state.read(cx);
+                let rows = rows_from(app, imports.read(cx), &JobEvents::of(app, true), cx);
+                let row = rows.iter().find(|r| r.item.id == id.as_str()).unwrap();
+                assert_eq!(row.item.label, i18n::t_in(i18n::locale(cx), key));
+                assert!(!row.has_durable_dismiss);
+                if row.item.state != ActivityState::Queued {
+                    let (_, _, speech) = super::super::render::announcement_key(row).unwrap();
+                    for locale in Locale::ALL {
+                        assert!(
+                            super::super::render::format_announcement(&speech, locale)
+                                .contains(i18n::t_in(locale, key))
+                        );
+                    }
+                }
+            });
+        }
+        assert_eq!(queue.get(&id).unwrap().input["session_id"], session);
+    }
+
+    #[gpui::test]
+    fn p3a_transient_events_respect_seven_tier_and_any_running_excludes_capture_and_discard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jobs::activity::{
+            ActiveRecordingSnapshot, DaemonActivitySnapshot, QueueSnapshotState,
+            SavedSessionSnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
+        };
+        use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
+        use gpui::AppContext as _;
+        let (_dir, state) = activity_state(cx);
         let feed = state.read_with(cx, |s, _| s.activity().clone());
         let imports = cx.new(|_| ImportRuns::default());
 
@@ -3057,11 +3590,27 @@ mod tests {
             );
         });
 
-        // Second: inject transient running_jobs for s_disc, s_tier_c, and s_saved, plus
-        // a transient job_failure for s_disc. None may duplicate reconciled sessions or
-        // overwrite Tier C recovery back into Running!
+        // The daemon can already be saving a recording while the queue
+        // snapshot still lacks its final job. A worker event shares the ID.
+        let saving = StoppedSessionSnapshot {
+            session_id: "s-saving-transient".into(),
+            title: Some("Orbit {name}".into()),
+            phase: StoppedSessionPhase::Running,
+            stopped_at: t0.to_utc(),
+            stop_reason: None,
+            conflict_paths: None,
+            frozen_journal_folder: None,
+        };
+        let j_saving = JobId::for_key(RECORD_FINAL_KIND, &saving.session_id).to_string();
+        feed.update(cx, |feed, cx| {
+            let mut snapshot = feed.daemon_activity().unwrap().clone();
+            snapshot.stopped.push(saving);
+            feed.authorize_daemon_for_tests(snapshot, cx);
+        });
+
+        // Transient events must not duplicate or overwrite reconciled sessions.
         state.update(cx, |s, _| {
-            for jid in [&j_disc, &j_tier_c, &j_saved] {
+            for jid in [&j_disc, &j_tier_c, &j_saved, &j_saving] {
                 s.jobs_mut().apply(
                     ProgressEvent {
                         event: ProgressEventKind::JobStarted,
@@ -3111,5 +3660,31 @@ mod tests {
             );
             assert_eq!(tier_c.progress.words, "BroScribe tries again automatically");
         });
+        for locale in Locale::ALL {
+            cx.update(|cx| {
+                i18n::apply_locale(locale, cx);
+                let app = state.read(cx);
+                let rows = rows_from(app, imports.read(cx), &JobEvents::of(app, true), cx);
+                let row = rows.iter().find(|row| row.item.id == j_saving).unwrap();
+                assert_eq!(
+                    row.item.label,
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonSavingTitle,
+                        &[("title", "Orbit {name}")]
+                    )
+                );
+                assert!(row.item.target.is_none());
+                assert_eq!(
+                    row.item.progress.words,
+                    i18n::t_in(locale, Key::ActivityDaemonSavingWords)
+                );
+                let (_, _, speech) = super::super::render::announcement_key(row).unwrap();
+                assert_eq!(
+                    super::super::render::format_announcement(&speech, locale),
+                    row.item.label
+                );
+            });
+        }
     }
 }

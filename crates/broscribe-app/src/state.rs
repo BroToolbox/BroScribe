@@ -1706,12 +1706,11 @@ impl AppState {
             let task = self.cli.spawn(cx.background_executor(), {
                 let id = id.clone();
                 async move {
-                    library.load_meeting(&id).ok().map(|meeting| {
-                        meeting
-                            .title
-                            .filter(|title| !title.trim().is_empty())
-                            .unwrap_or_else(|| "Untitled meeting".into())
-                    })
+                    // A loaded, untitled meeting is distinct from a missing one.
+                    library
+                        .load_meeting(&id)
+                        .ok()
+                        .map(|meeting| meeting.title.unwrap_or_default())
                 }
             });
             cx.spawn(async move |this, cx| {

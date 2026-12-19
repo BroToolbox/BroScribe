@@ -7,7 +7,9 @@
 //! meeting named in first. Counts and meeting titles only, never people's
 //! names. Nothing here runs the recheck or names anybody.
 
-use broscribe_core::learning::{self, AffectedMeeting, LearningRequest, LearningStatus};
+use broscribe_core::learning::{
+    self, AffectedMeeting, LearningCounts, LearningRequest, LearningStatus,
+};
 use broscribe_core::queue::JobState;
 use broscribe_core::{Error, Library, MeetingId, Result};
 use gpui::component::button::ButtonVariants as _;
@@ -337,68 +339,78 @@ pub(crate) fn recheck_lines_in(
             None => format!("{checking}…"),
         });
     }
-    match report {
-        Some(report) => {
-            let first =
-                |m: &AffectedMeeting| focus.map_or(m.source, |f| f.meeting == &m.meeting_id);
-            let label = focus.map_or(i18n::t_in(locale, Key::PeopleRecheckNamedIn), |f| f.label);
-            let others = i18n::t_in(locale, Key::PeopleRecheckOthers);
-            for (here, label) in [(true, label), (false, others)] {
-                let meetings = report.meetings.iter().filter(|m| first(m) == here);
-                if let Some(counts) = counts_in(locale, meetings) {
-                    let key = if pending {
-                        Key::PeopleRecheckSoFar
-                    } else {
-                        Key::PeopleRecheckCounts
-                    };
-                    let line = i18n::fmt_in(locale, key, &[("label", label), ("counts", &counts)]);
-                    lines.push(format!("{line}."));
-                } else if !pending && !here {
-                    lines.push(i18n::t_in(locale, Key::PeopleRecheckOthersUnchanged).into());
-                } else if !pending && focus.is_some() {
-                    lines.push(i18n::fmt_in(
-                        locale,
-                        Key::PeopleRecheckUnchanged,
-                        &[("label", label)],
-                    ));
-                }
-            }
-            if !report.unreadable.is_empty() {
-                lines.push(i18n::plural_in(
-                    locale,
-                    PluralKey::PeopleRecheckUnreadable,
-                    report.unreadable.len() as u64,
-                ));
-            }
-        }
-        None if !pending && status.state != JobState::Failed => {
-            lines.push(i18n::t_in(locale, Key::PeopleRecheckCurrent).into());
-        }
-        None => {}
+    if let Some(report) = report {
+        let counts = report.counts_for(focus.map(|f| f.meeting));
+        append_counts(&mut lines, locale, &counts, focus.map(|f| f.label), pending);
+    } else if !pending && status.state != JobState::Failed {
+        lines.push(i18n::t_in(locale, Key::PeopleRecheckCurrent).into());
     }
-    if !status.deferred.is_empty() {
-        lines.push(i18n::plural_in(
-            locale,
-            PluralKey::PeopleRecheckDeferred,
-            status.deferred.len() as u64,
-        ));
-    }
+    append_deferred(&mut lines, locale, status.deferred.len());
     lines
 }
 
-/// Same categories and order as core's counts_text. Keep zero counts silent.
-fn counts_in<'a>(
+/// Activity uses the report's own deferred count. Review and Speakers use
+/// the current worklist, which can change independently of the report.
+pub(crate) fn activity_recheck_in(
     locale: Locale,
-    meetings: impl IntoIterator<Item = &'a AffectedMeeting>,
-) -> Option<String> {
-    let mut totals = [0_usize; 5];
-    for m in meetings {
-        totals[0] += m.newly_named;
-        totals[1] += m.replaced;
-        totals[2] += m.demoted;
-        totals[3] += m.suggested;
-        totals[4] += m.cleared;
+    counts: &LearningCounts,
+    pending: bool,
+) -> String {
+    let mut lines = Vec::new();
+    append_counts(&mut lines, locale, counts, None, pending);
+    append_deferred(&mut lines, locale, counts.deferred);
+    lines.join(" ")
+}
+
+fn append_counts(
+    lines: &mut Vec<String>,
+    locale: Locale,
+    counts: &LearningCounts,
+    focus: Option<&str>,
+    pending: bool,
+) {
+    let first = focus.unwrap_or_else(|| i18n::t_in(locale, Key::PeopleRecheckNamedIn));
+    let others = i18n::t_in(locale, Key::PeopleRecheckOthers);
+    for (here, label, totals) in [(true, first, counts.first), (false, others, counts.others)] {
+        if let Some(changes) = counts_in(locale, totals) {
+            let key = if pending {
+                Key::PeopleRecheckSoFar
+            } else {
+                Key::PeopleRecheckCounts
+            };
+            let line = i18n::fmt_in(locale, key, &[("label", label), ("counts", &changes)]);
+            lines.push(format!("{line}."));
+        } else if !pending && !here {
+            lines.push(i18n::t_in(locale, Key::PeopleRecheckOthersUnchanged).into());
+        } else if !pending && focus.is_some() {
+            lines.push(i18n::fmt_in(
+                locale,
+                Key::PeopleRecheckUnchanged,
+                &[("label", label)],
+            ));
+        }
     }
+    if counts.unreadable > 0 {
+        lines.push(i18n::plural_in(
+            locale,
+            PluralKey::PeopleRecheckUnreadable,
+            counts.unreadable as u64,
+        ));
+    }
+}
+
+fn append_deferred(lines: &mut Vec<String>, locale: Locale, count: usize) {
+    if count > 0 {
+        lines.push(i18n::plural_in(
+            locale,
+            PluralKey::PeopleRecheckDeferred,
+            count as u64,
+        ));
+    }
+}
+
+/// Same categories and order as core's counts_text. Keep zero counts silent.
+fn counts_in(locale: Locale, totals: [usize; 5]) -> Option<String> {
     let keys = [
         PluralKey::PeopleRecheckNamed,
         PluralKey::PeopleRecheckReplaced,
@@ -438,7 +450,7 @@ pub(crate) fn affected_links_in(
     ordered(&report.meetings)
         .filter_map(|m| {
             let title = recheck.title(&m.meeting_id)?;
-            let counts = counts_in(locale, [m])?;
+            let counts = counts_in(locale, learning::change_counts([m]))?;
             let label = i18n::fmt_in(
                 locale,
                 Key::PeopleRecheckCounts,
@@ -583,8 +595,50 @@ mod tests {
             affected(1, true, [1, 0, 0, 0, 0]),
             affected(2, false, [1, 1, 1, 2, 1]),
         ];
-        assert_eq!(counts_in(Locale::EnUs, &m), learning::counts_text(&m));
-        assert_eq!(counts_in(Locale::EnUs, &[affected(3, false, [0; 5])]), None);
+        assert_eq!(
+            counts_in(Locale::EnUs, learning::change_counts(&m)),
+            learning::counts_text(&m)
+        );
+        assert_eq!(counts_in(Locale::EnUs, [0; 5]), None);
+    }
+
+    #[test]
+    fn activity_recheck_relabels_the_same_committed_counts() {
+        let report = LearningReport {
+            meetings: vec![
+                affected(1, false, [0, 0, 0, 2, 0]),
+                affected(2, true, [1, 0, 0, 0, 0]),
+            ],
+            unreadable: vec![UnreadableMeeting {
+                meeting_id: id(3),
+                code: "schema".into(),
+            }],
+            deferred: 1,
+            ..Default::default()
+        };
+        let counts = report.counts();
+        for pending in [true, false] {
+            let mut expected = report.result_lines(None, pending);
+            expected.push("1 meeting waits until its other jobs finish.".into());
+            assert_eq!(
+                activity_recheck_in(Locale::EnUs, &counts, pending),
+                expected.join(" ")
+            );
+            for (locale, so_far, suggestions) in [
+                (Locale::PtBr, "até agora", "2 sugestões"),
+                (Locale::FrFr, "jusqu’ici", "2 suggestions"),
+            ] {
+                let words = activity_recheck_in(locale, &counts, pending);
+                assert!(words.starts_with(i18n::t_in(locale, Key::PeopleRecheckNamedIn)));
+                assert_eq!(words.contains(so_far), pending);
+                assert!(words.contains(suggestions));
+                assert!(words.ends_with(&i18n::plural_in(
+                    locale,
+                    PluralKey::PeopleRecheckDeferred,
+                    1
+                )));
+            }
+        }
     }
 
     #[test]

@@ -257,6 +257,17 @@ fn activate_item(
                 .or_else(|| item.meeting.as_ref().map(|m| m.title.clone()))
                 .or_else(|| item.target.clone());
             let frozen = details.and_then(|d| d.frozen_journal_folder.clone());
+            let name = item
+                .copy_meta
+                .as_ref()
+                .and_then(|meta| meta.generated_title)
+                .map(model::SemanticText::Generated)
+                .or_else(|| {
+                    name.as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| model::SemanticText::Raw(name.to_owned()))
+                });
             (name, frozen)
         };
         let visit = view.state.read(cx).route_visit();
@@ -265,7 +276,7 @@ fn activate_item(
         let cancel_request = (item.id.clone(), action.clone());
         let (item, action) = (item.clone(), action.clone());
         if !confirm_recording_discard(
-            name.as_deref(),
+            name,
             frozen.as_deref(),
             window,
             cx,
@@ -786,7 +797,7 @@ fn discard_recording_feedback(value: &serde_json::Value) -> ActionFeedback {
 }
 
 fn confirm_recording_discard(
-    name: Option<&str>,
+    name: Option<model::SemanticText>,
     frozen: Option<&std::path::Path>,
     window: &mut Window,
     cx: &mut App,
@@ -796,10 +807,6 @@ fn confirm_recording_discard(
     if dialog_is_open(window, cx) {
         return false;
     }
-    let name = name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
     let frozen = frozen.map(std::path::Path::to_path_buf);
     let opener = window.focused(cx).unwrap_or_else(|| cx.focus_handle());
     kit::confirm_dialog(
@@ -808,9 +815,15 @@ fn confirm_recording_discard(
         cx,
         move |cx| {
             let locale = i18n::locale(cx);
-            let title = name.as_deref().map_or_else(
+            let title = name.as_ref().map_or_else(
                 || i18n::t_in(locale, Key::ActivityDiscardTitlePlain).to_owned(),
-                |name| i18n::fmt_in(locale, Key::ActivityDiscardTitleNamed, &[("name", name)]),
+                |name| {
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityDiscardTitleNamed,
+                        &[("name", &name.resolve(locale))],
+                    )
+                },
             );
             let mut spec = kit::ConfirmSpec::new(
                 kit::confirm_line("activity-discard-title", title),
