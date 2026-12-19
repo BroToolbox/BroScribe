@@ -157,6 +157,11 @@ impl DictationStore {
         }
     }
 
+    /// Count valid saved records without creating any files.
+    pub fn recents_count(&self) -> Result<usize> {
+        Ok(self.list()?.len())
+    }
+
     /// Read the atomically published snapshot without creating any files.
     pub fn list(&self) -> Result<Vec<DictationEntry>> {
         if !self.root_exists()? {
@@ -846,6 +851,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
         assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.recents_count().unwrap(), 0);
         assert_eq!(store.clear().unwrap(), 0);
         assert_eq!(
             store
@@ -867,6 +873,12 @@ mod tests {
             assert!(DictationId::parse(bad).is_err(), "{bad}");
         }
         assert!(serde_json::from_str::<DictationId>(r#""d-0123456789ABCDEf""#).is_err());
+
+        std::fs::create_dir_all(&store.root).unwrap();
+        std::fs::write(store.root.join(RECENTS), br#"[{"text":"incomplete"}]"#).unwrap();
+        assert!(matches!(store.recents_count(), Err(Error::Schema(_))));
+        std::fs::write(store.root.join(RECENTS), b"{not json").unwrap();
+        assert!(matches!(store.recents_count(), Err(Error::Schema(_))));
     }
 
     #[test]
@@ -890,6 +902,7 @@ mod tests {
             );
         }
         let entries = store.list().unwrap();
+        assert_eq!(store.recents_count().unwrap(), 5);
         assert_eq!(
             entries,
             saved[1..].iter().rev().cloned().collect::<Vec<_>>()

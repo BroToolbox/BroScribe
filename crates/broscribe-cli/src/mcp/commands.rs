@@ -204,6 +204,7 @@ fn check_command(command: &Command) -> Result<()> {
                 } | ModelsCmd::Remove { .. },
             }
     ) || match command {
+        Command::Dictate { action } => !matches!(action, DictateCmd::Status),
         Command::Import(args) => {
             matches!(args.handling, Some(HandlingArg::Move))
                 || args.action.is_some()
@@ -362,6 +363,12 @@ mod tests {
             &["agents", "uninstall"],
             &["agents", "refresh"],
             &["daemon", "uninstall"],
+            &["dictate", "start"],
+            &["dictate", "warmup"],
+            &["dictate", "unload"],
+            &["dictate", "recents", "list"],
+            &["dictate", "recents", "delete", "d-0123456789abcdef"],
+            &["dictate", "recents", "clear"],
             &["mcp"],
             &["mcp", "enable"],
             &["mcp", "disable"],
@@ -460,6 +467,7 @@ mod tests {
             &["import", "./synthetic.wav", "--dry-run"],
             &["identity", "re-resolve", "--dry-run"],
             &["library", "repair", "--only", "index", "--yes"],
+            &["dictate", "status"],
             &["mcp", "status"],
             &["mcp", "tools"],
             &["mcp", "tools", "show"],

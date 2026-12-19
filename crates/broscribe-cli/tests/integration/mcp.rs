@@ -1936,6 +1936,194 @@ async fn same_cli(
 }
 
 #[test]
+fn dictation_status_requires_opt_in_and_reports_an_unavailable_daemon() {
+    use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
+
+    with_parity_client(|client, root, _| async move {
+        let name = "get_dictation_status";
+        let select = |tools| {
+            Config::update(&root.join("data"), |config| {
+                config.mcp.tools = Some(tools);
+                Ok(())
+            })
+            .unwrap();
+        };
+        let tools = client.list_all_tools().await.unwrap();
+        let dictation_tools: Vec<_> = tools
+            .iter()
+            .filter(|t| t.name.contains("dictat"))
+            .map(|t| t.name.as_ref())
+            .collect();
+        assert_eq!(dictation_tools, vec![name]);
+        let hints = tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .annotations
+            .as_ref()
+            .unwrap();
+        assert_eq!(hints.read_only_hint, Some(true));
+        assert_eq!(hints.destructive_hint, Some(false));
+        assert_eq!(hints.idempotent_hint, Some(true));
+        assert_eq!(hints.open_world_hint, Some(false));
+
+        select(McpToolsConfig::Preset(McpToolsPreset::Basic));
+        let basic = client.list_all_tools().await.unwrap();
+        assert_eq!(basic.len(), 12);
+        assert!(!basic.iter().any(|t| t.name == name));
+        let refused = client
+            .call_tool(CallToolRequestParams::new(name))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("tool_not_enabled"),
+            "{refused}"
+        );
+
+        select(McpToolsConfig::List(vec![name.into()]));
+        let error = same_cli(&client, &root, name, json!({}), &["dictate", "status"]).await;
+        assert_eq!(error["error"]["code"], "daemon_unavailable");
+    });
+}
+
+#[test]
+fn read_preset_returns_only_live_dictation_metadata() {
+    use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
+    use broscribe_ipc::{Call, Request, Response};
+    use broscribe_platform_native::ipc::Listener;
+
+    with_parity_client(|client, root, _| async move {
+        let data = root.join("data");
+        Config::update(&data, |config| {
+            config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Read));
+            config.dictation.toggle_enabled = false;
+            config.dictation.ai_prompt = Some("private prompt".into());
+            Ok(())
+        })
+        .unwrap();
+        let name = "get_dictation_status";
+        assert!(
+            client
+                .list_all_tools()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.name == name)
+        );
+        let store = broscribe_core::dictation::DictationStore::new(&data);
+        let now = broscribe_core::schema::now();
+        store
+            .append(
+                broscribe_core::dictation::DictationEntry {
+                    schema_version: broscribe_core::dictation::DictationEntry::SCHEMA_VERSION,
+                    id: broscribe_core::dictation::DictationId::generate(),
+                    created_at: now,
+                    target_app: Some("Private Mail".into()),
+                    text: "private dictated text".into(),
+                    original_text: Some("private original text".into()),
+                    source_language: Some("pt-BR".into()),
+                    target_language: Some("en".into()),
+                    ai_rewritten: false,
+                    audio_file: None,
+                    audio_expires_at: None,
+                    outcome: broscribe_core::dictation::DictationDeliveryRecord::Pasted,
+                },
+                Some(b"private wav bytes"),
+                10,
+                broscribe_core::dictation_config::DictationAudioRetention::Days3,
+                now,
+            )
+            .unwrap();
+
+        let mut listener = Listener::bind(&data).unwrap();
+        let metrics =
+            json!({"started": 7, "completed": 5, "cancelled": 1, "failed": 0, "preempted": 0});
+        let daemon = async {
+            for turn in 0..3 {
+                let connection = listener.accept().await.unwrap();
+                let (mut read, mut write) = connection.into_split();
+                let request = Request::parse(&read.read_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request.call, Call::DictationStatus);
+                let outcome = if turn < 2 {
+                    Ok(json!({
+                        "state": "recording", "worker": "ready", "metrics": metrics,
+                        "dictation_id": "d-0123456789abcdef", "last_issue": "private diagnostic",
+                        "text": "private transcript", "audio": "private audio",
+                    }))
+                } else {
+                    Err(broscribe_ipc::IpcError::new(
+                        "dictation_busy",
+                        "private daemon error detail",
+                    ))
+                };
+                write
+                    .write_line(
+                        Response {
+                            id: request.id,
+                            outcome,
+                        }
+                        .to_line()
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let (valid_result, corrupt_result, error_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let client_calls = async {
+                    let valid = call(&client, name, json!({})).await;
+                    std::fs::write(
+                        data.join("dictation/recents.json"),
+                        br#"[{"text":"private corrupt history"}]"#,
+                    )
+                    .unwrap();
+                    let corrupt = call(&client, name, json!({})).await;
+                    let error = call(&client, name, json!({})).await;
+                    (valid, corrupt, error)
+                };
+                tokio::join!(daemon, client_calls).1
+            })
+            .await
+            .unwrap();
+        assert_ne!(valid_result.is_error, Some(true));
+        assert!(
+            !serde_json::to_string(&valid_result)
+                .unwrap()
+                .contains("private")
+        );
+        assert_eq!(
+            valid_result.structured_content.unwrap(),
+            json!({
+                "state": "recording", "worker": "ready", "metrics": metrics,
+                "shortcuts": {"hold_enabled": true, "toggle_enabled": false, "ai_enabled": false},
+                "recents_count": 1,
+            })
+        );
+        assert_ne!(corrupt_result.is_error, Some(true));
+        assert!(
+            !serde_json::to_string(&corrupt_result)
+                .unwrap()
+                .contains("private")
+        );
+        assert_eq!(
+            corrupt_result.structured_content.unwrap()["recents_count"],
+            Value::Null
+        );
+        assert_eq!(error_result.is_error, Some(true));
+        assert!(
+            !serde_json::to_string(&error_result)
+                .unwrap()
+                .contains("private")
+        );
+        assert_eq!(
+            error_result.structured_content.unwrap()["error"]["code"],
+            "dictation_busy"
+        );
+    });
+}
+
+#[test]
 fn mcp_command_reads_use_cli_rows_and_error_codes() {
     with_parity_client(|client, root, id| async move {
         let id = id.as_str();

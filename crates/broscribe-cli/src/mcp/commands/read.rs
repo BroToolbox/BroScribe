@@ -52,6 +52,26 @@ impl Server {
     }
 
     #[tool(
+        description = "Show dictation and worker states, metrics, enabled shortcuts and Recents count. No dictated text or audio.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_dictation_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Dictate {
+                action: DictateCmd::Status,
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Show agent status, recordings, permissions and prompts.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]

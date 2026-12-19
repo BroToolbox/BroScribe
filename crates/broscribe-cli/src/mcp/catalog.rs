@@ -190,6 +190,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("bookmark_recording", Recording, Changes),
     ("check_recording_file", Recording, Changes),
     ("dismiss_failed_job", Recording, Changes),
+    ("get_dictation_status", Recording, Reads),
     ("get_queue_status", Recording, Reads),
     ("get_recording_status", Recording, Reads),
     ("list_activity", Recording, Reads),
