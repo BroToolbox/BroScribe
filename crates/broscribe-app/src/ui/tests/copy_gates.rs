@@ -821,62 +821,11 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
-    LocalizedScope::Items(
-        "views/people/editor.rs",
-        &[
-            "SaveRefusal::message",
-            "undo_refusal",
-            "Editor::saving_name",
-            "field_label",
-            "field_list",
-            "external_change_notice",
-            "conflict_message",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/people/mod.rs",
-        &[
-            "SampleStatus::text",
-            "SampleStatus::is_pending",
-            "SamplePlayback::is_pending",
-            "people_failure",
-            "localized_load_failure",
-            "AccountProblem::text_in",
-            "contact_name",
-            "display_name",
-            "photo_message",
-            "forget_message",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/people/own_voice.rs",
-        &[
-            "PeopleView::render_own_voice",
-            "PeopleView::own_voice_meetings",
-            "PeopleView::own_voice_choices",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/people/render.rs",
-        &[
-            "PeopleView::contacts_import_control",
-            "PeopleView::add_button",
-            "PeopleView::person_row",
-            "PeopleView::person_header",
-            "PeopleView::person_actions",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/people/sections.rs",
-        &[
-            "sample_kind",
-            "similarity_reason",
-            "PeopleView::person_meetings",
-            "PeopleView::person_meeting_row",
-            "PeopleView::render_identity_checks",
-            "PeopleView::render_directory",
-        ],
-    ),
+    LocalizedScope::WholeFile("views/people/editor.rs"),
+    LocalizedScope::WholeFile("views/people/mod.rs"),
+    LocalizedScope::WholeFile("views/people/own_voice.rs"),
+    LocalizedScope::WholeFile("views/people/render.rs"),
+    LocalizedScope::WholeFile("views/people/sections.rs"),
     LocalizedScope::Items(
         "ui/kit/date_field.rs",
         &[
@@ -1847,12 +1796,17 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
 
 #[test]
 fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
+    let people = "views/people/mod.rs";
     let next = "views/today/render/next.rs";
     let now = "views/today/render/now.rs";
     let library = "views/today/render/library.rs";
     let actions = "views/actions/data.rs";
     let leaks = check_localized_scopes(
         &[
+            (people.into(),r#"fn ui() {
+                text("Visible name");
+                line("Visible explanation");
+            }"#.into()),
             (library.into(),r#"fn ui() {
                 kit::meeting_card(format!("today-recent-card-{id}"),card,cx,open);
                 caption((id,"context"), "Visible detail",cx);
@@ -1882,13 +1836,14 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             ),
         ],
         &[
+            LocalizedScope::WholeFile(people),
             LocalizedScope::WholeFile(library),
             LocalizedScope::WholeFile(actions),
             LocalizedScope::WholeFile(next),
             LocalizedScope::WholeFile(now),
         ],
     );
-    assert_eq!(leaks.len(), 8, "{leaks:?}");
+    assert_eq!(leaks.len(), 10, "{leaks:?}");
     assert!(
         leaks
             .iter()
@@ -2051,6 +2006,12 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/meeting/saved_transcript.rs", "marker"),
         ("views/meeting/speakers.rs", "SpeakerList"),
         ("views/person_picker.rs", "ArrowUp ArrowDown Enter Escape"),
+        ("views/people/editor.rs", "edit"),
+        ("views/people/mod.rs", "The recording was deleted."),
+        ("views/people/mod.rs", "query"),
+        ("views/people/render.rs", "people-rows"),
+        ("views/people/sections.rs", "reference"),
+        ("views/people/own_voice.rs", "Save voice"),
         ("views/search/mod.rs", "home"),
         ("views/search/read.rs", "no text vectors yet"),
         ("views/search/read.rs", "cancelled"),
@@ -2292,6 +2253,8 @@ impl<'a> HardcodedUiVisitor<'a> {
             "views/import_sheet.rs" | "views/import_sheet/transcript.rs" => {
                 import_protocol_literal(self.path, value, kind)
             }
+            "views/people/mod.rs" => value == "Google",
+            "views/people/sections.rs" => matches!(value, "Google" | "Microsoft"),
             path if path.starts_with("views/library/") => library_protocol_literal(path, value),
             // Exact CLI, key binding, option and panel identifiers only.
             "views/generate.rs" => {
@@ -2785,6 +2748,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                                         "transcript" | "out" | "format" | "timestamps" | "path"
                                     )
                                     | ("views/library/pages.rs", "query" | "person")
+                                    | ("views/people/mod.rs", "query")
                                     | (
                                         "views/meeting/mod.rs",
                                         "fingerprints"
@@ -3297,6 +3261,23 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
+        if let Some(init) = &local.init {
+            match (self.path, pat_ident_name(&local.pat).as_deref()) {
+                ("views/people/own_voice.rs" | "views/people/sections.rs", Some("key"))
+                    if matches!(init.expr.as_ref(), Expr::MethodCall(call)
+                        if call.method == "into" && matches!(call.receiver.as_ref(), Expr::Macro(m) if m.mac.path.is_ident("format"))) =>
+                {
+                    // Stable sample playback keys, never the clip label.
+                    self.visit_allowlisted_string_expr(&init.expr);
+                    return;
+                }
+                ("views/people/mod.rs", Some("named")) => {
+                    self.visit_i18n_fmt_args(&init.expr);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if test_only(&local.attrs) {
             return;
         }
@@ -3354,6 +3335,19 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
+        // Forget kind, button ID, note ID, then the two captions and focus handle.
+        if self.path == "views/people/sections.rs"
+            && tuple.elems.len() == 6
+            && matches!(
+                path_tail_two(&tuple.elems[0]).as_deref(),
+                Some("ForgetKind::Voice" | "ForgetKind::Person")
+            )
+        {
+            for arg in tuple.elems.iter().skip(3) {
+                self.visit_expr(arg);
+            }
+            return;
+        }
         // A control's ID may precede its name and sort hint. Check the
         // remaining members even when the first is a known selector.
         if let Some(Expr::Lit(l)) = tuple.elems.first()
@@ -3458,6 +3452,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             || self.path.starts_with("views/panel/")
             || (self.path == "views/about.rs"
                 && path_last(&expr.expr).as_deref() == Some("license"))
+            || (self.path == "views/people/mod.rs"
+                && matches!(expr.expr.as_ref(), Expr::MethodCall(call)
+                if call.method == "as_str" && (path_last(&call.receiver).as_deref() == Some("message")
+                || matches!(call.receiver.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "key")))))
             || (self.path == "views/search/read.rs"
                 && path_last(&expr.expr).as_deref() == Some("note"))
             || (self.path == "views/search/mod.rs"
@@ -3530,6 +3528,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 || (self.path == "views/meeting/speakers.rs"
                     && path_last(&expr.left).as_deref() == Some("key")
                     && string_value(&expr.right).as_deref() == Some("pagedown"))
+                || (self.path == "views/people/mod.rs"
+                    && matches!(expr.left.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "key"))
+                    && string_value(&expr.right).as_deref() == Some("space"))
                 || (self.path == "views/search/mod.rs"
                     && path_last(&expr.left).as_deref() == Some("direction")
                     && string_value(&expr.right).as_deref() == Some("home"))
@@ -3615,7 +3616,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let review = self.path.starts_with("views/review/");
         let speaker = self.path == "views/meeting/speakers.rs";
         let transcript = self.path == "views/meeting/saved_transcript.rs";
-        let allow_arg0 = (review
+        let clip_ids = self.path == "views/people/sections.rs" && method == "kept_clip_button";
+        let allow_arg0 = clip_ids || (review
             && matches!(
                 method.as_str(),
                 "decision_button" | "identity_play" | "identify_list" | "aria_keyshortcuts"
@@ -3661,7 +3663,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 ))
             || (self.path == "views/removal_result.rs" && method == "get"
                 && path_last(&call.receiver).as_deref() == Some("report"))
-            || (matches!(self.path, "views/delete_meeting.rs" | "views/export.rs")
+            || (matches!(self.path, "views/delete_meeting.rs" | "views/export.rs" | "views/people/mod.rs")
                 && method == "push"
                 && path_last(&call.receiver).as_deref() == Some("args"))
             || (self.path == "views/meeting/mod.rs"
@@ -3696,6 +3698,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && (method == "start_button"
                     || (method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))))
             || (self.path == "views/today/render/now.rs" && matches!(method.as_str(), "recording_button" | "start_button"))
+            || (self.path == "views/people/render.rs" && method == "render"
+                && call.args.first().and_then(string_value).as_deref() == Some("person-more-popover"))
+            || (matches!(self.path, "views/people/render.rs" | "views/people/sections.rs")
+                && method == "record_voice_button")
             || (self.path == "views/library/render.rs" && method == "clear_filters_button")
             || matches!(
                 method.as_str(),
@@ -3720,12 +3726,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && path_last(&call.receiver)
                     .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
             || (method == "join" && receiver_looks_like_path(&call.receiver));
-        let allow_arg1 = (review && method == "identity_play")
+        let allow_arg1 = clip_ids
+            || (review && method == "identity_play")
             || ((speaker || transcript)
                 && matches!(method.as_str(), "edit_line" | "naming_edit_line"))
             || (self.path == "views/meeting/overview.rs" && method == "edit_line")
             || matches!(method.as_str(), "binding_for" | "hold_banner");
-        let allow_arg2 = method == "tooltip_with_action";
+        let allow_arg2 = clip_ids || method == "tooltip_with_action";
         let allow_icon_path = method == "path"
             && matches!(
                 call.args.first(),
@@ -3785,7 +3792,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         // These fallback diagnostics are never used as UI text.
         if matches!(
             self.path,
-            "views/settings/integrations.rs" | "views/settings/update.rs" | "views/meeting/mod.rs"
+            "views/settings/integrations.rs"
+                | "views/settings/update.rs"
+                | "views/meeting/mod.rs"
+                | "views/people/mod.rs"
+                | "views/people/editor.rs"
         ) && tail.as_deref() == Some("CliError::new")
             && call.args.len() == 2
             && matches!(&call.args[0], Expr::Lit(literal) if matches!(&literal.lit, Lit::Str(code) if code.value() == "bad_output"))
@@ -3798,6 +3809,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let command = match self.path {
             "views/meeting/mod.rs"
             | "views/library/mod.rs"
+            | "views/people/editor.rs"
+            | "views/people/mod.rs"
             | "views/today/mod.rs"
             | "views/about.rs"
             | "views/delete_meeting.rs"
@@ -3907,6 +3920,38 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
 
         let path = self.path;
         let allow_idx = |idx: usize| -> bool {
+            if matches!(
+                (path, last.as_deref(), idx),
+                ("views/people/editor.rs", Some("input"), 1 | 3)
+                    | (
+                        "views/people/sections.rs",
+                        Some("play_clip" | "render_recheck"),
+                        0
+                    )
+                    | ("views/people/render.rs", Some("claim"), 1)
+            ) || matches!(
+                (path, tail.as_deref(), idx),
+                (
+                    "views/people/render.rs" | "views/people/sections.rs",
+                    Some("kit::retry_line_with_id"),
+                    0 | 1
+                ) | (
+                    "views/people/render.rs",
+                    Some(
+                        "kit::virtual_list"
+                            | "kit::empty_state"
+                            | "kit::desk_card"
+                            | "removal_result::copy_details"
+                    ),
+                    0
+                ) | (
+                    "views/people/sections.rs",
+                    Some("kit::list_row" | "kit::layered" | "Popover::new"),
+                    0
+                )
+            ) {
+                return true;
+            }
             if path == "views/library/render.rs"
                 && matches!(
                     (tail.as_deref(), idx),

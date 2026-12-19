@@ -103,12 +103,19 @@ impl PeopleView {
                     .debug_selector(|| "person-voice-status".into()),
                 )
                 .when(outlier_count > 0, |section| {
-                    section.child(kit::status_line(
-                        "person-voice-outliers",
-                        StatusKind::Attention,
-                        i18n::plural(PluralKey::PeopleSectionOutliers, outlier_count as u64, cx),
-                        cx,
-                    ))
+                    section.child(
+                        kit::status_line(
+                            "person-voice-outliers",
+                            StatusKind::Attention,
+                            i18n::plural(
+                                PluralKey::PeopleSectionOutliers,
+                                outlier_count as u64,
+                                cx,
+                            ),
+                            cx,
+                        )
+                        .w_full(),
+                    )
                 })
         };
         section
@@ -418,6 +425,8 @@ impl PeopleView {
                     message,
                     cx,
                 )
+                .w_full()
+                .debug_selector(|| "person-identity-checks-status".into())
             }))
             .children(
                 ok_checks
@@ -961,7 +970,7 @@ impl PeopleView {
                             cx,
                         ),
                         Err(_) => {
-                            this.message = Some(i18n::t(Key::PeopleSectionOpenFailed, cx).into());
+                            this.message = Some(Key::PeopleSectionOpenFailed.into());
                             this.message_kind = StatusKind::Failed;
                             cx.notify();
                         }
@@ -1279,6 +1288,7 @@ impl PeopleView {
                                         words.text(cx),
                                         cx,
                                     )
+                                    .w_full()
                                     .into_any_element()
                                 } else {
                                     let clip = sample.clip.clone();
@@ -1370,6 +1380,7 @@ impl PeopleView {
 
     /// Directory calls remain bound to the person and the signed-in account.
     fn render_directory(&self, name: &str, cx: &Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
         let dir = &self.directory;
         let accounts = &self.photo_accounts;
         let enabled = !dir.searching && !dir.busy();
@@ -1377,15 +1388,10 @@ impl PeopleView {
             .choices
             .iter()
             .map(|choice| {
-                let label = if choice.available {
-                    choice.label.clone()
-                } else {
-                    i18n::fmt(
-                        Key::PeopleSectionUnavailable,
-                        &[("account", &choice.label)],
-                        cx,
-                    )
-                };
+                let mut label = choice.label_in(locale);
+                if !choice.available {
+                    label = i18n::fmt(Key::PeopleSectionUnavailable, &[("account", &label)], cx);
+                }
                 let mut item =
                     crate::ui::select::OptionItem::new(choice.source.selection_key(), label);
                 item.disabled = !choice.available;
@@ -1498,12 +1504,21 @@ impl PeopleView {
                 kit::status_line(
                     "person-directory-status",
                     StatusKind::Info,
-                    message.clone(),
+                    message.text_in(locale),
                     cx,
                 )
             }))
             .children(accounts.error.as_ref().map(|error| {
-                kit::status_line("photo-account-error", StatusKind::Failed, error.clone(), cx)
+                kit::status_line(
+                    "photo-account-error",
+                    StatusKind::Failed,
+                    failure_text(
+                        i18n::t(Key::PeopleStateCheckAccountsFailed, cx),
+                        &error.user_text_in(locale),
+                        "",
+                    ),
+                    cx,
+                )
             }))
             .child(text_line(
                 "person-photo-label",
@@ -1593,7 +1608,7 @@ impl PeopleView {
                             }
                             .to_owned()
                         },
-                        |choice| choice.label.clone(),
+                        |choice| choice.label_in(i18n::locale(cx)),
                     );
                 let text = match &found.email {
                     Some(email) if found.name.is_some() => format!("{who} · {email} · {origin}"),

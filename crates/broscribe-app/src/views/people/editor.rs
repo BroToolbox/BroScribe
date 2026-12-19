@@ -207,12 +207,7 @@ pub fn conflict_message(fields: &[PersonField], locale: Locale) -> String {
 /// `people edit <person> --spec-stdin`: the spec, notes included, goes on
 /// stdin ([`spec_stdin`]), never in argv.
 pub fn edit_args(person: &PersonId) -> Vec<OsString> {
-    vec![
-        "people".into(),
-        "edit".into(),
-        person.as_str().into(),
-        "--spec-stdin".into(),
-    ]
+    crate::views::settings::args(["people", "edit", person.as_str(), "--spec-stdin"])
 }
 
 pub fn spec_stdin(spec: &PersonEditSpec) -> Vec<u8> {
@@ -221,13 +216,7 @@ pub fn spec_stdin(spec: &PersonEditSpec) -> Vec<u8> {
 
 /// `people undo-edit <person> --undo-id <id>` (the ID is opaque, not data).
 pub fn undo_args(person: &PersonId, undo_id: &str) -> Vec<OsString> {
-    vec![
-        "people".into(),
-        "undo-edit".into(),
-        person.as_str().into(),
-        "--undo-id".into(),
-        undo_id.into(),
-    ]
+    crate::views::settings::args(["people", "undo-edit", person.as_str(), "--undo-id", undo_id])
 }
 
 /// Why a person edit was not saved.
@@ -239,6 +228,15 @@ pub enum SaveRefusal {
     Gone,
     /// Keep the cause until the editor displays it in the active locale.
     Failed(CliError),
+    AddFailed(CliError),
+}
+
+fn edit_failure(heading: Key, error: &CliError, cx: &App) -> String {
+    failure_text(
+        i18n::t(heading, cx),
+        &error.user_text_in(i18n::locale(cx)),
+        "",
+    )
 }
 
 impl SaveRefusal {
@@ -246,11 +244,8 @@ impl SaveRefusal {
         match self {
             SaveRefusal::Conflict(fields) => conflict_message(fields, i18n::locale(cx)),
             SaveRefusal::Gone => i18n::t(Key::PeopleEditGone, cx).to_owned(),
-            SaveRefusal::Failed(error) => failure_text(
-                i18n::t(Key::PeopleEditSaveFailed, cx),
-                &error.user_text_in(i18n::locale(cx)),
-                "",
-            ),
+            SaveRefusal::Failed(error) => edit_failure(Key::PeopleEditSaveFailed, error, cx),
+            SaveRefusal::AddFailed(error) => edit_failure(Key::PeopleEditAddFailed, error, cx),
         }
     }
 }
@@ -298,13 +293,7 @@ pub fn undo_refusal(error: &CliError, cx: &App) -> String {
         "stale_person" => Key::PeopleEditUndoStale,
         "undo_unavailable" => Key::PeopleEditUndoExpired,
         "not_found" => Key::PeopleEditUndoGone,
-        _ => {
-            return failure_text(
-                i18n::t(Key::PeopleEditUndoFailed, cx),
-                &error.user_text_in(i18n::locale(cx)),
-                "",
-            );
-        }
+        _ => return edit_failure(Key::PeopleEditUndoFailed, error, cx),
     };
     i18n::t(key, cx).to_owned()
 }
@@ -339,19 +328,19 @@ pub(super) struct Editor {
     validation_error: Option<(PersonField, Key)>,
     pub(super) last_field: FocusHandle,
     pub(super) _subscriptions: Vec<Subscription>,
-    pub(super) error: Option<String>,
+    pub(super) error: Option<SaveRefusal>,
 }
 
 impl Editor {
-    fn saving_name(&self, cx: &App) -> String {
+    fn saving_name(&self, cx: &App) -> PersonLabel {
         let value = self.name.read(cx).value();
         let name = value.trim();
         if name.is_empty()
             && let Some(before) = &self.baseline
         {
-            return display_name(&before.person, cx);
+            return person_label(&before.person);
         }
-        name.to_owned()
+        PersonLabel::Name(name.to_owned())
     }
 
     pub(super) fn form(&self, cx: &App) -> PersonForm {
@@ -594,7 +583,7 @@ impl PeopleView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |view, cx| {
-                view.finish_save(&person, generation, &saved_name, result, cx)
+                view.finish_save(&person, generation, saved_name, result, cx)
             })
             .ok();
         })
@@ -645,10 +634,7 @@ impl PeopleView {
                     Ok(person) => {
                         if current {
                             view.select(person.id, cx);
-                            view.message = Some(
-                                i18n::fmt(Key::PeopleEditAdded, &[("name", &person.name)], cx)
-                                    .into(),
-                            );
+                            view.message = Some(PeopleMessage::Added(person.name));
                             view.message_kind = StatusKind::Done;
                         }
                         view.state.update(cx, |state, cx| {
@@ -665,11 +651,7 @@ impl PeopleView {
                     Err(error) if current => {
                         if let Some(editor) = &mut view.editor {
                             editor.saving = false;
-                            editor.error = Some(failure_text(
-                                i18n::t(Key::PeopleEditAddFailed, cx),
-                                &error.user_text_in(i18n::locale(cx)),
-                                "",
-                            ));
+                            editor.error = Some(SaveRefusal::AddFailed(error));
                         }
                     }
                     Err(_) => {}
@@ -688,7 +670,7 @@ impl PeopleView {
         &mut self,
         person: &PersonId,
         generation: u64,
-        saved_name: &str,
+        saved_name: PersonLabel,
         result: std::result::Result<Option<String>, SaveRefusal>,
         cx: &mut Context<Self>,
     ) {
@@ -701,11 +683,10 @@ impl PeopleView {
             Ok(undo_id) => {
                 if current {
                     self.editor = None;
-                    let saved = i18n::fmt(Key::PeopleEditSaved, &[("name", saved_name)], cx);
-                    self.message = Some(saved.clone().into());
+                    self.message = Some(PeopleMessage::Saved(saved_name));
                     self.message_kind = StatusKind::Done;
                     self.undo =
-                        undo_id.map(|undo_id| Self::offer_undo(person.clone(), undo_id, saved, cx));
+                        undo_id.map(|undo_id| Self::offer_undo(person.clone(), undo_id, cx));
                     if self.undo.is_some() {
                         self.identity_undo = None;
                         self.own_voice_undo = None;
@@ -723,7 +704,7 @@ impl PeopleView {
                             }
                         }
                     }
-                    editor.error = Some(refusal.message(cx));
+                    editor.error = Some(refusal);
                 }
             }
         }
@@ -734,7 +715,6 @@ impl PeopleView {
     pub(super) fn offer_undo(
         person: PersonId,
         undo_id: String,
-        saved_message: String,
         cx: &mut Context<Self>,
     ) -> PersonUndo {
         let expiry = cx.spawn({
@@ -751,21 +731,17 @@ impl PeopleView {
             person,
             undo_id,
             running: false,
-            saved_message,
             _expiry: expiry,
         }
     }
 
     pub(super) fn expire_undo(&mut self, undo_id: &str, cx: &mut Context<Self>) {
-        if let Some(undo) = self
+        if self
             .undo
             .as_ref()
-            .filter(|undo| undo.undo_id == undo_id && !undo.running)
+            .is_some_and(|undo| undo.undo_id == undo_id && !undo.running)
         {
-            if self.message_kind == StatusKind::Done
-                && self.message.as_ref().map(PeopleMessage::words)
-                    == Some(undo.saved_message.as_str())
-            {
+            if matches!(self.message, Some(PeopleMessage::Saved(_))) {
                 self.message = None;
             }
             self.undo = None;
@@ -822,21 +798,19 @@ impl PeopleView {
         if current {
             self.undo = None;
         }
+        let restored = result.is_ok();
         if current && self.selected.as_ref() == Some(person) {
-            self.message_kind = if result.is_ok() {
+            self.message_kind = if restored {
                 StatusKind::Done
             } else {
                 StatusKind::Failed
             };
-            self.message = Some(
-                (match &result {
-                    Ok(()) => i18n::t(Key::PeopleEditUndone, cx).to_owned(),
-                    Err(error) => undo_refusal(error, cx),
-                })
-                .into(),
-            );
+            self.message = Some(match result {
+                Ok(()) => Key::PeopleEditUndone.into(),
+                Err(error) => PeopleMessage::UndoFailed(error),
+            });
         }
-        if result.is_ok() {
+        if restored {
             self.reload(cx);
         }
         cx.notify();
@@ -1022,14 +996,19 @@ impl PeopleView {
                     StatusKind::Pending,
                     i18n::fmt(
                         Key::PeopleEditSavingPerson,
-                        &[("name", &editor.saving_name(cx))],
+                        &[("name", editor.saving_name(cx).text_in(i18n::locale(cx)))],
                         cx,
                     ),
                     cx,
                 ))
             })
-            .children(editor.error.as_ref().map(|message| {
-                kit::status_line("person-edit-error", StatusKind::Failed, message.clone(), cx)
+            .children(editor.error.as_ref().map(|refusal| {
+                kit::status_line(
+                    "person-edit-error",
+                    StatusKind::Failed,
+                    refusal.message(cx),
+                    cx,
+                )
             }))
             .when(self.pending_selection.is_some(), |form| {
                 let words = editor.baseline.as_ref().map_or_else(

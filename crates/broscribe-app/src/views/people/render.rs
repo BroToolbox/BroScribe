@@ -73,16 +73,12 @@ impl PeopleView {
         }
     }
 
-    fn contacts_result(
-        &self,
-        result: &Result<String, String>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let (kind, text) = match result {
-            Ok(text) => (StatusKind::Done, text),
-            Err(text) => (StatusKind::Failed, text),
+    fn contacts_result(&self, result: &ContactImport, cx: &Context<Self>) -> impl IntoElement {
+        let kind = match result {
+            ContactImport::Imported { .. } => StatusKind::Done,
+            ContactImport::InvalidName | ContactImport::Failed(_) => StatusKind::Failed,
         };
-        kit::status_line("people-import-contacts-result", kind, text.clone(), cx)
+        kit::status_line("people-import-contacts-result", kind, result.text(cx), cx).w_full()
     }
 
     pub(super) fn add_button(&self, cx: &Context<Self>) -> Button {
@@ -102,23 +98,22 @@ impl PeopleView {
         .debug_selector(|| "people-add".into())
     }
 
-    fn message_status(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn message_status(&self, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
         self.message.as_ref().map(|message| {
-            kit::status_line(
-                "people-message",
-                self.message_kind,
-                message.words.clone(),
-                cx,
-            )
-            .when_some(message.copy.clone(), |status, details| {
-                status
-                    .w_full()
-                    .child(crate::views::removal_result::copy_details(
-                        "people-forget-copy",
-                        details,
-                        cx,
-                    ))
-            })
+            kit::status_line("people-message", self.message_kind, message.text(cx), cx)
+                .debug_selector(|| "people-message".into())
+                .when_some(
+                    message.copy_details().map(str::to_owned),
+                    |status, details| {
+                        status
+                            .w_full()
+                            .child(crate::views::removal_result::copy_details(
+                                "people-forget-copy",
+                                details,
+                                cx,
+                            ))
+                    },
+                )
         })
     }
 
@@ -285,7 +280,7 @@ impl PeopleView {
                     .when_some(self.import_contacts_result.as_ref(), |pane, result| {
                         pane.child(self.contacts_result(result, cx))
                     })
-                    .children(self.message_status(cx))
+                    .children(self.message_status(cx).map(|status| status.w_full()))
                     .when(self.record_after_forget, |pane| {
                         pane.child(self.record_voice_button("person-record-after-forget", cx))
                     })
@@ -300,20 +295,26 @@ impl PeopleView {
                         ))
                     })
                     .when(self.incomplete, |pane| {
-                        pane.child(kit::status_line(
-                            "people-incomplete",
-                            StatusKind::Attention,
-                            i18n::t(Key::PeopleListIncomplete, cx),
-                            cx,
-                        ))
+                        pane.child(
+                            kit::status_line(
+                                "people-incomplete",
+                                StatusKind::Attention,
+                                i18n::t(Key::PeopleListIncomplete, cx),
+                                cx,
+                            )
+                            .w_full(),
+                        )
                     })
                     .when(self.people.is_empty() && self.list_loading, |pane| {
-                        pane.child(kit::status_line(
-                            "people-list-loading",
-                            StatusKind::Pending,
-                            i18n::t(Key::PeopleListLoading, cx),
-                            cx,
-                        ))
+                        pane.child(
+                            kit::status_line(
+                                "people-list-loading",
+                                StatusKind::Pending,
+                                i18n::t(Key::PeopleListLoading, cx),
+                                cx,
+                            )
+                            .w_full(),
+                        )
                     }),
             )
             .when(!compact, |pane| pane.child(columns))
@@ -885,7 +886,7 @@ impl PeopleView {
             .when_some(self.import_contacts_result.as_ref(), |pane, result| {
                 pane.child(self.contacts_result(result, cx))
             })
-            .children(self.message.as_ref().map(|message| {
+            .children(self.message_status(cx).map(|status| {
                 let undo = self
                     .undo
                     .as_ref()
@@ -895,8 +896,9 @@ impl PeopleView {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::CONTROL_GAP)
-                    .when(message.copy.is_some(), |row| row.w_full())
-                    .children(self.message_status(cx))
+                    .w_full()
+                    .max_w(PERSON_WIDTH)
+                    .child(status.flex_grow(1.))
                     .children(undo.map(|undo| {
                         button(
                             "person-undo-edit",
@@ -956,12 +958,16 @@ impl PeopleView {
         let pane =
             pane.children(self.recheck_panel(cx))
                 .when(self.merge_blocks_selected(), |pane| {
-                    pane.child(kit::status_line(
-                        "person-pending-merge",
-                        StatusKind::Attention,
-                        i18n::t(Key::PeopleListPendingMerge, cx),
-                        cx,
-                    ))
+                    pane.child(
+                        kit::status_line(
+                            "person-pending-merge",
+                            StatusKind::Attention,
+                            i18n::t(Key::PeopleListPendingMerge, cx),
+                            cx,
+                        )
+                        .w_full()
+                        .max_w(PERSON_WIDTH),
+                    )
                     .child(kit::text_action(
                         "person-resume-in-review",
                         i18n::t(Key::PeopleSectionReview, cx),
@@ -980,12 +986,16 @@ impl PeopleView {
                     |this, _, cx| this.load_detail(cx),
                 ))
             } else if self.detail_loading {
-                pane.child(kit::status_line(
-                    "person-detail-loading",
-                    StatusKind::Pending,
-                    i18n::t(Key::PeopleListPersonLoading, cx),
-                    cx,
-                ))
+                pane.child(
+                    kit::status_line(
+                        "person-detail-loading",
+                        StatusKind::Pending,
+                        i18n::t(Key::PeopleListPersonLoading, cx),
+                        cx,
+                    )
+                    .w_full()
+                    .max_w(PERSON_WIDTH),
+                )
             } else {
                 pane
             };
