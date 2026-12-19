@@ -731,6 +731,8 @@ fn launched(
         cx,
     );
     state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+    // Dictation shortcuts work in a normal and an accessory launch alike.
+    crate::dictation::DictationController::install(&state, cx);
     let autostart = std::env::current_exe()
         .ok()
         .map(|exe| Arc::from(NativePlatform::autostart(exe)));

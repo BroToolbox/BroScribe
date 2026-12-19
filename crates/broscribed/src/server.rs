@@ -467,6 +467,10 @@ mod tests {
                 Call::DictationCancel {
                     dictation_id: id.clone(),
                 },
+                Call::DictationSetTranslate {
+                    dictation_id: id.clone(),
+                    translate_to: None,
+                },
                 Call::DictationStatus,
                 Call::DictationRecentsList { before: None },
                 Call::DictationRecentsDelete { id },

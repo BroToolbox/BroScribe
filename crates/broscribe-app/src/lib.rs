@@ -6,6 +6,7 @@
 rust_i18n::i18n!("locales/widgets");
 
 pub mod daemon;
+pub mod dictation;
 pub mod entry;
 pub mod generation;
 pub mod i18n;

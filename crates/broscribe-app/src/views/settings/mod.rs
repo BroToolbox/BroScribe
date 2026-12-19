@@ -71,6 +71,7 @@ use crate::views::update::UpdateView;
 
 mod about_page;
 mod calendars;
+mod dictation;
 mod general;
 mod maintenance;
 mod notifications;
@@ -1604,6 +1605,8 @@ pub struct SettingsView {
     _subscriptions: Vec<Subscription>,
     daemon_entity_id: Option<gpui::EntityId>,
     daemon_subscriptions: Vec<Subscription>,
+    /// Settings › Dictation's shortcut recorder and its last answer.
+    dictation: dictation::DictationSettings,
 }
 
 impl SettingsView {
@@ -1951,7 +1954,16 @@ impl SettingsView {
             _subscriptions: subscriptions,
             daemon_entity_id: None,
             daemon_subscriptions: Vec::new(),
+            dictation: dictation::DictationSettings::new(cx),
         };
+        if let Some(controller) = state.read(cx).dictation().cloned() {
+            this._subscriptions
+                .push(cx.observe(&controller, |this, _, cx| {
+                    if this.window_page == Some(SettingsPage::Dictation) {
+                        cx.notify();
+                    }
+                }));
+        }
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
             .push(cx.observe(&downloads, |this, _, cx| {
@@ -2449,6 +2461,12 @@ impl SettingsView {
     fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         match page {
             SettingsPage::General => self.reload_agent_status(cx),
+            SettingsPage::Dictation => {
+                self.load_mics(cx);
+                if let Some(controller) = self.state.read(cx).dictation().cloned() {
+                    controller.update(cx, |ctl, cx| ctl.refresh_permissions(cx));
+                }
+            }
             SettingsPage::Recording => {
                 self.load_mics(cx);
                 self.load_meeting_apps(cx);
@@ -8011,11 +8029,13 @@ mod tests {
                     SettingsPage::Storage => &["Preview retention"],
                     SettingsPage::Privacy => &["Uninstall BroScribe…"],
                     SettingsPage::About => &["Third-party licenses"],
+                    SettingsPage::Dictation => &[
+                        "Hold to talk",
+                        "Mute the computer while dictating",
+                        "Remove hesitations",
+                    ],
                     _ => &[],
                 };
-                if page == SettingsPage::Dictation {
-                    continue;
-                }
                 crate::ui::kit::assert_tab_region(
                     visual,
                     &format!("{} at {size:?}", page.title()),

@@ -1839,16 +1839,7 @@ impl SettingsView {
                             .self_start(),
                         ),
                 ),
-            SettingsPage::Dictation => content.child(
-                group(cx).child(
-                    muted(
-                        "settings-dictation-placeholder",
-                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsDictationPlaceholder),
-                        cx,
-                    )
-                    .text_role(TextRole::Body),
-                ),
-            ),
+            SettingsPage::Dictation => self.append_dictation_pane(content, cx),
             SettingsPage::Storage => self.append_storage_pane(content, cx),
             SettingsPage::SummariesAndAi => self.append_summaries_and_ai_pane(content, cx),
             SettingsPage::SummaryTemplates => content.child(

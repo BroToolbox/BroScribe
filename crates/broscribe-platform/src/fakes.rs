@@ -1542,6 +1542,30 @@ impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
     }
 }
 
+/// Records each cue instead of playing it.
+#[derive(Default)]
+pub struct FakeCuePlayer {
+    pub unavailable: std::sync::atomic::AtomicBool,
+    plays: Mutex<Vec<(usize, u32)>>,
+}
+
+impl FakeCuePlayer {
+    /// Sample count and rate of each cue played so far.
+    pub fn plays(&self) -> Vec<(usize, u32)> {
+        lock(&self.plays).clone()
+    }
+}
+
+impl CuePlayer for FakeCuePlayer {
+    fn play(&self, samples: Arc<[f32]>, sample_rate: u32) -> Result<()> {
+        if self.unavailable.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Unsupported("no sound output".into()));
+        }
+        lock(&self.plays).push((samples.len(), sample_rate));
+        Ok(())
+    }
+}
+
 pub struct FakeDelivery {
     pub text: String,
     pub options: DeliveryOptions,

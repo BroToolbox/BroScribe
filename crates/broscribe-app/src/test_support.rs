@@ -359,3 +359,203 @@ impl LogCapture {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
+
+/// The bounds of the painted element whose ID is `id`, if any.
+pub(crate) fn bounds_of(
+    vcx: &mut gpui::VisualTestContext,
+    id: &str,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                node.path()
+                    .last()
+                    .is_some_and(|last| last.to_string() == id)
+            })
+            .map(|node| node.bounds())
+    })
+}
+
+/// Clicks the centre of the painted element `id`.
+pub(crate) fn click_id(vcx: &mut gpui::VisualTestContext, id: &str) {
+    let bounds = bounds_of(vcx, id).unwrap_or_else(|| panic!("{id} not painted"));
+    vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+}
+
+/// A synthetic profile with `edit` applied and saved, as the app opens it.
+pub(crate) fn dictation_state(
+    cx: &mut gpui::TestAppContext,
+    dir: &Path,
+    edit: impl FnOnce(&mut broscribe_core::config::Config),
+) -> gpui::Entity<crate::state::AppState> {
+    use broscribe_platform::fakes::FakePaths;
+    use gpui::AppContext as _;
+    let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+    let mut config = broscribe_core::config::Config::default();
+    config
+        .setup
+        .completed_steps
+        .push(crate::views::setup::ASSISTANT_DONE.into());
+    edit(&mut config);
+    config.save(&paths.data_dir).unwrap();
+    let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
+    let cli = native_cli_path(&dir.join("no-such-cli"));
+    cx.new(|cx| crate::state::AppState::new(app_init(paths, config, library, cli), cx))
+}
+
+/// Shares a fake hotkey monitor between the controller and the test.
+pub(crate) struct SharedMonitor(
+    pub std::sync::Arc<broscribe_platform::fakes::FakeGlobalHotkeyMonitor>,
+);
+
+impl broscribe_platform::GlobalHotkeyMonitor for SharedMonitor {
+    fn capabilities(&self) -> broscribe_platform::HotkeyCapabilities {
+        self.0.capabilities()
+    }
+
+    fn permissions(&self) -> broscribe_platform::HotkeyPermissions {
+        self.0.permissions()
+    }
+
+    fn start(
+        &self,
+        bindings: broscribe_platform::HotkeyBindings,
+        on_event: broscribe_platform::HotkeyCallback,
+    ) -> broscribe_platform::Result<(
+        Box<dyn broscribe_platform::HotkeySubscription>,
+        broscribe_platform::HotkeyRegistrationReport,
+    )> {
+        self.0.start(bindings, on_event)
+    }
+}
+
+/// An overlay that can float a popup and may have a camera notch.
+#[derive(Default)]
+pub(crate) struct FakeOverlay {
+    pub panel: bool,
+    pub notch: std::cell::Cell<bool>,
+}
+
+struct FakePresence;
+impl broscribe_platform::overlay::OverlayPresence for FakePresence {}
+
+impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
+    fn capability(&self) -> broscribe_platform::overlay::OverlayCapability {
+        if self.panel {
+            broscribe_platform::overlay::OverlayCapability::NonactivatingPanel
+        } else {
+            broscribe_platform::overlay::OverlayCapability::Standard
+        }
+    }
+
+    fn notch_geometry_at_pointer(&self) -> Option<broscribe_platform::overlay::NotchGeometry> {
+        use broscribe_platform::overlay::{NotchGeometry, OverlayRect};
+        self.notch.get().then(|| NotchGeometry {
+            screen_frame: OverlayRect::new(0., 0., 1512., 982.),
+            notch_rect: OverlayRect::new(656., 950., 200., 32.),
+            top_inset: 32.,
+        })
+    }
+
+    fn present_dictation_popup(
+        &self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+        _: broscribe_platform::overlay::DictationOverlayPlacement,
+    ) -> broscribe_platform::Result<Box<dyn broscribe_platform::overlay::OverlayPresence>> {
+        Ok(Box::new(FakePresence))
+    }
+
+    fn reposition_dictation_popup(
+        &self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+        _: broscribe_platform::overlay::DictationOverlayPlacement,
+    ) -> broscribe_platform::Result<()> {
+        Ok(())
+    }
+}
+
+/// The fakes behind a test's dictation controller.
+pub(crate) struct DictationFakes {
+    pub controller: gpui::Entity<crate::dictation::DictationController>,
+    pub monitor: std::sync::Arc<broscribe_platform::fakes::FakeGlobalHotkeyMonitor>,
+    pub output: std::sync::Arc<broscribe_platform::fakes::FakeDictationOutput>,
+    pub cues: std::sync::Arc<broscribe_platform::fakes::FakeCuePlayer>,
+    pub link: std::sync::Arc<crate::dictation::link::FakeLink>,
+}
+
+/// A synthetic app in front, as a shortcut would find it.
+pub(crate) fn fake_target() -> broscribe_platform::TargetApp {
+    broscribe_platform::TargetApp {
+        pid: 4242,
+        bundle_id: Some("org.example.notes".into()),
+        window_id: Some(7),
+        app_name: "Example Notes".into(),
+        secure_input: false,
+    }
+}
+
+/// Attaches a dictation controller on fakes (macOS defaults) to `state`.
+pub(crate) fn attach_dictation(
+    state: &gpui::Entity<crate::state::AppState>,
+    overlay: std::rc::Rc<FakeOverlay>,
+    cx: &mut gpui::TestAppContext,
+) -> DictationFakes {
+    use broscribe_platform::fakes::{FakeCuePlayer, FakeDictationOutput, FakeGlobalHotkeyMonitor};
+    use gpui::AppContext as _;
+    use std::sync::Arc;
+    let monitor = Arc::new(FakeGlobalHotkeyMonitor::default());
+    let output = Arc::new(FakeDictationOutput::new(fake_target()));
+    let cues = Arc::new(FakeCuePlayer::default());
+    let link = Arc::new(crate::dictation::link::FakeLink::default());
+    let platform = crate::dictation::DictationPlatform {
+        monitor: Box::new(SharedMonitor(monitor.clone())),
+        output: output.clone(),
+        cues: cues.clone(),
+        overlay,
+        link: link.clone(),
+        host: broscribe_platform::HostPlatform::MacOs,
+    };
+    let controller =
+        cx.new(|cx| crate::dictation::DictationController::new(state.clone(), platform, cx));
+    state.update(cx, |state, _| state.attach_dictation(controller.clone()));
+    cx.run_until_parked();
+    DictationFakes {
+        controller,
+        monitor,
+        output,
+        cues,
+        link,
+    }
+}
+
+/// Saves a synthetic dictation to the profile's Recent, as the agent does.
+pub(crate) fn save_recent(
+    data_dir: &Path,
+    text: &str,
+    target_app: Option<&str>,
+    original: Option<(&str, &str, &str)>,
+) -> broscribe_core::dictation::DictationEntry {
+    use broscribe_core::dictation::{
+        DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
+    };
+    let entry = DictationEntry {
+        schema_version: DictationEntry::SCHEMA_VERSION,
+        id: DictationId::generate(),
+        created_at: chrono::Local::now().fixed_offset(),
+        target_app: target_app.map(str::to_owned),
+        text: text.into(),
+        original_text: original.map(|(text, _, _)| text.to_owned()),
+        source_language: original.map(|(_, source, _)| source.to_owned()),
+        target_language: original.map(|(_, _, target)| target.to_owned()),
+        ai_rewritten: false,
+        audio_file: None,
+        audio_expires_at: None,
+        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
+    };
+    DictationStore::new(data_dir)
+        .append_without_retention(entry)
+        .unwrap()
+}

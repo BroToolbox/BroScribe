@@ -238,7 +238,7 @@ impl SettingsView {
         )
     }
 
-    fn render_speech_word_list_section(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_speech_word_list_section(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let state = self.state.read(cx);
         let config = state.config();

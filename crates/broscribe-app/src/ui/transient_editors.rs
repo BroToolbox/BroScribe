@@ -72,11 +72,15 @@ const SURFACES: &[Surface] = &[
     ("ui/kit/menu.rs", "show", Menu, 1, Component),
     ("ui/windows.rs", "quit_dialog", Confirm, 1, SharedConfirmation),
     ("views/delete_meeting.rs", "present", Confirm, 1, SharedConfirmation),
+    // The dictation popup's language search: Esc closes the list and
+    // returns focus to the popup (the_translate_chip_searches_languages_and_escape_closes_the_list_first).
+    ("views/dictation/popup.rs", "new", Field, 1, In("Dictation popup language list")),
     ("views/generate.rs", "credit_instructions", Popover, 1, Component),
     ("views/generate.rs", "new", Field, 2, In("Run options")),
     ("views/generate.rs", "open_options", Dialog, 1, Component),
     ("views/generate.rs", "options_trigger", Popover, 1, Component),
     ("views/import_sheet.rs", "new", Field, 2, In("Import dialog")),
+    ("views/settings/dictation.rs", "confirm_clear_recents", Confirm, 1, SharedConfirmation),
     ("views/settings/integrations.rs", "account_menu", Menu, 1, Component),
     ("views/settings/integrations.rs", "ensure_direct_inputs", Field, 1, Persistent),
     ("views/settings/integrations.rs", "open_catalog", Dialog, 1, Component),

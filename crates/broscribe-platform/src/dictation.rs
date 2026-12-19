@@ -282,6 +282,20 @@ pub trait SystemAudioMuter: Send + Sync {
     fn recover_from_crash_marker(&self, crash_marker: &Path) -> Result<bool>;
 }
 
+/// Plays short sound cues, such as the dictation chimes, on the default output.
+pub trait CuePlayer: Send + Sync {
+    /// Starts mono `samples` at `sample_rate` and returns without waiting for them.
+    fn play(&self, samples: Arc<[f32]>, sample_rate: u32) -> Result<()>;
+}
+
+pub struct UnsupportedCuePlayer;
+
+impl CuePlayer for UnsupportedCuePlayer {
+    fn play(&self, _: Arc<[f32]>, _: u32) -> Result<()> {
+        Err(Error::Unsupported("sound output is unavailable".into()))
+    }
+}
+
 pub struct UnsupportedGlobalHotkeyMonitor;
 
 impl GlobalHotkeyMonitor for UnsupportedGlobalHotkeyMonitor {

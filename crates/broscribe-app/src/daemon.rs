@@ -266,7 +266,7 @@ impl Transport for SocketTransport {
     fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
         let mut client = Client::connect_daemon(&self.socket, DEFAULT_TIMEOUT)
             .map_err(|e| IpcError::new(AGENT_UNREACHABLE, e.to_string()))?
-            .ok_or_else(|| IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running"))?;
+            .ok_or_else(agent_unreachable)?;
         require_operational_agent(&mut client)?;
         Ok(Box::new(client.subscribe().map_err(agent_call_error)?))
     }
@@ -299,7 +299,7 @@ impl Transport for SocketTransport {
             }
             let mut client = Client::connect_daemon(&self.socket, DEFAULT_TIMEOUT)
                 .map_err(|e| IpcError::new(AGENT_UNREACHABLE, e.to_string()))?
-                .ok_or_else(|| IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running"))?;
+                .ok_or_else(agent_unreachable)?;
             match client.call(call) {
                 Ok(value) => {
                     if poolable {
@@ -317,6 +317,11 @@ impl Transport for SocketTransport {
             }
         }
     }
+}
+
+/// No agent answers on the profile's socket.
+pub(crate) fn agent_unreachable() -> IpcError {
+    IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running")
 }
 
 /// Only a current, explicitly normal-operational agent authorizes normal UI.

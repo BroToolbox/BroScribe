@@ -61,7 +61,7 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/actions/render.rs", "pane", "actions-rows", Tab("actions_tab_reveals_virtual_row_controls")),
     ("views/actions/render.rs", "render", "actions-page", Tab("r13_empty_actions_page_tab_reveals_its_action")),
     ("views/activity/render.rs", "render_page", "activity-page", Tab("activity_page_scrolls_confirms_preserves_feedback_and_fences_late_focus")),
-    ("views/interim.rs", "dictation_page", "dictation-page", TextOnly("interim_pages_tab_reveal_controls_and_scroll_safely", "Dictation")),
+    ("views/dictation/mod.rs", "render", "dictation-page", Tab("dictation_tab_reveals_its_controls_and_fits_french_at_880")),
     ("views/panel/view/live.rs", "render_live", "live-page", Tab("interim_pages_tab_reveal_controls_and_scroll_safely")),
     ("views/generate.rs", "credit_instructions", "credit-instructions-text", TextOnly("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport", "Custom instructions")),
     ("views/generate.rs", "open_options", "generate-options-dialog-body", Tab("r13_run_options_dialog_tab_reveals_every_option")),

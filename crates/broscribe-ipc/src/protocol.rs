@@ -257,6 +257,14 @@ pub enum Call {
     DictationCancel {
         dictation_id: broscribe_core::dictation::DictationId,
     },
+    /// Changes the translation target of the connection's dictation until
+    /// its final audio is sent; `None` keeps the spoken language.
+    #[serde(rename = "dictation.translate")]
+    DictationSetTranslate {
+        dictation_id: broscribe_core::dictation::DictationId,
+        #[serde(default)]
+        translate_to: Option<String>,
+    },
     #[serde(rename = "dictation.status")]
     DictationStatus,
     #[serde(rename = "dictation.recents.list")]
@@ -620,6 +628,7 @@ impl Call {
             Call::DictationStart(_) => "dictation.start",
             Call::DictationFinish { .. } => "dictation.finish",
             Call::DictationCancel { .. } => "dictation.cancel",
+            Call::DictationSetTranslate { .. } => "dictation.translate",
             Call::DictationStatus => "dictation.status",
             Call::DictationRecentsList { .. } => "dictation.recents.list",
             Call::DictationRecentsDelete { .. } => "dictation.recents.delete",
@@ -696,6 +705,7 @@ impl Call {
             Call::DictationStart(_)
                 | Call::DictationFinish { .. }
                 | Call::DictationCancel { .. }
+                | Call::DictationSetTranslate { .. }
                 | Call::DictationWarmup
                 | Call::DictationStatus
                 | Call::DictationRecentsList { .. }

@@ -499,6 +499,36 @@ impl Manager {
             .is_some_and(|active| !active.meeting_pending)
     }
 
+    /// Retargets translation until the final audio goes to the worker.
+    pub(crate) fn set_translate(
+        &self,
+        owner: ConnectionId,
+        id: &DictationId,
+        translate_to: Option<String>,
+    ) -> Result<(), IpcError> {
+        let translate_to = translate_to
+            .map(|tag| {
+                normalize_translate_language(tag.trim()).ok_or_else(|| {
+                    IpcError::new(
+                        IpcError::INVALID_REQUEST,
+                        "translation needs a BCP 47 language tag",
+                    )
+                })
+            })
+            .transpose()?;
+        let mut state = lock(&self.state);
+        state.check_owner(owner, id)?;
+        let active = state.active.as_mut().expect("owned dictation is active");
+        if active.final_sent {
+            return Err(IpcError::new(
+                "dictation_processing",
+                "The dictation is already being written.",
+            ));
+        }
+        active.params.translate_to = translate_to;
+        Ok(())
+    }
+
     pub(crate) fn cancel(&self, owner: ConnectionId, id: &DictationId) -> Result<(), IpcError> {
         let _operation = lock(&self.operation);
         lock(&self.state).check_owner(owner, id)?;
@@ -2534,6 +2564,44 @@ mod tests {
         assert!(entry.audio_file.is_none());
         assert!(entry.audio_expires_at.is_none());
         assert_eq!(fixture.manager.store.list().unwrap(), vec![*entry]);
+    }
+
+    #[test]
+    fn translation_target_changes_only_for_the_owner_before_final_audio() {
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let (id, _rec) = fixture.start();
+        let manager = &fixture.manager;
+        let target = || {
+            lock(&manager.state)
+                .active
+                .as_ref()
+                .unwrap()
+                .params
+                .translate_to
+                .clone()
+        };
+        manager
+            .set_translate(OWNER, &id, Some(" FR ".into()))
+            .unwrap();
+        assert_eq!(target().as_deref(), Some("fr"));
+        assert_eq!(
+            manager
+                .set_translate(OWNER, &id, Some("off".into()))
+                .unwrap_err()
+                .code,
+            IpcError::INVALID_REQUEST
+        );
+        assert_eq!(
+            manager.set_translate(OTHER, &id, None).unwrap_err().code,
+            "dictation_not_owned"
+        );
+        manager.set_translate(OWNER, &id, None).unwrap();
+        assert_eq!(target(), None);
+        lock(&manager.state).active.as_mut().unwrap().final_sent = true;
+        assert_eq!(
+            manager.set_translate(OWNER, &id, None).unwrap_err().code,
+            "dictation_processing"
+        );
     }
 
     #[test]

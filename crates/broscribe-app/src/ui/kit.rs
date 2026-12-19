@@ -2851,22 +2851,32 @@ pub enum Face {
 }
 
 fn bro_wordmark(colours: &super::brand::Brand) -> StyledText {
+    bro_wordmark_in(colours.bro_text, colours.bro_cursor)
+}
+
+fn bro_wordmark_in(text: Hsla, cursor: Hsla) -> StyledText {
     StyledText::new("Bro_").with_highlights([
         (
             0..3,
             HighlightStyle {
-                color: Some(colours.bro_text),
+                color: Some(text),
                 ..Default::default()
             },
         ),
         (
             3..4,
             HighlightStyle {
-                color: Some(colours.bro_cursor),
+                color: Some(cursor),
                 ..Default::default()
             },
         ),
     ])
+}
+
+/// `Bro_` at `size` in explicit inks, for a face drawn on a fixed ground
+/// (the dictation popup in the notch is black in every theme).
+pub(crate) fn bro_mark(size: Pixels, text: Hsla, cursor: Hsla) -> Div {
+    super::type_scale::bro_art_text(div(), size).child(bro_wordmark_in(text, cursor))
 }
 
 fn bro_tile_shell(size: Pixels, cx: &App) -> Div {

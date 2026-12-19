@@ -1809,6 +1809,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                         ))
             }
             "views/meeting/recording_actions.rs" => recording_protocol_literal(value),
+            "dictation/shortcuts.rs" => dictation_shortcut_literal(value, kind),
             "views/meeting/mod.rs" => {
                 kind == "hardcoded format template"
                     && matches!(value, "speaker- " | "live-review- ")
@@ -2527,13 +2528,71 @@ fn generation_protocol_literal(value: &str) -> bool {
 
 // Deletion preview and retry wire values, CLI arguments and stable control IDs.
 #[rustfmt::skip]
+/// Shortcut chords as the config stores them, key names as keycaps show them
+/// (the platform's own key labels, not translated), and the config's
+/// shortcut names in conflict reports.
+fn dictation_shortcut_literal(value: &str, kind: &str) -> bool {
+    if kind == "hardcoded format template" {
+        return value == "F ";
+    }
+    matches!(
+        value,
+        "Fn" | "RightCtrl"
+            | "Option+Space"
+            | "Option+Shift+Space"
+            | "Ctrl+Shift+Space"
+            | "Ctrl+Alt+Space"
+            | "Space"
+            | "Esc"
+            | "Enter"
+            | "Tab"
+            | "Backspace"
+            | "Ctrl"
+            | "Alt"
+            | "Shift"
+            | "Win"
+            | "Ctrl+"
+            | "Option+"
+            | "Shift+"
+            | "Command+"
+            | "hold"
+            | "toggle"
+            | "ai"
+    )
+}
+
 fn recording_protocol_literal(value: &str) -> bool {
-    matches!(value, "legacy_recording_kept" | "legacy_audio" | "already_absent" | "cannot_inspect" | "override"
-        | "keep" | "deleted" | "library_busy" | "delete_now" | "available" | "retention" | "delete-now"
-        | "--dry-run" | "--record-refusal" | "--yes" | "--expected-recording" | "models" | "list"
-        | "details-delete-recording" | "popover-keep-recording" | "details-keep-recording"
-        | "more-recording-retention" | "meeting-recording-retention" | "popover-retention-write"
-        | "popover-delete-recording" | "--from-other-profile" | "confirm_recording" | "cleanup_not_pending")
+    matches!(
+        value,
+        "legacy_recording_kept"
+            | "legacy_audio"
+            | "already_absent"
+            | "cannot_inspect"
+            | "override"
+            | "keep"
+            | "deleted"
+            | "library_busy"
+            | "delete_now"
+            | "available"
+            | "retention"
+            | "delete-now"
+            | "--dry-run"
+            | "--record-refusal"
+            | "--yes"
+            | "--expected-recording"
+            | "models"
+            | "list"
+            | "details-delete-recording"
+            | "popover-keep-recording"
+            | "details-keep-recording"
+            | "more-recording-retention"
+            | "meeting-recording-retention"
+            | "popover-retention-write"
+            | "popover-delete-recording"
+            | "--from-other-profile"
+            | "confirm_recording"
+            | "cleanup_not_pending"
+    )
 }
 
 // The maintenance report is a projection of CLI JSON. Keep the vocabulary
@@ -2747,6 +2806,13 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
     if matches!((path, name.as_str()),
         ("ui/format.rs", "LANGUAGE_NAMES" | "EN" | "PT" | "FR") | ("jobs.rs", "OPERATIONS"))
         && matches!(item.expr.as_ref(), Expr::Array(_) | Expr::Reference(_))
+    {
+        return true;
+    }
+    // Settings › Dictation's save-progress keys, one per section.
+    if path == "views/settings/dictation.rs"
+        && name.chars().all(|c| c.is_ascii_uppercase())
+        && value.as_ref().is_some_and(|s| s.starts_with("dictation-"))
     {
         return true;
     }

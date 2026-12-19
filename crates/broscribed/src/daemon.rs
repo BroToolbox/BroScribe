@@ -1617,6 +1617,7 @@ impl Daemon {
             Call::DictationStart(_)
             | Call::DictationFinish { .. }
             | Call::DictationCancel { .. }
+            | Call::DictationSetTranslate { .. }
             | Call::DictationStatus
             | Call::DictationRecentsList { .. }
             | Call::DictationWarmup => {
@@ -6583,6 +6584,14 @@ fn dictation_call(
         Call::DictationCancel { dictation_id } => {
             s.dictation.cancel(owner()?.0.id, &dictation_id)?;
             Ok(json!({"cancelled": true}))
+        }
+        Call::DictationSetTranslate {
+            dictation_id,
+            translate_to,
+        } => {
+            s.dictation
+                .set_translate(owner()?.0.id, &dictation_id, translate_to)?;
+            Ok(json!({"translate_to_set": true}))
         }
         Call::DictationStatus => to_value(&s.dictation.status()),
         Call::DictationRecentsList { before } => to_value(&s.dictation.recents(before.as_ref())?),
