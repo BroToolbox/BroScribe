@@ -1254,12 +1254,8 @@ pub(crate) use crate::model_catalog::{
 
 /// “Couldn't open that folder as a library. {Cause}.” (SET-64, WRT-08).
 #[cfg(test)]
-pub(crate) fn library_open_failure(cause: &str) -> String {
-    failure_text(
-        i18n::t_in(Locale::EnUs, Key::FeedbackSettingsLibraryOpen),
-        cause,
-        "",
-    )
+pub(crate) fn library_open_failure(error: broscribe_core::Error) -> String {
+    SettingNotice::library_open_failure(error).text_in(Locale::EnUs)
 }
 
 /// Only an empty folder or a recognizable library can be opened for writing.
@@ -1304,60 +1300,9 @@ fn open_chosen_library(path: &Path) -> Result<Library> {
     }
     Err(Error::Service {
         code: "not_a_library",
-        message: "This folder already contains files and isn't a BroScribe library. Choose an empty folder or an existing BroScribe library.".into(),
+        message: i18n::t_in(Locale::EnUs, Key::SettingsLibraryNotLibrary).into(),
     })
 }
-
-#[test]
-fn folder_picker_refuses_to_initialize_a_nonempty_nonlibrary_folder() {
-    use broscribe_core::paths::{INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
-
-    let dir = tempfile::tempdir().unwrap();
-    let unrelated = dir.path().join("unrelated");
-    std::fs::create_dir(&unrelated).unwrap();
-    let existing = unrelated.join(".synthetic-file");
-    std::fs::write(&existing, b"synthetic").unwrap();
-    for folder in ["2026", PEOPLE_DIR, INDEX_DIR] {
-        assert_eq!(
-            open_chosen_library(&unrelated).unwrap_err().code(),
-            "not_a_library"
-        );
-        std::fs::create_dir(unrelated.join(folder)).unwrap();
-    }
-    assert_eq!(
-        open_chosen_library(&unrelated).unwrap_err().code(),
-        "not_a_library"
-    );
-    assert!(!unrelated.join(QUEUE_DIR).exists());
-    assert_eq!(std::fs::read(existing).unwrap(), b"synthetic");
-
-    let empty = dir.path().join("empty");
-    std::fs::create_dir(&empty).unwrap();
-    let first = open_chosen_library(&empty).unwrap();
-    assert_eq!(open_chosen_library(&empty).unwrap().root(), first.root());
-}
-
-#[test]
-fn folder_picker_accepts_folders_with_only_os_metadata_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let names = [".DS_Store", "Desktop.INI", "THUMBS.DB", "._synthetic"];
-    for name in names {
-        std::fs::write(dir.path().join(name), b"metadata").unwrap();
-    }
-    open_chosen_library(dir.path()).unwrap();
-    for name in names {
-        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"metadata");
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("._directory")).unwrap();
-    assert_eq!(
-        open_chosen_library(dir.path()).unwrap_err().code(),
-        "not_a_library"
-    );
-}
-
-// ---- enrollment passage files ----
 
 // ---------------------------------------------------------------------------
 // The view
@@ -1372,6 +1317,15 @@ enum SettingNotice {
 }
 
 impl SettingNotice {
+    fn library_open_failure(error: broscribe_core::Error) -> Self {
+        let cause = if error.code() == "not_a_library" {
+            setup::SetupCause::Label(Key::SettingsLibraryNotLibrary)
+        } else {
+            setup::SetupCause::core(error)
+        };
+        Self::Failure(Key::FeedbackSettingsLibraryOpen, cause)
+    }
+
     fn is_error(&self) -> bool {
         matches!(self, Self::Failed(_) | Self::Failure(..))
     }
@@ -3295,18 +3249,7 @@ impl SettingsView {
                 Err(e) => {
                     this.library_switch = LibrarySwitch::Idle;
                     tracing::warn!(code = e.code(), "opening the chosen library");
-                    this.report_setting(
-                        "library",
-                        SettingNotice::Failure(
-                            Key::FeedbackSettingsLibraryOpen,
-                            if e.code() == "not_a_library" {
-                                setup::SetupCause::Label(Key::SettingsLibraryNotLibrary)
-                            } else {
-                                setup::SetupCause::core(e)
-                            },
-                        ),
-                        cx,
-                    )
+                    this.report_setting("library", SettingNotice::library_open_failure(e), cx)
                 }
             })
             .ok();
@@ -5226,6 +5169,59 @@ mod tests {
             width + padding * 2. <= field.bounds().size.width,
             "hint width {width}, field {:?}",
             field.bounds()
+        );
+    }
+
+    #[test]
+    fn folder_picker_refuses_to_initialize_a_nonempty_nonlibrary_folder() {
+        use broscribe_core::paths::{INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
+
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = dir.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        let existing = unrelated.join(".synthetic-file");
+        std::fs::write(&existing, b"synthetic").unwrap();
+        for folder in ["2026", PEOPLE_DIR, INDEX_DIR] {
+            assert_eq!(
+                open_chosen_library(&unrelated).unwrap_err().code(),
+                "not_a_library"
+            );
+            std::fs::create_dir(unrelated.join(folder)).unwrap();
+        }
+        let error = open_chosen_library(&unrelated).unwrap_err();
+        assert_eq!(error.code(), "not_a_library");
+        let notice = SettingNotice::library_open_failure(error);
+        for locale in Locale::ALL {
+            let text = notice.text_in(locale);
+            assert!(text.contains(i18n::t_in(locale, Key::SettingsLibraryNotLibrary)));
+            assert!(!text.contains("unrelated"));
+        }
+        assert!(!unrelated.join(QUEUE_DIR).exists());
+        assert_eq!(std::fs::read(existing).unwrap(), b"synthetic");
+
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let first = open_chosen_library(&empty).unwrap();
+        assert_eq!(open_chosen_library(&empty).unwrap().root(), first.root());
+    }
+
+    #[test]
+    fn folder_picker_accepts_folders_with_only_os_metadata_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [".DS_Store", "Desktop.INI", "THUMBS.DB", "._synthetic"];
+        for name in names {
+            std::fs::write(dir.path().join(name), b"metadata").unwrap();
+        }
+        open_chosen_library(dir.path()).unwrap();
+        for name in names {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"metadata");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("._directory")).unwrap();
+        assert_eq!(
+            open_chosen_library(dir.path()).unwrap_err().code(),
+            "not_a_library"
         );
     }
 

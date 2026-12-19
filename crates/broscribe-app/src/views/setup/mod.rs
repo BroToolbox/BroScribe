@@ -460,6 +460,30 @@ struct DownloadModel {
     installed: bool,
 }
 
+// The registry's proper name while the catalog is unavailable.
+const LINUX_OCR_NAME: &str = "Ocrs Tile OCR (Linux)";
+
+impl DownloadModel {
+    fn linux_ocr(list: &crate::model_catalog::ModelsList) -> Self {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        if let Some(row) = list.rows.iter().find(|row| row.id == LINUX_OCR_MODEL_ID) {
+            Self {
+                id: row.id.clone(),
+                name: list.registry_name(&row.id).map(str::to_owned),
+                bytes: row.bytes,
+                installed: row.installed(),
+            }
+        } else {
+            Self {
+                id: LINUX_OCR_MODEL_ID.into(),
+                name: Some(LINUX_OCR_NAME.into()),
+                bytes: LINUX_OCR_MODEL_BYTES,
+                installed: false,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DownloadPurpose {
     SpeechProfile { fingerprint: String },
@@ -743,7 +767,6 @@ impl ModelDownloads {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> bool {
-        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
         if self.running()
             || self.saving_completion
             || state
@@ -754,26 +777,7 @@ impl ModelDownloads {
         {
             return false;
         }
-        let model = {
-            let catalog = state.read(cx).model_catalog().read(cx);
-            catalog
-                .list()
-                .rows
-                .iter()
-                .find(|row| row.id == LINUX_OCR_MODEL_ID)
-                .map(|row| DownloadModel {
-                    id: row.id.clone(),
-                    name: catalog.list().registry_name(&row.id).map(str::to_owned),
-                    bytes: row.bytes,
-                    installed: row.installed(),
-                })
-                .unwrap_or_else(|| DownloadModel {
-                    id: LINUX_OCR_MODEL_ID.into(),
-                    name: Some("Ocrs Tile OCR (Linux)".into()),
-                    bytes: LINUX_OCR_MODEL_BYTES,
-                    installed: false,
-                })
-        };
+        let model = DownloadModel::linux_ocr(state.read(cx).model_catalog().read(cx).list());
         if model.installed {
             return false;
         }
@@ -1793,15 +1797,10 @@ fn reading_feedback_lines(locale: Locale, feedback: &ReadingFeedback) -> Vec<(bo
 /// `setup voice --check-recording` for the first recording's private copy;
 /// `session` only places the CLI's working folder under `setup-capture`.
 fn reading_check_args(copy: &Path, session: &str) -> Vec<OsString> {
-    vec![
-        "setup".into(),
-        "voice".into(),
-        "--check-recording".into(),
-        "--from-file".into(),
-        copy.into(),
-        "--session".into(),
-        session.into(),
-    ]
+    let mut command = args(["setup", "voice", "--check-recording", "--from-file"]);
+    command.push(copy.into());
+    command.extend(args(["--session", session]));
+    command
 }
 
 /// Checks a 0600 copy of `clip` in `<cache>/setup-capture/<session>` and
@@ -2401,14 +2400,6 @@ fn audio_check_to_save(
         .then(|| audio_check_choice(result, echo_choice.unwrap_or(&result.recommendation)))
 }
 
-fn progress_failure(locale: Locale, cause: &str) -> String {
-    failure_text(
-        i18n::t_in(locale, Key::FeedbackAgentProgressFailed),
-        &sentence(cause),
-        i18n::t_in(locale, Key::FeedbackAgentProgressStays),
-    )
-}
-
 /// Keep failures in their original form until the step is drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupCause {
@@ -2472,9 +2463,11 @@ impl Outcome {
                 "",
                 microphone_instructions(locale, *host),
             ),
-            Self::ProgressFailed(cause) => {
-                progress_failure(locale, &cause.failure_in(locale, Key::SettingsSaveFailed))
-            }
+            Self::ProgressFailed(cause) => failure_text(
+                i18n::t_in(locale, Key::FeedbackAgentProgressFailed),
+                &sentence(&cause.text_in(locale)),
+                i18n::t_in(locale, Key::FeedbackAgentProgressStays),
+            ),
             Self::Models(error) => error.text_in(locale),
             Self::Failure(key, cause) => cause.failure_in(locale, *key),
             Self::Microphone(host, cause) => failure_text(
@@ -4692,30 +4685,10 @@ impl SetupAssistant {
     }
 
     pub(in crate::views::setup) fn download_linux_ocr(&mut self, cx: &mut Context<Self>) -> bool {
-        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
         if self.model_action_busy(cx) {
             return false;
         }
-        let model = {
-            let catalog = self.state.read(cx).model_catalog().read(cx);
-            catalog
-                .list()
-                .rows
-                .iter()
-                .find(|row| row.id == LINUX_OCR_MODEL_ID)
-                .map(|row| DownloadModel {
-                    id: row.id.clone(),
-                    name: catalog.list().registry_name(&row.id).map(str::to_owned),
-                    bytes: row.bytes,
-                    installed: row.installed(),
-                })
-                .unwrap_or_else(|| DownloadModel {
-                    id: LINUX_OCR_MODEL_ID.into(),
-                    name: Some("Ocrs Tile OCR (Linux)".into()),
-                    bytes: LINUX_OCR_MODEL_BYTES,
-                    installed: false,
-                })
-        };
+        let model = DownloadModel::linux_ocr(self.state.read(cx).model_catalog().read(cx).list());
         if model.installed || self.low_disk(model.bytes) {
             return false;
         }
@@ -9163,10 +9136,15 @@ mod tests {
         let progress = Outcome::ProgressFailed(SetupCause::Label(Key::FeedbackCauseSettings));
         let text = progress.text_in(Locale::EnUs);
         for locale in Locale::ALL {
-            let line = progress.text_in(locale);
-            assert!(line.contains(i18n::t_in(locale, Key::FeedbackCauseSettings)));
-            assert!(line.contains(i18n::t_in(locale, Key::SettingsSaveFailed)));
-            assert!(line.contains(i18n::t_in(locale, Key::FeedbackAgentProgressFailed)));
+            assert_eq!(
+                progress.text_in(locale),
+                [
+                    i18n::t_in(locale, Key::FeedbackAgentProgressFailed),
+                    i18n::t_in(locale, Key::FeedbackCauseSettings),
+                    i18n::t_in(locale, Key::FeedbackAgentProgressStays),
+                ]
+                .join(" ")
+            );
         }
         let failure = cx.update(|cx| a11y_name(&error_line("setup-message", text.clone(), cx)));
         assert_eq!(
@@ -13150,6 +13128,28 @@ mod tests {
             );
         });
         let _ = setup;
+    }
+
+    #[test]
+    fn linux_ocr_prefers_the_catalog_and_keeps_the_registry_name_before_load() {
+        let fallback = DownloadModel::linux_ocr(&Default::default());
+        let registry = broscribe_models::Registry::builtin().unwrap();
+        let entry = registry
+            .models
+            .iter()
+            .find(|m| m.id == fallback.id)
+            .unwrap();
+        assert_eq!(fallback.name, entry.display_name);
+        assert!(!fallback.installed);
+
+        let list = parse_models_list(&serde_json::json!({"models": [{
+            "id": fallback.id, "display_name": "Synthetic OCR", "roles": ["ocr"],
+            "state": "installed", "bytes": 42, "license_verified": true
+        }]}));
+        let model = DownloadModel::linux_ocr(&list);
+        assert_eq!(model.name.as_deref(), Some("Synthetic OCR"));
+        assert_eq!(model.bytes, 42);
+        assert!(model.installed);
     }
 
     #[gpui::test]

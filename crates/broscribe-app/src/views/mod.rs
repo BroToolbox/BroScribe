@@ -323,11 +323,9 @@ mod error_copy_tests {
         );
         assert_eq!(search, "Couldn't search the library. It was canceled.");
         // SET-64: "Couldn't open that folder as a library: <reason>."
-        let library = super::settings::library_open_failure(&crate::jobs::core_user_text(
-            &broscribe_core::Error::io(
-                "/synthetic/private-folder",
-                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-            ),
+        let library = super::settings::library_open_failure(broscribe_core::Error::io(
+            "/synthetic/private-folder",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         ));
         assert_eq!(
             library,
