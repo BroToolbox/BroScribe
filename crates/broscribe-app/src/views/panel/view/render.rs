@@ -11,6 +11,8 @@ const DISCARD_WAITING: Key = Key::PanelLiveDiscardWaiting;
 /// Compact floating-pill level bars driven directly by `LiveMeters`.
 pub(in crate::views::panel) struct CompactLiveMeters {
     meters: Entity<crate::daemon::LiveMeters>,
+    /// The Live visor names each track beside its bars (Me, Others).
+    labelled: bool,
     _subscription: Subscription,
 }
 
@@ -19,7 +21,19 @@ impl CompactLiveMeters {
         let _subscription = cx.observe(&meters, |_, _, cx| cx.notify());
         Self {
             meters,
+            labelled: false,
             _subscription,
+        }
+    }
+
+    /// Stacked bars with the track names shown, for the Live visor.
+    pub(super) fn labelled(
+        meters: Entity<crate::daemon::LiveMeters>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            labelled: true,
+            ..Self::new(meters, cx)
         }
     }
 }
@@ -84,7 +98,7 @@ impl Render for CompactLiveMeters {
             } else {
                 0.0
             };
-            div()
+            let bars = div()
                 .id(id)
                 .role(Role::Meter)
                 .aria_label(SharedString::from(words))
@@ -102,7 +116,22 @@ impl Render for CompactLiveMeters {
                         .h(height)
                         .rounded_full()
                         .bg(colour)
-                }))
+                }));
+            // The meter is named by its words; the visible name is decoration.
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .when(self.labelled, |row| {
+                    row.child(
+                        div()
+                            .min_w(gpui::rems(3.))
+                            .text_role(TextRole::Caption)
+                            .text_color(colours.visor_accent)
+                            .child(label),
+                    )
+                })
+                .child(bars)
         };
         div()
             .id("compact-audio-levels")
@@ -110,8 +139,11 @@ impl Render for CompactLiveMeters {
             .role(Role::Group)
             .aria_label(i18n::t(Key::PanelLiveAudioLevels, cx))
             .flex()
-            .flex_wrap()
-            .items_center()
+            .when_else(
+                self.labelled,
+                |el| el.flex_col().items_start(),
+                |el| el.flex_wrap().items_center(),
+            )
             .min_w_0()
             .max_w_full()
             .gap(SPACE_2)
@@ -183,7 +215,7 @@ fn transcript_empty(locale: Locale, connected: bool, preview: &PreviewState) -> 
     }
 }
 
-fn visor(
+pub(super) fn visor(
     face: kit::Face,
     state: impl Into<SharedString>,
     keep_title_together: bool,
@@ -330,7 +362,11 @@ impl RecordingPanel {
             .collect()
     }
 
-    fn track_problems(&self, recording: &RecordingState, cx: &Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn track_problems(
+        &self,
+        recording: &RecordingState,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         use gpui::component::popover::Popover;
         let locale = i18n::locale(cx);
         let model = self.model(cx);
@@ -458,7 +494,11 @@ impl RecordingPanel {
         problems
     }
 
-    fn active_title(&self, recording: &RecordingState, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn active_title(
+        &self,
+        recording: &RecordingState,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let session = &recording.session_id;
         let paused = recording.status == RecordingStatus::Paused;
         let editor = self.titles.get(session);
@@ -545,7 +585,7 @@ impl RecordingPanel {
             .into_any_element()
     }
 
-    fn capture_controls(
+    pub(super) fn capture_controls(
         &self,
         recording: &RecordingState,
         cx: &Context<Self>,
@@ -698,7 +738,7 @@ impl RecordingPanel {
         )
     }
 
-    fn bookmark_button(
+    pub(super) fn bookmark_button(
         &self,
         session: &str,
         connected: bool,
@@ -1063,6 +1103,450 @@ impl RecordingPanel {
         .on_click(cx.listener(|this, _, window, cx| {
             this.change_compact_mode(window, cx);
         }))
+    }
+
+    /// What needs attention, in the order the recording window lists it, and the
+    /// informational notices and agent status it shows elsewhere. Shared with the
+    /// Live view.
+    pub(super) fn attention_items(
+        &self,
+        journal_rows: Vec<AnyElement>,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>, Option<AgentStartStatus>) {
+        let locale = i18n::locale(cx);
+        let daemon = self.daemon.read(cx);
+        let model = &daemon.panel;
+        let connected = daemon.connected;
+        let recording = model.recording.as_ref();
+        let active = recording.is_some();
+        let mut attention = Vec::new();
+        if connected && (!active || compact) {
+            attention.extend(
+                kit::capture_access_warnings(
+                    model.access,
+                    recording.as_ref().map(|recording| recording.status),
+                    &self.state,
+                    cx,
+                )
+                .map(IntoElement::into_any_element),
+            );
+        }
+        if let Some(recording) = &recording
+            && connected
+        {
+            if compact {
+                attention.extend(
+                    self.health_lines(recording, true, cx)
+                        .into_iter()
+                        .map(IntoElement::into_any_element),
+                );
+            } else {
+                if let Some(status) = &recording.auto_stop
+                    && let Some(pending) = &status.pending
+                {
+                    attention.push(
+                        kit::status_line_role(
+                            "auto-stop-pending",
+                            kit::StatusKind::Attention,
+                            Role::Alert,
+                            Self::auto_stop_alert(locale, status, pending.reason),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                    attention.extend(self.status_for(Control::AutoStop, &recording.session_id, cx));
+                }
+                let warnings = model.capture_warnings().collect::<Vec<_>>();
+                attention.extend(
+                    disk_lines(recording.health.disk.as_ref(), &warnings, true, cx)
+                        .into_iter()
+                        .map(IntoElement::into_any_element),
+                );
+                if warnings
+                    .iter()
+                    .any(|warning| matches!(warning, CaptureWarning::PreviewUnavailable))
+                {
+                    attention.push(
+                        kit::status_line(
+                            "capture-preview-unavailable",
+                            kit::StatusKind::Attention,
+                            capture_warning_text_in(locale, &CaptureWarning::PreviewUnavailable),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+        }
+        if connected
+            && let Some(stopped) = model.stopped.iter().max_by_key(|entry| entry.stopped_at)
+            && self.stop_reason_dismissed.as_deref() != Some(&stopped.session_id)
+        {
+            attention.extend(self.stop_reason_row(stopped, true, cx));
+        }
+        let mut urgent_action = self.grace_pending(cx);
+        let mut asks = Vec::new();
+        let mut informational = Vec::new();
+        for notice in self.notifications.read(cx).panel_notices() {
+            let ask = notice.is_recording_prompt();
+            let card = self.notification_card(notice, ask && !urgent_action, compact, cx);
+            if ask || compact {
+                asks.push(card);
+                urgent_action |= ask;
+            } else {
+                informational.push(card);
+            }
+        }
+        let agent_status = AgentStartStatus::unavailable(daemon, self.agent.read(cx).status());
+        let mut agent_attention = Vec::new();
+        if let Some(status) = &agent_status {
+            let buttons = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .when_some(status.recovery(), |row, action| {
+                    row.child(
+                        Button::new("start-agent")
+                            .map(|button| {
+                                kit::wrapping_action(
+                                    button,
+                                    action.label_in(locale, false),
+                                    kit::CONTROL_SM,
+                                )
+                            })
+                            .map(|button| kit::primary(button, false, cx))
+                            .small()
+                            .track_focus(&self.first_control)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent.update(cx, |agent, cx| agent.recover(cx));
+                            })),
+                    )
+                })
+                .when(status.copy_details().is_some(), |row| {
+                    row.child(
+                        Button::new("agent-copy-details")
+                            .label(i18n::t_in(locale, Key::CommonCopyDetails))
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent
+                                    .update(cx, |agent, cx| agent.copy_recovery_details(cx));
+                            })),
+                    )
+                });
+            agent_attention.push(
+                kit::stack()
+                    .children(self.agent_start_notice(cx))
+                    .when(!connected && active, |row| {
+                        row.child(text_line(
+                            "agent-capture-disconnected",
+                            Role::Label,
+                            i18n::t_in(locale, Key::FeedbackAgentDisconnected),
+                        ))
+                    })
+                    .child(buttons)
+                    .into_any_element(),
+            );
+        }
+        if let Some(refusal) = &daemon.menu_start_refusal {
+            agent_attention.push(
+                kit::stack()
+                    .child(kit::status_line(
+                        "menu-start-refused",
+                        kit::StatusKind::Failed,
+                        refusal.words_in(locale),
+                        cx,
+                    ))
+                    .children(kit::start_recovery_button(
+                        "menu-start-recovery",
+                        refusal,
+                        &self.state,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if let Some(error) = daemon.panel_error_in(locale)
+            && !matches!(
+                agent_status,
+                Some(AgentStartStatus::Stopped | AgentStartStatus::Outdated { .. })
+            )
+        {
+            agent_attention.push(
+                kit::status_line("agent-error", kit::StatusKind::Failed, error, cx)
+                    .into_any_element(),
+            );
+        }
+        attention.extend(agent_attention);
+        attention.extend(journal_rows);
+        attention.extend(asks);
+        if let Some(recording) = recording {
+            let session = recording.session_id.clone();
+            let paused = recording.status == RecordingStatus::Paused;
+            if self.consent_reminder && self.consent_dismissed.as_deref() != Some(&session) {
+                let shown = session.clone();
+                attention.push(
+                    kit::banner(
+                        "consent-reminder",
+                        kit::StatusKind::Info,
+                        Role::Note,
+                        i18n::t_in(locale, Key::PanelControlsConsent),
+                        cx,
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "consent-actions-{session}-{paused}"
+                            )))
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.settings_link(
+                                "consent-settings",
+                                SettingsPage::Recording,
+                                cx,
+                            ))
+                            .child(
+                                Button::new("consent-reminder-dismiss")
+                                    .label(i18n::t(Key::CommonDismiss, cx))
+                                    .small()
+                                    .ghost()
+                                    .self_start()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.consent_dismissed = Some(shown.clone());
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        (attention, informational, agent_status)
+    }
+
+    /// The live transcript card: notices, rows (or their status), Show latest and
+    /// Speaking now, one Tab stop. Shared by the recording window and the Live view.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn transcript_card(
+        &self,
+        session: &str,
+        short: bool,
+        rendered: (u64, Option<u64>),
+        dock_keys: dock_view::DockKeys,
+        speaking_now: Option<AnyElement>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let locale = i18n::locale(cx);
+        let daemon = self.daemon.read(cx);
+        let model = &daemon.panel;
+        let connected = daemon.connected;
+        let (rendered_revision, rendered_library) = rendered;
+        let empty = transcript_empty(locale, connected, &model.preview);
+        let announcement = |id, text: String, attention| {
+            kit::status_line(
+                id,
+                if attention {
+                    kit::StatusKind::Attention
+                } else {
+                    kit::StatusKind::Pending
+                },
+                text,
+                cx,
+            )
+            .text_role(TextRole::Caption)
+        };
+        let no_rows = self.transcript_rows.is_empty();
+        // Whether a notice brought a control (a settings link, an
+        // Undo): then the area is not a text region.
+        let mut notice_controls = false;
+        let mut notices = kit::scroll_y("panel-transcript-notices")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink(1.)
+            .min_h_0()
+            .max_h(gpui::rems(3.))
+            // Room inside the clipping card for the focus ring the
+            // area shows outside its edge when it is a text region.
+            .m(kit::RING_OUTSET);
+        if !no_rows {
+            notices = notices.children(
+                if connected {
+                    preview_notice_in(locale, &model.preview)
+                } else {
+                    Some(empty.clone())
+                }
+                .map(|text| {
+                    announcement(
+                        "live-preview",
+                        text,
+                        !connected
+                            || matches!(
+                                model.preview,
+                                PreviewState::Restarting { .. } | PreviewState::Unavailable { .. }
+                            ),
+                    )
+                }),
+            );
+        }
+        if connected
+            && matches!(
+                model.preview,
+                PreviewState::Restarting {
+                    reason: WorkerProblem::ModelMissing | WorkerProblem::InvalidSettings,
+                    ..
+                } | PreviewState::Unavailable {
+                    reason: WorkerProblem::ModelMissing | WorkerProblem::InvalidSettings
+                }
+            )
+        {
+            notice_controls = true;
+            notices = notices.child(self.settings_link(
+                "preview-settings",
+                SettingsPage::SpeechModels,
+                cx,
+            ));
+        }
+        let missed = div()
+            .id("live-missed-strip")
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .flex_none()
+            .when_some(model.missed_updates, |row, dropped| {
+                row.child(announcement(
+                    "live-missed",
+                    missed_updates_notice_in(locale).to_owned(),
+                    false,
+                ))
+                .child(
+                    text_line(
+                        "live-missed-count",
+                        Role::Label,
+                        missed_updates_count_in(locale, dropped),
+                    )
+                    .text_role(TextRole::Caption)
+                    .whitespace_nowrap()
+                    .flex_none(),
+                )
+            });
+        notices = notices.when(model.missed_updates.is_some(), |el| el.child(missed));
+        if connected {
+            notices = notices.children(identity_notice_in(locale, &model.identity).map(|text| {
+                announcement(
+                    "live-identity",
+                    text,
+                    matches!(
+                        model.identity.status,
+                        LiveIdentityStatus::Restarting { .. }
+                            | LiveIdentityStatus::Unavailable { .. }
+                    ),
+                )
+            }));
+            let settings = match model.identity.status {
+                LiveIdentityStatus::Disabled => Some(SettingsPage::Recording),
+                LiveIdentityStatus::Restarting {
+                    reason: WorkerProblem::ModelMissing,
+                }
+                | LiveIdentityStatus::Unavailable {
+                    reason: WorkerProblem::ModelMissing,
+                } => Some(SettingsPage::SpeechModels),
+                LiveIdentityStatus::Restarting {
+                    reason: WorkerProblem::InvalidSettings,
+                }
+                | LiveIdentityStatus::Unavailable {
+                    reason: WorkerProblem::InvalidSettings,
+                } => Some(SettingsPage::SpeechAndVoices),
+                _ => None,
+            };
+            notice_controls |= settings.is_some();
+            notices = notices
+                .children(settings.map(|page| self.settings_link("identity-settings", page, cx)));
+        }
+        if let Some(turn) = self
+            .live_status_turn
+            .as_deref()
+            .filter(|turn| model.turn(turn).is_none())
+        {
+            let status = self.status_line(&ControlKey::live(session, turn), cx);
+            notice_controls |= status.is_some();
+            notices = notices.children(status);
+        }
+        if !notice_controls {
+            notices = notices.text_region(i18n::t_in(locale, Key::PanelControlsNotices));
+        }
+        let show_jump = !self.following_visible && self.live_naming.is_none() && !no_rows;
+        let jump_height = if show_jump {
+            kit::CONTROL_SM + SPACE_2 * 2.
+        } else {
+            gpui::rems(0.)
+        };
+        kit::focus_target(
+            // The viewport and Speaking now share the transcript card, one Tab stop.
+            kit::desk_card("live-transcript", cx)
+                .debug_selector(|| "live-transcript".into())
+                .role(Role::List)
+                .aria_label(i18n::t_in(locale, Key::PanelControlsLive))
+                .aria_keyshortcuts("ArrowUp ArrowDown Home End PageUp PageDown Enter N Backspace Delete Shift+F10 ContextMenu")
+                .track_focus(&self.transcript_focus.clone().tab_index(0).tab_stop(true))
+                .on_key_down(cx.listener(move |this, event, window, cx| {
+                    this.transcript_key_down((rendered_revision, rendered_library), &dock_keys, event, window, cx);
+                }))
+                .relative()
+                .when(short, |el| el
+                    .flex_none()
+                    .min_h(gpui::rems(13.) + jump_height))
+                .when(!short, |el| el.flex_1().min_h(gpui::rems(9.) + jump_height))
+                .overflow_hidden()
+                .child(notices)
+                .child(div()
+                .id("live-transcript-viewport")
+                .debug_selector(|| "live-transcript-viewport".into())
+                .relative()
+                .flex_1()
+                .min_h_0()
+                // On a short page the card can grow with Speaking now
+                // and the notices. Leave a reading area for the rows.
+                .when(short, |el| el.min_h(gpui::rems(9.)))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .when(no_rows, |el| el.child(kit::scroll_y("live-transcript-empty-scroll").text_region(i18n::t_in(locale, Key::PanelControlsLiveStatus)).size_full().child(
+                    text_line(if matches!(model.preview, PreviewState::Loading { .. }) { "live-preview" } else { "live-transcript-empty" }, Role::Status, empty.clone())
+                        .debug_selector(|| "live-transcript-status".into())
+                        .w_full().min_w_0().px_4().py_2().text_center().text_role(TextRole::Caption)
+                )))
+                .when(!no_rows, |el| el.child(
+                    // Cached GPUI subtrees do not rebuild their accessibility children.
+                    if window.is_a11y_active() {
+                        self.transcript_view.clone().into_any_element()
+                    } else {
+                        self.transcript_view.clone()
+                            .cached(StyleRefinement::default().size_full())
+                            .into_any_element()
+                    },
+                )))
+                .when(show_jump, |card| {
+                    card.child(
+                        div().id("live-jump-footer")
+                            .debug_selector(|| "live-jump-footer".into())
+                            .flex().flex_none().justify_end().py(SPACE_2)
+                            // Keep the viewport and line anchor stable while
+                            // the menu temporarily takes the Jump action's place.
+                            .min_h(jump_height)
+                            .pr(kit::LIST_SCROLLBAR_GUTTER)
+                            .when(self.transcript_menu.is_none(), |footer| {
+                                footer.child(Button::new("live-show-latest").map(|button| kit::wrapping_action(button, i18n::t_in(locale, Key::PanelControlsLatest), kit::CONTROL_SM)).small()
+                                    .on_click(cx.listener(|this, _, _, cx| this.show_latest(cx))))
+                            }),
+                    )
+                })
+                .children(speaking_now))
+        .into_any_element()
     }
 
     pub(super) fn transcript_menu_layer(&self, window: &Window) -> Option<AnyElement> {
@@ -2556,7 +3040,7 @@ impl RecordingPanel {
 
     /// The agent can give us just ten seconds. Keep both the timer and
     /// the action outside the scrolling transcript and Details pages.
-    fn stop_countdown_bar(
+    pub(super) fn stop_countdown_bar(
         &self,
         recording: &RecordingState,
         cx: &Context<Self>,
@@ -2676,7 +3160,7 @@ impl RecordingPanel {
         )
     }
 
-    fn idle_selection<'a>(
+    pub(super) fn idle_selection<'a>(
         &self,
         model: &'a PanelModel,
     ) -> (Option<&'a SavedRecording>, Option<&'a StoppedRecording>) {
@@ -3285,7 +3769,9 @@ impl RecordingPanel {
             )
     }
 
-    pub(super) fn new_idle_visor(&self, cx: &Context<Self>) -> (AnyElement, bool) {
+    /// The idle visor: the saved or stopped recording shown, or Not recording.
+    /// `open` names the saved meeting's Open button.
+    pub(super) fn new_idle_visor(&self, open: Key, cx: &Context<Self>) -> (AnyElement, bool) {
         let locale = i18n::locale(cx);
         let model = self.model(cx);
         let (saved, stopped) = self.idle_selection(model);
@@ -3325,7 +3811,7 @@ impl RecordingPanel {
                 saved.session_id, saved.meeting_id
             ));
             let open = Button::new("visor-open")
-                .label(i18n::t_in(locale, Key::ActionsOpenMeeting))
+                .label(i18n::t_in(locale, open))
                 .accessibility_label(i18n::fmt_in(
                     locale,
                     Key::ActivityActionOpenMeetingA11y,
@@ -4483,11 +4969,83 @@ impl Render for TranscriptView {
     }
 }
 
+impl RecordingPanel {
+    /// Drafts typed for a recording that ended before they were sent, with
+    /// Clear; nothing when there are none.
+    pub(super) fn unsent_drafts(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        if !self.has_unsent_drafts(cx) {
+            return Vec::new();
+        }
+        let locale = i18n::locale(cx);
+        let note = self.drafts.note.read(cx).value().trim().to_owned();
+        let tags = self.drafts.tag.read(cx).value().trim().to_owned();
+        let participant = self.participant_query(cx).trim();
+        let mut items = vec![
+            crate::ui::heading(
+                "unsent-drafts",
+                i18n::t_in(locale, Key::PanelControlsUnsent),
+            )
+            .into_any_element(),
+        ];
+        if !note.is_empty() {
+            items.push(
+                text_line(
+                    "unsent-note",
+                    Role::Label,
+                    i18n::fmt_in(locale, Key::PanelControlsNoteDraft, &[("note", &note)]),
+                )
+                .into_any_element(),
+            );
+        }
+        if !tags.is_empty() {
+            items.push(
+                text_line(
+                    "unsent-tags",
+                    Role::Label,
+                    i18n::fmt_in(locale, Key::PanelControlsTagsDraft, &[("tags", &tags)]),
+                )
+                .into_any_element(),
+            );
+        }
+        if !participant.is_empty() {
+            items.push(
+                text_line(
+                    "unsent-participant",
+                    Role::Label,
+                    i18n::fmt_in(
+                        locale,
+                        Key::PanelControlsSearchDraft,
+                        &[("participant", participant)],
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        items.push(
+            Button::new("clear-unsent-drafts")
+                .map(|button| {
+                    kit::wrapping_action(
+                        button,
+                        i18n::t_in(locale, Key::PanelControlsClearDrafts),
+                        kit::CONTROL_MD,
+                    )
+                })
+                .self_start()
+                .on_click(cx.listener(|this, _, window, cx| this.clear_unsent_drafts(window, cx)))
+                .into_any_element(),
+        );
+        items
+    }
+}
+
 impl Render for RecordingPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
+        }
+        if self.live.is_some() {
+            return self.render_live(window, cx);
         }
         let locale = i18n::locale(cx);
         crate::ui::sync_window_title(window, &crate::ui::windows::title(window_title_in(locale)));
@@ -4499,7 +5057,7 @@ impl Render for RecordingPanel {
         let narrow = window.viewport_size().width <= gpui::rems(24.).to_pixels(window.rem_size());
         let (speaking_now, people, dock_keys) = (!self.compact_layout()
             && self.tab == RecordingPanelTab::Transcript)
-            .then(|| self.speaking_dock(narrow, window, cx))
+            .then(|| self.speaking_dock(narrow, narrow, window, cx))
             .flatten()
             .map_or_else(
                 || (None, None, dock_view::DockKeys::default()),
@@ -4548,7 +5106,6 @@ impl Render for RecordingPanel {
         };
         let header;
         let mut footer = None;
-        let mut attention = Vec::new();
         let command_notice = self.menu_refusal.map(|reason| {
             let dismiss = Button::new("dismiss-command-notice")
                 .label(i18n::t_in(locale, Key::CommonDismiss))
@@ -4568,70 +5125,8 @@ impl Render for RecordingPanel {
             .flex_none()
             .debug_selector(|| "command-notice-banner".into())
         });
-        if connected && (!active || compact) {
-            attention.extend(
-                kit::capture_access_warnings(
-                    model.access,
-                    recording.as_ref().map(|recording| recording.status),
-                    &self.state,
-                    cx,
-                )
-                .map(IntoElement::into_any_element),
-            );
-        }
-        if let Some(recording) = &recording
-            && connected
-        {
-            if compact {
-                attention.extend(
-                    self.health_lines(recording, true, cx)
-                        .into_iter()
-                        .map(IntoElement::into_any_element),
-                );
-            } else {
-                if let Some(status) = &recording.auto_stop
-                    && let Some(pending) = &status.pending
-                {
-                    attention.push(
-                        kit::status_line_role(
-                            "auto-stop-pending",
-                            kit::StatusKind::Attention,
-                            Role::Alert,
-                            Self::auto_stop_alert(locale, status, pending.reason),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                    attention.extend(self.status_for(Control::AutoStop, &recording.session_id, cx));
-                }
-                let warnings = model.capture_warnings().collect::<Vec<_>>();
-                attention.extend(
-                    disk_lines(recording.health.disk.as_ref(), &warnings, true, cx)
-                        .into_iter()
-                        .map(IntoElement::into_any_element),
-                );
-                if warnings
-                    .iter()
-                    .any(|warning| matches!(warning, CaptureWarning::PreviewUnavailable))
-                {
-                    attention.push(
-                        kit::status_line(
-                            "capture-preview-unavailable",
-                            kit::StatusKind::Attention,
-                            capture_warning_text_in(locale, &CaptureWarning::PreviewUnavailable),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                }
-            }
-        }
-        if connected
-            && let Some(stopped) = model.stopped.iter().max_by_key(|entry| entry.stopped_at)
-            && self.stop_reason_dismissed.as_deref() != Some(&stopped.session_id)
-        {
-            attention.extend(self.stop_reason_row(stopped, true, cx));
-        }
+        let (mut attention, informational, agent_status) =
+            self.attention_items(journal_rows, compact, cx);
         let mut content = div()
             .id("panel-upper")
             .debug_selector(|| "panel-upper".into())
@@ -4672,144 +5167,10 @@ impl Render for RecordingPanel {
                         ),
                 )
             });
-        let mut urgent_action = self.grace_pending(cx);
-        let mut asks = Vec::new();
-        let mut informational = Vec::new();
-        for notice in self.notifications.read(cx).panel_notices() {
-            let ask = notice.is_recording_prompt();
-            let card = self.notification_card(notice, ask && !urgent_action, compact, cx);
-            if ask || compact {
-                asks.push(card);
-                urgent_action |= ask;
-            } else {
-                informational.push(card);
-            }
-        }
-        let agent_status = AgentStartStatus::unavailable(daemon, self.agent.read(cx).status());
-        let mut agent_attention = Vec::new();
-        if let Some(status) = &agent_status {
-            let buttons = div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .when_some(status.recovery(), |row, action| {
-                    row.child(
-                        Button::new("start-agent")
-                            .map(|button| {
-                                kit::wrapping_action(
-                                    button,
-                                    action.label_in(locale, false),
-                                    kit::CONTROL_SM,
-                                )
-                            })
-                            .map(|button| kit::primary(button, false, cx))
-                            .small()
-                            .track_focus(&self.first_control)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent.update(cx, |agent, cx| agent.recover(cx));
-                            })),
-                    )
-                })
-                .when(status.copy_details().is_some(), |row| {
-                    row.child(
-                        Button::new("agent-copy-details")
-                            .label(i18n::t_in(locale, Key::CommonCopyDetails))
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent
-                                    .update(cx, |agent, cx| agent.copy_recovery_details(cx));
-                            })),
-                    )
-                });
-            agent_attention.push(
-                kit::stack()
-                    .children(self.agent_start_notice(cx))
-                    .when(!connected && active, |row| {
-                        row.child(text_line(
-                            "agent-capture-disconnected",
-                            Role::Label,
-                            i18n::t_in(locale, Key::FeedbackAgentDisconnected),
-                        ))
-                    })
-                    .child(buttons)
-                    .into_any_element(),
-            );
-        }
-        if let Some(refusal) = &daemon.menu_start_refusal {
-            agent_attention.push(
-                kit::stack()
-                    .child(kit::status_line(
-                        "menu-start-refused",
-                        kit::StatusKind::Failed,
-                        refusal.words_in(locale),
-                        cx,
-                    ))
-                    .children(kit::start_recovery_button(
-                        "menu-start-recovery",
-                        refusal,
-                        &self.state,
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
-        }
-        if let Some(error) = daemon.panel_error_in(locale)
-            && !matches!(
-                agent_status,
-                Some(AgentStartStatus::Stopped | AgentStartStatus::Outdated { .. })
-            )
-        {
-            agent_attention.push(
-                kit::status_line("agent-error", kit::StatusKind::Failed, error, cx)
-                    .into_any_element(),
-            );
-        }
-        attention.extend(agent_attention);
-        attention.extend(journal_rows);
-        attention.extend(asks);
         if let Some(recording) = recording {
             let session = recording.session_id.clone();
             let paused = recording.status == RecordingStatus::Paused;
             let session_busy = self.pending(Control::Session, Some(&session));
-            if self.consent_reminder && self.consent_dismissed.as_deref() != Some(&session) {
-                let shown = session.clone();
-                attention.push(
-                    kit::banner(
-                        "consent-reminder",
-                        kit::StatusKind::Info,
-                        Role::Note,
-                        i18n::t_in(locale, Key::PanelControlsConsent),
-                        cx,
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "consent-actions-{session}-{paused}"
-                            )))
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(self.settings_link(
-                                "consent-settings",
-                                SettingsPage::Recording,
-                                cx,
-                            ))
-                            .child(
-                                Button::new("consent-reminder-dismiss")
-                                    .label(i18n::t(Key::CommonDismiss, cx))
-                                    .small()
-                                    .ghost()
-                                    .self_start()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.consent_dismissed = Some(shown.clone());
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-                );
-            }
             content = content
                 .when(!compact, |header| header.children(self.saving_stack(cx)))
                 .child(if compact {
@@ -5059,216 +5420,23 @@ impl Render for RecordingPanel {
                         .anchor_scroll(Some(self.other_recordings_anchor.clone())),
                     );
             } else if !compact {
-                let empty = transcript_empty(locale, connected, &model.preview);
-                let announcement = |id, text: String, attention| {
-                    kit::status_line(
-                        id,
-                        if attention {
-                            kit::StatusKind::Attention
-                        } else {
-                            kit::StatusKind::Pending
-                        },
-                        text,
-                        cx,
-                    )
-                    .text_role(TextRole::Caption)
-                };
-                let no_rows = self.transcript_rows.is_empty();
-                // Whether a notice brought a control (a settings link, an
-                // Undo): then the area is not a text region.
-                let mut notice_controls = false;
-                let mut notices = kit::scroll_y("panel-transcript-notices")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .flex_shrink(1.)
-                    .min_h_0()
-                    .max_h(gpui::rems(3.))
-                    // Room inside the clipping card for the focus ring the
-                    // area shows outside its edge when it is a text region.
-                    .m(kit::RING_OUTSET);
-                if !no_rows {
-                    notices = notices.children(
-                        if connected {
-                            preview_notice_in(locale, &model.preview)
-                        } else {
-                            Some(empty.clone())
-                        }
-                        .map(|text| {
-                            announcement(
-                                "live-preview",
-                                text,
-                                !connected
-                                    || matches!(
-                                        model.preview,
-                                        PreviewState::Restarting { .. }
-                                            | PreviewState::Unavailable { .. }
-                                    ),
-                            )
-                        }),
-                    );
-                }
-                if connected
-                    && matches!(
-                        model.preview,
-                        PreviewState::Restarting {
-                            reason: WorkerProblem::ModelMissing | WorkerProblem::InvalidSettings,
-                            ..
-                        } | PreviewState::Unavailable {
-                            reason: WorkerProblem::ModelMissing | WorkerProblem::InvalidSettings
-                        }
-                    )
-                {
-                    notice_controls = true;
-                    notices = notices.child(self.settings_link(
-                        "preview-settings",
-                        SettingsPage::SpeechModels,
-                        cx,
-                    ));
-                }
-                let missed = div()
-                    .id("live-missed-strip")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .flex_none()
-                    .when_some(model.missed_updates, |row, dropped| {
-                        row.child(announcement(
-                            "live-missed",
-                            missed_updates_notice_in(locale).to_owned(),
-                            false,
-                        ))
-                        .child(
-                            text_line(
-                                "live-missed-count",
-                                Role::Label,
-                                missed_updates_count_in(locale, dropped),
-                            )
-                            .text_role(TextRole::Caption)
-                            .whitespace_nowrap()
-                            .flex_none(),
-                        )
-                    });
-                notices = notices.when(model.missed_updates.is_some(), |el| el.child(missed));
-                if connected {
-                    notices =
-                        notices.children(identity_notice_in(locale, &model.identity).map(|text| {
-                            announcement(
-                                "live-identity",
-                                text,
-                                matches!(
-                                    model.identity.status,
-                                    LiveIdentityStatus::Restarting { .. }
-                                        | LiveIdentityStatus::Unavailable { .. }
-                                ),
-                            )
-                        }));
-                    let settings = match model.identity.status {
-                        LiveIdentityStatus::Disabled => Some(SettingsPage::Recording),
-                        LiveIdentityStatus::Restarting {
-                            reason: WorkerProblem::ModelMissing,
-                        }
-                        | LiveIdentityStatus::Unavailable {
-                            reason: WorkerProblem::ModelMissing,
-                        } => Some(SettingsPage::SpeechModels),
-                        LiveIdentityStatus::Restarting {
-                            reason: WorkerProblem::InvalidSettings,
-                        }
-                        | LiveIdentityStatus::Unavailable {
-                            reason: WorkerProblem::InvalidSettings,
-                        } => Some(SettingsPage::SpeechAndVoices),
-                        _ => None,
-                    };
-                    notice_controls |= settings.is_some();
-                    notices = notices.children(
-                        settings.map(|page| self.settings_link("identity-settings", page, cx)),
-                    );
-                }
-                if let Some(turn) = self
-                    .live_status_turn
-                    .as_deref()
-                    .filter(|turn| model.turn(turn).is_none())
-                {
-                    let status = self.status_line(&ControlKey::live(&session, turn), cx);
-                    notice_controls |= status.is_some();
-                    notices = notices.children(status);
-                }
-                if !notice_controls {
-                    notices = notices.text_region(i18n::t_in(locale, Key::PanelControlsNotices));
-                }
-                let show_jump = !self.following_visible && self.live_naming.is_none() && !no_rows;
-                let jump_height = if show_jump {
-                    kit::CONTROL_SM + SPACE_2 * 2.
-                } else {
-                    gpui::rems(0.)
-                };
                 content = content
-                .child(kit::focus_target(
-                    // The viewport and Speaking now share the transcript card, one Tab stop.
-                    kit::desk_card("live-transcript", cx)
-                        .debug_selector(|| "live-transcript".into())
-                        .role(Role::List)
-                        .aria_label(i18n::t_in(locale, Key::PanelControlsLive))
-                        .aria_keyshortcuts("ArrowUp ArrowDown Home End PageUp PageDown Enter N Backspace Delete Shift+F10 ContextMenu")
-                        .track_focus(&self.transcript_focus.clone().tab_index(0).tab_stop(true))
-                        .on_key_down(cx.listener(move |this, event, window, cx| {
-                            this.transcript_key_down((rendered_revision, rendered_library), &dock_keys, event, window, cx);
-                        }))
-                        .relative()
-                        .when(short, |el| el
-                            .flex_none()
-                            .min_h(gpui::rems(13.) + jump_height))
-                        .when(!short, |el| el.flex_1().min_h(gpui::rems(9.) + jump_height))
-                        .overflow_hidden()
-                        .child(notices)
-                        .child(div()
-                        .id("live-transcript-viewport")
-                        .debug_selector(|| "live-transcript-viewport".into())
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        // On a short page the card can grow with Speaking now
-                        // and the notices. Leave a reading area for the rows.
-                        .when(short, |el| el.min_h(gpui::rems(9.)))
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .when(no_rows, |el| el.child(kit::scroll_y("live-transcript-empty-scroll").text_region(i18n::t_in(locale, Key::PanelControlsLiveStatus)).size_full().child(
-                            text_line(if matches!(model.preview, PreviewState::Loading { .. }) { "live-preview" } else { "live-transcript-empty" }, Role::Status, empty.clone())
-                                .debug_selector(|| "live-transcript-status".into())
-                                .w_full().min_w_0().px_4().py_2().text_center().text_role(TextRole::Caption)
-                        )))
-                        .when(!no_rows, |el| el.child(
-                            // Cached GPUI subtrees do not rebuild their accessibility children.
-                            if window.is_a11y_active() {
-                                self.transcript_view.clone().into_any_element()
-                            } else {
-                                self.transcript_view.clone()
-                                    .cached(StyleRefinement::default().size_full())
-                                    .into_any_element()
-                            },
-                        )))
-                        .when(show_jump, |card| {
-                            card.child(
-                                div().id("live-jump-footer")
-                                    .debug_selector(|| "live-jump-footer".into())
-                                    .flex().flex_none().justify_end().py(SPACE_2)
-                                    // Keep the viewport and line anchor stable while
-                                    // the menu temporarily takes the Jump action's place.
-                                    .min_h(jump_height)
-                                    .pr(kit::LIST_SCROLLBAR_GUTTER)
-                                    .when(self.transcript_menu.is_none(), |footer| {
-                                        footer.child(Button::new("live-show-latest").map(|button| kit::wrapping_action(button, i18n::t_in(locale, Key::PanelControlsLatest), kit::CONTROL_SM)).small()
-                                            .on_click(cx.listener(|this, _, _, cx| this.show_latest(cx))))
-                                    }),
-                            )
-                        })
-                        .children(speaking_now)))
-                .children(people.map(|people| kit::focus_target(div().id("live-people-section").flex_none()
-                    .child(people))))
-                .when(connected, |el| el.children(self.docked_line_picker(window, cx)))
-                .children(self.transcript_menu_layer(window));
+                    .child(self.transcript_card(
+                        &session,
+                        short,
+                        (rendered_revision, rendered_library),
+                        dock_keys,
+                        speaking_now,
+                        window,
+                        cx,
+                    ))
+                    .children(people.map(|people| {
+                        kit::focus_target(div().id("live-people-section").flex_none().child(people))
+                    }))
+                    .when(connected, |el| {
+                        el.children(self.docked_line_picker(window, cx))
+                    })
+                    .children(self.transcript_menu_layer(window));
                 footer = Some(
                     self.recording_footer(&recording, connected, cx)
                         .into_any_element(),
@@ -5343,7 +5511,7 @@ impl Render for RecordingPanel {
                     cx,
                 ));
             } else if connected {
-                let (visor, has_primary) = self.new_idle_visor(cx);
+                let (visor, has_primary) = self.new_idle_visor(Key::ActionsOpenMeeting, cx);
                 let start_pending =
                     self.pending(Control::Start, None) || daemon.record_start_pending();
                 let update_waiting = crate::menu::update_waiting(cx);
@@ -5485,54 +5653,8 @@ impl Render for RecordingPanel {
                     ))
                 });
         }
-        if !compact && !active && self.has_unsent_drafts(cx) {
-            let note = self.drafts.note.read(cx).value().trim().to_owned();
-            let tags = self.drafts.tag.read(cx).value().trim().to_owned();
-            let participant = self.participant_query(cx).trim();
-            content = content
-                .child(crate::ui::heading(
-                    "unsent-drafts",
-                    i18n::t_in(locale, Key::PanelControlsUnsent),
-                ))
-                .when(!note.is_empty(), |el| {
-                    el.child(text_line(
-                        "unsent-note",
-                        Role::Label,
-                        i18n::fmt_in(locale, Key::PanelControlsNoteDraft, &[("note", &note)]),
-                    ))
-                })
-                .when(!tags.is_empty(), |el| {
-                    el.child(text_line(
-                        "unsent-tags",
-                        Role::Label,
-                        i18n::fmt_in(locale, Key::PanelControlsTagsDraft, &[("tags", &tags)]),
-                    ))
-                })
-                .when(!participant.is_empty(), |el| {
-                    el.child(text_line(
-                        "unsent-participant",
-                        Role::Label,
-                        i18n::fmt_in(
-                            locale,
-                            Key::PanelControlsSearchDraft,
-                            &[("participant", participant)],
-                        ),
-                    ))
-                })
-                .child(
-                    Button::new("clear-unsent-drafts")
-                        .map(|button| {
-                            kit::wrapping_action(
-                                button,
-                                i18n::t_in(locale, Key::PanelControlsClearDrafts),
-                                kit::CONTROL_MD,
-                            )
-                        })
-                        .self_start()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.clear_unsent_drafts(window, cx)),
-                        ),
-                );
+        if !compact && !active {
+            content = content.children(self.unsent_drafts(cx));
         }
         if self.overlay_warning {
             attention.push(
@@ -5764,6 +5886,6 @@ impl Render for RecordingPanel {
                 }))
         }
         .children(footer);
-        crate::ui::chrome::framed_panel(window_title_in(locale), root, window)
+        crate::ui::chrome::framed_panel(window_title_in(locale), root, window).into_any_element()
     }
 }

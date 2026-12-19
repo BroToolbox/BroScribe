@@ -1,6 +1,7 @@
 //! Recording panel state, focus and actions. The render module consumes these
 //! without owning the agent requests or their fences.
 
+pub(super) mod live;
 mod render;
 pub(super) use render::{CompactLiveMeters, TranscriptView};
 
@@ -246,9 +247,23 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(daemon, notifications, state, agent, false, window, cx)
+    }
+
+    /// The recording controls window's panel, or (`embedded`) the main
+    /// window's Live view, which starts hidden until it is the route.
+    pub(super) fn build(
+        daemon: Entity<DaemonClient>,
+        notifications: Entity<NotificationHost>,
+        state: Entity<AppState>,
+        agent: Entity<AgentStarter>,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let drafts = DraftInputs::new(None, window, cx);
         let activity = state.read(cx).activity().clone();
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             crate::views::update::UpdateNotices::observe_hold(cx),
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
                 this.relabel(window, cx);
@@ -274,14 +289,6 @@ impl RecordingPanel {
             cx.observe_in(&activity, window, |this, _, window, cx| {
                 this.sync_library_match(window, cx);
                 cx.notify();
-            }),
-            cx.observe_window_activation(window, |this, window, cx| {
-                crate::menu::window_activation_changed(cx);
-                if window.is_window_active() {
-                    crate::ui::reload_config(&this.state, cx);
-                    this.daemon.read(cx).refresh_capture_access(cx);
-                    this.agent.update(cx, |agent, cx| agent.refresh_service(cx));
-                }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 let state = this.state.read(cx);
@@ -312,17 +319,32 @@ impl RecordingPanel {
                     this.apply_capture_exclusion(excluded, window, cx);
                 }
             }),
-            cx.observe_window_visibility(window, |this, visibility, _, cx| {
-                let visible = visibility.is_visible();
+            cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                // The Live view counts as shown only while it is the route.
+                let visible =
+                    visibility.is_visible() && this.live.as_ref().is_none_or(|live| live.presented);
                 if this.visible != visible {
                     this.visible = visible;
                     this.sync_ticker(cx);
+                    this.sync_live_calendar(window, cx);
                     if visible {
                         cx.notify();
                     }
                 }
             }),
         ];
+        // The main window already follows its own activation for the Live
+        // view.
+        if !embedded {
+            subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+                crate::menu::window_activation_changed(cx);
+                if window.is_window_active() {
+                    crate::ui::reload_config(&this.state, cx);
+                    this.daemon.read(cx).refresh_capture_access(cx);
+                    this.agent.update(cx, |agent, cx| agent.refresh_service(cx));
+                }
+            }));
+        }
         let transcript_view = {
             let panel = cx.entity().downgrade();
             cx.new(|_| TranscriptView::new(panel))
@@ -335,10 +357,18 @@ impl RecordingPanel {
             .config()
             .app
             .hide_controls_from_screen_sharing;
+        // The compact pill's bars, or the Live visor's labelled ones.
         let compact_meters = {
             let meters = daemon.read(cx).meters().clone();
-            cx.new(|cx| CompactLiveMeters::new(meters, cx))
+            cx.new(|cx| {
+                if embedded {
+                    CompactLiveMeters::labelled(meters, cx)
+                } else {
+                    CompactLiveMeters::new(meters, cx)
+                }
+            })
         };
+        let live = embedded.then(|| live::LiveSurface::new(window, cx));
         let local_worker_job_running = Self::local_worker_running(state.read(cx));
         let mut this = Self {
             tab: RecordingPanelTab::default(),
@@ -422,7 +452,7 @@ impl RecordingPanel {
             live_reviews: BTreeMap::new(),
             live_review_revision: None,
             seen_revision: None,
-            visible: window.is_visible(),
+            visible: !embedded && window.is_visible(),
             _overlay: None,
             platform_overlay: None,
             exclusion_setting,
@@ -432,6 +462,7 @@ impl RecordingPanel {
             overlay_warning: false,
             overlay_note: false,
             menu_refusal: None,
+            live,
             ticker: None,
             #[cfg(test)]
             renders: 0,
@@ -577,6 +608,24 @@ impl RecordingPanel {
         self.compact && !self.temporarily_expanded
     }
 
+    /// The Live view's Compact (`true`) and Floating controls (`false`):
+    /// the panel shows that layout.
+    pub(super) fn set_compact(
+        &mut self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compact_layout() != compact {
+            self.change_compact_mode(window, cx);
+        } else if !compact && self.compact {
+            // Expanded for a moment from compact: stay expanded.
+            self.compact = false;
+            self.temporarily_expanded = false;
+            cx.notify();
+        }
+    }
+
     fn change_compact_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_dock_attendance(window, cx);
         self.compact = !self.compact_layout();
@@ -685,6 +734,10 @@ impl RecordingPanel {
     /// and recovery stay with the agent and the app; the menu or a
     /// notification opens the panel again.
     fn close_if_capture_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The Live view lives in the main window, which it never closes.
+        if self.live.is_some() {
+            return;
+        }
         let Some(ended) = &self.capture_ended else {
             return;
         };
@@ -733,14 +786,15 @@ impl RecordingPanel {
             || self.notifications.read(cx).panel_notices().next().is_some()
     }
 
-    pub(super) fn has_unsaved_edits(&self, cx: &App) -> bool {
+    pub(crate) fn has_unsaved_edits(&self, cx: &App) -> bool {
         self.has_unsent_drafts(cx)
             || self.titles.values().any(|editor| {
                 editor.input.read(cx).value().trim() != editor.seen.as_deref().unwrap_or("")
             })
+            || self.live_title_edited(cx)
     }
 
-    pub(super) fn confirm_draft_close(
+    pub(crate) fn confirm_draft_close(
         &self,
         action: Key,
         window: &mut Window,
@@ -808,6 +862,7 @@ impl RecordingPanel {
                 input.set_value(editor.seen.clone().unwrap_or_default(), window, cx);
             });
         }
+        self.reset_live_title(window, cx);
         self.clear_unsent_drafts(window, cx);
     }
 
@@ -934,6 +989,9 @@ impl RecordingPanel {
         relabel(&self.drafts.tag, Key::PanelTagInput);
         for title in self.titles.values() {
             relabel(&title.input, Key::PanelTitleInput);
+        }
+        if let Some(live) = &self.live {
+            relabel(live.title_input(), Key::PanelTitleInput);
         }
         if let Some((picker, _)) = &self.picker {
             picker.update(cx, |picker, cx| {
@@ -1301,6 +1359,18 @@ impl RecordingPanel {
     // ---- recording controls ----
 
     pub(super) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_recording_with(Default::default(), window, cx, |_, _, _, _| {});
+    }
+
+    /// Starts a recording with these parameters; `started` runs with the new
+    /// session's ID once the agent accepted it.
+    pub(super) fn start_recording_with(
+        &mut self,
+        params: broscribe_ipc::RecordStartParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        started: impl FnOnce(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let daemon = self.daemon.read(cx);
         if !daemon.connected
             || daemon.panel.active_session().is_some()
@@ -1312,10 +1382,15 @@ impl RecordingPanel {
         self.start_refusal = None;
         self.submit(
             ControlKey::new(Control::Start, None),
-            Call::RecordStart(Default::default()),
+            Call::RecordStart(params),
             window,
             cx,
-            |_, _, _, _, _| ControlStatus::done(Key::PanelStarted),
+            move |this, value, _, window, cx| {
+                if let Some(session) = value.get("session_id").and_then(Value::as_str) {
+                    started(this, session, window, cx);
+                }
+                ControlStatus::done(Key::PanelStarted)
+            },
         );
     }
 
@@ -2757,6 +2832,7 @@ impl RecordingPanel {
             self.discard_modal = false;
             window.close_dialog(cx);
         }
+        self.sync_live_calendar(window, cx);
     }
 
     /// Follows the agent's state: a new session drops the previous one's
@@ -2816,7 +2892,12 @@ impl RecordingPanel {
                             ControlStatus::Pending | ControlStatus::Failed(_)
                         )
                 } else {
-                    key.session.is_some() && key.session == active
+                    (key.session.is_some() && key.session == active)
+                        // The agent may announce the new session before it
+                        // answers the start: the start keeps its fence until
+                        // its answer settles it.
+                        || (key.control == Control::Start
+                            && state.status == ControlStatus::Pending)
                 }
             });
             self.dismiss_dock_attendance(window, cx);
@@ -2827,12 +2908,12 @@ impl RecordingPanel {
             self.live_name_undo = None;
             self.live_batch.clear();
             self.live_revision += 1;
+            self.start_refusal = None;
             if let Some(session) = &active {
                 self.drafts = DraftInputs::new(Some(session), window, cx);
                 self.picker = None;
                 self.watching_stop = None;
                 self.last_shown_session.clone_from(&active);
-                self.start_refusal = None;
                 self.tab = RecordingPanelTab::Transcript;
                 self.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.live_scroll.set_offset(gpui::Point::default());
@@ -3390,7 +3471,12 @@ impl RecordingPanel {
         cx.notify();
     }
 
-    fn cancel_title(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::views::panel) fn cancel_title(
+        &mut self,
+        session: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active = self.model(cx).active_session() == Some(session);
         let Some(editor) = self.titles.get_mut(session) else {
             return;
@@ -3400,7 +3486,12 @@ impl RecordingPanel {
         editor
             .input
             .update(cx, |input, cx| input.set_value(value, window, cx));
-        if active && (editor.return_to_more || editor.seen.is_none()) {
+        if active && self.live.is_some() && editor.seen.is_none() {
+            // The Live view has no More menu, and an untitled recording
+            // keeps its title field open: focus stays in it.
+            editor.input.read(cx).focus_handle(cx).focus(window, cx);
+        } else if active && self.live.is_none() && (editor.return_to_more || editor.seen.is_none())
+        {
             self.more_focus.focus(window, cx);
         } else {
             editor.rename_focus.focus(window, cx);

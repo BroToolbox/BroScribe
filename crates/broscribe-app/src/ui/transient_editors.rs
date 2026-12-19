@@ -109,6 +109,8 @@ const SURFACES: &[Surface] = &[
     ("views/panel/view/render.rs", "track_problems", Popover, 1, Component),
     ("views/panel/view/render.rs", "open_more_menu", Menu, 1, Component),
     ("views/panel/view/render.rs", "show_window_help", Dialog, 1, Component),
+    // The Live view's title for the next recording (P10-U1).
+    ("views/panel/view/live.rs", "new", Field, 1, Persistent),
     ("views/panel/view.rs", "confirm_draft_close", Confirm, 1, SharedConfirmation),
     ("views/panel/view.rs", "new", Field, 2, Persistent),
     ("views/panel/view.rs", "show_transcript_menu", Menu, 1, Component),

@@ -10,6 +10,7 @@ pub mod generate;
 pub mod import_sheet;
 pub mod interim;
 pub mod library;
+pub mod live;
 pub mod meeting;
 pub mod panel;
 pub mod people;

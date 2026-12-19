@@ -695,38 +695,22 @@ fn run_recording(
         return Ok((id, None));
     }
     let duration = timeline.duration_s();
-    let mut languages = Vec::new();
     let mut changes = manifest.languages.clone();
     changes.sort_by_key(|l| l.at_ns);
-    let mut from = 0.0;
-    let mut language = manifest
-        .meta
-        .language
-        .clone()
-        .or_else(|| env.config.default_language.clone());
-    for change in changes {
-        let at = timeline.time_map.recording_s(change.at_ns).min(duration);
-        if at > from
-            && let Some(lang) = language.take()
-        {
-            languages.push(LanguageSpan {
-                lang,
-                from_s: from,
-                to_s: at,
-            });
-        }
-        from = at;
-        language = Some(change.language);
-    }
-    if let Some(lang) = language
-        && duration > from
-    {
-        languages.push(LanguageSpan {
-            lang,
-            from_s: from,
-            to_s: duration,
-        });
-    }
+    let languages = session_language_spans(
+        manifest
+            .meta
+            .language
+            .clone()
+            .or_else(|| env.config.default_language.clone()),
+        changes.into_iter().map(|change| {
+            (
+                timeline.time_map.recording_s(change.at_ns).min(duration),
+                change.language,
+            )
+        }),
+        duration,
+    );
     // Alignment, echo handling, ASR and embeddings read a 16 kHz timeline;
     // the device-rate one is only streamed to the encoder, never held whole.
     let analysis_timeline = plan_analysis_timeline(&input.journal_dir, &manifest, cutoff)?;
@@ -2931,8 +2915,70 @@ fn session_echo_handling(meta: &journal::SessionMeta) -> Option<EchoHandling> {
     }
 }
 
+/// The recording's language spans: `initial` from the start, then each
+/// change (recording seconds, in order) until the next one. An `auto`
+/// language (Automatic chosen at start or mid-recording) overrides the
+/// default with detection: it bounds the spans around it and keeps no span
+/// of its own.
+fn session_language_spans(
+    initial: Option<String>,
+    changes: impl IntoIterator<Item = (f64, String)>,
+    duration: f64,
+) -> Vec<LanguageSpan> {
+    let mut languages = Vec::new();
+    let mut from = 0.0;
+    let mut language = initial;
+    for (at, next) in changes {
+        if at > from
+            && let Some(lang) = language.take()
+        {
+            languages.push(LanguageSpan {
+                lang,
+                from_s: from,
+                to_s: at,
+            });
+        }
+        from = at;
+        language = Some(next);
+    }
+    if let Some(lang) = language
+        && duration > from
+    {
+        languages.push(LanguageSpan {
+            lang,
+            from_s: from,
+            to_s: duration,
+        });
+    }
+    languages.retain(|span| !span.lang.trim().eq_ignore_ascii_case("auto"));
+    languages
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_language_spans_override_the_default_with_detection() {
+        let spans = |initial: Option<&str>, changes: &[(f64, &str)]| {
+            session_language_spans(
+                initial.map(str::to_owned),
+                changes.iter().map(|(at, lang)| (*at, (*lang).to_owned())),
+                30.,
+            )
+            .into_iter()
+            .map(|span| (span.lang, span.from_s, span.to_s))
+            .collect::<Vec<_>>()
+        };
+        assert!(spans(Some("auto"), &[]).is_empty());
+        assert_eq!(
+            spans(Some("pt-BR"), &[(10., "auto"), (20., "fr")]),
+            [("pt-BR".to_owned(), 0., 10.), ("fr".to_owned(), 20., 30.)]
+        );
+        assert_eq!(
+            spans(Some("AUTO"), &[(10., "en")]),
+            [("en".to_owned(), 10., 30.)]
+        );
+    }
+
     #[test]
     fn record_empty_timeline_finishes_without_creating_meeting() {
         let fixture = Fixture::new();

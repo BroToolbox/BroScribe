@@ -2297,6 +2297,9 @@ pub struct RecordingPanel {
     /// That this platform has no persistent overlay (informational).
     overlay_note: bool,
     menu_refusal: Option<crate::i18n::Key>,
+    /// Set when this panel is the main window's Live view (D13) rather than
+    /// the recording controls window: it never closes or resizes a window.
+    live: Option<view::live::LiveSurface>,
     _subscriptions: Vec<Subscription>,
     /// The once-a-second redraw, only while something shown counts (the
     /// recording clock, an automatic-stop or retry countdown) and the
@@ -2695,14 +2698,59 @@ struct OpenRecordingPanel(WeakEntity<RecordingPanel>);
 
 impl gpui::Global for OpenRecordingPanel {}
 
+/// Whether the Recording controls window or a Live view holds drafts.
 pub(crate) fn has_unsaved_edits(cx: &App) -> bool {
     cx.try_global::<OpenRecordingPanel>()
         .and_then(|open| open.0.upgrade())
         .is_some_and(|panel| panel.read(cx).has_unsaved_edits(cx))
+        || view::live::live_panels(cx)
+            .iter()
+            .any(|(_, panel)| panel.read(cx).has_unsaved_edits(cx))
 }
 
-/// Resolves any drafts in the Recording controls window before app Quit.
+/// Resolves any drafts in the Recording controls window, then in the main
+/// windows' Live views, before app Quit.
 pub fn prepare_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
+    prepare_panel_windows_to_quit(on_resolved, cx) && prepare_live_views_to_quit(on_resolved, cx)
+}
+
+/// A Live view with drafts asks, in its own window, whether to discard them.
+fn prepare_live_views_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
+    use gpui::component::WindowExt as _;
+
+    view::live::live_panels(cx)
+        .into_iter()
+        .all(|(handle, panel)| {
+            if !panel.read(cx).has_unsaved_edits(cx) {
+                return true;
+            }
+            handle
+                .update(cx, |_, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                    if !window.has_active_dialog(cx) {
+                        let target = panel.downgrade();
+                        panel.update(cx, |view, cx| {
+                            view.confirm_draft_close(
+                                Key::PanelDiscardEdits,
+                                window,
+                                cx,
+                                move |window, cx| {
+                                    let _ = target.update(cx, |view, cx| {
+                                        view.discard_unsaved_edits(window, cx)
+                                    });
+                                    cx.defer(on_resolved);
+                                },
+                            );
+                        });
+                    }
+                    false
+                })
+                .unwrap_or(true)
+        })
+}
+
+fn prepare_panel_windows_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
     use gpui::component::WindowExt as _;
 
     cx.windows().into_iter().all(|handle| {
@@ -2714,6 +2762,10 @@ pub fn prepare_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
                 let Ok(panel) = root.read(cx).view().clone().downcast::<RecordingPanel>() else {
                     return true;
                 };
+                // A Live view is asked below, in its own window.
+                if panel.read(cx).live.is_some() {
+                    return true;
+                }
                 if !panel.read(cx).has_unsaved_edits(cx) {
                     if window.has_active_dialog(cx) {
                         window.dispatch_action(Box::new(gpui::component::dialog::Cancel), cx);
@@ -2921,14 +2973,68 @@ fn open_panel(
     }
 }
 
-/// Shows the recording panel, creating it when needed. Where the platform
+/// The layout the recording panel is shown in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelLayout {
+    /// The layout it already has (or opens with).
+    #[default]
+    Keep,
+    /// The compact pill (the Live view's Compact).
+    Compact,
+    /// The full controls (the Live view's Floating controls).
+    Full,
+}
+
+/// Shows the recording panel, creating it when needed, in `layout`.
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    window: &mut Option<PanelWindow>,
+    overlay: &Rc<dyn RecordingOverlay>,
+    reason: PanelReason,
+    layout: PanelLayout,
+    main: Option<Bounds<gpui::Pixels>>,
+    daemon: &Entity<DaemonClient>,
+    notifications: &Entity<NotificationHost>,
+    state: &Entity<AppState>,
+    agent: &Entity<AgentStarter>,
+    cx: &mut App,
+) {
+    present(
+        window,
+        overlay,
+        reason,
+        main,
+        daemon,
+        notifications,
+        state,
+        agent,
+        cx,
+    );
+    let compact = match layout {
+        PanelLayout::Keep => return,
+        PanelLayout::Compact => true,
+        PanelLayout::Full => false,
+    };
+    if let Some(open) = window.as_ref() {
+        let panel = open.panel.clone();
+        open.handle
+            .update(cx, |_, window, cx| {
+                panel
+                    .update(cx, |panel, cx| panel.set_compact(compact, window, cx))
+                    .ok();
+            })
+            .ok();
+    }
+}
+
+/// Presents the recording panel, creating it when needed. Where the platform
 /// has a nonactivating panel, nothing here activates BroScribe. When the
 /// overlay fails, it fails closed: the still-hidden popup is closed unseen,
 /// an ordinary window takes its place (focused only when the user asked),
 /// and the panel and a durable notice say why. Closing the panel never stops
 /// capture.
 #[allow(clippy::too_many_arguments)]
-pub fn show(
+fn present(
     window: &mut Option<PanelWindow>,
     overlay: &Rc<dyn RecordingOverlay>,
     reason: PanelReason,
@@ -3119,6 +3225,8 @@ mod tests {
 
     use crate::daemon::{EventStream, Transport};
     use crate::views::person_picker::fixtures::{self, Synthetic};
+
+    mod live_view;
 
     #[test]
     fn meters_throttle_to_ten_hz_and_ignore_unchanged_values() {
@@ -5798,7 +5906,7 @@ mod tests {
                     shown: ShownTurn::of(turn),
                     decision: dock::tap(chip, turn).unwrap(),
                 };
-                let keys = view.speaking_dock(false, window, cx).unwrap().keys;
+                let keys = view.speaking_dock(false, false, window, cx).unwrap().keys;
                 (pick, keys)
             })
             .unwrap();
@@ -6463,7 +6571,7 @@ mod tests {
                     view.model(cx).rows_revision(),
                     view.library_link_revision(cx),
                 );
-                let shortcuts = view.speaking_dock(false, window, cx).unwrap().keys;
+                let shortcuts = view.speaking_dock(false, false, window, cx).unwrap().keys;
                 (revision, shortcuts)
             })
             .unwrap();
@@ -7331,6 +7439,7 @@ mod tests {
                     &mut self.panel,
                     &self.overlay,
                     reason,
+                    PanelLayout::Keep,
                     None,
                     &self.daemon,
                     &self.notifications,
