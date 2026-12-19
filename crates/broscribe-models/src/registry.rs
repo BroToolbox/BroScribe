@@ -17,7 +17,6 @@ pub const BUILTIN_RUNTIME: &str = "builtin";
 /// Runtime name for pure-Rust `ocrs` ONNX OCR models.
 pub const OCRS_RUNTIME: &str = "ocrs";
 
-
 /// Model roles (design §8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
