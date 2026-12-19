@@ -31,10 +31,6 @@ ui_state.rs	29	8bae9b68b761f588
 views/activity/actions.rs	7	80ff3fc51b28e3bd
 views/activity/model.rs	37	fb55775055df7a6c
 views/mod.rs	1	77c6c1e2a3ba9de7
-views/people/editor.rs	6	a9525f0b57c31e6e
-views/people/mod.rs	14	7c11123f2723c049
-views/people/own_voice.rs	1	851bf24ff5790722
-views/people/sections.rs	12	457ba92037bd4140
 views/review/focus.rs	1	a821e348a85cf170
 views/review/focus/waveform.rs	1	0c3a70cf5d0a60c3
 views/review/identity_checks.rs	6	a09c3f55c81577bc

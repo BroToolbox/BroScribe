@@ -84,8 +84,8 @@ use crate::ui::format::spoken_length;
 use crate::ui::kit::fact_row;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{heading, text_line, title};
+use crate::views::meeting::PersonLabel;
 use crate::views::meeting::{PLAYBACK_TICK, enqueue_playback_cache, prepare_verified_cache};
-use crate::views::removal_result::LeftInPlace;
 use crate::views::settings::muted;
 use crate::views::speaker_review::UNDO_WINDOW;
 
@@ -1123,7 +1123,17 @@ pub enum ForgetKind {
 #[derive(Debug)]
 struct ForgetReceipt {
     outcome: ForgetOutcome,
-    retained: Option<LeftInPlace>,
+    retained: Option<RetainedItems>,
+    locale: i18n::Locale,
+}
+
+/// The user can copy the original receipt, including paths. Only three titles
+/// and a count are needed to redraw the on-screen disclosure.
+#[derive(Debug, Default)]
+struct RetainedItems {
+    details: String,
+    titles: Vec<Option<String>>,
+    remaining: usize,
 }
 
 #[cfg(test)]
@@ -1152,7 +1162,11 @@ fn forget_in(
         |tx, _, outcome| {
             let retained =
                 (!outcome.is_pending()).then(|| retained_after_forget(tx, &outcome, kind, locale));
-            Ok(ForgetReceipt { outcome, retained })
+            Ok(ForgetReceipt {
+                outcome,
+                retained,
+                locale,
+            })
         },
     )
 }
@@ -1162,19 +1176,16 @@ fn retained_after_forget(
     outcome: &ForgetOutcome,
     kind: ForgetKind,
     locale: i18n::Locale,
-) -> LeftInPlace {
-    let mut words = i18n::t_in(locale, Key::PeopleStateRetained).to_owned();
-    let mut details = words.clone();
+) -> RetainedItems {
+    let mut items = RetainedItems::default();
+    let mut details = retained_message(kind, locale);
     if kind == ForgetKind::Voice {
-        words.push(' ');
-        words.push_str(i18n::t_in(locale, Key::PeopleStateRetainedProfile));
-        details = format!(
-            "{words}\n\n{}\n{}",
+        details.push_str(&format!(
+            "\n\n{}\n{}",
             i18n::t_in(locale, Key::PeopleStateProfile),
             tx.library().person_dir(&outcome.person_id).display()
-        );
+        ));
     }
-    let mut titles = Vec::new();
     for id in &outcome.meetings_changed {
         let (Ok(meeting), Ok(dir)) = (tx.load_meeting(id), tx.meeting_dir(id)) else {
             continue;
@@ -1182,9 +1193,13 @@ fn retained_after_forget(
         let title = meeting
             .title
             .as_deref()
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting));
-        titles.push(format!("“{title}”"));
+            .filter(|title| !title.trim().is_empty());
+        if items.titles.len() < 3 {
+            items.titles.push(title.map(str::to_owned));
+        } else {
+            items.remaining += 1;
+        }
+        let title = title.unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting));
         details.push_str(&format!("\n\n{title}\n{}", dir.display()));
         let transcript = dir.join(broscribe_core::paths::MEETING_MD);
         if transcript.is_file() {
@@ -1202,33 +1217,17 @@ fn retained_after_forget(
             }
         }
     }
-    if !titles.is_empty() {
-        let remaining = titles.len().saturating_sub(3);
-        titles.truncate(3);
+    items.details = details;
+    items
+}
+
+fn retained_message(kind: ForgetKind, locale: i18n::Locale) -> String {
+    let mut words = i18n::t_in(locale, Key::PeopleStateRetained).to_owned();
+    if kind == ForgetKind::Voice {
         words.push(' ');
-        words.push_str(&i18n::fmt_in(
-            locale,
-            Key::PeopleStateUpdatedTitles,
-            &[("titles", &titles.join(", "))],
-        ));
-        if remaining > 0 {
-            words.push(' ');
-            words.push_str(&i18n::fmt_in(
-                locale,
-                Key::PeopleStateMore,
-                &[(
-                    "remaining",
-                    &crate::ui::format::integer_in(locale, remaining),
-                )],
-            ));
-        }
-        words.push('.');
+        words.push_str(i18n::t_in(locale, Key::PeopleStateRetainedProfile));
     }
-    LeftInPlace {
-        words,
-        details,
-        folder: None,
-    }
+    words
 }
 
 // ---- people: directory lookup and photos ----
@@ -1281,8 +1280,9 @@ pub fn parse_lookup(
         else {
             continue;
         };
+        let person = &result["person"];
         let source = serde_json::from_value::<broscribe_integrations::AccountDirectorySource>(
-            result["person"]["source"].clone(),
+            person["source"].clone(),
         )
         .ok();
         let generation = if integration == IntegrationId::MicrosoftGraph {
@@ -1303,8 +1303,8 @@ pub fn parse_lookup(
             }
             *now
         };
-        let text = |key: &str| {
-            result["person"][key]
+        let text = |value: &serde_json::Value| {
+            value
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1314,8 +1314,8 @@ pub fn parse_lookup(
             integration,
             generation,
             source,
-            name: text("name"),
-            email: text("email"),
+            name: text(&person["name"]),
+            email: text(&person["email"]),
         });
     }
     search
@@ -1397,21 +1397,14 @@ fn search_directory(
     cli: &CliRunner,
     data_dir: &Path,
     query: &str,
-    locale: i18n::Locale,
-) -> std::result::Result<DirectorySearch, String> {
+) -> std::result::Result<DirectorySearch, DirectoryMessage> {
     let before = account_generations(data_dir);
-    let args = ["people", "lookup", "--query-stdin"].map(OsString::from);
+    let args = crate::views::settings::args(["people", "lookup", "--query-stdin"]);
     let stdin = serde_json::to_vec(&serde_json::json!({ "query": query }))
         .expect("a lookup query serializes");
     let value = cli
         .run_blocking_stdin(&args, ChildKind::Command, stdin)
-        .map_err(|e| {
-            failure_text(
-                i18n::t_in(locale, Key::PeopleStateDirectoryFailed),
-                &e.user_text_in(locale),
-                "",
-            )
-        })?;
+        .map_err(|e| DirectoryMessage::Command(Key::PeopleStateDirectoryFailed, e))?;
     Ok(parse_lookup(
         &value,
         &before,
@@ -1437,14 +1430,13 @@ pub fn link_refusal(
     found: &DirectoryMatch,
     current_generation: u64,
     person_exists: bool,
-    locale: i18n::Locale,
-) -> Option<&'static str> {
+) -> Option<Key> {
     if !person_exists {
-        Some(i18n::t_in(locale, Key::PeopleStatePersonGone))
+        Some(Key::PeopleStatePersonGone)
     } else if found.email.is_none() {
-        Some(i18n::t_in(locale, Key::PeopleStateNoLinkEmail))
+        Some(Key::PeopleStateNoLinkEmail)
     } else if current_generation != found.generation {
-        Some(i18n::t_in(locale, Key::PeopleStateAccountChanged))
+        Some(Key::PeopleStateAccountChanged)
     } else {
         None
     }
@@ -1479,7 +1471,7 @@ pub enum PhotoSource {
 impl PhotoSource {
     fn selection_key(&self) -> String {
         match self {
-            Self::Google => "google".into(),
+            Self::Google => IntegrationId::Google.as_str().into(),
             Self::Microsoft(account) => {
                 format!("{}/{}", account.integration.as_str(), account.account_id)
             }
@@ -1487,12 +1479,10 @@ impl PhotoSource {
     }
 
     pub fn args(&self, person: &PersonId) -> Vec<OsString> {
-        let mut args = vec!["people".into(), "photo".into(), person.as_str().into()];
+        let mut args = crate::views::settings::args(["people", "photo", person.as_str()]);
         if let Self::Microsoft(account) = self {
-            args.extend([
-                "--account".into(),
-                format!("{}/{}", account.integration.as_str(), account.account_id).into(),
-            ]);
+            args.push("--account".into());
+            args.push(format!("{}/{}", account.integration.as_str(), account.account_id).into());
         }
         args
     }
@@ -1501,29 +1491,44 @@ impl PhotoSource {
 #[derive(Clone, Debug)]
 pub struct PhotoAccountChoice {
     pub source: PhotoSource,
-    pub label: String,
     pub available: bool,
+    name: Option<String>,
+    /// One-based position within this provider, to distinguish equal names.
+    number: usize,
+}
+
+impl PhotoAccountChoice {
+    fn label_in(&self, locale: i18n::Locale) -> String {
+        if self.source == PhotoSource::Google {
+            return "Google".into();
+        }
+        let label = i18n::fmt_in(
+            locale,
+            Key::PeopleStateMicrosoftAccount,
+            &[("number", &self.number.to_string())],
+        );
+        match &self.name {
+            Some(name) => format!("{label} · {name}"),
+            None => label,
+        }
+    }
 }
 
 pub fn parse_photo_accounts(
     value: &serde_json::Value,
-    locale: i18n::Locale,
-) -> std::result::Result<Vec<PhotoAccountChoice>, String> {
+) -> std::result::Result<Vec<PhotoAccountChoice>, CliError> {
     let statuses: Vec<broscribe_integrations::IntegrationStatus> =
         serde_json::from_value(value["integrations"].clone()).map_err(|error| {
             tracing::warn!(category = ?error.classify(), "reading the photo accounts");
-            failure_text(
-                i18n::t_in(locale, Key::PeopleStateCheckAccountsFailed),
-                i18n::t_in(locale, Key::FeedbackCauseToolStopped),
-                "",
-            )
+            CliError::new("bad_output", "")
         })?;
     let mut choices = Vec::new();
     for status in statuses {
         if status.integration == IntegrationId::Google {
             choices.push(PhotoAccountChoice {
                 source: PhotoSource::Google,
-                label: "Google".into(),
+                name: None,
+                number: 1,
                 available: status.configured
                     && status.state.status == broscribe_integrations::AccountStatus::Active,
             });
@@ -1532,7 +1537,8 @@ pub fn parse_photo_accounts(
             let available = account.status == broscribe_integrations::AccountStatus::Active
                 && account.access_error.is_none();
             choices.push(PhotoAccountChoice {
-                label: crate::views::integrations::microsoft_account_label(&account, index, locale),
+                name: crate::views::integrations::microsoft_account_name(&account),
+                number: index + 1,
                 source: PhotoSource::Microsoft(account.account),
                 available,
             });
@@ -1547,7 +1553,7 @@ struct PhotoAccounts {
     selected: Option<PhotoAccountChoice>,
     generation: u64,
     loading: bool,
-    error: Option<String>,
+    error: Option<CliError>,
 }
 
 /// Asks the signed-in accounts for `person`'s photo through `people photo`,
@@ -1558,32 +1564,26 @@ fn request_photo(
     lib: &Library,
     person: &PersonId,
     source: &PhotoSource,
-    locale: i18n::Locale,
-) -> std::result::Result<PhotoOutcome, String> {
+) -> std::result::Result<PhotoOutcome, DirectoryMessage> {
     match lib.load_person(person) {
         Ok(p) if p.emails.is_empty() => {
-            return Err(i18n::t_in(locale, Key::PeopleStatePhotoNeedsEmail).into());
+            return Err(DirectoryMessage::Label(Key::PeopleStatePhotoNeedsEmail));
         }
         Ok(_) => {}
         Err(Error::NotFound(_)) => {
-            return Err(i18n::t_in(locale, Key::PeopleStatePersonGone).into());
+            return Err(DirectoryMessage::Label(Key::PeopleStatePersonGone));
         }
         Err(e) => {
-            return Err(failure_text(
-                i18n::t_in(locale, Key::PeopleStatePhotoFailed),
-                &core_user_text_in(locale, &e),
-                "",
+            return Err(DirectoryMessage::Library(
+                Key::PeopleStatePhotoFailed,
+                Box::new(e),
             ));
         }
     }
     let args = source.args(person);
-    let value = cli.run_blocking(&args, ChildKind::Command).map_err(|e| {
-        failure_text(
-            i18n::t_in(locale, Key::PeopleStatePhotoFailed),
-            &e.user_text_in(locale),
-            "",
-        )
-    })?;
+    let value = cli
+        .run_blocking(&args, ChildKind::Command)
+        .map_err(|e| DirectoryMessage::Command(Key::PeopleStatePhotoFailed, e))?;
     Ok(parse_photo(&value))
 }
 
@@ -1608,11 +1608,6 @@ pub fn link_args(person: &PersonId, found: &DirectoryMatch) -> Vec<OsString> {
     args
 }
 
-/// "Couldn't add the email address. {Cause}."
-fn link_failure(cause: &str, locale: i18n::Locale) -> String {
-    failure_text(i18n::t_in(locale, Key::PeopleStateLinkFailed), cause, "")
-}
-
 /// Adds a directory result's email to `person`, then requests their photo
 /// (blocking: background executor only).
 fn link_directory_match(
@@ -1621,12 +1616,16 @@ fn link_directory_match(
     data_dir: &Path,
     person: &PersonId,
     found: &DirectoryMatch,
-    locale: i18n::Locale,
-) -> std::result::Result<PhotoOutcome, String> {
+) -> std::result::Result<PhotoOutcome, DirectoryMessage> {
     let current = match lib.load_person(person) {
         Ok(p) => Some(p),
         Err(Error::NotFound(_)) => None,
-        Err(e) => return Err(link_failure(&core_user_text_in(locale, &e), locale)),
+        Err(e) => {
+            return Err(DirectoryMessage::Library(
+                Key::PeopleStateLinkFailed,
+                Box::new(e),
+            ));
+        }
     };
     // Early refusal without a child; the child re-checks at the commit.
     // The child rechecks Microsoft authority atomically under its account lock.
@@ -1636,18 +1635,18 @@ fn link_directory_match(
             |e| {
                 let public = e.public();
                 tracing::warn!(code = %public.code, "reading the account generation");
-                link_failure(
-                    &CliError::answered(&public.code, public.message).user_text_in(locale),
-                    locale,
+                DirectoryMessage::Command(
+                    Key::PeopleStateLinkFailed,
+                    CliError::answered(&public.code, public.message),
                 )
             },
         )?,
     };
-    if let Some(reason) = link_refusal(found, generation, current.is_some(), locale) {
-        return Err(reason.into());
+    if let Some(reason) = link_refusal(found, generation, current.is_some()) {
+        return Err(DirectoryMessage::Label(reason));
     }
     let (Some(current), Some(email)) = (current, found.email.as_deref()) else {
-        return Err(i18n::t_in(locale, Key::PeopleStateLinkUnavailable).into());
+        return Err(DirectoryMessage::Label(Key::PeopleStateLinkUnavailable));
     };
     if let Some(spec) = link_edit(&current, email) {
         cli.run_blocking_stdin(
@@ -1655,12 +1654,12 @@ fn link_directory_match(
             ChildKind::Command,
             spec_stdin(&spec),
         )
-        .map_err(|e| link_failure(&e.user_text_in(locale), locale))?;
+        .map_err(|e| DirectoryMessage::Command(Key::PeopleStateLinkFailed, e))?;
     }
     let source = found.source.as_ref().map_or(PhotoSource::Google, |source| {
         PhotoSource::Microsoft(source.account.clone())
     });
-    request_photo(cli, lib, person, &source, locale)
+    request_photo(cli, lib, person, &source)
 }
 
 /// Cached photos of the given people (display only; no network), read into
@@ -1805,7 +1804,6 @@ struct PersonUndo {
     person: PersonId,
     undo_id: String,
     running: bool,
-    saved_message: String,
     /// Withdraws the offer after [`UNDO_WINDOW`].
     _expiry: Task<()>,
 }
@@ -1824,31 +1822,112 @@ pub(super) enum IdentityUndo {
 
 struct PeopleIdentityWrite {
     undo: Option<(ops::ReviewEdit, Key, Key, Key)>,
-    message: String,
+    message: PeopleMessage,
     learning: Option<broscribe_core::learning::LearningRequest>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct PeopleMessage {
-    words: String,
-    copy: Option<String>,
+/// Keep the result of the action, so switching languages never has to replay it.
+enum PeopleMessage {
+    Label(Key),
+    Added(String),
+    Saved(PersonLabel),
+    UndoFailed(CliError),
+    Identified(broscribe_core::SpeakerId, Option<String>),
+    Reopened(u64),
+    Failed(Key, Error),
+    ForgetFailed(PersonLabel, Error),
+    Forgotten(Box<ForgetSummary>),
+}
+
+impl From<Key> for PeopleMessage {
+    fn from(key: Key) -> Self {
+        Self::Label(key)
+    }
 }
 
 impl PeopleMessage {
-    fn words(&self) -> &str {
-        &self.words
+    fn text(&self, cx: &App) -> String {
+        let locale = i18n::locale(cx);
+        match self {
+            Self::Label(key) => i18n::t(*key, cx).into(),
+            Self::Added(name) => i18n::fmt(Key::PeopleEditAdded, &[("name", name)], cx),
+            Self::Saved(name) => {
+                i18n::fmt(Key::PeopleEditSaved, &[("name", name.text_in(locale))], cx)
+            }
+            Self::UndoFailed(error) => undo_refusal(error, cx),
+            Self::Identified(speaker, title) => i18n::fmt(
+                Key::PeopleSectionIdentified,
+                &[
+                    ("voice", &sections::voice_label(*speaker, cx)),
+                    (
+                        "title",
+                        title
+                            .as_deref()
+                            .unwrap_or(i18n::t(Key::CommonUntitledMeeting, cx)),
+                    ),
+                ],
+                cx,
+            ),
+            Self::Reopened(n) => i18n::plural(i18n::PluralKey::PeopleStateReopened, *n, cx),
+            Self::Failed(key, error) => people_failure(*key, error, cx),
+            Self::ForgetFailed(name, error) => failure_text(
+                &i18n::fmt(
+                    Key::PeopleStateForgetFailed,
+                    &[("name", name.text_in(locale))],
+                    cx,
+                ),
+                &core_user_text_in(locale, error),
+                "",
+            ),
+            Self::Forgotten(summary) => summary.text_in(locale),
+        }
+    }
+
+    fn copy_details(&self) -> Option<&str> {
+        match self {
+            Self::Forgotten(summary) => summary
+                .retained
+                .as_ref()
+                .map(|items| items.details.as_str()),
+            _ => None,
+        }
     }
 }
 
-impl From<String> for PeopleMessage {
-    fn from(words: String) -> Self {
-        Self { words, copy: None }
-    }
+pub(super) enum ContactImport {
+    Imported {
+        contacts: u64,
+        created: u64,
+        updated: u64,
+    },
+    InvalidName,
+    Failed(CliError),
 }
 
-impl From<&str> for PeopleMessage {
-    fn from(words: &str) -> Self {
-        words.to_owned().into()
+impl ContactImport {
+    pub(super) fn text(&self, cx: &App) -> String {
+        let locale = i18n::locale(cx);
+        match self {
+            Self::Imported {
+                contacts,
+                created,
+                updated,
+            } => i18n::fmt_plural_in(
+                locale,
+                i18n::PluralKey::PeopleStateImported,
+                *contacts,
+                &[
+                    ("created", &crate::ui::format::count_in(locale, *created)),
+                    ("updated", &crate::ui::format::count_in(locale, *updated)),
+                ],
+            ),
+            Self::InvalidName => i18n::t(Key::ExportInvalidName, cx).into(),
+            Self::Failed(error) => failure_text(
+                i18n::t(Key::PeopleStateImportFailed, cx),
+                &error.user_text_in(locale),
+                "",
+            ),
+        }
     }
 }
 
@@ -1859,7 +1938,7 @@ impl gpui::EventEmitter<OpenedFromList> for PeopleView {}
 pub struct PeopleView {
     importing_contacts: bool,
     contacts_tip: Option<bool>,
-    pub(super) import_contacts_result: Option<Result<String, String>>,
+    pub(super) import_contacts_result: Option<ContactImport>,
     state: Entity<AppState>,
     embedded: bool,
     setup_deps: Option<crate::views::setup::SetupDeps>,
@@ -1945,7 +2024,7 @@ struct DirectoryPane {
     linking: Option<usize>,
     photo_busy: bool,
     search: Option<DirectorySearch>,
-    message: Option<String>,
+    message: Option<DirectoryMessage>,
 }
 
 impl DirectoryPane {
@@ -1965,9 +2044,9 @@ impl DirectoryPane {
 
     /// Starts a search, returning its generation. Refused while a link or
     /// photo request runs: starting over would orphan its result and busy state.
-    fn start_search(&mut self, locale: i18n::Locale) -> Option<u64> {
+    fn start_search(&mut self) -> Option<u64> {
         if self.busy() {
-            self.message = Some(i18n::t_in(locale, Key::PeopleStateDirectoryBusy).into());
+            self.message = Some(DirectoryMessage::Label(Key::PeopleStateDirectoryBusy));
             return None;
         }
         self.reset();
@@ -1996,21 +2075,67 @@ impl DirectoryPane {
     }
 }
 
-/// What the user sees after a photo request.
-pub fn photo_message(outcome: &PhotoOutcome, locale: i18n::Locale) -> String {
-    let heading = if outcome.photo.is_some() {
-        Key::PeopleStatePhotoUpdated
-    } else if outcome.errors.is_empty() {
-        Key::PeopleStateNoPhoto
-    } else {
-        Key::PeopleStatePhotoFailed
-    };
-    let mut message = i18n::t_in(locale, heading).to_owned();
-    for error in &outcome.errors {
-        message.push(' ');
-        message.push_str(&error.text_in(locale));
+/// A language switch redraws the last reply without searching or fetching again.
+#[derive(Debug)]
+enum DirectoryMessage {
+    Label(Key),
+    Command(Key, CliError),
+    Library(Key, Box<Error>),
+    Photo {
+        heading: Key,
+        errors: Vec<AccountProblem>,
+        added_email: Option<String>,
+    },
+}
+
+impl DirectoryMessage {
+    fn photo(outcome: PhotoOutcome, added_email: Option<String>) -> Self {
+        let heading = if outcome.photo.is_some() {
+            Key::PeopleStatePhotoUpdated
+        } else if outcome.errors.is_empty() {
+            Key::PeopleStateNoPhoto
+        } else {
+            Key::PeopleStatePhotoFailed
+        };
+        Self::Photo {
+            heading,
+            errors: outcome.errors,
+            added_email,
+        }
     }
-    message
+
+    fn text_in(&self, locale: i18n::Locale) -> String {
+        match self {
+            Self::Label(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Command(key, error) => {
+                failure_text(i18n::t_in(locale, *key), &error.user_text_in(locale), "")
+            }
+            Self::Library(key, error) => failure_text(
+                i18n::t_in(locale, *key),
+                &core_user_text_in(locale, error),
+                "",
+            ),
+            Self::Photo {
+                heading,
+                errors,
+                added_email,
+            } => {
+                let mut photo = i18n::t_in(locale, *heading).to_owned();
+                for error in errors {
+                    photo.push(' ');
+                    photo.push_str(&error.text_in(locale));
+                }
+                match added_email {
+                    Some(email) => i18n::fmt_in(
+                        locale,
+                        Key::PeopleStateEmailAdded,
+                        &[("email", email), ("photo", &photo)],
+                    ),
+                    None => photo,
+                }
+            }
+        }
+    }
 }
 
 fn playback_of(view: &mut PeopleView) -> &mut SamplePlayback {
@@ -2191,10 +2316,8 @@ impl PeopleView {
                     }
                     this.own_voice_undo = None;
                     this.identity_undo = None;
-                    if let Some(undo) = this.undo.take()
-                        && this.message_kind == StatusKind::Done
-                        && this.message.as_ref().map(PeopleMessage::words)
-                            == Some(undo.saved_message.as_str())
+                    if this.undo.take().is_some()
+                        && matches!(this.message, Some(PeopleMessage::Saved(_)))
                     {
                         this.message = None;
                     }
@@ -2657,12 +2780,12 @@ impl PeopleView {
         cx.activate(true);
         window.activate_window();
         let blocked = match (&action, window.has_active_dialog(cx), editor.saving) {
-            (AfterDiscard::Quit(_), true, _) => Some(i18n::t(Key::PeopleStateWaitDialog, cx)),
-            (AfterDiscard::Quit(_), false, true) => Some(i18n::t(Key::PeopleStateWaitQuit, cx)),
-            (AfterDiscard::Close(_), false, true) => Some(i18n::t(Key::PeopleStateWaitClose, cx)),
+            (AfterDiscard::Quit(_), true, _) => Some(Key::PeopleStateWaitDialog),
+            (AfterDiscard::Quit(_), false, true) => Some(Key::PeopleStateWaitQuit),
+            (AfterDiscard::Close(_), false, true) => Some(Key::PeopleStateWaitClose),
             _ => None,
         };
-        if let Some(words) = blocked {
+        if let Some(key) = blocked {
             struct PeopleExitBlocked;
             window.push_notification(
                 gpui::component::notification::Notification::new()
@@ -2672,7 +2795,7 @@ impl PeopleView {
                             "people-exit-blocked",
                             StatusKind::Attention,
                             gpui::Role::Alert,
-                            words,
+                            i18n::t(key, cx),
                             cx,
                         )
                         .into_any_element()
@@ -2740,12 +2863,11 @@ impl PeopleView {
         };
         let query = self.directory_input.read(cx).value().trim().to_owned();
         if query.is_empty() {
-            self.directory.message = Some(i18n::t(Key::PeopleStateSearchHint, cx).into());
+            self.directory.message = Some(DirectoryMessage::Label(Key::PeopleStateSearchHint));
             cx.notify();
             return;
         }
-        let locale = i18n::locale(cx);
-        let Some(generation) = self.directory.start_search(locale) else {
+        let Some(generation) = self.directory.start_search() else {
             cx.notify();
             return;
         };
@@ -2753,7 +2875,7 @@ impl PeopleView {
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { search_directory(&cli, &data_dir, &query, locale) });
+            .spawn(async move { search_directory(&cli, &data_dir, &query) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |view, cx| {
@@ -2767,7 +2889,7 @@ impl PeopleView {
                     Ok(search) => {
                         if search.results.is_empty() && search.errors.is_empty() {
                             view.directory.message =
-                                Some(i18n::t(Key::PeopleSectionNoMatches, cx).into());
+                                Some(DirectoryMessage::Label(Key::PeopleSectionNoMatches));
                         }
                         view.directory.search = Some(search);
                     }
@@ -2800,10 +2922,9 @@ impl PeopleView {
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let added_email = found.email.clone();
         let target = person.clone();
-        let locale = i18n::locale(cx);
-        let task = cx.background_executor().spawn(async move {
-            link_directory_match(&cli, &lib, &data_dir, &target, &found, locale)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { link_directory_match(&cli, &lib, &data_dir, &target, &found) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |view, cx| {
@@ -2816,15 +2937,7 @@ impl PeopleView {
                 view.directory.message = Some(match result {
                     Ok(outcome) => {
                         view.reload(cx);
-                        let photo = photo_message(&outcome, i18n::locale(cx));
-                        match added_email.as_deref() {
-                            Some(email) => i18n::fmt(
-                                Key::PeopleStateEmailAdded,
-                                &[("email", email), ("photo", &photo)],
-                                cx,
-                            ),
-                            None => photo,
-                        }
+                        DirectoryMessage::photo(outcome, added_email)
                     }
                     Err(message) => message,
                 });
@@ -2844,19 +2957,11 @@ impl PeopleView {
         self.photo_accounts.error = None;
         self.photo_accounts.generation += 1;
         let generation = self.photo_accounts.generation;
-        let locale = i18n::locale(cx);
         let cli = self.state.read(cx).cli().clone();
         let task = cx.background_executor().spawn(async move {
-            let args = ["integrations", "status"].map(OsString::from);
+            let args = crate::views::settings::args(["integrations", "status"]);
             cli.run_blocking(&args, ChildKind::Command)
-                .map_err(|error| {
-                    failure_text(
-                        i18n::t_in(locale, Key::PeopleStateCheckAccountsFailed),
-                        &error.user_text_in(locale),
-                        "",
-                    )
-                })
-                .and_then(|value| parse_photo_accounts(&value, locale))
+                .and_then(|value| parse_photo_accounts(&value))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2925,10 +3030,9 @@ impl PeopleView {
         let cli = self.state.read(cx).cli().clone();
         let lib = self.state.read(cx).library().clone();
         let target = person.clone();
-        let locale = i18n::locale(cx);
         let task = cx
             .background_executor()
-            .spawn(async move { request_photo(&cli, &lib, &target, &source, locale) });
+            .spawn(async move { request_photo(&cli, &lib, &target, &source) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |view, cx| {
@@ -2941,7 +3045,7 @@ impl PeopleView {
                 view.directory.message = Some(match result {
                     Ok(outcome) => {
                         view.reload(cx);
-                        photo_message(&outcome, i18n::locale(cx))
+                        DirectoryMessage::photo(outcome, None)
                     }
                     Err(message) => message,
                 });
@@ -3049,7 +3153,7 @@ impl PeopleView {
                 self.clear_selection(cx);
                 if editing {
                     self.message_kind = StatusKind::Attention;
-                    self.message = Some(i18n::t(Key::PeopleStateDeletedElsewhere, cx).into());
+                    self.message = Some(Key::PeopleStateDeletedElsewhere.into());
                 }
                 self.leave_deleted_profile(id, cx);
             }
@@ -3119,7 +3223,7 @@ impl PeopleView {
                             });
                         }
                         if view.selected.as_ref() == Some(&person_id) {
-                            view.message = Some(done.message.into());
+                            view.message = Some(done.message);
                             view.message_kind = StatusKind::Done;
                         }
                         if let Some(learning) = done.learning {
@@ -3136,7 +3240,7 @@ impl PeopleView {
                     }
                     Err(error) => {
                         if view.selected.as_ref() == Some(&person_id) {
-                            view.message = Some(people_failure(fail_prefix, &error, cx).into());
+                            view.message = Some(PeopleMessage::Failed(fail_prefix, error));
                             view.message_kind = StatusKind::Failed;
                         }
                     }
@@ -3155,7 +3259,6 @@ impl PeopleView {
         cx: &mut Context<Self>,
     ) {
         let target_person = person_id.clone();
-        let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
             Key::PeopleStateRemoveFailed,
@@ -3175,7 +3278,7 @@ impl PeopleView {
                             Key::PeopleStateUndoRemoveFailed,
                         )
                     }),
-                    message: i18n::t_in(locale, Key::PeopleStateRemoved).to_owned(),
+                    message: Key::PeopleStateRemoved.into(),
                     learning: Some(outcome.learning),
                 })
             },
@@ -3191,7 +3294,6 @@ impl PeopleView {
         cx: &mut Context<Self>,
     ) {
         let target_person = person_id.clone();
-        let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
             Key::PeopleStateReopenFailed,
@@ -3209,13 +3311,9 @@ impl PeopleView {
                     })
                 })?;
                 let message = if reopened == 0 {
-                    i18n::t_in(locale, Key::PeopleStateAlreadyOpen).to_owned()
+                    Key::PeopleStateAlreadyOpen.into()
                 } else {
-                    i18n::plural_in(
-                        locale,
-                        i18n::PluralKey::PeopleStateReopened,
-                        reopened as u64,
-                    )
+                    PeopleMessage::Reopened(reopened as u64)
                 };
                 Ok(PeopleIdentityWrite {
                     undo: edit.map(|edit| {
@@ -3240,7 +3338,6 @@ impl PeopleView {
         cx: &mut Context<Self>,
     ) {
         let person_id = decision.person_id.clone();
-        let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
             Key::PeopleStateKeepFailed,
@@ -3260,7 +3357,7 @@ impl PeopleView {
                             Key::PeopleStateUndoKeepFailed,
                         )
                     }),
-                    message: i18n::t_in(locale, Key::PeopleStateKept).to_owned(),
+                    message: Key::PeopleStateKept.into(),
                     learning: None,
                 })
             },
@@ -3275,7 +3372,6 @@ impl PeopleView {
         cx: &mut Context<Self>,
     ) {
         let target_person = person_id.clone();
-        let locale = i18n::locale(cx);
         self.run_identity_action(
             person_id,
             Key::PeopleStateReopenSampleFailed,
@@ -3287,9 +3383,9 @@ impl PeopleView {
                     })
                 })?;
                 let message = if reopened == 0 {
-                    i18n::t_in(locale, Key::PeopleStateAlreadyOpen).to_owned()
+                    Key::PeopleStateAlreadyOpen
                 } else {
-                    i18n::t_in(locale, Key::PeopleStateSampleReopened).to_owned()
+                    Key::PeopleStateSampleReopened
                 };
                 Ok(PeopleIdentityWrite {
                     undo: edit.map(|edit| {
@@ -3300,7 +3396,7 @@ impl PeopleView {
                             Key::PeopleStateUndoReopenSampleFailed,
                         )
                     }),
-                    message,
+                    message: message.into(),
                     learning: None,
                 })
             },
@@ -3330,7 +3426,7 @@ impl PeopleView {
         let request = self.identity_undo_serial;
         self.identity_undo = Some(IdentityUndo::Replaying(request));
         let lib = self.state.read(cx).library().clone();
-        self.message = Some(i18n::t(Key::PeopleListUndoing, cx).into());
+        self.message = Some(Key::PeopleListUndoing.into());
         self.message_kind = StatusKind::Pending;
         let work = cx.background_executor().spawn(async move {
             let result = edit.replay(&lib, false);
@@ -3353,7 +3449,7 @@ impl PeopleView {
                 match result {
                     Ok(()) => {
                         view.identity_undo = None;
-                        view.message = Some(i18n::t(undone_message, cx).into());
+                        view.message = Some(undone_message.into());
                         view.message_kind = StatusKind::Done;
                     }
                     Err(error) => {
@@ -3364,7 +3460,7 @@ impl PeopleView {
                             fail_prefix,
                             edit,
                         });
-                        view.message = Some(people_failure(fail_prefix, &error, cx).into());
+                        view.message = Some(PeopleMessage::Failed(fail_prefix, error));
                         view.message_kind = StatusKind::Failed;
                     }
                 }
@@ -3437,7 +3533,7 @@ impl PeopleView {
                 }
                 PersonPickerEvent::Picked(_) => {
                     this.message_kind = StatusKind::Attention;
-                    this.message = Some(i18n::t(Key::PeopleStateChooseOther, cx).into());
+                    this.message = Some(Key::PeopleStateChooseOther.into());
                 }
                 PersonPickerEvent::Cancelled => {
                     this.more.dismiss(window, cx);
@@ -3480,7 +3576,7 @@ impl PeopleView {
     ) {
         if self.merge_blocks_selected() {
             self.message_kind = StatusKind::Attention;
-            self.message = Some(i18n::t(Key::PeopleStateFinishMerge, cx).into());
+            self.message = Some(Key::PeopleStateFinishMerge.into());
             cx.notify();
             return;
         }
@@ -3490,7 +3586,7 @@ impl PeopleView {
             return;
         };
         let target = detail.person.id.clone();
-        let spec = self.forget_spec(kind, detail, cx);
+        let preview = self.forget_preview(detail);
         self.message = None;
         self.record_after_forget = false;
         self.confirm = Some(kind);
@@ -3510,8 +3606,8 @@ impl PeopleView {
                 let view = view.read(cx);
                 let pending = view.forgetting.contains(&target_on_draw);
                 let detail = view.forget_target(&target_on_draw, kind);
-                let mut spec = detail
-                    .map_or_else(|| spec.clone(), |detail| view.forget_spec(kind, detail, cx));
+                let current = detail.map(|detail| view.forget_preview(detail));
+                let mut spec = current.as_ref().unwrap_or(&preview).spec(kind, cx);
                 spec.action_enabled = !pending && detail.is_some();
                 spec.cancel_enabled = !pending;
                 spec.status = if pending {
@@ -3586,7 +3682,7 @@ impl PeopleView {
             return;
         };
         let id = detail.person.id.clone();
-        let name = display_name(&detail.person, cx);
+        let name = person_label(&detail.person);
         let is_self = detail.person.is_self;
         if !self.forgetting.insert(id.clone()) {
             return;
@@ -3612,7 +3708,7 @@ impl PeopleView {
                 let completed = result
                     .as_ref()
                     .is_ok_and(|receipt| receipt.retained.is_some());
-                view.finish_forget(&id, &name, kind, result, cx);
+                view.finish_forget(&id, name, kind, result, cx);
                 if current && completed {
                     view.record_after_forget = is_self;
                 }
@@ -3635,7 +3731,7 @@ impl PeopleView {
     fn finish_forget(
         &mut self,
         person: &PersonId,
-        name: &str,
+        name: PersonLabel,
         kind: ForgetKind,
         result: Result<ForgetReceipt>,
         cx: &mut Context<Self>,
@@ -3651,28 +3747,7 @@ impl PeopleView {
             Err(error) if error.code() == broscribe_core::cleanup::PENDING => StatusKind::Attention,
             Err(_) => StatusKind::Failed,
         };
-        let message = match &result {
-            Ok(receipt) => {
-                let words = forget_message(name, kind, &receipt.outcome, i18n::locale(cx));
-                match &receipt.retained {
-                    Some(retained) => PeopleMessage {
-                        words: format!("{words} {}", retained.words),
-                        copy: Some(format!("{words}\n{}", retained.details)),
-                    },
-                    None => words.into(),
-                }
-            }
-            Err(error) if message_kind == StatusKind::Attention => {
-                people_failure(Key::PeopleStateCleanupPending, error, cx).into()
-            }
-            Err(e) => failure_text(
-                &i18n::fmt(Key::PeopleStateForgetFailed, &[("name", name)], cx),
-                &core_user_text_in(i18n::locale(cx), e),
-                "",
-            )
-            .into(),
-        };
-        if let Ok(ForgetReceipt { outcome, .. }) = result {
+        if let Ok(ForgetReceipt { outcome, .. }) = &result {
             if self.undo.as_ref().is_some_and(|u| u.person == *person) {
                 self.undo = None;
             }
@@ -3729,7 +3804,15 @@ impl PeopleView {
                 .update(cx, |state, cx| state.refresh_activity(cx));
         }
         if still_shown || self.selected.is_none() || self.message.is_none() {
-            self.message = Some(message);
+            self.message = Some(match result {
+                Ok(receipt) => {
+                    PeopleMessage::Forgotten(Box::new(ForgetSummary::new(name, kind, receipt)))
+                }
+                Err(error) if message_kind == StatusKind::Attention => {
+                    PeopleMessage::Failed(Key::PeopleStateCleanupPending, error)
+                }
+                Err(error) => PeopleMessage::ForgetFailed(name, error),
+            });
             self.message_kind = message_kind;
         }
         cx.notify();
@@ -3764,8 +3847,8 @@ impl PeopleView {
                 };
                 let spec = match super::setup::people_file_spec(&path) {
                     Ok(spec) => spec,
-                    Err(message) => {
-                        this.import_contacts_result = Some(Err(message));
+                    Err(_) => {
+                        this.import_contacts_result = Some(ContactImport::InvalidName);
                         this.importing_contacts = false;
                         cx.notify();
                         return;
@@ -3784,35 +3867,15 @@ impl PeopleView {
                         this.importing_contacts = false;
                         this.import_contacts_result = Some(match result {
                             Ok(v) => {
-                                let count = v["people"]["contacts"].as_u64().unwrap_or(0);
+                                let people = &v["people"];
                                 this.reload(cx);
-                                Ok(i18n::fmt_plural(
-                                    i18n::PluralKey::PeopleStateImported,
-                                    count,
-                                    &[
-                                        (
-                                            "created",
-                                            &v["people"]["created"]
-                                                .as_u64()
-                                                .unwrap_or(0)
-                                                .to_string(),
-                                        ),
-                                        (
-                                            "updated",
-                                            &v["people"]["updated"]
-                                                .as_u64()
-                                                .unwrap_or(0)
-                                                .to_string(),
-                                        ),
-                                    ],
-                                    cx,
-                                ))
+                                ContactImport::Imported {
+                                    contacts: people["contacts"].as_u64().unwrap_or(0),
+                                    created: people["created"].as_u64().unwrap_or(0),
+                                    updated: people["updated"].as_u64().unwrap_or(0),
+                                }
                             }
-                            Err(e) => Err(failure_text(
-                                i18n::t(Key::PeopleStateImportFailed, cx),
-                                &e.user_text_in(i18n::locale(cx)),
-                                "",
-                            )),
+                            Err(error) => ContactImport::Failed(error),
                         });
                         cx.notify();
                     })
@@ -4009,13 +4072,41 @@ impl PeopleView {
         cx.notify();
     }
 
-    fn forget_spec(&self, kind: ForgetKind, detail: &PersonDetail, cx: &App) -> kit::ConfirmSpec {
+    fn forget_preview(&self, detail: &PersonDetail) -> ForgetPreview {
+        ForgetPreview {
+            name: person_label(&detail.person),
+            is_self: detail.person.is_self,
+            samples: detail.samples.len(),
+            enrollment: detail
+                .samples
+                .iter()
+                .any(|sample| sample.kind == VoiceprintKind::Enrollment),
+            meetings: self
+                .people
+                .iter()
+                .find(|row| row.summary.id == detail.person.id)
+                .map_or(0, |row| row.summary.meetings),
+        }
+    }
+}
+
+/// While a reload disables confirmation, keep its original disclosure available
+/// in the current language without holding the contact or its samples.
+struct ForgetPreview {
+    name: PersonLabel,
+    is_self: bool,
+    samples: usize,
+    enrollment: bool,
+    meetings: u32,
+}
+
+impl ForgetPreview {
+    fn spec(&self, kind: ForgetKind, cx: &App) -> kit::ConfirmSpec {
         use crate::i18n::PluralKey;
-        use kit::confirm_line as line;
-        let name = display_name(&detail.person, cx);
-        let named = [("name", name.as_str())];
-        let samples = detail.samples.len();
-        let is_self = detail.person.is_self;
+        use kit::confirm_line;
+        let named = [("name", self.name.text_in(i18n::locale(cx)))];
+        let is_self = self.is_self;
+        let samples = self.samples;
         let (title, action) = match kind {
             ForgetKind::Voice => (
                 if is_self {
@@ -4035,14 +4126,14 @@ impl PeopleView {
             ),
         };
         let mut spec = kit::ConfirmSpec::new(
-            line("forget-confirm-title", title),
+            confirm_line("forget-confirm-title", title),
             "forget-confirm",
             "forget-confirm-footer",
             "forget-confirm-cancel",
-            line("forget-confirm-yes", action),
+            confirm_line("forget-confirm-yes", action),
         );
         let sample_line = (samples > 0).then(|| {
-            line(
+            confirm_line(
                 "forget-goes-samples",
                 i18n::plural(
                     if is_self {
@@ -4058,12 +4149,8 @@ impl PeopleView {
         match kind {
             ForgetKind::Voice => {
                 spec.goes.extend(sample_line);
-                if detail
-                    .samples
-                    .iter()
-                    .any(|sample| sample.kind == VoiceprintKind::Enrollment)
-                {
-                    spec.goes.push(line(
+                if self.enrollment {
+                    spec.goes.push(confirm_line(
                         "forget-goes-reading",
                         if is_self {
                             i18n::t(Key::PeopleSectionEnrollment, cx)
@@ -4073,36 +4160,36 @@ impl PeopleView {
                     ));
                 }
                 if is_self {
-                    spec.goes.push(line(
+                    spec.goes.push(confirm_line(
                         "forget-goes-speaker-data",
                         i18n::t(Key::PeopleStateOwnVoiceData, cx),
                     ));
-                    spec.changes.push(line(
+                    spec.changes.push(confirm_line(
                         "forget-changes-recognition",
                         i18n::t(Key::PeopleStateOwnRecognition, cx),
                     ));
                     spec.stays = vec![
-                        line("forget-stays-person", i18n::t(Key::PeopleStateOwnInfo, cx)),
-                        line(
+                        confirm_line("forget-stays-person", i18n::t(Key::PeopleStateOwnInfo, cx)),
+                        confirm_line(
                             "forget-stays-speaker-names",
                             i18n::t(Key::PeopleStateMicrophoneLabel, cx),
                         ),
                     ];
                 } else {
-                    spec.goes.push(line(
+                    spec.goes.push(confirm_line(
                         "forget-goes-speaker-data",
                         i18n::fmt(Key::PeopleStateNamedVoiceData, &named, cx),
                     ));
-                    spec.changes.push(line(
+                    spec.changes.push(confirm_line(
                         "forget-changes-recognition",
                         i18n::fmt(Key::PeopleStateNamedRecognition, &named, cx),
                     ));
                     spec.stays = vec![
-                        line(
+                        confirm_line(
                             "forget-stays-person",
                             i18n::fmt(Key::PeopleStateNamedInfo, &named, cx),
                         ),
-                        line(
+                        confirm_line(
                             "forget-stays-speaker-names",
                             i18n::fmt(Key::PeopleStateExistingNames, &named, cx),
                         ),
@@ -4110,7 +4197,7 @@ impl PeopleView {
                 }
             }
             ForgetKind::Person => {
-                spec.goes.push(line(
+                spec.goes.push(confirm_line(
                     "forget-goes-person",
                     if is_self {
                         i18n::t(Key::ForgetSelfProfile, cx).into()
@@ -4119,20 +4206,18 @@ impl PeopleView {
                     },
                 ));
                 spec.goes.extend(sample_line);
-                spec.goes
-                    .push(line("forget-goes-photos", i18n::t(Key::ForgetPhotos, cx)));
-                let meetings = self
-                    .people
-                    .iter()
-                    .find(|row| row.summary.id == detail.person.id)
-                    .map_or(0, |row| row.summary.meetings);
+                spec.goes.push(confirm_line(
+                    "forget-goes-photos",
+                    i18n::t(Key::ForgetPhotos, cx),
+                ));
+                let meetings = self.meetings;
                 if meetings > 0 {
-                    spec.changes.push(line(
+                    spec.changes.push(confirm_line(
                         "forget-changes-speakers",
                         i18n::fmt_plural(PluralKey::ForgetSpeakers, meetings as u64, &named, cx),
                     ));
                 }
-                spec.changes.push(line(
+                spec.changes.push(confirm_line(
                     "forget-changes-attendance",
                     if is_self {
                         i18n::t(Key::ForgetSelfAttendance, cx).into()
@@ -4140,17 +4225,19 @@ impl PeopleView {
                         i18n::fmt(Key::ForgetAttendance, &named, cx)
                     },
                 ));
-                spec.changes.push(line(
+                spec.changes.push(confirm_line(
                     "forget-manual-actions",
                     i18n::t(Key::ForgetManualActions, cx),
                 ));
-                spec.stays.push(line(
+                spec.stays.push(confirm_line(
                     "forget-stays-meetings",
                     i18n::t(Key::ForgetMeetings, cx),
                 ));
                 if is_self {
-                    spec.stays
-                        .push(line("forget-stays-mic", i18n::t(Key::ForgetMicrophone, cx)));
+                    spec.stays.push(confirm_line(
+                        "forget-stays-mic",
+                        i18n::t(Key::ForgetMicrophone, cx),
+                    ));
                 }
             }
         }
@@ -4167,11 +4254,22 @@ fn revisions(state: &Entity<AppState>, cx: &App) -> (u64, u64, u64) {
     )
 }
 
-fn contact_name(name: &str, is_self: bool, id: &PersonId, cx: &App) -> String {
+fn contact_label(name: &str, is_self: bool, id: &PersonId) -> PersonLabel {
     if is_self && name.trim().is_empty() {
-        i18n::t(Key::PeopleListMe, cx).to_owned()
+        PersonLabel::Me
     } else {
-        person_picker::display_name(name, is_self, id)
+        PersonLabel::Name(person_picker::display_name(name, is_self, id))
+    }
+}
+
+fn person_label(person: &Person) -> PersonLabel {
+    contact_label(&person.name, person.is_self, &person.id)
+}
+
+fn contact_name(name: &str, is_self: bool, id: &PersonId, cx: &App) -> String {
+    match contact_label(name, is_self, id) {
+        PersonLabel::Name(name) => name,
+        PersonLabel::Me => i18n::t(Key::PeopleListMe, cx).to_owned(),
     }
 }
 
@@ -4179,42 +4277,107 @@ fn display_name(person: &Person, cx: &App) -> String {
     contact_name(&person.name, person.is_self, &person.id, cx)
 }
 
-fn forget_message(
-    name: &str,
+struct ForgetSummary {
+    name: PersonLabel,
     kind: ForgetKind,
-    outcome: &ForgetOutcome,
-    locale: i18n::Locale,
-) -> String {
-    let subject = match kind {
-        ForgetKind::Voice => i18n::fmt_in(locale, Key::PeopleStateVoiceSubject, &[("name", name)]),
-        ForgetKind::Person => name.to_owned(),
-    };
-    if outcome.is_pending() {
-        return i18n::fmt_in(
-            locale,
-            Key::PeopleStateForgetPending,
-            &[("subject", &subject)],
-        );
+    speakers: usize,
+    meetings: usize,
+    retained: Option<RetainedItems>,
+}
+
+impl ForgetSummary {
+    fn new(name: PersonLabel, kind: ForgetKind, receipt: ForgetReceipt) -> Self {
+        let mut summary = Self {
+            name,
+            kind,
+            speakers: receipt.outcome.speakers_changed,
+            meetings: receipt.outcome.meetings_changed.len(),
+            retained: receipt.retained,
+        };
+        // Keep the original receipt unchanged when the language switches.
+        let heading = summary.heading(receipt.locale);
+        if let Some(items) = &mut summary.retained {
+            items.details = format!("{heading}\n{}", items.details);
+        }
+        summary
     }
-    let speakers = i18n::plural_in(
-        locale,
-        i18n::PluralKey::PeopleStateSpeakers,
-        outcome.speakers_changed as u64,
-    );
-    let meetings = i18n::plural_in(
-        locale,
-        i18n::PluralKey::PeopleListMeetings,
-        outcome.meetings_changed.len() as u64,
-    );
-    i18n::fmt_in(
-        locale,
-        Key::PeopleStateForgotten,
-        &[
-            ("subject", &subject),
-            ("speakers", &speakers),
-            ("meetings", &meetings),
-        ],
-    )
+
+    fn heading(&self, locale: i18n::Locale) -> String {
+        let name = self.name.text_in(locale);
+        let subject = match self.kind {
+            ForgetKind::Voice => {
+                i18n::fmt_in(locale, Key::PeopleStateVoiceSubject, &[("name", name)])
+            }
+            ForgetKind::Person => name.to_owned(),
+        };
+        if self.retained.is_none() {
+            return i18n::fmt_in(
+                locale,
+                Key::PeopleStateForgetPending,
+                &[("subject", &subject)],
+            );
+        }
+        let speakers = i18n::plural_in(
+            locale,
+            i18n::PluralKey::PeopleStateSpeakers,
+            self.speakers as u64,
+        );
+        let meetings = i18n::plural_in(
+            locale,
+            i18n::PluralKey::PeopleListMeetings,
+            self.meetings as u64,
+        );
+        i18n::fmt_in(
+            locale,
+            Key::PeopleStateForgotten,
+            &[
+                ("subject", &subject),
+                ("speakers", &speakers),
+                ("meetings", &meetings),
+            ],
+        )
+    }
+
+    fn text_in(&self, locale: i18n::Locale) -> String {
+        let mut words = self.heading(locale);
+        let Some(items) = &self.retained else {
+            return words;
+        };
+        words.push(' ');
+        words.push_str(&retained_message(self.kind, locale));
+        if !items.titles.is_empty() {
+            let titles = items
+                .titles
+                .iter()
+                .map(|title| {
+                    let title = title
+                        .as_deref()
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting));
+                    i18n::fmt_in(locale, Key::MaintenanceTitle, &[("title", title)])
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            words.push(' ');
+            words.push_str(&i18n::fmt_in(
+                locale,
+                Key::PeopleStateUpdatedTitles,
+                &[("titles", &titles)],
+            ));
+            if items.remaining > 0 {
+                words.push(' ');
+                words.push_str(&i18n::fmt_in(
+                    locale,
+                    Key::PeopleStateMore,
+                    &[(
+                        "remaining",
+                        &crate::ui::format::integer_in(locale, items.remaining),
+                    )],
+                ));
+            }
+            words.push('.');
+        }
+        words
+    }
 }
 
 impl Focusable for PeopleView {
@@ -4249,6 +4412,7 @@ mod tests {
         let problem = parse_photo(&serde_json::json!({
             "errors": [{"integration":"google","code":"schema","message":private}]
         }));
+        let problem = DirectoryMessage::photo(problem, None);
         let playback = SamplePlayback {
             active: Some("current".into()),
             status: Some(SampleStatus::Loading),
@@ -4266,7 +4430,7 @@ mod tests {
                     people_failure(Key::PeopleSectionChecksFailed, &check, cx),
                     failure_text(i18n::t(Key::PeopleSectionChecksFailed, cx), cause, "")
                 );
-                let photo = photo_message(&problem, locale);
+                let photo = problem.text_in(locale);
                 assert!(photo.starts_with(i18n::t(Key::PeopleStatePhotoFailed, cx)));
                 assert!(photo.ends_with(cause));
                 assert!(!photo.contains(private));
@@ -4418,8 +4582,6 @@ mod tests {
         draw(cx);
         view.read_with(cx, |this, _| {
             let choice = this.photo_accounts.selected.as_ref().unwrap();
-            assert!(choice.label.starts_with("Microsoft account 2 · Synthetic account"));
-            assert!(!choice.label.contains(selected));
             assert!(matches!(&choice.source, PhotoSource::Microsoft(account) if account.account_id.as_str() == selected));
         });
         assert!(
@@ -4441,18 +4603,45 @@ mod tests {
                 cx.notify();
             });
         });
-        for expected in [
-            "Photo updated.",
-            "Couldn't get the photo. The selected synthetic account was removed; refresh photo \
-             accounts.",
+        for (expected, heading) in [
+            ("Photo updated.", Key::PeopleStatePhotoUpdated),
+            (
+                "Couldn't get the photo. The selected synthetic account was removed; refresh photo \
+                 accounts.",
+                Key::PeopleStatePhotoFailed,
+            ),
         ] {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             let get = cx.debug_bounds("person-photo").unwrap();
             cx.simulate_click(get.center(), gpui::Modifiers::none());
             cx.run_until_parked();
-            view.read_with(cx, |this, _| {
-                assert_eq!(this.directory.message.as_deref(), Some(expected))
-            });
+            for locale in [i18n::Locale::PtBr, i18n::Locale::FrFr, i18n::Locale::EnUs] {
+                cx.update(|_, cx| i18n::apply_locale(locale, cx));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    let status = tree.read(tree.find("person-directory-status")).1;
+                    assert!(
+                        status.starts_with(i18n::t(heading, cx)),
+                        "photo status {locale:?}"
+                    );
+                    if locale == i18n::Locale::EnUs {
+                        assert!(status == expected);
+                    }
+                    let ordinal =
+                        i18n::fmt(Key::PeopleStateMicrosoftAccount, &[("number", "2")], cx);
+                    let label = format!("{ordinal} · Synthetic account");
+                    assert!(
+                        gpui::base::test_support::snapshots(window)
+                            .iter()
+                            .any(|node| {
+                                node.role() == Some(Role::ComboBox)
+                                    && node.value() == Some(label.as_str())
+                            }),
+                        "photo source {locale:?}"
+                    );
+                });
+            }
         }
         assert_eq!(
             requests.lock().unwrap().as_slice(),
@@ -4840,13 +5029,9 @@ mod tests {
         let forgotten = forget(&lib, dir.path(), &person.id, ForgetKind::Person).unwrap();
         assert!(!photo.exists());
         assert!(
-            !forget_message(
-                "Synthetic",
-                ForgetKind::Person,
-                &forgotten.outcome,
-                i18n::Locale::EnUs
-            )
-            .contains("photos")
+            !ForgetSummary::new(person_label(&person), ForgetKind::Person, forgotten,)
+                .text_in(i18n::Locale::EnUs)
+                .contains("photos")
         );
     }
 
@@ -4994,21 +5179,18 @@ mod tests {
         assert_eq!(edit.add_emails, ["casey@example.invalid"]);
         assert!(edit.remove_emails.is_empty() && edit.name.is_none() && edit.notes.is_none());
         let ok = found(3, Some("casey@example.invalid"));
-        assert_eq!(link_refusal(&ok, 3, true, i18n::Locale::EnUs), None);
-        assert!(
-            link_refusal(&ok, 3, false, i18n::Locale::EnUs)
-                .unwrap()
-                .contains("forgotten")
+        assert_eq!(link_refusal(&ok, 3, true), None);
+        assert_eq!(
+            link_refusal(&ok, 3, false),
+            Some(Key::PeopleStatePersonGone)
         );
-        assert!(
-            link_refusal(&ok, 4, true, i18n::Locale::EnUs)
-                .unwrap()
-                .contains("account changed")
+        assert_eq!(
+            link_refusal(&ok, 4, true),
+            Some(Key::PeopleStateAccountChanged)
         );
-        assert!(
-            link_refusal(&found(3, None), 3, true, i18n::Locale::EnUs)
-                .unwrap()
-                .contains("no email")
+        assert_eq!(
+            link_refusal(&found(3, None), 3, true),
+            Some(Key::PeopleStateNoLinkEmail)
         );
         // The child commits only for the search's account generation; the
         // email travels on stdin.
@@ -5040,26 +5222,16 @@ mod tests {
         let mut without_email = person();
         without_email.emails.clear();
         lib.write(|tx| tx.save_person(&without_email)).unwrap();
-        let photo = request_photo(
-            &cli,
-            &lib,
-            &without_email.id,
-            &PhotoSource::Google,
-            i18n::Locale::EnUs,
-        )
-        .unwrap_err();
-        assert!(photo.contains("email"), "{photo}");
+        let photo = request_photo(&cli, &lib, &without_email.id, &PhotoSource::Google)
+            .unwrap_err()
+            .text_in(i18n::Locale::EnUs);
+        assert!(photo.contains("email"));
         let forgotten = PersonId::random();
         assert!(
-            request_photo(
-                &cli,
-                &lib,
-                &forgotten,
-                &PhotoSource::Google,
-                i18n::Locale::EnUs
-            )
-            .unwrap_err()
-            .contains("forgotten")
+            request_photo(&cli, &lib, &forgotten, &PhotoSource::Google)
+                .unwrap_err()
+                .text_in(i18n::Locale::EnUs)
+                .contains("forgotten")
         );
         let data_dir = dir.path().join("data");
         let state = broscribe_integrations::account_dir(&data_dir, IntegrationId::Google)
@@ -5074,26 +5246,14 @@ mod tests {
         )
         .unwrap();
         let stale = found(4, Some("casey@example.invalid"));
-        let refused = link_directory_match(
-            &cli,
-            &lib,
-            &data_dir,
-            &without_email.id,
-            &stale,
-            i18n::Locale::EnUs,
-        )
-        .unwrap_err();
+        let refused = link_directory_match(&cli, &lib, &data_dir, &without_email.id, &stale)
+            .unwrap_err()
+            .text_in(i18n::Locale::EnUs);
         assert!(refused.contains("account changed"), "{refused}");
         let current = found(5, Some("casey@example.invalid"));
-        let refused = link_directory_match(
-            &cli,
-            &lib,
-            &data_dir,
-            &forgotten,
-            &current,
-            i18n::Locale::EnUs,
-        )
-        .unwrap_err();
+        let refused = link_directory_match(&cli, &lib, &data_dir, &forgotten, &current)
+            .unwrap_err()
+            .text_in(i18n::Locale::EnUs);
         assert!(refused.contains("forgotten"), "{refused}");
         assert!(
             lib.load_person(&without_email.id)
@@ -5150,11 +5310,12 @@ mod tests {
         }));
         assert_eq!(outcome.photo, Some(PathBuf::from("/synthetic/p.img")));
         assert_eq!(
-            photo_message(&outcome, i18n::Locale::EnUs),
+            DirectoryMessage::photo(outcome, None).text_in(i18n::Locale::EnUs),
             "Photo updated. microsoft-graph: Access denied."
         );
         assert!(
-            photo_message(&PhotoOutcome::default(), i18n::Locale::EnUs)
+            DirectoryMessage::photo(PhotoOutcome::default(), None)
+                .text_in(i18n::Locale::EnUs)
                 .starts_with("The selected account")
         );
         let dir = tempfile::tempdir().unwrap();
@@ -5206,22 +5367,28 @@ mod tests {
     #[test]
     fn people_directory_search_waits_for_link_and_photo_requests() {
         let mut pane = DirectoryPane::default();
-        let first = pane.start_search(i18n::Locale::EnUs).unwrap();
+        let first = pane.start_search().unwrap();
         pane.searching = false;
         let link = pane.start_link(0).unwrap();
         assert_eq!(link, first);
         // Search while linking: refused, the link keeps its generation and state.
-        assert_eq!(pane.start_search(i18n::Locale::EnUs), None);
+        assert_eq!(pane.start_search(), None);
         assert_eq!((pane.generation, pane.linking), (link, Some(0)));
-        assert!(pane.message.as_deref().unwrap().contains("Wait"));
+        assert!(
+            pane.message
+                .as_ref()
+                .unwrap()
+                .text_in(i18n::Locale::EnUs)
+                .contains("Wait")
+        );
         assert_eq!(pane.start_photo(), None);
         pane.linking = None;
         let photo = pane.start_photo().unwrap();
-        assert_eq!(pane.start_search(i18n::Locale::EnUs), None);
+        assert_eq!(pane.start_search(), None);
         assert_eq!(pane.start_link(1), None);
         assert_eq!((pane.generation, pane.photo_busy), (photo, true));
         pane.photo_busy = false;
-        assert!(pane.start_search(i18n::Locale::EnUs).unwrap() > photo);
+        assert!(pane.start_search().unwrap() > photo);
         // Another person invalidates everything in flight.
         pane.start_photo().unwrap();
         pane.reset();
@@ -5278,29 +5445,26 @@ mod tests {
                 editor
                     .name
                     .update(cx, |input, cx| input.set_value("Bea Unsaved", window, cx));
-                view.finish_save(&a.id, a_editor, &a.name, Ok(None), cx);
+                view.finish_save(&a.id, a_editor, person_label(&a), Ok(None), cx);
                 let editor = view.editor.as_ref().expect("B's editor stays open");
                 assert_eq!(editor.name.read(cx).value().as_ref(), "Bea Unsaved");
-                assert_eq!(view.message, None);
+                assert!(view.message.is_none());
                 view.finish_save(
                     &a.id,
                     a_editor,
-                    &a.name,
+                    person_label(&a),
                     Err(SaveRefusal::Failed(CliError::new(
                         "exit",
                         "synthetic failure",
                     ))),
                     cx,
                 );
-                assert_eq!(view.editor.as_ref().unwrap().error, None);
+                assert!(view.editor.as_ref().unwrap().error.is_none());
                 // B's own save completes normally.
                 let b_editor = view.editor.as_ref().unwrap().generation;
-                view.finish_save(&b.id, b_editor, &b.name, Ok(None), cx);
+                view.finish_save(&b.id, b_editor, person_label(&b), Ok(None), cx);
                 assert!(view.editor.is_none());
-                assert_eq!(
-                    view.message.as_ref().map(PeopleMessage::words),
-                    Some(format!("Saved {}.", b.name).as_str())
-                );
+                assert!(view.message.as_ref().unwrap().text(cx) == format!("Saved {}.", b.name));
             })
             .unwrap();
     }
@@ -5731,8 +5895,12 @@ mod tests {
             .update(cx, |view, _, _| {
                 assert!(!view.directory.searching);
                 assert_eq!(
-                    view.directory.message.as_deref(),
-                    Some("No directory matches.")
+                    view.directory
+                        .message
+                        .as_ref()
+                        .unwrap()
+                        .text_in(i18n::Locale::EnUs),
+                    "No directory matches."
                 );
             })
             .unwrap();
@@ -5849,6 +6017,22 @@ mod tests {
         cx.update_window(window.into(), |_, win, cx| {
             view.update(cx, |view, cx| {
                 view.ask_forget(ForgetKind::Voice, win, cx);
+                // A library reload disables the action. Its disclosure must still
+                // follow the language even if the detail is temporarily absent.
+                view.detail_loading = true;
+                cx.notify();
+            });
+            i18n::apply_locale(i18n::Locale::FrFr, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(win, cx);
+            let title = i18n::fmt(
+                Key::PeopleStateForgetNamedVoice,
+                &[("name", &person.name)],
+                cx,
+            );
+            assert!(tree.read(tree.find("forget-confirm-title")).1 == title);
+            tree.find("forget-loading");
+            view.update(cx, |view, cx| {
+                view.detail_loading = false;
                 view.forgetting.insert(person.id.clone());
                 cx.notify();
             });
@@ -5891,7 +6075,7 @@ mod tests {
             .update(cx, |view, _, cx| {
                 view.finish_forget(
                     &person.id,
-                    &person.name,
+                    person_label(&person),
                     ForgetKind::Person,
                     Ok(outcome),
                     cx,
@@ -5903,7 +6087,7 @@ mod tests {
                     view.message
                         .as_ref()
                         .unwrap()
-                        .words
+                        .text(cx)
                         .contains("queued hints")
                 );
             })
@@ -5948,13 +6132,13 @@ mod tests {
                 editor
                     .name
                     .update(cx, |input, cx| input.set_value("Bea Draft", window, cx));
-                view.finish_forget(&a.id, "Ana Lima", ForgetKind::Person, Ok(outcome), cx);
+                view.finish_forget(&a.id, person_label(&a), ForgetKind::Person, Ok(outcome), cx);
                 assert_eq!(view.selected.as_ref(), Some(&b.id));
                 assert_eq!(view.detail().unwrap().person.id, b.id);
                 let editor = view.editor.as_ref().expect("B's editor stays open");
                 assert_eq!(editor.name.read(cx).value().as_ref(), "Bea Draft");
                 assert!(view.forgetting.is_empty());
-                assert!(view.message.as_ref().unwrap().words.contains("Ana Lima"));
+                assert!(view.message.as_ref().unwrap().text(cx).contains("Ana Lima"));
             })
             .unwrap();
         cx.run_until_parked();

@@ -8721,14 +8721,24 @@ mod tests {
         let chosen = contacts.clone();
         cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
         cx.run_until_parked();
-        people
-            .update(cx, |this, _, _| {
-                assert_eq!(
-                    this.import_contacts_result.as_ref().unwrap().as_deref(),
-                    Ok("Imported 2 contacts · 1 new · 1 updated")
-                );
-            })
-            .unwrap();
+        for locale in Locale::ALL {
+            people
+                .update(cx, |this, _, cx| {
+                    i18n::apply_locale(locale, cx);
+                    let expected = i18n::fmt_plural_in(
+                        locale,
+                        i18n::PluralKey::PeopleStateImported,
+                        2,
+                        &[("created", "1"), ("updated", "1")],
+                    );
+                    assert!(
+                        this.import_contacts_result.as_ref().unwrap().text(cx) == expected,
+                        "{locale:?}"
+                    );
+                })
+                .unwrap();
+        }
+        cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
 
         window
             .update(cx, |this, _, cx| this.import_manifest(cx))

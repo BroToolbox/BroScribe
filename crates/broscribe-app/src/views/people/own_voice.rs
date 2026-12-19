@@ -68,7 +68,7 @@ pub(super) struct VoiceFromMeeting {
     meeting_id: Option<MeetingId>,
     choice: Option<usize>,
     working: bool,
-    status: Option<(StatusKind, String)>,
+    status: Option<(StatusKind, PeopleMessage)>,
     request: u64,
 }
 
@@ -146,7 +146,7 @@ impl PeopleView {
                     Err(error) => {
                         dialog.status = Some((
                             StatusKind::Failed,
-                            people_failure(Key::PeopleSectionLoadFailed, &error, cx),
+                            PeopleMessage::Failed(Key::PeopleSectionLoadFailed, error),
                         ))
                     }
                 }
@@ -176,10 +176,7 @@ impl PeopleView {
         dialog.selected = None;
         dialog.meeting_id = Some(id.clone());
         dialog.choice = None;
-        dialog.status = Some((
-            StatusKind::Pending,
-            i18n::t(Key::PeopleSectionReading, cx).into(),
-        ));
+        dialog.status = Some((StatusKind::Pending, Key::PeopleSectionReading.into()));
         self.playback.stop(&self.state, cx);
         let lib = self.state.read(cx).library().clone();
         let work = cx.background_executor().spawn(async move {
@@ -204,7 +201,7 @@ impl PeopleView {
                     Err(error) => {
                         dialog.status = Some((
                             StatusKind::Failed,
-                            people_failure(Key::PeopleSectionReadFailed, &error, cx),
+                            PeopleMessage::Failed(Key::PeopleSectionReadFailed, error),
                         ))
                     }
                 }
@@ -233,10 +230,7 @@ impl PeopleView {
         let (speaker, revision) = (choice.speaker, choice.revision.clone());
         let person = dialog.person.clone();
         dialog.working = true;
-        dialog.status = Some((
-            StatusKind::Pending,
-            i18n::t(Key::PeopleSectionSaving, cx).into(),
-        ));
+        dialog.status = Some((StatusKind::Pending, Key::PeopleSectionSaving.into()));
         self.playback.stop(&self.state, cx);
         let state = self.state.read(cx);
         let lib = state.library().clone();
@@ -255,22 +249,7 @@ impl PeopleView {
                         view.undo = None;
                         view.identity_undo = None;
                         view.own_voice_undo = edit.map(|edit| VoiceUndo::Ready(Box::new(edit)));
-                        view.message = Some(
-                            i18n::fmt(
-                                Key::PeopleSectionIdentified,
-                                &[
-                                    ("voice", &voice_label(speaker, cx)),
-                                    (
-                                        "title",
-                                        title
-                                            .as_deref()
-                                            .unwrap_or(i18n::t(Key::CommonUntitledMeeting, cx)),
-                                    ),
-                                ],
-                                cx,
-                            )
-                            .into(),
-                        );
+                        view.message = Some(PeopleMessage::Identified(speaker, title));
                         view.message_kind = StatusKind::Done;
                         view.forget_recheck = Some(naming.learning.clone());
                         view.state.update(cx, |state, cx| {
@@ -285,7 +264,7 @@ impl PeopleView {
                             dialog.working = false;
                             dialog.status = Some((
                                 StatusKind::Failed,
-                                people_failure(Key::PeopleSectionVoiceFailed, &error, cx),
+                                PeopleMessage::Failed(Key::PeopleSectionVoiceFailed, error),
                             ));
                         }
                     }
@@ -309,7 +288,7 @@ impl PeopleView {
         let request = self.own_voice_serial;
         self.own_voice_undo = Some(VoiceUndo::Replaying(request));
         let lib = self.state.read(cx).library().clone();
-        self.message = Some(i18n::t(Key::PeopleSectionUndoing, cx).into());
+        self.message = Some(Key::PeopleSectionUndoing.into());
         self.message_kind = StatusKind::Pending;
         let work = cx.background_executor().spawn(async move {
             let result = edit.replay(&lib, false);
@@ -333,7 +312,7 @@ impl PeopleView {
                 match result {
                     Ok(()) => {
                         view.own_voice_undo = None;
-                        view.message = Some(i18n::t(Key::PeopleSectionUndone, cx).into());
+                        view.message = Some(Key::PeopleSectionUndone.into());
                         view.message_kind = StatusKind::Done;
                     }
                     Err(error) => {
@@ -341,7 +320,7 @@ impl PeopleView {
                         // fails. Retrying needs that exact receipt.
                         view.own_voice_undo = Some(VoiceUndo::Ready(edit));
                         view.message =
-                            Some(people_failure(Key::PeopleSectionUndoFailed, &error, cx).into());
+                            Some(PeopleMessage::Failed(Key::PeopleSectionUndoFailed, error));
                         view.message_kind = StatusKind::Failed;
                     }
                 }
@@ -366,15 +345,18 @@ impl PeopleView {
                 i18n::t(Key::PeopleSectionInstructions, cx),
             ))
             .children(voice.status.as_ref().map(|(kind, words)| {
-                kit::status_line("own-voice-status", *kind, words.clone(), cx)
+                kit::status_line("own-voice-status", *kind, words.text(cx), cx).w_full()
             }))
             .when(voice.meetings.is_none() && voice.status.is_none(), |body| {
-                body.child(kit::status_line(
-                    "own-voice-loading",
-                    StatusKind::Pending,
-                    i18n::t(Key::PeopleSectionLoading, cx),
-                    cx,
-                ))
+                body.child(
+                    kit::status_line(
+                        "own-voice-loading",
+                        StatusKind::Pending,
+                        i18n::t(Key::PeopleSectionLoading, cx),
+                        cx,
+                    )
+                    .w_full(),
+                )
             })
             .children(
                 voice

@@ -196,8 +196,22 @@ fn forget_reports_retained_items(cx: &mut TestAppContext, size: ReadingSize) {
             assert!(words.contains(expected), "{size:?}: {words}");
         }
     });
+    for locale in [i18n::Locale::PtBr, i18n::Locale::FrFr] {
+        visual.update(|window, cx| {
+            i18n::apply_locale(locale, cx);
+            let tree = draw_and_read(window, cx);
+            let words = tree.read(tree.find("people-message")).1;
+            assert!(
+                words.contains(i18n::t_in(locale, Key::PeopleStateRetained)),
+                "{}",
+                locale.tag()
+            );
+            assert!(words.contains("Synthetic working session 1"));
+        });
+    }
     click(&mut visual, "people-forget-copy", Role::Button);
     let copied = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert!(copied.starts_with("Forgot Synthetic person"));
     assert!(copied.contains(&retained.display().to_string()), "{copied}");
     for path in [&primary, &secondary] {
         assert_eq!(
@@ -310,6 +324,20 @@ fn largest_person_shows_voice_status_below_the_facts(cx: &mut TestAppContext) {
     visual.update(|window, cx| {
         draw_and_read(window, cx).assert_heading("person-samples-heading", 2);
     });
+    visual.simulate_resize(gpui::size(gpui::px(880.), gpui::px(720.)));
+    for locale in i18n::Locale::ALL {
+        visual.update(|_, cx| i18n::apply_locale(locale, cx));
+        draw(visual);
+        let status = visual
+            .debug_bounds("person-identity-checks-status")
+            .unwrap();
+        let viewport = visual.debug_bounds("person-detail-viewport").unwrap();
+        assert!(
+            status.size.width > viewport.size.width * 0.5,
+            "identity check {}",
+            locale.tag()
+        );
+    }
 }
 
 #[gpui::test]
@@ -588,6 +616,18 @@ fn empty_and_loading_people_and_detail_show_the_correct_header(cx: &mut TestAppC
         let tree = draw_and_read(window, cx);
         tree.find("people-list");
         assert!(tree.all("person-detail").is_empty());
+        people.update(cx, |view, cx| {
+            view.message = Some(PeopleMessage::Added("Synthetic contact ".repeat(8)));
+            cx.notify();
+        });
+    });
+    draw(&mut visual);
+    let list_width = visual.debug_bounds("people-list-pane").unwrap().size.width;
+    assert!(
+        visual.debug_bounds("people-message").unwrap().size.width > list_width * 0.5,
+        "list status"
+    );
+    visual.update(|window, cx| {
         people.update(cx, |view, cx| view.select(a.id.clone(), cx));
         let tree = draw_and_read(window, cx);
         assert_eq!(tree.read(tree.find("person-name")).1, "Amira Fiction");
@@ -732,22 +772,31 @@ fn people_editor_return_escape_and_draft_discard_are_fenced(cx: &mut TestAppCont
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     people.read_with(&visual, |view, _| {
-        assert_eq!(
-            view.message.as_ref().map(PeopleMessage::words),
-            Some("Saved Bela Revised.")
-        );
         assert!(view.editor.is_none());
         assert!(view.undo.is_some());
     });
+    for locale in i18n::Locale::ALL {
+        visual.update(|window, cx| {
+            i18n::apply_locale(locale, cx);
+            let tree = draw_and_read(window, cx);
+            let saved = i18n::fmt(Key::PeopleEditSaved, &[("name", "Bela Revised")], cx);
+            assert!(
+                tree.read(tree.find("people-message")).1 == saved,
+                "{}",
+                locale.tag()
+            );
+        });
+    }
     visual.update(|window, cx| people.read(cx).detail_focus.clone().focus(window, cx));
     draw(&mut visual);
     visual.simulate_keystrokes("secondary-z");
     visual.run_until_parked();
-    people.read_with(&visual, |view, _| {
-        assert_eq!(
-            view.message.as_ref().map(PeopleMessage::words),
-            Some("Undone: the previous details are back.")
-        )
+    visual.update(|window, cx| {
+        i18n::apply_locale(i18n::Locale::EnUs, cx);
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.read(tree.find("people-message")).1 == "Undone: the previous details are back."
+        );
     });
 }
 
@@ -757,13 +806,11 @@ fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
     let lib = Library::open(dir.path().join("library")).unwrap();
     let state = state(dir.path(), lib, dir.path().join("unused"), cx);
     let (people, _) = mounted(&state, cx);
-    let saved = "Saved Amira Fiction.".to_owned();
     for newer_error in [false, true] {
         people.update(cx, |view, cx| {
             view.undo = Some(PeopleView::offer_undo(
                 PersonId::random(),
                 "pu-expiry".into(),
-                saved.clone(),
                 cx,
             ));
             view.message_kind = if newer_error {
@@ -772,9 +819,9 @@ fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
                 StatusKind::Done
             };
             view.message = Some(if newer_error {
-                "The latest operation failed.".into()
+                Key::PeopleEditUndoExpired.into()
             } else {
-                saved.clone().into()
+                PeopleMessage::Saved(PersonLabel::Name("Amira Fiction".into()))
             });
         });
         cx.run_until_parked();
@@ -782,10 +829,14 @@ fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
         cx.run_until_parked();
         people.read_with(cx, |view, _| {
             assert!(view.undo.is_none());
-            assert_eq!(
-                view.message.as_ref().map(PeopleMessage::words),
-                newer_error.then_some("The latest operation failed.")
-            );
+            if newer_error {
+                assert!(matches!(
+                    view.message,
+                    Some(PeopleMessage::Label(Key::PeopleEditUndoExpired))
+                ));
+            } else {
+                assert!(view.message.is_none());
+            }
         });
     }
 }
@@ -1238,7 +1289,10 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
         select(&people, &person, &mut visual);
         lib.write(|tx| broscribe_core::learning::request(tx, model, None))
             .unwrap();
-        let forgotten = forget(&lib, &data_dir, &person.id, kind).unwrap();
+        // The user requested the deletion in French but switched to English
+        // before it finished. Copy details must keep one language throughout.
+        let request_locale = i18n::Locale::FrFr;
+        let forgotten = forget_in(&lib, &data_dir, &person.id, kind, request_locale).unwrap();
         let request = forgotten
             .outcome
             .learning
@@ -1247,7 +1301,12 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
             .unwrap()
             .clone();
         people.update(&mut visual, |view, cx| {
-            view.finish_forget(&person.id, &person.name, kind, Ok(forgotten), cx)
+            view.finish_forget(&person.id, person_label(&person), kind, Ok(forgotten), cx);
+            let message = view.message.as_ref().unwrap();
+            assert!(message.text(cx).starts_with("Forgot "));
+            let details = message.copy_details().unwrap();
+            assert!(details.starts_with("BroScribe a oublié "));
+            assert!(details.contains(i18n::t_in(request_locale, Key::PeopleStateRetained)));
         });
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -1554,7 +1613,8 @@ fn directory_popover_names_the_account_and_uses_add_email(cx: &mut TestAppContex
     people.update(&mut visual, |view, cx| {
         view.photo_accounts.choices.push(PhotoAccountChoice {
             source: PhotoSource::Microsoft(account.account.clone()),
-            label: "Synthetic Work Account".into(),
+            name: Some("Synthetic Work Account".into()),
+            number: 1,
             available: true,
         });
         view.directory.search = Some(DirectorySearch {
@@ -1575,7 +1635,7 @@ fn directory_popover_names_the_account_and_uses_add_email(cx: &mut TestAppContex
             tree.read(tree.find("person-directory-result-0")),
             (
                 "ListItem",
-                "Amira Directory · directory@example.invalid · Synthetic Work Account",
+                "Amira Directory · directory@example.invalid · Microsoft account 1 · Synthetic Work Account",
             )
         );
         assert_eq!(
@@ -1655,7 +1715,12 @@ fn people_row_menu_uses_the_selected_person_and_opens_the_shared_alert(cx: &mut 
 fn add_person_uses_the_shared_editor_even_with_an_empty_library(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
-    let state = state(dir.path(), lib, dir.path().join("missing-cli"), cx);
+    let state = state_with_fake_cli(
+        dir.path(),
+        lib,
+        |_, _| Err(CliError::answered("schema", "/synthetic/private/profile")),
+        cx,
+    );
     let (people, window) = mounted(&state, cx);
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -1689,6 +1754,28 @@ fn add_person_uses_the_shared_editor_even_with_an_empty_library(cx: &mut TestApp
         assert!(tree.all("person-editor").is_empty());
         tree.find("people-add");
     });
+
+    click(&mut visual, "people-add", Role::Button);
+    visual.simulate_input("Mira Fiction");
+    click(&mut visual, "person-save", Role::Button);
+    visual.run_until_parked();
+    for locale in i18n::Locale::ALL {
+        visual.update(|window, cx| {
+            i18n::apply_locale(locale, cx);
+            let tree = draw_and_read(window, cx);
+            let failure = failure_text(
+                i18n::t(Key::PeopleEditAddFailed, cx),
+                i18n::t(Key::FeedbackCauseLibrary, cx),
+                "",
+            );
+            assert!(
+                tree.read(tree.find("person-edit-error")) == ("Alert", failure.as_str()),
+                "{}",
+                locale.tag()
+            );
+            assert!(people.read(cx).editor.as_ref().unwrap().form(cx).name == "Mira Fiction");
+        });
+    }
 }
 
 #[gpui::test]
@@ -1803,7 +1890,7 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
     select(&people, &me, &mut visual);
     people.update(&mut visual, |view, cx| {
         view.own_voice_undo = Some(own_voice::VoiceUndo::Ready(Box::new(edit.unwrap())));
-        view.message = Some("Voice 1 is now Me.".into());
+        view.message = Some(PeopleMessage::Identified(id, meeting.title.clone()));
         view.message_kind = StatusKind::Done;
         cx.notify();
     });
@@ -2280,6 +2367,13 @@ fn r76_people_quit_explains_save_and_open_dialog(cx: &mut TestAppContext) {
         visual,
         "Wait for the People save to finish, then try quitting again.",
     );
+    visual.update(|window, cx| {
+        i18n::apply_locale(i18n::Locale::FrFr, cx);
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.read(tree.find("people-exit-blocked")).1 == i18n::t(Key::PeopleStateWaitQuit, cx)
+        );
+    });
 }
 
 #[cfg(test)]
@@ -2518,7 +2612,6 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
         view.undo = Some(PeopleView::offer_undo(
             person.id.clone(),
             "stale-profile-undo".into(),
-            "Saved Synthetic Robin.".into(),
             cx,
         ));
         cx.notify();
@@ -2623,13 +2716,9 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
             person: person.id.clone(),
             undo_id: "synthetic-undo-id".into(),
             running: false,
-            saved_message: "Saved.".into(),
             _expiry: Task::ready(()),
         });
-        view.message = Some(PeopleMessage {
-            words: "Saved.".into(),
-            copy: None,
-        });
+        view.message = Some(PeopleMessage::Saved(person_label(&person)));
         cx.notify();
     });
     visual.run_until_parked();
@@ -2678,11 +2767,17 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     });
     visual.run_until_parked();
     assert!(people.read_with(&visual, |view, _| {
-        view.message
-            .as_ref()
-            .is_some_and(|m| m.words == "Check was already open.")
-            && matches!(view.identity_undo, Some(IdentityUndo::Ready { .. }))
+        matches!(view.identity_undo, Some(IdentityUndo::Ready { .. }))
     }));
+
+    visual.update(|window, cx| {
+        i18n::apply_locale(i18n::Locale::PtBr, cx);
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.read(tree.find("people-message")).1 == i18n::t(Key::PeopleStateAlreadyOpen, cx)
+        );
+        i18n::apply_locale(i18n::Locale::EnUs, cx);
+    });
 
     // Undo still restores the removed sample after the no-op reopen.
     click(&mut visual, "person-undo-identity-action", Role::Button);
