@@ -1604,6 +1604,7 @@
   "setup.steps.models_first": "Download the speech models first.",
   "setup.steps.models_missing": "A required model is missing from the registry.",
   "setup.steps.models_unknown": "Couldn't find the models needed for transcription.",
+  "setup.steps.models_unreported": "Couldn't find the models needed for transcription. The model list does not name the profile's models.",
   "setup.steps.models_wait": "Waiting for the speech models · {percent}",
   "setup.steps.names": "Meeting app names (optional)",
   "setup.steps.names_purpose": "Reads participant names from meeting app windows. Recording works without it.",

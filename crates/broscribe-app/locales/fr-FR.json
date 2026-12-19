@@ -1604,6 +1604,7 @@
   "setup.steps.models_first": "Téléchargez d’abord les modèles de transcription.",
   "setup.steps.models_missing": "Un modèle requis est absent du registre.",
   "setup.steps.models_unknown": "Impossible de trouver les modèles nécessaires à la transcription.",
+  "setup.steps.models_unreported": "Impossible de trouver les modèles nécessaires à la transcription. La liste des modèles ne précise pas ceux qu’utilise le profil.",
   "setup.steps.models_wait": "En attente des modèles de transcription · {percent}",
   "setup.steps.names": "Noms dans les apps de réunion (facultatif)",
   "setup.steps.names_purpose": "Lit les noms des participants dans les fenêtres des apps de réunion. L’enregistrement fonctionne sans cette autorisation.",

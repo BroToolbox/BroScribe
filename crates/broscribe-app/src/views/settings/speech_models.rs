@@ -292,7 +292,9 @@ impl SettingsView {
             .filter(|(role, _)| role == ROLE_ASR)
             .map(|(_, id)| id.to_owned());
         let removing = catalog.removing().map(str::to_owned);
-        let removal = catalog.removal().cloned();
+        let removal = catalog
+            .removal()
+            .map(|(id, result)| (id.clone(), (result.kind, result.words_in(locale))));
         let busy = loading || self.model_actions_busy(cx);
 
         let candidates: Vec<&ModelRow> = list
@@ -1509,8 +1511,9 @@ impl SettingsView {
     ) -> Option<Div> {
         let catalog = self.state.read(cx).model_catalog().read(cx);
         let removing = catalog.removing().map(str::to_owned);
-        let orphan_removal = catalog.removal().and_then(|(removed_id, outcome)| {
-            (!list.rows.iter().any(|r| r.id == *removed_id)).then(|| outcome.clone())
+        let orphan_removal = catalog.removal().and_then(|(removed_id, result)| {
+            (!list.rows.iter().any(|r| r.id == *removed_id))
+                .then(|| (result.kind, result.words_in(i18n::locale(cx))))
         });
         if list.orphaned_models.is_empty()
             && list.orphaned_models_error.is_none()

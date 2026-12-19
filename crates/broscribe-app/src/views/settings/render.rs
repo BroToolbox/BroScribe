@@ -564,7 +564,7 @@ impl SettingsView {
                 );
             }
         }
-        for ((target, id), (kind, words)) in catalog.outcomes() {
+        for ((target, id), result) in catalog.outcomes() {
             if target != role {
                 continue;
             }
@@ -578,8 +578,8 @@ impl SettingsView {
             }
             group = group.child(kit::status_line(
                 format!("{role}-model-result-{id}"),
-                *kind,
-                words.clone(),
+                result.kind,
+                result.words_in(locale),
                 cx,
             ));
         }
@@ -674,7 +674,7 @@ impl SettingsView {
                     .mt_2()
                     .child(crate::ui::subheading(
                         SharedString::from(format!("settings-models-role-{role}")),
-                        role_label(&role, cx),
+                        role_label_in(&role, locale),
                     ));
             if let Some(desc) = speech_models::helper_category_description(&role, cx) {
                 group = group.child(muted(format!("settings-models-role-{role}-desc"), desc, cx));
@@ -1123,18 +1123,28 @@ impl SettingsView {
                     catalog
                         .outcomes()
                         .get(&(role.to_owned(), r.id.clone()))
-                        .map(|(kind, words)| {
-                            kit::status_line(format!("{key}-use-result"), *kind, words.clone(), cx)
-                                .w_full()
+                        .map(|result| {
+                            kit::status_line(
+                                format!("{key}-use-result"),
+                                result.kind,
+                                result.words_in(locale),
+                                cx,
+                            )
+                            .w_full()
                         }),
                 )
             })
             .when_some(
                 catalog.removal().filter(|(id, _)| id == &r.id),
-                |el, (_, (kind, words))| {
+                |el, (_, result)| {
                     el.child(
-                        kit::status_line(format!("{key}-remove-result"), *kind, words.clone(), cx)
-                            .w_full(),
+                        kit::status_line(
+                            format!("{key}-remove-result"),
+                            result.kind,
+                            result.words_in(locale),
+                            cx,
+                        )
+                        .w_full(),
                     )
                 },
             )
