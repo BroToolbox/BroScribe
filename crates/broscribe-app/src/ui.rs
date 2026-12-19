@@ -11484,7 +11484,7 @@ mod tests {
         });
         visual.run_until_parked();
         open_activity(visual);
-        for (width, height) in [(1440., 900.), (760., 640.)] {
+        for (width, height) in [(1440., 900.), (880., 720.), (760., 640.)] {
             visual.simulate_resize(size(px(width), px(height)));
             kit::dialog_gate::draw(visual);
             let toolbar = visual.debug_bounds("main-toolbar").unwrap();
@@ -11498,6 +11498,12 @@ mod tests {
                 "{panel:?}"
             );
             assert!(panel.bottom() <= px(height), "{panel:?}");
+            let title = visual.debug_bounds("activity-title-fixture-0").unwrap();
+            let time = visual.debug_bounds("activity-time-fixture-0").unwrap();
+            assert!(
+                title.right() <= time.left(),
+                "job title enters the time column"
+            );
         }
         visual.update(|window, cx| {
             main.read(cx).activity.page_focus(cx).focus(window, cx);
@@ -17021,6 +17027,13 @@ impl TranscriptView {\n\
         // Match the CLI's earlier terminology on input only. Display text
         // comes from the current glossary in the locale catalogues.
         if (path == "views/settings/providers.rs" && words == "vendor")
+            || (path == "views/activity/model.rs"
+                && matches!(
+                    words,
+                    "embedding the speaker's turns"
+                        | "embedding the named transcript lines"
+                        | "embedding split speakers"
+                ))
             || (path == "views/activity/cleanup.rs"
                 && matches!(
                     words,

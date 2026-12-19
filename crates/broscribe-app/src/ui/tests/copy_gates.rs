@@ -1127,24 +1127,9 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/panel/dock_view.rs"),
     LocalizedScope::WholeFile("views/activity/render.rs"),
     LocalizedScope::WholeFile("views/activity/cleanup.rs"),
-    LocalizedScope::Items(
-        "views/activity/actions.rs",
-        &[
-            "CleanupDismissKind::label_in",
-            "CleanupDismissKind::confirm_label_in",
-            "dismissal_title_in",
-            "confirm_cleanup_dismissal_with_actions",
-            "cleanup_dismissal_spec_in",
-            "ActionFeedback::render_in",
-            "cleanup_feedback_in",
-            "confirm_recording_discard",
-            "discard_recording_feedback",
-        ],
-    ),
-    LocalizedScope::Items(
-        "views/activity/model.rs",
-        &["format_running_progress_words", "format_import_detail"],
-    ),
+    LocalizedScope::WholeFile("views/activity/mod.rs"),
+    LocalizedScope::WholeFile("views/activity/actions.rs"),
+    LocalizedScope::WholeFile("views/activity/model.rs"),
 ];
 
 #[test]
@@ -1984,7 +1969,26 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             Button::new("template-save").label("Hardcoded save");
         }
     "#;
+    let activity = "views/activity/model.rs";
+    let activity_actions = "views/activity/actions.rs";
+    let activity_rows = r#"
+        fn ui() {
+            ActivityAction::cli(ActivityVerb::Open, ["show", "Hardcoded argument"]);
+            match words { "Done" => "Hardcoded status", _ => label }
+            json!({"template_name": "Hardcoded template"});
+        }
+    "#;
     for (path, label) in [
+        (activity, "Done"),
+        (activity, "embedding split speakers"),
+        (activity, "job-cancel"),
+        (activity, "show"),
+        (activity_actions, "pending"),
+        (activity_actions, "activity-discard-audio"),
+        (
+            activity_actions,
+            "The original generation instructions are unavailable.",
+        ),
         (providers, "test"),
         (templates, "delete"),
         (generate, "other"),
@@ -2036,8 +2040,13 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
         ("views/library/render.rs", "library-search-error"),
         ("jobs.rs", "the transcript changed; reload"),
     ] {
+        let method = if path.starts_with("views/activity/") {
+            "child"
+        } else {
+            "placeholder"
+        };
         let snippet = format!(
-            r#"fn ui() {{ Button::new("id").label("{label}"); input.placeholder("{label}"); }}"#
+            r#"fn ui() {{ Button::new("id").label("{label}"); input.{method}("{label}"); }}"#
         );
         let leaks = check_localized_scopes(
             &[(path.into(), snippet)],
@@ -2054,6 +2063,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
     }
     let findings = check_localized_scopes(
         &[
+            (activity.into(), activity_rows.into()),
             (maintenance.into(), maintenance_controls.into()),
             (update.into(), update_controls.into()),
             (calendars.into(), calendar_controls.into()),
@@ -2068,6 +2078,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             (generate.into(), controls.into()),
         ],
         &[
+            LocalizedScope::WholeFile(activity),
             LocalizedScope::WholeFile(path),
             LocalizedScope::WholeFile(generate),
             LocalizedScope::WholeFile(panel),
@@ -2082,7 +2093,7 @@ fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
             LocalizedScope::WholeFile(setup),
         ],
     );
-    assert_eq!(findings.len(), 32, "{findings:?}");
+    assert_eq!(findings.len(), 35, "{findings:?}");
     assert!(
         findings
             .iter()
@@ -2443,7 +2454,6 @@ impl<'a> HardcodedUiVisitor<'a> {
                         | "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals."
                 ) || super::glossary_protocol_literal(self.path, value)
             }
-            "views/activity/actions.rs" => matches!(value, "pending" | "playback-cache"),
             "views/activity/cleanup.rs" => matches!(value, "item " | "items "),
             "views/setup/mod.rs" => matches!(value, "low_level" | "needed" | "voice"),
             "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
@@ -2643,6 +2653,13 @@ impl<'a> HardcodedUiVisitor<'a> {
                             && let Lit::Str(s) = &lit.lit
                         {
                             // IDs built inside closures, selector comparisons and control keys.
+                            if self.path == "views/activity/model.rs"
+                                && s.value() == "local:{}"
+                                && args.len() == 2
+                                && matches!(&args[1], Expr::MethodCall(call) if call.method == "to_rfc3339")
+                            {
+                                continue;
+                            }
                             if self.path == "views/meeting/render.rs"
                                 && s.value() == "voice-review-play-line-{id}-{ix}"
                             {
@@ -2747,6 +2764,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                                         "transcript" | "out" | "format" | "timestamps" | "path"
                                     )
                                     | ("views/library/pages.rs", "query" | "person")
+                                    | ("views/activity/model.rs", "template_name")
                                     | ("views/people/mod.rs", "query")
                                     | (
                                         "views/meeting/mod.rs",
@@ -3053,6 +3071,25 @@ fn string_value(expr: &Expr) -> Option<String> {
     }
 }
 
+// Accepted only as inputs to a queue comparison or prefix test, so the same
+// words still fail the gate inside .child(), .label() and accessible names.
+#[rustfmt::skip]
+fn activity_input(path: &str, operation: &str, arg: &Expr) -> bool {
+    if !path.starts_with("views/activity/") { return false; }
+    let Some(value) = string_value(arg) else { return false };
+    matches!((path, operation, value.as_str()),
+        ("views/activity/actions.rs", "compare", "--attempt" | "--yes" | "--instructions-stdin" | "pending" | "playback-cache")
+        | ("views/activity/actions.rs", "starts_with", "queue:" | "setup-model-download:" | "setup-linux-ocr-download:")
+        | ("views/activity/actions.rs", "get", "pending")
+        | ("views/activity/actions.rs" | "views/activity/model.rs", "starts_with", "daemon-recording:")
+        | ("views/activity/actions.rs" | "views/activity/model.rs", "strip_prefix", "import-sheet:")
+        | ("views/activity/model.rs", "compare", "--session" | "template" | "another language" | "In progress" | "and transcribing a recording"
+            | "Waiting to retry" | "Waiting for the previous worker to release the job" | "Stopped" | "Done")
+        | ("views/activity/model.rs", "starts_with", "cleanup-session:" | "discard-result:" | "daemon-discard:" | "daemon-issue:" | "retention after completion failed: ")
+        | ("views/activity/model.rs", "strip_prefix", "Running " | "Translating to " | "Importing ")
+        | ("views/activity/model.rs", "ends_with", "% complete"))
+}
+
 // Keep the exception on the declaration, including the wire text used to
 // recognize stale edits. A matching sentence in a label is still a failure.
 #[rustfmt::skip]
@@ -3063,6 +3100,8 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("views/review/mod.rs", "DISMISSED_ROW", Some("review-dismissed"))
         | ("views/review/mod.rs", "PREVIEW_SAMPLE_PREFIX", Some("identify/"))
         | ("views/review/focus.rs", "REFERENCE_PREFIX", Some("identify-reference/"))
+        | ("views/activity/model.rs", "CLEANUP_ROW", Some("cleanup-"))
+        | ("views/activity/model.rs", "WORKER_STARTING_ROW", Some("worker-starting"))
         | ("views/review/focus/waveform.rs", "STOP", Some("review sample waveform complete"))
         | ("views/meeting/mod.rs", "VOICE_REVIEW_LINE_PREFIX", Some("voice-review-line-"))
         | ("views/meeting/mod.rs", "REFERENCE_VOICE_PREFIX", Some("reference-voice-"))
@@ -3234,12 +3273,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&func.attrs) {
             return;
         }
-        if self.path == "views/review/identity_checks.rs"
-            && matches!(
-                func.sig.ident.to_string().as_str(),
+        if matches!(
+            (self.path, func.sig.ident.to_string().as_str()),
+            (
+                "views/review/identity_checks.rs",
                 "group_id" | "naming_id" | "check_prefix"
+            ) | (
+                "views/activity/model.rs",
+                "group_band_id" | "button_element_id"
             )
-        {
+        ) {
             self.visit_allowlisted_block(&func.block);
             return;
         }
@@ -3428,6 +3471,11 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     _ => false,
                 };
             let is_allowed = panel_id
+                || (self.path == "views/activity/actions.rs"
+                    && struct_name.as_deref() == Some("DiscardItemIds"))
+                || (self.path == "views/activity/model.rs"
+                    && struct_name.as_deref() == Some("ActivityItem")
+                    && matches!(&field.member, syn::Member::Named(id) if id == "id"))
                 || (self.path.starts_with("views/setup/render/")
                     && struct_name.as_deref() == Some("StepAction")
                     && matches!(&field.member, syn::Member::Named(id) if id == "id"))
@@ -3466,6 +3514,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     | "views/settings/uninstall.rs"
                     | "views/activity/cleanup.rs"
                     | "views/activity/actions.rs"
+                    | "views/activity/model.rs"
                     | "views/settings/agents.rs"
                     | "views/settings/integrations.rs"
             )
@@ -3536,6 +3585,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         | (Some("retry"), Some("retry"))
                         | (Some("flag"), Some("--session"))
                 ))
+                || activity_input(self.path, "compare", &expr.right)
                 || (self.path == "views/today/mod.rs"
                     && matches!(expr.left.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "code"))
                     && string_value(&expr.right).as_deref() == Some("library_changed"))
@@ -3601,6 +3651,27 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
+        if call.args.len() == 1 && activity_input(self.path, &method, &call.args[0]) {
+            return;
+        }
+        if self.path == "views/activity/actions.rs" && call.args.len() == 1 {
+            if method == "push"
+                && path_last(&call.receiver).as_deref() == Some("confirmed_command")
+                && string_value(&call.args[0]).as_deref() == Some("--yes")
+            {
+                return;
+            }
+            if method == "extend"
+                && path_last(&call.receiver).as_deref() == Some("command")
+                && let Expr::Array(argv) = &call.args[0]
+                && argv.elems.first().and_then(string_value).as_deref() == Some("--confirm-discard")
+            {
+                for arg in argv.elems.iter().skip(1) {
+                    self.visit_expr(arg);
+                }
+                return;
+            }
+        }
         if self.path == "views/review/identity_checks.rs"
             && method == "starts_with"
             && call.args.len() == 1
@@ -3796,6 +3867,27 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.func);
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
+        if self.path == "views/activity/actions.rs"
+            && tail.as_deref() == Some("CliError::answered")
+            && call.args.len() == 2
+            && string_value(&call.args[0]).as_deref() == Some("not_found")
+            && string_value(&call.args[1]).as_deref()
+                == Some("The original generation instructions are unavailable.")
+        {
+            return;
+        }
+        if self.path == "views/activity/model.rs"
+            && tail.as_deref() == Some("ActivityAction::cli")
+            && call.args.len() == 2
+            && let Expr::Array(argv) = &call.args[1]
+            && argv.elems.first().and_then(string_value).as_deref() == Some("show")
+        {
+            self.visit_expr(&call.args[0]);
+            for arg in argv.elems.iter().skip(1) {
+                self.visit_expr(arg);
+            }
+            return;
+        }
 
         if self.path == "learning.rs"
             && last.as_deref() == Some("id")
@@ -4034,6 +4126,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             }
             if idx == 0
                 && match path {
+                    "views/activity/actions.rs" => {
+                        tail.as_deref() == Some("Error::NotFound")
+                            && call.args.first().and_then(string_value).as_deref() == Some("job")
+                    }
                     "views/actions/data.rs" => {
                         tail.as_deref() == Some("Error::InvalidInput")
                             && call.args.first().and_then(string_value).as_deref()

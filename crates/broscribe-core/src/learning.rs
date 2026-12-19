@@ -212,6 +212,16 @@ pub struct LearningReport {
     pub unreadable: Vec<UnreadableMeeting>,
 }
 
+/// Display totals only. Activity can retain these without the underlying
+/// meeting IDs or speaker changes. Both groups use the order of [`change_counts`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LearningCounts {
+    pub first: [usize; 5],
+    pub others: [usize; 5],
+    pub unreadable: usize,
+    pub deferred: usize,
+}
+
 /// A meeting reevaluation skipped: its ID and the stable error code only
 /// (never a path, name or text).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +293,22 @@ impl AffectedMeeting {
 }
 
 impl LearningReport {
+    /// Counts for the meetings named in, then the rest of the library.
+    pub fn counts(&self) -> LearningCounts {
+        self.counts_for(None)
+    }
+
+    /// A focused result puts only that meeting in the first group.
+    pub fn counts_for(&self, focus: Option<&MeetingId>) -> LearningCounts {
+        let first = |m: &AffectedMeeting| focus.map_or(m.source, |id| id == &m.meeting_id);
+        LearningCounts {
+            first: change_counts(self.meetings.iter().filter(|m| first(m))),
+            others: change_counts(self.meetings.iter().filter(|m| !first(m))),
+            unreadable: self.unreadable.len(),
+            deferred: self.deferred,
+        }
+    }
+
     /// What changed in the source meetings (or the focused meeting) and elsewhere.
     pub fn result_lines(&self, focus: Option<(&MeetingId, &str)>, pending: bool) -> Vec<String> {
         let (first, others): (Vec<_>, Vec<_>) = self
@@ -410,8 +436,8 @@ impl LearningReport {
     }
 }
 
-/// Summed changes across the supplied meetings, omitting zero counts.
-pub fn counts_text<'a>(meetings: impl IntoIterator<Item = &'a AffectedMeeting>) -> Option<String> {
+/// Totals in display order: named, replaced, demoted, suggested, cleared.
+pub fn change_counts<'a>(meetings: impl IntoIterator<Item = &'a AffectedMeeting>) -> [usize; 5] {
     let (mut named, mut replaced, mut demoted, mut suggested, mut cleared) = (0, 0, 0, 0, 0);
     for meeting in meetings {
         named += meeting.newly_named;
@@ -420,6 +446,12 @@ pub fn counts_text<'a>(meetings: impl IntoIterator<Item = &'a AffectedMeeting>) 
         suggested += meeting.suggested;
         cleared += meeting.cleared;
     }
+    [named, replaced, demoted, suggested, cleared]
+}
+
+/// Summed changes across the supplied meetings, omitting zero counts.
+pub fn counts_text<'a>(meetings: impl IntoIterator<Item = &'a AffectedMeeting>) -> Option<String> {
+    let [named, replaced, demoted, suggested, cleared] = change_counts(meetings);
     let count = |n, one, many| format!("{n} {}", if n == 1 { one } else { many });
     let parts: Vec<_> = [
         (named, format!("{named} named automatically")),

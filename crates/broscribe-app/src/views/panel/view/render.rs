@@ -4247,6 +4247,7 @@ impl RecordingPanel {
                                         .show_meeting_title
                                 })
                                 .and_then(|id| self.state.read(cx).job_meeting_title(id))
+                                .map(|title| crate::ui::format::job_meeting_title_in(locale, title))
                                 .unwrap_or(&notice.body),
                         };
                         button.accessibility_label(i18n::fmt_in(

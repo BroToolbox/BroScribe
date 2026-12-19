@@ -240,6 +240,14 @@ impl ActivityAction {
     }
 }
 
+/// Generated subjects are distinct from literal meeting and recording titles.
+/// The recording timestamp is the local wall clock encoded by the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratedTitle {
+    Meeting,
+    Recording(Option<chrono::NaiveDateTime>),
+}
+
 /// Internal UI-only metadata attached to an [`ActivityItem`] for local
 /// reconciliation, rank calculation and copy localization; never serialized
 /// into CLI or MCP JSON payloads.
@@ -247,6 +255,10 @@ impl ActivityAction {
 pub struct ActivityCopyMeta {
     /// Underlying queue job kind (e.g. `record-final`, `reprocess`).
     pub job_kind: Option<String>,
+    /// Only present when the projector supplied the name.
+    pub generated_title: Option<GeneratedTitle>,
+    /// The counts behind a speaker recheck subtitle, without speaker details.
+    pub recheck: Option<Box<crate::learning::LearningCounts>>,
     /// Concise plain-English cause sentence when present.
     pub cause: Option<String>,
     /// Fixed local recovery prefix and instruction, never the stored error.
@@ -1566,6 +1578,9 @@ fn queue_activity<'a>(
             RecordingSessionLookup::Stopped(info) => Some(info),
             RecordingSessionLookup::Unavailable | RecordingSessionLookup::Gone => None,
         };
+        let mut generated_title = meeting
+            .filter(|m| m.title.is_none())
+            .map(|_| GeneratedTitle::Meeting);
         let target = if meeting.is_none() {
             session_info
                 .as_ref()
@@ -1578,7 +1593,13 @@ fn queue_activity<'a>(
                         job.kind.as_str(),
                         RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
                     )
-                    .then(|| session_id.as_deref().map(unnamed_recording))
+                    .then(|| {
+                        session_id.as_deref().map(|session| {
+                            let started = recording_start(session);
+                            generated_title = Some(GeneratedTitle::Recording(started));
+                            unnamed_recording(started)
+                        })
+                    })
                     .flatten()
                 })
         } else {
@@ -1639,6 +1660,7 @@ fn queue_activity<'a>(
             .then(|| ReidentifyInput::of(&job))
             .flatten()
             .and_then(|input| input.report);
+        let recheck = learning.as_ref().map(|report| Box::new(report.counts()));
         let fraction = match state {
             ActivityState::Running => job.progress.filter(|f| (0.0..=1.0).contains(f)),
             ActivityState::DoneRecently => Some(1.0),
@@ -1836,6 +1858,8 @@ fn queue_activity<'a>(
             missing_model_id,
             copy_meta: Some(ActivityCopyMeta {
                 job_kind: Some(job.kind),
+                generated_title,
+                recheck,
                 cause,
                 final_save: if local { final_save } else { None },
                 missing_capture,
@@ -1969,7 +1993,7 @@ fn pending_removals<'a>(
                     .unwrap_or_else(|| id.to_string()),
             ),
             crate::cleanup::Target::Session(id) => {
-                Some(saved_name.unwrap_or_else(|| unnamed_recording(id)))
+                Some(saved_name.unwrap_or_else(|| unnamed_recording(recording_start(id))))
             }
             _ => None,
         };
@@ -2099,7 +2123,7 @@ fn pending_removals<'a>(
     }
 }
 
-fn unnamed_recording(session: &str) -> String {
+fn recording_start(session: &str) -> Option<chrono::NaiveDateTime> {
     // The daemon includes the recording's local start time in its session ID.
     session
         .strip_prefix("s-")
@@ -2107,10 +2131,13 @@ fn unnamed_recording(session: &str) -> String {
         .and_then(|(started, _)| {
             chrono::NaiveDateTime::parse_from_str(started, "%Y%m%d-%H%M%S").ok()
         })
-        .map_or_else(
-            || "Untitled recording".into(),
-            |started| format!("Recording from {}", started.format("%b %-d, %Y at %H:%M")),
-        )
+}
+
+fn unnamed_recording(started: Option<chrono::NaiveDateTime>) -> String {
+    started.map_or_else(
+        || "Untitled recording".into(),
+        |started| format!("Recording from {}", started.format("%b %-d, %Y at %H:%M")),
+    )
 }
 
 #[cfg(test)]

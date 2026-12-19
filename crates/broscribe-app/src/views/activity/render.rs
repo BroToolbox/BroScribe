@@ -108,7 +108,7 @@ pub(super) enum AnnouncementKey {
     Failed {
         is_cleanup: bool,
         label: SemanticText,
-        subject: Option<String>,
+        subject: Option<SemanticText>,
         detail: SemanticText,
     },
     DoneWithProblems {
@@ -116,7 +116,7 @@ pub(super) enum AnnouncementKey {
     },
     Running {
         label: SemanticText,
-        detail: Option<String>,
+        detail: Option<SemanticText>,
     },
     Confirmation {
         label: SemanticText,
@@ -130,14 +130,23 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
     let (kind, key) = match item.state {
         ActivityState::Failed => {
             let is_cleanup = item.id.starts_with(model::CLEANUP_ROW);
-            let subject = if is_cleanup {
-                item.meeting.as_ref().map(|meeting| meeting.title.clone())
-            } else {
-                item.meeting
-                    .as_ref()
-                    .map(|meeting| meeting.title.clone())
-                    .or_else(|| item.target.clone())
-            };
+            let subject = item
+                .copy_meta
+                .as_ref()
+                .and_then(|m| m.generated_title)
+                .map(SemanticText::Generated)
+                .or_else(|| {
+                    item.meeting
+                        .as_ref()
+                        .map(|meeting| SemanticText::Raw(meeting.title.clone()))
+                })
+                .or_else(|| {
+                    item.target
+                        .as_ref()
+                        .filter(|_| !is_cleanup)
+                        .cloned()
+                        .map(SemanticText::Raw)
+                });
             (
                 AnnouncementKind::Alert,
                 AnnouncementKey::Failed {
@@ -188,6 +197,7 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
         } => {
             let label = label.resolve(locale);
             let detail_text = detail.resolve(locale);
+            let subject = subject.as_ref().map(|subject| subject.resolve(locale));
             if *is_cleanup {
                 return format_subject_detail(&label, subject.as_deref(), &detail_text, locale);
             }
@@ -213,7 +223,7 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
         AnnouncementKey::DoneWithProblems { label } => label.resolve(locale),
         AnnouncementKey::Running { label, detail } => {
             let label = label.resolve(locale);
-            match detail.as_deref() {
+            match detail.as_ref().map(|text| text.resolve(locale)).as_deref() {
                 Some(detail) if !detail.is_empty() => i18n::fmt_in(
                     locale,
                     Key::ActivityAnnouncementRunningDetail,
@@ -794,11 +804,7 @@ fn queued_subtitle(row: &Row, locale: Locale) -> String {
         && !is_confirmation(item)
         && let Some(ahead) = row.tasks_ahead
     {
-        return if ahead == 0 {
-            i18n::t_in(locale, Key::ActivityQueuedNext).to_owned()
-        } else {
-            i18n::plural_in(locale, PluralKey::ActivityQueuedAhead, ahead as u64)
-        };
+        return model::queue_position_in(locale, ahead);
     }
     item.progress.words.clone()
 }
@@ -862,6 +868,10 @@ fn job_row(
                 .gap(kit::SPACE_2)
                 .child(
                     text_line("job-title", Role::Label, title)
+                        .debug_selector(|| format!("activity-title-{row_id}"))
+                        .min_w_0()
+                        .max_w_full()
+                        .whitespace_normal()
                         .text_role(TextRole::Label)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
@@ -872,6 +882,7 @@ fn job_row(
         .when_some(time_text, |line, time| {
             line.child(
                 tabular(text_line("job-time", Role::Label, time))
+                    .debug_selector(|| format!("activity-time-{row_id}"))
                     .flex_none()
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground),
@@ -1433,7 +1444,7 @@ mod tests {
             label: super::SemanticText::Static(
                 crate::i18n::Key::FeedbackGenerationActivitySummaryFailed,
             ),
-            subject: Some("Synthetic".into()),
+            subject: Some(super::SemanticText::Raw("Synthetic".into())),
             detail: super::SemanticText::WorkerFailure {
                 kind: broscribe_core::queue::ENRICH_KIND.into(),
                 title: Some("Synthetic".into()),
@@ -1480,7 +1491,9 @@ mod tests {
             &AnnouncementKey::Failed {
                 is_cleanup: true,
                 label: super::SemanticText::Raw(first_item.label),
-                subject: first_item.meeting.map(|m| m.title),
+                subject: first_item
+                    .meeting
+                    .map(|m| super::SemanticText::Raw(m.title)),
                 detail: super::SemanticText::Raw(first_item.progress.words),
             },
             Locale::EnUs,
@@ -1489,7 +1502,9 @@ mod tests {
             &AnnouncementKey::Failed {
                 is_cleanup: true,
                 label: super::SemanticText::Raw(second_item.label),
-                subject: second_item.meeting.map(|m| m.title),
+                subject: second_item
+                    .meeting
+                    .map(|m| super::SemanticText::Raw(m.title)),
                 detail: super::SemanticText::Raw(second_item.progress.words),
             },
             Locale::EnUs,

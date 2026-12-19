@@ -468,8 +468,21 @@ pub(crate) fn spoken_date_time_in(locale: Locale, at: &DateTime<FixedOffset>) ->
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn recording_from_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
-    let local = at.with_timezone(&Local);
-    let day = month_day_year(locale, local.date_naive());
+    recording_from_local_in(locale, at.with_timezone(&Local).naive_local())
+}
+
+/// A loaded job can have a blank title. Leave every saved name literal.
+pub(crate) fn job_meeting_title_in(locale: Locale, title: &str) -> &str {
+    if title.trim().is_empty() {
+        i18n::t_in(locale, Key::CommonUntitledMeeting)
+    } else {
+        title
+    }
+}
+
+/// A session ID already contains a local wall clock. Do not shift it again.
+pub(crate) fn recording_from_local_in(locale: Locale, local: chrono::NaiveDateTime) -> String {
+    let day = month_day_year(locale, local.date());
     let stamp = i18n::fmt_in(
         locale,
         Key::FormatDateAtTime,
