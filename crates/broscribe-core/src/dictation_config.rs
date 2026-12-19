@@ -28,6 +28,10 @@ pub struct DictationConfig {
     pub mute_system: bool,
     /// BCP 47 language tag. Unset enables language detection.
     pub language: Option<String>,
+    /// Unset uses the active profile's ASR model.
+    pub asr_model: Option<String>,
+    /// Additional instructions used only when AI rewrite is explicitly requested.
+    pub ai_prompt: Option<String>,
     pub translate: DictationTranslateMode,
     pub last_translate_language: Option<String>,
     pub recent_translate_languages: Vec<String>,
@@ -57,6 +61,8 @@ impl Default for DictationConfig {
             sound_name: DictationSound::Marimba,
             mute_system: false,
             language: None,
+            asr_model: None,
+            ai_prompt: None,
             translate: DictationTranslateMode::Off,
             last_translate_language: None,
             recent_translate_languages: Vec::new(),
@@ -205,8 +211,30 @@ impl DictationConfig {
         self == &Self::default()
     }
 
+    pub fn translation_target(&self) -> Option<&str> {
+        match &self.translate {
+            DictationTranslateMode::Off => None,
+            DictationTranslateMode::LastUsed => self.last_translate_language.as_deref(),
+            DictationTranslateMode::Language(tag) => Some(tag),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_history_max(self.history_max)?;
+        if let Some(model) = &self.asr_model {
+            crate::config::validate_model_id(model)?;
+        }
+        const MAX_PROMPT_BYTES: usize = 8 * 1024;
+        if self.ai_prompt.as_ref().is_some_and(|prompt| {
+            prompt.len() > MAX_PROMPT_BYTES
+                || prompt
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        }) {
+            return Err(Error::InvalidInput(format!(
+                "Dictation ai_prompt must be at most {MAX_PROMPT_BYTES} bytes and may contain only newline and tab as control characters"
+            )));
+        }
         if let DictationUnloadPolicy::Minutes(minutes) = self.unload_after
             && !matches!(minutes, 2 | 5 | 15 | 60)
         {
@@ -235,13 +263,11 @@ impl DictationConfig {
             })
         };
         let validate_translate_tag = |name, tag: &str| {
-            let normalized = validate_tag(name, tag)?;
-            if matches!(normalized.as_str(), "off" | "last") {
-                return Err(Error::InvalidInput(
-                    "Dictation translation language is reserved".into(),
-                ));
-            }
-            Ok(normalized)
+            normalize_translate_language(tag).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "Dictation {name} must contain a non-reserved BCP 47 language tag"
+                ))
+            })
         };
         if let Some(tag) = &self.language {
             validate_tag("language", tag)?;
@@ -365,7 +391,8 @@ fn normalize_chord(chord: &str) -> Option<String> {
     Some(parts.join("+"))
 }
 
-fn normalize_translate_language(tag: &str) -> Option<String> {
+/// Normalize a BCP 47 translation target, excluding reserved dictation modes.
+pub fn normalize_translate_language(tag: &str) -> Option<String> {
     normalize_language_tag(tag).filter(|tag| !matches!(tag.as_str(), "off" | "last"))
 }
 
@@ -447,6 +474,22 @@ fn normalize_language_tag(tag: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn validates_dictation_model_ids_and_custom_instructions() {
+        let mut config = DictationConfig::default();
+        for invalid in ["", "  ", " asr", "asr\n", "../x", "a/b", "Upper", "a b"] {
+            config.asr_model = Some(invalid.into());
+            assert!(config.validate().is_err());
+        }
+        config.asr_model = Some("asr-example".into());
+        config.ai_prompt = Some("First instruction.\n\tSecond instruction.".into());
+        assert!(config.validate().is_ok());
+        for invalid in ["embedded\u{0000} control".into(), "a".repeat(8193)] {
+            config.ai_prompt = Some(invalid);
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn dictation_config_round_trips_and_legacy_omits_defaults() {

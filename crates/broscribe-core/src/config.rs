@@ -13,7 +13,7 @@
 //! the library. Internal writes through an already-held library writer can
 //! use [`Config::with_current`] to keep the policy stable during the save.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -1283,6 +1283,27 @@ impl ProviderConsent {
     }
 }
 
+/// Checks that `id` is usable as a model folder name: a single path
+/// component of ASCII `[a-z0-9._-]`, not `.` or `..`. Model IDs name folders
+/// under `<data_dir>/models/` that `models pull` deletes and recreates, so an
+/// ID must never resolve outside that folder.
+pub fn validate_model_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id != "off"
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "invalid model id {id:?}: use lowercase letters, digits, `.`, `_` and `-` (not \"off\")"
+        )))
+    }
+}
+
 /// Loose BCP 47 check: `en`, `pt-BR`, `zh-Hant-TW`.
 pub fn valid_language_tag(tag: &str) -> bool {
     let mut parts = tag.split('-');
@@ -2080,26 +2101,51 @@ impl Config {
 
     /// Adds one recognition hint and reports whether the word list changed.
     pub fn add_hotword(&mut self, word: &str) -> Result<bool> {
-        let trimmed = word.trim();
-        if trimmed.is_empty()
-            || word
-                .chars()
-                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-        {
-            return Err(Error::InvalidInput(
-                "Supply a word or phrase on one line, without control characters.".into(),
-            ));
+        let trimmed = Self::hotword_text(word)?.ok_or_else(Self::invalid_hotword)?;
+        Ok(Self::insert_hotword(&mut self.hotwords, trimmed))
+    }
+
+    /// Trim editor rows and keep the first occurrence of each exact hint.
+    pub fn normalize_hotwords(words: &[String]) -> Result<Vec<String>> {
+        let mut normalized = Vec::new();
+        let mut seen = HashSet::new();
+        for word in words {
+            if let Some(trimmed) = Self::hotword_text(word)?
+                && seen.insert(trimmed)
+            {
+                normalized.push(trimmed.to_owned());
+            }
         }
+        Ok(normalized)
+    }
+
+    fn hotword_text(word: &str) -> Result<Option<&str>> {
+        if word
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Self::invalid_hotword());
+        }
+        let trimmed = word.trim();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    }
+
+    fn invalid_hotword() -> Error {
+        Error::InvalidInput(
+            "Supply a word or phrase on one line, without control characters.".into(),
+        )
+    }
+
+    fn insert_hotword(words: &mut Vec<String>, trimmed: &str) -> bool {
         let folded = trimmed.to_lowercase();
-        if self
-            .hotwords
+        if words
             .iter()
             .any(|saved| saved.trim().to_lowercase() == folded)
         {
-            return Ok(false);
+            return false;
         }
-        self.hotwords.push(trimmed.to_owned());
-        Ok(true)
+        words.push(trimmed.to_owned());
+        true
     }
 
     /// Removes a saved recognition hint by its exact text.

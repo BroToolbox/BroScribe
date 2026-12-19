@@ -88,6 +88,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Index { .. }
         | Command::Setup { .. }
         | Command::Settings { .. }
+        | Command::Dictate { .. }
         | Command::Doctor
         | Command::Library { .. }
         | Command::Record { .. }

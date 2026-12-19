@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use client::{
     ANSWER_TIMEOUT, CallError, Client, DEFAULT_TIMEOUT, RECONCILE_WINDOW, Subscription,
 };
-pub use framing::read_line;
+pub use framing::{read_line, read_line_into};
 pub use server::{Connection, ConnectionReader, ConnectionWriter, ListenError, Listener};
 pub use stdin::NonBlockingStdin;
 

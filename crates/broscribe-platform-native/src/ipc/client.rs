@@ -10,10 +10,12 @@
 //! the caller's cancellation. Only [`CallError::NotSent`] allows the caller
 //! to run the operation itself.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
+use broscribe_ipc::dictation::DictationEvent;
 use broscribe_ipc::{
     Call, Event, IpcError, MAX_LINE_BYTES, Request, RequestId, RequestState, Response,
     ServerMessage,
@@ -70,6 +72,7 @@ impl std::error::Error for CallError {}
 pub struct Client {
     lines: Lines<platform::Wire>,
     timeout: Duration,
+    dictation: VecDeque<DictationEvent>,
 }
 
 impl Client {
@@ -79,7 +82,11 @@ impl Client {
     pub fn connect_daemon(endpoint: &Endpoint, timeout: Duration) -> io::Result<Option<Self>> {
         let deadline = Instant::now() + timeout;
         match Self::connect_by(endpoint, deadline, None) {
-            Ok(lines) => Ok(Some(Self { lines, timeout })),
+            Ok(lines) => Ok(Some(Self {
+                lines,
+                timeout,
+                dictation: VecDeque::new(),
+            })),
             Err(e) if platform::is_absent(&e) => Ok(None),
             Err(e) => Err(e),
         }
@@ -171,7 +178,12 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let lines =
             Self::connect_by(endpoint, deadline, Some(cancel)).map_err(CallError::NotSent)?;
-        Self { lines, timeout }.mutate_by(
+        Self {
+            lines,
+            timeout,
+            dictation: VecDeque::new(),
+        }
+        .mutate_by(
             endpoint,
             call,
             deadline,
@@ -193,7 +205,12 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let lines =
             Self::connect_by(endpoint, deadline, Some(&cancel)).map_err(CallError::NotSent)?;
-        Self { lines, timeout }.mutate_by(
+        Self {
+            lines,
+            timeout,
+            dictation: VecDeque::new(),
+        }
+        .mutate_by(
             endpoint,
             call,
             deadline,
@@ -263,6 +280,25 @@ impl Client {
         }
     }
 
+    /// Reads private events on the connection that started the dictation.
+    /// Events observed while waiting for a response are delivered first.
+    pub fn next_dictation_before(
+        &mut self,
+        deadline: Instant,
+    ) -> io::Result<Option<DictationEvent>> {
+        if let Some(event) = self.dictation.pop_front() {
+            return Ok(Some(event));
+        }
+        while let Some(line) = self.lines.read_line(MAX_LINE_BYTES, Some(deadline))? {
+            if let ServerMessage::Dictation(event) = ServerMessage::parse(&line)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?
+            {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
     /// Subscribes to events; the connection then only carries events.
     pub fn subscribe(mut self) -> Result<Subscription, CallError> {
         self.call(Call::Subscribe)?;
@@ -313,6 +349,12 @@ impl Client {
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?
             {
                 ServerMessage::Response(resp) if resp.id == *id => return Ok(resp),
+                ServerMessage::Dictation(event) => {
+                    if self.dictation.len() == 32 {
+                        self.dictation.pop_front();
+                    }
+                    self.dictation.push_back(event);
+                }
                 ServerMessage::Response(_) | ServerMessage::Event(_) => {}
             }
         }
@@ -387,6 +429,7 @@ fn ask(
     let mut client = Client {
         lines,
         timeout: deadline.saturating_duration_since(Instant::now()),
+        dictation: VecDeque::new(),
     };
     let call = Call::RequestStatus {
         request_id: id.clone(),
@@ -420,7 +463,7 @@ impl Subscription {
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?
             {
                 ServerMessage::Event(e) => return Ok(Some(e)),
-                ServerMessage::Response(_) => {}
+                ServerMessage::Response(_) | ServerMessage::Dictation(_) => {}
             }
         }
     }

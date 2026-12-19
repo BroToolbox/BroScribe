@@ -198,51 +198,72 @@ impl DictationStore {
         Ok(check_path(&path, fs::Metadata::is_file)?.then_some(path))
     }
 
-    pub fn append(
+    fn begin_append(
         &self,
         mut entry: DictationEntry,
+    ) -> Result<(DictationLock, DictationEntry, Vec<DictationEntry>)> {
+        entry.validate()?;
+        // The store owns the audio metadata; it never adopts a caller's filename.
+        entry.audio_file = None;
+        entry.audio_expires_at = None;
+
+        let lock = self.lock()?;
+        let mut entries = self.list()?;
+        if entries.iter().any(|saved| saved.id == entry.id) {
+            return Err(Error::AlreadyExists(entry.id.to_string()));
+        }
+        entries.insert(0, entry.clone());
+        Ok((lock, entry, entries))
+    }
+
+    pub fn append(
+        &self,
+        entry: DictationEntry,
         wav_bytes: Option<&[u8]>,
         history_max: u16,
         keep_audio: DictationAudioRetention,
         now: DateTime<FixedOffset>,
     ) -> Result<DictationEntry> {
         validate_history_max(history_max)?;
-        entry.validate()?;
-        // The store owns the audio metadata; it never adopts a caller's filename.
-        entry.audio_file = None;
-        entry.audio_expires_at = None;
+        let (_lock, mut entry, mut entries) = self.begin_append(entry)?;
+        self.apply_retention(&mut entries, now, history_max, keep_audio, true)?;
 
-        let _lock = self.lock()?;
-        let mut entries = self.list()?;
-        if entries.iter().any(|saved| saved.id == entry.id) {
-            return Err(Error::AlreadyExists(entry.id.to_string()));
-        }
-        entries.insert(0, entry.clone());
-        self.apply_retention(&mut entries, now, history_max, keep_audio)?;
-
-        let mut audio_to_write = None;
         if let Some(saved) = entries.iter_mut().find(|saved| saved.id == entry.id)
             && let Some(wav) = wav_bytes
             && let Some(expiry) = retention_expiry(entry.created_at, keep_audio)?
             && expiry > now
         {
             let name = entry.id.audio_name();
-            audio_to_write = Some((self.root.join(AUDIO).join(&name), wav));
-            entry.audio_file = Some(name);
-            entry.audio_expires_at = Some(expiry);
-            saved.audio_file.clone_from(&entry.audio_file);
-            saved.audio_expires_at = entry.audio_expires_at;
+            let dir = self.root.join(AUDIO);
+            match create_private_dir(&dir).and_then(|()| write_private(&dir.join(&name), wav)) {
+                Ok(()) => {
+                    entry.audio_file = Some(name);
+                    entry.audio_expires_at = Some(expiry);
+                    saved.audio_file.clone_from(&entry.audio_file);
+                    saved.audio_expires_at = entry.audio_expires_at;
+                }
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "dictation audio could not be saved")
+                }
+            }
         }
 
-        let cleanup = self.sweep_files(&entries)?;
-        if let Some((path, wav)) = audio_to_write {
-            create_private_dir(&self.root.join(AUDIO))?;
-            write_private(&path, wav)?;
-        }
+        // Publish the finished text once, even if the optional WAV failed.
         self.save(&entries)?;
-        if let Err(error) = self.delete_files(cleanup) {
+        if let Err(error) = self
+            .sweep_files(&entries)
+            .and_then(|files| self.delete_files(files))
+        {
             tracing::warn!(%error, "dictation audio cleanup left an orphan after commit");
         }
+        Ok(entry)
+    }
+
+    /// Saves text without pruning existing entries or deleting retained audio when
+    /// current retention settings could not be loaded.
+    pub fn append_without_retention(&self, entry: DictationEntry) -> Result<DictationEntry> {
+        let (_lock, entry, entries) = self.begin_append(entry)?;
+        self.save(&entries)?;
         Ok(entry)
     }
 
@@ -283,6 +304,7 @@ impl DictationStore {
     }
 
     /// Apply the current policy and return the number of audio and temporary files removed.
+    /// The profile owner must have no in-flight scratch WAV when running this.
     pub fn sweep(
         &self,
         now: DateTime<FixedOffset>,
@@ -294,6 +316,7 @@ impl DictationStore {
             return Ok(0);
         }
         let _lock = self.lock()?;
+        let removed_scratch = self.delete_files(self.scratch_files()?)?;
         let mut entries = match self.list() {
             Ok(entries) => entries,
             Err(error @ Error::Schema(_)) => {
@@ -305,12 +328,32 @@ impl DictationStore {
             }
             Err(error) => return Err(error),
         };
-        let changed = self.apply_retention(&mut entries, now, history_max, keep_audio)?;
+        let changed = self.apply_retention(&mut entries, now, history_max, keep_audio, false)?;
         let cleanup = self.sweep_files(&entries)?;
         if changed {
             self.save(&entries)?;
         }
-        self.delete_files(cleanup)
+        Ok(removed_scratch + self.delete_files(cleanup)?)
+    }
+
+    /// Removes scratch WAVs when the profile owner has no in-flight audio request.
+    pub fn sweep_scratch(&self) -> Result<usize> {
+        if !self.root_exists()? {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        self.delete_files(self.scratch_files()?)
+    }
+
+    fn scratch_files(&self) -> Result<Vec<PathBuf>> {
+        matching_files(&self.root, |name| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix(".scratch-"))
+                .and_then(|name| name.strip_suffix(".wav"))
+                .is_some_and(|id| {
+                    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        })
     }
 
     fn apply_retention(
@@ -319,6 +362,7 @@ impl DictationStore {
         now: DateTime<FixedOffset>,
         history_max: u16,
         keep_audio: DictationAudioRetention,
+        allow_audio_unavailable: bool,
     ) -> Result<bool> {
         let mut changed = entries.len() > usize::from(history_max);
         entries.truncate(history_max.into());
@@ -329,8 +373,32 @@ impl DictationStore {
                     .zip(entry.audio_expires_at)
                     .map(|(policy, saved)| policy.min(saved))
                     .filter(|expiry| *expiry > now);
-                let has_audio = self.audio_path(entry)?.is_some() && expiry.is_some();
-                (expiry.filter(|_| has_audio), has_audio)
+                match self.audio_path(entry) {
+                    Ok(path) => {
+                        let has_audio = path.is_some() && expiry.is_some();
+                        (expiry.filter(|_| has_audio), has_audio)
+                    }
+                    Err(error) if allow_audio_unavailable => {
+                        let name = entry.audio_name()?;
+                        let dir = self.root.join(AUDIO);
+                        let unsafe_dir = fs::symlink_metadata(&dir)
+                            .is_ok_and(|meta| is_symlink_or_reparse(&meta));
+                        let unsafe_file = !unsafe_dir
+                            && name.is_some_and(|name| {
+                                fs::symlink_metadata(dir.join(name))
+                                    .is_ok_and(|meta| is_symlink_or_reparse(&meta))
+                            });
+                        if unsafe_dir || unsafe_file {
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            code = error.code(),
+                            "dictation audio could not be checked during append"
+                        );
+                        (expiry, expiry.is_some())
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 (None, false)
             };
@@ -531,15 +599,19 @@ fn create_private_dir(path: &Path) -> Result<()> {
     }
 }
 
-fn matches_kind(meta: &fs::Metadata, accepts: fn(&fs::Metadata) -> bool) -> bool {
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         if meta.file_attributes() & 0x400 != 0 {
-            return false;
+            return true;
         }
     }
-    !meta.is_symlink() && accepts(meta)
+    meta.is_symlink()
+}
+
+fn matches_kind(meta: &fs::Metadata, accepts: fn(&fs::Metadata) -> bool) -> bool {
+    !is_symlink_or_reparse(meta) && accepts(meta)
 }
 
 fn check_path(path: &Path, accepts: fn(&fs::Metadata) -> bool) -> Result<bool> {
@@ -851,6 +923,28 @@ mod tests {
     }
 
     #[test]
+    fn sweeps_remove_only_owned_scratch_wavs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        fs::create_dir(&store.root).unwrap();
+        let scratch = store.root.join(".scratch-1234abcdef123456.wav");
+        let foreign = store.root.join(".scratch-0234ABCDEF123456.wav");
+        fs::write(&foreign, b"foreign").unwrap();
+        fs::write(&scratch, b"synthetic").unwrap();
+        assert_eq!(store.sweep_scratch().unwrap(), 1);
+        assert!(!scratch.exists());
+        fs::write(&scratch, b"synthetic").unwrap();
+        assert_eq!(
+            store
+                .sweep(now(), 10, DictationAudioRetention::Never)
+                .unwrap(),
+            1
+        );
+        assert!(!scratch.exists());
+        assert!(foreign.exists());
+    }
+
+    #[test]
     fn sweep_trims_and_removes_orphans_and_temps_and_never_clears_audio() {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
@@ -1046,6 +1140,45 @@ mod tests {
     }
 
     #[test]
+    fn append_without_retention_preserves_existing_entries_and_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let base = now();
+        let mut prior = Vec::new();
+        for minute in 0..5 {
+            let ts = base + Duration::minutes(minute);
+            prior.push(
+                store
+                    .append(
+                        entry(ts),
+                        Some(b"retained audio"),
+                        5,
+                        DictationAudioRetention::Days3,
+                        ts,
+                    )
+                    .unwrap(),
+            );
+        }
+        let oldest_audio = store.audio_path(&prior[0]).unwrap().unwrap();
+        assert!(oldest_audio.exists());
+
+        let sixth_id = DictationId::generate();
+        let mut sixth = entry(base + Duration::minutes(6));
+        sixth.id = sixth_id.clone();
+        sixth.audio_file = Some(sixth_id.audio_name());
+        sixth.audio_expires_at = Some(base + Duration::days(3));
+
+        let saved = store.append_without_retention(sixth).unwrap();
+        assert!(saved.audio_file.is_none());
+        assert!(saved.audio_expires_at.is_none());
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].id, sixth_id);
+        assert_eq!(entries.last().unwrap().id, prior[0].id);
+        assert!(oldest_audio.exists());
+    }
+
+    #[test]
     fn lock_timeout_returns_dictation_busy() {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
@@ -1224,6 +1357,75 @@ mod tests {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 mode
+            );
+        }
+    }
+
+    #[test]
+    fn append_saves_text_when_existing_audio_dir_is_unavailable_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let first = store
+            .append(
+                entry(now()),
+                Some(b"retained wav"),
+                10,
+                DictationAudioRetention::Days3,
+                now(),
+            )
+            .unwrap();
+        let audio_dir = store.root.join(AUDIO);
+        fs::remove_dir_all(&audio_dir).unwrap();
+        fs::write(&audio_dir, b"occupied").unwrap();
+
+        let second = store
+            .append(
+                entry(now()),
+                Some(b"second wav"),
+                10,
+                DictationAudioRetention::Days3,
+                now(),
+            )
+            .unwrap();
+        assert!(second.audio_file.is_none());
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], second);
+        assert_eq!(list[1], first);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            fs::remove_file(&audio_dir).unwrap();
+            fs::create_dir(&audio_dir).unwrap();
+            fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let third = store
+                .append(
+                    entry(now()),
+                    None,
+                    10,
+                    DictationAudioRetention::Days3,
+                    now(),
+                )
+                .unwrap();
+            fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(store.list().unwrap().len(), 3);
+            assert_eq!(store.list().unwrap()[0], third);
+
+            let outside = tempfile::tempdir().unwrap();
+            fs::remove_dir_all(&audio_dir).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &audio_dir).unwrap();
+            assert!(
+                store
+                    .append(
+                        entry(now()),
+                        None,
+                        10,
+                        DictationAudioRetention::Days3,
+                        now(),
+                    )
+                    .is_err()
             );
         }
     }
