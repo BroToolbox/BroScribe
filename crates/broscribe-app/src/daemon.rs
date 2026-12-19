@@ -1994,7 +1994,7 @@ mod tests {
         );
         assert!(
             mic.words_in(Locale::FrFr)
-                .contains("Réglages › Confidentialité et sécurité › Microphone"),
+                .contains("Paramètres › Confidentialité et sécurité › Microphone"),
             "{:?}",
             mic.words_in(Locale::FrFr)
         );

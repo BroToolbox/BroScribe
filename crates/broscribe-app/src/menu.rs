@@ -5660,6 +5660,7 @@ mod tests {
                 })
                 .collect()
         };
+        assert!(item_names("BroScribe").contains(&"Réglages…".to_owned()));
         let window_items = item_names("Window");
         assert!(
             window_items.contains(&"Réduire".to_owned()),
@@ -5762,7 +5763,7 @@ mod tests {
             dock_labels,
             [
                 "Démarrer l’enregistrement",
-                "Afficher les contrôles d’enregistrement",
+                "Ouvrir les contrôles d’enregistrement",
                 "Révision",
             ]
         );
