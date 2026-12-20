@@ -233,6 +233,7 @@ fn open_staged(path: &Path, operation: &'static str) -> Result<()> {
 
 impl FollowUpLauncher for WinFollowUpLauncher {
     fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()> {
+        draft.render_eml()?;
         ensure_private_follow_up_dir(&self.cache_dir)?;
         let path =
             stage_mail_draft_with_dir(&self.cache_dir, draft, create_private_staging_folder)?;
@@ -240,6 +241,7 @@ impl FollowUpLauncher for WinFollowUpLauncher {
     }
 
     fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
+        draft.render_ics()?;
         ensure_private_follow_up_dir(&self.cache_dir)?;
         let path =
             stage_calendar_invite_with_dir(&self.cache_dir, draft, create_private_staging_folder)?;
@@ -292,6 +294,7 @@ fn open_url(url: &str, operation: &'static str) -> Result<()> {
 }
 
 fn open_shell_target(target: impl AsRef<std::ffi::OsStr>, operation: &'static str) -> Result<()> {
+    let _com = crate::Com::shell()?;
     let target = crate::wide(target);
     let verb = crate::wide("open");
     let result = unsafe {

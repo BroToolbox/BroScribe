@@ -143,8 +143,16 @@ struct Com(bool);
 #[cfg(target_os = "windows")]
 impl Com {
     fn new() -> broscribe_platform::Result<Self> {
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self::initialize(windows::Win32::System::Com::COINIT_MULTITHREADED)
+    }
+
+    fn shell() -> broscribe_platform::Result<Self> {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        Self::initialize(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    }
+
+    fn initialize(flags: windows::Win32::System::Com::COINIT) -> broscribe_platform::Result<Self> {
+        let hr = unsafe { windows::Win32::System::Com::CoInitializeEx(None, flags) };
         if hr.0 == 0x80010106u32 as i32 {
             return Ok(Self(false));
         }

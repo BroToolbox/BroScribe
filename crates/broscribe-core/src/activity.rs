@@ -640,6 +640,9 @@ fn retry<'a>(
             args
         }
         ENRICH_KIND => vec!["enrich", id?, "--queue"],
+        TEMPLATE_KIND if input("template_id")?.starts_with('-') => {
+            vec!["templates", "run", id?, "--queue"]
+        }
         TEMPLATE_KIND => vec!["templates", "run", id?, input("template_id")?, "--queue"],
         TRANSLATE_KIND => {
             if let Some(run) = job.generation_run.as_deref()
@@ -673,6 +676,11 @@ fn retry<'a>(
     .map(str::to_owned)
     .collect();
     if matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND) {
+        // A retry is still bound to the destination the user confirmed.
+        // Older jobs without a confirmation keep the CLI's consent checks.
+        if let Some(expected) = input("provider_confirmation") {
+            args.push(format!("--expect-providers={expected}"));
+        }
         if job.input["instructions"].is_string() {
             // Supply the original instructions over stdin. Their contents
             // stay out of this snapshot and the command's arguments.
@@ -692,11 +700,20 @@ fn retry<'a>(
             }
         }
         if let Some(provider) = input("provider") {
-            args.extend(["--provider".to_owned(), provider.to_owned()]);
+            if provider.starts_with('-') {
+                args.push(format!("--provider={provider}"));
+            } else {
+                args.extend(["--provider".to_owned(), provider.to_owned()]);
+            }
             if let Some(model) = input("model") {
                 args.extend(["--model".to_owned(), model.to_owned()]);
             }
         }
+    }
+    if job.kind == TEMPLATE_KIND
+        && let Some(template) = input("template_id").filter(|id| id.starts_with('-'))
+    {
+        args.extend(["--".to_owned(), template.to_owned()]);
     }
     Some(ActivityAction::cli(
         ActivityVerb::Retry,
@@ -2963,6 +2980,55 @@ mod tests {
         // Invalid stored template IDs are omitted safely rather than injecting flags.
         assert_eq!(retry_args(Some("Bad Id")), base);
         assert_eq!(retry_args(Some("../escape")), base);
+    }
+
+    #[test]
+    fn activity_retries_preserve_the_confirmed_generation_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let meeting = Meeting::new(MeetingId::parse("m-123abc").unwrap(), Source::Import, now());
+        for kind in [ENRICH_KIND, TEMPLATE_KIND] {
+            let mut input = json!({
+                "meeting_id": meeting.id,
+                "provider": "-synthetic",
+                "provider_confirmation": "original-destination",
+            });
+            if kind == TEMPLATE_KIND {
+                input["template_id"] = "--instructions-stdin".into();
+            }
+            let id = lib
+                .write(|tx| queue.enqueue(tx, kind, kind, input.clone()))
+                .unwrap();
+            let job = queue.get(&id).unwrap();
+            let command = retry(
+                &lib,
+                &job,
+                Some(&meeting),
+                &mut None,
+                ActivityState::Failed,
+                None,
+            )
+            .unwrap()
+            .command
+            .unwrap();
+            let (options, values) = command.split_at(
+                command
+                    .iter()
+                    .position(|a| a == "--")
+                    .unwrap_or(command.len()),
+            );
+            assert!(
+                options
+                    .iter()
+                    .any(|a| a == "--expect-providers=original-destination")
+            );
+            assert!(options.iter().any(|a| a == "--provider=-synthetic"));
+            assert!(!options.iter().any(|a| a == "--instructions-stdin"));
+            if kind == TEMPLATE_KIND {
+                assert_eq!(values, ["--", "--instructions-stdin"]);
+            }
+        }
     }
 
     #[test]

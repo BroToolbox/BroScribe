@@ -367,6 +367,11 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     assert_eq!(hits[0]["template_name"], "Budget check");
     let none = ok(&client, "search_templates", json!({ "query": "picnic" })).await;
     assert!(none["results"].as_array().unwrap().is_empty());
+    let draft = ok(&client, "preview_follow_up", json!({"meeting_id":id})).await;
+    assert_eq!(draft["mail"]["to"], json!([]));
+    assert_eq!(draft["invite"]["attendees"], json!([]));
+    assert!(draft.get("notes_body").is_none());
+    assert!(!draft.to_string().contains("Private agenda marker"));
     let exported = ok(&client, "export_meeting", json!({ "meeting_id": id })).await;
     let text = exported["content"].as_str().unwrap();
     assert!(text.contains("Voice 1 owns the memo budget."), "{text}");
@@ -672,6 +677,21 @@ fn tools_and_resource_over_duplex() {
     let data_dir = tmp.path().join("data");
     let id = seed(&lib_dir);
 
+    Library::open_existing(&lib_dir)
+        .unwrap()
+        .write(|tx| {
+            tx.update_meeting(&id, |meeting| {
+                meeting.notes_body = Some("Private agenda marker".into());
+                Ok(())
+            })
+        })
+        .unwrap();
+    let (code, draft) = cli(&deps(&data_dir), &lib_dir, &["follow-up", id.as_str()]);
+    assert!(!draft.to_string().contains("Private agenda marker"));
+    assert_eq!(code, 0, "{draft}");
+    assert_eq!(draft["mail"]["subject"], "Pricing sync");
+    assert_eq!(draft["invite"]["duration_minutes"], 30);
+    assert_eq!(draft["mail"]["to"], json!([]));
     opt_in(&data_dir);
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let client_data_dir = data_dir.clone();
@@ -3477,6 +3497,7 @@ fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
                 json!({"manifest":manifest,"kind":"other_audio"}),
                 json!({"manifest":manifest,"diarize":false}),
                 json!({"path":source,"kind":"other_audio","diarize":true}),
+                json!({"path":source,"kind":"other_audio","participants":["Synthetic Guest"]}),
                 json!({"path":source,"kind":"meeting","diarize":false}),
                 json!({"path":source,"transcribe_only":true}),
             ] {

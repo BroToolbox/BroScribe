@@ -62,6 +62,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
                     state: SwitchArg::Status
                 }
         ),
+        Command::FollowUp { action, .. } => *action == crate::cli::FollowUpAction::Preview,
         Command::Export(args) => {
             !args.spec_stdin && args.out.as_ref().is_none_or(|path| path == Path::new("-"))
         }

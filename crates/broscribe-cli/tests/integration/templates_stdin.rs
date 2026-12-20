@@ -177,6 +177,15 @@ fn default_template_round_trips_and_leaves_with_its_template() {
         r#"{"name": "Weekly recap", "body": "Recap the week."}"#,
     );
     ok(tmp, &["enrich", "template", "set", "weekly-recap"], "");
+    assert_eq!(
+        fails(
+            tmp,
+            &["enrich", "template", "clear", "--expect", "bant"],
+            ""
+        ),
+        "invalid_input"
+    );
+    assert_eq!(ok(tmp, &show, "")["default_template"]["id"], "weekly-recap");
     ok(tmp, &["templates", "delete", "weekly-recap"], "");
     assert_eq!(ok(tmp, &show, ""), json!({ "default_template": null }));
 
@@ -231,6 +240,14 @@ fn enrich_validates_explicit_template_upfront_and_allows_leading_hyphen() {
         &["templates", "new", "--stdin", "--", "-weekly"],
         r#"{"name": "Hyphen weekly", "body": "Summarise the week."}"#,
     );
+    let saved = ok(tmp, &["enrich", "template", "set", "--", "-weekly"], "");
+    assert_eq!(saved["default_template"]["id"], "-weekly");
+    let cleared = ok(
+        tmp,
+        &["enrich", "template", "clear", "--expect=-weekly"],
+        "",
+    );
+    assert!(cleared["default_template"].is_null());
     let queued = ok(tmp, &["enrich", &id, "--queue", "--template=-weekly"], "");
     let queue = Queue::open(tmp.join("lib")).unwrap();
     let job = queue

@@ -109,6 +109,7 @@ use Group::{
 const CATALOG: &[(&str, Group, Access)] = &[
     // Meetings
     ("export_meeting", Meetings, Reads),
+    ("preview_follow_up", Meetings, Reads),
     ("export_meeting_clip", Meetings, Changes),
     ("export_meeting_file", Meetings, Changes),
     ("find_transcript", Meetings, Reads),
