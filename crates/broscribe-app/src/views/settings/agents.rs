@@ -1009,6 +1009,7 @@ pub struct AgentsView {
     status: Option<Result<AgentsStatus, AccessFailure>>,
     status_generation: u64,
     status_loading: bool,
+    reload_pending: bool,
     running: Option<AgentsAction>,
     skill_notice: Option<SkillNotice>,
     mcp_notice: Option<McpNotice>,
@@ -1043,6 +1044,7 @@ impl AgentsView {
             status: None,
             status_generation: 0,
             status_loading: false,
+            reload_pending: false,
             running: None,
             skill_notice: None,
             mcp_notice: None,
@@ -1075,9 +1077,11 @@ impl AgentsView {
 
     /// Starts or refreshes the `agents status` read without blanking existing controls.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.controls_enabled() {
+        if self.running.is_some() || self.tools_saving {
+            self.reload_pending = true;
             return;
         }
+        self.reload_pending = false;
         self.status_generation += 1;
         let generation = self.status_generation;
         if self.status.as_ref().is_some_and(Result::is_err) {
@@ -1121,7 +1125,7 @@ impl AgentsView {
 
     /// Whether the controls accept input.
     pub fn controls_enabled(&self) -> bool {
-        self.running.is_none() && !self.tools_saving
+        self.running.is_none() && !self.tools_saving && !self.status_loading && !self.tools_loading
     }
 
     /// Whether the inline `Choose tools` sub-screen is currently shown.
@@ -1250,9 +1254,6 @@ impl AgentsView {
         }
         self.copied = None;
         self.running = Some(action.clone());
-        self.status_loading = false;
-        self.status_generation += 1;
-        let expected_gen = self.status_generation;
         cx.notify();
 
         let state = self.state.clone();
@@ -1268,7 +1269,7 @@ impl AgentsView {
             }
             let _ = this.update(cx, |this, cx| {
                 this.running = None;
-                let mut need_refresh = false;
+                let mut need_refresh = this.reload_pending;
                 match action.clone() {
                     AgentsAction::Install | AgentsAction::Uninstall => match result {
                         Ok(v) => {
@@ -1300,6 +1301,8 @@ impl AgentsView {
                     },
                     AgentsAction::EnableMcp | AgentsAction::DisableMcp => {
                         let enabling = matches!(action, AgentsAction::EnableMcp);
+                        // Registration can take time. Its reply omits the current tool set.
+                        need_refresh = true;
                         match result {
                             Ok(v) => {
                                 let last = parse_mcp_toggle_last(&v, enabling);
@@ -1309,20 +1312,12 @@ impl AgentsView {
                                     if last.is_some() {
                                         status.mcp.last = last;
                                     }
-                                    if let Some(tools) = &mut status.mcp.tools {
-                                        // Enabling saves Basic on upgrades without a selection.
-                                        tools.defaulted_from_upgrade = false;
-                                    } else {
-                                        need_refresh = true;
-                                    }
-                                } else {
-                                    need_refresh = true;
+                                    status.mcp.tools = None;
                                 }
                             }
                             Err(e) => {
                                 this.mcp_notice =
                                     Some(McpNotice::Toggle(AccessFailure::Command(e)));
-                                need_refresh = true;
                             }
                         }
                     }
@@ -1382,8 +1377,8 @@ impl AgentsView {
                         }
                     },
                 }
-                if need_refresh && this.status_generation == expected_gen {
-                    this.spawn_status_fetch(expected_gen, cx);
+                if need_refresh {
+                    this.reload(cx);
                 }
                 cx.notify();
             });
@@ -1392,10 +1387,12 @@ impl AgentsView {
     }
 
     fn open_tools_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.subview = AiToolsSubview::ChooseTools;
-        if !self.tools_saving {
-            self.tools_save_error = None;
+        if !self.controls_enabled() {
+            return;
         }
+        self.subview = AiToolsSubview::ChooseTools;
+        self.tools_save_error = None;
+        self.tools_report = None;
         self.copied = None;
         self.tools_load_error = None;
         self.clear_tools_search_on_open = true;
@@ -1428,11 +1425,7 @@ impl AgentsView {
     fn load_tools_picker(&mut self, cx: &mut Context<Self>) {
         self.tools_load_generation += 1;
         let generation = self.tools_load_generation;
-        // A reopened picker must not accept edits against a previous selection.
-        if self.tools_saving {
-            return;
-        }
-        self.tools_report = None;
+        // Keep focused rows mounted on reactivation. Edits wait for both reads.
         self.tools_loading = true;
         self.tools_load_error = None;
         let task = self
@@ -1453,6 +1446,10 @@ impl AgentsView {
                 }
                 this.tools_loading = false;
                 match parsed {
+                    Ok(report) if !report.mcp_enabled => {
+                        this.reset_subview(cx);
+                        this.reload(cx);
+                    }
                     Ok(report) => {
                         if !this.expanded_initialized {
                             if let Some(first) = report.groups.first() {
@@ -1468,6 +1465,7 @@ impl AgentsView {
                         }
                     }
                     Err(err) => {
+                        this.tools_report = None;
                         this.tools_load_error = Some(err);
                     }
                 }
@@ -1533,7 +1531,7 @@ impl AgentsView {
         let Some(report) = &self.tools_report else {
             return;
         };
-        if !self.controls_enabled() || self.status_loading {
+        if !self.controls_enabled() {
             return;
         }
         let edit = json!({"expected_enabled": report.enabled_tools, "tools": spec});
@@ -1555,6 +1553,7 @@ impl AgentsView {
             }
             let _ = this.update(cx, |this, cx| {
                 this.tools_saving = false;
+                let mut need_refresh = this.reload_pending;
                 match result {
                     Ok(value) => {
                         if let Some(saved) = parse_tools_report(&value) {
@@ -1568,15 +1567,16 @@ impl AgentsView {
                             if let Some(Ok(status)) = &mut this.status {
                                 status.mcp.tools = None;
                             }
-                            this.reload(cx);
+                            need_refresh = true;
                         }
                     }
                     Err(err) => {
-                        if err.code == ERR_TOOLS_CHANGED {
-                            this.reload(cx);
-                        }
+                        need_refresh |= err.code == ERR_TOOLS_CHANGED;
                         this.tools_save_error = Some(AccessFailure::Command(err));
                     }
+                }
+                if need_refresh {
+                    this.reload(cx);
                 }
                 cx.notify();
             });
@@ -2081,30 +2081,29 @@ impl AgentsView {
         status: Option<&AgentsStatus>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let busy = !self.controls_enabled();
-        let enabled = status.is_some_and(skill_switch_on);
-        let switch = Switch::new("agents-skill-switch")
-            .checked(enabled)
-            .disabled(status.is_none() || busy)
-            .on_change(cx.listener(|this, on, _, cx| {
-                this.toggle_skill(*on, cx);
-            }));
-
-        let mut switch_row = switch_setting(
-            "agents-skill-label",
-            "agents-skill-state",
-            i18n::t_in(locale, Key::SettingsAiToolsSkillUse),
-            (
-                "agents-skill-note",
-                i18n::t_in(locale, Key::SettingsAiToolsSkillSubtitle),
-            ),
-            enabled,
-            switch,
-            cx,
-        )
-        .debug_selector(|| "agents-actions".into());
-
+        let mut switch_row = kit::stack().items_stretch();
         if let Some(status) = status {
+            let enabled = skill_switch_on(status);
+            let switch = Switch::new("agents-skill-switch")
+                .checked(enabled)
+                .disabled(!self.controls_enabled())
+                .on_change(cx.listener(|this, on, _, cx| {
+                    this.toggle_skill(*on, cx);
+                }));
+
+            switch_row = switch_setting(
+                "agents-skill-label",
+                "agents-skill-state",
+                i18n::t_in(locale, Key::SettingsAiToolsSkillUse),
+                (
+                    "agents-skill-note",
+                    i18n::t_in(locale, Key::SettingsAiToolsSkillSubtitle),
+                ),
+                enabled,
+                switch,
+                cx,
+            )
+            .debug_selector(|| "agents-actions".into());
             switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
             for conflict in self.skill_conflict_lines(locale, status, cx) {
                 switch_row = switch_row.child(conflict);
@@ -2210,26 +2209,29 @@ impl AgentsView {
             Key::SettingsAiToolsMcpSubtitle
         };
 
-        let mcp_switch = Switch::new("mcp-switch")
-            .checked(mcp_on)
-            .disabled(status.is_none() || busy)
-            .on_change(cx.listener(|this, on, _, cx| {
-                this.toggle_mcp(*on, cx);
-            }));
+        let mut switch_row = kit::stack().items_stretch();
+        if status.is_some() {
+            let mcp_switch = Switch::new("mcp-switch")
+                .checked(mcp_on)
+                .disabled(busy)
+                .on_change(cx.listener(|this, on, _, cx| {
+                    this.toggle_mcp(*on, cx);
+                }));
 
-        let mut switch_row = switch_setting(
-            "mcp-switch-label",
-            "mcp-switch-state",
-            i18n::t_in(locale, Key::SettingsAiToolsMcpSwitch),
-            (
-                "mcp-scope",
-                i18n::t_in(locale, Key::SettingsAiToolsMcpScope),
-            ),
-            mcp_on,
-            mcp_switch,
-            cx,
-        )
-        .debug_selector(|| "mcp-actions".into());
+            switch_row = switch_setting(
+                "mcp-switch-label",
+                "mcp-switch-state",
+                i18n::t_in(locale, Key::SettingsAiToolsMcpSwitch),
+                (
+                    "mcp-scope",
+                    i18n::t_in(locale, Key::SettingsAiToolsMcpScope),
+                ),
+                mcp_on,
+                mcp_switch,
+                cx,
+            )
+            .debug_selector(|| "mcp-actions".into());
+        }
 
         if let Some(status) = status
             && !status.mcp.enabled
@@ -2404,7 +2406,7 @@ impl AgentsView {
                 } else if !detected {
                     (
                         BadgeTone::Quiet,
-                        i18n::t_in(locale, Key::SettingsAiToolsBadgeNotFound),
+                        i18n::t_in(locale, Key::SettingsAiToolsMcpAgentCommandMissing),
                     )
                 } else {
                     (
@@ -2814,7 +2816,7 @@ impl AgentsView {
             ));
         }
 
-        let editable = self.controls_enabled() && !self.status_loading;
+        let editable = self.controls_enabled();
         let preset_group = ChoiceGroup::new(
             kit::choice_row(),
             TOOLS_PRESET_CONTROL,
@@ -2939,7 +2941,7 @@ impl AgentsView {
             )),
         );
 
-        let query = search_input.read(cx).value().trim().to_ascii_lowercase();
+        let query = search_input.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
         let mut groups_col = kit::stack()
             .items_stretch()
@@ -2950,13 +2952,17 @@ impl AgentsView {
         let mut tool_ix = 0usize;
 
         for (group_ix, group) in report.groups.iter().enumerate() {
+            let group_title = mcp_group_title_key(&group.name)
+                .map(|k| i18n::t_in(locale, k))
+                .unwrap_or(group.name.as_str());
+            let group_matches = !searching || group_title.to_lowercase().contains(&query);
             let matching_tools: Vec<(usize, &McpToolEntry)> = group
                 .tools
                 .iter()
                 .filter_map(|tool| {
                     let current_ix = tool_ix;
                     tool_ix += 1;
-                    let matches = !searching
+                    let matches = group_matches
                         || tool.name.to_ascii_lowercase().contains(&query)
                         || tool.description.to_ascii_lowercase().contains(&query);
                     matches.then_some((current_ix, tool))
@@ -2970,9 +2976,6 @@ impl AgentsView {
 
             let expanded = searching || self.expanded_groups.contains(&group.name);
 
-            let group_title = mcp_group_title_key(&group.name)
-                .map(|k| i18n::t_in(locale, k))
-                .unwrap_or(group.name.as_str());
             // Search reveals only matching rows. Never let a group action
             // change permissions that are hidden by the filter.
             let mut card = if searching {
@@ -3165,45 +3168,33 @@ impl AgentsView {
             .flex_none()
             .gap(kit::SPACE_4);
 
-        let status_error = match &self.status {
-            Some(Err(cause)) => Some(cause.text_in(locale, Key::SettingsAiToolsCheckFailed)),
-            _ => None,
-        };
-        let status_ok = match &self.status {
+        let status = match &self.status {
+            None => {
+                return root.child(kit::status_line(
+                    "agents-loading",
+                    StatusKind::Pending,
+                    i18n::t_in(locale, Key::SettingsAiToolsChecking),
+                    cx,
+                ));
+            }
+            Some(Err(cause)) => {
+                root = root.child(kit::retry_line(
+                    "agents-status-error",
+                    cause.text_in(locale, Key::SettingsAiToolsCheckFailed),
+                    cx,
+                    |this, _, cx| this.reload(cx),
+                ));
+                None
+            }
             Some(Ok(status)) => Some(status.clone()),
-            _ => None,
         };
-        match (self.status.is_none(), status_error, status_ok) {
-            (true, _, _) => {
-                root = root
-                    .child(kit::status_line(
-                        "agents-loading",
-                        StatusKind::Pending,
-                        i18n::t_in(locale, Key::SettingsAiToolsChecking),
-                        cx,
-                    ))
-                    .child(self.render_skill_section(locale, None, cx))
-                    .child(self.render_mcp_section(locale, None, cx));
-            }
-            (_, Some(cause), _) => {
-                root = root
-                    .child(kit::retry_line(
-                        "agents-status-error",
-                        cause,
-                        cx,
-                        |this, _, cx| {
-                            this.reload(cx);
-                        },
-                    ))
-                    .child(self.render_skill_section(locale, None, cx))
-                    .child(self.render_mcp_section(locale, None, cx));
-            }
-            (_, _, Some(status)) => {
-                root = root
-                    .child(self.render_skill_section(locale, Some(&status), cx))
-                    .child(self.render_mcp_section(locale, Some(&status), cx));
-            }
-            (false, None, None) => {}
+        // Keep action failures available even if the follow-up read failed.
+        // Unknown access must never be shown or announced as off.
+        if status.is_some() || self.skill_notice.is_some() {
+            root = root.child(self.render_skill_section(locale, status.as_ref(), cx));
+        }
+        if status.is_some() || self.mcp_notice.is_some() || self.tools_save_error.is_some() {
+            root = root.child(self.render_mcp_section(locale, status.as_ref(), cx));
         }
         root
     }
@@ -3438,7 +3429,10 @@ pub mod tests {
         let mut out: Value = serde_json::from_slice(&bytes).unwrap();
         let edit: Value = serde_json::from_slice(stdin.unwrap_or_default())
             .map_err(|e| CliError::answered("invalid_input", e.to_string()))?;
-        if edit["expected_enabled"] != out["enabled_tools"] {
+        let mut status: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("status.json")).unwrap()).unwrap();
+        out["mcp_enabled"] = status["mcp"]["enabled"].clone();
+        if out["mcp_enabled"] != true || edit["expected_enabled"] != out["enabled_tools"] {
             return Err(CliError::answered(ERR_TOOLS_CHANGED, "selection changed"));
         }
         let spec: McpToolsConfig = serde_json::from_value(edit["tools"].clone())
@@ -3472,21 +3466,16 @@ pub mod tests {
         out["unknown_tools"] = json!([]);
         out["defaulted_from_upgrade"] = false.into();
         std::fs::write(dir.join("tools.json"), out.to_string()).unwrap();
-        // Keep status.json's mcp.tools summary synchronized when present.
-        if let Ok(status_bytes) = std::fs::read(dir.join("status.json"))
-            && let Ok(mut status_val) = serde_json::from_slice::<Value>(&status_bytes)
-        {
-            for key in [
-                "preset",
-                "enabled_count",
-                "total_count",
-                "tokens",
-                "defaulted_from_upgrade",
-            ] {
-                status_val["mcp"]["tools"][key] = out[key].clone();
-            }
-            std::fs::write(dir.join("status.json"), status_val.to_string()).unwrap();
+        for key in [
+            "preset",
+            "enabled_count",
+            "total_count",
+            "tokens",
+            "defaulted_from_upgrade",
+        ] {
+            status["mcp"]["tools"][key] = out[key].clone();
         }
+        std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
         Ok(out)
     }
 
@@ -3657,7 +3646,9 @@ pub mod tests {
                 }
                 ("mcp", "tools", "show") => {
                     seed_tools_report(&dir);
-                    read("tools.json")
+                    let mut report = read("tools.json")?;
+                    report["mcp_enabled"] = read("status.json")?["mcp"]["enabled"].clone();
+                    Ok(report)
                 }
                 ("mcp", "tools", "set") => {
                     let _g = reg_lock.lock().unwrap();
@@ -4072,9 +4063,28 @@ pub mod tests {
         assert!(has_node(visual, "mcp-off-note"));
         assert!(!has_node(visual, "mcp-choose-tools"));
 
-        // A fresh opt-in saves Basic without showing the upgrade notice.
+        // A refresh locks the switch. Enable must then pick up a CLI selection
+        // made after this screen read Basic, even during vendor registration.
+        view.update(visual, |v, cx| {
+            v.reload(cx);
+            v.toggle_mcp(true, cx);
+            assert!(v.running().is_none());
+        });
+        visual.run_until_parked();
+        let status_path = dir.path().join("status.json");
+        let mut status: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        status["mcp"]["tools"]["preset"] = "all".into();
+        status["mcp"]["tools"]["enabled_count"] = 6.into();
+        std::fs::write(status_path, status.to_string()).unwrap();
         click_id(visual, "mcp-switch");
         assert!(commands(dir.path()).iter().any(|c| c == "mcp enable"));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes[tree.find("mcp-tools-summary")]
+                .name
+                .starts_with("All · 6 of 6")
+        );
         assert!(!has_node(visual, "mcp-upgrade-notice"));
         assert!(has_node(visual, "mcp-choose-tools"));
         assert!(has_node(visual, "mcp-last-change"));
@@ -4093,11 +4103,7 @@ pub mod tests {
         click_id(visual, "mcp-agent-claude");
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         let err = &tree.nodes[tree.find("mcp-error")];
-        assert!(
-            err.name.contains("wasn't found on this computer"),
-            "{}",
-            err.name
-        );
+        assert!(err.name.contains("Claude Code command"), "{}", err.name);
         std::fs::remove_file(dir.path().join("fail-register-not-found")).unwrap();
 
         // Successful register clears error.
@@ -4193,7 +4199,6 @@ pub mod tests {
         seed_tools_report(dir.path());
         let mut tools: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("tools.json")).unwrap()).unwrap();
-        tools["mcp_enabled"] = true.into();
         tools["defaulted_from_upgrade"] = true.into();
         tools["unknown_tools"] = json!(["removed_legacy_tool"]);
         std::fs::write(dir.path().join("tools.json"), tools.to_string()).unwrap();
@@ -4204,6 +4209,12 @@ pub mod tests {
         assert!(commands(dir.path()).iter().any(|c| c == "mcp tools show"));
         assert!(has_node(visual, "mcp-tools-upgrade-banner"));
         assert!(has_node(visual, "mcp-tools-unknown-banner"));
+
+        view.update(visual, |v, cx| {
+            v.reload(cx);
+            assert!(v.tools_report.is_some() && !v.controls_enabled());
+        });
+        visual.run_until_parked();
 
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert!(
@@ -4308,6 +4319,14 @@ pub mod tests {
             let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
             assert!(tree.nodes.iter().any(|n| n.name == spoken), "{spoken}");
         }
+
+        // MCP can be disabled by a different client before opening the picker.
+        click_id(visual, "mcp-tools-back");
+        status["mcp"]["enabled"] = false.into();
+        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
+        click_id(visual, "mcp-choose-tools");
+        assert!(has_node(visual, "mcp-off-note"));
+        assert!(!has_node(visual, "mcp-choose-tools"));
     }
 
     #[gpui::test]
@@ -4512,6 +4531,10 @@ pub mod tests {
             });
             visual.run_until_parked();
             let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(!tree.nodes.iter().any(|node| matches!(
+                node.element_id.as_deref(),
+                Some("agents-skill-state" | "mcp-switch-state")
+            )));
             let status_err = &tree.nodes[tree.find("agents-status-error")].name;
             assert!(
                 status_err.contains(i18n::t_in(locale, Key::SettingsAiToolsCheckFailed)),

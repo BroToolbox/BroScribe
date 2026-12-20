@@ -1267,8 +1267,9 @@ pub(crate) enum McpToolsCmd {
         /// An explicit list of tool names, comma-separated.
         #[arg(long, value_delimiter = ',', value_name = "NAMES")]
         tools: Option<Vec<String>>,
-        /// Read the selection from stdin as JSON: a preset name or an array
-        /// of tool names.
+        /// Read a JSON preset name or array of tool names from stdin. For a
+        /// guarded edit, send {expected_enabled, tools} with the sorted names
+        /// from `show` and the new selection. Requires MCP to remain on.
         #[arg(long)]
         spec_stdin: bool,
     },

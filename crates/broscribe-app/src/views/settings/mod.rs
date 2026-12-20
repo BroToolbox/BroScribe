@@ -8377,8 +8377,9 @@ mod tests {
     #[gpui::test]
     fn calendar_update_and_ai_tool_panes_scroll_at_largest_text(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
+        let cli = TestCli::fake(agents::tests::synthetic_agents_fake(dir.path()));
         let (state, window) =
-            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+            settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
         state.update(cx, |state, cx| {
             let mut config = state.config().clone();
             config.appearance.reading_size = ReadingSize::Largest;
