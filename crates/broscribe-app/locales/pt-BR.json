@@ -6077,6 +6077,8 @@
   "settings.ai_tools.mcp_agent_working": "Aguarde…",
   "settings.ai_tools.mcp_change_failed": "Não foi possível alterar o acesso por MCP.",
   "settings.ai_tools.mcp_choose_tools": "Escolher ferramentas…",
+  "settings.ai_tools.mcp_disabling": "Desativando o acesso por MCP…",
+  "settings.ai_tools.mcp_enabling": "Ativando o acesso por MCP…",
   "settings.ai_tools.mcp_heading": "Acesso por MCP",
   "settings.ai_tools.mcp_last_change": "Última alteração · {date}",
   "settings.ai_tools.mcp_off_install_pending": "O MCP está desligado. A instalação automática da skill continua ligada.",

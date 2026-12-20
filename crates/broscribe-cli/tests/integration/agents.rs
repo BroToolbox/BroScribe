@@ -539,6 +539,19 @@ fn mcp_enable_and_disable_register_with_detected_agents() {
 }
 
 #[test]
+fn disable_reports_unsaved_removals_without_rolling_back_access() {
+    let f = Fixture::new(&[("codex", "echo 'synthetic vendor failure' >&2; exit 2")]);
+    f.json(&["mcp", "enable"]);
+    let file = f.root.join("data/mcp-registrations.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let off = f.json(&["mcp", "disable"]);
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["registration_saved"], false);
+    assert_eq!(off["agents"][0]["ok"], false);
+}
+
+#[test]
 fn the_last_registration_result_is_kept_between_invocations() {
     // Codex fails while `<state>.fail` exists.
     let f = Fixture::new(&[
@@ -554,6 +567,7 @@ fn the_last_registration_result_is_kept_between_invocations() {
     std::fs::write(&fail, b"").unwrap();
 
     let on = f.json(&["mcp", "enable"]);
+    assert_eq!(on["registration_saved"], true);
     assert_eq!(on["agents"][1]["ok"], false);
     // A separate invocation reports the saved result.
     let status = f.json(&["mcp", "status"]);

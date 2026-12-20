@@ -6281,6 +6281,8 @@
   "settings.ai_tools.mcp_agent_working": "Working…",
   "settings.ai_tools.mcp_change_failed": "Couldn't change MCP access.",
   "settings.ai_tools.mcp_choose_tools": "Choose tools…",
+  "settings.ai_tools.mcp_disabling": "Turning off MCP access…",
+  "settings.ai_tools.mcp_enabling": "Turning on MCP access…",
   "settings.ai_tools.mcp_heading": "MCP access",
   "settings.ai_tools.mcp_last_change": "Last change · {date}",
   "settings.ai_tools.mcp_off_install_pending": "MCP is off. Automatic skill installation is still on.",

@@ -1126,13 +1126,19 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
         agents: results,
     };
     // The commands already ran: report them even if the record is not saved.
-    if let Err(e) = save_last(ctx.data_dir(), &last) {
+    let saved = save_last(ctx.data_dir(), &last);
+    if let Err(e) = &saved {
         ctx.note(format!(
             "warning: the registration result was not saved: {e}"
         ));
     }
     let results = &last.agents;
-    let value = json!({ "enabled": enabled, "at": last.at, "agents": crate::to_value(results)? });
+    let value = json!({
+        "enabled": enabled,
+        "at": last.at,
+        "registration_saved": saved.is_ok(),
+        "agents": crate::to_value(results)?,
+    });
     ctx.emit(value, |out| {
         writeln!(
             out,
