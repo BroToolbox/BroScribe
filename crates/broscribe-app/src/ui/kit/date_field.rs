@@ -1161,15 +1161,16 @@ mod tests {
                 let right = days.iter().map(|day| day.right()).max().unwrap();
                 let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= gpui::px(1.);
                 assert!(
-                    near(previous.left(), left) && near(next.right(), right),
-                    "{reading:?}: the month header ({:?}..{:?}) spans the grid ({left:?}..{right:?})",
-                    previous.left(),
-                    next.right()
+                    near(previous.left(), left),
+                    "the previous month button must align with the left edge of the grid"
+                );
+                assert!(
+                    near(next.right(), right),
+                    "the next month button must align with the right edge of the grid"
                 );
                 for bounds in days.iter().chain([&previous, &next]) {
                     assert!(
-                        panel.contains(&bounds.origin)
-                            && panel.contains(&bounds.bottom_right()),
+                        panel.contains(&bounds.origin) && panel.contains(&bounds.bottom_right()),
                         "{reading:?}: {bounds:?} lies inside the popover {panel:?}"
                     );
                 }

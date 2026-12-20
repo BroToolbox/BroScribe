@@ -1127,14 +1127,8 @@ impl Platform for WindowsPlatform {
                 return Err(err.into());
             }
 
-            if credentials.is_null() {
-                return Ok(None);
-            }
-
-            // SAFETY: `CredReadW` succeeded, so this points to a valid `CREDENTIALW` until `CredFree` below.
-            let result = unsafe { username_and_password(&*credentials) };
-            unsafe { CredFree(credentials as *const _ as _) };
-            result.map(Some)
+            // SAFETY: CredReadW succeeded and transferred its buffer to us.
+            unsafe { take_credential(credentials) }
         })
     }
 
@@ -1877,6 +1871,23 @@ unsafe extern "system" fn window_procedure(
     result
 }
 
+/// Consume the buffer returned by a successful `CredReadW` call.
+///
+/// # Safety
+///
+/// A non-null pointer must be the owned, unreleased output of `CredReadW`.
+unsafe fn take_credential(ptr: *mut CREDENTIALW) -> Result<Option<(String, Vec<u8>)>> {
+    // SAFETY: the caller owns the buffer until CredFree. A null result has no buffer.
+    let Some(credential) = (unsafe { ptr.as_ref() }) else {
+        return Ok(None);
+    };
+    // SAFETY: both fields belong to the same live CredReadW allocation.
+    let result = unsafe { username_and_password(credential) };
+    // SAFETY: the copied values own their data. Free the buffer even on a conversion error.
+    unsafe { CredFree(ptr.cast()) };
+    result.map(Some)
+}
+
 /// Copies the username and secret out of a credential returned by `CredReadW`.
 ///
 /// Both `UserName` and `CredentialBlob` are optional in Credential Manager and
@@ -1917,12 +1928,11 @@ mod tests {
     use crate::{read_from_clipboard, write_to_clipboard};
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
-        CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-        CredWriteW,
+        CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredReadW, CredWriteW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{encode_restart_arguments, take_credential};
 
     #[cfg(not(feature = "d3d11"))]
     #[test]
@@ -2023,10 +2033,10 @@ mod tests {
 
         let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe { CredReadW(target_name, CRED_TYPE_GENERIC, None, &mut credentials) }.unwrap();
-        let result = unsafe { username_and_password(&*credentials) };
-        unsafe { CredFree(credentials as *const _ as _) };
+        // SAFETY: CredReadW succeeded and transferred its buffer to us.
+        let result = unsafe { take_credential(credentials) };
         unsafe { CredDeleteW(target_name, CRED_TYPE_GENERIC, None) }.unwrap();
-        result.unwrap()
+        result.unwrap().expect("the credential just written")
     }
 
     #[test]

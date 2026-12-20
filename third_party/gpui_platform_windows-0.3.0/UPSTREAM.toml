@@ -10,3 +10,7 @@ omitted_files = ["Cargo.lock", ".cargo_vcs_info.json"]
 [patch.accesskit]
 purpose = "Use the same AccessKit API as the GPUI base and update the windows adapter in lockstep."
 files = ["Cargo.toml"]
+
+[patch.credential_buffer]
+purpose = "Share the checked conversion and release of the CredReadW buffer between the platform and its round-trip tests."
+files = ["src/platform.rs"]
