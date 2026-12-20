@@ -1069,12 +1069,16 @@ class R2Upload(unittest.TestCase):
                     shots.upload_r2(folder, **kwargs)
 
     def test_enforces_overall_upload_deadline(self):
-        endpoint, received = self.start_server([503] * 10, delay=0.05)
+        endpoint, received = self.start_server([503])
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root) / "artifact"
             write_artifact(folder, commit=COMMIT, shade=10)
-            started = time.monotonic()
-            with self.assertRaisesRegex(shots.Invalid, "exceeded overall"):
+            # Keep the real loopback PUT but advance only the uploader's clock.
+            # The first response leaves 100 ms, too little for the 500 ms retry.
+            with mock.patch.object(shots, "time") as clock, self.assertRaisesRegex(
+                shots.Invalid, "exceeded overall"
+            ):
+                clock.monotonic.side_effect = lambda: 4.9 if received else 0.0
                 shots.upload_r2(
                     folder,
                     commit=COMMIT,
@@ -1088,11 +1092,10 @@ class R2Upload(unittest.TestCase):
                     retries=3,
                     retry_delay=0.5,
                     timeout=5.0,
-                    total_timeout=0.15,
+                    total_timeout=5.0,
                     _endpoint_override=endpoint,
                 )
-            elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 0.5)
+            clock.sleep.assert_not_called()
             self.assertEqual(1, len(received))
 
 
