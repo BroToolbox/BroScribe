@@ -1397,6 +1397,10 @@ impl CliError {
             && known_refusal(&self.message) == Some(Key::FeedbackCauseProviderChanged)
     }
 
+    pub(crate) fn timed_out(&self) -> bool {
+        self.message.contains("timed out")
+    }
+
     /// A library error met around a command (reading what it answered),
     /// told like the CLI's own answer: its code, and [`core_user_text`] as
     /// the message, so no path reaches [`Self::user_text`] or `Display`.
@@ -2782,7 +2786,17 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("library", &["check", "repair"]),
     ("maintenance", &["status", "enable", "disable"]),
-    ("mcp", &["enable", "disable", "status"]),
+    (
+        "mcp",
+        &[
+            "enable",
+            "disable",
+            "status",
+            "tools",
+            "register",
+            "unregister",
+        ],
+    ),
     ("meetings", &[]),
     ("models", &["list", "pull", "use", "doctor"]),
     (

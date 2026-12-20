@@ -3198,6 +3198,19 @@ impl AppState {
         self.cli.run(args, kind, cx.background_executor())
     }
 
+    /// Runs a one-shot `broscribe --json` command with bytes delivered on stdin
+    /// (see [`CliRunner::run_with_stdin`]).
+    pub fn run_cli_with_stdin(
+        &self,
+        args: Vec<OsString>,
+        kind: ChildKind,
+        stdin: Vec<u8>,
+        cx: &App,
+    ) -> Task<std::result::Result<serde_json::Value, CliError>> {
+        self.cli
+            .run_with_stdin(args, kind, stdin, cx.background_executor())
+    }
+
     /// Launch recovery: removes setup Try-it imports (job and staged audio)
     /// a killed or cancelled setup step left behind, whether or not another
     /// import follows (`broscribe queue discard-setup`). Failures are logged.

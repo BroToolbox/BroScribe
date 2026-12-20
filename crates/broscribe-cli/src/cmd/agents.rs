@@ -32,6 +32,7 @@ use broscribe_models::llm::detect::agent_child_path;
 use broscribe_models::llm::process::{RunSpec, Sandbox, child_env, run};
 use broscribe_platform::about::LocationNote;
 use broscribe_platform::links::{FILE_LINKS, set_unix_mode, symlink_file};
+pub(super) use broscribe_platform::shell::{cli_arg_quote, shell_quote};
 use broscribe_platform::{DirEntryKind, DirLink};
 use serde_json::{Value, json};
 
@@ -125,7 +126,12 @@ fn mcp_agents(env: &AgentEnv) -> Vec<Agent> {
 fn agents_json(agents: &[Agent]) -> Value {
     agents
         .iter()
-        .map(|a| json!({ "name": a.spec.id, "display_name": a.spec.name, "path": text(&a.path) }))
+        .map(|a| {
+            json!({
+                "name": a.spec.id, "display_name": a.spec.name,
+                "path": text(&a.path), "binary_found": a.binary.is_some()
+            })
+        })
         .collect()
 }
 
@@ -351,44 +357,6 @@ impl Layout {
             Self::Link => "link",
             Self::Copy => "copy",
         }
-    }
-}
-
-/// `'…'`-quotes `s` for a POSIX shell when needed.
-pub(super) fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@,".contains(c))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
-}
-
-/// Quotes a printed CLI argument for PowerShell (`powershell = true`) or POSIX.
-pub(super) fn cli_arg_quote(s: &str, powershell: bool) -> String {
-    if powershell {
-        if !s.is_empty()
-            && !s.starts_with('-')
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || r"/\._-+:".contains(c))
-        {
-            s.to_owned()
-        } else {
-            let mut quoted = String::with_capacity(s.len() + 2);
-            quoted.push('\'');
-            for ch in s.chars() {
-                quoted.push(ch);
-                if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
-                    quoted.push(ch);
-                }
-            }
-            quoted.push('\'');
-            quoted
-        }
-    } else {
-        shell_quote(s)
     }
 }
 
@@ -1158,13 +1126,19 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
         agents: results,
     };
     // The commands already ran: report them even if the record is not saved.
-    if let Err(e) = save_last(ctx.data_dir(), &last) {
+    let saved = save_last(ctx.data_dir(), &last);
+    if let Err(e) = &saved {
         ctx.note(format!(
             "warning: the registration result was not saved: {e}"
         ));
     }
     let results = &last.agents;
-    let value = json!({ "enabled": enabled, "at": last.at, "agents": crate::to_value(results)? });
+    let value = json!({
+        "enabled": enabled,
+        "at": last.at,
+        "registration_saved": saved.is_ok(),
+        "agents": crate::to_value(results)?,
+    });
     ctx.emit(value, |out| {
         writeln!(
             out,
@@ -1233,6 +1207,16 @@ fn tools_line(summary: &Value) -> String {
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ToolsInput {
+    Set(McpToolsConfig),
+    Edit {
+        expected_enabled: Vec<String>,
+        tools: McpToolsConfig,
+    },
+}
+
 /// `mcp tools [show|set]`: the tools agents see. Reads and saves
 /// `[mcp] tools` whether or not MCP is on, so they can be chosen first.
 pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Result<()> {
@@ -1243,6 +1227,7 @@ pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Resul
             tools,
             spec_stdin,
         } => {
+            let mut expected = None;
             let spec = match (preset, tools, spec_stdin) {
                 (Some(preset), None, false) => McpToolsConfig::Preset(match preset {
                     McpToolsPresetArg::Basic => McpToolsPreset::Basic,
@@ -1250,7 +1235,16 @@ pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Resul
                     McpToolsPresetArg::All => McpToolsPreset::All,
                 }),
                 (None, Some(tools), false) => McpToolsConfig::List(tools),
-                (None, None, true) => ctx.input_json("mcp tools set")?,
+                (None, None, true) => match ctx.input_json("mcp tools set")? {
+                    ToolsInput::Set(spec) => spec,
+                    ToolsInput::Edit {
+                        expected_enabled,
+                        tools,
+                    } => {
+                        expected = Some(expected_enabled);
+                        tools
+                    }
+                },
                 _ => {
                     return Err(Error::InvalidInput(
                         "give one of --preset, --tools or --spec-stdin".into(),
@@ -1259,6 +1253,17 @@ pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Resul
             };
             let spec = catalog::validate(spec)?;
             Config::update(ctx.data_dir(), |c| {
+                // Compare under the write lock. A picker opened before a CLI
+                // restriction must never restore the old permissions.
+                if let Some(names) = expected
+                    && (!c.mcp_enabled() || catalog::selection(c).enabled.into_iter().ne(names))
+                {
+                    return Err(Error::Service {
+                        code: "mcp_tools_changed",
+                        message: "MCP access changed. Check the current tools and try again."
+                            .into(),
+                    });
+                }
                 c.mcp.tools = Some(spec);
                 Ok(())
             })?
@@ -1352,27 +1357,21 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         error: outcome.as_ref().err().cloned(),
         action: Some(action.to_owned()),
     };
-    match load_last(ctx.data_dir(), &ctx.background_notes()) {
-        Ok(existing) => {
-            let mut last = existing.unwrap_or_else(|| LastRegistration {
-                action: action.to_owned(),
-                at: at.clone(),
-                agents: Vec::new(),
-            });
-            last.at = at.clone();
-            last.agents.retain(|a| a.name != spec.id);
-            last.agents.push(result);
-            if let Err(e) = save_last(ctx.data_dir(), &last) {
-                ctx.note(format!(
-                    "warning: the registration result was not saved: {e}"
-                ));
-            }
-        }
-        Err(e) => {
-            ctx.note(format!(
-                "warning: the registration result was not saved: {e}"
-            ));
-        }
+    let saved = load_last(ctx.data_dir(), &ctx.background_notes()).and_then(|existing| {
+        let mut last = existing.unwrap_or_else(|| LastRegistration {
+            action: action.to_owned(),
+            at: at.clone(),
+            agents: Vec::new(),
+        });
+        last.at = at.clone();
+        last.agents.retain(|a| a.name != spec.id);
+        last.agents.push(result);
+        save_last(ctx.data_dir(), &last)
+    });
+    if let Err(e) = &saved {
+        ctx.note(format!(
+            "warning: the registration result was not saved: {e}"
+        ));
     }
     if let Err(message) = outcome {
         return Err(Error::Service {
@@ -1386,6 +1385,7 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         "ok": true,
         "at": at,
         "enabled": enabled,
+        "registration_saved": saved.is_ok(),
     });
     ctx.emit(value, |out| {
         writeln!(out, "{}: {action}ed", spec.name)?;

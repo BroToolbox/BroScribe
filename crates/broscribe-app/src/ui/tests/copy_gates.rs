@@ -1881,7 +1881,9 @@ impl<'a> HardcodedUiVisitor<'a> {
             "views/settings/agents.rs"
             | "views/settings/integrations.rs"
             | "views/settings/providers.rs"
-            | "views/settings/templates.rs" => settings_protocol_literal(self.path, value, kind),
+            | "views/settings/templates.rs" => {
+                settings_protocol_literal(self.path, &self.function, value, kind)
+            }
             "views/settings/mod.rs" => {
                 control_id(value, "retention-confirm-")
                     || matches!(
@@ -2624,7 +2626,7 @@ fn update_protocol_literal(value: &str) -> bool {
 // Match only the wire values and control IDs in each Settings view.
 // A label in the same expression still goes through the copy gate.
 #[rustfmt::skip]
-fn settings_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
+fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str) -> bool {
     if path == "views/settings/providers.rs" {
         return matches!(value, "agy-cli" | "gemini-cli" | " broscribe:default" | " broscribe:other"
             | "llm" | "text_embedding" | "none" | "providers" | "list" | "prefer" | "models"
@@ -2645,14 +2647,26 @@ fn settings_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
     if kind == "hardcoded string in macro `json`!" {
         return if agents {
             matches!(value, "mcpServers" | "broscribe" | "command" | "args" | "mcp")
+                || (function == "save_tools" && matches!(value, "expected_enabled" | "tools"))
         } else {
             matches!(value, "calendar_ids" | "targets" | "target")
         };
     }
     if agents {
-        return matches!(value, "agents" | "skills" | "skill:" | "link" | "ours" | "other"
-            | "foreign" | "unsupported" | "already_exists" | "[[agent]]"
-            | "timed out") || (kind == "hardcoded format template" && value.trim() == "mcp");
+        return matches!((function, value),
+            ("", "agents" | "skill:" | "link" | "ours" | "other" | "foreign" | "unsupported"
+                | "already_exists" | "timed out" | "mcp-tools" | "gemini" | "setting:skill_enabled"
+                | "current" | "outdated" | "missing" | "copy" | "more_than_40_tools"
+                | "more_than_128_tools" | "not_found" | "agent_command_failed" | "mcp_tools_changed"
+                | "enable" | "disable" | "register" | "unregister")
+            | ("parse_agent_registry", "[[agent]]" | "mcp_add")
+            | ("parse_tools_summary_value" | "parse_tools_report",
+                "preset" | "enabled_count" | "total_count" | "tokens" | "defaulted_from_upgrade")
+            | ("parse_tools_report", "groups" | "enabled_tools" | "warnings" | "unknown_tools" | "mcp_enabled")
+            | ("parse_status", "path" | "state" | "link" | "skill_enabled" | "mcp"))
+            || (kind == "hardcoded format template"
+                && ((function == "mcp_command" && value.trim() == "mcp")
+                    || (function == "mcp_agent_selector" && value == "mcp-agent- ")));
     }
     matches!(value,
         "integrations" | "status" | "setup" | "calendars" | "select-calendars" | "add-account" | "login" | "cancel-login" | "logout"
@@ -2726,6 +2740,7 @@ fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
         | ("daemon.rs", "strip_prefix", "Agent protocol " | "protocol version ")
         | ("daemon.rs", "split_once", "this side speaks ")
         | ("jobs.rs", "compare", "consent_required" | "cancelled" | "io")
+        | ("jobs.rs", "contains", "timed out")
         | ("jobs.rs", "strip_prefix", "invalid input: " | "consent required: " | "loading the models failed: ")
         | ("jobs.rs", "rsplit_once", "(os error ")
         | ("jobs.rs", "get", "error")

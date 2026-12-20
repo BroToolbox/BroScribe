@@ -539,6 +539,19 @@ fn mcp_enable_and_disable_register_with_detected_agents() {
 }
 
 #[test]
+fn disable_reports_unsaved_removals_without_rolling_back_access() {
+    let f = Fixture::new(&[("codex", "echo 'synthetic vendor failure' >&2; exit 2")]);
+    f.json(&["mcp", "enable"]);
+    let file = f.root.join("data/mcp-registrations.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let off = f.json(&["mcp", "disable"]);
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["registration_saved"], false);
+    assert_eq!(off["agents"][0]["ok"], false);
+}
+
+#[test]
 fn the_last_registration_result_is_kept_between_invocations() {
     // Codex fails while `<state>.fail` exists.
     let f = Fixture::new(&[
@@ -554,6 +567,7 @@ fn the_last_registration_result_is_kept_between_invocations() {
     std::fs::write(&fail, b"").unwrap();
 
     let on = f.json(&["mcp", "enable"]);
+    assert_eq!(on["registration_saved"], true);
     assert_eq!(on["agents"][1]["ok"], false);
     // A separate invocation reports the saved result.
     let status = f.json(&["mcp", "status"]);
@@ -1080,6 +1094,7 @@ fn mcp_register_and_unregister_one_agent() {
     assert_eq!(on["action"], "register");
     assert_eq!(on["ok"], true);
     assert_eq!(on["enabled"], false, "the MCP switch is unchanged");
+    assert_eq!(on["registration_saved"], true);
     assert_eq!(f.log("codex"), [format!("mcp add broscribe -- {cli} mcp")]);
     assert!(f.log("claude").is_empty(), "other agents are untouched");
     let last = f.json(&["mcp", "status"])["last"].clone();
@@ -1094,6 +1109,13 @@ fn mcp_register_and_unregister_one_agent() {
     let last = f.json(&["agents", "status"])["mcp"]["last"].clone();
     assert_eq!(last["agents"].as_array().unwrap().len(), 1);
     assert_eq!(last["agents"][0]["action"], "unregister");
+
+    let record = f.root.join("data/mcp-registrations.json");
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(record).unwrap();
+    let unsaved = f.json(&["mcp", "register", "codex"]);
+    assert_eq!(unsaved["ok"], true);
+    assert_eq!(unsaved["registration_saved"], false);
 
     let unknown = f.fails(&["mcp", "register", "nobody"]);
     assert_eq!(unknown["error"]["code"], "invalid_input");
@@ -1193,6 +1215,26 @@ fn mcp_tools_set_accepts_spec_stdin_and_quotes_empty_tool_error() {
             .unwrap()
             .contains("\"\""),
         "{empty_name}"
+    );
+}
+
+#[test]
+fn picker_cannot_restore_revoked_mcp_tools() {
+    let f = Fixture::new(&[]);
+    let set = &["mcp", "tools", "set", "--spec-stdin"];
+    f.json(&["mcp", "enable"]);
+    let current = f.json(&["mcp", "tools"]);
+    let edit = json!({"expected_enabled": current["enabled_tools"], "tools": ["get_meeting"]});
+    let (code, saved) = f.stdin_json(set, &edit.to_string());
+    assert_eq!(code, 0, "{saved}");
+    f.json(&["mcp", "tools", "set", "--tools", "search_meetings"]);
+    let stale = json!({"expected_enabled": saved["enabled_tools"], "tools": "all"});
+    let (code, err) = f.stdin_json(set, &stale.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(err["error"]["code"], "mcp_tools_changed");
+    assert_eq!(
+        f.json(&["mcp", "tools"])["enabled_tools"],
+        json!(["search_meetings"])
     );
 }
 
