@@ -170,9 +170,20 @@ export SHERPA_ONNX_LIB_DIR="$sherpa_lib"
 # Invalidate only when those effective native settings changed. A successful
 # build records a cache hint; an interrupted build never marks stale objects
 # current. `cargo clean -p` misses Cargo 1.100's build/<package>/<hash> layout.
-native_flags="$(env | LC_ALL=C sort | grep -E '^(CFLAGS|CXXFLAGS|HOST_CFLAGS|HOST_CXXFLAGS|TARGET_CFLAGS|TARGET_CXXFLAGS|CC|CXX|AR|CMAKE|SDKROOT|DEVELOPER_DIR|MACOSX_DEPLOYMENT_TARGET)(=|_|-)' | shasum -a 256 | awk '{print $1}')"
+native_flags="$(python3 - "$repo" <<'PYTHON'
+import os
+import sys
+
+sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
+from desktop_artifacts import native_build_fingerprint
+
+print(native_build_fingerprint(os.environ))
+PYTHON
+)"
 native_stamp="$out/.broscribe-native-build-flags"
 if [[ ! -f "$native_stamp" ]] || [[ "$(cat "$native_stamp")" != "$native_flags" ]]; then
+    # A failed rebuild can leave new CMake objects under the old settings.
+    rm -f "$native_stamp"
     for native in whisper-rs-sys transcribe-cpp-sys; do
         rm -rf "$target_dir/$triple/release/build/$native" \
             "$target_dir/$triple/release/build/$native-"*
@@ -279,9 +290,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>NSHumanReadableCopyright</key>
     <string>${copyright}</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>BroScribe records your side of meetings and your voice sample. Audio stays on this Mac.</string>
+    <string>BroScribe records your side of meetings and your voice sample. Audio stays on this computer.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>BroScribe records the other side of meetings using system audio. Audio stays on this Mac.</string>
+    <string>BroScribe records the other side of meetings using system audio. Audio stays on this computer.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>BroScribe reads only the calendars you select, to name meetings and participants. It never changes events.</string>
     <key>NSAppleEventsUsageDescription</key>
@@ -306,9 +317,9 @@ cat > "$helper/Contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>NSHumanReadableCopyright</key><string>${copyright}</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>BroScribe records your side of meetings and your voice sample. Audio stays on this Mac.</string>
+    <string>BroScribe records your side of meetings and your voice sample. Audio stays on this computer.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>BroScribe records the other side of meetings using system audio. Audio stays on this Mac.</string>
+    <string>BroScribe records the other side of meetings using system audio. Audio stays on this computer.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>BroScribe reads only the calendars you select, to name meetings and participants. It never changes events.</string>
 </dict></plist>

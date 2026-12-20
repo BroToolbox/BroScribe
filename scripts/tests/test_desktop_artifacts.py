@@ -444,6 +444,36 @@ class DesktopArtifacts(unittest.TestCase):
                     self.assertIn(f"--remap-path-prefix={path}=/{label}", config)
                     self.assertIn(f"-ffile-prefix-map={path}=/{label}", native)
 
+    def test_interrupted_native_rebuild_cannot_reuse_the_previous_stamp(self):
+        target = self.root / "target"
+        cache = target / LINUX[0] / "release/build/transcribe-cpp-sys/cmake"
+        with patch.dict(os.environ, {}, clear=True), patch.object(package, "run") as cargo:
+            package.build_native(LINUX[0], target, {}, "bash")
+            cache.mkdir(parents=True)
+            package.build_native(LINUX[0], target, {}, "bash")
+            self.assertTrue(cache.exists())
+            # Unset uses the repository defaults. Empty explicitly disables them.
+            os.environ["TRANSCRIBE_CMAKE_ARGS"] = ""
+            cargo.side_effect = RuntimeError("interrupted")
+            with self.assertRaises(RuntimeError):
+                package.build_native(LINUX[0], target, {}, "bash")
+            self.assertFalse(cache.exists())
+            cache.mkdir(parents=True)
+            del os.environ["TRANSCRIBE_CMAKE_ARGS"]
+            cargo.side_effect = None
+            package.build_native(LINUX[0], target, {}, "bash")
+            self.assertFalse(cache.exists())
+            for name in (
+                "GGML_NATIVE", "WHISPER_COREML", "HOST_CC", "CPPFLAGS_x86_64_unknown_linux_gnu",
+                "HOST_CMAKE_TOOLCHAIN_FILE", "TARGET_CMAKE_GENERATOR", "CRATE_CC_NO_DEFAULTS", "TOOLCHAINS",
+                "RC_DEBUG_OPTIONS", "WindowsSDKVersion",
+            ):
+                with self.subTest(setting=name):
+                    cache.mkdir(parents=True)
+                    os.environ[name] = "changed"
+                    package.build_native(LINUX[0], target, {}, "bash")
+                    self.assertFalse(cache.exists())
+
     def read_rustflags(self, *command, **kwargs):
         config = Path(command[command.index("--config") + 1])
         self.assertTrue(config.is_absolute())
