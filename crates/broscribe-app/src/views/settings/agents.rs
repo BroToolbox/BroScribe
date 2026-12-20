@@ -1020,7 +1020,7 @@ pub struct AgentsView {
     running: Option<AgentsAction>,
     skill_notice: Option<SkillNotice>,
     mcp_notice: Option<McpNotice>,
-    unsaved_registration: Option<McpLastRegistration>,
+    unsaved_registration: Option<(bool, McpLastRegistration)>,
     skill_details_open: bool,
     other_open: bool,
     copied: Option<CopiedKind>,
@@ -1206,8 +1206,8 @@ impl AgentsView {
     fn accept_status(&mut self, mut status: AgentsStatus) {
         // A failed write leaves a stale report on disk. Keep retries available until
         // a newer operation or a change to the access flag supersedes our result.
-        if let Some(local) = &self.unsaved_registration {
-            if status.mcp.enabled == (local.action == ACTION_ENABLE)
+        if let Some((enabled, local)) = &self.unsaved_registration {
+            if status.mcp.enabled == *enabled
                 && status
                     .mcp
                     .last
@@ -1306,6 +1306,7 @@ impl AgentsView {
             let _ = this.update(cx, |this, cx| {
                 this.running = None;
                 let mut need_refresh = this.reload_pending;
+                let mut retain_registration = false;
                 match action.clone() {
                     AgentsAction::Install | AgentsAction::Uninstall => match result {
                         Ok(v) => {
@@ -1313,7 +1314,6 @@ impl AgentsView {
                             if let Some(s) = status {
                                 this.accept_status(s);
                             } else {
-                                this.status = None;
                                 need_refresh = true;
                             }
                             let current_status = this.status.as_ref().and_then(|r| r.as_ref().ok());
@@ -1331,7 +1331,6 @@ impl AgentsView {
                             });
                         }
                         Err(e) => {
-                            this.status = None;
                             this.skill_notice =
                                 Some(SkillNotice::ChangeFailed(AccessFailure::Command(e)));
                             need_refresh = true;
@@ -1344,10 +1343,8 @@ impl AgentsView {
                         match result {
                             Ok(v) => {
                                 let last = parse_mcp_toggle_last(&v, enabling);
-                                this.unsaved_registration = last
-                                    .as_ref()
-                                    .filter(|_| v["registration_saved"] == false)
-                                    .cloned();
+                                this.unsaved_registration = None;
+                                retain_registration = v["registration_saved"] == false;
                                 this.tools_save_error = None;
                                 if let Some(Ok(status)) = this.status.as_mut() {
                                     status.mcp.enabled = v["enabled"].as_bool().unwrap_or(enabling);
@@ -1358,7 +1355,6 @@ impl AgentsView {
                                 }
                             }
                             Err(e) => {
-                                this.status = None;
                                 this.mcp_notice =
                                     Some(McpNotice::Toggle(AccessFailure::Command(e)));
                             }
@@ -1367,23 +1363,29 @@ impl AgentsView {
                     AgentsAction::RegisterAgent(agent_id)
                     | AgentsAction::UnregisterAgent(agent_id) => match result {
                         Ok(v) => {
+                            need_refresh = true;
                             if let Some((agent, action_str, ok, at)) =
                                 parse_single_agent_registration(&v)
+                                && let Some(Ok(status)) = this.status.as_mut()
                             {
-                                if let Some(Ok(status)) = this.status.as_mut() {
-                                    status.mcp.last = Some(merge_registration_update(
-                                        status.mcp.last.as_ref(),
-                                        &agent,
-                                        &action_str,
-                                        ok,
-                                        None,
-                                        at,
-                                    ));
-                                } else {
-                                    need_refresh = true;
+                                if let Some(enabled) = v["enabled"].as_bool()
+                                    && enabled != status.mcp.enabled
+                                {
+                                    status.mcp.enabled = enabled;
+                                    status.mcp.tools = None;
+                                    status.mcp.last = None;
+                                    this.unsaved_registration = None;
                                 }
-                            } else {
-                                need_refresh = true;
+                                status.mcp.last = Some(merge_registration_update(
+                                    status.mcp.last.as_ref(),
+                                    &agent,
+                                    &action_str,
+                                    ok,
+                                    None,
+                                    at,
+                                ));
+                                retain_registration = v["registration_saved"] == false
+                                    || this.unsaved_registration.is_some();
                             }
                         }
                         Err(e) => {
@@ -1391,6 +1393,7 @@ impl AgentsView {
                             if e.code == ERR_AGENT_COMMAND_FAILED
                                 && let Some(Ok(status)) = this.status.as_mut()
                             {
+                                retain_registration = this.unsaved_registration.is_some();
                                 let now: DateTime<FixedOffset> = Utc::now().into();
                                 status.mcp.last = Some(merge_registration_update(
                                     status.mcp.last.as_ref(),
@@ -1420,13 +1423,12 @@ impl AgentsView {
                         }
                     },
                 }
-                if matches!(
-                    action,
-                    AgentsAction::RegisterAgent(_) | AgentsAction::UnregisterAgent(_)
-                ) && this.unsaved_registration.is_some()
-                    && let Some(Ok(status)) = &this.status
-                {
-                    this.unsaved_registration.clone_from(&status.mcp.last);
+                if retain_registration && let Some(Ok(status)) = &this.status {
+                    this.unsaved_registration = status
+                        .mcp
+                        .last
+                        .clone()
+                        .map(|last| (status.mcp.enabled, last));
                 }
                 if need_refresh {
                     this.reload(cx);
@@ -1460,6 +1462,7 @@ impl AgentsView {
             return;
         }
         self.subview = AiToolsSubview::Main;
+        self.tools_back_focus = None;
         self.tools_load_generation += 1;
         self.tools_loading = false;
         self.tools_load_error = None;
@@ -2135,6 +2138,8 @@ impl AgentsView {
         let mut switch_row = kit::stack().items_stretch();
         if let Some(status) = status {
             let enabled = skill_switch_on(status);
+            let checking = self.status_loading
+                && matches!(self.skill_notice, Some(SkillNotice::ChangeFailed(_)));
             let switch = Switch::new("agents-skill-switch")
                 .checked(enabled)
                 .disabled(!self.controls_enabled())
@@ -2150,12 +2155,14 @@ impl AgentsView {
                     "agents-skill-note",
                     i18n::t_in(locale, Key::SettingsAiToolsSkillSubtitle),
                 ),
-                enabled,
+                (!checking).then_some(enabled),
                 switch,
                 cx,
             )
             .debug_selector(|| "agents-actions".into());
-            switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
+            if !checking {
+                switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
+            }
             for conflict in self.skill_conflict_lines(locale, status, cx) {
                 switch_row = switch_row.child(conflict);
             }
@@ -2257,9 +2264,11 @@ impl AgentsView {
         let pending = match self.running {
             Some(AgentsAction::EnableMcp) => Some(Key::SettingsAiToolsMcpEnabling),
             Some(AgentsAction::DisableMcp) => Some(Key::SettingsAiToolsMcpDisabling),
+            _ if self.status_loading && matches!(self.mcp_notice, Some(McpNotice::Toggle(_))) => {
+                Some(Key::SettingsAiToolsChecking)
+            }
             _ => None,
         };
-        let status = status.filter(|_| pending.is_none());
         let mcp_on = status.is_some_and(|s| s.mcp.enabled);
         let subtitle_key = if self.in_setup {
             Key::SettingsAiToolsMcpSubtitleSetup
@@ -2268,16 +2277,14 @@ impl AgentsView {
         };
 
         let mut switch_row = kit::stack().items_stretch();
-        if let Some(key) = pending {
-            switch_row = switch_row.child(kit::status_line(
-                "mcp-access-pending",
-                StatusKind::Pending,
-                i18n::t_in(locale, key),
-                cx,
-            ));
-        } else if status.is_some() {
+        if status.is_some() {
+            let checked = match self.running {
+                Some(AgentsAction::EnableMcp) => true,
+                Some(AgentsAction::DisableMcp) => false,
+                _ => mcp_on,
+            };
             let mcp_switch = Switch::new("mcp-switch")
-                .checked(mcp_on)
+                .checked(checked)
                 .disabled(busy)
                 .on_change(cx.listener(|this, on, _, cx| {
                     this.toggle_mcp(*on, cx);
@@ -2291,15 +2298,25 @@ impl AgentsView {
                     "mcp-scope",
                     i18n::t_in(locale, Key::SettingsAiToolsMcpScope),
                 ),
-                mcp_on,
+                pending.is_none().then_some(mcp_on),
                 mcp_switch,
                 cx,
             )
             .debug_selector(|| "mcp-actions".into());
         }
 
+        if let Some(key) = pending {
+            switch_row = switch_row.child(kit::status_line(
+                "mcp-access-pending",
+                StatusKind::Pending,
+                i18n::t_in(locale, key),
+                cx,
+            ));
+        }
+        let status = status.filter(|_| pending.is_none());
         if let Some(status) = status
             && !status.mcp.enabled
+            && !self.status_loading
             && !self
                 .running
                 .as_ref()
@@ -3592,8 +3609,12 @@ pub mod tests {
                 f(&mut status);
                 std::fs::write(&path, status.to_string()).unwrap();
             };
+            let registration_saved = !dir.join("fail-save-registration").exists();
             let persist_last_agent =
                 |agent: &str, action: &str, ok: bool, error: Option<&str>, at: &str| {
+                    if !registration_saved {
+                        return;
+                    }
                     update_status(&|status| {
                         let mut last = status["mcp"]["last"].clone();
                         if !last.is_object() {
@@ -3698,7 +3719,8 @@ pub mod tests {
                         "action": ACTION_REGISTER,
                         "ok": true,
                         "at": "2026-12-16T10:35:00+00:00",
-                        "enabled": true,
+                        "enabled": read("status.json")?["mcp"]["enabled"],
+                        "registration_saved": registration_saved,
                     }))
                 }
                 ("mcp", "unregister", agent) => {
@@ -3726,7 +3748,8 @@ pub mod tests {
                         "action": ACTION_UNREGISTER,
                         "ok": true,
                         "at": "2026-12-16T10:36:00+00:00",
-                        "enabled": true,
+                        "enabled": read("status.json")?["mcp"]["enabled"],
+                        "registration_saved": registration_saved,
                     }))
                 }
                 ("mcp", "tools", "show") => {
@@ -4062,6 +4085,42 @@ pub mod tests {
     }
 
     #[gpui::test]
+    fn mcp_switch_keeps_keyboard_focus_while_access_changes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = agents_state(cx, dir.path());
+        let (view, visual) =
+            kit::root_window(cx, 900., 1400., |_, cx| cx.new(|_| AgentsView::new(state)));
+        view.update(visual, |v, cx| v.reload(cx));
+        visual.run_until_parked();
+        draw_twice(visual);
+        assert!(kit::tab_to(visual, "Let apps connect"));
+        let switch = visual.update(|w, cx| w.focused(cx).unwrap());
+        view.update(visual, |v, cx| {
+            v.running = Some(AgentsAction::EnableMcp);
+            cx.notify();
+        });
+        assert!(has_node(visual, "mcp-access-pending"));
+        assert!(!has_node(visual, "mcp-off-note"));
+        assert!(!has_node(visual, "mcp-switch-state"));
+        view.update(visual, |v, cx| {
+            v.running = None;
+            cx.notify();
+        });
+        draw_twice(visual);
+        assert!(visual.update(|w, _| switch.is_focused(w)));
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        visual.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        visual.run_until_parked();
+        assert!(has_node(visual, "mcp-choose-tools"));
+        assert!(visual.update(|w, _| switch.is_focused(w)));
+    }
+
+    #[gpui::test]
     fn removing_one_agent_preserves_bulk_results_and_failed_removals_are_retryable(
         cx: &mut TestAppContext,
     ) {
@@ -4244,9 +4303,12 @@ pub mod tests {
         );
         std::fs::remove_file(dir.path().join("fail-register-timeout")).unwrap();
 
-        // Re-register Codex to clear error before copy checks.
+        // A successful registration survives the status refresh even if only
+        // the older failure is on disk. Removing it still has to be possible.
+        std::fs::write(dir.path().join("fail-save-registration"), b"").unwrap();
         click_id(visual, "mcp-agent-codex");
         assert!(!has_node(visual, "mcp-error"));
+        std::fs::remove_file(dir.path().join("fail-save-registration")).unwrap();
 
         // Only the shell command quotes the executable path.
         let spaced = "/Applications/Synthetic Scribe.app/Contents/MacOS/broscribe";
@@ -4275,6 +4337,20 @@ pub mod tests {
             copied["mcpServers"]["broscribe"],
             json!({"command": spaced, "args": ["mcp"]})
         );
+
+        // The global switch changed in another client before the removal.
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["mcp"]["enabled"] = false.into();
+        std::fs::write(path, status.to_string()).unwrap();
+        click_id(visual, "mcp-agent-codex");
+        assert!(
+            commands(dir.path())
+                .iter()
+                .any(|c| c == "mcp unregister codex")
+        );
+        assert!(has_node(visual, "mcp-off-note"));
+        assert!(!has_node(visual, "mcp-choose-tools"));
     }
 
     #[gpui::test]

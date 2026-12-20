@@ -1570,20 +1570,23 @@ pub(super) fn switch_setting(
     state_id: &'static str,
     label: impl Into<SharedString>,
     note: (&'static str, impl Into<SharedString>),
-    enabled: bool,
+    enabled: impl Into<Option<bool>>,
     control: Switch,
     cx: &App,
 ) -> Div {
     let label: SharedString = label.into();
     let note_text: SharedString = note.1.into();
-    let words = crate::i18n::t(
-        if enabled {
-            crate::i18n::Key::CommonOn
-        } else {
-            crate::i18n::Key::CommonOff
-        },
-        cx,
-    );
+    // Pending changes keep the focused switch mounted without announcing a stale state.
+    let words = enabled.into().map(|enabled| {
+        crate::i18n::t(
+            if enabled {
+                crate::i18n::Key::CommonOn
+            } else {
+                crate::i18n::Key::CommonOff
+            },
+            cx,
+        )
+    });
     let help = muted(note.0, note_text, cx);
     #[cfg(test)]
     let help = gpui::base::TestSupportExt::test_support(help);
@@ -1609,14 +1612,14 @@ pub(super) fn switch_setting(
                                     .whitespace_normal()
                                     .text_role(TextRole::Label),
                             )
-                            .child(
+                            .children(words.map(|words| {
                                 div()
                                     .id(state_id)
                                     .spoken(Role::Label, format!("{label} · {words}"))
                                     .text_role(TextRole::Caption)
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(words),
-                            ),
+                                    .child(words)
+                            })),
                     )
                     .child(help),
             )

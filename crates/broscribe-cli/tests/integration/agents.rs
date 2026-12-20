@@ -1094,6 +1094,7 @@ fn mcp_register_and_unregister_one_agent() {
     assert_eq!(on["action"], "register");
     assert_eq!(on["ok"], true);
     assert_eq!(on["enabled"], false, "the MCP switch is unchanged");
+    assert_eq!(on["registration_saved"], true);
     assert_eq!(f.log("codex"), [format!("mcp add broscribe -- {cli} mcp")]);
     assert!(f.log("claude").is_empty(), "other agents are untouched");
     let last = f.json(&["mcp", "status"])["last"].clone();
@@ -1108,6 +1109,13 @@ fn mcp_register_and_unregister_one_agent() {
     let last = f.json(&["agents", "status"])["mcp"]["last"].clone();
     assert_eq!(last["agents"].as_array().unwrap().len(), 1);
     assert_eq!(last["agents"][0]["action"], "unregister");
+
+    let record = f.root.join("data/mcp-registrations.json");
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(record).unwrap();
+    let unsaved = f.json(&["mcp", "register", "codex"]);
+    assert_eq!(unsaved["ok"], true);
+    assert_eq!(unsaved["registration_saved"], false);
 
     let unknown = f.fails(&["mcp", "register", "nobody"]);
     assert_eq!(unknown["error"]["code"], "invalid_input");

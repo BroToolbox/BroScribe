@@ -1357,27 +1357,21 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         error: outcome.as_ref().err().cloned(),
         action: Some(action.to_owned()),
     };
-    match load_last(ctx.data_dir(), &ctx.background_notes()) {
-        Ok(existing) => {
-            let mut last = existing.unwrap_or_else(|| LastRegistration {
-                action: action.to_owned(),
-                at: at.clone(),
-                agents: Vec::new(),
-            });
-            last.at = at.clone();
-            last.agents.retain(|a| a.name != spec.id);
-            last.agents.push(result);
-            if let Err(e) = save_last(ctx.data_dir(), &last) {
-                ctx.note(format!(
-                    "warning: the registration result was not saved: {e}"
-                ));
-            }
-        }
-        Err(e) => {
-            ctx.note(format!(
-                "warning: the registration result was not saved: {e}"
-            ));
-        }
+    let saved = load_last(ctx.data_dir(), &ctx.background_notes()).and_then(|existing| {
+        let mut last = existing.unwrap_or_else(|| LastRegistration {
+            action: action.to_owned(),
+            at: at.clone(),
+            agents: Vec::new(),
+        });
+        last.at = at.clone();
+        last.agents.retain(|a| a.name != spec.id);
+        last.agents.push(result);
+        save_last(ctx.data_dir(), &last)
+    });
+    if let Err(e) = &saved {
+        ctx.note(format!(
+            "warning: the registration result was not saved: {e}"
+        ));
     }
     if let Err(message) = outcome {
         return Err(Error::Service {
@@ -1391,6 +1385,7 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         "ok": true,
         "at": at,
         "enabled": enabled,
+        "registration_saved": saved.is_ok(),
     });
     ctx.emit(value, |out| {
         writeln!(out, "{}: {action}ed", spec.name)?;
