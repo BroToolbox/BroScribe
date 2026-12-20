@@ -24,6 +24,10 @@ tokio = { workspace = true, features = ["net", "io-util", "signal", "time", "rt"
 # trust-store factory; consumers still verify every connection with rustls.
 # The version already locked through hyper-rustls; Apache-2.0 OR ISC OR MIT.
 rustls-native-certs = "0.8.5"
+# Dictation chimes on the default sound output (already locked through the
+# platform crates' microphone capture; Apache-2.0).
+cpal.workspace = true
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 broscribe-platform-unix.workspace = true

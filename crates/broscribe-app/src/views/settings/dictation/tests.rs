@@ -1,0 +1,420 @@
+use broscribe_core::config::{Config, ProviderConfig};
+use broscribe_core::dictation::DictationStore;
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+use std::rc::Rc;
+
+use super::*;
+use crate::test_support::{FakeOverlay, attach_dictation, click_id, save_recent};
+use crate::views::settings::tests::{draw_twice, settings_root_window_with};
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &std::path::Path,
+    config: Config,
+    overlay: Rc<FakeOverlay>,
+) -> (
+    Entity<AppState>,
+    Entity<SettingsView>,
+    &'a mut VisualTestContext,
+    crate::test_support::DictationFakes,
+) {
+    let (state, view, visual) =
+        settings_root_window_with(cx, dir, config, dir.join("synthetic-cli"));
+    let fakes = attach_dictation(&state, overlay, visual);
+    // Tall enough that every control is on screen to click.
+    visual.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(6000.)));
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_page(SettingsPage::Dictation, window, cx)
+        });
+    });
+    visual.run_until_parked();
+    draw_twice(visual);
+    (state, view, visual, fakes)
+}
+
+fn text(visual: &mut VisualTestContext, id: &str) -> String {
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.read(tree.find(id)).1.to_owned()
+    })
+}
+
+fn has(visual: &mut VisualTestContext, id: &str) -> bool {
+    visual.update(|window, cx| {
+        !crate::ui::a11y_tree::draw_and_read(window, cx)
+            .all(id)
+            .is_empty()
+    })
+}
+
+fn saved(state: &Entity<AppState>, visual: &mut VisualTestContext) -> Config {
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    Config::load(&data_dir).unwrap()
+}
+
+fn radio_enabled(visual: &mut VisualTestContext, label: &str) -> bool {
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| node.role() == Some(Role::RadioButton) && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing option {label}"))
+            .disabled()
+            != Some(true)
+    })
+}
+
+#[gpui::test]
+fn shortcuts_toggle_record_refuse_conflicts_and_warn_when_all_are_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, visual, _fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    assert_eq!(text(visual, "settings-dictation-key-0"), "Fn");
+    assert_eq!(text(visual, "settings-dictation-key-1"), "⌥ Space");
+    assert_eq!(text(visual, "settings-dictation-cancel-key"), "Esc");
+
+    click_id(visual, "settings-dictation-shortcut-2");
+    assert!(saved(&state, visual).dictation.ai_enabled);
+
+    // The toggle shortcut can't take the AI shortcut's keys.
+    click_id(visual, "settings-dictation-change-1");
+    visual.simulate_keystrokes("alt-shift-space");
+    visual.run_until_parked();
+    assert_eq!(
+        text(visual, "settings-dictation-refusal-1"),
+        "Dictate and rewrite with AI already uses those keys."
+    );
+    visual.simulate_keystrokes("k");
+    visual.run_until_parked();
+    assert_eq!(
+        text(visual, "settings-dictation-refusal-1"),
+        "Add Control, Option or Command so typing never sets it off."
+    );
+    assert_eq!(saved(&state, visual).dictation.toggle_key, None);
+    visual.simulate_keystrokes("ctrl-shift-d");
+    visual.run_until_parked();
+    assert_eq!(
+        saved(&state, visual).dictation.toggle_key.as_deref(),
+        Some("Ctrl+Shift+D")
+    );
+    assert_eq!(text(visual, "settings-dictation-key-1"), "⌃ ⇧ D");
+
+    // Esc keeps the current keys and stays in Settings.
+    click_id(visual, "settings-dictation-change-2");
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(has(visual, "settings-dictation-key-2"));
+    assert_eq!(saved(&state, visual).dictation.ai_key, None);
+    // Hold-to-talk keeps the platform's own key: there is nothing to record.
+    assert!(!has(visual, "settings-dictation-change-0"));
+
+    click_id(visual, "settings-dictation-default-1");
+    assert_eq!(saved(&state, visual).dictation.toggle_key, None);
+
+    assert!(!has(visual, "settings-dictation-all-off"));
+    for index in 0..3 {
+        click_id(visual, &format!("settings-dictation-shortcut-{index}"));
+    }
+    let config = saved(&state, visual).dictation;
+    assert!(!config.hold_enabled && !config.toggle_enabled && !config.ai_enabled);
+    assert!(has(visual, "settings-dictation-all-off"));
+}
+
+#[gpui::test]
+fn the_popup_choices_gate_the_notch_and_say_when_there_is_no_popup(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = Rc::new(FakeOverlay {
+        panel: true,
+        ..FakeOverlay::default()
+    });
+    let (state, view, visual, _) = open(cx, dir.path(), Config::default(), overlay.clone());
+    assert!(!has(visual, "settings-dictation-popup-unsupported"));
+    assert!(radio_enabled(visual, "Top"));
+    assert!(!radio_enabled(visual, "In the notch"));
+    assert!(has(visual, "settings-dictation-no-notch"));
+    assert!(has(visual, "settings-dictation-preview"));
+
+    overlay.notch.set(true);
+    view.update(visual, |_, cx| cx.notify());
+    visual.run_until_parked();
+    assert!(radio_enabled(visual, "In the notch"));
+    assert!(!has(visual, "settings-dictation-no-notch"));
+    let center = visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                node.role() == Some(Role::RadioButton) && node.label() == Some("In the notch")
+            })
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(center, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        saved(&state, visual).dictation.position,
+        DictationPopupPosition::Notch
+    );
+    assert_eq!(
+        text(visual, "settings-dictation-position-note"),
+        "Grows out of the camera notch, in black. On a screen without a notch it sits at the top."
+    );
+}
+
+#[gpui::test]
+fn a_computer_without_a_floating_popup_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, visual, _) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    assert!(has(visual, "settings-dictation-popup-unsupported"));
+    assert!(!radio_enabled(visual, "Minimal"));
+    // No preview of a popup this computer never shows.
+    assert!(!has(visual, "settings-dictation-preview"));
+}
+
+#[gpui::test]
+fn try_now_cancels_with_esc_even_with_every_shortcut_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.dictation.sound_enabled = false;
+    config.dictation.hold_enabled = false;
+    config.dictation.toggle_enabled = false;
+    let (_, _, visual, fakes) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+    click_id(visual, "settings-dictation-try");
+    fakes
+        .link
+        .session()
+        .0
+        .unbounded_send(crate::dictation::link::LinkEvent::Started(
+            broscribe_core::dictation::DictationId::generate(),
+        ))
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        fakes.link.session().1,
+        [crate::dictation::link::LinkCommand::Cancel]
+    );
+    assert!(
+        fakes
+            .controller
+            .read_with(visual, |ctl, _| ctl.session().is_none())
+    );
+}
+
+#[gpui::test]
+fn muting_is_described_truthfully(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, visual, _) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    assert_eq!(
+        text(visual, "settings-dictation-mute-note"),
+        "Mutes system audio while dictating and restores it after."
+    );
+    for entry in crate::i18n::ALL_ENTRIES {
+        let lower = entry.text.to_lowercase();
+        assert!(
+            !(entry.key.contains("dictation") && lower.contains("pause")),
+            "{}: dictation never pauses media",
+            entry.key
+        );
+    }
+    click_id(visual, "settings-dictation-mute-switch");
+    assert!(saved(&state, visual).dictation.mute_system);
+}
+
+#[gpui::test]
+fn translation_without_a_consented_ai_shows_where_to_turn_one_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.dictation.translate = DictationTranslateMode::Language("fr".into());
+    let (state, view, visual, _) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+    assert_eq!(
+        text(visual, "settings-dictation-ai-notice"),
+        "Translation and rewriting use your default AI in Summaries and AI, and none is turned on."
+    );
+    assert_eq!(
+        text(visual, "settings-dictation-translate-note"),
+        "Speak any language; the text comes out in Français · French. In the popup you can switch to any other."
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    let mut consented = Config::load(&data_dir).unwrap();
+    consented.providers.insert(
+        "ollama".into(),
+        ProviderConfig {
+            enabled: true,
+            consented_at: Some(chrono::Local::now().fixed_offset()),
+            ..ProviderConfig::default()
+        },
+    );
+    state.update(visual, |state, cx| state.set_config(consented, cx));
+    view.update(visual, |_, cx| cx.notify());
+    visual.run_until_parked();
+    assert!(!has(visual, "settings-dictation-ai-notice"));
+}
+
+#[gpui::test]
+fn the_word_list_is_the_one_speech_and_voices_uses(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.add_hotword("Synthetic Acorn").unwrap();
+    let (state, view, visual, _) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+    assert_eq!(text(visual, "settings-saved-word-0"), "Synthetic Acorn");
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_page(SettingsPage::SpeechAndVoices, window, cx)
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(text(visual, "settings-saved-word-0"), "Synthetic Acorn");
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_page(SettingsPage::Dictation, window, cx)
+        });
+    });
+    visual.run_until_parked();
+    click_id(visual, "settings-remove-word-0");
+    assert!(saved(&state, visual).hotwords.is_empty());
+    assert!(!has(visual, "settings-saved-word-0"));
+}
+
+#[gpui::test]
+fn clearing_recent_asks_first_then_empties_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    save_recent(&data_dir, "Synthetic one.", Some("Example Notes"), None);
+    save_recent(&data_dir, "Synthetic two.", Some("Example Notes"), None);
+    fakes
+        .controller
+        .update(visual, |ctl, cx| ctl.refresh_recents(cx));
+    visual.run_until_parked();
+    view.update(visual, |_, cx| cx.notify());
+    assert_eq!(
+        text(visual, "settings-dictation-clear-count"),
+        "2 in the list now"
+    );
+    click_id(visual, "settings-dictation-clear");
+    visual.update(|window, cx| {
+        use gpui::component::WindowExt as _;
+        assert!(window.has_active_dialog(cx));
+    });
+    // Nothing goes until the dialog is confirmed.
+    assert_eq!(DictationStore::new(&data_dir).list().unwrap().len(), 2);
+    click_id(visual, "dictation-clear-confirm");
+    visual.run_until_parked();
+    assert!(DictationStore::new(&data_dir).list().unwrap().is_empty());
+    assert_eq!(text(visual, "status-dictation-recent"), "Recent cleared.");
+}
+
+#[gpui::test]
+fn the_page_relabels_when_the_app_language_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, visual, _) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    assert_eq!(
+        text(visual, "settings-dictation-shortcuts-heading"),
+        "Shortcuts"
+    );
+    visual.update(|_, cx| crate::i18n::apply_locale(Locale::FrFr, cx));
+    visual.run_until_parked();
+    assert_eq!(
+        text(visual, "settings-dictation-shortcuts-heading"),
+        "Raccourcis"
+    );
+    assert_eq!(
+        text(visual, "settings-dictation-shortcut-name-0"),
+        "Maintenir pour parler"
+    );
+    visual.update(|_, cx| crate::i18n::apply_locale(Locale::EnUs, cx));
+}
+
+#[gpui::test]
+fn the_recorder_pauses_shortcuts_and_ends_when_focus_or_the_page_moves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    // Focus events reach only an active window, as a real one is.
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    let recording = |visual: &mut VisualTestContext| {
+        view.read_with(visual, |view, _| view.dictation.recording())
+    };
+    click_id(visual, "settings-dictation-change-1");
+    draw_twice(visual);
+    assert_eq!(recording(visual), Some(Shortcut::Toggle));
+    // A global shortcut does nothing while its keys are being recorded.
+    assert!(fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle));
+    visual.run_until_parked();
+    assert!(fakes.link.starts.lock().unwrap().is_empty());
+
+    // Tab moves on instead of being refused, which ends recording.
+    visual.simulate_keystrokes("tab");
+    // Focus events go out with the next frame.
+    draw_twice(visual);
+    visual.run_until_parked();
+    assert_eq!(recording(visual), None);
+    assert!(!has(visual, "settings-dictation-refusal-1"));
+    assert_eq!(saved(&state, visual).dictation.toggle_key, None);
+    fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle);
+    visual.run_until_parked();
+    assert_eq!(
+        fakes.link.starts.lock().unwrap().len(),
+        1,
+        "shortcuts work again"
+    );
+    fakes.controller.update(visual, |ctl, cx| ctl.cancel(cx));
+    visual.run_until_parked();
+
+    // Focus moving elsewhere ends it too.
+    click_id(visual, "settings-dictation-change-2");
+    draw_twice(visual);
+    assert_eq!(recording(visual), Some(Shortcut::Ai));
+    visual.update(|window, cx| window.blur(cx));
+    draw_twice(visual);
+    visual.run_until_parked();
+    assert_eq!(recording(visual), None);
+
+    // So does leaving the page.
+    click_id(visual, "settings-dictation-change-2");
+    draw_twice(visual);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_page(SettingsPage::General, window, cx)
+        })
+    });
+    visual.run_until_parked();
+    assert_eq!(recording(visual), None);
+    fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle);
+    visual.run_until_parked();
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
+}

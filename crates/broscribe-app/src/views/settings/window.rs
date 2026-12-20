@@ -683,7 +683,7 @@ mod tests {
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::Dictation), cx).unwrap());
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            tree.find("settings-dictation-placeholder");
+            tree.find("settings-dictation-shortcuts-heading");
         });
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();

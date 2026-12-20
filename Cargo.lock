@@ -1287,11 +1287,13 @@ dependencies = [
  "broscribe-platform-macos",
  "broscribe-platform-unix",
  "broscribe-platform-windows",
+ "cpal",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

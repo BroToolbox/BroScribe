@@ -18,6 +18,7 @@ use imp::WinSystemSettings as NativeSystemSettings;
 
 mod about;
 mod calendar;
+mod cue;
 mod instance;
 pub mod ipc;
 #[cfg(unix)]
@@ -485,6 +486,11 @@ impl NativePlatform {
         return Box::new(imp::LinuxGlobalHotkeyMonitor);
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         Box::new(broscribe_platform::UnsupportedGlobalHotkeyMonitor)
+    }
+
+    /// Dictation chimes on the default sound output.
+    pub fn cue_player() -> std::sync::Arc<dyn broscribe_platform::CuePlayer> {
+        std::sync::Arc::new(cue::CpalCuePlayer)
     }
 
     pub fn dictation_output() -> Box<dyn broscribe_platform::DictationOutput> {

@@ -94,6 +94,7 @@ flowchart LR
 | `MicUsageMonitor` (who uses the mic) | Core Audio process objects | Audio session enumeration (`IAudioSessionManager2`) | PipeWire node metadata |
 | `GlobalHotkeyMonitor` | Carbon toggle shortcuts and temporary Escape. Listen-only Fn tap on GPUI's main run loop, with non-prompting Input Monitoring and Accessibility checks. | RightCtrl hold via a low-level keyboard hook, toggle chords and temporary Escape via Win32 hotkeys. | X11 passive grabs and RECORD RightCtrl hold. Wayland GlobalShortcuts portal. |
 | `DictationOutput` | Frontmost app capture, Secure Event Input and AX secure-field checks, paste or copy via NSPasteboard, and conditional clipboard restoration. | Pinned foreground window, UI Automation password checks, UIPI copy fallback, transient system clipboard and SendInput. | X11 pinned window, AT-SPI password checks, selection owner and XTEST. Wayland Copy-only with compositor data-control. |
+| `CuePlayer` (dictation chimes) | cpal on the default output | cpal on the default output | cpal on the default output (PipeWire) |
 | `SystemAudioMuter` | Core Audio output mute or master volume fallback, with a private journal keyed by device UID. | WASAPI endpoint mute or scalar fallback, journaled by endpoint ID. | PipeWire default sink mute, journaled by sink name. |
 | `RecordingOverlay` (dictation popup) | Nonactivating NSPanel, bottom or top pill and camera notch placement on the pointer display. Repositions when the screen configuration changes. | Dictation popup unsupported | Dictation popup unsupported |
 | `WindowInspector` | `CGWindowList` | `EnumWindows` | X11; Wayland returns unsupported and detection continues without titles (§9) |
@@ -1177,6 +1178,80 @@ Windows and Linux use `RightCtrl` (avoiding `RightAlt`/`AltGr`),
 `Ctrl+Shift+Space` (avoiding `Alt+Space`), and `Ctrl+Alt+Space` (AI, off by
 default).
 
+**Desktop dictation.** One controller per app process (`broscribe-app`
+`dictation`) runs in normal and accessory launches alike, so shortcuts work
+with BroScribe in the background. It registers only the enabled shortcuts
+through `GlobalHotkeyMonitor` and drops the subscription when all three are
+off; it never sees other keys. Its cache of registered shortcuts follows what
+the platform accepted: a refused set is not retried until the settings change
+or a dictation view opens. Hold-to-talk uses the one key each platform can
+watch (Fn on macOS, RightCtrl on Windows and X11, the portal's choice on
+Wayland), so Settings › Dictation has no recorder for it and a stored chord it
+cannot watch falls back to that key. While the key recorder runs, shortcut
+actions are ignored and Escape goes to the recorder; recording ends on Esc,
+a saved chord, Tab or Shift+Tab, focus leaving the recorder, another Settings
+page or Settings closing. A shortcut captures the frontmost target
+(`DictationOutput::capture_target`) before anything of BroScribe shows, plays
+the start chime and waits until `CuePlayer` reports it played (at most the
+chime's length plus 0.4 s, for a stalled device), then opens a private
+connection and sends `dictation.start` with the translation target picked so
+far, so the chime ends before the agent mutes system output. The global
+Escape is armed exactly while a started dictation can still be cancelled and
+the popup's language search does not hold the keyboard. Esc closes the
+language list first. Cancel works in every state before delivery (chime,
+`dictation.start` in flight, listening, writing): the popup goes at once and
+the connection is let go, which sends `dictation.cancel`; an end the agent
+sent anyway only refreshes Recents. `Completed` is the delivery commit point:
+from it Escape is disarmed, Cancel does nothing, the connection closing is
+ignored and the result settles once (one stop chime). The finished text is
+delivered with `DictationOutput::deliver`: paste with the clipboard kept and
+Return only after a paste when so configured, and only into the app captured
+at the start; when no target could be captured, or it is BroScribe itself,
+the text is copied and Return is never pressed; Copy only never presses
+Return. Try it (the Dictation tab and Settings › Dictation) saves to Recents
+with `target_app = "BroScribe"` and delivers nowhere; Esc on the surface that
+started it cancels it even with every shortcut off. A failure that kept text
+(`SavedOnly` with a reason) says the text is in Recents; a meeting preemption
+says so only when Recents has the dictation's entry, and otherwise that the
+dictation stopped. The Dictation tab repeats the running state in words
+(there is no popup on Windows and Linux). The stop chime plays after the agent
+reports the end. Chimes are short decaying tones synthesized in memory and
+played through the `CuePlayer` trait (cpal on every platform, any integer or
+float output format but 24-bit); without a sound output dictation goes on
+silently. `dictation.translate` retargets translation for the connection's
+dictation until its final audio goes to the worker or a meeting reserves the
+microphone (`dictation_processing`); the app keeps the agent's answer per
+pick, rolls the chip back when a pick is refused, and records a language as
+last used only once the agent took it. If the agent refuses Finish or Cancel
+with `dictation_not_owned`, the connection forwards the end it had already
+buffered. Recents are read from and removed in the profile's store directly,
+so they work without the agent; a tighter history or audio setting applies at
+once through `DictationStore::prune_retained`, which prunes committed entries
+and their audio under the store lock and never touches the agent's scratch
+WAVs, so it is safe while a dictation records. A Recent clip plays through the
+app's player with a Stop button; removing it, clearing Recents or leaving the
+tab stops it, and a clip that cannot play says so. The popup is a
+nonactivating panel (pill at the bottom or top following the theme, or black
+in the camera notch, whose text, controls, search field and row fills use
+their own light-on-black colours in both themes) with no spinner, cursor
+blink, timer or animated wave: level bars change only when the agent reports
+a new level step, and the panel snaps to each state's size. It opens and
+closes after the controller's update returns, never from inside it or from
+its own click handlers. The live preview keeps committed words upright and
+the last two tentative words italic and muted. The translation list scrolls
+through every language (`★` and "In Your languages" mark Your languages);
+Up, Down and Enter pick when the search has the keyboard. The list asks for
+the keyboard with `RecordingOverlay::focus_for_user_request`; only when the
+panel became key (`OverlayFocus::Native`) does the search show and Esc belong
+to the list, and the keyboard is handed back with `return_user_focus` when
+the list or popup closes. On macOS that request is ignored while BroScribe is
+not the active app (the usual case, dictating into another app), so the list
+is then picked by pointer and the global Escape stays armed (*verify* whether
+the nonactivating panel can safely take key focus there). Windows and Linux
+have no popup (the chimes remain). Native shortcut, delivery and popup
+behaviour on each platform, including the notch panel's clearance, are
+*verify*.
+
 ### 7.2 Settings
 
 **Recordings (audio and video kept by BroScribe):**
@@ -1641,7 +1716,7 @@ clipboard and paste actions to the desktop client.
 All of these commands accept `--json`.
 
 The agent exposes `dictation.start`, `dictation.finish`, `dictation.cancel`,
-`dictation.status`, `dictation.warmup`, `dictation.unload`, and
+`dictation.translate`, `dictation.status`, `dictation.warmup`, `dictation.unload`, and
 `dictation.recents.list|delete|clear` on control IPC. Listed history pages carry
 a `next_before` cursor when more entries remain. Private `dictation_event` frames
 carry the originating dictation ID. While dictation starts or runs, the agent

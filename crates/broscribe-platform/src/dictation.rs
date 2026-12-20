@@ -282,6 +282,41 @@ pub trait SystemAudioMuter: Send + Sync {
     fn recover_from_crash_marker(&self, crash_marker: &Path) -> Result<bool>;
 }
 
+/// Resolves once a cue has played; a player that gives up on the cue drops
+/// the sender, which resolves it as cancelled. Callers bound the wait.
+pub type CueDone = futures::channel::oneshot::Receiver<()>;
+
+/// The player's half of a [`CueDone`] signal.
+pub struct CueFinished(futures::channel::oneshot::Sender<()>);
+
+impl CueFinished {
+    /// The cue has played. Dropping without calling this means it gave up.
+    pub fn finished(self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// A fresh cue completion signal.
+pub fn cue_signal() -> (CueFinished, CueDone) {
+    let (done, finished) = futures::channel::oneshot::channel();
+    (CueFinished(done), finished)
+}
+
+/// Plays short sound cues, such as the dictation chimes, on the default output.
+pub trait CuePlayer: Send + Sync {
+    /// Starts mono `samples` at `sample_rate` without blocking; the signal
+    /// resolves when the sound has left the output.
+    fn play(&self, samples: Arc<[f32]>, sample_rate: u32) -> Result<CueDone>;
+}
+
+pub struct UnsupportedCuePlayer;
+
+impl CuePlayer for UnsupportedCuePlayer {
+    fn play(&self, _: Arc<[f32]>, _: u32) -> Result<CueDone> {
+        Err(Error::Unsupported("sound output is unavailable".into()))
+    }
+}
+
 pub struct UnsupportedGlobalHotkeyMonitor;
 
 impl GlobalHotkeyMonitor for UnsupportedGlobalHotkeyMonitor {

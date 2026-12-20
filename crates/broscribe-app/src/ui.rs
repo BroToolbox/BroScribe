@@ -336,7 +336,7 @@ pub struct MainWindow {
     today: crate::views::today::Surface,
     live_page: Entity<crate::views::live::LiveView>,
     import_page: Option<Entity<ImportSheet>>,
-    dictation_page: Entity<crate::views::interim::DictationView>,
+    dictation_page: Entity<crate::views::dictation::DictationView>,
     settings: Option<Entity<crate::views::settings::SettingsView>>,
     settings_open: bool,
     last_settings_page: Option<SettingsPage>,
@@ -787,7 +787,8 @@ impl MainWindow {
             today: crate::views::today::Surface::new(&state, window, cx),
             live_page: cx.new(|cx| crate::views::live::LiveView::new(state.clone(), cx)),
             import_page: None,
-            dictation_page: cx.new(crate::views::interim::DictationView::new),
+            dictation_page: cx
+                .new(|cx| crate::views::dictation::DictationView::new(state.clone(), cx)),
             settings: None,
             settings_open: false,
             last_settings_page: None,
@@ -12541,26 +12542,6 @@ mod tests {
             "Transcribe a file",
             "import-sheet-body",
             &["Choose files…", "Import folder…"],
-        );
-
-        state.update(visual, |state, cx| state.navigate(Route::Dictation, cx));
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("dictation-page-heading")).1,
-                "Dictation"
-            );
-            assert_eq!(
-                tree.read(tree.find("dictation-page-body")).1,
-                "Voice dictation arrives in an upcoming release."
-            );
-        });
-        let _ = kit::assert_text_region(
-            visual,
-            "Dictation at 760 × 560 Largest",
-            "dictation-page",
-            "Dictation",
         );
     }
 

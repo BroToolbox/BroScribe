@@ -641,6 +641,7 @@ pub struct AppState {
     clock: Clock,
     cli: CliRunner,
     daemon: Option<Entity<crate::daemon::DaemonClient>>,
+    dictation: Option<Entity<crate::dictation::DictationController>>,
     agent_starter: Option<gpui::WeakEntity<crate::launch::AgentStarter>>,
     notifications: Option<gpui::WeakEntity<crate::notify::NotificationHost>>,
     local_jobs_allowed: bool,
@@ -814,6 +815,7 @@ impl AppState {
             clock: Rc::new(broscribe_core::schema::now),
             cli: init.cli,
             daemon: None,
+            dictation: None,
             agent_starter: None,
             notifications: None,
             local_jobs_allowed: true,
@@ -1996,6 +1998,15 @@ impl AppState {
         self.local_jobs_allowed = false;
         self.deferred_wakeup = None;
         cx.emit(AppEvent::DaemonAttached);
+    }
+
+    pub fn attach_dictation(&mut self, dictation: Entity<crate::dictation::DictationController>) {
+        self.dictation = Some(dictation);
+    }
+
+    /// The desktop dictation controller, when this app runs one.
+    pub fn dictation(&self) -> Option<&Entity<crate::dictation::DictationController>> {
+        self.dictation.as_ref()
     }
 
     pub fn attach_agent_starter(&mut self, agent: &Entity<crate::launch::AgentStarter>) {
