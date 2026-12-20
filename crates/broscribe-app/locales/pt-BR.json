@@ -6030,6 +6030,7 @@
     "one": "{n} token",
     "other": "{n} tokens"
   },
+  "settings.ai_tools.choose.tool_spoken": "{name} · {access} · {tokens}",
   "settings.ai_tools.choose.tool_tokens": "~{n}",
   "settings.ai_tools.choose.unknown_tools": {
     "one": "Ignorando {n} ferramenta salva desconhecida nesta versão.",
@@ -6076,6 +6077,7 @@
   "settings.ai_tools.mcp_choose_tools": "Escolher ferramentas…",
   "settings.ai_tools.mcp_heading": "Acesso por MCP",
   "settings.ai_tools.mcp_last_change": "Última alteração · {date}",
+  "settings.ai_tools.mcp_off_install_pending": "O MCP está desligado. A instalação automática da skill continua ligada.",
   "settings.ai_tools.mcp_off_none": "MCP e skill desligados: nenhum agente lê suas reuniões.",
   "settings.ai_tools.mcp_off_with_command": "O MCP está desligado. Os agentes ainda podem ler as reuniões pelo comando do terminal. Desligue a skill acima para remover o comando.",
   "settings.ai_tools.mcp_off_with_skill": "MCP desligado. Os agentes ainda leem suas reuniões pela skill. Para cortar esse acesso também, desligue a skill acima.",
@@ -6100,6 +6102,7 @@
   "settings.ai_tools.skill_conflict_agent": "Em {agent} já existe outra skill chamada broscribe. O BroScribe não mexe nela, então lá a skill dele não foi instalada.",
   "settings.ai_tools.skill_conflict_shared": "A pasta compartilhada já tem outra skill chamada broscribe. O BroScribe não mexe nela.",
   "settings.ai_tools.skill_heading": "Skill do BroScribe",
+  "settings.ai_tools.skill_install_pending": "A skill não está instalada. O BroScribe vai tentar de novo quando abrir. Desligue a opção para impedir a instalação.",
   "settings.ai_tools.skill_installing": "Instalando nos agentes…",
   "settings.ai_tools.skill_item_failed": "Não foi possível alterar {item}.",
   "settings.ai_tools.skill_needs_update": "Instalada, com atualizações disponíveis. Abra Detalhes para atualizar.",
@@ -6109,7 +6112,7 @@
     "one": "Pronta em {n} agente: {agents}. Fica atualizada sozinha.",
     "other": "Pronta em {n} agentes: {agents}. Fica atualizada sozinha."
   },
-  "settings.ai_tools.skill_ready_no_agents": "Pronta na pasta compartilhada. Nenhum agente de IA encontrado neste computador ainda.",
+  "settings.ai_tools.skill_ready_no_agents": "Instalada. Nenhum agente de IA está pronto para usar a skill ainda.",
   "settings.ai_tools.skill_removal_incomplete": "Alguns itens continuam instalados. Desligue a skill de novo para tentar removê-los.",
   "settings.ai_tools.skill_removing": "Removendo dos agentes…",
   "settings.ai_tools.skill_subtitle": "Os agentes de IA deste computador usam a skill para buscar e ler suas reuniões. Gasta poucos tokens: o agente só carrega a skill quando precisa.",

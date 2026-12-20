@@ -23,6 +23,44 @@ use std::time::Duration;
 
 use crate::{Error, Result};
 
+/// `'…'`-quotes `s` for a POSIX shell when needed.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@,".contains(c))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// Quotes a printed CLI argument for PowerShell (`powershell = true`) or POSIX.
+pub fn cli_arg_quote(s: &str, powershell: bool) -> String {
+    if powershell {
+        if !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || r"/\._-+:".contains(c))
+        {
+            s.to_owned()
+        } else {
+            let mut quoted = String::with_capacity(s.len() + 2);
+            quoted.push('\'');
+            for ch in s.chars() {
+                quoted.push(ch);
+                if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+                    quoted.push(ch);
+                }
+            }
+            quoted.push('\'');
+            quoted
+        }
+    } else {
+        shell_quote(s)
+    }
+}
+
 /// What a second launch asks the running app to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoffRequest {

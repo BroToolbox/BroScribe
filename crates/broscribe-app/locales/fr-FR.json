@@ -6031,6 +6031,7 @@
     "one": "{n} jeton",
     "other": "{n} jetons"
   },
+  "settings.ai_tools.choose.tool_spoken": "{name} · {access} · {tokens}",
   "settings.ai_tools.choose.tool_tokens": "~{n}",
   "settings.ai_tools.choose.unknown_tools": {
     "one": "{n} outil enregistré inconnu ignoré dans cette version.",
@@ -6077,6 +6078,7 @@
   "settings.ai_tools.mcp_choose_tools": "Choisir les outils…",
   "settings.ai_tools.mcp_heading": "Accès MCP",
   "settings.ai_tools.mcp_last_change": "Dernière modification · {date}",
+  "settings.ai_tools.mcp_off_install_pending": "MCP est désactivé. L’installation automatique de la skill reste activée.",
   "settings.ai_tools.mcp_off_none": "MCP et skill désactivés : aucun agent ne lit vos réunions.",
   "settings.ai_tools.mcp_off_with_command": "MCP est désactivé. Les agents peuvent encore lire les réunions avec la commande du terminal. Désactivez la skill ci-dessus pour supprimer la commande.",
   "settings.ai_tools.mcp_off_with_skill": "MCP désactivé. Les agents lisent encore vos réunions via la skill. Pour couper cet accès aussi, désactivez la skill ci-dessus.",
@@ -6101,6 +6103,7 @@
   "settings.ai_tools.skill_conflict_agent": "{agent} a déjà une autre skill nommée broscribe. BroScribe n’y touche pas, donc sa skill n’y a pas été installée.",
   "settings.ai_tools.skill_conflict_shared": "Le dossier partagé contient déjà une autre skill nommée broscribe. BroScribe n’y touche pas.",
   "settings.ai_tools.skill_heading": "Skill BroScribe",
+  "settings.ai_tools.skill_install_pending": "La skill n’est pas installée. BroScribe réessaiera à la prochaine ouverture. Désactivez l’option pour empêcher l’installation.",
   "settings.ai_tools.skill_installing": "Installation dans les agents…",
   "settings.ai_tools.skill_item_failed": "Impossible de modifier {item}.",
   "settings.ai_tools.skill_needs_update": "Installée, avec des mises à jour disponibles. Ouvrez Détails pour mettre à jour.",
@@ -6110,7 +6113,7 @@
     "one": "Prête dans {n} agent : {agents}. Elle se met à jour toute seule.",
     "other": "Prête dans {n} agents : {agents}. Elle se met à jour toute seule."
   },
-  "settings.ai_tools.skill_ready_no_agents": "Prête dans le dossier partagé. Aucun agent d’IA détecté sur cet ordinateur pour l’instant.",
+  "settings.ai_tools.skill_ready_no_agents": "Installée. Aucun agent d’IA n’est encore prêt à utiliser la skill.",
   "settings.ai_tools.skill_removal_incomplete": "Certains éléments sont encore installés. Désactivez à nouveau la skill pour réessayer de les supprimer.",
   "settings.ai_tools.skill_removing": "Retrait des agents…",
   "settings.ai_tools.skill_subtitle": "Les agents d’IA de cet ordinateur utilisent la skill pour chercher et lire vos réunions. Elle coûte peu de jetons : l’agent ne la charge que quand il en a besoin.",

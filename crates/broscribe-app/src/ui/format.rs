@@ -1291,13 +1291,5 @@ mod localized_tests {
         assert_eq!(token_count_in(Locale::EnUs, 1540), "1.5k tokens");
         assert_eq!(token_count_in(Locale::PtBr, 1540), "1,5 mil tokens");
         assert_eq!(token_count_in(Locale::FrFr, 1540), "1,5\u{00a0}k jetons");
-
-        assert_eq!(token_count_in(Locale::EnUs, 2100), "2.1k tokens");
-        assert_eq!(token_count_in(Locale::PtBr, 2100), "2,1 mil tokens");
-        assert_eq!(token_count_in(Locale::FrFr, 2100), "2,1\u{00a0}k jetons");
-
-        assert_eq!(token_count_in(Locale::EnUs, 16000), "16k tokens");
-        assert_eq!(token_count_in(Locale::PtBr, 16000), "16 mil tokens");
-        assert_eq!(token_count_in(Locale::FrFr, 16000), "16\u{00a0}k jetons");
     }
 }

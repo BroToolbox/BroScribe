@@ -6234,6 +6234,7 @@
     "one": "{n} token",
     "other": "{n} tokens"
   },
+  "settings.ai_tools.choose.tool_spoken": "{name} · {access} · {tokens}",
   "settings.ai_tools.choose.tool_tokens": "~{n}",
   "settings.ai_tools.choose.unknown_tools": {
     "one": "Ignoring {n} unknown saved tool not in this version.",
@@ -6280,6 +6281,7 @@
   "settings.ai_tools.mcp_choose_tools": "Choose tools…",
   "settings.ai_tools.mcp_heading": "MCP access",
   "settings.ai_tools.mcp_last_change": "Last change · {date}",
+  "settings.ai_tools.mcp_off_install_pending": "MCP is off. Automatic skill installation is still on.",
   "settings.ai_tools.mcp_off_none": "MCP and the skill are off: no agent can read your meetings.",
   "settings.ai_tools.mcp_off_with_command": "MCP is off. Agents can still read meetings through the terminal command. Turn off the skill above to remove the command.",
   "settings.ai_tools.mcp_off_with_skill": "MCP is off. Agents can still read your meetings through the skill. To cut that access too, turn the skill off above.",
@@ -6304,6 +6306,7 @@
   "settings.ai_tools.skill_conflict_agent": "{agent} already has another skill named broscribe. BroScribe leaves it alone, so its own skill wasn't installed there.",
   "settings.ai_tools.skill_conflict_shared": "The shared folder already has another skill named broscribe. BroScribe leaves it alone.",
   "settings.ai_tools.skill_heading": "BroScribe skill",
+  "settings.ai_tools.skill_install_pending": "The skill isn't installed. BroScribe will try again when it opens. Turn the switch off to prevent installation.",
   "settings.ai_tools.skill_installing": "Installing in the agents…",
   "settings.ai_tools.skill_item_failed": "Couldn't change {item}.",
   "settings.ai_tools.skill_needs_update": "Installed, with updates available. Open Details to update.",
@@ -6313,7 +6316,7 @@
     "one": "Ready in {n} agent: {agents}. It stays up to date by itself.",
     "other": "Ready in {n} agents: {agents}. It stays up to date by itself."
   },
-  "settings.ai_tools.skill_ready_no_agents": "Ready in the shared folder. No AI tools found on this computer yet.",
+  "settings.ai_tools.skill_ready_no_agents": "Installed. No AI tools are ready to use the skill yet.",
   "settings.ai_tools.skill_removal_incomplete": "Some items are still installed. Turn the switch off again to retry removal.",
   "settings.ai_tools.skill_removing": "Removing from the agents…",
   "settings.ai_tools.skill_subtitle": "AI tools on this computer use the skill to search and read your meetings. It costs few tokens: the AI tool loads the skill only when it needs it.",

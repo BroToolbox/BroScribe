@@ -32,6 +32,7 @@ use broscribe_models::llm::detect::agent_child_path;
 use broscribe_models::llm::process::{RunSpec, Sandbox, child_env, run};
 use broscribe_platform::about::LocationNote;
 use broscribe_platform::links::{FILE_LINKS, set_unix_mode, symlink_file};
+pub(super) use broscribe_platform::shell::{cli_arg_quote, shell_quote};
 use broscribe_platform::{DirEntryKind, DirLink};
 use serde_json::{Value, json};
 
@@ -351,44 +352,6 @@ impl Layout {
             Self::Link => "link",
             Self::Copy => "copy",
         }
-    }
-}
-
-/// `'…'`-quotes `s` for a POSIX shell when needed.
-pub(super) fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@,".contains(c))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
-}
-
-/// Quotes a printed CLI argument for PowerShell (`powershell = true`) or POSIX.
-pub(super) fn cli_arg_quote(s: &str, powershell: bool) -> String {
-    if powershell {
-        if !s.is_empty()
-            && !s.starts_with('-')
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || r"/\._-+:".contains(c))
-        {
-            s.to_owned()
-        } else {
-            let mut quoted = String::with_capacity(s.len() + 2);
-            quoted.push('\'');
-            for ch in s.chars() {
-                quoted.push(ch);
-                if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
-                    quoted.push(ch);
-                }
-            }
-            quoted.push('\'');
-            quoted
-        }
-    } else {
-        shell_quote(s)
     }
 }
 
