@@ -1892,7 +1892,39 @@ fn double_check_picker_relabels_the_target_without_losing_the_query(cx: &mut Tes
         &format!("identity-check-toggle/{}", s.ana),
         Role::Button,
     );
+    window
+        .update(&mut visual, |view, _, cx| {
+            let state = view.state.clone();
+            view.playback.toggle(
+                SharedString::from("identity-check/m-000101/S1/reference"),
+                crate::views::people::Clip {
+                    source: broscribe_core::ops::ClipSource::Meeting {
+                        meeting_id: MeetingId::parse("m-000101").unwrap(),
+                        sha256: None,
+                    },
+                    start_s: 0.0,
+                    end_s: 2.0,
+                },
+                &state,
+                cx,
+                |this| &mut this.playback,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |view, _| view.playback.active().is_some())
+            .unwrap()
+    );
     click(&mut visual, "identity-check/m-000101/S1/name", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |view, _| view.playback.active().is_none())
+            .unwrap(),
+        "opening the name picker must stop the previous comparison"
+    );
     let picker = window
         .read_with(&visual, |view, _| {
             view.check_naming.as_ref().unwrap().picker.clone()

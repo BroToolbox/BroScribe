@@ -1016,13 +1016,22 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
         .collect();
     let mut loaded_meetings: HashMap<MeetingId, Option<broscribe_core::schema::Meeting>> =
         HashMap::new();
+    // Most samples carry their own clip. Scan the meeting tree only if
+    // this profile needs a canonical read, then reuse it for every sample.
+    let lookup = std::cell::OnceCell::new();
+    let load = |id: &MeetingId| {
+        lookup
+            .get_or_init(|| lib.meeting_lookup_tolerant().ok())
+            .as_ref()
+            .and_then(|lookup| lookup.load(id).ok())
+    };
     let mut samples = Vec::with_capacity(prints.embeddings.len());
     for vp in &prints.embeddings {
         let (meeting_title, meeting_date) = match &vp.source.meeting_id {
             Some(mid) => {
-                if !titles.contains_key(mid) {
+                if !titles.contains_key(mid) && !loaded_meetings.contains_key(mid) {
                     // A sample from a meeting the person is no longer named in.
-                    let loaded = lib.load_meeting(mid).ok();
+                    let loaded = load(mid);
                     if let Some(m) = &loaded {
                         titles.insert(mid.clone(), (m.title.clone(), m.started_at));
                     }
@@ -1051,7 +1060,7 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
             } else {
                 let meeting = loaded_meetings
                     .entry(mid.clone())
-                    .or_insert_with(|| lib.load_meeting(mid).ok());
+                    .or_insert_with(|| load(mid));
                 match meeting {
                     Some(meeting) => {
                         !ops::is_live_auto_sample_in_meeting(meeting, id, vp).unwrap_or(true)
@@ -1079,7 +1088,7 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
                 Some(mid) if ops::sample_reads_meeting(&vp.source) => {
                     let meeting = loaded_meetings
                         .entry(mid.clone())
-                        .or_insert_with(|| lib.load_meeting(mid).ok());
+                        .or_insert_with(|| load(mid));
                     ops::clip_of_sample_in_meeting(meeting.as_ref(), id, &vp.source)
                 }
                 _ => clip_of(id, &vp.source),
@@ -1976,6 +1985,7 @@ pub struct PeopleView {
     list_action_on_load: Option<ListAction>,
     detail_error: Option<Error>,
     detail_generation: u64,
+    detail_reader: Option<Arc<std::sync::atomic::AtomicBool>>,
     editor: Option<Editor>,
     add_focus: FocusHandle,
     editor_generation: u64,
@@ -2382,6 +2392,7 @@ impl PeopleView {
             list_action_on_load: None,
             detail_error: None,
             detail_generation: 0,
+            detail_reader: None,
             editor: None,
             add_focus: cx.focus_handle(),
             editor_generation: 0,
@@ -2524,6 +2535,9 @@ impl PeopleView {
         self.detail_error = None;
         self.detail_loading = false;
         self.detail_generation += 1;
+        if let Some(cancel) = &self.detail_reader {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
@@ -3065,6 +3079,15 @@ impl PeopleView {
         let generation = self.detail_generation;
         self.detail_error = None;
         self.detail_loading = true;
+        // Keep one reader. A burst of selections schedules only the latest
+        // profile after the in-flight read finishes.
+        if let Some(cancel) = &self.detail_reader {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.detail_reader = Some(cancel.clone());
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let config = app.config().clone();
@@ -3078,6 +3101,9 @@ impl PeopleView {
                     },
                     result => result?,
                 };
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(detail);
+                }
                 let checks =
                     ops::identity_checks_for_person_indexed(&lib, &detail.person.id, &config);
                 if let Ok(ref checks) = checks {
@@ -3096,7 +3122,12 @@ impl PeopleView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |view, cx| {
-                view.finish_detail(&id, generation, result, cx)
+                view.detail_reader = None;
+                if view.detail_loading && view.detail_generation != generation {
+                    view.load_detail(cx);
+                } else {
+                    view.finish_detail(&id, generation, result, cx);
+                }
             })
             .ok();
         })

@@ -51,60 +51,11 @@ impl Render for CompactLiveMeters {
                           dbfs: i16,
                           state: kit::MeterState,
                           colour: gpui::Hsla| {
-            let label = match track {
-                kit::Track::Me => i18n::t(Key::PeopleListMe, cx),
-                kit::Track::Others => i18n::t(Key::MeterOthers, cx),
-            };
-            let dbfs = if state == kit::MeterState::Recording {
-                f32::from(dbfs).clamp(-60., 0.)
-            } else {
-                -60.
-            };
-            let (_, has_sound) = kit::meter_readout(dbfs);
-            let activity = i18n::t(
-                match state {
-                    kit::MeterState::Recording => Key::MeterRecording,
-                    kit::MeterState::Paused => Key::MeterPaused,
-                    kit::MeterState::Retrying => Key::MeterRetrying,
-                    kit::MeterState::NoAccess => Key::MeterNoAccess,
-                    kit::MeterState::Unknown => Key::MeterUnknown,
-                    kit::MeterState::Disconnected => Key::MeterDisconnected,
-                },
-                cx,
-            );
-            let words = if state == kit::MeterState::Recording {
-                let sound = i18n::t(
-                    if has_sound {
-                        Key::MeterSound
-                    } else {
-                        Key::MeterSilent
-                    },
-                    cx,
-                );
-                i18n::fmt(
-                    Key::MeterLevel,
-                    &[("track", label), ("state", activity), ("sound", sound)],
-                    cx,
-                )
-            } else {
-                i18n::fmt(
-                    Key::MeterStatus,
-                    &[("track", label), ("state", activity)],
-                    cx,
-                )
-            };
-            let fraction = if state == kit::MeterState::Recording {
-                kit::meter_fraction(dbfs)
-            } else {
-                0.0
-            };
-            let bars = div()
-                .id(id)
-                .role(Role::Meter)
-                .aria_label(SharedString::from(words))
-                .aria_numeric_value(f64::from(dbfs))
-                .aria_min_numeric_value(-60.)
-                .aria_max_numeric_value(0.)
+            let meter = kit::track_meter_base(id, track, f32::from(dbfs), state, cx);
+            let fraction = kit::meter_fraction(meter.dbfs);
+            let label = meter.label;
+            let bars = meter
+                .element
                 .flex()
                 .items_center()
                 .gap(gpui::rems(0.1875))

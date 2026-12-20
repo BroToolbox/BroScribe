@@ -530,6 +530,9 @@ impl DictationController {
             notices.push(Notice::ShortcutsUnavailable);
         }
         for issue in &self.hotkey_issues {
+            if issue.permission_missing {
+                continue;
+            }
             notices.push(Notice::ShortcutTaken(match issue.kind {
                 HotkeyKind::Hold => shortcuts::Shortcut::Hold,
                 HotkeyKind::Toggle => shortcuts::Shortcut::Toggle,
@@ -1008,6 +1011,7 @@ impl DictationController {
         };
         let output = self.platform.output.clone();
         let text = entry.text;
+        let store = self.store();
         #[cfg(test)]
         let hold = self.delivery_hold.take();
         let delivery = cx.background_spawn(async move {
@@ -1015,7 +1019,20 @@ impl DictationController {
             if let Some(hold) = hold {
                 let _ = hold.await;
             }
-            output.deliver(&text, &options)
+            let outcome = output.deliver(&text, &options);
+            let record = match &outcome {
+                Ok(DeliveryOutcome::Pasted) => Some(DictationDeliveryRecord::Pasted),
+                Ok(DeliveryOutcome::Copied(_)) => {
+                    Some(DictationDeliveryRecord::Copied { reason: None })
+                }
+                _ => None,
+            };
+            if let Some(record) = record
+                && let Err(error) = store.record_delivery(&entry.id, record)
+            {
+                tracing::warn!(code = error.code(), "recording dictation delivery");
+            }
+            outcome
         });
         cx.spawn(async move |this, cx| {
             let outcome = delivery.await;

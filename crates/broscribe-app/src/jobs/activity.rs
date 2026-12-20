@@ -514,6 +514,16 @@ impl ActivityFeed {
         &self.queue_snapshot_state
     }
 
+    pub(crate) fn queue_is_idle(&self) -> bool {
+        matches!(&self.queue_snapshot_state, QueueSnapshotState::Loaded {
+            queue_unreadable: false, unreadable_job_ids
+        } if unreadable_job_ids.is_empty())
+            && !self
+                .shown
+                .iter()
+                .any(|item| matches!(item.state, ActivityState::Running | ActivityState::Queued))
+    }
+
     pub fn session_meeting(&self, session_id: &str) -> Option<&MeetingId> {
         self.session_meetings.get(session_id)
     }

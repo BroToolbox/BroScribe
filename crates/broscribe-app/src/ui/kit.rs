@@ -50,8 +50,8 @@ pub(crate) use date_field::{DateField, DateFieldEvent, DateSelection};
 #[cfg(test)]
 pub(crate) use focus_harness::{
     assert_named_choices, assert_owned_region, assert_tab_region, assert_tab_region_after,
-    assert_tab_region_at_both_sizes, assert_tab_stops, assert_text_region, resize, root_window,
-    tab_to, use_text_size, wheel_to_edge,
+    assert_tab_region_at_both_sizes, assert_tab_stops, assert_text_region, focused_node, resize,
+    root_window, tab_to, use_text_size, wheel_to_edge,
 };
 pub(crate) use focus_ring::{control_focus_ring, focus_ring};
 pub(crate) use focus_scroll::{
@@ -2698,28 +2698,36 @@ pub(crate) fn recording_meter(
     track_meter(id, track, dbfs, state, true, cx)
 }
 
-fn track_meter(
+/// A shared accessible meter for both sizes of recording controls.
+/// The visual bars and text can differ, but both must report the same level.
+pub(crate) struct TrackMeter {
+    pub element: Stateful<Div>,
+    pub label: &'static str,
+    pub dbfs: f32,
+    pub status: &'static str,
+}
+
+pub(crate) fn track_meter_base(
     id: impl Into<ElementId>,
     track: Track,
     dbfs: f32,
     state: MeterState,
-    show_level: bool,
     cx: &App,
-) -> Stateful<Div> {
+) -> TrackMeter {
     use crate::i18n::{self, Key};
-    let colours = brand(cx);
-    let (label, lit_colour) = match track {
-        Track::Me => (i18n::t(Key::PeopleListMe, cx), colours.meter_me),
-        Track::Others => (i18n::t(Key::MeterOthers, cx), colours.meter_others),
-    };
+    let label = i18n::t(
+        match track {
+            Track::Me => Key::PeopleListMe,
+            Track::Others => Key::MeterOthers,
+        },
+        cx,
+    );
     let dbfs = if state == MeterState::Recording && dbfs.is_finite() {
         dbfs.clamp(-60., 0.)
     } else {
         -60.
     };
-    let segments = if show_level { 24 } else { METER_SEGMENTS };
     let (_, has_sound) = meter_readout(dbfs);
-    let lit = (meter_fraction(dbfs) * segments as f32).round() as usize;
     let activity = i18n::t(
         match state {
             MeterState::Recording => Key::MeterRecording,
@@ -2752,13 +2760,49 @@ fn track_meter(
             cx,
         )
     };
-    div()
+    let element = div()
         .id(id)
         .role(Role::Meter)
         .aria_label(SharedString::from(words))
         .aria_numeric_value(f64::from(dbfs))
         .aria_min_numeric_value(-60.)
-        .aria_max_numeric_value(0.)
+        .aria_max_numeric_value(0.);
+    let status = if state == MeterState::Recording && !has_sound {
+        sound
+    } else {
+        activity
+    };
+    TrackMeter {
+        element,
+        label,
+        dbfs,
+        status,
+    }
+}
+
+fn track_meter(
+    id: impl Into<ElementId>,
+    track: Track,
+    dbfs: f32,
+    state: MeterState,
+    show_level: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    use crate::i18n::{self, Key};
+    let colours = brand(cx);
+    let TrackMeter {
+        element,
+        label,
+        dbfs,
+        status,
+    } = track_meter_base(id, track, dbfs, state, cx);
+    let lit_colour = match track {
+        Track::Me => colours.meter_me,
+        Track::Others => colours.meter_others,
+    };
+    let segments = if show_level { 24 } else { METER_SEGMENTS };
+    let lit = (meter_fraction(dbfs) * segments as f32).round() as usize;
+    element
         .when(state == MeterState::Disconnected, |el| el.opacity(0.5))
         .flex()
         .items_center()
@@ -2812,11 +2856,7 @@ fn track_meter(
             super::type_scale::tabular(div())
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground)
-                .child(if state == MeterState::Recording && !has_sound {
-                    sound
-                } else {
-                    activity
-                }),
+                .child(status),
         )
 }
 

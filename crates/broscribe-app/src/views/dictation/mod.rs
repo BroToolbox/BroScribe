@@ -13,8 +13,8 @@ use gpui::component::{ActiveTheme as _, IconName, IconNamed as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, Styled as _, Subscription, Window,
-    div, px, rems,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, px, rems,
 };
 
 use crate::dictation::shortcuts::{self, Shortcut};
@@ -358,8 +358,9 @@ impl DictationView {
             )
             .child(
                 kit::stack()
-                    .flex_1()
-                    .min_w(rems(14.))
+                    .flex_grow(1.)
+                    .flex_basis(rems(14.))
+                    .min_w_0()
                     .gap(kit::SPACE_1)
                     .child(
                         heading("dictation-status-heading", i18n::t_in(locale, heading_key))
@@ -423,7 +424,13 @@ impl DictationView {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::SPACE_2)
-                    .child(div().flex_1().min_w(rems(14.)).child(line))
+                    .child(
+                        div()
+                            .flex_grow(1.)
+                            .flex_basis(rems(14.))
+                            .min_w_0()
+                            .child(line),
+                    )
                     .children(open)
                     .into_any_element(),
             );
@@ -439,7 +446,7 @@ impl DictationView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let locale = i18n::locale(cx);
-        let muted = cx.theme().muted_foreground;
+        let muted = kit::row_metadata_colour(fresh, cx);
         let copied = self
             .copied
             .as_ref()
@@ -460,19 +467,19 @@ impl DictationView {
             .flex_none()
             .gap_0()
             .child(
-                div()
+                text_line(("dictation-recent-time", index), Role::Label, time)
                     .text_role(TextRole::Mono)
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(muted)
-                    .child(time),
+                    .text_color(muted),
             )
-            .child(
-                div()
-                    .text_role(TextRole::Caption)
-                    .text_color(muted)
-                    .truncate()
-                    .child(app),
-            )
+            .when(!app.is_empty(), |meta| {
+                meta.child(
+                    text_line(("dictation-recent-app", index), Role::Label, app)
+                        .text_role(TextRole::Caption)
+                        .text_color(muted)
+                        .truncate(),
+                )
+            })
             .when_some(entry.target_language.as_deref(), |el, target| {
                 el.child(
                     div()
@@ -523,21 +530,23 @@ impl DictationView {
                 .flex_wrap()
                 .items_baseline()
                 .gap(kit::SPACE_2)
-                .child(
-                    div()
-                        .flex_none()
-                        .text_role(TextRole::Mono)
-                        .text_color(muted)
-                        .child(source),
-                )
+                .when(!source.is_empty(), |row| {
+                    row.child(
+                        text_line(("dictation-recent-source", index), Role::Label, source)
+                            .flex_none()
+                            .text_role(TextRole::Mono)
+                            .text_color(muted),
+                    )
+                })
                 .child(
                     text_line(
                         ("dictation-recent-original", index),
                         Role::Label,
                         original.clone(),
                     )
-                    .flex_1()
-                    .min_w(rems(10.))
+                    .flex_grow(1.)
+                    .flex_basis(rems(10.))
+                    .min_w_0()
                     .whitespace_normal()
                     .text_role(TextRole::Caption)
                     .text_color(muted),
@@ -623,7 +632,9 @@ impl DictationView {
         });
         div()
             .id(("dictation-recent", index))
+            .role(Role::ListItem)
             .flex()
+            .flex_wrap()
             .items_start()
             .gap(kit::SPACE_3)
             .py(kit::SPACE_2)
@@ -634,7 +645,8 @@ impl DictationView {
             .child(meta)
             .child(
                 kit::stack()
-                    .flex_1()
+                    .flex_grow(1.)
+                    .flex_basis(rems(12.))
                     .min_w_0()
                     .gap_0()
                     .child(
@@ -762,7 +774,13 @@ impl DictationView {
                 self.recent_row(index, entry, fresh, cx)
             })
             .collect();
-        section.children(rows)
+        section.child(
+            kit::stack()
+                .id("dictation-recent-list")
+                .role(Role::List)
+                .gap_0()
+                .children(rows),
+        )
     }
 }
 

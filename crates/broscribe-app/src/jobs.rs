@@ -1556,8 +1556,8 @@ pub fn refusal_text_in(locale: Locale, message: &str) -> String {
 }
 
 /// A refusal's own words as the {Cause} (an `invalid_input`, a service
-/// error, any code without a fixed sentence): a sentence without "invalid
-/// input: " and without an absolute path, which would name the user's data
+/// error, any code without a fixed sentence): a sentence without the CLI's
+/// input or consent prefix or an absolute path, which would name the user's data
 /// or library folder (design §4.2 Plain failures). The advice stays, the
 /// values go:
 /// - `config.toml` that can't be read (its message starts with the file's
@@ -1569,11 +1569,7 @@ pub fn refusal_text_in(locale: Locale, message: &str) -> String {
 ///   Limit: a path with a space in the middle of a message keeps the words
 ///   after its first space.
 pub fn refusal_text(message: &str) -> String {
-    let message = message.trim_start();
-    let message = message
-        .strip_prefix("invalid input: ")
-        .unwrap_or(message)
-        .trim();
+    let message = refusal_body(message);
     match leading_path(message) {
         Some((file, _)) if file == broscribe_core::config::CONFIG_FILE => {
             SETTINGS_FILE_UNREADABLE.to_owned()
@@ -3126,7 +3122,7 @@ mod tests {
             ),
             (
                 "consent_required",
-                "Is the provider enabled?",
+                "consent required: Is the provider enabled?",
                 "Is the provider enabled?",
             ),
             // Nothing known: the cause is left out, never "Unknown error".

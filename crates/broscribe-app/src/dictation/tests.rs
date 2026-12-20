@@ -169,6 +169,14 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
     assert!(deliveries[0].options.keep_clipboard);
     assert!(deliveries[0].options.expected_target == Some(crate::test_support::fake_target()));
     assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Pasted)));
+    assert_eq!(
+        DictationStore::new(&data_dir)
+            .get(&saved.id)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        DictationDeliveryRecord::Pasted
+    );
     fakes.controller.read_with(cx, |ctl, _| {
         assert_eq!(ctl.fresh(), Some(&saved.id));
         assert_eq!(ctl.recents().unwrap().len(), 1);
@@ -931,4 +939,23 @@ fn dont_translate_during_arming_overrides_a_configured_default(cx: &mut TestAppC
     cx.run_until_parked();
     started(&fakes, cx);
     assert_eq!(commands(&fakes), [LinkCommand::Translate(None)]);
+}
+
+#[gpui::test]
+fn missing_input_monitoring_does_not_report_a_shortcut_conflict(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_state, fakes) = setup(cx, dir.path(), quiet);
+    fakes.controller.update(cx, |ctl, cx| {
+        ctl.capabilities.requires_input_monitoring = true;
+        ctl.permissions.input_monitoring = PermissionState::Denied;
+        ctl.hotkey_issues = vec![HotkeyRegistrationIssue {
+            kind: HotkeyKind::Hold,
+            already_in_use: false,
+            permission_missing: true,
+            message: String::new(),
+        }];
+        let notices = ctl.notices(cx);
+        assert!(notices.contains(&Notice::InputMonitoring));
+        assert!(!notices.contains(&Notice::ShortcutTaken(shortcuts::Shortcut::Hold)));
+    });
 }

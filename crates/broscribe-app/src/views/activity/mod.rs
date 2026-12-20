@@ -38,6 +38,7 @@ pub(crate) use render::{
 };
 
 pub struct Surface {
+    reconcile: Option<Task<()>>,
     controller: Entity<ActivityController>,
     page: Entity<ActivityPage>,
     announcements: Entity<ActivityAnnouncements>,
@@ -115,13 +116,101 @@ impl Surface {
         let page = cx.new(|cx| ActivityPage::new(&controller, cx));
         let announcements = cx.new(|cx| ActivityAnnouncements::new(&controller, cx));
         Self {
+            reconcile: None,
             controller,
             page,
             announcements,
         }
     }
 
-    pub fn sync(&mut self, route: &Route, _window: &mut Window, cx: &mut Context<MainWindow>) {
+    pub(crate) fn suspend(&mut self) {
+        self.reconcile = None;
+    }
+
+    pub fn sync(&mut self, route: &Route, window: &mut Window, cx: &mut Context<MainWindow>) {
+        // A native watcher can start successfully but deliver no changes. Only
+        // reconcile while a queue-backed surface is in front. ActivityFeed
+        // coalesces overlapping reads and publishes only changed snapshots.
+        if !matches!(
+            route,
+            Route::Activity | Route::Today | Route::Meetings | Route::LibraryPerson { .. }
+        ) {
+            self.reconcile = None;
+        } else if self.reconcile.is_none() || self.controller.read(cx).route != *route {
+            let state = self.controller.read(cx).state.clone();
+            self.reconcile = Some(cx.spawn_in(window, async move |main, cx| {
+                // Keep checking the index every 15s. With no active work, back
+                // off only the full queue scan, up to 2 minutes. Watcher events,
+                // lease deadlines and row expiry run independently.
+                let mut queue_stamp = None;
+                let mut interval = 1u8;
+                let mut remaining = 0;
+                loop {
+                    let Ok(active_root) = main.update_in(cx, |_, window, cx| {
+                        if !window.is_window_active() {
+                            interval = 1;
+                            remaining = 0;
+                            return None;
+                        }
+                        Some(state.read(cx).library().root().to_path_buf())
+                    }) else {
+                        break;
+                    };
+                    if let Some(root) = active_root {
+                        let path = root.clone();
+                        let (revision, stamp) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                // New jobs create a directory, so a missed enqueue
+                                // still wakes the next 15-second check.
+                                let stamp = std::fs::symlink_metadata(
+                                    path.join(broscribe_core::paths::QUEUE_DIR),
+                                )
+                                .and_then(|meta| meta.modified())
+                                .ok();
+                                let revision = broscribe_core::index::Index::open_unmigrated(&path)
+                                    .and_then(|index| index.read_revision())
+                                    .ok();
+                                (revision, stamp)
+                            })
+                            .await;
+                        if main
+                            .update_in(cx, |_, window, cx| {
+                                if !window.is_window_active()
+                                    || state.read(cx).library().root() != root
+                                {
+                                    return;
+                                }
+                                state.update(cx, |app, cx| {
+                                    if stamp != queue_stamp
+                                        || !app.activity().read(cx).queue_is_idle()
+                                    {
+                                        queue_stamp = stamp;
+                                        interval = 1;
+                                        remaining = 0;
+                                    }
+                                    let refreshed = app.reconcile_index(root, revision, cx);
+                                    if remaining == 0 {
+                                        if !refreshed {
+                                            app.refresh_activity(cx);
+                                        }
+                                        remaining = interval;
+                                        interval = (interval * 2).min(8);
+                                    }
+                                    remaining -= 1;
+                                });
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(15))
+                        .await;
+                }
+            }));
+        }
         self.controller.update(cx, |controller, cx| {
             if &controller.route != route {
                 if matches!(controller.route, Route::Activity) && !matches!(route, Route::Activity)

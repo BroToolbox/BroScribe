@@ -974,6 +974,15 @@ fn active_mark(paused: bool, cx: &App) -> gpui::AnyElement {
     }
 }
 
+fn elapsed_label(elapsed: &str) -> Div {
+    tabular(
+        div()
+            .flex_none()
+            .whitespace_nowrap()
+            .child(format!("· {elapsed}")),
+    )
+}
+
 /// D1 sidebar Record slot (wide & rail), observing `RecordControl` and
 /// `CaptureClock` so 1 Hz elapsed ticks repaint only this leaf.
 pub struct SidebarRecordSlot {
@@ -1052,7 +1061,6 @@ impl Render for SidebarRecordSlot {
                     .accessibility_label(a11y_label)
                     .child(active_mark(paused, cx)),
             );
-            let elapsed_text = format!("· {elapsed}");
             let button = match style {
                 SidebarSlotStyle::Rail => button.justify_center().tooltip(i18n::fmt_in(
                     locale,
@@ -1067,12 +1075,12 @@ impl Render for SidebarRecordSlot {
                         .items_center()
                         .gap(kit::SPACE_1)
                         .child(status_label)
-                        .child(div().flex_none().whitespace_nowrap().child(elapsed_text)),
+                        .child(elapsed_label(&elapsed)),
                 ),
                 SidebarSlotStyle::CompactToolbar => button
                     .justify_start()
                     .child(status_label)
-                    .child(div().flex_none().whitespace_nowrap().child(elapsed_text)),
+                    .child(elapsed_label(&elapsed)),
             };
             div()
                 .id(SharedString::from(format!(
@@ -1562,6 +1570,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::daemon::{EventStream, Transport};
+
+    #[test]
+    fn elapsed_time_uses_fixed_width_digits() {
+        crate::ui::type_scale::tests::assert_tabular(&mut elapsed_label("11:18"));
+    }
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<Call>>);

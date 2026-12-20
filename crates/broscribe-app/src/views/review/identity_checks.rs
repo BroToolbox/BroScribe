@@ -125,6 +125,7 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
+        self.playback.stop(&self.state, cx);
         self.cancel_naming(window, cx);
         self.row_popup = None;
         self.naming_generation += 1;

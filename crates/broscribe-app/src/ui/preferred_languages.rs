@@ -173,7 +173,11 @@ impl<'a> PreferredLanguagesEditor<'a> {
             let tag = tag.to_owned();
             kit::button(
                 format!("{}-retry", self.id_prefix),
-                format!("{} · {tag}", i18n::t_in(locale, Key::CommonTryAgain)),
+                format!(
+                    "{} · {}",
+                    i18n::t_in(locale, Key::CommonTryAgain),
+                    language_display_name_in(locale, &tag)
+                ),
                 !at_limit,
                 cx,
                 move |view, window, cx| {
