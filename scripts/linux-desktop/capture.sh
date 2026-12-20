@@ -152,7 +152,7 @@ click() {
   park_pointer
 }
 
-wait_meeting() {
+wait_meeting_summary() {
   a11y find "$featured_title" --role heading --timeout 20 > /dev/null || {
     a11y dump > "$diag/missing-meeting.atspi.json" || :
     fail "the meeting heading did not appear"
@@ -161,7 +161,6 @@ wait_meeting() {
   a11y find "Recording · Kept by your library’s retention policy" --timeout 20 > /dev/null
   a11y find "Ana Lindqvist and the team locked the run of show" --contains --timeout 20 > /dev/null
   a11y find Decisions --role button --timeout 20 > /dev/null
-  a11y find "Morning, everyone. Let's lock the run of show" --contains --timeout 20 > /dev/null
 }
 
 # Nothing on screen but the app's own windows (no panel, desktop or toast).
@@ -299,13 +298,15 @@ wait_luminance "$main_window" '> 0.7'
 capture library.png "$main_window"
 
 click "$main_window" "Open $featured_title." button
-wait_meeting
+wait_meeting_summary
 absent_indicators
 capture meeting.png "$main_window"
 
 set_scheme dark 1
 wait_luminance "$main_window" '< 0.3'
-wait_meeting
+# Summary and Transcript share a pane. Check the first utterance on its own tab.
+click "$main_window" Transcript "page tab"
+a11y find "Morning, everyone. Let's lock the run of show" --contains --timeout 20 > /dev/null
 absent_indicators
 capture meeting-dark.png "$main_window"
 set_scheme light 2
@@ -414,7 +415,7 @@ a11y find "Telescope loan agreement, Paused" --role "list item" --timeout 20 > /
   fail "the paused recording did not appear in Meetings"
 }
 click "$main_window" "$featured_title" "list item"
-wait_meeting
+wait_meeting_summary
 # Then place the controls at the main window's right edge, as they sit
 # beside a meeting, and bring them to the front.
 panel_want_x=$((main_x + width - panel_w - 30))
