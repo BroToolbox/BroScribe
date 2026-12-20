@@ -107,35 +107,37 @@ fn list_providers_command() -> Vec<OsString> {
     args(["providers", "list"])
 }
 
-fn prefer_provider_command(id: &str) -> Vec<OsString> {
-    args(["providers", "prefer", id])
+/// Provider IDs may start with a hyphen, including the literal ID `--`.
+/// Keep every option in front of the positional terminator in that case.
+fn provider_command(verb: &str, id: &str, options: &[&str]) -> Vec<OsString> {
+    let mut command = args(["providers", verb]);
+    if id.starts_with('-') {
+        command.extend(options.iter().copied().map(OsString::from));
+        command.extend(["--".into(), id.into()]);
+    } else {
+        command.push(id.into());
+        command.extend(options.iter().copied().map(OsString::from));
+    }
+    command
 }
 
-fn provider_models_command(id: &str) -> Vec<OsString> {
-    args(["providers", "models", id])
+fn prefer_provider_command(id: &str) -> Vec<OsString> {
+    provider_command("prefer", id, &[])
+}
+
+pub(crate) fn provider_models_command(id: &str) -> Vec<OsString> {
+    provider_command("models", id, &[])
 }
 
 fn set_provider_model_command(id: &str, model: Option<&str>) -> Vec<OsString> {
     match model {
-        Some(model) => args(["providers", "set-model", id, "--model", model]),
-        None => args(["providers", "set-model", id, "--default"]),
+        Some(model) => provider_command("set-model", id, &["--model", model]),
+        None => provider_command("set-model", id, &["--default"]),
     }
 }
 
 fn configure_provider_command(id: &str, address: &str, model: &str) -> Vec<OsString> {
-    args([
-        "providers",
-        "configure",
-        id,
-        "--base-url",
-        address,
-        "--model",
-        model,
-    ])
-}
-
-fn expect_origin_flags(origin: &str) -> Vec<OsString> {
-    args(["--expect-origin", origin])
+    provider_command("configure", id, &["--base-url", address, "--model", model])
 }
 
 fn strip_inference_returned<'a>(cause: &'a str, id: &str) -> Option<&'a str> {
@@ -1760,10 +1762,7 @@ impl ProvidersView {
             if let Some(key) = key
                 && result.is_ok()
             {
-                let mut set_key_args = provider_args(VERB_SET_KEY, &id);
-                if let Some(origin) = expected_origin.as_deref() {
-                    set_key_args.extend(expect_origin_flags(origin));
-                }
+                let set_key_args = provider_args(VERB_SET_KEY, &id, expected_origin.as_deref());
                 result = cli
                     .run_with_stdin(
                         set_key_args,
@@ -1901,10 +1900,8 @@ impl ProvidersView {
             cx.notify();
             return;
         }
-        let mut command = provider_args(VERB_ENABLE, &id);
-        if let Some(origin) = self.consent_origin.take() {
-            command.extend(expect_origin_flags(&origin));
-        } else if self.rows.iter().any(|row| row.id == id && row.http) {
+        let origin = self.consent_origin.take();
+        if origin.is_none() && self.rows.iter().any(|row| row.id == id && row.http) {
             self.tell(
                 id,
                 ProviderControl::Consent,
@@ -1915,6 +1912,7 @@ impl ProvidersView {
             cx.notify();
             return;
         }
+        let command = provider_args(VERB_ENABLE, &id, origin.as_deref());
         self.run_command(ProviderOp::Enable, id, None, command, cx);
     }
 
@@ -1939,7 +1937,7 @@ impl ProvidersView {
     /// `set-key`. Refused while a conflicting command of the same provider
     /// runs ([`ProviderOp::may_start`]); other providers stay usable.
     fn run(&mut self, op: ProviderOp, id: String, stdin: Option<Vec<u8>>, cx: &mut Context<Self>) {
-        let command = provider_args(op.verb(), &id);
+        let command = provider_args(op.verb(), &id, None);
         self.run_command(op, id, stdin, command, cx);
     }
 
@@ -2106,10 +2104,7 @@ impl ProvidersView {
                             })
                     });
                 self.key_form = None;
-                let mut command = provider_args(VERB_SET_KEY, &id);
-                if let Some(origin) = origin.as_deref() {
-                    command.extend(expect_origin_flags(origin));
-                }
+                let command = provider_args(VERB_SET_KEY, &id, origin.as_deref());
                 self.run_command(ProviderOp::SetKey, id, Some(stdin), command, cx);
             }
             Err(message) => {
@@ -2283,12 +2278,15 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
 }
 
 /// `providers <verb> <id>`; enabling states the human's acceptance.
-fn provider_args(verb: &str, id: &str) -> Vec<OsString> {
-    let mut a = args(["providers", verb, id]);
+fn provider_args(verb: &str, id: &str, origin: Option<&str>) -> Vec<OsString> {
+    let mut options = Vec::new();
     if verb == VERB_ENABLE {
-        a.push("--accept".into());
+        options.push("--accept");
     }
-    a
+    if let Some(origin) = origin {
+        options.extend(["--expect-origin", origin]);
+    }
+    provider_command(verb, id, &options)
 }
 
 /// Relabel the hint in place, leaving draft text, selection and masking alone.
@@ -4030,12 +4028,24 @@ pub(crate) mod tests {
 
         // Only an accepted enable states acceptance.
         assert_eq!(
-            provider_args("enable", "agent"),
+            provider_args("enable", "agent", None),
             args(["providers", "enable", "agent", "--accept"])
         );
         assert_eq!(
-            provider_args("disable", "agent"),
+            provider_args("disable", "agent", None),
             args(["providers", "disable", "agent"])
+        );
+        assert_eq!(
+            provider_args("enable", "--", Some("https://example.test")),
+            args([
+                "providers",
+                "enable",
+                "--accept",
+                "--expect-origin",
+                "https://example.test",
+                "--",
+                "--"
+            ])
         );
         assert!(set_key_command("remote", "  ").is_err());
         assert_eq!(

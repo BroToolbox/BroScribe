@@ -47,6 +47,7 @@ use Cover::{Owned, Tab, TextOnly};
 #[rustfmt::skip]
 const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("menu.rs", "show_shortcut_dialog", "shortcuts-dialog-body", TextOnly("shortcuts_dialog_scrolls_only_text", "Keyboard shortcut list")),
+    ("views/settings/update.rs", "main_card", "main-update-card", TextOnly("main_card_keyboard_reaches_controls_and_installation_status", "Updates")),
     ("ui.rs", "render", "startup-error", Tab("r13_launch_windows_tab_reveal_their_actions")),
     ("ui.rs", "render", "maintenance", Tab("r13_launch_windows_tab_reveal_their_actions")),
     ("ui.rs", "render", "already-running", Tab("r13_launch_windows_tab_reveal_their_actions")),
@@ -76,11 +77,13 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/library/render.rs", "render", "library-empty-scroll", Tab("r13_meetings_empty_page_and_rows_keep_tab_focus_visible")),
     ("views/library/render.rs", "render", "library-filter-tokens", Tab("r13_meetings_tokens_and_imports_tab_reveal_their_controls")),
     ("views/library/render.rs", "waiting_section", "library-waiting-list", Tab("p3c_meetings_waiting_list_tab_reveals_controls")),
-    ("views/meeting/about.rs", "about_card", "enrichment-content", Tab("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport")),
+    ("views/meeting/follow_up.rs", "render", "follow-up-body", Tab("follow_up_opens_only_on_request_and_excludes_private_notes")),
+    ("views/meeting/render.rs", "render", "notes-scroll", Tab("document_matrix_keeps_each_pane_reachable")),
+    ("views/meeting/about.rs", "section_card", "enrichment-content", Tab("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport")),
     ("views/meeting/mod.rs", "present_export_from", "export-dialog-body", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/mod.rs", "new", "meeting-recording-retention-panel", Tab("recording_keep_menu_and_popover_round_trip_with_undo_and_retention")),
     ("views/meeting/mod.rs", "new", "more-recording-retention-panel", Tab("recording_keep_menu_and_popover_round_trip_with_undo_and_retention")),
-    ("views/meeting/saved_transcript.rs", "line_naming_popover", "line-naming-content", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
+    ("views/meeting/saved_transcript.rs", "line_naming_panel", "line-naming-content", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/saved_transcript.rs", "transcript", "transcript-rows", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/speakers.rs", "toggle_speaker_details", "speaker-details-popover", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/templates.rs", "render", "templates-content", Tab("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport")),

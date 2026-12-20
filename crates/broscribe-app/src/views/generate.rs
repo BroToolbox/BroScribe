@@ -102,7 +102,9 @@ use crate::ui::kit::{self, StatusKind, button, status_line};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{heading, text_line, timer_line};
-use crate::views::providers::{ProviderLocation, ProviderRow, parse_providers};
+use crate::views::providers::{
+    ProviderLocation, ProviderRow, parse_providers, provider_models_command,
+};
 use crate::views::settings::{args, reload_config};
 
 /// How often the elapsed time of a queued or running job is repainted.
@@ -138,16 +140,28 @@ pub fn generate_args(
 ) -> Vec<OsString> {
     let mut out = match target {
         GenerationTarget::Summary => args(["enrich", meeting.as_str()]),
+        GenerationTarget::Template { id, .. } if id.starts_with('-') => {
+            args(["templates", "run", meeting.as_str()])
+        }
         GenerationTarget::Template { id, .. } => {
             args(["templates", "run", meeting.as_str(), id.as_str()])
         }
     };
-    out.extend(args(["--queue", "--provider", provider]));
+    if provider.starts_with('-') {
+        out.extend(args(["--queue", &format!("--provider={provider}")]));
+    } else {
+        out.extend(args(["--queue", "--provider", provider]));
+    }
     if let Some(model) = model {
         out.extend(args(["--model", model]));
     }
     if instructions_stdin {
         out.push("--instructions-stdin".into());
+    }
+    if let GenerationTarget::Template { id, .. } = target
+        && id.starts_with('-')
+    {
+        out.extend(args(["--", id.as_str()]));
     }
     out
 }
@@ -650,6 +664,8 @@ pub(crate) struct GenerationSelection {
 
 #[derive(Clone)]
 struct Submission {
+    template: Option<String>,
+    explicit_template: bool,
     selection: GenerationSelection,
     provider_confirmation: String,
     instructions: Option<String>,
@@ -726,6 +742,11 @@ pub struct GeneratePanel {
     result_selection: Option<(String, Option<String>)>,
     selection_edited: bool,
     summary_credit: Option<SummaryCredit>,
+    // None uses Settings, an empty ID asks for a standard summary.
+    template_override: Option<String>,
+    templates: Vec<(String, TemplateName)>,
+    template_load: Option<gpui::Task<()>>,
+    template_error: bool,
     options_width: gpui::Pixels,
     options: Option<OptionsAnchor>,
     options_dialog: bool,
@@ -840,6 +861,10 @@ impl GeneratePanel {
             result_selection: None,
             selection_edited: false,
             summary_credit: None,
+            template_override: None,
+            templates: Vec::new(),
+            template_load: None,
+            template_error: false,
             options_width: gpui::px(0.),
             options: None,
             options_dialog: false,
@@ -1172,6 +1197,9 @@ impl GeneratePanel {
 
     /// Lists the providers once (and again after their config changed).
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.template_load.is_none() {
+            self.load_summary_templates(cx);
+        }
         if self.providers.is_none() && !self.providers_loading {
             self.load_providers(cx);
         }
@@ -1455,11 +1483,10 @@ impl GeneratePanel {
         self.models.loading = true;
         self.models.error = None;
         cx.notify();
-        let task = self.state.read(cx).run_cli(
-            args(["providers", "models", provider.as_str()]),
-            ChildKind::Command,
-            cx,
-        );
+        let task =
+            self.state
+                .read(cx)
+                .run_cli(provider_models_command(&provider), ChildKind::Command, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1566,18 +1593,29 @@ impl GeneratePanel {
             return;
         };
         let submission = Submission {
+            // Pin the choice shown in the confirmation, including Standard.
+            // A retry must not pick up a later change in Settings or the CLI.
+            explicit_template: self.template_override.is_some(),
+            template: self.template_override.take().or_else(|| {
+                self.state
+                    .read(cx)
+                    .config()
+                    .enrichment
+                    .default_template
+                    .clone()
+            }),
             provider_confirmation,
             selection: GenerationSelection {
                 provider,
                 choice,
                 model,
             },
-            instructions: instructions.clone().or_else(|| {
+            instructions: instructions.or_else(|| {
                 (self.target == GenerationTarget::Summary)
                     .then(|| saved_instructions(self.state.read(cx).config()).to_owned())
             }),
         };
-        self.submit(submission, instructions, window, cx);
+        self.submit(submission, window, cx);
     }
 
     fn retry_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1592,17 +1630,13 @@ impl GeneratePanel {
         {
             return;
         }
-        self.submit(submission.clone(), submission.instructions, window, cx);
+        self.submit(submission, window, cx);
     }
 
-    fn submit(
-        &mut self,
-        submission: Submission,
-        instructions: Option<String>,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn submit(&mut self, submission: Submission, _window: &Window, cx: &mut Context<Self>) {
         self.last_submission = Some(submission.clone());
+        // An empty summary input opts out of any default saved after this click.
+        let instructions = submission.instructions;
         self.consent_refusal = false;
         self.copied = false;
         let GenerationSelection {
@@ -1621,10 +1655,24 @@ impl GeneratePanel {
             model.as_deref(),
             instructions.is_some(),
         );
-        command.extend(args([
-            "--expect-providers",
-            &submission.provider_confirmation,
-        ]));
+        if self.target == GenerationTarget::Summary {
+            match submission.template.as_deref() {
+                None | Some("") => command.push("--no-template".into()),
+                Some(id) if submission.explicit_template => {
+                    command.push(format!("--template={id}").into())
+                }
+                // The worker falls back to Standard for a deleted default.
+                Some(id) => command.push(format!("--retry-template={id}").into()),
+            }
+        }
+        let options_end = command
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(command.len());
+        command.splice(
+            options_end..options_end,
+            args(["--expect-providers", &submission.provider_confirmation]),
+        );
         // The app owns the submission and watches its run after navigation.
         // The CLI reads the durable result baseline atomically with enqueue.
         let watched = WatchedJob {
@@ -1978,7 +2026,7 @@ impl GeneratePanel {
         cx.notify();
     }
 
-    /// The per-run instructions to send on stdin, if any, whether the
+    /// The draft override, if any, whether the
     /// disclosure is open or collapsed: for the summary, the draft when it
     /// differs from the saved default (an emptied field means none for this
     /// run); for a template, non-blank extra instructions. Nothing before
@@ -2168,7 +2216,7 @@ gpui::actions!(generation_options, [SubmitGeneration]);
 
 pub(crate) const OPTIONS_CONTEXT: &str = "BroScribeGenerationOptions";
 
-fn destination(locale: Locale, row: &ProviderRow) -> String {
+fn destination_summary(locale: Locale, row: &ProviderRow) -> String {
     let name = row.origin.as_ref().map_or_else(
         || row.name.clone(),
         |origin| format!("{} ({origin})", row.name),
@@ -2179,7 +2227,11 @@ fn destination(locale: Locale, row: &ProviderRow) -> String {
         ProviderLocation::Cli => Key::GenerateSentCli,
         ProviderLocation::Unknown => Key::GenerateSentUnknown,
     };
-    let destination = i18n::fmt_in(locale, key, &[("provider", &name)]);
+    i18n::fmt_in(locale, key, &[("provider", &name)])
+}
+
+fn destination(locale: Locale, row: &ProviderRow) -> String {
+    let destination = destination_summary(locale, row);
     format!(
         "{destination} {}",
         i18n::t_in(locale, Key::GenerateSentData)
@@ -2401,7 +2453,74 @@ impl GeneratePanel {
                 cx,
             ));
         }
-        form.children(self.render_instructions(idle, cx))
+        form = form.children(self.render_instructions(idle, cx));
+        if self.target == GenerationTarget::Summary {
+            let standard = i18n::t(Key::GenerateStandard, cx);
+            let default = self
+                .state
+                .read(cx)
+                .config()
+                .enrichment
+                .default_template
+                .as_deref();
+            let name = default
+                .map(|id| {
+                    self.templates
+                        .iter()
+                        .find(|(key, _)| key == id)
+                        .map_or(id, |(_, name)| name.text_in(locale))
+                })
+                .unwrap_or(standard);
+            let mut options = vec![
+                OptionItem::new(
+                    "default",
+                    i18n::fmt(Key::GenerateSavedTemplate, &[("name", name)], cx),
+                ),
+                OptionItem::new("template:", standard),
+            ];
+            options.extend(
+                self.templates.iter().map(|(id, name)| {
+                    OptionItem::new(format!("template:{id}"), name.text_in(locale))
+                }),
+            );
+            if let Some(id) = &self.template_override
+                && !id.is_empty()
+                && !self.templates.iter().any(|(key, _)| key == id)
+            {
+                options.push(OptionItem::new(format!("template:{id}"), id.clone()));
+            }
+            let selected = self
+                .template_override
+                .as_ref()
+                .map_or_else(|| "default".to_owned(), |id| format!("template:{id}"));
+            let label = i18n::t(Key::GenerateSummaryTemplate, cx);
+            let picker = Picker::new(
+                "generate-template",
+                label,
+                options,
+                selected,
+                cx,
+                |this, id, _, cx| {
+                    this.template_override = id.strip_prefix("template:").map(str::to_owned);
+                    cx.notify();
+                },
+            )
+            .disabled(!idle);
+            form = form.child(field(
+                "generate-template-label",
+                label,
+                picker.into_any_element(),
+            ));
+            if self.template_error {
+                form = form.child(status_line(
+                    "generate-template-error",
+                    StatusKind::Failed,
+                    i18n::t(Key::TemplatesLoadFailed, cx),
+                    cx,
+                ));
+            }
+        }
+        form
     }
 
     fn destination_line(&self, row: &ProviderRow, cx: &App) -> gpui::Stateful<Div> {
@@ -2428,10 +2547,33 @@ impl GeneratePanel {
         self.open_options(OptionsAnchor::Header, window, cx);
     }
 
+    fn load_summary_templates(&mut self, cx: &mut Context<Self>) {
+        if self.target == GenerationTarget::Summary {
+            let dir = self.state.read(cx).paths().data_dir.clone();
+            let load = cx
+                .background_executor()
+                .spawn(async move { crate::views::template_catalog::list_templates(&dir) });
+            self.template_load = Some(cx.spawn(async move |this, cx| {
+                let result = load.await;
+                this.update(cx, |this, cx| {
+                    this.template_error = result.is_err();
+                    this.templates = result
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|t| (t.id.clone(), TemplateName::from(t)))
+                        .collect();
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+    }
+
     fn open_options(&mut self, anchor: OptionsAnchor, window: &mut Window, cx: &mut Context<Self>) {
         if self.options.is_some() || self.phase.in_flight() {
             return;
         }
+        self.load_summary_templates(cx);
         self.copied = false;
         self.options = Some(anchor);
         if anchor == OptionsAnchor::Header {
@@ -2734,6 +2876,7 @@ impl GeneratePanel {
             .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 if *open {
                     this.ensure_loaded(cx);
+                    this.load_summary_templates(cx);
                     this.options = Some(OptionsAnchor::Header);
                     this.focus_provider = true;
                     this.options_opener = Some(this.header_focus.clone());
@@ -2792,22 +2935,74 @@ impl GeneratePanel {
             .child(actions)
     }
 
+    fn summary_destination(&self, id: &str, row: &ProviderRow, locale: Locale) -> String {
+        let template = if id.is_empty() {
+            i18n::t_in(locale, Key::GenerateStandard)
+        } else {
+            self.templates
+                .iter()
+                .find(|(key, _)| key == id)
+                .map_or(id, |(_, name)| name.text_in(locale))
+        };
+        let destination = destination_summary(locale, row);
+        format!("{template} · {destination}")
+    }
+
+    fn retry_destination(&self, locale: Locale) -> Option<String> {
+        let submission = self.last_submission.as_ref()?;
+        let row = self.row(&submission.selection.provider)?;
+        Some(self.summary_destination(
+            submission.template.as_deref().unwrap_or_default(),
+            row,
+            locale,
+        ))
+    }
+
+    pub(crate) fn summary_run_details(&self, cx: &App) -> Option<gpui::Stateful<Div>> {
+        if self.phase.in_flight() {
+            return None;
+        }
+        let row = self.selected_row()?;
+        let locale = i18n::locale(cx);
+        let default = self
+            .state
+            .read(cx)
+            .config()
+            .enrichment
+            .default_template
+            .as_deref();
+        let id = self
+            .template_override
+            .as_deref()
+            .or(default)
+            .unwrap_or_default();
+        Some(
+            text_line(
+                "summary-run-details",
+                Role::Note,
+                self.summary_destination(id, row, locale),
+            )
+            .text_role(TextRole::Caption)
+            .min_w_0()
+            .whitespace_normal()
+            .tooltip(kit::title_tooltip(
+                i18n::t(Key::GenerateSentData, cx).to_owned(),
+            )),
+        )
+    }
+
     fn render_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.seed_other(window, cx);
         let has_result = self.summary_credit.is_some();
         let no_providers = matches!(&self.providers, Some(Ok(rows)) if rows.is_empty());
         let enabled = !self.phase.in_flight()
             && matches!(&self.providers, Some(Ok(rows)) if !rows.is_empty());
-        let label = if self.phase.in_flight() {
-            i18n::t(Key::FeedbackGenerationRunning, cx)
-        } else if has_result {
-            i18n::t(Key::MeetingAboutRegenerate, cx)
-        } else {
-            i18n::t(Key::FeedbackGenerationOptions, cx)
-        };
+        let label = i18n::t(Key::GenerateSummaryOptions, cx);
         let trigger = kit::disable_action(
             Button::new("regenerate")
-                .label(label)
+                .icon(gpui::component::IconName::ChevronDown)
+                .accessibility_label(label)
+                .tooltip(label)
                 .outline()
                 .small()
                 .track_focus(&self.header_focus),
@@ -2859,7 +3054,35 @@ impl GeneratePanel {
                 )
                 .child(self.settings_button(cx).link());
         } else {
-            header = header.child(self.options_trigger(trigger, enabled, window, cx));
+            let verb = if self.phase.in_flight() {
+                Key::FeedbackGenerationRunning
+            } else if has_result {
+                Key::GenerateRegenerate
+            } else {
+                Key::ShortcutsLabelGenerateSummary
+            };
+            let mut primary = button(
+                "generate-summary",
+                i18n::t(verb, cx),
+                self.can_generate(),
+                cx,
+                |this, window, cx| this.generate(window, cx),
+            )
+            .small();
+            if let Some(reason) = self.disabled_reason(cx) {
+                primary = primary.tooltip(reason);
+            } else if has_result {
+                primary = primary.tooltip(i18n::t(Key::GenerateReplace, cx));
+            }
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .max_w_full()
+                    .child(kit::primary(primary, !self.can_generate(), cx))
+                    .child(self.options_trigger(trigger, enabled, window, cx)),
+            );
         }
         // Let long notices wrap to the card, including those inside a row
         // of actions. A start-aligned stack measures them at natural width.
@@ -2868,6 +3091,15 @@ impl GeneratePanel {
             .min_w_0()
             .w_full()
             .child(header);
+        if !has_result && !self.phase.in_flight() && !matches!(self.phase, Phase::Failed(_)) {
+            panel = panel.child(crate::ui::subheading(
+                "summary-empty",
+                i18n::t(Key::GenerateEmpty, cx),
+            ));
+        }
+        if !has_result {
+            panel = panel.children(self.summary_run_details(cx));
+        }
         if has_result && self.stale {
             panel = panel.child(
                 div()
@@ -2921,38 +3153,13 @@ impl GeneratePanel {
                 Some(self.settings_button(cx)),
                 cx,
             ));
-        } else if let Some(row) = self.selected_row() {
-            let mut primary = button(
-                "generate-summary",
-                i18n::t(Key::ShortcutsLabelGenerateSummary, cx),
-                self.can_generate(),
+        } else if let Some(reason) = self.disabled_reason(cx) {
+            panel = panel.child(status_line(
+                self.live_id("disabled"),
+                StatusKind::Pending,
+                reason,
                 cx,
-                |this, window, cx| this.generate(window, cx),
-            );
-            if let Some(reason) = self.disabled_reason(cx) {
-                primary = primary.tooltip(reason.clone());
-                panel = panel.child(status_line(
-                    self.live_id("disabled"),
-                    StatusKind::Pending,
-                    reason,
-                    cx,
-                ));
-            }
-            panel = panel
-                .child(kit::empty_state(
-                    "summary-empty",
-                    i18n::t(Key::GenerateEmpty, cx),
-                    text_line(
-                        "summary-empty-description",
-                        Role::Label,
-                        i18n::fmt(Key::GenerateReady, &[("provider", &row.name)], cx),
-                    ),
-                    false,
-                    Some(primary),
-                    None,
-                    cx,
-                ))
-                .child(self.destination_line(row, cx));
+            ));
         }
         panel
     }
@@ -3087,6 +3294,9 @@ impl GeneratePanel {
                         let command = match &this.target {
                             GenerationTarget::Summary => {
                                 args(["enrich", "restore", meeting, "--expect", &date])
+                            }
+                            GenerationTarget::Template { id, .. } if id.starts_with('-') => {
+                                args(["templates", "restore", meeting, "--expect", &date, "--", id])
                             }
                             GenerationTarget::Template { id, .. } => {
                                 args(["templates", "restore", meeting, id, "--expect", &date])
@@ -3262,19 +3472,21 @@ impl GeneratePanel {
                             )
                         })
                         .when(error && self.target == GenerationTarget::Summary, |row| {
-                            let retryable = !self.meeting_busy
-                                && self.last_submission.as_ref().is_some_and(|submission| {
-                                    self.row(&submission.selection.provider).is_some()
-                                });
-                            row.when(retryable && !self.consent_refusal, |row| {
+                            let retry = self
+                                .retry_destination(locale)
+                                .filter(|_| !self.meeting_busy && !self.consent_refusal);
+                            row.when_some(retry, |row, destination| {
+                                let label = i18n::t_in(locale, Key::CommonTryAgain);
                                 row.child(
                                     button(
                                         "generation-retry",
-                                        i18n::t_in(locale, Key::CommonTryAgain),
+                                        label,
                                         true,
                                         cx,
                                         |this, window, cx| this.retry_generation(window, cx),
                                     )
+                                    .accessibility_label(format!("{label} · {destination}"))
+                                    .tooltip(destination)
                                     .outline()
                                     .small(),
                                 )
@@ -3560,6 +3772,10 @@ mod tests {
                 "synthetic-agent",
                 "--instructions-stdin"
             ])
+        );
+        assert_eq!(
+            generate_args(&m, &summary, "--", None, false),
+            args(["enrich", "m-0000a1", "--queue", "--provider=--"])
         );
         let template = GenerationTarget::Template {
             id: "synthetic-notes".into(),
@@ -4020,6 +4236,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn summary_template_override_is_scoped_to_the_request(cx: &mut TestAppContext) {
+        for (id, flag) in [
+            ("bant", "--template=bant"),
+            ("-weekly", "--template=-weekly"),
+            ("", "--no-template"),
+        ] {
+            let f = open(cx);
+            let default = if id.is_empty() { "" } else { "Synthetic focus" };
+            f.app.update(cx, |state, cx| {
+                let mut config = state.config().clone();
+                config.enrichment.instructions = (!default.is_empty()).then(|| default.into());
+                state.set_config(config, cx);
+            });
+            f.panel
+                .update(cx, |p, _| p.template_override = Some(id.to_owned()));
+            generate(&f, cx);
+            cx.run_until_parked();
+            let calls = enrich_calls(f.dir.path());
+            assert_eq!(calls.len(), 1);
+            assert!(
+                calls[0].contains(&format!(" --instructions-stdin {flag} --expect-providers "))
+            );
+            assert_eq!(
+                std::fs::read(f.dir.path().join("enrich-stdin")).unwrap(),
+                default.as_bytes()
+            );
+            f.panel.read_with(cx, |p, cx| {
+                assert!(
+                    p.template_override.is_none(),
+                    "a fresh generation uses the saved default"
+                );
+                assert_eq!(
+                    p.last_submission.as_ref().unwrap().template.as_deref(),
+                    Some(id)
+                );
+                assert!(
+                    p.state
+                        .read(cx)
+                        .config()
+                        .enrichment
+                        .default_template
+                        .is_none()
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn generate_queues_the_chosen_model_follows_the_job_and_reloads(cx: &mut TestAppContext) {
         let f = open(cx);
         draw(&f, cx);
@@ -4065,7 +4329,7 @@ mod tests {
         assert_eq!(
             enrich_calls(f.dir.path()),
             [format!(
-                "--library {} --json enrich {} --queue --provider agent-a --model alpha-1 --expect-providers synthetic-agent-grant",
+                "--library {} --json enrich {} --queue --provider agent-a --model alpha-1 --instructions-stdin --no-template --expect-providers synthetic-agent-grant",
                 f.lib.root().display(),
                 f.s.meeting
             )]
@@ -4485,7 +4749,7 @@ mod tests {
         assert_eq!(
             enrich_calls(f.dir.path()),
             [format!(
-                "--library {} --json enrich {} --queue --provider agent-a --expect-providers synthetic-agent-grant",
+                "--library {} --json enrich {} --queue --provider agent-a --instructions-stdin --no-template --expect-providers synthetic-agent-grant",
                 f.lib.root().display(),
                 f.s.meeting
             )]
@@ -4513,7 +4777,7 @@ mod tests {
             .read_with(cx, |p, _| assert!(p.other_error().is_none()));
         assert!(
             enrich_calls(f.dir.path())[1]
-                .ends_with("--queue --provider agent-a --model synthetic-model --expect-providers synthetic-agent-grant")
+                .ends_with("--queue --provider agent-a --model synthetic-model --instructions-stdin --no-template --expect-providers synthetic-agent-grant")
         );
 
         // A meeting whose generation is already queued cannot start another.
@@ -4617,7 +4881,10 @@ mod tests {
         };
         assert_eq!(
             node(&render(cx), "summary-empty"),
-            (Role::Heading, "No summary yet")
+            (
+                Role::Heading,
+                "No summary. The meeting is complete without it."
+            )
         );
         f.panel.update(cx, |p, _| p.providers = None);
         assert_eq!(
@@ -5096,12 +5363,28 @@ mod tests {
                 })
                 .unwrap();
         };
+        let set_default = |id: &str, cx: &mut TestAppContext| {
+            f.app.update(cx, |state, cx| {
+                let mut config = state.config().clone();
+                config.enrichment.default_template = Some(id.to_owned());
+                state.set_config(config, cx);
+            });
+        };
+        set_default("-weekly", cx);
         set("Use synthetic notes.", cx);
         std::fs::write(f.dir.path().join("busy"), "").unwrap();
         generate(&f, cx);
         cx.run_until_parked();
         f.panel
             .read_with(cx, |p, _| assert!(matches!(p.phase(), Phase::Failed(_))));
+        set_default("bant", cx);
+        f.panel.read_with(cx, |p, _| {
+            assert!(
+                p.retry_destination(Locale::EnUs)
+                    .unwrap()
+                    .starts_with("-weekly · ")
+            );
+        });
         set("A different draft.", cx);
         f.panel
             .update(cx, |p, cx| p.choose_model(ModelChoice::Default, cx));
@@ -5111,11 +5394,9 @@ mod tests {
         assert_eq!(log(f.dir.path(), "enrich-stdin"), "Use synthetic notes.");
         let calls = enrich_calls(f.dir.path());
         assert_eq!(calls.len(), 2);
-        assert!(
-            calls
-                .iter()
-                .all(|call| call.contains("--model beta-2") && !call.contains("synthetic notes"))
-        );
+        assert!(calls.iter().all(|call| call.contains("--model beta-2")
+            && call.contains("--retry-template=-weekly")
+            && !call.contains("synthetic notes")));
         let another = f
             .window
             .update(&mut visual, |_, window, cx| {
@@ -5453,11 +5734,15 @@ mod tests {
             assert_eq!(p.phase(), &Phase::Queued(job.clone()));
             assert!(!p.can_generate());
             assert_eq!(p.status(cx).unwrap().0, "Queued · next to run");
-            // The meeting needs speaker review, so Overview shows the panel.
-            assert!(p.ticking());
+            // No saved summary yet. The initial transcript does not repaint a hidden panel.
+            assert!(!p.ticking());
         });
-        // The summary stays visible beside the transcript until its
-        // own disclosure is closed.
+        window
+            .update(cx, |view, _, cx| {
+                view.set_tab(crate::views::meeting::MeetingTab::Overview, cx)
+            })
+            .unwrap();
+        panel.read_with(cx, |p, _| assert!(p.ticking()));
         let toggle_summary = |cx: &mut TestAppContext| {
             let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
             crate::ui::kit::dialog_gate::click(&mut visual, "about-summary", Role::Button);
@@ -5619,7 +5904,7 @@ mod tests {
                 p.instructions_input().read(cx).value().as_ref(),
                 "Synthetic default focus."
             );
-            // Unchanged: the worker reads the saved default itself.
+            // The unedited field uses the saved default at submission.
             assert_eq!(p.instructions_override(cx), None);
         });
         draw(&f, cx);
@@ -5635,7 +5920,7 @@ mod tests {
         cx.run_until_parked();
         let call = enrich_calls(f.dir.path()).pop().unwrap();
         assert!(
-            call.ends_with("--queue --provider agent-a --instructions-stdin --expect-providers synthetic-agent-grant"),
+            call.ends_with("--queue --provider agent-a --instructions-stdin --no-template --expect-providers synthetic-agent-grant"),
             "{call}"
         );
         assert!(

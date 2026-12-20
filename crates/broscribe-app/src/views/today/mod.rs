@@ -30,7 +30,7 @@ use crate::ui::MainWindow;
 use crate::ui::kit::{KitPopover, StatusKind};
 use crate::views::{panel, update::UpdateNotices};
 
-const CALENDAR_LIMIT: usize = 4;
+const CALENDAR_LIMIT: usize = broscribe_integrations::calendar::upcoming::UPCOMING_MAX;
 const CALENDAR_REFRESH: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq, Eq)]
@@ -507,8 +507,11 @@ impl TodayView {
             cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
         ];
         if let Some(daemon) = &daemon {
-            subscriptions.push(cx.observe(daemon, |view: &mut Self, _, cx| {
-                view.sync_activity(cx);
+            let mut updates = daemon.read(cx).activity_updates();
+            subscriptions.push(cx.observe(daemon, move |view: &mut Self, daemon, cx| {
+                if updates.changed(daemon.read(cx)) {
+                    view.sync_activity(cx);
+                }
             }));
             // A state that changes only the reported library doesn't change the panel.
             subscriptions.push(cx.subscribe(daemon, |view: &mut Self, _, event, cx| {

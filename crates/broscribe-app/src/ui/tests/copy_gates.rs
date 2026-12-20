@@ -162,11 +162,11 @@ fn macos_permission_purpose_strings_match_in_app_and_agent() {
     for (key, purpose) in [
         (
             "NSMicrophoneUsageDescription",
-            "BroScribe records your side of meetings and your voice sample. Audio stays on this Mac.",
+            "BroScribe records your side of meetings and your voice sample. Audio stays on this computer.",
         ),
         (
             "NSAudioCaptureUsageDescription",
-            "BroScribe records the other side of meetings using system audio. Audio stays on this Mac.",
+            "BroScribe records the other side of meetings using system audio. Audio stays on this computer.",
         ),
         (
             "NSCalendarsFullAccessUsageDescription",
@@ -581,6 +581,14 @@ fn catalog_universal_checks_across_all_locales() {
             if text.contains(bad_arrow) {
                 findings.push(format!(
                     "{:?} {} ({}): use '›' instead of {bad_arrow:?}",
+                    entry.locale, entry.key, entry.variant
+                ));
+            }
+        }
+        for forbidden in ["...", "!", "this mac", "este mac", "ce mac"] {
+            if lower.contains(forbidden) {
+                findings.push(format!(
+                    "{:?} {} ({}): avoid {forbidden:?} in desktop copy",
                     entry.locale, entry.key, entry.variant
                 ));
             }
@@ -1740,6 +1748,10 @@ impl<'a> HardcodedUiVisitor<'a> {
                 | ("ui/format.rs", "length_in", "  s" | "  min" | "  h" | "  h   min")
                 | ("ui/format.rs", "seconds_in", "  s" | " \u{a0}s")
                 | ("ui/once.rs", "claim", " -shown")
+                // CLI flags bind IDs beginning with a hyphen to their option.
+                | ("views/generate.rs", "generate_args", "--provider= ")
+                | ("views/generate.rs", "submit", "--template= " | "--retry-template= ")
+                | ("views/settings/templates.rs", "set_summary_default", "--expect= ")
                 // Pre-serialization diagnostics. Views map these to localized, path-free keys.
                 | ("jobs.rs", "unsendable_path", "  can't be  : its name isn't valid UTF-8. Rename it, then try again.")
                 | ("ui_state.rs", "save", "serialising UI state:  ")
@@ -1788,7 +1800,10 @@ impl<'a> HardcodedUiVisitor<'a> {
                     || (kind == "hardcoded format template"
                         && matches!(
                             value,
-                            "model: " | "generate-summary- " | "generate-template- - "
+                            "template: "
+                                | "model: "
+                                | "generate-summary- "
+                                | "generate-template- - "
                         ))
             }
             // Document, link, list and table selectors from the Markdown renderer.
@@ -1818,6 +1833,14 @@ impl<'a> HardcodedUiVisitor<'a> {
                 kind == "hardcoded format template" && value == "label: "
             }
             // These fixed selectors identify controls in the meeting pane.
+            "views/meeting/translation.rs" => matches!(
+                value,
+                "transcript" | "translate" | "--to" | "--queue" | "--expect-providers"
+            ),
+            "views/meeting/document.rs" => matches!(
+                value,
+                "meeting-tabs" | "meeting-notes-card" | "meeting-notes-status"
+            ),
             "views/meeting/about.rs" => matches!(
                 value,
                 "about-actions"
@@ -1829,14 +1852,17 @@ impl<'a> HardcodedUiVisitor<'a> {
                     | "about-timeline"
                     | "about-topics"
                     | "meeting-about"
-                    | "meeting-about-focus-item"
+                    | "meeting-rail"
                     | "meeting-recording-file"
             ),
             "views/meeting/render.rs" => matches!(
                 value,
                 "check-review-note-status"
+                    | "translation-credit"
+                    | "transcript-navigation-hint"
                     | "live-review-status"
                     | "meeting-ai-stale"
+                    | "meeting-merge-status"
                     | "meeting-identity-conflicts"
                     | "meeting-name-voices"
                     | "meeting-transcript-card"
@@ -2522,7 +2548,7 @@ fn library_protocol_literal(path: &str, value: &str) -> bool {
 
 #[rustfmt::skip]
 fn generation_protocol_literal(value: &str) -> bool {
-    matches!(value, "--instructions-stdin" | "llm" | "none" | "consent_required"
+    matches!(value, "--no-template" | "template:" | "--instructions-stdin" | "llm" | "none" | "consent_required"
         | "BroScribeGenerationOptions" | "secondary-enter" | "default" | "other" | "model:"
         | "generate-options" | "generate-options-layer" | "summary-no-provider-title"
         | "summary-empty" | "credit-instructions-popover" | "credit-instructions-layer" | "credit-instructions-run")
@@ -2612,7 +2638,7 @@ fn maintenance_protocol_literal(value: &str, kind: &str) -> bool {
 // CLI argv, JSON keys, diagnostic and the copyable administrator command.
 #[rustfmt::skip]
 fn update_protocol_literal(value: &str) -> bool {
-    control_id(value, "updates-") || matches!(value, "main-update-hold" | "main-update-rollback"
+    control_id(value, "updates-") || matches!(value, "main-update-install" | "main-update-hold" | "main-update-rollback"
             | "the updater's state couldn't be read"
             | "broscribe update settings set --spec-stdin" | "stable" | "nightly" | "from" | "to"
             | "internal" | "install" | "built_in" | "bad_output" | "en" | "progress"
@@ -2639,7 +2665,7 @@ fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str
             || (kind == "hardcoded format template" && matches!(value, "provider-consent-result- " | "provider-key-result- " | "provider-result- "));
     }
     if path == "views/settings/templates.rs" {
-        return matches!(value, "id" | "name" | "description" | "body" | "template_changed" | "already_exists"
+        return matches!(value, "id" | "name" | "description" | "body" | "enrich" | "set" | "clear" | "template_changed" | "already_exists"
             | "templates" | "edit" | "new" | "--stdin" | "auto" | "add" | "remove" | "--expect" | "template" | "reset" | "delete")
             || (kind == "hardcoded format template" && matches!(value," -copy" | " -copy- "));
     }
@@ -3674,7 +3700,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         | "group_hover"
                 ))
             || (self.path == "views/today/render/next.rs"
-                && ((method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))
+                && (method == "start_button" || (method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))
                     || (method == "render" && matches!(call.receiver.as_ref(), Expr::Field(f)
                         if matches!(&f.member, syn::Member::Named(n) if n == "policy_popover")))))
             || (self.path == "views/today/render/library.rs"

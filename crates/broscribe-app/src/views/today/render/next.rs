@@ -65,6 +65,24 @@ impl TodayView {
         let now = Utc::now();
         let mut events = self.calendar.upcoming(now);
         let first = events.next();
+        let local_day = now.with_timezone(&chrono::Local).date_naive();
+        let earlier: Vec<_> = match &self.calendar {
+            Calendar::Current(calendar) => calendar
+                .events
+                .iter()
+                .filter(|event| {
+                    event.start < now && event.start.with_timezone(&Local).date_naive() == local_day
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let agenda_today = !earlier.is_empty()
+            || first.is_some_and(|event| {
+                event.start.with_timezone(&chrono::Local).date_naive() == local_day
+            });
+        let first = first.filter(|event| {
+            earlier.is_empty() || event.start.with_timezone(&Local).date_naive() == local_day
+        });
         // A refresh after a refusal can fail or remove the event.
         // Keep that alert in Next, never on a different event's card.
         let (card, alert) = match &self.policy_feedback {
@@ -76,8 +94,68 @@ impl TodayView {
         };
         let line = |feedback: &Feedback| feedback.line("today-policy-feedback", cx);
         let section = |meta| {
-            let region = section("today-next", i18n::t(Key::TodayNext, cx), meta, None, cx)
-                .id("today-next-region");
+            let region = section(
+                "today-next",
+                i18n::t(
+                    if agenda_today {
+                        Key::TodayAgenda
+                    } else {
+                        Key::TodayNext
+                    },
+                    cx,
+                ),
+                meta,
+                None,
+                cx,
+            )
+            .id("today-next-region")
+            .when(!earlier.is_empty(), |region| {
+                region.child(
+                    kit::desk_card("today-earlier", cx)
+                        .role(Role::List)
+                        .aria_label(i18n::t(Key::TodayAgenda, cx))
+                        .children(earlier.iter().enumerate().map(|(ix, event)| {
+                            let title = event_title(event, cx);
+                            let recordings = self
+                                .rows
+                                .as_ref()
+                                .filter(|rows| rows.recorded_today)
+                                .into_iter()
+                                .flat_map(|rows| &rows.recent)
+                                .filter(|r| {
+                                    !event.conflicting_start
+                                        && event.event_id.is_some()
+                                        && event.event_id == r.calendar_occurrence
+                                });
+                            row(("today-earlier-row", ix), ix != 0, cx)
+                                .role(Role::ListItem)
+                                .py(kit::SPACE_2)
+                                .child(event_date(("today-earlier-time", ix), event, true, cx))
+                                .child(
+                                    column(kit::SPACE_1)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(label(("today-earlier-title", ix), title.to_owned()))
+                                        .children(recordings.map(|r| {
+                                            let id = r.hit.meeting_id.clone();
+                                            let name = r.hit.title.as_deref().unwrap_or(title);
+                                            kit::focus_target(kit::text_action(
+                                                format!("today-open-{ix}-{id}"),
+                                                i18n::fmt(
+                                                    Key::TodayRecentOpen,
+                                                    &[("title", name)],
+                                                    cx,
+                                                ),
+                                                cx,
+                                                move |view, _, cx| {
+                                                    view.open_meeting(id.clone(), cx)
+                                                },
+                                            ))
+                                        })),
+                                )
+                        })),
+                )
+            });
             if let Some(alert) = alert {
                 region.child(kit::focus_target(
                     line(alert)
@@ -109,6 +187,9 @@ impl TodayView {
             );
         };
         let Some(first) = first else {
+            if !earlier.is_empty() {
+                return section(None);
+            }
             let connected = !calendar.sources.is_empty();
             let checked = calendar
                 .sources
@@ -185,7 +266,19 @@ impl TodayView {
                 self.policy_trigger(first, id, window, cx),
             ));
         }
-        let later: Vec<_> = events.collect();
+        let later: Vec<_> = events
+            .take_while(|event| {
+                event.start.with_timezone(&chrono::Local).date_naive()
+                    == first.start.with_timezone(&chrono::Local).date_naive()
+            })
+            .collect();
+        if self.capture.live.is_none() {
+            policy = policy.child(kit::focus_target(self.start_button(
+                "today-next-record",
+                ActionVariant::Link,
+                cx,
+            )));
+        }
         let minutes = (first.start - now).num_minutes();
         let next_caption = (minutes < 60).then(|| {
             if minutes == 0 {
@@ -225,6 +318,12 @@ impl TodayView {
                             .flex()
                             .flex_wrap()
                             .gap(kit::SPACE_1)
+                            .when(first.details_omitted, |el| {
+                                el.child(body(
+                                    "today-details-omitted",
+                                    i18n::t(Key::TodayDetailsOmitted, cx).to_owned(),
+                                ))
+                            })
                             .children(attendees),
                     )
                     .child(policy)

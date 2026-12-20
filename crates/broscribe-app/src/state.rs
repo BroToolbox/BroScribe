@@ -64,12 +64,14 @@ struct SamplesCache {
 /// A mounted meeting view and its window ([`AppState::meeting_view_shown`]).
 struct ShownMeeting {
     token: u64,
+    covered_by_settings: bool,
     id: MeetingId,
     window: AnyWindowHandle,
 }
 
 #[derive(Clone)]
 pub(crate) struct MeetingPlace {
+    pub notes_draft: Option<crate::views::meeting::NotesDraft>,
     pub tab: crate::views::meeting::MeetingTab,
     pub playback_s: f64,
     pub transcript: gpui::ListOffset,
@@ -624,6 +626,8 @@ pub struct AppState {
     route: Route,
     route_visit: u64,
     search: MeetingSearch,
+    // Keep the baseline as long as the search it protects, across window closes.
+    last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
     meetings: MeetingsCount,
     index_upgrade: IndexUpgrade,
@@ -800,6 +804,7 @@ impl AppState {
             route: Route::Today,
             route_visit: 0,
             search: MeetingSearch::default(),
+            last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
             index_upgrade: IndexUpgrade::default(),
@@ -2213,12 +2218,32 @@ impl AppState {
     pub fn meeting_view_shown(&mut self, id: MeetingId, window: AnyWindowHandle) -> u64 {
         self.shown_token += 1;
         let token = self.shown_token;
-        self.shown_meetings.push(ShownMeeting { token, id, window });
+        self.shown_meetings.push(ShownMeeting {
+            token,
+            id,
+            window,
+            covered_by_settings: false,
+        });
         token
     }
 
-    pub fn meeting_view_hidden(&mut self, token: u64) {
-        self.shown_meetings.retain(|shown| shown.token != token);
+    pub(crate) fn meeting_view_active(&self, token: u64) -> bool {
+        self.shown_meetings.iter().any(|shown| shown.token == token)
+    }
+
+    pub(crate) fn meeting_view_hidden(&mut self, token: u64, place: Option<MeetingPlace>) {
+        // Deletion retires the token before navigation can release the view.
+        // A late release must never put the deleted meeting back in history.
+        if let Some(ix) = self
+            .shown_meetings
+            .iter()
+            .position(|shown| shown.token == token)
+        {
+            let shown = self.shown_meetings.remove(ix);
+            if let Some(place) = place {
+                self.remember_meeting_place(shown.id, place);
+            }
+        }
     }
 
     pub(crate) fn meeting_deleted(
@@ -2231,6 +2256,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.meeting_places.retain(|(meeting, _)| meeting != &id);
+        self.shown_meetings.retain(|shown| shown.id != id);
         let receipt = Rc::new(MeetingDeletion {
             title: title.filter(|t| !t.trim().is_empty()).map(str::to_owned),
             cleanup,
@@ -2272,17 +2298,56 @@ impl AppState {
         const MAX_RECENT_MEETINGS: usize = 20;
         self.meeting_places.retain(|(meeting, _)| meeting != &id);
         self.meeting_places.push_front((id, place));
-        self.meeting_places.truncate(MAX_RECENT_MEETINGS);
+        // Position history has a cap. Unsaved text must survive until an
+        // explicit save/discard, even when many other meetings are opened.
+        let mut clean = 0;
+        self.meeting_places.retain(|(_, place)| {
+            if place.notes_draft.is_some() {
+                return true;
+            }
+            clean += 1;
+            clean <= MAX_RECENT_MEETINGS
+        });
+    }
+
+    pub(crate) fn pending_notes(&self, active: Option<&MeetingId>) -> Option<MeetingId> {
+        self.meeting_places
+            .iter()
+            .find(|(id, place)| Some(id) != active && place.notes_draft.is_some())
+            .map(|(id, _)| id.clone())
+    }
+
+    pub(crate) fn review_notes(&mut self, id: &MeetingId) {
+        if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
+            place.tab = crate::views::meeting::MeetingTab::Notes;
+        }
+    }
+
+    pub(crate) fn discard_notes_draft(&mut self, id: &MeetingId) {
+        if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
+            place.notes_draft = None;
+        }
+    }
+
+    pub(crate) fn cover_meeting(&mut self, window: AnyWindowHandle, covered: bool) {
+        for shown in self
+            .shown_meetings
+            .iter_mut()
+            .filter(|s| s.window == window)
+        {
+            shown.covered_by_settings = covered;
+        }
     }
 
     /// Whether the user sees meeting `id` now: it is the route, its view is
     /// mounted, and that view's window is the active window.
     pub fn meeting_in_view(&self, id: &MeetingId, cx: &App) -> bool {
         matches!(&self.route, Route::Meeting { id: shown } if shown == id)
-            && self
-                .shown_meetings
-                .iter()
-                .any(|shown| &shown.id == id && cx.active_window() == Some(shown.window))
+            && self.shown_meetings.iter().any(|shown| {
+                !shown.covered_by_settings
+                    && &shown.id == id
+                    && cx.active_window() == Some(shown.window)
+            })
     }
 
     /// Reads the watched jobs on the background executor; finished ones are
@@ -2822,6 +2887,34 @@ impl AppState {
     }
 
     // ---- refresh ----
+
+    /// Recover from missed watcher events, including changes while the main
+    /// window was closed. A failed read and its recovery are also transitions.
+    /// Returns whether the change already scheduled an activity refresh.
+    pub(crate) fn reconcile_index(
+        &mut self,
+        root: PathBuf,
+        revision: Option<broscribe_core::index::IndexRevision>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next = (root, revision);
+        let changed = self
+            .last_index
+            .as_ref()
+            // The first page may still be in flight from an older snapshot.
+            .map_or_else(|| self.search.generation() > 0, |last| *last != next);
+        self.last_index = Some(next);
+        if changed {
+            self.library_changed(
+                &Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+        changed
+    }
 
     /// Applies external changes reported by the library watcher.
     pub fn library_changed(&mut self, changes: &Changes, cx: &mut Context<Self>) {
@@ -3493,6 +3586,53 @@ mod tests {
             assert!(state.worker.checking);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn index_reconciliation_refreshes_retained_search_only_when_changed(cx: &mut TestAppContext) {
+        use broscribe_core::{
+            index::Index,
+            schema::{self, Meeting, Source},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let root = lib.root().to_owned();
+        let mut meeting =
+            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
+        meeting.title = Some("Before".into());
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let observe = |cx: &mut TestAppContext| {
+            let revision = Index::open_unmigrated(&root)
+                .unwrap()
+                .read_revision()
+                .unwrap();
+            state.update(cx, |s, cx| {
+                s.reconcile_index(root.clone(), Some(revision), cx)
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |s, _| s.search().generation())
+        };
+        let first = state.update(cx, |s, cx| s.hold_search_for_test(cx));
+        let generation = observe(cx);
+        assert!(generation > first.generation());
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.search().results()[0].title.as_deref(), Some("Before"))
+        });
+        assert_eq!(observe(cx), generation);
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            broscribe_core::ops::set_title(tx, index, &meeting.id, "After")
+        })
+        .unwrap();
+        assert!(observe(cx) > generation);
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.search().results()[0].title.as_deref(), Some("After"))
+        });
     }
 
     #[gpui::test]

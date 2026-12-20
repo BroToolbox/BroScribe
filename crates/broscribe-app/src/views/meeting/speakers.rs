@@ -833,10 +833,11 @@ impl MeetingView {
     ) -> AnyElement {
         if let Some(session) = self.naming.as_ref().filter(|session| {
             session.target == NamingTarget::Speaker(speaker) && session.speaker_anchor == anchor
-        }) {
+        }) && let Some(popover) = &session.popover
+        {
             let id = speaker.number() as usize;
             let voice = voice_label_in(i18n::locale(cx), speaker);
-            session.popover.render(
+            popover.render(
                 ("speaker-naming", id),
                 trigger,
                 voice.clone(),

@@ -45,6 +45,46 @@ pub(crate) fn root_shell<'a>(
     (main, vcx)
 }
 
+#[gpui::test]
+fn settings_covers_a_mounted_meeting_and_review_returns_to_notes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = shell_state(cx, dir.path());
+    let id = split_meeting(&state, "Synthetic notes", cx);
+    state.update(cx, |state, cx| {
+        state.navigate(Route::meeting(id.clone()), cx)
+    });
+    let (main, visual) = root_shell(&state, cx);
+    let view = main.read_with(visual, |main, _| main.meeting_view().unwrap().clone());
+    view.update(visual, |view, cx| {
+        view.set_tab(crate::views::meeting::MeetingTab::Transcript, cx)
+    });
+    main.update_in(visual, |main, window, cx| {
+        assert!(state.read(cx).meeting_in_view(&id, cx));
+        main.open_settings_with_follow_up(
+            Some(SettingsPage::General),
+            true,
+            crate::views::settings::SettingsPageFollowUp::None,
+            window,
+            cx,
+        );
+        assert!(!state.read(cx).meeting_in_view(&id, cx));
+        main.leave_settings_then(PendingLeaveAction::ReviewNotes(id.clone()), window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(state.read(cx).meeting_in_view(&id, cx));
+        assert_eq!(
+            view.read(cx).tab(),
+            crate::views::meeting::MeetingTab::Notes
+        );
+        assert_eq!(crate::views::meeting::pending_notes(cx), None);
+    });
+    visual.simulate_input("Synthetic draft");
+    visual.run_until_parked();
+    visual.update(|_, cx| assert_eq!(crate::views::meeting::pending_notes(cx), Some(id.clone())));
+}
+
 fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
     let feed = state.read_with(vcx, |state, _| state.activity().clone());
     feed.update(vcx, |feed, cx| {

@@ -278,14 +278,10 @@ impl MeetingView {
             return;
         }
         let scroll = self.transcript_list.logical_scroll_top();
-        let last = self.transcript_rows.len();
         if stacked {
-            self.transcript_list
-                .splice_focusable(last..last, [Some(self.about_focus.clone())]);
             self.transcript_list
                 .splice_focusable(0..0, [Some(self.page_start_focus.clone())]);
         } else {
-            self.transcript_list.splice(last + 1..last + 2, 0);
             self.transcript_list.splice(0..1, 0);
         }
         self.stacked = stacked;
@@ -462,6 +458,10 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.translation.active() {
+            return;
+        }
+        self.close_merge(cx);
         let Some(data) = &self.data else { return };
         if data.meeting.processing.status != ProcessingStatus::Done {
             return;
@@ -563,6 +563,7 @@ impl MeetingView {
         };
         self.stop_transcript_edit_previews(cx);
         self.remeasure_transcript_line(&edit.segment_ids);
+        self.resume_translation(cx);
         if restore_focus {
             edit.opener.focus(window, cx);
         }
@@ -666,7 +667,7 @@ impl MeetingView {
         cx: &mut Context<Self>,
     ) {
         let Some(data) = &self.data else { return };
-        if data.meeting.processing.status != ProcessingStatus::Done {
+        if self.translation.active() || data.meeting.processing.status != ProcessingStatus::Done {
             return;
         }
         let Some(line) = data.lines.get(ix) else {
@@ -835,12 +836,151 @@ impl MeetingView {
         .detach();
     }
 
+    fn can_merge_lines(&self, data: &MeetingData, ix: usize) -> bool {
+        !self.translation.active()
+            && self.transcript_speaker.is_empty()
+            && self.naming.is_none()
+            && self.transcript_text_edit.is_none()
+            && self.transcript_split_edit.is_none()
+            && data.meeting.processing.status == ProcessingStatus::Done
+            && data.meeting.import_kind.is_meeting()
+            && data.lines.get(ix..=ix + 1).is_some_and(|lines| {
+                let track = |line: &TranscriptLine| {
+                    let ix = data.segment_indices.get(line.segment_ids.first()?)?;
+                    data.meeting.segments.get(*ix).map(|segment| &segment.track)
+                };
+                track(&lines[0]).is_some_and(|first| Some(first) == track(&lines[1]))
+                    && lines
+                        .iter()
+                        .all(|l| !l.overlapping_speech && l.speaker.is_some())
+            })
+    }
+
+    pub(super) fn merge_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.merge_focus.is_focused(window) || self.merge_group_focus.contains_focused(window, cx)
+    }
+
+    pub(super) fn close_merge(&mut self, cx: &mut Context<Self>) {
+        if let Some((ids, _)) = self.pending_merge.take() {
+            self.remeasure_transcript_line(&ids);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dismiss_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_merge(cx);
+        if let Some(row) = self.active_transcript_row() {
+            self.select_entry(row, window, cx);
+        } else {
+            self.detail_focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn preview_merge(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_merge(cx);
+        let Some(data) = self
+            .data
+            .as_ref()
+            .filter(|data| self.can_merge_lines(data, ix))
+        else {
+            return;
+        };
+        let ids = data.lines[ix].segment_ids.clone();
+        let spec = ops::plan_line_merge(&data.meeting, &ids, ops::MergeKeep::First);
+        // Never merge across a hidden line or a display boundary that disagrees
+        // with the chronological runs used by the durable edit.
+        let Some(spec) = spec.ok().filter(|spec| {
+            line_fingerprints_match(&data.meeting, &ids, &spec.first)
+                && line_fingerprints_match(
+                    &data.meeting,
+                    &data.lines[ix + 1].segment_ids,
+                    &spec.second,
+                )
+        }) else {
+            self.edit_status
+                .insert(EditTarget::Merge, Notice::Failure(Key::MeetingMergeFailed));
+            cx.notify();
+            return;
+        };
+        self.set_tab(MeetingTab::Transcript, cx);
+        self.pending_merge = Some((ids.clone(), spec));
+        self.remeasure_transcript_line(&ids);
+        if let Some(row) = self.transcript_row(ix) {
+            self.select_entry(row, window, cx);
+            self.merge_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn commit_merge(
+        &mut self,
+        keep: ops::MergeKeep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.translation.active() {
+            return;
+        }
+        let Some((ids, mut spec)) = self.pending_merge.clone() else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        self.dismiss_merge(window, cx);
+        spec.keep = keep;
+        let model = self.model_and_thresholds(cx).0;
+        let live = self.state.read(cx).config().live.clone();
+        let id = self.meeting_id.clone();
+        self.run_write_then(
+            EditTarget::Merge,
+            Key::MeetingWaitSave,
+            window,
+            cx,
+            move |lib| {
+                ops::with_index(lib, |tx, index| {
+                    let (outcome, receipt) =
+                        ops::record_review_edit(tx, index, &model, |tx, index| {
+                            ops::merge_transcript_lines(tx, index, &id, &spec, &model, &live)
+                        })?;
+                    let refresh = broscribe_core::queue::request_vectors(tx, &id, None).err();
+                    Ok((outcome, receipt, refresh))
+                })
+            },
+            move |view, result, _, cx| match result {
+                Ok((outcome, receipt, refresh)) => {
+                    view.pending_focus_segment = ids.first().copied().map(|id| (id, true));
+                    view.remember_identity(EditTarget::Merge, MeetingEditKind::MergeLines, receipt);
+                    view.state.update(cx, |s, cx| s.refresh_recheck(cx));
+                    let status = if outcome
+                        .followup_warnings
+                        .contains(&"meeting_save_incomplete")
+                    {
+                        Key::MeetingVoiceIncomplete
+                    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
+                        Key::MeetingVoiceIndexFailed
+                    } else if !outcome.followup_warnings.is_empty() {
+                        Key::MeetingVoiceRetry
+                    } else {
+                        Key::MeetingMergeSaved
+                    };
+                    view.finish_vector_refresh(refresh, SavedEdit::Message(status), cx)
+                }
+                Err(err) => Notice::failed(Key::MeetingMergeFailed, &err),
+            },
+        );
+    }
+
     pub(super) fn open_transcript_split_edit(
         &mut self,
         ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.translation.active() {
+            return;
+        }
+        self.close_merge(cx);
         let Some(data) = &self.data else { return };
         if !data.meeting.import_kind.is_meeting()
             || data.meeting.processing.status != ProcessingStatus::Done
@@ -930,6 +1070,7 @@ impl MeetingView {
         };
         self.stop_transcript_edit_previews(cx);
         self.remeasure_transcript_line(&edit.segment_ids);
+        self.resume_translation(cx);
         if restore_focus {
             edit.opener.focus(window, cx);
         }
@@ -1582,6 +1723,8 @@ impl MeetingView {
         }
         self.finish_transcript_text_edit(false, window, cx);
         self.finish_transcript_split_edit(false, window, cx);
+        self.close_merge(cx);
+        self.dismiss_line_naming(window, cx);
         self.transcript_speaker = key.to_owned();
         self.sync_transcript_rows(None, self.timeline.clone(), window, cx);
         self.update_find(cx);
@@ -1690,7 +1833,8 @@ impl MeetingView {
                     .enumerate()
                     .filter_map(|(ix, (line, row))| {
                         (row.is_some()
-                            && (fold_search_text(&line.text).contains(&self.find_query)
+                            && (fold_search_text(self.translation.text(ix, &line.text))
+                                .contains(&self.find_query)
                                 || fold_search_text(&line_label_in(i18n::locale(cx), data, line))
                                     .contains(&self.find_query)))
                         .then_some(ix)
@@ -1751,7 +1895,7 @@ impl MeetingView {
         self.find_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         if let Some(ix) = self.active_transcript_row() {
-            self.select_transcript_row(ix, window, cx);
+            self.select_entry(ix, window, cx);
         }
         cx.notify();
     }
@@ -1761,10 +1905,11 @@ impl MeetingView {
             && let Some(line) = data.lines.get(ix)
         {
             let name = line_label_in(i18n::locale(cx), data, line);
+            let words = self.translation.text(ix, &line.text);
             let text = if name.is_empty() {
-                format!("{} {}", format_clock(line.start), line.text)
+                format!("{} {}", format_clock(line.start), words)
             } else {
-                format!("{} {name}: {}", format_clock(line.start), line.text)
+                format!("{} {name}: {}", format_clock(line.start), words)
             };
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.transcript_copy_status = Some(CopyStatus::Line);
@@ -1774,6 +1919,26 @@ impl MeetingView {
 
     pub(crate) fn copy_transcript(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref().filter(|data| !data.lines.is_empty()) {
+            if self.translation.active() {
+                let text = data
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, line)| {
+                        transcript::format_line(
+                            line.start,
+                            &line_label_in(i18n::locale(cx), data, line),
+                            self.translation.text(ix, &line.text),
+                            NameStyle::Raw,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.transcript_copy_status = Some(CopyStatus::Transcript);
+                cx.notify();
+                return;
+            }
             // Keep the plain export's turn boundaries, including overlap and line corrections.
             let locale = i18n::locale(cx);
             let attribution = ops::effective_attribution(&data.meeting);
@@ -1910,6 +2075,13 @@ impl MeetingView {
                         ),
                 )
             })
+            .when_some(
+                self.data.as_ref().filter(|data| {
+                    !data.lines.is_empty()
+                        && data.meeting.processing.status == ProcessingStatus::Done
+                }),
+                |tools, data| tools.child(self.language_picker(data, cx)),
+            )
             .when_some(selected_label.as_deref(), |tools, label| {
                 let count = self
                     .transcript_line_rows
@@ -1942,6 +2114,8 @@ impl MeetingView {
                         .small(),
                     )
             })
+            // The tab list has a single Tab stop. Keep the direct keyboard
+            // jump from a long transcript to its summary controls.
             .when(self.stacked, |tools| {
                 tools.child(
                     button(
@@ -2109,6 +2283,9 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.translation.active() {
+            return;
+        }
         let Some(data) = &self.data else { return };
         let Some(line) = data.lines.get(ix) else {
             return;
@@ -2120,6 +2297,7 @@ impl MeetingView {
             && can_edit_meeting
             && !line.overlapping_speech
             && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
+        let can_merge = self.can_merge_lines(data, ix);
         let line_edited = line.edited;
         let speaker = line.speaker;
         let name_label = speaker.map(|speaker| {
@@ -2165,6 +2343,7 @@ impl MeetingView {
                 kit::MenuItem::new(label).on_click(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.tab == MeetingTab::Transcript
+                            && !this.translation.active()
                             && (!this.embedded || this.on_current_meeting(cx))
                             && this.shown_fence().as_ref() == Some(&fence)
                             && this.data.as_ref().and_then(|data| data.lines.get(ix))
@@ -2204,7 +2383,6 @@ impl MeetingView {
                                 this.open_line_naming(
                                     ix,
                                     Some(NamingScope::SpeakerLines),
-                                    false,
                                     window,
                                     cx,
                                 )
@@ -2221,7 +2399,6 @@ impl MeetingView {
                                     this.open_line_naming(
                                         ix,
                                         Some(NamingScope::ThisLine),
-                                        false,
                                         window,
                                         cx,
                                     )
@@ -2251,6 +2428,12 @@ impl MeetingView {
                                     )
                                     .icon(IconName::Undo),
                                 )
+                            })
+                            .when(can_merge, |menu| {
+                                menu.item(command(
+                                    i18n::t_in(locale, Key::MeetingMergeTitle).into(),
+                                    Self::preview_merge,
+                                ))
                             })
                             .when(can_split, |menu| {
                                 menu.item(
@@ -2295,9 +2478,6 @@ impl MeetingView {
             .naming
             .as_ref()
             .is_some_and(|session| session.line().is_some());
-        if let Some(session) = self.naming.as_ref().filter(|_| line_open) {
-            session.popover.dismiss(window, cx);
-        }
         self.end_naming(cx);
         if line_open && let Some(ix) = self.active_transcript_row() {
             self.select_entry(ix, window, cx);
@@ -2321,13 +2501,11 @@ impl MeetingView {
         }
     }
 
-    fn line_naming_popover(
+    fn line_naming_panel(
         &self,
         ix: usize,
         line: &TranscriptLine,
         session: &NamingSession,
-        trigger: impl IntoElement,
-        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let locale = i18n::locale(cx);
@@ -2363,18 +2541,39 @@ impl MeetingView {
         let body = kit::scroll_y("line-naming-content")
             .debug_selector(|| "line-naming-content".into())
             .w_full()
+            .max_w(rems(24.))
             .max_h(rems(26.))
             .flex()
             .flex_col()
             .gap_2()
-            .child(crate::ui::heading(
-                ("line-naming-heading", ix),
-                i18n::fmt(
-                    Key::MeetingVoiceWhoAt,
-                    &[("time", &format_clock(line.start))],
-                    cx,
-                ),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(crate::ui::heading(
+                        ("line-naming-heading", ix),
+                        i18n::fmt(
+                            Key::MeetingVoiceWhoAt,
+                            &[("time", &format_clock(line.start))],
+                            cx,
+                        ),
+                    ))
+                    .child(kit::focus_target(
+                        button(
+                            "person-picker-cancel",
+                            i18n::t(Key::CommonCancel, cx),
+                            true,
+                            cx,
+                            |this, window, cx| this.dismiss_line_naming(window, cx),
+                        )
+                        .small()
+                        .ghost()
+                        .accessibility_label(i18n::t(Key::ReviewPickerCancelName, cx)),
+                    )),
+            )
             .child(group)
             .children(session.speaker().map(|speaker| {
                 text_line(
@@ -2400,13 +2599,10 @@ impl MeetingView {
             }))
             .child(session.picker.clone())
             .children(self.line_refusal(ix, line, cx));
-        let voice = session.speaker().map_or_else(
-            || i18n::t_in(locale, Key::MeetingVoiceNameLine).to_owned(),
-            |id| voice_label_in(locale, id),
-        );
-        session
-            .popover
-            .render(("line-naming", ix), trigger, voice, body, window, cx)
+        body.p(kit::SPACE_3)
+            .bg(cx.theme().muted)
+            .rounded(kit::RADIUS_INSET)
+            .into_any_element()
     }
 
     fn line_refusal(
@@ -2668,6 +2864,34 @@ impl MeetingView {
             .as_ref()
             .filter(|(segment, _)| line.segment_ids.contains(segment));
         let can_play = !matches!(self.playable(), Playable::Nothing);
+        if self.translation.active() {
+            let words = self.translation.text(ix, &line.text);
+            let name = line_label_in(i18n::locale(cx), data, line);
+            let label = format!("{} {name}", format_clock(line.start));
+            let row = kit::list_row(
+                ("line-item", ix),
+                current || selected,
+                focused && window.last_input_was_keyboard(),
+                cx,
+            )
+            .spoken(Role::ListItem, format!("{label} {words}"))
+            .aria_selected(selected)
+            .in_set(row_ix, self.transcript_entries.len())
+            .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
+            .py(kit::SPACE_2)
+            .flex_col()
+            .items_start()
+            .child(div().text_role(TextRole::Caption).child(label))
+            .child(div().text_role(TextRole::Reading).child(find_highlight(
+                words,
+                &self.find_query,
+                cx,
+            )))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.play_transcript_row(ix, window, cx)),
+            );
+            return row.into_any_element();
+        }
         let can_edit_meeting = data.meeting.processing.status == ProcessingStatus::Done;
         let editing_text = self
             .transcript_text_edit
@@ -2734,15 +2958,6 @@ impl MeetingView {
             .naming
             .as_ref()
             .filter(|n| n.line() == Some(line.segment_ids.as_slice()));
-        let button_anchor = session.is_some_and(|session| {
-            matches!(
-                session.target,
-                NamingTarget::Line {
-                    button_anchor: true,
-                    ..
-                }
-            )
-        });
         let suggested = line
             .speaker
             .and_then(|speaker| {
@@ -2793,7 +3008,7 @@ impl MeetingView {
             },
             cx,
             move |this, window, cx| {
-                this.open_line_naming(ix, None, true, window, cx);
+                this.open_line_naming(ix, None, window, cx);
             },
         )
         .tab_index(-1)
@@ -2815,11 +3030,7 @@ impl MeetingView {
                     .opacity(0.)
                     .group_hover("transcript-line", |style| style.opacity(1.))
             })
-            .child(if let Some(session) = session.filter(|_| button_anchor) {
-                self.line_naming_popover(ix, line, session, name, window, cx)
-            } else {
-                name.into_any_element()
-            })
+            .child(name)
             .map(|actions| {
                 #[cfg(test)]
                 let actions = gpui::base::TestSupportExt::test_support(actions);
@@ -2894,6 +3105,27 @@ impl MeetingView {
                 })
                 .child(edit_btn)
                 .children(split_btn)
+                .when(self.can_merge_lines(data, ix), |actions| {
+                    actions.child(
+                        kit::design_button(
+                            ("line-merge", ix),
+                            i18n::t(Key::MeetingMergeShort, cx),
+                            kit::ActionStyle {
+                                variant: kit::ActionVariant::Link,
+                                size: kit::ActionSize::Small,
+                                ..Default::default()
+                            },
+                            cx,
+                            move |this, window, cx| {
+                                this.preview_merge(ix, window, cx);
+                                cx.stop_propagation();
+                            },
+                        )
+                        .tab_index(-1)
+                        .tab_stop(false)
+                        .tooltip(i18n::t(Key::MeetingMergeTitle, cx)),
+                    )
+                })
         });
         let (header_edits, inline_edits) = if has_speakers {
             (edit_actions, None)
@@ -2980,7 +3212,12 @@ impl MeetingView {
             row.aria_description(i18n::t(Key::MeetingTranscriptPlayFromLine, cx))
                 .aria_keyshortcuts("Enter")
         })
-        .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
+        .track_focus(
+            &focus
+                .clone()
+                .tab_index(0)
+                .tab_stop(selected && session.is_none()),
+        )
         .group("transcript-line")
         .py(kit::SPACE_2)
         .gap(kit::SPACE_2)
@@ -3165,30 +3402,88 @@ impl MeetingView {
                         })
                         .into_any_element()
                 })
+                .when(
+                    self.pending_merge
+                        .as_ref()
+                        .is_some_and(|(ids, _)| *ids == line.segment_ids),
+                    |row| {
+                        row.child(
+                            div()
+                                .track_focus(&self.merge_group_focus)
+                                .flex()
+                                .flex_wrap()
+                                .gap(kit::SPACE_2)
+                                .child(
+                                    button(
+                                        ("line-merge-first", ix),
+                                        format!(
+                                            "{} · {}",
+                                            i18n::t(Key::MeetingMergeFirst, cx),
+                                            line_label_in(i18n::locale(cx), data, line)
+                                        ),
+                                        self.busy.is_none(),
+                                        cx,
+                                        |this, window, cx| {
+                                            this.commit_merge(ops::MergeKeep::First, window, cx)
+                                        },
+                                    )
+                                    .track_focus(&self.merge_focus)
+                                    .small(),
+                                )
+                                .child(
+                                    button(
+                                        ("line-merge-second", ix),
+                                        format!(
+                                            "{} · {}",
+                                            i18n::t(Key::MeetingMergeSecond, cx),
+                                            line_label_in(
+                                                i18n::locale(cx),
+                                                data,
+                                                &data.lines[ix + 1]
+                                            )
+                                        ),
+                                        self.busy.is_none(),
+                                        cx,
+                                        |this, window, cx| {
+                                            this.commit_merge(ops::MergeKeep::Second, window, cx)
+                                        },
+                                    )
+                                    .small(),
+                                )
+                                .child(
+                                    button(
+                                        ("line-merge-cancel", ix),
+                                        i18n::t(Key::CommonCancel, cx),
+                                        true,
+                                        cx,
+                                        Self::dismiss_merge,
+                                    )
+                                    .small()
+                                    .ghost(),
+                                ),
+                        )
+                    },
+                )
                 .children(self.line_live_names(ix, line, cx))
                 .when(session.is_none() && !inline_editor_open, |el| {
                     el.children(self.line_refusal(ix, line, cx))
                 }),
         );
-        let row = row
-            .children(inline_edits)
-            .children(session.filter(|_| !button_anchor).map(|session| {
-                div()
-                    .absolute()
-                    .left_0()
-                    .bottom_0()
-                    .child(self.line_naming_popover(
-                        ix,
-                        line,
-                        session,
-                        div().size(gpui::Pixels::ZERO),
-                        window,
-                        cx,
-                    ))
-            }));
+        let row = row.children(inline_edits);
         #[cfg(test)]
         let row = gpui::base::TestSupportExt::test_support(row);
-        row.into_any_element()
+        if let Some(session) = session {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(kit::focus_target(row))
+                .child(self.line_naming_panel(ix, line, session, cx))
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     pub(super) fn empty_transcript(&self, data: &MeetingData, cx: &App) -> Option<AnyElement> {
@@ -3221,7 +3516,6 @@ impl MeetingView {
         let selected_item = self
             .active_transcript_row()
             .map(|row| self.transcript_item(row));
-        let about_item = self.transcript_item(self.transcript_entries.len());
         let has_speakers = self
             .data
             .as_ref()
@@ -3245,7 +3539,9 @@ impl MeetingView {
                 cx,
             ))
             .set_size(self.transcript_entries.len())
-            .aria_keyshortcuts(if has_speakers {
+            .aria_keyshortcuts(if self.translation.active() {
+                "ArrowUp ArrowDown Home End PageUp PageDown Enter"
+            } else if has_speakers {
                 "ArrowUp ArrowDown Home End PageUp PageDown Enter N E S"
             } else {
                 "ArrowUp ArrowDown Home End PageUp PageDown Enter E"
@@ -3316,26 +3612,27 @@ impl MeetingView {
                     "transcript-rows",
                     &self.transcript_list,
                     cx.processor(|this, item, window, cx| {
-                        if this.stacked {
-                            if item == 0 {
-                                // The page's own controls reveal as usual;
-                                // only transcript rows reveal themselves.
-                                return kit::focus_list_item(
-                                    "transcript-page-start",
-                                    &this.transcript_list,
-                                    this.stacked_page_start(window, cx),
-                                )
-                                .into_any_element();
-                            }
-                            if item == this.transcript_item(this.transcript_entries.len()) {
-                                return div()
-                                    .w_full()
-                                    .p(kit::SPACE_4)
-                                    .child(this.about_card(window, cx))
-                                    .into_any_element();
-                            }
+                        if this.stacked && item == 0 {
+                            // The page's own controls reveal as usual;
+                            // only transcript rows reveal themselves.
+                            return kit::focus_list_item(
+                                "transcript-page-start",
+                                &this.transcript_list,
+                                this.stacked_page_start(window, cx),
+                            )
+                            .suspend_reveal(this.transcript_placed.get())
+                            .into_any_element();
                         }
-                        this.render_transcript_row(item - usize::from(this.stacked), window, cx)
+                        let row = this.render_transcript_row(
+                            item - usize::from(this.stacked),
+                            window,
+                            cx,
+                        );
+                        if this.stacked {
+                            div().px(kit::SPACE_2).child(row).into_any_element()
+                        } else {
+                            row
+                        }
                     }),
                 )
                 // The view restores, follows playback and jumps to matches
@@ -3345,15 +3642,12 @@ impl MeetingView {
                 // any list's.
                 .placed_by_view(self.transcript_placed.take())
                 // Tab passes the selected row (the transcript's one stop)
-                // and, stacked, the page's header and About card, even when
+                // and, stacked, the page's header, even when
                 // a long transcript keeps them out of view.
-                .tab_items(move |item| {
-                    Some(item) == selected_item || stacked && (item == 0 || item == about_item)
-                })
+                .tab_items(move |item| Some(item) == selected_item || stacked && item == 0)
                 .size_full()
-                // Room for the first and last rows' focus rings.
-                .py(kit::RING_OUTSET)
-                .when(self.stacked, |list| list.px(kit::SPACE_2)),
+                // Match scroll_y on the other tabs, including ring clearance.
+                .py(kit::RING_OUTSET),
             )
             .children(menu)
             .map(|list| {

@@ -107,7 +107,13 @@ mod cases {
         assert!(review.queue.entries.iter().all(|entry| entry.too_short));
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
         assert!(rows.review.is_empty());
-        assert_eq!(rows.recent.len(), 2);
+        // Only today's meeting is displayed. The review count below spans both days.
+        assert!(rows.recorded_today);
+        assert_eq!(rows.recent.len(), 1);
+        assert_eq!(
+            rows.recent[0].hit.title.as_deref(),
+            Some("Fictional review session 0")
+        );
         for recent in &rows.recent {
             assert_eq!(recent.hit.row.unnamed_voice_count, Some(0));
             assert_eq!(recent.hit.row.short_voice_count, Some(1));
@@ -116,6 +122,7 @@ mod cases {
         config.set_review_min_speech_s(2.0).unwrap();
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
         assert_eq!(rows.review.len(), 1);
+        assert_eq!(rows.speakers_to_check, 2);
         assert_eq!(
             rows.review[0].display_in(Locale::EnUs).0,
             "1 speaker to check"
@@ -1276,6 +1283,84 @@ mod cases {
     }
 
     #[gpui::test]
+    fn earlier_agenda_opens_only_the_saved_occurrence_even_when_titles_match(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit;
+        use broscribe_core::schema::{Meeting, Source};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let library = state.read_with(cx, |state, _| state.library().clone());
+        let now = Utc::now();
+        let occurrence = "a".repeat(64);
+        let mut linked = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        linked.title = Some("Synthetic briefing".into());
+        linked.calendar_occurrence = Some(occurrence.clone());
+        let mut other = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        other.title = linked.title.clone();
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            for meeting in [&linked, &other] {
+                tx.create_meeting_dir(meeting)?;
+                tx.save_meeting(meeting)?;
+                index.upsert_meeting(tx, meeting)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (view, visual) = kit::root_window(cx, 1280., 960., |_, cx| {
+            cx.new(|cx| TodayView::new(state.clone(), cx))
+        });
+        view.update(visual, |view, cx| {
+            view.rows = Some(LibraryRows::read(&library, &Config::default(), true).unwrap());
+            view.calendar = Calendar::Current(UpcomingCalendar {
+                read_at: now,
+                sources: vec![],
+                events: vec![UpcomingEvent {
+                    conflicting_start: false,
+                    details_omitted: false,
+                    event_id: Some(occurrence),
+                    title: linked.title.clone(),
+                    start: now - TimeDelta::minutes(1),
+                    end: now + TimeDelta::minutes(10),
+                    join_links: vec![],
+                    app: None,
+                    attendees: vec![],
+                    meeting_app_detected: false,
+                    policy: None,
+                    app_policy: None,
+                    effective_policy: None,
+                    policy_overridden: false,
+                    explicit_override: false,
+                    policy_applies: false,
+                    policy_label: String::new(),
+                }],
+            });
+            cx.notify();
+        });
+        let tree = visual.update(a11y_tree::draw_and_read);
+        let id = format!("today-open-0-{}", linked.id);
+        tree.assert_button_label(&id, "Open Synthetic briefing");
+        assert!(tree.all(&format!("today-open-0-{}", other.id)).is_empty());
+        let conflict = |view: &mut TodayView, conflicting, cx: &mut gpui::Context<TodayView>| {
+            let Calendar::Current(calendar) = &mut view.calendar else {
+                panic!()
+            };
+            calendar.events[0].conflicting_start = conflicting;
+            cx.notify();
+        };
+        view.update(visual, |view, cx| conflict(view, true, cx));
+        assert!(visual.update(a11y_tree::draw_and_read).all(&id).is_empty());
+        view.update(visual, |view, cx| conflict(view, false, cx));
+        visual.update(a11y_tree::draw_and_read);
+        kit::dialog_gate::click(visual, &id, gpui::Role::Button);
+        state.read_with(visual, |state, _| {
+            assert_eq!(state.route(), &Route::Meeting { id: linked.id });
+        });
+    }
+
+    #[gpui::test]
     fn calendar_policy_keyboard_only_writes_the_occurrence_and_reads_back_the_label(
         cx: &mut TestAppContext,
     ) {
@@ -1289,6 +1374,8 @@ mod cases {
                 read_at: now,
                 sources: vec![],
                 events: vec![UpcomingEvent {
+                    conflicting_start: false,
+                    details_omitted: false,
                     event_id: Some(event_id.clone()),
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),
@@ -1411,7 +1498,7 @@ mod cases {
         assert!(
             matches!(
                 calls.as_slice(),
-                [Call::CalendarUpcoming { library: Some(_), limit: 4 },
+                [Call::CalendarUpcoming { include_active: false, include_today: true, library: Some(_), limit: super::super::CALENDAR_LIMIT },
                  Call::CalendarPolicyOverride { event_id: id, policy: super::super::EventRecordingPolicy::Ask },
                  Call::CalendarUpcoming { .. }]
                  if id == &event_id
@@ -1454,6 +1541,8 @@ mod cases {
                 read_at: now,
                 sources: vec![],
                 events: vec![UpcomingEvent {
+                    conflicting_start: false,
+                    details_omitted: false,
                     event_id: Some(event_id.clone()),
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),

@@ -500,7 +500,7 @@ fn prepare(visual: &mut VisualTestContext) {
 }
 
 /// The focused element's role and accessible name.
-fn focused_node(window: &mut Window) -> (String, String) {
+pub(crate) fn focused_node(window: &mut Window) -> (String, String) {
     let tree: serde_json::Value =
         serde_json::from_str(&window.debug_a11y_tree_json().unwrap_or_default())
             .unwrap_or_default();

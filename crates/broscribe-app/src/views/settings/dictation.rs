@@ -420,8 +420,9 @@ impl SettingsView {
                     .gap(kit::CONTROL_GAP)
                     .child(
                         kit::stack()
-                            .flex_1()
-                            .min_w(rems(14.))
+                            .flex_grow(1.)
+                            .flex_basis(rems(14.))
+                            .min_w_0()
                             .gap_0()
                             .child(
                                 text_line(
@@ -611,7 +612,13 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(kit::SPACE_2)
-                .child(div().flex_1().min_w(rems(14.)).child(line))
+                .child(
+                    div()
+                        .flex_grow(1.)
+                        .flex_basis(rems(14.))
+                        .min_w_0()
+                        .child(line),
+                )
                 .children(open)
         });
         settings_section(
@@ -1070,32 +1077,35 @@ impl SettingsView {
             _ => String::new(),
         };
         let needs_ai = config.ai_enabled || config.translate != DictationTranslateMode::Off;
-        let ai_notice = (needs_ai && !ai_ready(&app)).then(|| {
-            let page = SettingsPage::SummariesAndAi.title_in(locale);
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(kit::SPACE_2)
-                .child(div().flex_1().min_w(rems(14.)).child(kit::status_line(
-                    "settings-dictation-ai-notice",
-                    StatusKind::Attention,
-                    i18n::fmt_in(locale, Key::SettingsDictationAiNotice, &[("page", page)]),
-                    cx,
-                )))
-                .child(
-                    Button::new("settings-dictation-open-ai")
-                        .label(i18n::fmt_in(
-                            locale,
-                            Key::SettingsOpenSection,
-                            &[("section", page)],
-                        ))
-                        .outline()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.request_page(SettingsPage::SummariesAndAi, true, window, cx);
-                        })),
-                )
-        });
+        let ai_notice =
+            (needs_ai && !ai_ready(&app)).then(|| {
+                let page = SettingsPage::SummariesAndAi.title_in(locale);
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(div().flex_grow(1.).flex_basis(rems(14.)).min_w_0().child(
+                        kit::status_line(
+                            "settings-dictation-ai-notice",
+                            StatusKind::Attention,
+                            i18n::fmt_in(locale, Key::SettingsDictationAiNotice, &[("page", page)]),
+                            cx,
+                        ),
+                    ))
+                    .child(
+                        Button::new("settings-dictation-open-ai")
+                            .label(i18n::fmt_in(
+                                locale,
+                                Key::SettingsOpenSection,
+                                &[("section", page)],
+                            ))
+                            .outline()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_page(SettingsPage::SummariesAndAi, true, window, cx);
+                            })),
+                    )
+            });
         let card = settings_card(cx)
             .child(settings_card_row(false, cx).child(kit::field_row(
                 "settings-dictation-language-title",

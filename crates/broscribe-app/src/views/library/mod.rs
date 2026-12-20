@@ -19,6 +19,7 @@
 
 pub mod pages;
 mod render;
+pub(crate) use render::waiting_phase_badge_and_status;
 pub(crate) use render::{IndexBanner, render};
 
 use std::collections::BTreeMap;
@@ -1010,9 +1011,14 @@ impl LibraryView {
             }),
         ];
         if let Some(daemon) = state.read(cx).daemon().cloned() {
-            subscriptions.push(cx.observe_in(&daemon, window, |this, _, window, cx| {
-                this.sync_with_window(Some(window), None, cx);
-            }));
+            let mut updates = daemon.read(cx).activity_updates();
+            subscriptions.push(
+                cx.observe_in(&daemon, window, move |this, daemon, window, cx| {
+                    if updates.changed(daemon.read(cx)) {
+                        this.sync_with_window(Some(window), None, cx);
+                    }
+                }),
+            );
         }
         let mut view = Self {
             state,
@@ -1337,13 +1343,19 @@ impl LibraryView {
         self.search_now(cx);
     }
 
-    pub(crate) fn show_without_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_without_summary(
+        &mut self,
+        today: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reset_filters(window, cx);
         self.selected = None;
         self.selected_id = None;
         self.scroll.base_handle().set_offset(point(px(0.), px(0.)));
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.filters.date = today.then_some(DateFilter::Today);
         self.filters.has_summary = Some(false);
         self.search_now(cx);
         self.focus_list(window, cx);
@@ -2735,11 +2747,20 @@ mod tests {
                 ("CheckBox", "Has a summary")
             );
         });
-        for selector in ["filter-needs-names", "filter-has-summary"] {
+        for selector in [
+            "filter-needs-names",
+            "filter-no-summary",
+            "filter-has-summary",
+        ] {
             let check = visual.debug_bounds(selector).unwrap();
             visual.simulate_click(check.center(), gpui::Modifiers::none());
             visual.run_until_parked();
             visual.refresh().unwrap();
+            if selector == "filter-no-summary" {
+                visual.update(|_, cx| {
+                    assert_eq!(state.read(cx).search().query().has_summary, Some(false))
+                });
+            }
         }
         // Make the content narrow enough that the status and avatars stack.
         visual.simulate_resize(size(1200., 1100.).map(px));

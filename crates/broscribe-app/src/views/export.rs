@@ -1,7 +1,7 @@
 //! The meeting view's Export… form (design §4 meeting view, §6): which
 //! sections (transcript, summary, decisions, action items, each template
 //! result), timestamps on or off, and the format (Markdown, plain text,
-//! JSON). A section the meeting does not have is shown disabled; a stale one
+//! JSON or SRT). A section the meeting does not have is shown disabled; a stale one
 //! is marked, and the export marks it too. Export asks for a file with the
 //! native save dialog and runs `broscribe export <m> --include … --format …
 //! [--no-timestamps] --spec-stdin` with `{"out": <path>}` on stdin, so the
@@ -164,7 +164,7 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     out
 }
 
-/// `export <meeting> --include a,b,… --format md|txt|json [--no-timestamps]
+/// `export <meeting> --include a,b,… --format md|txt|json|srt [--no-timestamps]
 /// --spec-stdin` (the runner adds `--library <lib> --json`); the
 /// destination goes on stdin ([`export_spec`]), never in argv.
 pub fn export_args(
@@ -495,15 +495,34 @@ impl ExportForm {
     }
 
     pub fn set_format(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        if format == ExportFormat::Srt && !self.has_transcript() {
+            return;
+        }
         self.format = format;
         cx.notify();
+    }
+
+    fn has_transcript(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|c| c.available && c.section == ExportSection::Transcript)
+    }
+
+    // Subtitles temporarily override the form without changing its stored choices.
+    fn included(&self, choice: &SectionChoice) -> bool {
+        choice.available
+            && if self.format == ExportFormat::Srt {
+                choice.section == ExportSection::Transcript
+            } else {
+                choice.checked
+            }
     }
 
     /// The checked sections, deduplicated in the form's order.
     pub fn chosen(&self) -> Vec<ExportSection> {
         let mut out = Vec::new();
         for choice in &self.sections {
-            if choice.available && choice.checked && !out.contains(&choice.section) {
+            if self.included(choice) && !out.contains(&choice.section) {
                 out.push(choice.section.clone());
             }
         }
@@ -524,7 +543,7 @@ impl ExportForm {
             c.section == ExportSection::Notes && c.saved_notes_only && c.available && c.checked
         });
         let notes_options = ExportNotesOptions {
-            include_saved_notes: saved_checked.then_some(true),
+            include_saved_notes: (has_notes && saved_checked).then_some(true),
             include_timed_notes: (has_notes && !timed_checked).then_some(false),
         };
         let state = self.state.read(cx);
@@ -536,7 +555,11 @@ impl ExportForm {
         self.running = true;
         self.notice = None;
         cx.notify();
-        let (meeting, format, timestamps) = (self.meeting.id.clone(), self.format, self.timestamps);
+        let (meeting, format, timestamps) = (
+            self.meeting.id.clone(),
+            self.format,
+            self.timestamps || self.format == ExportFormat::Srt,
+        );
         cx.spawn(async move |this, cx| {
             let path = match picked.await {
                 Ok(Some(path)) => path,
@@ -615,6 +638,7 @@ impl Render for ExportForm {
         let t = |key| i18n::t_in(locale, key);
         let theme = cx.theme();
         let idle = !self.running;
+        let subtitles = self.format == ExportFormat::Srt;
         let mut sections = div()
             .id("export-sections")
             .role(Role::Group)
@@ -629,8 +653,8 @@ impl Render for ExportForm {
                     .max_w_full()
                     .whitespace_normal()
                     .label(choice.caption_in(locale))
-                    .checked(choice.checked && choice.available)
-                    .disabled(!idle || !choice.available)
+                    .checked(self.included(choice))
+                    .disabled(!idle || subtitles || !choice.available)
                     .on_change(cx.listener(move |this, _, _, cx| this.toggle_section(ix, cx))),
             ));
         }
@@ -638,6 +662,7 @@ impl Render for ExportForm {
             (Key::ExportMarkdown, ExportFormat::Markdown),
             (Key::ExportText, ExportFormat::Text),
             (Key::ExportJson, ExportFormat::Json),
+            (Key::ExportSubtitles, ExportFormat::Srt),
         ];
         let mut format_row = crate::ui::kit::ChoiceGroup::new(
             crate::ui::kit::choice_row(),
@@ -651,12 +676,12 @@ impl Render for ExportForm {
                 format!("export-{}", format.extension()),
                 label,
                 selected,
-                idle,
+                idle && (format != ExportFormat::Srt || self.has_transcript()),
                 cx,
                 move |this, _, cx| this.set_format(format, cx),
             ));
         }
-        let timestamps = self.timestamps;
+        let timestamps = subtitles || self.timestamps;
         // GPUI Kit moves focus to the dialog's first tab stop after layout.
         // Advancing again here would skip the first available section.
         div()
@@ -674,7 +699,7 @@ impl Render for ExportForm {
                 Checkbox::new("export-timestamps")
                     .label(t(Key::ExportTimestamps))
                     .checked(timestamps)
-                    .disabled(!idle)
+                    .disabled(!idle || subtitles)
                     .on_change(
                         cx.listener(move |this, checked, _, cx| this.set_timestamps(*checked, cx)),
                     ),
@@ -687,14 +712,22 @@ impl Render for ExportForm {
                 cx,
             ))
             .when(
-                self.sections
-                    .iter()
-                    .any(|section| section.section == ExportSection::Transcript && section.checked),
+                self.sections.iter().any(|section| {
+                    section.section == ExportSection::Transcript && self.included(section)
+                }),
                 |el| {
                     el.child(
-                        text_line("export-local-note", Role::Note, t(Key::ExportPrivacy))
-                            .text_role(TextRole::Caption)
-                            .text_color(theme.muted_foreground),
+                        text_line(
+                            "export-local-note",
+                            Role::Note,
+                            t(if self.meeting.translations.is_empty() {
+                                Key::ExportPrivacy
+                            } else {
+                                Key::ExportPrivacyOriginal
+                            }),
+                        )
+                        .text_role(TextRole::Caption)
+                        .text_color(theme.muted_foreground),
                     )
                 },
             )
@@ -706,10 +739,7 @@ impl ExportForm {
     pub(super) fn footer(&self, cx: &Context<Self>) -> gpui::Div {
         let t = |key| i18n::t(key, cx);
         let idle = !self.running;
-        let chosen = self
-            .sections
-            .iter()
-            .any(|choice| choice.available && choice.checked);
+        let chosen = self.sections.iter().any(|choice| self.included(choice));
         let actions = div()
             .flex()
             .gap_2()
@@ -937,6 +967,58 @@ mod tests {
                 assert!(!chosen.contains(&ExportSection::Notes));
             });
         }
+    }
+
+    #[gpui::test]
+    fn subtitles_send_timed_transcript_only_and_restore_other_choices(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("export.log");
+        let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            crate::test_support::append_log_line(&log, &req.full_joined());
+            let spec: serde_json::Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+            assert_eq!(spec.as_object().unwrap().len(), 1);
+            assert!(spec["out"].as_str().unwrap().ends_with(".srt"));
+            Ok(json!({"path":"x","sections":["transcript"],"omitted":[]}))
+        });
+        let mut meeting = generated_meeting(&lib, &fixture.meeting);
+        meeting.notes_body = Some("Synthetic private notes".to_owned());
+        let form = cx.new(|_| ExportForm::new(app.clone(), meeting));
+        form.update(cx, |f, cx| {
+            f.toggle_section(0, cx);
+            let saved = f.sections.iter().position(|c| c.saved_notes_only).unwrap();
+            f.toggle_section(saved, cx);
+            f.set_timestamps(false, cx);
+            let previous = f.chosen();
+            assert!(previous.contains(&ExportSection::Notes));
+            f.set_format(ExportFormat::Srt, cx);
+            assert_eq!(f.chosen(), [ExportSection::Transcript]);
+            f.set_format(ExportFormat::Text, cx);
+            assert_eq!(f.chosen(), previous);
+            assert!(!f.timestamps);
+            f.set_format(ExportFormat::Srt, cx);
+            f.export(cx);
+        });
+        assert!(cx.did_prompt_for_new_path());
+        let out = dir.path().join("synthetic.srt");
+        cx.simulate_new_path_selection(move |_| Some(out));
+        cx.run_until_parked();
+        let args = std::fs::read_to_string(dir.path().join("export.log")).unwrap();
+        assert!(
+            args.trim_end()
+                .ends_with("--include transcript --format srt --spec-stdin"),
+            "{args}"
+        );
+
+        let empty = Meeting::new(
+            MeetingId::random(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let empty_form = cx.new(|_| ExportForm::new(app, empty));
+        empty_form.update(cx, |f, cx| {
+            f.set_format(ExportFormat::Srt, cx);
+            assert_eq!(f.format, ExportFormat::Markdown);
+        });
     }
 
     #[gpui::test]

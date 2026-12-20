@@ -266,7 +266,9 @@ fn exit_drafts_pending(cx: &App) -> bool {
 }
 
 fn other_window_drafts(cx: &App) -> bool {
-    super::people::has_unsaved_edits(cx) || super::panel::has_unsaved_edits(cx)
+    super::people::has_unsaved_edits(cx)
+        || super::panel::has_unsaved_edits(cx)
+        || super::meeting::pending_notes(cx).is_some()
 }
 
 /// A library switch waits for recording, local jobs and open drafts.
@@ -1576,9 +1578,10 @@ pub struct SettingsView {
     agents: Entity<AgentsView>,
     login: LoginModel,
     mics: MicsModel,
-    meeting_apps: Option<std::result::Result<Vec<MeetingApp>, String>>,
+    meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
+    meeting_apps_generation: u64,
     detection_off: bool,
-    detection_results: BTreeMap<String, (StatusKind, String)>,
+    detection_results: BTreeMap<String, (StatusKind, SettingNotice)>,
     permissions: Option<std::result::Result<Value, String>>,
     permission_generation: u64,
     audio_check_names: Option<(String, String)>,
@@ -1704,9 +1707,11 @@ impl SettingsView {
                     reload_config(&this.state, cx).detach();
                     if this.window_page == Some(SettingsPage::General) {
                         this.reload_agent_status(cx);
+                        this.load_login(cx);
                     }
                     if this.window_page == Some(SettingsPage::Recording) {
                         this.load_permissions(cx);
+                        this.load_meeting_apps(cx);
                     }
                     if this.window_page == Some(SettingsPage::Notifications) {
                         this.load_notifications_permission(cx);
@@ -1934,6 +1939,7 @@ impl SettingsView {
             login: LoginModel::default(),
             mics: MicsModel::default(),
             meeting_apps: None,
+            meeting_apps_generation: 0,
             detection_off: false,
             detection_results: BTreeMap::new(),
             permissions: None,
@@ -2478,7 +2484,10 @@ impl SettingsView {
 
     fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         match page {
-            SettingsPage::General => self.reload_agent_status(cx),
+            SettingsPage::General => {
+                self.reload_agent_status(cx);
+                self.load_login(cx);
+            }
             SettingsPage::Dictation => {
                 self.load_mics(cx);
                 if let Some(controller) = self.state.read(cx).dictation().cloned() {
@@ -2784,6 +2793,16 @@ impl SettingsView {
     }
 
     fn load_meeting_apps(&mut self, cx: &mut Context<Self>) {
+        if self
+            .detection_results
+            .values()
+            .any(|(kind, _)| *kind == StatusKind::Pending)
+        {
+            // The final writer refreshes the list when all changes have settled.
+            return;
+        }
+        self.meeting_apps_generation += 1;
+        let generation = self.meeting_apps_generation;
         let task = self
             .state
             .read(cx)
@@ -2791,22 +2810,15 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.meeting_apps = Some(
-                    result
-                        .map(|v| {
-                            this.detection_off = setup::detection_off(&v);
-                            let mut apps = setup::parse_meeting_apps(&v);
-                            apps.sort_by_key(|app| app.installed == Some(false));
-                            apps
-                        })
-                        .map_err(|e| {
-                            failure_text(
-                                i18n::t(Key::FeedbackSettingsMeetingApps, cx),
-                                &e.user_text_in(i18n::locale(cx)),
-                                "",
-                            )
-                        }),
-                );
+                if this.meeting_apps_generation != generation {
+                    return;
+                }
+                this.meeting_apps = Some(result.map(|v| {
+                    this.detection_off = setup::detection_off(&v);
+                    let mut apps = setup::parse_meeting_apps(&v);
+                    apps.sort_by_key(|app| app.installed == Some(false));
+                    apps
+                }));
                 cx.notify();
             });
         })
@@ -2821,13 +2833,10 @@ impl SettingsView {
         {
             return;
         }
+        self.meeting_apps_generation += 1;
         self.detection_results.insert(
             id.clone(),
-            (
-                StatusKind::Pending,
-                crate::i18n::t_in(crate::i18n::locale(cx), crate::i18n::Key::CommonSaving)
-                    .to_owned(),
-            ),
+            (StatusKind::Pending, SettingNotice::Done(Key::CommonSaving)),
         );
         cx.notify();
         let task = self.state.read(cx).run_cli(
@@ -2838,7 +2847,6 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                let locale = crate::i18n::locale(cx);
                 let message = match result {
                     Ok(v) => {
                         if let Some(Ok(apps)) = &mut this.meeting_apps
@@ -2849,11 +2857,9 @@ impl SettingsView {
                         if v["daemon_reloaded"] == false {
                             Some((
                                 StatusKind::Attention,
-                                crate::i18n::t_in(
-                                    locale,
-                                    crate::i18n::Key::SettingsRecordingMeetingPolicySavedRestart,
-                                )
-                                .to_owned(),
+                                SettingNotice::Done(
+                                    Key::SettingsRecordingMeetingPolicySavedRestart,
+                                ),
                             ))
                         } else {
                             None
@@ -2861,13 +2867,9 @@ impl SettingsView {
                     }
                     Err(e) => Some((
                         StatusKind::Failed,
-                        failure_text(
-                            crate::i18n::t_in(
-                                locale,
-                                crate::i18n::Key::SettingsRecordingMeetingPolicySaveFailed,
-                            ),
-                            &e.user_text_in(i18n::locale(cx)),
-                            "",
+                        SettingNotice::Failure(
+                            Key::SettingsRecordingMeetingPolicySaveFailed,
+                            setup::SetupCause::Command(e),
                         ),
                     )),
                 };
@@ -2876,6 +2878,7 @@ impl SettingsView {
                 } else {
                     this.detection_results.remove(&id);
                 }
+                this.load_meeting_apps(cx);
                 cx.notify();
             });
         })
@@ -3392,7 +3395,9 @@ impl SettingsView {
         self.providers
             .update(cx, |providers, cx| providers.reload(cx));
         self.agents.update(cx, |agents, cx| agents.reload(cx));
-        self.load_login(cx);
+        if self.window_page.is_none() {
+            self.load_login(cx);
+        }
     }
 
     /// Reads the open-at-login setting with `app open-at-login status`.

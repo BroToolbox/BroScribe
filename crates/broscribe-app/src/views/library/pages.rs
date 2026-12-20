@@ -806,6 +806,7 @@ impl Reader<'_> {
         let mut transcript_pages = 0;
         let mut metadata = 0;
         let mut next = Some(from);
+        let mut read_meetings = self.index.meeting_page_reader(self.query);
         while let Some(step) = next.take() {
             let transcript_spent = matches!(step, Next::Transcript(_))
                 && transcript_pages == TRANSCRIPT_PAGES_PER_LOAD;
@@ -818,9 +819,23 @@ impl Reader<'_> {
             }
             next = match step {
                 Next::Meetings(after) => {
-                    let next = self.meetings_page(after, listed, &mut hits)?;
+                    let request = CursorRequest {
+                        page_size: self.sizes.meetings,
+                        after,
+                        anchor: None,
+                    };
+                    let page = read_meetings(&request).map_err(Step::from_index)?;
+                    for hit in page.items {
+                        if self.include_meeting(&hit) && listed.insert(hit.meeting_id.clone()) {
+                            hits.push(hit);
+                        }
+                    }
                     metadata = hits.len();
-                    next
+                    match page.next_cursor {
+                        Some(cursor) => Some(Next::Meetings(Some(cursor))),
+                        None if has_text(self.query) => Some(Next::Transcript(None)),
+                        None => None,
+                    }
                 }
                 Next::Transcript(after) => {
                     transcript_pages += 1;
@@ -860,33 +875,6 @@ impl Reader<'_> {
         })
     }
 
-    fn meetings_page(
-        &self,
-        after: Option<PageCursor>,
-        listed: &mut BTreeSet<MeetingId>,
-        hits: &mut Vec<MeetingHit>,
-    ) -> Result<Option<Next>, Step> {
-        let request = CursorRequest {
-            page_size: self.sizes.meetings,
-            after,
-            anchor: None,
-        };
-        let page = self
-            .index
-            .search_meetings_page(self.query, &request)
-            .map_err(Step::from_index)?;
-        for hit in page.items {
-            if self.include_meeting(&hit) && listed.insert(hit.meeting_id.clone()) {
-                hits.push(hit);
-            }
-        }
-        Ok(match page.next_cursor {
-            Some(cursor) => Some(Next::Meetings(Some(cursor))),
-            None if has_text(self.query) => Some(Next::Transcript(None)),
-            None => None,
-        })
-    }
-
     fn transcript_page(
         &self,
         after: Option<&str>,
@@ -906,6 +894,19 @@ impl Reader<'_> {
             .ok_or(TranscriptStep::TranscriptFailed(SearchCause::Label(
                 Key::LibrarySearchUnreadable,
             )))?;
+        let ids: Vec<_> = utterances
+            .iter()
+            .filter_map(|row| MeetingId::parse(row["meeting_id"].as_str()?).ok())
+            .filter(|id| !listed.contains(id) && !excluded.contains(id) && !matched.contains(id))
+            .collect();
+        let mut found: BTreeMap<_, _> = self
+            .index
+            .search_meetings_by_ids(&self.filters, &ids)
+            .map_err(TranscriptStep::from_index)?
+            .into_iter()
+            .filter(|hit| self.include_meeting(hit))
+            .map(|hit| (hit.meeting_id.clone(), hit))
+            .collect();
         // Utterances come in rank order: a meeting's first is its best.
         for utterance in utterances {
             let Some(id) = utterance["meeting_id"]
@@ -938,7 +939,7 @@ impl Reader<'_> {
                 matched.insert(id);
                 continue;
             }
-            match self.meeting(&id)? {
+            match found.remove(&id) {
                 Some(hit) => {
                     if let Some(snippet) = snippet {
                         snippets.push((id.clone(), snippet));
@@ -955,19 +956,6 @@ impl Reader<'_> {
         Ok(value["next_cursor"]
             .as_str()
             .map(|cursor| Next::Transcript(Some(cursor.to_owned()))))
-    }
-
-    /// The meeting `id` when it still passes the filters in the index.
-    fn meeting(&self, id: &MeetingId) -> Result<Option<MeetingHit>, TranscriptStep> {
-        let query = SearchQuery {
-            meeting: Some(id.clone()),
-            ..self.filters.clone()
-        };
-        let hits = self
-            .index
-            .search_meetings(&query)
-            .map_err(TranscriptStep::from_index)?;
-        Ok(hits.into_iter().find(|hit| self.include_meeting(hit)))
     }
 }
 

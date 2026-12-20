@@ -309,6 +309,7 @@ pub(crate) enum PendingLeaveAction {
         focus_place: Option<SidebarPlace>,
     },
     Route(Route),
+    ReviewNotes(MeetingId),
     Search,
     Import {
         folder: bool,
@@ -430,7 +431,10 @@ impl MainWindow {
         });
         let imports = ImportRuns::global(cx);
         let updates = crate::views::update::UpdateView::shared(&state, cx);
-        let update_banner = std::cell::RefCell::new(updates.read(cx).banner_state(cx));
+        let update_display = |view: &crate::views::update::UpdateView, cx: &App| {
+            (view.card_state(cx), view.postponed_version(cx))
+        };
+        let mut last_update_display = update_display(updates.read(cx), cx);
         let toolbar_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t(Key::ShellSearchPlaceholder, cx))
         });
@@ -486,10 +490,13 @@ impl MainWindow {
                 }
             }),
             cx.observe(&recording_banners, |_, _, cx| cx.notify()),
-            cx.observe(&updates, move |_, updates, cx| {
-                let next = updates.read(cx).banner_state(cx);
-                if next != *update_banner.borrow() {
-                    update_banner.replace(next);
+            cx.observe_in(&updates, window, move |_, updates, window, cx| {
+                let next = update_display(updates.read(cx), cx);
+                if next != last_update_display {
+                    if last_update_display.0.is_some() && next.0 != last_update_display.0 {
+                        Self::restore_missing_focus(window, cx);
+                    }
+                    last_update_display = next;
                     cx.notify();
                 }
             }),
@@ -543,14 +550,15 @@ impl MainWindow {
                         this.actions.show_today(*due_today, window, cx);
                     }
                     if matches!(event, crate::state::AppEvent::MeetingsWithoutSummary)
-                        && matches!(this.state.read(cx).route(), Route::Actions)
+                        && matches!(this.state.read(cx).route(), Route::Actions | Route::Today)
                     {
+                        let today = matches!(this.state.read(cx).route(), Route::Today);
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Meetings, cx));
-                        // Restore the destination before applying the new library-wide filter.
+                        // Restore the destination before applying the source page’s filters.
                         this.sync_route(window, cx);
                         this.library
-                            .update(cx, |view, cx| view.show_without_summary(window, cx));
+                            .update(cx, |view, cx| view.show_without_summary(today, window, cx));
                     }
                     if let crate::state::AppEvent::ConfirmRetriedDeletion {
                         id,
@@ -721,6 +729,9 @@ impl MainWindow {
                     }
                     if let Some(agent) = state.read(cx).agent_starter() {
                         agent.update(cx, |agent, cx| agent.refresh_service(cx));
+                    }
+                    if let Some(controller) = state.read(cx).dictation().cloned() {
+                        controller.update(cx, |ctl, cx| ctl.refresh_permissions(cx));
                     }
                     state.update(cx, |state, cx| state.window_activated(cx));
                     crate::views::update::UpdateView::shared(&state, cx)
@@ -1037,6 +1048,10 @@ impl MainWindow {
 
     fn enter_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.state.update(cx, |state, _| {
+            state.cover_meeting(window.window_handle(), true)
+        });
+        self.activity.suspend();
         self.sync_live_active(window, cx);
         // Settings temporarily replaces the page without changing Route.
         // Never keep a private transcription hidden behind it.
@@ -1144,6 +1159,11 @@ impl MainWindow {
             settings.update(cx, |view, cx| view.on_leave_embedded(window, cx));
         }
         self.settings_open = false;
+        self.state.update(cx, |state, _| {
+            state.cover_meeting(window.window_handle(), false)
+        });
+        let route = self.state.read(cx).route().clone();
+        self.activity.sync(&route, window, cx);
         self.sync_live_active(window, cx);
         if self.import_page.is_none() && self.state.read(cx).route() == &Route::Import {
             let page = cx.new(|cx| ImportSheet::page(self.state.clone(), window, cx));
@@ -1163,19 +1183,23 @@ impl MainWindow {
         }
         if let Some(focus) = prior_focus {
             focus.focus(window, cx);
-            let shell = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let _ = shell.update(cx, |this, cx| {
-                    let has_dialog =
-                        window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
-                    if !this.settings_open && !has_dialog && window.focused(cx).is_none() {
-                        this.focus_on_open(window, cx);
-                    }
-                });
-            });
+            Self::restore_missing_focus(window, cx);
         } else {
             self.focus_on_open(window, cx);
         }
+    }
+
+    fn restore_missing_focus(window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                let has_dialog =
+                    window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+                if !this.settings_open && !has_dialog && window.focused(cx).is_none() {
+                    this.focus_on_open(window, cx);
+                }
+            });
+        });
     }
 
     fn run_pending_leave_action(
@@ -1194,6 +1218,17 @@ impl MainWindow {
                 if let Some(place) = focus_place {
                     self.sync_route(window, cx);
                     self.schedule_command_place_focus(place, window, cx);
+                }
+            }
+            PendingLeaveAction::ReviewNotes(id) => {
+                self.state.update(cx, |state, _| state.review_notes(&id));
+                self.go(Route::meeting(id.clone()), cx);
+                self.sync_sidebar_targets(cx);
+                self.sync_route(window, cx);
+                if let Some((shown, meeting)) = &self.meeting
+                    && *shown == id
+                {
+                    meeting.update(cx, |view, cx| view.focus_notes(window, cx));
                 }
             }
             PendingLeaveAction::Route(route) => {
@@ -1455,7 +1490,14 @@ impl MainWindow {
             self.update_window_title(window, cx);
         }
         self.actions.sync(&route, keep_sidebar_focus, window, cx);
-        self.activity.sync(&route, window, cx);
+        if matches!(route, Route::Dictation)
+            && let Some(controller) = self.state.read(cx).dictation().cloned()
+        {
+            controller.update(cx, |ctl, cx| ctl.refresh_permissions(cx));
+        }
+        if !self.settings_open {
+            self.activity.sync(&route, window, cx);
+        }
         self.search.sync(&route, window, cx);
         self.today.sync(&route, window, cx);
         self.sync_live_active(window, cx);
@@ -2398,6 +2440,9 @@ impl MainWindow {
             overlay,
             host: self.host,
             selected_place: SidebarPlace::for_route(&self.shown.route),
+            postponed_update: crate::views::update::UpdateView::shared(&self.state, cx)
+                .read(cx)
+                .postponed_version(cx),
             cursor: self.sidebar_cursor,
             meetings_count: self.shown.meetings_count,
             review_count: self.shown.review_count,
@@ -2874,18 +2919,9 @@ impl MainWindow {
     fn app_banners(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (recording_banner, recording_controls) =
             self.recording_banners.read(cx).banner_presence(cx);
-        let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
-            .read(cx)
-            .banner_state(cx);
-        // A pending update can block recording and a missing index can hide
-        // meetings. Leave room for the explanation and action to wrap together.
-        // On short desks keep ordinary notices to one action and its focus ring.
         let height = window.viewport_size().height;
         let rem = window.rem_size();
-        let banner_height = if height < rem * 30.
-            && update_banner.is_none()
-            && !self.library_index_banner.has_controls()
-        {
+        let banner_height = if height < rem * 30. && !self.library_index_banner.has_controls() {
             kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
         } else {
             height / 3.
@@ -2895,16 +2931,11 @@ impl MainWindow {
         let banner_controls = !self.recording_confirmation_results.is_empty()
             || self.command_notice.is_some()
             || recording_controls
-            || update_banner
-                .as_ref()
-                .is_some_and(crate::views::update::UpdateBannerState::has_controls)
             || self.library_index_banner.has_controls()
             || self.shows_shell_worker_notice()
             || self.tray_notice.is_some();
-        let has_banners = banner_controls
-            || recording_banner
-            || update_banner.is_some()
-            || self.library_index_banner.is_shown();
+        let has_banners =
+            banner_controls || recording_banner || self.library_index_banner.is_shown();
         let banners = kit::scroll_y("app-banners")
             .debug_selector(|| "app-banners".into())
             .when(!banner_controls, |el| {
@@ -2975,9 +3006,6 @@ impl MainWindow {
                 )
             })
             .child(self.recording_banners.clone())
-            .child(crate::views::update::UpdateBanner(
-                crate::views::update::UpdateView::shared(&self.state, cx),
-            ))
             .child(crate::views::library::IndexBanner(self.library.clone()))
             .children(self.processing_notice(cx))
             .when_some(self.tray_notice, |shell, kind| {
@@ -3402,6 +3430,7 @@ impl Render for MainWindow {
                 .then(|| self.sidebar_element(sidebar_mode, false, window, cx));
         let overlay_sidebar = (navigation && sidebar_overlay)
             .then(|| self.sidebar_element(SidebarMode::Full, true, window, cx));
+        let updates = crate::views::update::UpdateView::shared(&self.state, cx);
         let theme = cx.theme();
         let content = self.content(cx);
         let body = div()
@@ -3498,6 +3527,9 @@ impl Render for MainWindow {
             && ((sidebar_mode != SidebarMode::Hidden && !sidebar_overlay)
                 || (sidebar_overlay && self.sidebar_visible));
         let has_top_bar = top_bar.is_some();
+        let update_card = (navigation && !self.settings_open && !sidebar_overlay)
+            .then(|| crate::views::update::UpdateView::main_card(&updates, cx))
+            .flatten();
         let main_card = div()
             .id("main-card-gutter")
             .debug_selector(|| "main-card-gutter".into())
@@ -3523,7 +3555,9 @@ impl Render for MainWindow {
                     .overflow_hidden()
                     .children(toolbar)
                     .child(banners)
-                    .child(body),
+                    .relative()
+                    .child(body)
+                    .children(update_card),
             );
         let rail_width = sidebar_rail_width(self.host, window.is_fullscreen(), window.rem_size());
         let sidebar_width = if sidebar_mode == SidebarMode::Rail {
@@ -15285,7 +15319,9 @@ mod tests {
                 // Meeting shortcut help closes with one primary action.
                 "menu.rs" => 1,
                 // The run-options footer and own-voice chooser each confirm one action.
-                "views/generate.rs" | "views/people/own_voice.rs" => 1,
+                // The summary split button and the submit action inside its options.
+                "views/generate.rs" => 2,
+                "views/people/own_voice.rs" => 1,
                 // Setup's footer advance and safe discard action, and its contextual action builder.
                 "views/setup/render/chrome.rs" => 2,
                 "views/setup/render/mod.rs" => 1,

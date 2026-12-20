@@ -82,21 +82,30 @@ const CONFLICT_CODES: [&str; 2] = ["template_changed", "already_exists"];
 /// `templates edit <id> --stdin` for an existing template, else `templates
 /// new <id> --stdin`.
 pub fn save_template_args(id: &str, existing: bool) -> Vec<OsString> {
-    args([
-        "templates",
-        if existing { "edit" } else { "new" },
-        id,
-        "--stdin",
-    ])
+    let command = if existing { "edit" } else { "new" };
+    if id.starts_with('-') {
+        args(["templates", command, "--stdin", "--", id])
+    } else {
+        args(["templates", command, id, "--stdin"])
+    }
 }
 
 /// `templates auto add | remove <id>`.
 pub fn auto_args(id: &str, on: bool) -> Vec<OsString> {
-    args(["templates", "auto", if on { "add" } else { "remove" }, id])
+    let command = if on { "add" } else { "remove" };
+    if id.starts_with('-') {
+        args(["templates", "auto", command, "--", id])
+    } else {
+        args(["templates", "auto", command, id])
+    }
 }
 
 fn remove_template_args(command: &str, id: &str, expected: &str) -> Vec<OsString> {
-    args(["templates", command, id, "--expect", expected])
+    if id.starts_with('-') {
+        args(["templates", command, "--expect", expected, "--", id])
+    } else {
+        args(["templates", command, id, "--expect", expected])
+    }
 }
 
 const FALLBACK_TEMPLATE_ID: &str = "template";
@@ -1086,6 +1095,35 @@ impl TemplatesSettings {
         );
     }
 
+    fn set_summary_default(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        let Some(template) = self.template(id) else {
+            return;
+        };
+        let (command, label) = if on {
+            (
+                if id.starts_with('-') {
+                    args(["enrich", "template", "set", "--", id])
+                } else {
+                    args(["enrich", "template", "set", id])
+                },
+                Key::SettingsTemplatesSummarySelected,
+            )
+        } else {
+            (
+                args(["enrich", "template", "clear", &format!("--expect={id}")]),
+                Key::SettingsTemplatesSummaryCleared,
+            )
+        };
+        self.run_write(
+            id,
+            command,
+            TemplateName::from(template),
+            label,
+            Key::SettingsTemplatesSummaryFailed,
+            cx,
+        );
+    }
+
     pub fn set_auto(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
         let name = self
             .template(id)
@@ -1304,6 +1342,7 @@ impl Render for TemplatesSettings {
             let p = providers.read(cx);
             p.is_loaded() && !p.has_error()
         });
+        let summary_default = config.enrichment.default_template.clone();
         let reason = if config.templates.auto.is_empty() {
             None
         } else if config.auto_enrich == broscribe_core::config::AutoEnrich::Off {
@@ -1375,8 +1414,9 @@ impl Render for TemplatesSettings {
                     .child(
                         kit::stack()
                             .items_stretch()
-                            .flex_1()
-                            .min_w(gpui::rems(14.))
+                            .flex_grow(1.)
+                            .flex_basis(gpui::rems(14.))
+                            .min_w_0()
                             .gap(kit::SPACE_HALF)
                             .child(crate::ui::heading(
                                 "settings-templates-heading",
@@ -1604,6 +1644,25 @@ impl Render for TemplatesSettings {
                         .small(),
                     )
                 });
+            let default_id = t.id.clone();
+            let default = Checkbox::new(("template-summary-default", ix))
+                .label(i18n::t_in(locale, Key::SettingsTemplatesSummaryDefault))
+                .accessibility_label(i18n::fmt_in(
+                    locale,
+                    Key::SettingsTemplatesSummaryDefaultAria,
+                    &[("name", name)],
+                ))
+                .checked(summary_default.as_deref() == Some(t.id.as_str()))
+                .disabled(
+                    !idle
+                        || self
+                            .row_status
+                            .values()
+                            .any(|(kind, _)| *kind == StatusKind::Pending),
+                )
+                .on_change(cx.listener(move |this, checked, _, cx| {
+                    this.set_summary_default(&default_id, *checked, cx)
+                }));
             let automatic = Checkbox::new(("template-auto", ix))
                 .label(i18n::t_in(locale, Key::SettingsTemplatesAutoCheckboxLabel))
                 .accessibility_label(i18n::fmt_in(
@@ -1673,20 +1732,39 @@ impl Render for TemplatesSettings {
                         .whitespace_normal()
                         .test_text(description.to_owned())
                     }))
+                    .child(default)
                     .child(automatic)
-                    .children(self.row_status.get(&t.id).map(|(kind, message)| {
-                        kit::status_line(
-                            format!("template-row-result-{}", t.id),
-                            *kind,
-                            message.text_in(locale),
-                            cx,
-                        )
-                    })),
+                    .children(
+                        self.row_status
+                            .get(&t.id)
+                            .filter(|(_, message)| match message {
+                                Feedback::Named(Key::SettingsTemplatesSummarySelected, _, None) => {
+                                    summary_default.as_deref() == Some(t.id.as_str())
+                                }
+                                Feedback::Named(Key::SettingsTemplatesSummaryCleared, _, None) => {
+                                    summary_default.is_none()
+                                }
+                                _ => true,
+                            })
+                            .map(|(kind, message)| {
+                                kit::status_line(
+                                    format!("template-row-result-{}", t.id),
+                                    *kind,
+                                    message.text_in(locale),
+                                    cx,
+                                )
+                            }),
+                    ),
             );
         }
         el = el.child(card);
-        let finished_deletions = self.row_status.iter().filter(|(id, (kind, _))| {
-            *kind == StatusKind::Done && !list.iter().any(|template| &template.id == *id)
+        let finished_deletions = self.row_status.iter().filter(|(id, (kind, message))| {
+            *kind == StatusKind::Done
+                && matches!(
+                    message,
+                    Feedback::Named(Key::SettingsTemplatesDeleteDone, _, None)
+                )
+                && !list.iter().any(|template| &template.id == *id)
         });
         el.children(finished_deletions.map(|(id, (kind, words))| {
             kit::status_line(
@@ -2038,10 +2116,22 @@ mod tests {
                 })
                 .unwrap();
         }
+        for on in [true, false] {
+            window
+                .update(cx, |t, _, cx| t.set_summary_default("bant", on, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
         let commands: Vec<String> = log(dir.path(), "args.log")
             .lines()
             .filter_map(|l| l.split(" --json ").nth(1).map(str::to_owned))
             .collect();
+        assert!(commands.iter().any(|c| c == "enrich template set bant"));
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "enrich template clear --expect=bant")
+        );
         assert_eq!(
             commands
                 .iter()

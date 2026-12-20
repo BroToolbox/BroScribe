@@ -541,6 +541,16 @@ impl LibraryView {
                         this.search_now(cx);
                     })),
             )
+            .child(
+                Checkbox::new("filter-no-summary")
+                    .debug_selector(|| "filter-no-summary".into())
+                    .label(i18n::t(Key::LibraryNoSummary, cx))
+                    .checked(self.filters.has_summary == Some(false))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.filters.has_summary = checked.then_some(false);
+                        this.search_now(cx);
+                    })),
+            )
     }
 
     fn filter_bar(&mut self, narrow: bool, compact: bool, cx: &Context<Self>) -> Div {
@@ -566,6 +576,39 @@ impl LibraryView {
                         .min_w_0(),
                 )
             })
+            .child(
+                div().w(rems(9.)).max_w_full().child(
+                    Picker::new(
+                        "meeting-view-filter",
+                        i18n::t(Key::LibraryView, cx),
+                        vec![
+                            OptionItem::new("all", i18n::t(Key::ActionsAll, cx)),
+                            OptionItem::new("needs", i18n::t(Key::ActivityGroupNeedsYou, cx)),
+                            OptionItem::new("recorded", i18n::t(Key::MeetingRecorded, cx)),
+                            OptionItem::new("imported", i18n::t(Key::MeetingImported, cx)),
+                        ],
+                        match (self.filters.needs_names, self.filters.source) {
+                            (Some(true), _) => "needs",
+                            (_, Some(Source::Recording)) => "recorded",
+                            (_, Some(Source::Import)) => "imported",
+                            _ => "all",
+                        },
+                        cx,
+                        |this, value, _, cx| {
+                            this.filters.source = None;
+                            this.filters.needs_names = None;
+                            match value {
+                                "needs" => this.filters.needs_names = Some(true),
+                                "recorded" => this.filters.source = Some(Source::Recording),
+                                "imported" => this.filters.source = Some(Source::Import),
+                                _ => {}
+                            }
+                            this.search_now(cx);
+                        },
+                    )
+                    .when(compact, |picker| picker.compact()),
+                ),
+            )
             .child(self.sort_picker(compact, cx).ml_auto())
     }
 
@@ -1655,7 +1698,7 @@ fn row_flag(hit: &MeetingHit, locale: Locale) -> Option<(kit::FlagKind, String)>
     }
 }
 
-fn waiting_phase_badge_and_status(
+pub(crate) fn waiting_phase_badge_and_status(
     row: &PendingRecordingRow,
     locale: crate::i18n::Locale,
 ) -> (kit::BadgeTone, String, Option<String>, bool) {
