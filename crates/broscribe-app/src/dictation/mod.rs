@@ -135,6 +135,12 @@ pub struct Session {
     translate_agreed: Option<String>,
     /// Picks sent and not yet answered.
     translate_pending: usize,
+    /// User explicitly picked "Don't translate" during Arming while config has
+    /// a default target; send `dictation.translate(None)` as soon as capture
+    /// starts so the agent does not keep its configured default.
+    translate_clear_on_start: bool,
+    /// Target picked during Arming, persisted to MRU once startup succeeds.
+    translate_remember_on_start: Option<String>,
     pub languages_open: bool,
     /// The popup's language search holds the keyboard, so Esc is the list's.
     pub picker_has_focus: bool,
@@ -370,6 +376,9 @@ impl DictationController {
         let wanted = shortcuts::bindings(self.config(cx), self.platform.host);
         if self.registered == Some(wanted) {
             self.refused = None;
+            if std::mem::take(&mut self.hotkeys_unavailable) {
+                cx.notify();
+            }
             return;
         }
         if self.refused == Some(wanted) {
@@ -377,6 +386,15 @@ impl DictationController {
         }
         self.hotkey_issues.clear();
         if wanted == HotkeyBindings::default() {
+            // Settle an active shortcut session before dropping its monitor so
+            // a Hold release or Escape is never lost.
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.can_cancel() && matches!(s.origin, Origin::Shortcut(_)))
+            {
+                self.cancel(cx);
+            }
             // Dropping the subscription releases every registration.
             self.hotkeys = None;
             self.registered = Some(wanted);
@@ -406,8 +424,15 @@ impl DictationController {
         };
         match report {
             Ok(report) => {
-                self.registered = Some(wanted);
-                self.refused = None;
+                if report.failed.is_empty() {
+                    self.registered = Some(wanted);
+                    self.refused = None;
+                } else {
+                    // Partial refusals (e.g. Fn before Input Monitoring is
+                    // granted) stay retryable via refresh_permissions().
+                    self.registered = None;
+                    self.refused = Some(wanted);
+                }
                 self.hotkeys_unavailable = false;
                 self.hotkey_issues = report.failed;
             }
@@ -422,13 +447,14 @@ impl DictationController {
         cx.notify();
     }
 
-    /// Arms the global Escape shortcut exactly while a started dictation can
-    /// still be cancelled and Esc is not the language search's.
+    /// Arms the global Escape shortcut while any dictation (including Arming)
+    /// can still be cancelled and Esc is not the language search's.
     fn sync_cancel_hotkey(&mut self) {
         let arm = !self.recording_shortcut
-            && self.session.as_ref().is_some_and(|s| {
-                s.can_cancel() && s.started && !(s.languages_open && s.picker_has_focus)
-            });
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.can_cancel() && !(s.languages_open && s.picker_has_focus));
         let Some(hotkeys) = &self.hotkeys else {
             self.cancel_armed = false;
             return;
@@ -442,10 +468,14 @@ impl DictationController {
         }
     }
 
-    /// Settings › Dictation records a shortcut: until it ends, shortcut
-    /// actions are ignored and Escape goes to the recorder.
-    pub fn set_recording_shortcut(&mut self, recording: bool) {
+    /// Settings › Dictation records a shortcut: cancels any active dictation
+    /// so no Hold release can be swallowed, ignores shortcut actions, and gives
+    /// Escape to the recorder until it ends.
+    pub fn set_recording_shortcut(&mut self, recording: bool, cx: &mut Context<Self>) {
         if self.recording_shortcut != recording {
+            if recording && self.session.as_ref().is_some_and(Session::can_cancel) {
+                self.cancel(cx);
+            }
             self.recording_shortcut = recording;
             self.sync_cancel_hotkey();
         }
@@ -595,6 +625,8 @@ impl DictationController {
             translate: translate.clone(),
             translate_agreed: translate,
             translate_pending: 0,
+            translate_clear_on_start: false,
+            translate_remember_on_start: None,
             languages_open: false,
             picker_has_focus: false,
             commands: None,
@@ -604,6 +636,7 @@ impl DictationController {
             delivering: false,
         });
         self.last_failure = None;
+        self.sync_cancel_hotkey();
         self.close_popup(cx);
         if config.popup != DictationPopupMode::None && self.popup_supported() {
             self.open_popup_later(serial, cx);
@@ -675,7 +708,9 @@ impl DictationController {
             return;
         }
         params.translate_to.clone_from(&session.translate);
-        session.translate_agreed.clone_from(&session.translate);
+        if !session.translate_clear_on_start {
+            session.translate_agreed.clone_from(&session.translate);
+        }
         let LinkSession {
             mut events,
             commands,
@@ -719,9 +754,15 @@ impl DictationController {
             LinkEvent::Started(_) => {
                 session.started = true;
                 session.phase = Phase::Listening;
+                let remember = session.translate_remember_on_start.take();
+                if std::mem::take(&mut session.translate_clear_on_start) {
+                    session.translate_pending += 1;
+                    session.send(LinkCommand::Translate(None));
+                }
                 if session.finish_requested {
                     session.send(LinkCommand::Finish);
                 }
+                self.remember_translate(remember, cx);
                 self.sync_cancel_hotkey();
             }
             LinkEvent::Dictation(DictationEvent::Level { level, .. }) => {
@@ -880,6 +921,7 @@ impl DictationController {
     /// translate). Before the agent is asked it goes with the start; after,
     /// the agent may refuse it, and the pick then rolls back.
     pub fn set_translate(&mut self, target: Option<String>, cx: &mut Context<Self>) {
+        let configured_default = self.config(cx).translation_target().is_some();
         let Some(session) = self
             .session
             .as_mut()
@@ -890,13 +932,15 @@ impl DictationController {
         session.translate.clone_from(&target);
         let asked = session.commands.is_some();
         if asked {
+            session.translate_clear_on_start = false;
+            session.translate_remember_on_start = None;
             session.translate_pending += 1;
             session.send(LinkCommand::Translate(target.clone()));
+        } else {
+            session.translate_clear_on_start = target.is_none() && configured_default;
+            session.translate_remember_on_start = target;
         }
         self.set_languages_open(false, cx);
-        if !asked {
-            self.remember_translate(target, cx);
-        }
         cx.notify();
     }
 
@@ -1255,27 +1299,91 @@ impl DictationController {
         cx.notify();
         let run = cx.background_spawn(async move { preparation.run() });
         cx.spawn(async move |this, cx| {
+            enum PlayStart {
+                Started,
+                Lost,
+                Failed,
+            }
             let prepared = run.await;
-            let played = state.update(cx, |state, _| match (prepared, state.player_owned(owner)) {
-                (Ok(prepared), Some(player)) => player
-                    .play_prepared(prepared, 0.0, None)
-                    .map_err(|error| tracing::warn!(code = error.code(), "playing dictation audio"))
-                    .is_ok(),
-                // Stopped or replaced meanwhile: not a failure.
-                (_, None) => true,
-                (Err(error), Some(_)) => {
-                    tracing::warn!(code = error.code(), "preparing dictation audio");
-                    false
-                }
-            });
-            if !played {
-                let _ = this.update(cx, |this, cx| {
-                    if this.playing.as_ref().is_some_and(|(_, o)| *o == owner) {
-                        this.stop_recent(cx);
-                        this.recent_issue = Some(RecentIssue::Play);
-                        cx.notify();
+            let outcome =
+                state.update(cx, |state, _| match (prepared, state.player_owned(owner)) {
+                    (Ok(prepared), Some(player)) => match player.play_prepared(prepared, 0.0, None)
+                    {
+                        Ok(()) => PlayStart::Started,
+                        Err(error) => {
+                            tracing::warn!(code = error.code(), "playing dictation audio");
+                            PlayStart::Failed
+                        }
+                    },
+                    // Stopped or replaced meanwhile: not a failure.
+                    (_, None) => PlayStart::Lost,
+                    (Err(error), Some(_)) => {
+                        tracing::warn!(code = error.code(), "preparing dictation audio");
+                        PlayStart::Failed
                     }
                 });
+            match outcome {
+                PlayStart::Failed => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.playing.as_ref().is_some_and(|(_, o)| *o == owner) {
+                            this.stop_recent(cx);
+                            this.recent_issue = Some(RecentIssue::Play);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                PlayStart::Lost => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.playing.as_ref().is_some_and(|(_, o)| *o == owner) {
+                            this.playing = None;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                PlayStart::Started => {}
+            }
+            // Poll only while this row still owns the player, settling Stop
+            // back to Play on EOF, ownership loss, or late playback failure.
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if !this.playing.as_ref().is_some_and(|(_, o)| *o == owner) {
+                        return false;
+                    }
+                    let polled = state.update(cx, |s, _| s.player_owned(owner).map(|p| p.poll()));
+                    match polled {
+                        Some(
+                            broscribe_platform::PlayerState::Loading { .. }
+                            | broscribe_platform::PlayerState::Playing { .. }
+                            | broscribe_platform::PlayerState::Paused { .. },
+                        ) => true,
+                        Some(broscribe_platform::PlayerState::Failed { .. }) => {
+                            this.stop_recent(cx);
+                            this.recent_issue = Some(RecentIssue::Play);
+                            cx.notify();
+                            false
+                        }
+                        Some(
+                            broscribe_platform::PlayerState::Finished { .. }
+                            | broscribe_platform::PlayerState::Stopped,
+                        ) => {
+                            this.stop_recent(cx);
+                            false
+                        }
+                        None => {
+                            this.playing = None;
+                            cx.notify();
+                            false
+                        }
+                    }
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
             }
         })
         .detach();

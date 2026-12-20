@@ -466,7 +466,7 @@ impl SettingsView {
             |this, _, cx| this.stop_recording(cx),
         ));
         if let Some(controller) = self.dictation_controller(cx) {
-            controller.update(cx, |ctl, _| ctl.set_recording_shortcut(true));
+            controller.update(cx, |ctl, cx| ctl.set_recording_shortcut(true, cx));
         }
         cx.notify();
     }
@@ -478,7 +478,7 @@ impl SettingsView {
             return;
         }
         if let Some(controller) = self.dictation_controller(cx) {
-            controller.update(cx, |ctl, _| ctl.set_recording_shortcut(false));
+            controller.update(cx, |ctl, cx| ctl.set_recording_shortcut(false, cx));
         }
         cx.notify();
     }

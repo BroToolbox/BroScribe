@@ -4,6 +4,7 @@
 //! Text never travels in argv or the global event bus: it arrives on the
 //! connection that started the dictation (design §3.2).
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -144,22 +145,54 @@ fn drain_terminal(
 /// raced it (it is normally already buffered).
 const DRAIN_WAIT: Duration = Duration::from_millis(200);
 
+fn drain_pre_start(
+    commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
+    pending: &mut VecDeque<LinkCommand>,
+) -> bool {
+    loop {
+        match commands.try_recv() {
+            Ok(LinkCommand::Cancel) => return true,
+            Ok(command) => pending.push_back(command),
+            Err(error) if error.is_closed() => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
 fn run(
     endpoint: &Endpoint,
     params: DictationStart,
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
+    let mut pending = VecDeque::new();
+    if drain_pre_start(commands, &mut pending) {
+        return Ok(());
+    }
     let mut client = connect(endpoint)?;
-    drive(&mut client, params, events, commands)
+    drive_with_pending(&mut client, params, events, commands, pending)
 }
 
+#[cfg(test)]
 fn drive(
     connection: &mut impl Connection,
     params: DictationStart,
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
+    drive_with_pending(connection, params, events, commands, VecDeque::new())
+}
+
+fn drive_with_pending(
+    connection: &mut impl Connection,
+    params: DictationStart,
+    events: &mpsc::UnboundedSender<LinkEvent>,
+    commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
+    mut pending: VecDeque<LinkCommand>,
+) -> Result<(), IpcError> {
+    if drain_pre_start(commands, &mut pending) {
+        return Ok(());
+    }
     let started: DictationStarted =
         connection
             .call(Call::DictationStart(params))
@@ -173,11 +206,15 @@ fn drive(
     let mut cancelled = false;
     loop {
         while !cancelled {
-            let command = match commands.try_recv() {
-                Ok(command) => command,
-                // The app let go of the dictation: closing cancels it.
-                Err(error) if error.is_closed() => LinkCommand::Cancel,
-                Err(_) => break,
+            let command = if let Some(command) = pending.pop_front() {
+                command
+            } else {
+                match commands.try_recv() {
+                    Ok(command) => command,
+                    // The app let go of the dictation: closing cancels it.
+                    Err(error) if error.is_closed() => LinkCommand::Cancel,
+                    Err(_) => break,
+                }
             };
             let call = match &command {
                 LinkCommand::Finish => Call::DictationFinish {
@@ -309,12 +346,22 @@ mod tests {
         replies: VecDeque<Result<Value, IpcError>>,
         events: VecDeque<DictationEvent>,
         calls: Vec<&'static str>,
+        /// Optional hook run right after `dictation.start` replies.
+        on_start: Option<Box<dyn FnOnce()>>,
     }
 
     impl Connection for Script {
         fn call(&mut self, call: Call) -> Result<Value, IpcError> {
-            self.calls.push(call.method());
-            self.replies.pop_front().expect("a scripted reply")
+            let method = call.method();
+            self.calls.push(method);
+            let reply = self.replies.pop_front().expect("a scripted reply");
+            if method == "dictation.start"
+                && reply.is_ok()
+                && let Some(on_start) = self.on_start.take()
+            {
+                on_start();
+            }
+            reply
         }
 
         fn next(&mut self, _: Instant) -> Result<Next, IpcError> {
@@ -362,23 +409,46 @@ mod tests {
         assert_eq!(received.len(), 2);
 
         // Without a buffered end, the refusal is the error.
+        let (commands, mut queue) = mpsc::unbounded();
         let mut script = Script {
             replies: VecDeque::from([
                 started(&id),
                 Err(IpcError::new("dictation_not_owned", "the dictation ended")),
             ]),
+            on_start: Some(Box::new(move || {
+                commands.unbounded_send(LinkCommand::Cancel).unwrap();
+            })),
             ..Script::default()
         };
-        let (commands, mut queue) = mpsc::unbounded();
-        commands.unbounded_send(LinkCommand::Cancel).unwrap();
         let error = drive(&mut script, DictationStart::default(), &events, &mut queue)
             .expect_err("nothing explains the refusal");
         assert_eq!(error.code, "dictation_not_owned");
     }
 
     #[test]
+    fn cancel_or_drop_before_start_never_calls_dictation_start() {
+        let (events, mut received) = mpsc::unbounded();
+
+        let (commands, mut queue) = mpsc::unbounded();
+        commands.unbounded_send(LinkCommand::Cancel).unwrap();
+        let mut script = Script::default();
+        drive(&mut script, DictationStart::default(), &events, &mut queue).unwrap();
+        assert!(script.calls.is_empty());
+        assert!(drain(&mut received).is_empty());
+
+        let (commands, mut queue) = mpsc::unbounded();
+        drop(commands);
+        let mut script = Script::default();
+        drive(&mut script, DictationStart::default(), &events, &mut queue).unwrap();
+        assert!(script.calls.is_empty());
+        assert!(drain(&mut received).is_empty());
+    }
+
+    #[test]
     fn translation_answers_reach_the_app_and_letting_go_cancels() {
         let id = DictationId::generate();
+        let (events, mut received) = mpsc::unbounded();
+        let (commands, mut queue) = mpsc::unbounded();
         let mut script = Script {
             replies: VecDeque::from([
                 started(&id),
@@ -389,17 +459,17 @@ mod tests {
             events: VecDeque::from([DictationEvent::Cancelled {
                 dictation_id: id.clone(),
             }]),
+            on_start: Some(Box::new(move || {
+                commands
+                    .unbounded_send(LinkCommand::Translate(Some("fr".into())))
+                    .unwrap();
+                commands
+                    .unbounded_send(LinkCommand::Translate(Some("de".into())))
+                    .unwrap();
+                drop(commands);
+            })),
             ..Script::default()
         };
-        let (events, mut received) = mpsc::unbounded();
-        let (commands, mut queue) = mpsc::unbounded();
-        commands
-            .unbounded_send(LinkCommand::Translate(Some("fr".into())))
-            .unwrap();
-        commands
-            .unbounded_send(LinkCommand::Translate(Some("de".into())))
-            .unwrap();
-        drop(commands);
         drive(&mut script, DictationStart::default(), &events, &mut queue).unwrap();
         assert_eq!(
             script.calls,

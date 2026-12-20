@@ -1969,7 +1969,7 @@ impl SettingsView {
                 if this.dictation.is_recording()
                     && let Some(controller) = weak.upgrade()
                 {
-                    controller.update(cx, |ctl, _| ctl.set_recording_shortcut(false));
+                    controller.update(cx, |ctl, cx| ctl.set_recording_shortcut(false, cx));
                 }
             }));
         }

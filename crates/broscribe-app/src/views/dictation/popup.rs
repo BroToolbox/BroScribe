@@ -286,6 +286,7 @@ pub struct DictationPopup {
     notch: bool,
     search: Entity<InputState>,
     applied: Size<Pixels>,
+    applied_position: DictationPopupPosition,
     focus: FocusHandle,
     /// The language list is open here.
     list_open: bool,
@@ -295,7 +296,7 @@ pub struct DictationPopup {
     /// The keyboard's row among the pickable rows.
     selected: usize,
     list_scroll: ScrollHandle,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// The rows of the list a person can pick, with their row index.
@@ -331,17 +332,27 @@ impl DictationPopup {
                 cx.notify();
             }
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.picker_focused {
+                this.picker_focused = false;
+                this.controller
+                    .update(cx, |ctl, _| ctl.set_picker_focus(false));
+                cx.notify();
+            }
+        });
+        let applied_position = Look::of(controller.read(cx), cx).position;
         Self {
             controller,
             notch,
             search,
             applied: content_size(None, DictationPopupMode::WithText, false),
+            applied_position,
             focus: cx.focus_handle(),
             list_open: false,
             picker_focused: false,
             selected: 0,
             list_scroll: ScrollHandle::new(),
-            _subscriptions: [watch, typed],
+            _subscriptions: [watch, typed, activation],
         }
     }
 
@@ -375,17 +386,20 @@ impl DictationPopup {
             )
         };
         let overlay = self.overlay(cx);
-        if wanted != self.applied {
-            let clearance = window.viewport_size().height - self.applied.height;
-            self.applied = wanted;
-            window.resize(size(wanted.width, wanted.height + clearance.max(px(0.))));
+        if wanted != self.applied || position != self.applied_position {
+            if wanted != self.applied {
+                let clearance = window.viewport_size().height - self.applied.height;
+                self.applied = wanted;
+                window.resize(size(wanted.width, wanted.height + clearance.max(px(0.))));
+            }
+            self.applied_position = position;
             if let Err(error) = overlay.reposition_dictation_popup(&*window, placement(position)) {
                 tracing::debug!(code = error.code(), "repositioning the dictation popup");
             }
-            // The popup follows the pointer's display, which may have no notch.
-            self.notch = position == DictationPopupPosition::Notch
-                && overlay.notch_geometry_at_pointer().is_some();
         }
+        // The popup follows the pointer's display, which may have no notch.
+        self.notch = position == DictationPopupPosition::Notch
+            && overlay.notch_geometry_at_pointer().is_some();
         if open && !self.list_open {
             self.list_open = true;
             self.selected = 0;
@@ -411,12 +425,12 @@ impl DictationPopup {
             Ok(OverlayFocus::Native)
         );
         self.picker_focused = focused;
-        if focused {
-            self.search.update(cx, |search, cx| {
-                search.set_value("", window, cx);
+        self.search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            if focused {
                 search.focus(window, cx);
-            });
-        }
+            }
+        });
         self.controller
             .update(cx, |ctl, _| ctl.set_picker_focus(focused));
     }
@@ -473,10 +487,15 @@ impl DictationPopup {
 
     fn rows(&self, cx: &App) -> Vec<LanguageRow> {
         let config = self.controller.read(cx).app_config(cx);
+        let query = if self.picker_focused {
+            self.search.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         language_rows(
             &config.effective_preferred_languages(),
             &config.dictation.recent_translate_languages,
-            &self.search.read(cx).value(),
+            &query,
             i18n::locale(cx),
             usize::MAX,
         )

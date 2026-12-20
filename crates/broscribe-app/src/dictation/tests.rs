@@ -675,17 +675,23 @@ fn shortcuts_wait_while_settings_records_one(cx: &mut TestAppContext) {
     let (_, fakes) = setup(cx, dir.path(), quiet);
     fakes
         .controller
-        .update(cx, |ctl, _| ctl.set_recording_shortcut(true));
+        .update(cx, |ctl, cx| ctl.set_recording_shortcut(true, cx));
     assert!(fakes.monitor.emit(HotkeyAction::Toggle));
     cx.run_until_parked();
     assert!(fakes.link.starts.lock().unwrap().is_empty());
     assert_eq!(phase(&fakes, cx), None);
     fakes
         .controller
-        .update(cx, |ctl, _| ctl.set_recording_shortcut(false));
+        .update(cx, |ctl, cx| ctl.set_recording_shortcut(false, cx));
     fakes.monitor.emit(HotkeyAction::Toggle);
     cx.run_until_parked();
     assert_eq!(fakes.link.starts.lock().unwrap().len(), 1);
+    // Starting to record cancels an active session so no release is swallowed.
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_recording_shortcut(true, cx));
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
 }
 
 #[gpui::test]
@@ -702,9 +708,12 @@ fn refused_shortcuts_never_count_as_registered(cx: &mut TestAppContext) {
     fakes.controller.read_with(cx, |ctl, cx| {
         assert!(ctl.notices(cx).contains(&Notice::ShortcutsUnavailable));
     });
-    // Back to what the platform holds: nothing to redo.
+    // Back to what the platform holds: nothing to redo, and the notice clears.
     edit_config(&state, cx, |c| c.dictation.ai_enabled = false);
     assert_eq!(fakes.monitor.calls(), defaults);
+    fakes.controller.read_with(cx, |ctl, cx| {
+        assert!(!ctl.notices(cx).contains(&Notice::ShortcutsUnavailable));
+    });
     // The refused set is tried again, and accepted this time.
     fakes
         .monitor
@@ -742,6 +751,15 @@ fn a_language_picked_during_the_chime_goes_with_the_start(cx: &mut TestAppContex
     );
     assert!(commands(&fakes).is_empty());
     let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    assert!(
+        Config::load(&data_dir)
+            .unwrap()
+            .dictation
+            .recent_translate_languages
+            .is_empty(),
+        "MRU waits for startup to succeed"
+    );
+    started(&fakes, cx);
     assert_eq!(
         Config::load(&data_dir)
             .unwrap()
@@ -862,4 +880,55 @@ fn the_popup_closes_after_the_result_and_never_outlives_a_quick_end(cx: &mut Tes
     cx.run_until_parked();
     assert!(popup_window(&fakes, cx).is_none());
     assert_eq!(cx.update(|cx| cx.windows().len()), before);
+}
+
+#[gpui::test]
+fn global_escape_cancels_during_arming_through_the_monitor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_state, fakes) = setup(cx, dir.path(), |c| {
+        c.dictation.sound_enabled = true;
+    });
+    fakes
+        .cues
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
+    assert_eq!(
+        fakes.monitor.calls().last(),
+        Some(&HotkeyCall::CancelActive(true))
+    );
+    assert!(fakes.monitor.emit(HotkeyAction::Cancel));
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), None);
+    assert_eq!(
+        fakes.monitor.calls().last(),
+        Some(&HotkeyCall::CancelActive(false))
+    );
+    assert!(fakes.link.starts.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn dont_translate_during_arming_overrides_a_configured_default(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_state, fakes) = setup(cx, dir.path(), |c| {
+        c.dictation.sound_enabled = true;
+        c.dictation.translate =
+            broscribe_core::dictation_config::DictationTranslateMode::Language("pt-BR".into());
+    });
+    fakes
+        .cues
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(None, cx));
+    fakes.cues.finish();
+    cx.run_until_parked();
+    started(&fakes, cx);
+    assert_eq!(commands(&fakes), [LinkCommand::Translate(None)]);
 }
