@@ -72,11 +72,11 @@ sign=(run_codesign --force --sign "$identity" --options runtime --entitlements "
 for binary in broscribe-worker broscribe; do
     "${sign[@]}" "$app/Contents/MacOS/$binary"
 done
-# The update runner needs no protected resource: same signer and hardened
-# runtime, no entitlements. Its signature is embedded, so the copy it runs
-# from outside the app keeps it.
-run_codesign --force --sign "$identity" --options runtime "${timestamp[@]}" \
-    "$app/Contents/MacOS/broscribe-update-runner"
+# Neither the offline recognizer nor the update runner needs entitlements.
+for binary in broscribe-transcribe broscribe-update-runner; do
+    run_codesign --force --sign "$identity" --options runtime "${timestamp[@]}" \
+        "$app/Contents/MacOS/$binary"
+done
 "${sign[@]}" "$helper"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

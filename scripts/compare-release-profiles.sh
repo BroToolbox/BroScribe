@@ -38,7 +38,7 @@ out_root="${CARGO_TARGET_DIR:-$repo/target}/profile-comparison"
 mkdir -p "$out_root"
 results="$out_root/results.tsv"
 printf 'profile\tmetric\trun\tvalue\n' >"$results"
-binaries=(broscribe-app broscribe broscribed broscribe-worker broscribe-update-runner)
+binaries=(broscribe-app broscribe broscribed broscribe-worker broscribe-transcribe broscribe-update-runner)
 
 now() { python3 -c 'import time; print(f"{time.monotonic():.3f}")'; }
 elapsed() { python3 -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.3f}")' "$1" "$2"; }
@@ -48,7 +48,7 @@ for profile in $profiles; do
     rm -rf "$target_dir"
     start="$(now)"
     CARGO_TARGET_DIR="$target_dir" cargo build --locked --profile "$profile" \
-        -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner
+        -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
     printf '%s\tclean_build_seconds\t1\t%s\n' "$profile" "$(elapsed "$start" "$(now)")" >>"$results"
     bin_dir="$target_dir/$profile"
     for binary in "${binaries[@]}"; do

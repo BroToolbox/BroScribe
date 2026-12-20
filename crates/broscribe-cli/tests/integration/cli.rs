@@ -7973,6 +7973,84 @@ fn settings_and_setup_use_effective_migrated_speaker_model_without_rewriting_con
 }
 
 #[test]
+fn cohere_transcribe_2_selects_offline_asr_and_honours_language_hints() {
+    let f = Fixture::new();
+    let id = "cohere-transcribe-2.0";
+    let used = f.json(&["models", "use", "asr", id]);
+    assert_eq!(used["live_model"]["id"], "parakeet-tdt-0.6b-v3");
+    let list = f.json(&["models", "list"]);
+    let row = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id)
+        .unwrap();
+    assert_eq!(row["runtime"], "transcribe");
+    assert_eq!(row["accuracy"], 5);
+    assert_eq!(row["speed"], 4);
+    assert_eq!(row["language_scores"]["pt"], 5);
+    assert_eq!(row["language_scores"]["zh"], 4);
+    assert_eq!(row["active_for"], serde_json::json!(["asr"]));
+    assert!(
+        list["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == id && p["active"] == true)
+    );
+
+    let wav = f.wav("synthetic.wav");
+    let imported = f.json(&["import", wav.to_str().unwrap(), "--lang", "pt-BR"]);
+    assert_eq!(imported["notes"], serde_json::json!([]));
+    let meeting = f.json(&["show", imported["meeting_id"].as_str().unwrap()]);
+    assert_eq!(meeting["languages"][0]["lang"], "pt-BR");
+}
+
+// Build the sibling with cargo build -p broscribe-transcribe. The CLI
+// verifies downloads (or BROSCRIBE_MODEL_MIRROR) in its own temporary profile.
+#[test]
+#[ignore = "needs both Cohere GGUF downloads and the built inference helper"]
+fn cohere_ggufs_transcribe_with_automatic_language_and_word_times() {
+    let f = Fixture::new();
+    let clip = f.tmp.path().join("in/example.wav");
+    write_wav(&clip, &broscribe_models::sample_clip_5s_pcm16k());
+    f.json_stdin(&["models", "use", "vad", "webrtc-vad"], "");
+    // A preference for Portuguese must not force Portuguese on an English clip.
+    f.json_stdin(&["settings", "preferred-languages", "pt-BR"], "");
+    for id in ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"] {
+        f.json_stdin(&["models", "pull", id], "");
+        f.json_stdin(&["models", "use", "asr", id, "--require-installed"], "");
+        let result = f.json_stdin(
+            &[
+                "import",
+                clip.to_str().unwrap(),
+                "--auto-language",
+                "--transcribe-only",
+                "--no-diarize",
+            ],
+            "",
+        );
+        let meeting = &result["meeting"];
+        assert_eq!(meeting["models"]["asr"], id);
+        let segments = meeting["segments"].as_array().unwrap();
+        let words: Vec<_> = segments
+            .iter()
+            .flat_map(|s| s["words"].as_array().unwrap())
+            .collect();
+        assert!(words.len() >= 4, "{id}");
+        assert!(
+            words
+                .iter()
+                .any(|w| w["text"].as_str().unwrap().eq_ignore_ascii_case("fellow"))
+        );
+        for w in words {
+            let (start, end) = (w["start"].as_f64().unwrap(), w["end"].as_f64().unwrap());
+            assert!(start >= 0.0 && start < end && end <= 5.001, "{id}");
+        }
+    }
+}
+
+#[test]
 fn builtin_webrtc_vad_lifecycle_and_moonshine_base_catalogue() {
     let f = Fixture::new();
 

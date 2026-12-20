@@ -49,6 +49,6 @@ docker run --rm --platform linux/arm64 --user 0:0 \
   -v broscribe-linux-target:/target -w /src "$tag" \
   sh -ec '
     # Keep the fixture example’s dev-dependency features out of the app build.
-    cargo build --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker
+    cargo build --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe
     cargo build --locked -p broscribe-core --example seed_showcase
   '

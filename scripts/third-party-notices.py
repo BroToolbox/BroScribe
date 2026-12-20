@@ -53,7 +53,7 @@ REPO = Path(__file__).resolve().parent.parent
 POLICY = REPO / "scripts" / "third-party-licenses.toml"
 NATIVE_MANIFEST = REPO / "third_party" / "sherpa-onnx" / "NATIVE_LICENSES.toml"
 ASSET_MANIFEST = REPO / "crates" / "broscribe-app" / "assets" / "ASSET_LICENSES.toml"
-SHIPPED_PACKAGES = ("broscribe-app", "broscribe-cli", "broscribed", "broscribe-worker", "broscribe-update-runner")
+SHIPPED_PACKAGES = ("broscribe-app", "broscribe-cli", "broscribed", "broscribe-worker", "broscribe-transcribe", "broscribe-update-runner")
 NATIVE_SYS_CRATE = "sherpa-onnx-sys"
 MAX_TEXT_BYTES = 1 << 20
 

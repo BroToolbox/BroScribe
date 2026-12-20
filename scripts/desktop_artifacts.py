@@ -17,7 +17,7 @@ REPO = SCRIPT.resolve().parent.parent
 APP_ID = "org.broscribe.BroScribe"
 DESKTOP = f"share/applications/{APP_ID}.desktop"
 ICONS = {f"share/icons/hicolor/{size}x{size}/apps/{APP_ID}.png": size for size in (22, 32, 64, 128)}
-BINARIES = ("broscribe-app", "broscribe", "broscribed", "broscribe-worker", "broscribe-update-runner")
+BINARIES = ("broscribe-app", "broscribe", "broscribed", "broscribe-worker", "broscribe-transcribe", "broscribe-update-runner")
 LICENCES = {"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "third-party-inventory.json", "build-info.json"}
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("linux-x64", "linux-x86_64", 62),

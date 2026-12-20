@@ -16,6 +16,7 @@
 //! types and the bounded persisted-admission reader, never platform services.
 
 pub mod agent;
+pub mod asr;
 pub mod capture;
 pub mod dictation;
 pub mod install_admission;

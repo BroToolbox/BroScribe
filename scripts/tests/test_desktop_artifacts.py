@@ -109,7 +109,10 @@ class DesktopArtifacts(unittest.TestCase):
         for platform in ("linux", "windows"):
             history = [set(layout) for layout in layouts[platform]]
             self.assertIn(release_files(platform == "linux"), history)
-        self.assertIn(release_files(True) - {"uninstall.sh"}, [set(layout) for layout in layouts["linux"]])
+            helper = "broscribe-transcribe" + (".exe" if platform == "windows" else "")
+            self.assertIn(release_files(platform == "linux") - {helper}, history)
+        self.assertIn(release_files(True) - {"uninstall.sh", "broscribe-transcribe"},
+                      [set(layout) for layout in layouts["linux"]])
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -579,6 +582,7 @@ class DesktopArtifacts(unittest.TestCase):
     def test_refresh_accepts_the_legacy_linux_layout_but_packaging_still_requires_uninstall(self):
         build, files = self.fixture(LINUX[0])
         files.pop("uninstall.sh")
+        files.pop("broscribe-transcribe")
         artifact = self.dist / "BroScribe-1.2.3-42-linux-x86_64.tar.gz"
         entries, installed = package.write_archive(artifact, files, linux=True)
         provenance = package.artifact_record(artifact, build, files["third-party-inventory.json"][0],
@@ -588,7 +592,7 @@ class DesktopArtifacts(unittest.TestCase):
         artifact.with_name(artifact.name + ".sha256").write_text(
             f"{provenance['artifact']['sha256']}  {artifact.name}\n")
         verify.verify(artifact, allow_legacy_layout=True)
-        with self.assertRaisesRegex(ValueError, "missing archive files: uninstall.sh"):
+        with self.assertRaisesRegex(ValueError, "missing archive files: broscribe-transcribe, uninstall.sh"):
             verify.verify(artifact)
 
     def test_refresh_checks_executable_bits_on_historical_resources(self):
@@ -614,7 +618,7 @@ class DesktopArtifacts(unittest.TestCase):
     def test_refresh_requires_one_exact_layout_from_the_history(self):
         _, files = self.fixture(WINDOWS)
         history = json.loads((REPO / "crates/broscribe-platform/src/release_layouts.json").read_text())
-        first = set(history["windows"][0])
+        first = set(history["windows"][-1])
         history["windows"] = [sorted(first | {"historical.txt"}), sorted(first | {"new.txt"})]
         layouts = self.root / "crates/broscribe-platform/src"
         layouts.mkdir(parents=True)
@@ -830,12 +834,24 @@ class DesktopArtifacts(unittest.TestCase):
         unts_signing = {
             "status": "authenticode-untimestamped", "thumbprint": "AABBCC", "subject": "CN=Synthetic",
         }
-        def ps_rows(status="Valid", thumbprint="aabbcc", has_timestamp=True):
+        def ps_rows(status="Valid", thumbprint="aabbcc", has_timestamp=True, names=BINARIES):
             return json.dumps([
                 {"name": f"{name}.exe", "status": status, "thumbprint": thumbprint, "has_timestamp": has_timestamp}
-                for name in BINARIES
+                for name in names
             ])
         with patch.object(verify.shutil, "which", return_value="/synthetic/pwsh"):
+            previous = set(BINARIES) - {"broscribe-transcribe"}
+            old_zip = self.root / "previous.zip"
+            with zipfile.ZipFile(old_zip, "w") as zf:
+                for name in previous:
+                    zf.writestr(f"{verify.ROOT}{name}.exe", make_pe_with_dll(b"KERNEL32.dll", with_security=True))
+            with patch.object(verify.subprocess, "run",
+                              return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(names=previous), "")):
+                verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in previous},
+                                                artifact=old_zip, check_authenticode=True)
+                with self.assertRaisesRegex(ValueError, "every shipping executable"):
+                    verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
             with patch.object(verify.subprocess, "run",
                               return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(has_timestamp=True), "")):
                 verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},

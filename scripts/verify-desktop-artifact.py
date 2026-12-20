@@ -341,7 +341,7 @@ def inspect(artifact: Path, suffix: str, target: str, machine: int, forbid: list
     return build, inventory_bytes, entries, installed, pe_authenticode
 
 
-def verify_windows_authenticode(artifact: Path, signing: dict) -> None:
+def verify_windows_authenticode(artifact: Path, signing: dict, expected_names: set[str]) -> None:
     """Verify Authenticode validity, signer thumbprint, and timestamp on Windows hosts."""
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if not shell:
@@ -352,8 +352,7 @@ def verify_windows_authenticode(artifact: Path, signing: dict) -> None:
         stage = Path(tmp)
         paths: list[str] = []
         with zipfile.ZipFile(artifact) as archive:
-            for name in sorted(BINARIES):
-                exe = f"{name}.exe"
+            for exe in sorted(expected_names):
                 target = stage / exe
                 target.write_bytes(archive.read(f"{ROOT}{exe}"))
                 paths.append(str(target))
@@ -384,7 +383,6 @@ def verify_windows_authenticode(artifact: Path, signing: dict) -> None:
         if isinstance(rows, dict):
             rows = [rows]
         by_name = {row["name"]: row for row in rows}
-        expected_names = {f"{name}.exe" for name in BINARIES}
         if set(by_name) != expected_names:
             raise ValueError("Windows Authenticode inspection did not return every shipping executable")
         for exe in sorted(expected_names):
@@ -437,7 +435,9 @@ def validate_windows_signing(signing: object, pe_authenticode: dict[str, bool], 
     if check_authenticode:
         if artifact is None:
             raise ValueError("artifact path is required for Windows Authenticode verification")
-        verify_windows_authenticode(artifact, signing)
+        # inspect() already required an exact release layout. Older releases
+        # can lack the speech helper, so check the executables in that layout.
+        verify_windows_authenticode(artifact, signing, set(pe_authenticode))
 
 
 def verify(artifact: Path, provenance: Path | None = None, forbid: list[str] = (),

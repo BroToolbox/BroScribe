@@ -42,7 +42,7 @@ check_free() {
 icon() { printf 'icons/hicolor/%sx%s/apps/%s.png' "$1" "$1" "$app_id"; }
 
 copy_release() {
-    for file in broscribe-app broscribe broscribed broscribe-worker broscribe-update-runner \
+    for file in broscribe-app broscribe broscribed broscribe-worker broscribe-transcribe broscribe-update-runner \
         LICENSE NOTICE THIRD_PARTY_NOTICES.txt third-party-inventory.json build-info.json install.sh uninstall.sh; do
         cp -p -- "$source_dir/$file" "$1/$file"
     done
