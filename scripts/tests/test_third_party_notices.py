@@ -206,6 +206,31 @@ class GenerateTests(unittest.TestCase):
         code, messages, _ = ws.generate()
         self.assertEqual((code, messages), (0, []))
 
+    def test_target_specific_text_for_a_second_version(self):
+        ws = Workspace(self)
+        ws.depend(ws.app, ws.crate("font", "MIT", {"LICENSE": MIT_TEXT}))
+        linux = "aarch64-unknown-linux-gnu"
+        review = ws.root / "font.txt"
+        review.write_bytes(MIT_TEXT.encode())
+        digest = hashlib.sha256(review.read_bytes()).hexdigest()
+        with ws.policy.open("a", encoding="utf-8") as policy:
+            policy.write(f'\n[[text]]\nname = "font"\nversion = "0.9.0"\nrequired_on = ["{linux}"]\n'
+                         f'license = "MIT"\nfile = "{review.name}"\nsha256 = "{digest}"\n')
+
+        def generate_linux():
+            return notices.generate(ws.metadata(), linux, ws.root / "linux", notices.Policy.load(ws.policy),
+                                    ws.native, None, False, APACHE)
+
+        self.assertEqual(ws.generate()[:2], (0, []))
+        code, messages = generate_linux()
+        self.assertEqual(code, 1)
+        self.assertIn("stale reviewed", messages[0])
+        ws.depend(ws.app, ws.crate("font", "MIT", version="0.9.0"))
+        self.assertEqual(generate_linux(), (0, []))
+        review.write_text("changed", encoding="utf-8")
+        self.assertEqual(generate_linux()[0], 1)
+        self.assertEqual(ws.generate()[0], 1)
+
     def test_linked_native_libraries_need_reviewed_entries(self):
         ws = Workspace(self)
         sys_crate = ws.crate("sherpa-onnx-sys", "Apache-2.0", {
@@ -389,9 +414,9 @@ class GenerateTests(unittest.TestCase):
             "target": "x86_64-unknown-linux-gnu",
             "packages": [
                 {
-                    "name": "gpui-pre",
-                    "version": "0.3.12",
-                    "source_url": "path+gpui-pre@0.3.12",
+                    "name": "gpui",
+                    "version": "0.3.0",
+                    "source_url": "path+gpui@0.3.0",
                     "license": "Apache-2.0",
                     "declared_license": "Apache-2.0",
                 },
@@ -423,7 +448,7 @@ class GenerateTests(unittest.TestCase):
             extracted_licenses={"LicenseRef-utf8proc-Unicode-data": "Unicode Data Files License text"},
         )
         by_name = {pkg["name"]: pkg for pkg in sbom["packages"]}
-        self.assertEqual(by_name["gpui-pre"]["downloadLocation"], "NOASSERTION")
+        self.assertEqual(by_name["gpui"]["downloadLocation"], "NOASSERTION")
         self.assertEqual(by_name["serde"]["downloadLocation"], "https://crates.io/crates/serde/1.0.228")
         self.assertEqual(by_name["fonts/Inter-Regular.ttf"]["downloadLocation"], "NOASSERTION")
         self.assertIn("Inter-4.1.zip", by_name["fonts/Inter-Regular.ttf"]["comment"])

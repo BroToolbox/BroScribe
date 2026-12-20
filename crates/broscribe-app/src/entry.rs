@@ -2105,7 +2105,7 @@ mod tests {
             let shell = slot.as_mut().unwrap();
             shell.show(None, cx);
             let other = cx
-                .open_window(gpui::WindowOptions::default(), |_, cx| {
+                .open_window_sync(gpui::WindowOptions::default(), |_, cx| {
                     cx.new(|_| gpui::Empty)
                 })
                 .unwrap();

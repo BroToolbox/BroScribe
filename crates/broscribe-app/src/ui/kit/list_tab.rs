@@ -914,14 +914,6 @@ struct NameHost {
     name: SharedString,
 }
 
-impl IntoElement for NameHost {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for NameHost {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1000,14 +992,6 @@ type A11yWrite = Box<dyn FnOnce(&mut gpui::A11ySubtreeBuilder)>;
 struct A11yHost {
     id: ElementId,
     write: Option<A11yWrite>,
-}
-
-impl IntoElement for A11yHost {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for A11yHost {
@@ -1116,14 +1100,6 @@ pub(crate) fn layered<E: IntoElement>(
     let id = id.into();
     let name = name.into();
     move |state, window, cx| named_layer(id.clone(), name.clone(), content(state, window, cx))
-}
-
-impl IntoElement for ListItem {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for ListItem {
@@ -1245,14 +1221,6 @@ pub struct KitList {
     pub(crate) items: Option<TabItems>,
     /// The view placed the list for this frame.
     pub(crate) placed: bool,
-}
-
-impl IntoElement for KitList {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for KitList {

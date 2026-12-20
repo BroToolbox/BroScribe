@@ -4,7 +4,7 @@ use broscribe_core::PersonId;
 use broscribe_core::index::{ActionItem, ActionSource};
 use broscribe_core::schema::ActionStatus;
 use gpui::assets::IconName;
-use gpui::component::{ActiveTheme as _, Disableable as _, scroll::ScrollableElement as _};
+use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::component::{Sizable as _, button::ButtonVariants as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -595,7 +595,7 @@ impl ActionsView {
                 .pr(kit::LIST_SCROLLBAR_GUTTER)
                 .min_h_0(),
             )
-            .vertical_scrollbar(&list_state);
+            .child(kit::vertical_scrollbar(&list_state));
         // Focus on the list is a ring around it; a fill is its selected
         // row's treatment. The page scrolls the list into view when it
         // takes focus.

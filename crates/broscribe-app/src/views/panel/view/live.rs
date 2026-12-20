@@ -1316,7 +1316,7 @@ impl RecordingPanel {
                             )
                             .child(body),
                     )
-                    .vertical_scrollbar(&self.live_scroll),
+                    .child(kit::vertical_scrollbar(&self.live_scroll)),
             )
             .into_any_element()
     }

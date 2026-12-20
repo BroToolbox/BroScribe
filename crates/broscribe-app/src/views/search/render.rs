@@ -1,9 +1,7 @@
 //! The global result cards and the variable-height result list.
 
 use broscribe_core::index::{MeetingHit, MetadataMatch};
-use gpui::component::{
-    ActiveTheme as _, button::ButtonVariants as _, scroll::ScrollableElement as _,
-};
+use gpui::component::{ActiveTheme as _, button::ButtonVariants as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement,
@@ -195,7 +193,7 @@ impl gpui::Render for SearchView {
                                     list.h(height).flex_none()
                                 })
                                 .child(results)
-                                .vertical_scrollbar(&self.list),
+                                .child(kit::vertical_scrollbar(&self.list)),
                         ),
                 )
             })

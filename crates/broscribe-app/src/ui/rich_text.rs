@@ -213,14 +213,6 @@ pub(crate) struct Prepainted {
     links: Vec<AnyElement>,
 }
 
-impl IntoElement for RichText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for RichText {
     type RequestLayoutState = Participant;
     type PrepaintState = Prepainted;
@@ -1027,9 +1019,8 @@ mod tests {
 
     /// INS-59: the selection is painted over the text's run backgrounds
     /// (a code span's) and under its glyphs and their lines. GPUI draws a
-    /// primitive over the ones it overlaps that were painted before it, in
-    /// `order`; the test platform keeps the scene's quads and underlines,
-    /// so the order is checked there.
+    /// batch in draw order, then by primitive kind (quads before underlines).
+    /// Quads in the same batch retain insertion order in the finished scene.
     #[gpui::test]
     fn a_selection_paints_between_backgrounds_and_text(cx: &mut TestAppContext) {
         let (_, cx) = linked(cx, true);
@@ -1051,8 +1042,9 @@ mod tests {
         let painted = |color: Hsla| {
             quads
                 .iter()
-                .filter(|quad| quad.background == Background::from(color))
-                .map(|quad| (quad.bounds, quad.order))
+                .enumerate()
+                .filter(|(_, quad)| quad.background == Background::from(color))
+                .map(|(index, quad)| (quad.bounds, (quad.order, index)))
                 .collect::<Vec<_>>()
         };
         let selected = painted(selection);
@@ -1073,7 +1065,10 @@ mod tests {
                 .iter()
                 .filter(|(b, _)| b.intersects(&underline.bounds))
             {
-                assert!(underline.order > *sel_order, "{underline:?} under {sel:?}");
+                assert!(
+                    underline.order >= sel_order.0,
+                    "{underline:?} under {sel:?}"
+                );
                 checked += 1;
             }
         }

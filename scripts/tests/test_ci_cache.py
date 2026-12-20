@@ -30,16 +30,20 @@ class CiCacheTests(unittest.TestCase):
         # Cargo.lock / Cargo.toml fallback within same base prefix: still safe.
         lock_fallback = "cargo-v2-Linux-X64-linux-x64-1111aaaa-9999dddd"
         self.assertTrue(ci_cache.should_normalize_vendor_mtimes(primary, lock_fallback))
-        # Different base prefix (gpui-pre/sherpa/toolchain changed): MUST NOT normalize.
+        # Different base prefix (gpui/sherpa/toolchain changed): MUST NOT normalize.
         base_changed = "cargo-v2-Linux-X64-linux-x64-ffffffff-3333cccc"
         self.assertFalse(ci_cache.should_normalize_vendor_mtimes(primary, base_changed))
 
-    def test_normalize_vendor_mtimes_only_touches_gpui_pre(self):
+    def test_normalize_vendor_mtimes_only_touches_gpui(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            gpui_file = root / "third_party/gpui-pre-0.3.12/src/lib.rs"
+            gpui_file = root / "third_party/gpui-0.3.0/src/gpui.rs"
             gpui_file.parent.mkdir(parents=True)
             gpui_file.write_text("pub fn ok() {}\n", encoding="utf-8")
+
+            platform_file = root / "third_party/gpui_platform_linux-0.3.0/Cargo.toml"
+            platform_file.parent.mkdir(parents=True)
+            platform_file.touch()
 
             other_file = root / "third_party/sherpa-onnx/pins.sh"
             other_file.parent.mkdir(parents=True)
@@ -47,7 +51,8 @@ class CiCacheTests(unittest.TestCase):
             other_mtime_before = int(other_file.stat().st_mtime)
 
             touched = ci_cache.normalize_vendor_mtimes(root)
-            self.assertEqual(1, touched)
+            self.assertEqual(2, touched)
+            self.assertEqual(ci_cache.FIXED_VENDOR_MTIME, int(platform_file.stat().st_mtime))
             self.assertEqual(ci_cache.FIXED_VENDOR_MTIME, int(gpui_file.stat().st_mtime))
             self.assertEqual(other_mtime_before, int(other_file.stat().st_mtime))
 
@@ -79,11 +84,11 @@ class CiCacheTests(unittest.TestCase):
             ws_build.mkdir()
 
             # Third-party artifacts (MUST be kept, including a hypothetical third-party `libruntime`).
-            tp_rlib = prof / "deps/libgpui_pre-fedcba9876543210.rlib"
+            tp_rlib = prof / "deps/libgpui-fedcba9876543210.rlib"
             tp_rlib.write_bytes(b"gpui")
             tp_runtime = prof / "deps/libruntime-fedcba9876543210.rlib"
             tp_runtime.write_bytes(b"thirdparty-runtime")
-            tp_fp = prof / ".fingerprint/gpui-pre-fedcba9876543210"
+            tp_fp = prof / ".fingerprint/gpui-fedcba9876543210"
             tp_fp.mkdir()
             tp_build = prof / "build/whisper-rs-sys-fedcba9876543210"
             tp_build.mkdir()
@@ -127,7 +132,7 @@ class CiCacheTests(unittest.TestCase):
             (ws_app_out / "broscribe_app-fedcba9876543210").write_bytes(b"ws-test-bin")
 
             # Third-party crate library + build-script executable under build/<tp>/<hash>/ (MUST be kept).
-            gpui_out = build / "gpui-pre/a22cd70123456789/out"
+            gpui_out = build / "gpui/a22cd70123456789/out"
             gpui_out.mkdir(parents=True)
             gpui_rlib = gpui_out / "libgpui-a22cd70123456789.rlib"
             gpui_rmeta = gpui_out / "libgpui-a22cd70123456789.rmeta"

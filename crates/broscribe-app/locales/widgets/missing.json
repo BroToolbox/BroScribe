@@ -1,0 +1,7 @@
+{
+  "_version": 2,
+  "component": {
+    "Input.Whole Word": {"fr": "Mot entier", "pt-BR": "Palavra inteira"},
+    "Table.SortPriority": {"pt-BR": "Ordenar por %{column}, prioridade %{priority}"}
+  }
+}

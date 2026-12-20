@@ -758,7 +758,7 @@ pub fn open_about_window(
     agent: Option<Entity<crate::daemon::DaemonClient>>,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
-    let handle = cx.open_window(about_window_options(cx), |window, cx| {
+    let handle = cx.open_window_sync(about_window_options(cx), |window, cx| {
         crate::ui::theme::follow_appearance(window, cx);
         let view = cx.new(|cx| {
             cx.observe_window_bounds(window, |_, window, cx| {

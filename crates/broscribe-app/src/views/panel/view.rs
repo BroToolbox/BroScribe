@@ -19,7 +19,6 @@ use gpui::Focusable as _;
 use gpui::base::ElementExt as _;
 use gpui::component::Sizable as _;
 use gpui::component::WindowExt as _;
-use gpui::component::scroll::ScrollableElement as _;
 
 fn meeting_title_in(locale: Locale, title: Option<&str>) -> &str {
     visible_meeting_title(title, true)

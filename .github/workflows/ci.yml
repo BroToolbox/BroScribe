@@ -277,11 +277,11 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: target
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
 
-      - name: Normalize vendored gpui-pre mtimes for cache hits
+      - name: Normalize vendored GPUI mtimes for cache hits
         env:
           CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
           CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
@@ -402,11 +402,11 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/linux-cargo-cache/target
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**', 'scripts/docker-linux-test.sh') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**', 'scripts/docker-linux-test.sh') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-
 
-      - name: Normalize vendored gpui-pre mtimes for cache hits
+      - name: Normalize vendored GPUI mtimes for cache hits
         env:
           CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
           CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
@@ -588,11 +588,11 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/bs
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
 
-      - name: Normalize vendored gpui-pre mtimes for cache hits
+      - name: Normalize vendored GPUI mtimes for cache hits
         env:
           CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
           CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
@@ -790,11 +790,11 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/bs
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
 
-      - name: Normalize vendored gpui-pre mtimes for cache hits
+      - name: Normalize vendored GPUI mtimes for cache hits
         env:
           CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
           CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}

@@ -3323,7 +3323,7 @@ mod tests {
                 taskbars: HashMap::new(),
             }))));
             let windows = std::array::from_fn::<_, 2, _>(|_| {
-                cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                cx.open_window_sync(gpui::WindowOptions::default(), |window, cx| {
                     let view = cx.new(|_| gpui::Empty);
                     cx.new(|cx| gpui::component::Root::new(view, window, cx))
                 })
@@ -5131,18 +5131,13 @@ mod tests {
                     let keycap = cx.theme().tokens.muted;
                     let scale = window.scale_factor();
                     let rem = window.rem_size();
-                    let keycaps: Vec<_> = window
-                        .painted_quads()
-                        .into_iter()
-                        .filter(|quad| quad.background == keycap.background)
-                        .collect();
+                    let keycaps = crate::ui::kit::painted_boxes(window, keycap.background);
                     // Keycaps scrolled out of the body are not painted.
                     assert!(
                         !keycaps.is_empty(),
                         "{size:?} {width}×{height}: the keycaps are painted"
                     );
-                    for quad in keycaps {
-                        let (b, mask) = (quad.bounds, quad.content_mask.bounds);
+                    for (b, mask) in keycaps {
                         // Only the keycaps in view: the body scrolls.
                         if b.origin.y.0 >= mask.origin.y.0 + mask.size.height.0
                             || b.origin.y.0 + b.size.height.0 <= mask.origin.y.0
@@ -5526,7 +5521,7 @@ mod tests {
         for minimizable in [true, false] {
             let window = cx
                 .update(|cx| {
-                    cx.open_window(
+                    cx.open_window_sync(
                         gpui::WindowOptions {
                             is_minimizable: minimizable,
                             ..Default::default()

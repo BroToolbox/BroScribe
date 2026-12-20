@@ -140,6 +140,10 @@ const RAW_METHODS: &[&str] = &[
     "overflow_scrollbar",
     "overflow_x_scrollbar",
     "overflow_y_scrollbar",
+    // The decoration methods also install their own keyboard scrolling.
+    "scrollbar",
+    "vertical_scrollbar",
+    "horizontal_scrollbar",
 ];
 const RAW_FUNCTIONS: &[&str] = &["list", "uniform_list", "v_virtual_list", "h_virtual_list"];
 

@@ -73,7 +73,7 @@ fn show_with_focus(
     let mut assistant = None;
     let mut options = window_options(cx);
     options.focus = focus;
-    let window = match cx.open_window(options, |window, cx| {
+    let window = match cx.open_window_sync(options, |window, cx| {
         theme::follow_appearance(window, cx);
         window.set_window_title(i18n::t(Key::SetupFrameWindow, cx));
         let setup = cx.new(|cx| SetupAssistant::new(state, deps, window, cx));

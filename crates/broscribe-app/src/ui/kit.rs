@@ -46,7 +46,7 @@ mod surfaces;
 
 pub use actions::*;
 pub use controls::{Button, Checkbox, Input, Switch, Textarea};
-pub(crate) use date_field::{DateField, DateFieldEvent};
+pub(crate) use date_field::{DateField, DateFieldEvent, DateSelection};
 #[cfg(test)]
 pub(crate) use focus_harness::{
     assert_named_choices, assert_owned_region, assert_tab_region, assert_tab_region_after,
@@ -56,7 +56,8 @@ pub(crate) use focus_harness::{
 pub(crate) use focus_ring::{control_focus_ring, focus_ring};
 pub(crate) use focus_scroll::{
     LIST_OVERDRAW, RING_OUTSET, ScrollArea, focus_context, focus_list_item, focus_target,
-    list_state, reveal_active_row_start, scroll_y, show_list_item, virtual_list, virtual_rows,
+    list_state, reveal_active_row_start, scroll_y, show_list_item, vertical_scrollbar,
+    virtual_list, virtual_rows,
 };
 pub use layers::*;
 pub use layout::*;
@@ -3285,6 +3286,32 @@ pub fn mascot(path: &'static str, size: f32) -> impl IntoElement {
 }
 
 #[cfg(test)]
+type DeviceBounds = gpui::Bounds<gpui::ScaledPixels>;
+
+/// GPUI splits a rounded fill into an interior and edge strips. Each
+/// carries the original bounds and its own clip. Group them by box so
+/// tests measure the extent actually painted, in device pixels.
+#[cfg(test)]
+pub(crate) fn painted_boxes(
+    window: &Window,
+    fill: gpui::Background,
+) -> Vec<(DeviceBounds, DeviceBounds)> {
+    let mut boxes: Vec<(DeviceBounds, DeviceBounds)> = Vec::new();
+    for quad in window.painted_quads() {
+        if quad.background != fill {
+            continue;
+        }
+        let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+        if let Some((_, extent)) = boxes.iter_mut().find(|(bounds, _)| *bounds == quad.bounds) {
+            *extent = extent.union(&visible);
+        } else {
+            boxes.push((quad.bounds, visible));
+        }
+    }
+    boxes
+}
+
+#[cfg(test)]
 pub(crate) fn painted_primary_actions(window: &mut Window, cx: &mut App) -> Vec<String> {
     window.draw(cx).clear(cx);
     let primary: gpui::Background = cx.theme().tokens.button_primary.into();
@@ -3785,6 +3812,8 @@ mod tests {
         let mut rings = Vec::new();
         for disabled in [false, true] {
             let (view, visual) = cx.add_window_view(|_, cx| Probe(cx.focus_handle(), disabled));
+            // GPUI Kit shows a button's ring only after keyboard input.
+            visual.simulate_keystrokes("tab");
             visual.update(|window, cx| {
                 let focus = view.read(cx).0.clone();
                 window.focus(&focus, cx);

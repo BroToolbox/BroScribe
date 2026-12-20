@@ -1,0 +1,12 @@
+[upstream]
+name = "gpui_platform_linux"
+version = "0.3.0"
+license = "Apache-2.0"
+archive = "https://static.crates.io/crates/gpui_platform_linux/gpui_platform_linux-0.3.0.crate"
+sha256 = "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51"
+published_at = "2026-12-09T17:49:31Z"
+omitted_files = ["Cargo.lock", ".cargo_vcs_info.json"]
+
+[patch.accesskit]
+purpose = "Use the same AccessKit API as the GPUI base and update the linux adapter in lockstep."
+files = ["Cargo.toml"]

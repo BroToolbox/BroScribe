@@ -989,18 +989,17 @@ impl LibraryView {
                 }
             }),
             cx.subscribe(&date_picker, |this, picker, _: &DateFieldEvent, cx| {
-                let value = picker.read(cx).date(cx);
-                match value.start().zip(value.end()) {
-                    Some((start, end)) => this.filters.date = Some(DateFilter::Custom(start, end)),
+                match picker.read(cx).date(cx) {
+                    kit::DateSelection::Range(Some((start, end))) => this.filters.date = Some(DateFilter::Custom(start, end)),
                     // Clear: no dates, so no date filter (round 15,
                     // R15C-1: the button said "Choose dates" while the old
                     // range still hid meetings). The empty field stays for
                     // the next range, with focus on it.
-                    None if !value.is_some() => {
+                    kit::DateSelection::Range(None) => {
                         this.filters.date = None;
                         this.custom_date_open = true;
                     }
-                    None => return,
+                    kit::DateSelection::Single(_) => return,
                 }
                 this.search_now(cx);
             }),
@@ -1184,11 +1183,7 @@ impl LibraryView {
             self.clear_custom_date(window, cx);
             if let Some(DateFilter::Custom(start, end)) = self.filters.date {
                 self.date_picker.update(cx, |picker, cx| {
-                    picker.set_date(
-                        gpui::component::calendar::Date::Range(Some(start), Some(end)),
-                        window,
-                        cx,
-                    );
+                    picker.set_date(kit::DateSelection::Range(Some((start, end))), window, cx);
                 });
             }
             self.search_input.update(cx, |input, cx| {
@@ -2135,11 +2130,7 @@ impl LibraryView {
     fn clear_custom_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.custom_date_open = false;
         self.date_picker.update(cx, |picker, cx| {
-            picker.set_date(
-                gpui::component::calendar::Date::Range(None, None),
-                window,
-                cx,
-            );
+            picker.set_date(kit::DateSelection::Range(None), window, cx);
         });
     }
 

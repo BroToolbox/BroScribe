@@ -27,7 +27,6 @@ use broscribe_core::ops;
 use broscribe_core::schema::Meeting;
 use broscribe_platform::paths::{AppPaths, FileActions, SavePath};
 use broscribe_platform_native::NativePlatform;
-use gpui::base::ElementExt as _;
 use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -455,7 +454,6 @@ pub struct ExportForm {
     timestamps: bool,
     format: ExportFormat,
     running: bool,
-    focus_first: bool,
     notice: Option<ExportError>,
 }
 
@@ -470,7 +468,6 @@ impl ExportForm {
             timestamps: true,
             format: ExportFormat::Markdown,
             running: false,
-            focus_first: true,
             notice: None,
         }
     }
@@ -660,7 +657,8 @@ impl Render for ExportForm {
             ));
         }
         let timestamps = self.timestamps;
-        let initial_focus = std::mem::take(&mut self.focus_first);
+        // GPUI Kit moves focus to the dialog's first tab stop after layout.
+        // Advancing again here would skip the first available section.
         div()
             .id("export-form")
             .min_w_0()
@@ -670,11 +668,6 @@ impl Render for ExportForm {
             .flex()
             .flex_col()
             .gap_3()
-            .when(initial_focus, |el| {
-                el.on_prepaint(|_, window, cx| {
-                    window.defer(cx, |window, cx| window.focus_next(cx));
-                })
-            })
             .child(crate::ui::heading("export-include", t(Key::ExportInclude)))
             .child(sections)
             .child(crate::ui::kit::focus_target(

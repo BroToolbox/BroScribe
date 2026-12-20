@@ -1,0 +1,12 @@
+[upstream]
+name = "gpui_platform_macos"
+version = "0.3.0"
+license = "Apache-2.0"
+archive = "https://static.crates.io/crates/gpui_platform_macos/gpui_platform_macos-0.3.0.crate"
+sha256 = "c824aeadb7d718d6407c7cb61912844a89e948085419446b641af737657d3afd"
+published_at = "2026-12-09T17:58:25Z"
+omitted_files = ["Cargo.lock", ".cargo_vcs_info.json"]
+
+[patch.accesskit]
+purpose = "Use the same AccessKit API as the GPUI base and update the macos adapter in lockstep."
+files = ["Cargo.toml"]

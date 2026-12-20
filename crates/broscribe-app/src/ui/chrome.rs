@@ -798,7 +798,7 @@ mod tests {
         report_client_decorations(cx);
         let window = cx.update(|cx| {
             let bounds = Bounds::maximized(None, cx);
-            cx.open_window(
+            cx.open_window_sync(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     is_minimizable: false,

@@ -4928,7 +4928,7 @@ impl Render for TranscriptView {
                 .size_full()
                 .pr(kit::LIST_SCROLLBAR_GUTTER),
             )
-            .vertical_scrollbar(&state)
+            .child(kit::vertical_scrollbar(&state))
             .on_prepaint(move |bounds, window, cx| {
                 page.set(bounds.size.height);
                 // Keep the viewport stable while the thumb is held. The
@@ -5102,7 +5102,7 @@ impl Render for RecordingPanel {
                         .pr(kit::LIST_SCROLLBAR_GUTTER)
                         .child(upper),
                 )
-                .vertical_scrollbar(&self.header_scroll)
+                .child(kit::vertical_scrollbar(&self.header_scroll))
         };
         let header;
         let mut footer = None;
@@ -5863,7 +5863,7 @@ impl Render for RecordingPanel {
                             .children(content)
                             .children(scrolling_footer.map(kit::focus_context)),
                     )
-                    .vertical_scrollbar(scroll),
+                    .child(kit::vertical_scrollbar(scroll)),
             )
         } else {
             root.children(command_notice)
@@ -5878,7 +5878,7 @@ impl Render for RecordingPanel {
                             .flex_1()
                             .min_h_0()
                             .child(content)
-                            .vertical_scrollbar(&self.details_scroll)
+                            .child(kit::vertical_scrollbar(&self.details_scroll))
                             .into_any_element()
                     } else {
                         content.into_any_element()

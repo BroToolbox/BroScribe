@@ -27,6 +27,7 @@ use std::rc::Rc;
 
 use super::list_tab::{self, KitList, ListItem, ListTab, TabItems};
 use gpui::base::ElementExt as _;
+use gpui::component::scroll::{Scrollbar, ScrollbarHandle};
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
     InteractiveElement, Interactivity, IntoElement, LayoutId, ListState, ParentElement, Pixels,
@@ -38,6 +39,19 @@ use gpui::{
 /// ring band and the kit's `focus_ring` band are both 3 px. A reveal shows
 /// the control dilated by this much so the ring is never clipped.
 pub(crate) const RING_OUTSET: Pixels = px(3.);
+
+/// Draw the scrollbar alongside the kit scroll area. GPUI Kit's
+/// `ScrollableElement::vertical_scrollbar` also scrolls the parent on Tab
+/// before our reveal pass, leaving the focus ring outside the viewport.
+/// Only the kit knows about ring space, nested areas and manual scrolling.
+#[track_caller]
+pub(crate) fn vertical_scrollbar(handle: &(impl ScrollbarHandle + Clone)) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .debug_selector(|| "scrollbar-overlay".into())
+        .child(Scrollbar::vertical(handle).viewport_from_layout())
+}
 
 enum Kind {
     Target { include_context: bool },
@@ -641,14 +655,6 @@ impl ParentElement for ScrollArea {
     }
 }
 
-impl IntoElement for ScrollArea {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ScrollArea {
     type RequestLayoutState = Option<AnyElement>;
     type PrepaintState = ();
@@ -776,14 +782,6 @@ impl Element for ScrollArea {
         }
         #[cfg(test)]
         trace::painted(window.window_handle().window_id());
-    }
-}
-
-impl IntoElement for FocusScroll {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
 
