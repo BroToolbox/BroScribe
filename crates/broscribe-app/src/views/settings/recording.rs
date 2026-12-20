@@ -344,7 +344,7 @@ impl SettingsView {
             .when_else(
                 vertical,
                 |el| el.w_full().min_w_0().flex_none(),
-                |el| el.flex_1().min_w(gpui::rems(15.)),
+                |el| el.flex_grow(1.).flex_basis(gpui::rems(15.)).min_w_0(),
             )
             .child(crate::ui::subheading("settings-mic-title", label).text_role(TextRole::Label))
             .child(muted(
@@ -448,11 +448,17 @@ impl SettingsView {
                 );
             }
             Some(Err(cause)) => {
-                let card = settings_card(cx).child(settings_card_row(false, cx).child(
-                    kit::retry_line("meeting-apps-error", cause.clone(), cx, |this, _, cx| {
-                        this.load_meeting_apps(cx)
-                    }),
-                ));
+                let card =
+                    settings_card(cx).child(settings_card_row(false, cx).child(kit::retry_line(
+                        "meeting-apps-error",
+                        failure_text(
+                            i18n::t_in(locale, Key::FeedbackSettingsMeetingApps),
+                            &cause.user_text_in(locale),
+                            "",
+                        ),
+                        cx,
+                        |this, _, cx| this.load_meeting_apps(cx),
+                    )));
                 return settings_section(
                     "recording-meeting-apps",
                     i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
@@ -528,7 +534,7 @@ impl SettingsView {
                         kit::status_line(
                             format!("meeting-app-result-{}", app.id),
                             *kind,
-                            text.clone(),
+                            text.text_in(locale),
                             cx,
                         )
                     })),

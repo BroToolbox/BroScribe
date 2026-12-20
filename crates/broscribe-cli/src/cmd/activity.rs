@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use broscribe_core::activity::{self, ActivityItem, ActivitySnapshot, RecordingSessionLookup};
 use broscribe_core::process::ProcessProbe;
@@ -12,6 +13,10 @@ use broscribe_platform_native::NativePlatform;
 use serde_json::json;
 
 use crate::Ctx;
+
+// A native stream can start successfully but deliver no events. Only an
+// explicit --watch subscriber pays for this periodic reconciliation.
+const MAX_WATCH_SILENCE: Duration = Duration::from_secs(15);
 
 pub(super) fn run(ctx: &mut Ctx<'_>, watch: bool) -> Result<()> {
     let config = ctx.config()?;
@@ -50,6 +55,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, watch: bool) -> Result<()> {
         ctx.json,
         ctx.out,
         &cli,
+        MAX_WATCH_SILENCE,
     )
 }
 
@@ -130,6 +136,7 @@ fn watch_items(
     json: bool,
     out: &mut dyn Write,
     cli: &str,
+    max_silence: Duration,
 ) -> Result<()> {
     // Subscribe before reading the queue so changes concurrent with the
     // first snapshot are seen. Coalesce bursts into one outstanding refresh.
@@ -175,14 +182,15 @@ fn watch_items(
             .filter_map(|item| item.expires_at)
             .chain(next_lease_check)
             .min();
-        // A completion or a worker lease can expire with no further writes.
-        let wake = if let Some(at) = expiry {
-            let wait = at.signed_duration_since(now()).to_std().unwrap_or_default();
-            wakeups.recv_timeout(wait)
-        } else {
-            wakeups.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        };
-        if wake == Err(RecvTimeoutError::Disconnected) {
+        // Keep earlier completion and worker lease deadlines. A missed
+        // change must not leave the initial (possibly empty) snapshot stuck.
+        let wait = expiry.map_or(max_silence, |at| {
+            at.signed_duration_since(now())
+                .to_std()
+                .unwrap_or_default()
+                .min(max_silence)
+        });
+        if wakeups.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
             return Ok(());
         }
     }
@@ -230,8 +238,6 @@ fn write_items(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use broscribe_core::MeetingId;
     use broscribe_core::activity::ActivityVerb;
     use broscribe_core::config::Config;
@@ -246,9 +252,18 @@ mod tests {
 
     #[test]
     fn watch_emits_a_snapshot_then_a_filesystem_driven_update() {
+        check_new_job(true, MAX_WATCH_SILENCE);
+    }
+
+    #[test]
+    fn watch_recovers_a_new_job_when_the_native_stream_stays_silent() {
+        check_new_job(false, Duration::from_millis(10));
+    }
+
+    fn check_new_job(notify: bool, max_silence: Duration) {
         struct Pipe<'a> {
             lib: &'a Library,
-            watcher: &'a FakeLibraryWatcher,
+            watcher: Option<&'a FakeLibraryWatcher>,
             bytes: Vec<u8>,
             flushed: bool,
         }
@@ -276,7 +291,9 @@ mod tests {
                     })
                     .unwrap();
                 let record = queue.job_dir(&job).join(broscribe_core::queue::JOB_JSON);
-                assert_eq!(self.watcher.trigger(self.lib.root(), vec![record]), 1);
+                if let Some(watcher) = self.watcher {
+                    assert_eq!(watcher.trigger(self.lib.root(), vec![record]), 1);
+                }
                 Ok(())
             }
         }
@@ -286,11 +303,12 @@ mod tests {
         let watcher = FakeLibraryWatcher::default();
         let mut pipe = Pipe {
             lib: &lib,
-            watcher: &watcher,
+            watcher: notify.then_some(&watcher),
             bytes: Vec::new(),
             flushed: false,
         };
         let probe = FakeProcessProbe::new(1);
+        let started = std::time::Instant::now();
         watch_items(
             &lib,
             &watcher,
@@ -298,8 +316,15 @@ mod tests {
             true,
             &mut pipe,
             "broscribe",
+            max_silence,
         )
         .unwrap();
+        if notify {
+            assert!(
+                started.elapsed() < max_silence,
+                "the native wakeup must precede reconciliation"
+            );
+        }
         let lines: Vec<serde_json::Value> = String::from_utf8(pipe.bytes)
             .unwrap()
             .lines()
@@ -376,6 +401,7 @@ mod tests {
                 true,
                 &mut pipe,
                 "broscribe",
+                MAX_WATCH_SILENCE,
             );
             let _ = done.send(());
             assert!(watchdog.join().unwrap(), "watch missed the lease expiry");
@@ -579,6 +605,7 @@ mod tests {
             true,
             &mut out,
             "broscribe",
+            MAX_WATCH_SILENCE,
         )
         .unwrap();
 

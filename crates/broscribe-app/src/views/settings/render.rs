@@ -66,33 +66,7 @@ impl SettingsView {
 
     #[cfg(test)]
     fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let warning_desc = {
-            let config = self.state.read(cx).config();
-            let catalog = self.state.read(cx).model_catalog().read(cx);
-            let active_profile = catalog
-                .list()
-                .profiles
-                .iter()
-                .find(|profile| profile.asr == config.profile.asr);
-            let language = self.language.read(cx).value();
-            active_profile
-                .filter(|profile| {
-                    !language.is_empty()
-                        && !profile.languages.iter().any(|code| {
-                            code == "*"
-                                || code.eq_ignore_ascii_case(language.as_ref())
-                                || language
-                                    .split_once('-')
-                                    .is_some_and(|(base, _)| code.eq_ignore_ascii_case(base))
-                        })
-                })
-                .map(|profile| {
-                    (
-                        profile.description.clone(),
-                        crate::ui::format::language_display_name_in(i18n::locale(cx), &language),
-                    )
-                })
-        };
+        let warning_desc = self.speech_language_warning(cx);
         let heading = i18n::t(Key::SettingsSpeechLanguageHeading, cx);
         let picker = self.render_language_picker_control(heading.into(), cx);
         kit::field(
@@ -1870,6 +1844,39 @@ impl SettingsView {
             .children(
                 self.library_switch_status(cx)
                     .map(|status| status.flex_none().p(kit::SPACE_4)),
+            )
+            .when(
+                matches!(
+                    page,
+                    SettingsPage::Storage
+                        | SettingsPage::Updates
+                        | SettingsPage::About
+                        | SettingsPage::General
+                        | SettingsPage::Privacy
+                ) && crate::views::meeting::pending_notes(cx).is_some(),
+                |pane| {
+                    pane.child(
+                        div().flex_none().px(kit::SPACE_4).child(
+                            Button::new("settings-review-notes")
+                                .label(i18n::t_in(locale, Key::MeetingNotesReview))
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let Some(id) = crate::views::meeting::pending_notes(cx) else {
+                                        return;
+                                    };
+                                    if !crate::ui::settings_window::leave_to(
+                                        crate::ui::PendingLeaveAction::ReviewNotes(id.clone()),
+                                        cx,
+                                    ) {
+                                        this.state.update(cx, |state, cx| {
+                                            state.review_notes(&id);
+                                            state.navigate(crate::state::Route::meeting(id), cx);
+                                        });
+                                    }
+                                })),
+                        ),
+                    )
+                },
             )
             .child(content)
             .into_any_element()

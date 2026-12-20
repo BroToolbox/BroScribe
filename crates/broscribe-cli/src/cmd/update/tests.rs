@@ -2510,7 +2510,7 @@ fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
 
 #[test]
 fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_confirm() {
-    for detached in [false, true] {
+    for (detached, interrupted) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut world = if detached {
             World::after_exit()
         } else {
@@ -2539,6 +2539,48 @@ fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_conf
             assert_eq!(status, 0, "{value}");
             value["fence"].as_u64().unwrap()
         };
+        if interrupted {
+            if detached {
+                // The CLI test harness runs outside the fake installation.
+                // Model the path a packaged CLI supplies for a replay.
+                let mut handoff = Handoff::load(&world.data_dir()).unwrap().unwrap();
+                assert_eq!(handoff.installation_root, world.root);
+                handoff.executable = world.root.join("broscribe.exe");
+                handoff.save().unwrap();
+            }
+            // Crash after the rollback proof and phase have been persisted.
+            let moves = world.platform.log().len();
+            world
+                .platform
+                .set_fault(Some(FakeFault::CrashBeforeChange(moves)));
+            let crashed = catch_unwind(AssertUnwindSafe(|| {
+                if detached {
+                    world.run_runner(&probe);
+                } else {
+                    world.run(&["update", "rollback", "--yes"]);
+                }
+            }));
+            world.platform.set_fault(None);
+            assert!(crashed.is_err());
+            if detached {
+                // The simulated agent keeps holds in memory. Persist the one
+                // the detached runner needs while that agent is stopped.
+                use broscribe_ipc::install_admission::Persisted;
+                let path = Persisted::path(&world.data_dir());
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                broscribe_core::fsutil::write_json_atomic(
+                    &path,
+                    &Persisted {
+                        last_fence: fence,
+                        held: Some(broscribe_ipc::InstallHold {
+                            fence,
+                            durable: true,
+                        }),
+                    },
+                )
+                .unwrap();
+            }
+        }
         let library = broscribe_core::Library::open(world.agent().model().library.clone()).unwrap();
         let mut person =
             broscribe_core::schema::Person::new(library.new_person_id(), "Avery Example");
@@ -2547,9 +2589,17 @@ fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_conf
         if detached {
             let (report, runner) = world.run_runner(&probe);
             assert_eq!(runner_failure(&report), broscribe_updates::codes::DOWNGRADE);
-            assert_eq!(runner.stops.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                runner.stops.load(Ordering::SeqCst),
+                usize::from(interrupted)
+            );
+            assert!(report.agent_start_error.is_none());
         } else {
-            let (status, value) = world.run(&["update", "rollback", "--yes"]);
+            let (status, value) = if interrupted {
+                world.run(&["update", "recover"])
+            } else {
+                world.run(&["update", "rollback", "--yes"])
+            };
             assert_eq!(status, 1, "{value}");
             assert_eq!(code(&value), broscribe_updates::codes::DOWNGRADE);
         }
@@ -2930,7 +2980,11 @@ fn interrupted_after_exit_recovery_hands_off_profile_and_home_protection() {
         &world.data_dir(),
         &world.deps(true).paths.default_library_dir(),
     );
-    assert!(Handoff::load(&world.data_dir()).unwrap().is_none());
+    let saved = Handoff::load(&world.data_dir()).unwrap().unwrap();
+    assert!(matches!(
+        saved.action,
+        broscribe_update_runner::HandoffAction::Install { .. }
+    ));
     world.assert_held(fence);
 
     let (status, value) = world.run(&["update", "recover"]);

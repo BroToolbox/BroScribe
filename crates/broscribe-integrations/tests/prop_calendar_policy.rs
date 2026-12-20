@@ -322,6 +322,8 @@ fn prop_allows_policy_accepts_explicit_choices_both_ways_with_a_stable_id() {
         for event_id in [Some("a".repeat(64)), None] {
             for choice in policies {
                 let event = UpcomingEvent {
+                    conflicting_start: false,
+                    details_omitted: false,
                     event_id: event_id.clone(),
                     title: Some("Synthetic".into()),
                     start: now,

@@ -21,7 +21,7 @@ const PLAIN_SUBJECT_CHARS: usize = 67;
 const QP_LINE_OCTETS: usize = 75;
 
 /// An unsent e-mail for the person's mail client to open.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct EmailDraft {
     pub to: Vec<String>,
     pub subject: String,
@@ -29,7 +29,7 @@ pub struct EmailDraft {
 }
 
 /// A calendar event for the person's calendar app to import.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct CalendarInviteDraft {
     pub uid: String,
     pub title: String,
@@ -41,12 +41,101 @@ pub struct CalendarInviteDraft {
 }
 
 /// One follow-up action for the clipboard or the system Reminders list.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct TaskDraft {
     pub title: String,
     pub owner: Option<String>,
     /// A human label such as “Friday”, shown as written.
     pub due: Option<String>,
+}
+
+/// The user-visible outgoing fields only. Never serialize the meeting or its private notes.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct FollowUp {
+    pub mail: EmailDraft,
+    pub invite: CalendarInviteDraft,
+    pub tasks: Vec<TaskDraft>,
+    pub summary_stale: bool,
+}
+
+impl FollowUp {
+    pub fn from_meeting(
+        meeting: &crate::schema::Meeting,
+        people: &crate::render::PeopleLookup,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        use crate::render::{enrichment_who, substitute_speakers};
+        if !meeting.import_kind.is_meeting() {
+            return Err(Error::InvalidInput("Follow-up needs a meeting.".into()));
+        }
+        let title = meeting
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled meeting");
+        Ok(Self::localized(
+            meeting,
+            title,
+            now,
+            |e, text| substitute_speakers(meeting, &e.line_people, text, people),
+            |e, a| {
+                enrichment_who(
+                    meeting,
+                    &e.line_people,
+                    a.owner_speaker,
+                    a.owner_name.as_deref(),
+                    people,
+                )
+            },
+        ))
+    }
+
+    /// The app localizes placeholder names. Eligibility and outgoing fields stay shared.
+    pub fn localized(
+        meeting: &crate::schema::Meeting,
+        title: &str,
+        now: DateTime<Utc>,
+        text: impl Fn(&crate::schema::Enrichment, &str) -> String,
+        owner: impl Fn(&crate::schema::Enrichment, &crate::schema::Action) -> Option<String>,
+    ) -> Self {
+        let title = title.replace(char::is_control, " ");
+        let summary_stale = crate::ops::enrichment_is_stale(meeting);
+        let mut body = String::new();
+        let mut tasks = Vec::new();
+        if let Some(e) = meeting.enrichment.as_ref().filter(|_| !summary_stale) {
+            body = text(e, &e.summary);
+            tasks.extend(
+                e.actions
+                    .iter()
+                    .filter(|a| a.status == crate::schema::ActionStatus::Open && !a.stale)
+                    .map(|a| TaskDraft {
+                        title: text(e, &a.text),
+                        owner: owner(e, a).filter(|s| !s.is_empty()),
+                        due: a.due.map(|date| date.to_string()),
+                    }),
+            );
+        }
+        let invite = CalendarInviteDraft {
+            uid: format!("{}-{}", meeting.id, now.timestamp_micros()),
+            title: title.clone(),
+            start: now + Duration::days(7),
+            duration_minutes: 30,
+            attendees: Vec::new(),
+            agenda: body.clone(),
+            dtstamp: now,
+        };
+        let mail = EmailDraft {
+            to: Vec::new(),
+            subject: title,
+            body,
+        };
+        Self {
+            mail,
+            invite,
+            tasks,
+            summary_stale,
+        }
+    }
 }
 
 impl EmailDraft {
@@ -137,6 +226,11 @@ pub fn validate_task_drafts(tasks: &[TaskDraft]) -> Result<()> {
 
 /// One line per task: `- [ ] Title (Owner, due Friday)`.
 pub fn format_task_list(tasks: &[TaskDraft]) -> String {
+    format_task_list_with(tasks, |due| format!("due {due}"))
+}
+
+/// Keep the same checklist syntax when the UI localizes the due date.
+pub fn format_task_list_with(tasks: &[TaskDraft], format_due: impl Fn(&str) -> String) -> String {
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     tasks
         .iter()
@@ -152,7 +246,7 @@ pub fn format_task_list(tasks: &[TaskDraft]) -> String {
                         .iter()
                         .map(|due| one_line(due))
                         .filter(|due| !due.is_empty())
-                        .map(|due| format!("due {due}")),
+                        .map(|due| format_due(&due)),
                 )
                 .collect();
             if !details.is_empty() {

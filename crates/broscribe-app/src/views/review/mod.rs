@@ -546,7 +546,6 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
         .any(|entry| entry.too_short)
         .then(|| ops::ShortReviewPreview::read_using(config, &queue, &mut files));
     let mut fences = HashMap::new();
-    let mut voice_meetings = HashMap::new();
     let mut rows = Vec::new();
     let mut without_transcript = Vec::new();
     for entry in queue.entries {
@@ -569,13 +568,7 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
                 .map(|(m, _)| review_samples(m, item.speaker_id))
                 .unwrap_or_default(),
             fence: meeting.as_ref().map(|(_, fence)| Arc::clone(fence)),
-            voice_meeting: meeting.as_ref().map(|(m, _)| {
-                Arc::clone(
-                    voice_meetings
-                        .entry(m.id.clone())
-                        .or_insert_with(|| Arc::new((*m).clone())),
-                )
-            }),
+            voice_meeting: meeting.as_ref().map(|(m, _)| Arc::clone(m)),
             entry,
         });
     }
@@ -665,7 +658,7 @@ fn read_meeting<'a>(
     files: &'a mut ops::ReviewFiles<'_>,
     fences: &mut HashMap<MeetingId, Arc<SpeakerFence>>,
     id: &MeetingId,
-) -> Option<(&'a Meeting, Arc<SpeakerFence>)> {
+) -> Option<(&'a Arc<Meeting>, Arc<SpeakerFence>)> {
     let (_, meeting) = files.find(id).ok()?;
     let fence = fences
         .entry(id.clone())

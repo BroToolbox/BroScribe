@@ -2516,6 +2516,46 @@ mod relations;
 mod templates;
 
 #[test]
+fn missing_summary_count_uses_meetings_date_boundaries_and_excludes_other_audio() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let first = ts("2026-11-10T13:00:00Z");
+    let second = ts("2026-11-12T09:00:00Z");
+    let index = reader(&lib);
+    assert_eq!(index.count_meetings_without_summary().unwrap(), 2);
+    assert_eq!(
+        index
+            .count_meetings_without_summary_between(first, second)
+            .unwrap(),
+        1
+    );
+    drop(index);
+
+    downgrade_to_v11(&lib);
+    let legacy = Index::open_unmigrated(lib.root()).unwrap();
+    assert_eq!(
+        legacy
+            .count_meetings_without_summary_between(first, second)
+            .unwrap(),
+        1
+    );
+    drop(legacy);
+
+    let mut import = lib.load_meeting(&mid(M1)).unwrap();
+    import.import_kind = crate::schema::ImportKind::OtherAudio;
+    lib.write(|tx| tx.save_meeting(&import)).unwrap();
+    rebuild(&lib);
+    let index = reader(&lib);
+    assert_eq!(
+        index
+            .count_meetings_without_summary_between(first, second)
+            .unwrap(),
+        0
+    );
+    assert_eq!(index.count_meetings_without_summary().unwrap(), 1);
+}
+
+#[test]
 fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     use crate::schema::ImportKind;
     let (_tmp, lib) = setup();

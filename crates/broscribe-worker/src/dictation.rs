@@ -115,8 +115,8 @@ impl Worker<'_> {
         progress: &mut impl FnMut(WorkerReply) -> Result<()>,
     ) -> Result<WorkerReply> {
         check_cancelled(cancelled)?;
-        let (config, fresh_err) = match (&request, Config::load(self.data_dir)) {
-            (_, Ok(config)) => {
+        let (config, fresh_err) = match (&request, Config::load_effective(self.data_dir)) {
+            (_, Ok((config, _))) => {
                 self.local_config = Some(config.clone());
                 (config, None)
             }

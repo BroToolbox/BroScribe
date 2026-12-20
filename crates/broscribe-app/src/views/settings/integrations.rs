@@ -5904,7 +5904,7 @@ mod tests {
         assert_eq!(node(&unread, "calendars-intro").0, Role::Label);
         assert_eq!(
             node(&unread, "calendar-system-calendar-heading"),
-            (Role::Heading, "Calendars on this Mac")
+            (Role::Heading, "Calendars on this computer")
         );
         assert_eq!(
             node(&unread, "calendar-system-calendar-disclosure"),
@@ -6139,7 +6139,7 @@ mod tests {
             visual.simulate_resize(gpui::size(gpui::px(830.), gpui::px(1300.)));
             let tree = visual.update(draw_and_read);
             let has = |label| tree.nodes.iter().any(|node| node.name == label);
-            assert_eq!(has("Calendars on this Mac"), supported);
+            assert_eq!(has("Calendars on this computer"), supported);
             assert_eq!(has("Sign in with Microsoft…"), !supported);
             if supported {
                 assert!(has(i18n::t_in(Locale::EnUs, Key::CalendarNativeDisclosure)));
@@ -6370,7 +6370,7 @@ mod tests {
             .iter()
             .find(|node| node.role == "AlertDialog")
             .unwrap();
-        assert_eq!(node.name, "Disconnect calendars on this Mac?");
+        assert_eq!(node.name, "Disconnect calendars on this computer?");
         assert!(node.description.contains("clears its cached events"));
         assert!(
             node.description

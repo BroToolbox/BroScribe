@@ -89,9 +89,8 @@ impl CaptionTracker {
                         return false;
                     }
                     let old = &self.latest[*key];
-                    old.text == text
-                        || (folded_name(&old.speaker_name) == folded
-                            && rolling_revision(&old.text, &text))
+                    folded_name(&old.speaker_name) == folded
+                        && (old.text == text || rolling_revision(&old.text, &text))
                 });
                 existing.cloned().unwrap_or_else(|| {
                     self.sequence += 1;
@@ -176,6 +175,20 @@ mod tests {
         let rolled = t.update(vec![raw(None, "Você", "world again tomorrow")], 7.0, &[]);
         assert_eq!(rolled[0].caption_id, first[0].caption_id);
     }
+    #[test]
+    fn identical_words_without_ids_stay_with_their_speakers() {
+        let mut tracker = CaptionTracker::default();
+        let a = || raw(None, "Daria", "alpha beta gamma delta");
+        let b = || raw(None, "Niko", "alpha beta gamma delta");
+        let first = tracker.update(vec![a()], 3.0, &[]);
+        let second = tracker.update(vec![a(), b()], 6.0, &[]);
+        assert_ne!(first[0].caption_id, second[0].caption_id);
+        assert!(tracker.update(vec![b()], 7.0, &[]).is_empty());
+        let next = tracker.update(vec![a()], 8.0, &[]);
+        assert_eq!(next[0].start_s, 6.);
+        assert_eq!(next[0].revision, 1);
+    }
+
     #[test]
     fn speaker_revision_replaces_same_app_caption() {
         let mut t = CaptionTracker::default();

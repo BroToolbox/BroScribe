@@ -803,9 +803,14 @@ pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) ->
             .enrichment
             .default_template
         }
-        DefaultTemplateCmd::Clear => {
+        DefaultTemplateCmd::Clear { expect } => {
             Config::update(data_dir, |c| {
                 ctx.check_request_cancelled()?;
+                if expect.is_some() && c.enrichment.default_template != expect {
+                    return Err(Error::InvalidInput(
+                        "The default template changed. Review it before clearing it.".into(),
+                    ));
+                }
                 c.enrichment.default_template = None;
                 Ok(())
             })?

@@ -1,14 +1,13 @@
 //! Bounded library reads and display data for Today.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::{
-    ActionItem, ActionQuery, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery,
+    ActionItem, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery,
 };
 use broscribe_core::render::PeopleLookup;
-use broscribe_core::schema::{ActionStatus, Meeting};
+use broscribe_core::schema::Meeting;
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
 
 use crate::i18n::{self, Key, Locale, PluralKey};
@@ -20,11 +19,13 @@ pub(super) const RECENT_LIMIT: usize = 6;
 pub(super) const NEEDS_LIMIT: usize = 4;
 const PREVIEW_CHARS: usize = 220;
 const ACTION_PREVIEW_LIMIT: usize = 5;
-const ACTION_PAGE_SIZE: usize = 64;
 
 #[derive(Default)]
 pub(super) struct LibraryRows {
     pub recent: Vec<Recent>,
+    pub missing_summaries_today: usize,
+    pub speakers_to_check: usize,
+    pub recorded_today: bool,
     pub actions: ActionPreview,
     pub action_error: bool,
     pub review: Vec<ReviewNeed>,
@@ -57,6 +58,7 @@ pub(super) struct Recent {
     pub hit: MeetingHit,
     pub preview: Option<Preview>,
     pub recording_session: Option<String>,
+    pub calendar_occurrence: Option<String>,
 }
 
 pub(super) enum Preview {
@@ -226,7 +228,29 @@ impl LibraryRows {
             ),
         };
         let index = index.with_review_config(config);
-        let hits = recent_hits(&index).map_err(IndexProblem::unreadable)?;
+        let day = crate::views::library::LibraryFilters {
+            date: Some(crate::views::library::DateFilter::Today),
+            ..Default::default()
+        }
+        .query();
+        let missing_summaries_today = match (day.since, day.until) {
+            (Some(start), Some(end)) => index
+                .count_meetings_without_summary_between(start, end)
+                .map_err(IndexProblem::unreadable)?,
+            _ => 0,
+        };
+        // The entire local date is displayed. Prepare the naming queue just
+        // once for that date instead of once for every 64 meetings.
+        let mut today = index
+            .search_meetings(&day)
+            .map_err(IndexProblem::unreadable)?;
+        today.retain(|hit| hit.provisional_session_id.is_none());
+        let recorded_today = !today.is_empty();
+        let hits = if recorded_today {
+            today
+        } else {
+            recent_hits(&index).map_err(IndexProblem::unreadable)?
+        };
         let profiles = lib.list_people().unwrap_or_default();
         let names = ReviewNames {
             unnamed_self: profiles
@@ -235,10 +259,17 @@ impl LibraryRows {
                 .map(|p| p.id.clone()),
         };
         let people = PeopleLookup::new(profiles);
+        // Resolve every card from one folder scan. A missing or unreadable
+        // meeting still gets its indexed row, just without a preview.
+        let lookup = (!hits.is_empty())
+            .then(|| lib.meeting_lookup_tolerant().ok())
+            .flatten();
         let recent = hits
             .into_iter()
             .map(|hit| {
-                let loaded = lib.load_meeting(&hit.meeting_id).ok();
+                let loaded = lookup
+                    .as_ref()
+                    .and_then(|lookup| lookup.load(&hit.meeting_id).ok());
                 let recording_session = loaded
                     .as_ref()
                     .and_then(broscribe_core::lifecycle::recording_session)
@@ -250,18 +281,31 @@ impl LibraryRows {
                     hit,
                     preview,
                     recording_session,
+                    calendar_occurrence: loaded.and_then(|m| m.calendar_occurrence),
                 }
             })
             .collect();
         let action_error = actions.is_err();
-        let review = if include_review {
+        let (review, speakers_to_check) = if include_review {
             ops::review_work(lib, config)
-                .map_or_else(|_| Vec::new(), |work| review_needs(work, &names))
+                .map(|work| {
+                    let count = work
+                        .queue
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.needs_name())
+                        .count();
+                    (review_needs(work, &names), count)
+                })
+                .unwrap_or_default()
         } else {
-            Vec::new()
+            Default::default()
         };
         Ok(Self {
             recent,
+            recorded_today,
+            speakers_to_check,
+            missing_summaries_today,
             actions: actions.unwrap_or_default(),
             action_error,
             review,
@@ -300,62 +344,17 @@ fn preview(text: &str) -> String {
 }
 
 fn read_actions(lib: &Library, index: &Index) -> Result<ActionPreview> {
-    let today = chrono::Local::now().date_naive();
-    let mut preview = ActionPreview::default();
-    // Due today includes people other than Me and unassigned manual actions.
-    // Keep the existing personal preview independent, including name/alias matches.
-    let all = ActionQuery {
-        status: Some(ActionStatus::Open),
-        ..Default::default()
+    let today = index.open_actions_due_on(chrono::Local::now().date_naive())?;
+    let (total, items) = match lib.self_person()? {
+        Some(me) => index.open_action_preview(me.id, ACTION_PREVIEW_LIMIT)?,
+        None => (0, Vec::new()),
     };
-    let mut request = CursorRequest::first(ACTION_PAGE_SIZE);
-    loop {
-        let page = index.list_actions_page(&all, &request)?;
-        for item in page
-            .items
-            .into_iter()
-            .filter(|item| item.due == Some(today))
-        {
-            preview.due_count += 1;
-            if preview.today.len() < ACTION_PREVIEW_LIMIT {
-                preview.today.push(item);
-            }
-        }
-        let Some(cursor) = page.next_cursor else {
-            break;
-        };
-        request = CursorRequest::after(cursor, ACTION_PAGE_SIZE);
-    }
-    let Some(me) = lib.self_person()? else {
-        return Ok(preview);
-    };
-    let query = ActionQuery {
-        owner: Some(me.id),
-        status: Some(ActionStatus::Open),
-        ..ActionQuery::default()
-    };
-    let mut request = CursorRequest::first(ACTION_PAGE_SIZE);
-    // The index pages newest meetings first. Keep the earliest due items
-    // seen on any page and count every match from the same index revision.
-    let order = |item: &ActionItem| (item.due.is_none(), item.due, Reverse(item.started_at));
-    loop {
-        let page = index.list_actions_page(&query, &request)?;
-        preview.total += page.items.len();
-        for item in page.items {
-            let key = order(&item);
-            let position = preview.items.partition_point(|other| order(other) <= key);
-            if position < ACTION_PREVIEW_LIMIT {
-                if preview.items.len() == ACTION_PREVIEW_LIMIT {
-                    preview.items.pop();
-                }
-                preview.items.insert(position, item);
-            }
-        }
-        match page.next_cursor {
-            Some(cursor) => request = CursorRequest::after(cursor, ACTION_PAGE_SIZE),
-            None => return Ok(preview),
-        }
-    }
+    Ok(ActionPreview {
+        total,
+        items,
+        due_count: today.len(),
+        today,
+    })
 }
 
 fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {

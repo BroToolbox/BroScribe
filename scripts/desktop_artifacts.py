@@ -53,6 +53,35 @@ def json_bytes(value: dict) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
 
 
+def native_build_fingerprint(env) -> str:
+    """Keep both GGML caches in sync with cc, CMake and Cargo's defaults."""
+    # cc and cmake accept a direct setting, HOST_/TARGET_ prefixes and
+    # target-triple suffixes. Whisper also forwards GGML_* and CMAKE_*.
+    setting = re.compile(
+        r"^(?:(?:HOST_|TARGET_)?(?:CC|CXX|AR|RANLIB|CXXSTDLIB|NVCC|CMAKE|CFLAGS|CPPFLAGS|CXXFLAGS|ARFLAGS|RANLIBFLAGS)"
+        r"|WHISPER|GGML|TRANSCRIBE|BINDGEN)(?:$|_|-)"
+    )
+    # The compiler drivers also consume environment defaults directly.
+    toolchain = {
+        "CRATE_CC_NO_DEFAULTS", "CROSS_COMPILE", "PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
+        "OBJCFLAGS", "OBJCXXFLAGS", "ASMFLAGS", "LDFLAGS", "LIBRARY_PATH", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
+        "CCC_OVERRIDE_OPTIONS", "CLANG_NO_DEFAULT_CONFIG", "LIBCLANG_PATH", "CLANG_PATH",
+        "ZIG_LIB_DIR", "ZIG_LIBC",
+        "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "TOOLCHAINS",
+        "RC_DEBUG_OPTIONS", "RC_DEBUG_PREFIX_MAP",
+        "CL", "_CL_", "INCLUDE", "EXTERNAL_INCLUDE", "LIB", "LIBPATH", "VCTOOLSINSTALLDIR", "VCINSTALLDIR",
+        "VSINSTALLDIR", "VISUALSTUDIOVERSION", "VCTOOLSVERSION", "WINDOWSSDKDIR", "WINDOWSSDKVERSION",
+        "VSCMD_ARG_TGT_ARCH", "VSCMD_ARG_VCVARS_SPECTRE",
+    }
+    # An explicitly empty override differs from an absent variable. Include
+    # the repository defaults that Cargo supplies after these scripts run.
+    flags = {key: value for key, value in env.items() if key.upper() in toolchain or setting.match(key)}
+    digest = hashlib.sha256((REPO / ".cargo/config.toml").read_bytes())
+    digest.update(json_bytes(flags))
+    return digest.hexdigest()
+
+
 def artifact_record(artifact: Path, build: dict, inventory: bytes, entries: int, installed: int,
                     signing: dict | None = None) -> dict:
     git = build["git"]

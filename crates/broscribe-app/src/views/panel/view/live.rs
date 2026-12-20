@@ -296,6 +296,8 @@ impl RecordingPanel {
         let root = self.state.read(cx).library().root().to_owned();
         let read = daemon.request(
             Call::CalendarUpcoming {
+                include_active: true,
+                include_today: false,
                 limit: 1,
                 library: Some(root),
             },
@@ -372,6 +374,7 @@ impl RecordingPanel {
             }
         });
         let params = broscribe_ipc::RecordStartParams {
+            title_detected: !title.is_empty() && title == live.title_seed,
             title: (!title.is_empty()).then_some(title),
             language,
             ..Default::default()

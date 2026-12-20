@@ -541,7 +541,7 @@ impl ActionsView {
     fn selection(&self, row: &Row) -> Option<Selection> {
         let results = self.results.as_ref()?;
         match *row {
-            Row::Action(i) => Some(Selection::Action(Key::from(&results.actions[i]))),
+            Row::Action(i) => Some(Selection::Action(Key::from(results.actions[i].as_ref()))),
             Row::Decision(i) => {
                 let item = &results.decisions[i];
                 Some(Selection::Decision(

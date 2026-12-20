@@ -169,7 +169,7 @@ impl SettingsView {
                 )),
                 self.use_vertical_fields(cx),
                 |label| {
-                    div().min_w_0().w(gpui::rems(18.)).max_w_full().child(
+                    div().min_w_0().w(gpui::rems(22.)).max_w_full().child(
                         Picker::new(
                             "app-language",
                             label,

@@ -48,7 +48,7 @@ reminder helps you tell people they are being recorded.
 
 ### 3. The call ends — BroScribe saves and transcribes it
 
-![A meeting page with an AI summary beside the transcript, attributed by speaker](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting.png)
+![A saved meeting with the Summary tab open and speakers listed alongside](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting.png)
 
 When BroScribe detects that a call has ended, you have 10 seconds to choose
 **Keep recording** before it saves. By default, a recording you start yourself
@@ -101,7 +101,7 @@ text or JSON.
   system's increased-contrast setting, labels for screen readers, a menu bar or
   tray icon and notifications.
 
-![The same meeting page in dark mode](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
+![The same meeting’s Transcript tab in dark mode with each line attributed to a speaker](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
 
 <details>
 <summary>More screenshots: Meetings list, Voice review, Search, Actions and Privacy settings</summary>

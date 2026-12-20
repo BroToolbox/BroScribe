@@ -37,6 +37,9 @@
 //! it started.
 
 mod about;
+mod document;
+pub(crate) use document::{NotesDraft, confirm_pending_notes, notes_exit_blocked, pending_notes};
+mod follow_up;
 mod header;
 mod history;
 mod overview;
@@ -46,6 +49,7 @@ mod render;
 mod saved_transcript;
 pub(crate) mod speakers;
 mod templates;
+mod translation;
 
 pub(crate) use header::RemoveMeetingTag;
 
@@ -983,6 +987,8 @@ pub(crate) enum MeetingEditKind {
     EditTranscript,
     RestoreOriginalText,
     SplitLine,
+    MergeLines,
+    Notes,
     KeepRecording,
     StopKeeping,
 }
@@ -1008,6 +1014,8 @@ impl MeetingEditKind {
             Self::EditTranscript => Key::MeetingEditEditTranscript,
             Self::RestoreOriginalText => Key::MeetingEditRestoreOriginalText,
             Self::SplitLine => Key::MeetingEditSplitLine,
+            Self::MergeLines => Key::MeetingMergeTitle,
+            Self::Notes => Key::MeetingNotesTitle,
             Self::KeepRecording => Key::MeetingEditKeepRecording,
             Self::StopKeeping => Key::MeetingEditStopKeeping,
         }
@@ -1935,16 +1943,17 @@ pub(super) fn prepare_verified_cache(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeetingTab {
     Overview,
+    Notes,
     Transcript,
     Speakers,
     Templates,
 }
 
-const MEETING_TABS: [MeetingTab; 4] = [
-    MeetingTab::Overview,
-    MeetingTab::Transcript,
-    MeetingTab::Speakers,
-    MeetingTab::Templates,
+const MEETING_TABS: [(MeetingTab, Key); 4] = [
+    (MeetingTab::Overview, Key::MeetingAboutSummary),
+    (MeetingTab::Transcript, Key::ShortcutsGroupTranscript),
+    (MeetingTab::Notes, Key::MeetingNotesTitle),
+    (MeetingTab::Speakers, Key::MeetingRailTitle),
 ];
 
 /// Keep the cause until the header renders both parts of the error together.
@@ -2049,14 +2058,7 @@ fn speakers_to_name(data: &MeetingData) -> usize {
 
 fn initial_tab(data: &MeetingData) -> MeetingTab {
     let meeting = &data.meeting;
-    if meeting.enrichment.is_some()
-        || !banner_notes(meeting, &data.live_review).is_empty()
-        || !data.live_review.is_empty()
-        || voice_review_rows(data).next().is_some()
-        || speakers_to_name(data) > 0
-        || !meeting.bookmarks.is_empty()
-        || !meeting.notes.is_empty()
-    {
+    if meeting.enrichment.is_some() {
         MeetingTab::Overview
     } else {
         MeetingTab::Transcript
@@ -2439,6 +2441,8 @@ struct SpeakerFocusReturn {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum EditTarget {
     Title,
+    Notes,
+    Merge,
     Tags,
     Line(Vec<u32>),
     Action(String),
@@ -2491,7 +2495,6 @@ enum NamingTarget {
         /// them, so a changed transcript is refused, never renamed blindly.
         fingerprints: Vec<SegmentFingerprint>,
         scope: NamingScope,
-        button_anchor: bool,
     },
 }
 
@@ -2535,7 +2538,7 @@ struct NamingSession {
     fence: SpeakerFence,
     generation: u64,
     picker: Entity<PersonPicker>,
-    popover: crate::ui::naming_popover::NamingPopover,
+    popover: Option<crate::ui::naming_popover::NamingPopover>,
     _subscription: Subscription,
 }
 
@@ -2699,6 +2702,7 @@ pub struct MeetingView {
     recording_retention: kit::KitPopover,
     recording_retention_more: kit::KitPopover,
     stacked: bool,
+    content_size: Option<gpui::Size<gpui::Pixels>>,
     page_start_focus: gpui::FocusHandle,
     about_focus: gpui::FocusHandle,
     voices_notice_focus: gpui::FocusHandle,
@@ -2706,7 +2710,6 @@ pub struct MeetingView {
     participant_focus: HashMap<PersonId, gpui::FocusHandle>,
     about_width: gpui::Pixels,
     about_section_focus: [gpui::FocusHandle; 8],
-    narrow_section_target: Option<about::Section>,
     details_delete_focus: gpui::FocusHandle,
     about_expansion: about::Expansion,
     participants_expanded: bool,
@@ -2780,6 +2783,17 @@ pub struct MeetingView {
     reviewed_line: Option<u32>,
     /// Summary, Decisions and Actions (one scroll area).
     enrichment_scroll: ScrollHandle,
+    translation: translation::Reading,
+    follow_up_open: bool,
+    completed_reminders: Vec<broscribe_core::follow_up::TaskDraft>,
+    notes: document::Notes,
+    rail_scroll: ScrollHandle,
+    rail_focus: gpui::FocusHandle,
+    action_sort_focus: gpui::FocusHandle,
+    primary_tab: MeetingTab,
+    pending_merge: Option<(Vec<u32>, ops::MergeLinesSpec)>,
+    merge_focus: gpui::FocusHandle,
+    merge_group_focus: gpui::FocusHandle,
     tag_input: Entity<InputState>,
     tag_open: bool,
     tag_choice: Option<usize>,
@@ -2824,6 +2838,7 @@ pub struct MeetingView {
     /// The Export… form while open.
     export: Option<(Entity<ExportForm>, Subscription)>,
     export_focus: gpui::FocusHandle,
+    follow_up_focus: gpui::FocusHandle,
     export_result: Option<PathBuf>,
     /// The title field while renaming.
     rename: Option<(Entity<InputState>, Subscription)>,
@@ -2879,6 +2894,7 @@ impl MeetingView {
         let shown_token = state.update(cx, |s, _| {
             s.meeting_view_shown(meeting_id.clone(), window.window_handle())
         });
+        document::track_notes(&state, shown_token, cx);
         let restore_place = state.read(cx).meeting_place(&meeting_id);
         let subscriptions = vec![
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
@@ -2963,6 +2979,7 @@ impl MeetingView {
             // counts it as shown.
             cx.on_release(move |this, cx| {
                 let place = crate::state::MeetingPlace {
+                    notes_draft: this.notes.draft(this.state.read(cx).library().root(), cx),
                     tab: this.tab,
                     playback_s: this.playback.position_s,
                     transcript: this.transcript_scroll_top(),
@@ -2971,10 +2988,7 @@ impl MeetingView {
                 this.stop_owned_playback(cx);
                 this.samples.stop(&this.state, cx);
                 this.state.update(cx, |s, _| {
-                    s.meeting_view_hidden(shown_token);
-                    if this.data.is_some() {
-                        s.remember_meeting_place(this.meeting_id.clone(), place);
-                    }
+                    s.meeting_view_hidden(shown_token, this.notes.initialized().then_some(place));
                 });
             }),
         ];
@@ -3013,6 +3027,7 @@ impl MeetingView {
             recording_retention_focus,
             recording_retention_close: cx.focus_handle(),
             stacked: false,
+            content_size: None,
             page_start_focus: cx.focus_handle(),
             about_focus: cx.focus_handle(),
             voices_notice_focus: cx.focus_handle(),
@@ -3020,7 +3035,6 @@ impl MeetingView {
             participant_focus: HashMap::new(),
             about_width: px(0.),
             about_section_focus: std::array::from_fn(|_| cx.focus_handle()),
-            narrow_section_target: None,
             details_delete_focus: cx.focus_handle(),
             about_expansion: about::Expansion::default(),
             participants_expanded: false,
@@ -3087,6 +3101,17 @@ impl MeetingView {
             settled_live_focus: None,
             reviewed_line: None,
             enrichment_scroll: ScrollHandle::new(),
+            translation: translation::Reading::default(),
+            follow_up_open: false,
+            completed_reminders: Vec::new(),
+            notes: document::Notes::new(window, cx),
+            rail_scroll: ScrollHandle::new(),
+            rail_focus: cx.focus_handle(),
+            action_sort_focus: cx.focus_handle(),
+            primary_tab: MeetingTab::Transcript,
+            pending_merge: None,
+            merge_focus: cx.focus_handle(),
+            merge_group_focus: cx.focus_handle(),
             tag_input,
             tag_open: false,
             tag_choice: None,
@@ -3122,6 +3147,7 @@ impl MeetingView {
             templates,
             export: None,
             export_focus: cx.focus_handle(),
+            follow_up_focus: cx.focus_handle(),
             export_result: None,
             rename: None,
             delete: None,
@@ -3159,7 +3185,10 @@ impl MeetingView {
     }
 
     pub(crate) fn dialog_open(&self) -> bool {
-        self.export.is_some() || self.delete.is_some() || self.recording_options_open
+        self.follow_up_open
+            || self.export.is_some()
+            || self.delete.is_some()
+            || self.recording_options_open
     }
 
     pub(crate) fn menu_state_for_focus(
@@ -3175,6 +3204,12 @@ impl MeetingView {
             .rename
             .as_ref()
             .is_some_and(|(input, _)| focused(input))
+            || self
+                .notes
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || (self.tag_open && focused(&self.tag_input))
             || (self.find_open && focused(&self.find_input))
             || self
@@ -3334,13 +3369,30 @@ impl MeetingView {
         self.tab
     }
 
-    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let index = MEETING_TABS
+    fn visible_tabs(&self) -> &'static [(MeetingTab, Key)] {
+        if self.stacked {
+            &MEETING_TABS
+        } else {
+            &MEETING_TABS[..3]
+        }
+    }
+
+    fn selected_tab(&self) -> usize {
+        let current = if self.stacked {
+            self.tab
+        } else {
+            self.primary_tab
+        };
+        self.visible_tabs()
             .iter()
-            .position(|tab| *tab == self.tab)
-            .unwrap();
-        let step = if forward { 1 } else { MEETING_TABS.len() - 1 };
-        let section = MEETING_TABS[(index + step) % MEETING_TABS.len()];
+            .position(|(tab, _)| *tab == current)
+            .unwrap_or_default()
+    }
+
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.visible_tabs();
+        let step = if forward { 1 } else { tabs.len() - 1 };
+        let section = tabs[(self.selected_tab() + step) % tabs.len()].0;
         self.set_tab(section, cx);
         match section {
             MeetingTab::Transcript => {
@@ -3350,6 +3402,7 @@ impl MeetingView {
                     self.place_transcript().scroll_to_reveal_item(0);
                 }
             }
+            MeetingTab::Notes => self.notes.input.read(cx).focus_handle(cx).focus(window, cx),
             MeetingTab::Overview => self.focus_about(about::Section::Summary, window, cx),
             MeetingTab::Speakers => self.focus_about(about::Section::Speakers, window, cx),
             MeetingTab::Templates => self.focus_about(about::Section::Templates, window, cx),
@@ -3359,13 +3412,18 @@ impl MeetingView {
     pub fn set_tab(&mut self, tab: MeetingTab, cx: &mut Context<Self>) {
         self.choose_initial_tab = false;
         match tab {
+            MeetingTab::Templates => self.primary_tab = MeetingTab::Overview,
+            MeetingTab::Speakers => {}
+            _ => self.primary_tab = tab,
+        }
+        match tab {
             MeetingTab::Overview => self.about_expansion.open(about::Section::Summary),
             MeetingTab::Speakers => self.about_expansion.open(about::Section::Speakers),
             MeetingTab::Templates => self.about_expansion.open(about::Section::Templates),
-            MeetingTab::Transcript => {}
+            MeetingTab::Transcript | MeetingTab::Notes => {}
         }
         if self.tab != tab {
-            if self.tab == MeetingTab::Overview {
+            if matches!(tab, MeetingTab::Overview | MeetingTab::Speakers) {
                 self.new_review_notes = 0;
             }
             self.tab = tab;
@@ -3376,6 +3434,9 @@ impl MeetingView {
             // Pickers live on the tab they were opened from.
             self.end_naming(cx);
             if tab != MeetingTab::Transcript {
+                self.close_merge(cx);
+                let was_editing =
+                    self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
                 if let Some(prev) = self.transcript_text_edit.take() {
                     self.stop_transcript_edit_previews(cx);
                     self.remeasure_transcript_line(&prev.segment_ids);
@@ -3383,6 +3444,9 @@ impl MeetingView {
                 if let Some(prev) = self.transcript_split_edit.take() {
                     self.stop_transcript_edit_previews(cx);
                     self.remeasure_transcript_line(&prev.segment_ids);
+                }
+                if was_editing {
+                    self.resume_translation(cx);
                 }
             }
             if self.samples.active().is_some() {
@@ -3572,6 +3636,7 @@ impl MeetingView {
         if generation != self.load_generation {
             return;
         }
+        self.translation.loaded();
         let data = match result {
             Ok(data) => data,
             Err(e) => {
@@ -3589,6 +3654,18 @@ impl MeetingView {
                 self.speaker_details = None;
                 self.sync_transcript_rows(Some(&[]), Vec::new(), window, cx);
                 self.data = None;
+                if let Some(draft) = self
+                    .restore_place
+                    .as_mut()
+                    .and_then(|place| place.notes_draft.take())
+                {
+                    self.notes.restore(
+                        draft,
+                        self.state.read(cx).library().root().to_owned(),
+                        window,
+                        cx,
+                    );
+                }
                 cx.notify();
                 return;
             }
@@ -3622,8 +3699,10 @@ impl MeetingView {
             // A card's picker closed by a change made elsewhere says so and
             // gives focus back to its opener, or to Needs review without one.
             let card = session.conflict_revision.as_ref().and(session.speaker());
-            if card.is_some() {
-                session.popover.dismiss(window, cx);
+            if card.is_some()
+                && let Some(popover) = &session.popover
+            {
+                popover.dismiss(window, cx);
             }
             self.end_naming(cx);
             if let Some(speaker) = card {
@@ -3825,6 +3904,14 @@ impl MeetingView {
             })
             .collect();
         if let Some(place) = self.restore_place.take() {
+            if let Some(draft) = place.notes_draft {
+                self.notes.restore(
+                    draft,
+                    self.state.read(cx).library().root().to_owned(),
+                    window,
+                    cx,
+                );
+            }
             self.set_tab(place.tab, cx);
             self.playback.position_s = place.playback_s.min(data.meeting.duration_s);
             self.place_transcript().scroll_to(gpui::ListOffset {
@@ -3981,6 +4068,22 @@ impl MeetingView {
             closed_editors.push(edit.segment_ids);
             if had_focus {
                 self.detail_focus.focus(window, cx);
+            }
+        }
+        if let Some((ids, _)) = self.pending_merge.take() {
+            if self.merge_has_focus(window, cx) {
+                self.detail_focus.focus(window, cx);
+            }
+            closed_editors.push(ids);
+        }
+        self.notes.sync(&data.meeting, window, cx);
+        // An async translation can arrive while the original is being edited.
+        // Leave the original visible and focused until the editor closes.
+        if self.transcript_text_edit.is_none() && self.transcript_split_edit.is_none() {
+            let was_active = self.translation.active();
+            self.translation.refresh(&data);
+            if !was_active && self.translation.active() {
+                self.close_line_actions(Some(window), cx);
             }
         }
         self.data = Some(data);
@@ -5421,7 +5524,9 @@ impl MeetingView {
             } else {
                 &self.title_focus
             };
-            session.popover.dismiss_to(focus, window, cx);
+            if let Some(popover) = &session.popover {
+                popover.dismiss_to(focus, window, cx);
+            }
             self.end_naming(cx);
         } else {
             self.dismiss_naming(window, cx);
@@ -6133,6 +6238,11 @@ impl MeetingView {
     }
 
     fn cancel_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let transcript_visible = self.tab == MeetingTab::Transcript
+            || (!self.stacked && self.primary_tab == MeetingTab::Transcript);
+        let find_focused = self.find_open
+            && transcript_visible
+            && self.find_input.read(cx).focus_handle(cx).is_focused(window);
         if self
             .transcript_text_edit
             .as_ref()
@@ -6149,8 +6259,21 @@ impl MeetingView {
             self.cancel_rename(window, cx);
         } else if self.tag_open && self.tag_input.read(cx).focus_handle(cx).is_focused(window) {
             self.close_tag(window, cx);
+        } else if find_focused && self.transcript_menu.is_none() {
+            self.close_find(window, cx);
+        } else if self
+            .naming
+            .as_ref()
+            .is_some_and(|session| session.popover.is_none() && session.line().is_some())
+        {
+            self.dismiss_line_naming(window, cx);
+        } else if self.pending_merge.is_some()
+            && transcript_visible
+            && (!self.find_open || self.merge_has_focus(window, cx))
+        {
+            self.dismiss_merge(window, cx);
         } else if self.find_open
-            && self.tab == MeetingTab::Transcript
+            && transcript_visible
             && self.naming.is_none()
             && self.transcript_menu.is_none()
         {
@@ -6319,21 +6442,20 @@ impl MeetingView {
     /// fingerprints taken now. The scope starts at "All of Voice N's lines"
     /// (only "Only this line" when the line has no speaker).
     pub fn start_line_naming(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_line_naming(ix, None, false, window, cx);
+        self.open_line_naming(ix, None, window, cx);
     }
 
     fn open_line_naming(
         &mut self,
         ix: usize,
         scope: Option<NamingScope>,
-        button_anchor: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(data) = self.data.as_ref() else {
             return;
         };
-        if !data.meeting.import_kind.is_meeting() {
+        if self.translation.active() || !data.meeting.import_kind.is_meeting() {
             return;
         }
         let Some(line) = data.lines.get(ix) else {
@@ -6351,11 +6473,11 @@ impl MeetingView {
             } else {
                 NamingScope::ThisLine
             },
-            button_anchor,
         };
         self.edit_status
             .remove(&EditTarget::Line(line.segment_ids.clone()));
         self.set_tab(MeetingTab::Transcript, cx);
+        self.close_merge(cx);
         self.select_transcript_row(ix, window, cx);
         self.open_picker(target, None, window, cx);
     }
@@ -6410,23 +6532,27 @@ impl MeetingView {
             });
         let picker =
             crate::ui::naming_popover::picker(self.state.clone(), label, voice, window, cx);
-        if matches!(target, NamingTarget::Line { .. }) {
-            picker.update(cx, |picker, _| picker.set_cancel_button(false));
-        }
         let view = cx.weak_entity();
-        let popover = crate::ui::naming_popover::NamingPopover::open(
-            opener,
-            &picker,
-            move |window, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    if this.naming_is(generation) {
-                        this.dismiss_naming(window, cx);
-                    }
-                });
-            },
-            window,
-            cx,
-        );
+        let popover = if let NamingTarget::Line { segment_ids, .. } = &target {
+            self.remeasure_transcript_line(segment_ids);
+            picker.update(cx, |picker, _| picker.set_cancel_button(false));
+            picker.read(cx).search_focus(cx).focus(window, cx);
+            None
+        } else {
+            Some(crate::ui::naming_popover::NamingPopover::open(
+                opener,
+                &picker,
+                move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.naming_is(generation) {
+                            this.dismiss_naming(window, cx);
+                        }
+                    });
+                },
+                window,
+                cx,
+            ))
+        };
         let subscription = cx.subscribe_in(
             &picker,
             window,
@@ -6707,6 +6833,9 @@ impl MeetingView {
 
     /// "Use the speaker's name" on corrected line `ix`: removes its overlay.
     pub fn clear_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.translation.active() {
+            return;
+        }
         let Some(line) = self.data.as_ref().and_then(|d| d.lines.get(ix)) else {
             return;
         };
@@ -6787,7 +6916,9 @@ impl MeetingView {
             && let Some(session) = self.naming.as_ref()
             && matches!(session.target, NamingTarget::Speaker(_))
         {
-            session.popover.dismiss(window, cx);
+            if let Some(popover) = &session.popover {
+                popover.dismiss(window, cx);
+            }
             self.end_naming(cx);
         } else {
             self.dismiss_line_naming(window, cx);
@@ -6796,7 +6927,10 @@ impl MeetingView {
 
     /// Closes the picker; later choices from it are ignored.
     fn end_naming(&mut self, cx: &mut Context<Self>) {
-        if self.naming.take().is_some() {
+        if let Some(session) = self.naming.take() {
+            if let Some(ids) = session.line() {
+                self.remeasure_transcript_line(ids);
+            }
             self.naming_generation += 1;
             cx.notify();
         }
@@ -6818,8 +6952,11 @@ impl MeetingView {
 
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rem = window.rem_size();
-        let width = window.viewport_size().width;
-        self.set_stacked(width < rem * 56.);
+        let size = self.content_size.unwrap_or_else(|| window.viewport_size());
+        let width = size.width;
+        // A wide, short window also needs a scrollable header. Measure the
+        // actual content area after the shell, sidebar and notices.
+        self.set_stacked(width < rem * 56. || size.height < rem * 35.);
         if width < rem * 40. {
             self.header_narrow = true;
         }
@@ -8308,29 +8445,18 @@ mod tests {
         }));
     }
 
-    /// Round 14: the line-naming popover hangs from a row of the virtual
-    /// list. In the stacked layout the page's header and About card are
-    /// items of the same list. Tab from the popover went on to the About
-    /// card, the list scrolled the row away, the row stopped drawing the
-    /// popover and its controls left the Tab order while it stayed open:
-    /// Tab never came back to them. Every layout, both directions, a short
-    /// meeting (its About card drawn) and a long one (not drawn).
-    ///
-    /// Round 14, part 4: in the app window the toolbar comes before the
-    /// list, so the cycle leaves the list and comes back from outside. Tab
-    /// from the toolbar entered the list at the first stop in view (the
-    /// About card, once Tab had revealed it), skipping the page's header,
-    /// the selected row and its open popover above it: in the Linux
-    /// capture Tab never returned to the picker. The test runs in the main
-    /// window, as the person sees the meeting.
+    /// The inline panel must stay reachable when focus leaves the virtual
+    /// list and the row scrolls away. Exercise short and long meetings in
+    /// both directions, with and without a stacked header.
     #[gpui::test]
-    fn r14_line_naming_popover_keeps_its_tab_stops_in_every_layout(cx: &mut TestAppContext) {
+    fn r14_inline_line_naming_keeps_its_tab_stops_in_every_layout(cx: &mut TestAppContext) {
         use broscribe_core::config::ReadingSize;
         let layouts = [
             (ReadingSize::Largest, 1440., 900., true),
             (ReadingSize::Standard, 800., 600., true),
             (ReadingSize::Standard, 1440., 900., false),
-            (ReadingSize::Largest, 1920., 1080., false),
+            (ReadingSize::Largest, 1920., 1080., true),
+            (ReadingSize::Largest, 2560., 1440., false),
         ];
         let short = |_: &mut Meeting, _: &Synthetic| {};
         for (fixture, edit, row) in [
@@ -8354,9 +8480,8 @@ mod tests {
                     view.select_transcript_row(row, window, cx);
                     view.start_line_naming(row, window, cx);
                 });
-                // The scope choice is one Tab stop (its arrows move it); the
-                // picker's search field is the other. The cycle also passes
-                // the page's first control, the About card and the toolbar.
+                // The scope group uses one Tab stop. Its arrows change the choice.
+                // Navigation must return to the panel after the page toolbar.
                 crate::ui::kit::assert_tab_region(
                     visual,
                     &format!("Line naming, {fixture} meeting, {size:?}, {width}×{height}"),
@@ -8365,7 +8490,7 @@ mod tests {
                         "All of Voice",
                         "Name for the line at",
                         "Undo",
-                        "Summary",
+                        "Transcript",
                         "Back to Meetings",
                     ],
                 );
@@ -8382,7 +8507,7 @@ mod tests {
     /// search field lie inside the popover's content, ring included, at
     /// both sizes, wide and stacked.
     #[gpui::test]
-    fn r14_line_naming_popover_choices_fit_its_width(cx: &mut TestAppContext) {
+    fn r14_inline_line_naming_choices_fit_its_width(cx: &mut TestAppContext) {
         use broscribe_core::config::ReadingSize;
         let (view, visual, app, _dir) = open_edited_in_shell(cx, |_, _| {});
         for (size, width, height) in [
@@ -8459,14 +8584,33 @@ mod tests {
                 visual,
                 &format!("Stacked meeting, {size:?}"),
                 "transcript-rows",
-                &[
-                    "Undo",
-                    "About this meeting",
-                    "Voice 1 at",
-                    "Summary",
-                    "Details",
-                ],
+                &["Undo", "About this meeting", "Voice 1 at", "Transcript"],
             );
+            // Tab enters the selected tab. Arrows move within the tab list
+            // without closing the transcript until the user activates a tab.
+            let focused = |visual: &mut gpui::VisualTestContext| {
+                visual.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    crate::ui::kit::focused_node(window)
+                })
+            };
+            assert!((0..60).any(|_| {
+                visual.simulate_keystrokes("tab");
+                focused(visual) == ("Tab".into(), "Transcript".into())
+            }));
+            for (key, label) in [
+                ("left", "Summary"),
+                ("right", "Transcript"),
+                ("right", "Notes"),
+                ("right", "Speakers and bookmarks"),
+            ] {
+                visual.simulate_keystrokes(key);
+                assert_eq!(focused(visual), ("Tab".into(), label.into()));
+                assert_eq!(
+                    view.read_with(visual, |v, _| v.tab()),
+                    MeetingTab::Transcript
+                );
+            }
         }
     }
 
@@ -10885,7 +11029,16 @@ mod tests {
                 s.meeting
             )
         );
-        // Confirmed: `--yes`, then the library is shown.
+        // Confirmed deletion also retires the unsaved draft before the
+        // main window drops the meeting view.
+        window
+            .update(cx, |view, window, cx| {
+                view.notes
+                    .input
+                    .update(cx, |i, cx| i.set_value("Synthetic draft", window, cx));
+            })
+            .unwrap();
+        assert_eq!(cx.update(|cx| pending_notes(cx)), Some(s.meeting.clone()));
         window
             .update(cx, |view, _, cx| view.open_delete(cx))
             .unwrap();
@@ -10911,6 +11064,12 @@ mod tests {
             app.read_with(cx, |st, _| st.route().clone()),
             Route::Meetings
         );
+        assert!(cx.update(|cx| pending_notes(cx)).is_none());
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |st, _| st.meeting_place(&s.meeting).is_none()));
     }
 
     #[gpui::test]
@@ -12822,6 +12981,7 @@ mod tests {
             "Name this line only…",
             "Use Voice 2's name again",
             "Edit text…",
+            "Merge with next line",
             "Split line…",
             "Show only lines by Ana Silva",
             "Copy line",
@@ -12883,7 +13043,7 @@ mod tests {
             })
         );
         assert!(tree.nodes.iter().any(|node| node.name == "Only this line"));
-        assert!(tree.all("person-picker-cancel").is_empty());
+        tree.assert_button_label("person-picker-cancel", "Cancel");
         handle
             .update(&mut visual, |view, window, cx| {
                 assert!(view.picker().unwrap().read(cx).search_focused(window, cx));
@@ -12901,7 +13061,8 @@ mod tests {
                 assert_eq!(view.naming_scope(), Some(NamingScope::ThisLine));
             })
             .unwrap();
-        visual.simulate_click(gpui::point(px(2.), px(2.)), Default::default());
+        // The scope control and the Cancel button share the top of this panel.
+        click_meeting_control(&mut visual, "person-picker-cancel");
         handle
             .update(&mut visual, |view, window, _| {
                 assert!(view.picker().is_none());
@@ -13007,7 +13168,7 @@ mod tests {
             });
             visual.run_until_parked();
             visual.update(crate::ui::a11y_tree::draw_and_read);
-            let card = visual.debug_bounds("meeting-about").unwrap();
+            let card = visual.debug_bounds("meeting-rail").unwrap();
             visual.update(|window, _| {
                 assert_eq!(window.rem_size(), gpui::Pixels::from(16_u32) * size.scale());
                 let snapshots = gpui::base::test_support::snapshots(window);
@@ -13063,7 +13224,7 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("meeting-voices-to-name")).1,
-            "2 voices need names."
+            "2 speakers to check"
         );
         assert_eq!(
             tree.read(tree.find("speakers-count")).1,
@@ -13076,7 +13237,7 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("meeting-voices-to-name")).1,
-            "2 voix à nommer."
+            "2 intervenants à vérifier"
         );
         tree.assert_button_label("meeting-name-voices", "Nommer les voix");
         assert!(tree.read(tree.find("speaker-1")).1.starts_with("Voix 1"));
@@ -13139,7 +13300,7 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("meeting-voices-to-name")),
-            ("Note", "1 voice needs a name.")
+            ("Note", "1 speaker to check")
         );
         click_meeting_control(&mut visual, "meeting-name-voices");
         window
@@ -13161,7 +13322,7 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("meeting-voices-to-name")),
-            ("Note", "3 voices need names.")
+            ("Note", "3 speakers to check")
         );
         click_meeting_control(&mut visual, "meeting-name-voices");
         assert_eq!(
@@ -13219,23 +13380,30 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
         visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
         visual.update(crate::ui::a11y_tree::draw_and_read);
-        let about = visual.debug_bounds("meeting-about").unwrap();
+        let rail = visual.debug_bounds("meeting-rail").unwrap();
         let transcript = visual.debug_bounds("meeting-transcript-card").unwrap();
-        assert!(about.right() <= transcript.left());
+        assert!(transcript.right() <= rail.left());
 
         visual.update(|window, _| window.set_rem_size(px(32.)));
         kit::dialog_gate::draw(&mut visual);
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-        assert!(tree.all("meeting-tabs").is_empty());
-        assert_eq!(
-            tree.read(tree.find("show-meeting-about")),
-            ("Button", "About this meeting")
-        );
-        focus_meeting_control(&mut visual, "show-meeting-about");
-        visual.simulate_keystrokes("enter");
-        visual.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("enter").unwrap(),
-        });
+        assert_eq!(tree.read(tree.find("meeting-tabs")), ("TabList", "Meeting"));
+        assert_eq!(tree.read(tree.find("tab-3")).0, "Tab");
+        handle
+            .update(&mut visual, |view, window, cx| {
+                for tab in [
+                    MeetingTab::Notes,
+                    MeetingTab::Speakers,
+                    MeetingTab::Overview,
+                ] {
+                    view.cycle_tab(true, window, cx);
+                    assert_eq!(view.tab, tab);
+                }
+                view.cycle_tab(false, window, cx);
+                assert_eq!(view.tab, MeetingTab::Speakers);
+                view.cycle_tab(true, window, cx);
+            })
+            .unwrap();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("meeting-about")),
@@ -13247,9 +13415,9 @@ mod tests {
                 assert!(view.stacked);
                 assert_eq!(
                     view.transcript_list.item_count(),
-                    view.transcript_entries.len() + 2
+                    view.transcript_entries.len() + 1
                 );
-                assert!(view.transcript_list.logical_scroll_top().item_ix > 0);
+                assert_eq!(view.primary_tab, MeetingTab::Overview);
             })
             .unwrap();
     }
@@ -14027,9 +14195,11 @@ mod tests {
             .update(&mut visual, |view, _, _| view.native = true)
             .unwrap();
         visual.update(crate::ui::a11y_tree::draw_and_read);
+        // The text may wrap. Hit the first line at the second segment,
+        // keeping clear of the boundary between two rows of glyphs.
         let bounds = meeting_control_bounds(&mut visual, "line-words-0");
         visual.simulate_click(
-            gpui::point(bounds.left() + px(105.), bounds.center().y),
+            gpui::point(bounds.left() + px(105.), bounds.top() + px(10.)),
             Default::default(),
         );
         visual.run_until_parked();
@@ -14411,11 +14581,17 @@ mod tests {
                 ("Main", "Meeting: Synthetic sync"),
                 "{tree:?}"
             );
-            let about = tree.find("meeting-about");
+            if matches!(tab, MeetingTab::Overview | MeetingTab::Templates) {
+                assert_eq!(
+                    tree.read(tree.find("meeting-about")),
+                    ("Region", "About this meeting")
+                );
+            } else {
+                assert!(tree.all("meeting-about").is_empty());
+            }
             assert_eq!(
-                tree.read(about),
-                ("Region", "About this meeting"),
-                "{tree:?}"
+                tree.read(tree.find("meeting-rail")),
+                ("Region", "Speakers and bookmarks")
             );
             let mut unnamed = tree.unnamed_under(root);
             // The adjacent Action items table contributes structural roles
@@ -14452,8 +14628,12 @@ mod tests {
                 let list = tree.find(id);
                 assert_eq!(tree.read(list), ("List", name));
                 assert!(
-                    std::iter::successors(tree.parent(list), |&a| tree.parent(a))
-                        .any(|a| a == if id == "speaker-list" { about } else { root }),
+                    std::iter::successors(tree.parent(list), |&a| tree.parent(a)).any(|a| a
+                        == if id == "speaker-list" {
+                            tree.find("meeting-rail")
+                        } else {
+                            root
+                        }),
                     "{tree:?}"
                 );
             }
@@ -14723,6 +14903,92 @@ mod lane_tests {
                 assert!(view.rename.is_some());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn saved_notes_survive_tab_switch_undo_and_concurrent_changes(cx: &mut TestAppContext) {
+        let (meeting, visual, _app, lib, synthetic, _dir) =
+            fixture::open_edited_rooted(cx, |m, _| m.notes_body = None);
+        let id = &synthetic.meeting;
+        meeting.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Notes, cx);
+            view.notes
+                .input
+                .update(cx, |i, cx| i.set_value("First draft", window, cx));
+            view.set_tab(MeetingTab::Transcript, cx);
+            view.set_tab(MeetingTab::Notes, cx);
+            view.save_notes(window, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            lib.load_meeting(id).unwrap().notes_body.as_deref(),
+            Some("First draft")
+        );
+        meeting.update_in(visual, |v, w, cx| v.replay_edit(false, w, cx));
+        visual.run_until_parked();
+        assert!(lib.load_meeting(id).unwrap().notes_body.is_none());
+        meeting.update_in(visual, |v, w, cx| {
+            v.notes
+                .input
+                .update(cx, |i, cx| i.set_value("Unsaved", w, cx))
+        });
+        ops::with_index(&lib, |tx, index| {
+            ops::set_meeting_notes(tx, index, id, Some("Another edit"), None)
+        })
+        .unwrap();
+        meeting.update_in(visual, |v, w, cx| v.reload(w, cx));
+        visual.run_until_parked();
+        meeting.update_in(visual, |v, w, cx| v.save_notes(w, cx));
+        visual.run_until_parked();
+        assert_eq!(
+            lib.load_meeting(id).unwrap().notes_body.as_deref(),
+            Some("Another edit")
+        );
+        meeting.read_with(visual, |v, cx| {
+            assert_eq!(v.notes.input.read(cx).value().as_str(), "Unsaved")
+        });
+    }
+
+    #[gpui::test]
+    fn adjacent_line_merge_restores_both_lines_on_undo(cx: &mut TestAppContext) {
+        let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
+        let before = meeting.read_with(visual, |v, _| v.data.as_ref().unwrap().lines.len());
+        meeting.update_in(visual, |v, w, cx| {
+            v.set_tab(MeetingTab::Transcript, cx);
+            // In a wide window the speaker rail can be active while the
+            // transcript remains visible and accepts merge requests.
+            v.set_tab(MeetingTab::Speakers, cx);
+            assert_eq!(v.primary_tab, MeetingTab::Transcript);
+            v.preview_merge(0, w, cx);
+            assert_eq!(v.tab, MeetingTab::Transcript);
+            assert!(v.merge_focus.is_focused(w));
+            v.open_tag(w, cx);
+            v.cancel_transient(w, cx);
+            assert!(!v.tag_open && v.pending_merge.is_some());
+            v.merge_focus.focus(w, cx);
+            v.cancel_transient(w, cx);
+            assert!(v.pending_merge.is_none());
+            assert_eq!(v.focused_transcript_row(w), Some(0));
+            v.preview_merge(0, w, cx);
+            assert!(v.pending_merge.is_some());
+            v.commit_merge(ops::MergeKeep::First, w, cx);
+            // The focused button is gone even if the write later fails.
+            assert_eq!(v.focused_transcript_row(w), Some(0));
+        });
+        visual.run_until_parked();
+        meeting.read_with(visual, |v, _| {
+            assert!(
+                v.last_notice().is_some_and(Notice::succeeded),
+                "{:?}",
+                v.last_notice()
+            );
+            assert!(v.data.as_ref().unwrap().lines.len() < before);
+        });
+        meeting.update_in(visual, |v, w, cx| v.replay_edit(false, w, cx));
+        visual.run_until_parked();
+        meeting.read_with(visual, |v, _| {
+            assert_eq!(v.data.as_ref().unwrap().lines.len(), before)
+        });
     }
 
     #[gpui::test]
@@ -15181,10 +15447,10 @@ mod lane_tests {
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(first.into(), cx);
         let tree = visual.update(draw_and_read);
-        assert!(tree.all("meeting-tabs").is_empty());
+        assert_eq!(tree.read(tree.find("meeting-tabs")), ("TabList", "Meeting"));
         assert_eq!(
-            tree.read(tree.find("meeting-about")),
-            ("Region", "About this meeting")
+            tree.read(tree.find("meeting-rail")),
+            ("Region", "Speakers and bookmarks")
         );
         assert_eq!(
             tree.read(tree.find("overview-review-note-0")),
@@ -15271,11 +15537,11 @@ mod lane_tests {
         // The header sits on the desk and the transcript in a card below it:
         // the card's edge lines up with the title, the lines sit inside it.
         let title = fixture::meeting_control_bounds(&mut visual, "meeting-title");
-        let about = visual.debug_bounds("meeting-about").unwrap();
+        let rail = visual.debug_bounds("meeting-rail").unwrap();
         let card = visual.debug_bounds("meeting-transcript-card").unwrap();
         let transcript = fixture::meeting_control_bounds(&mut visual, "transcript");
-        assert_eq!(about.left(), title.left());
-        assert!(card.left() >= about.right());
+        assert_eq!(card.left(), title.left());
+        assert!(card.right() <= rail.left());
         assert!(transcript.left() > card.left());
         draw(&mut visual);
         first

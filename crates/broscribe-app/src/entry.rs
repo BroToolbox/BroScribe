@@ -185,6 +185,29 @@ impl Shell {
         {
             return;
         }
+        if let Some(id) = crate::views::meeting::pending_notes(cx) {
+            // Keep an open dialog on its original meeting. Prompt the user to
+            // finish it before navigating to a draft in a different meeting.
+            if let Some(main) = self.window
+                && main
+                    .update(cx, |_, window, cx| {
+                        crate::views::meeting::notes_exit_blocked(window, cx)
+                    })
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            self.state.update(cx, |state, _| state.review_notes(&id));
+            self.show(Some(Route::meeting(id.clone())), cx);
+            if let Some(main) = self.window {
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |_, window, cx| {
+                        crate::views::meeting::confirm_pending_notes(id, window, cx)
+                    });
+                });
+            }
+            return;
+        }
         let library_switch = ui::settings_window::hold_library_switch_for_quit(cx);
         if self.daemon.read(cx).panel.recording.is_none() && library_switch.is_none() {
             finish(cx);
@@ -229,6 +252,10 @@ impl Shell {
     }
 
     fn try_finish_quit(cx: &mut App) -> bool {
+        if crate::views::meeting::pending_notes(cx).is_some() {
+            cx.defer(|cx| cx.dispatch_action(&menu::QuitApp));
+            return false;
+        }
         if ui::settings_window::prepare_to_quit(
             |_, cx| cx.defer(|cx| cx.dispatch_action(&menu::QuitApp)),
             cx,

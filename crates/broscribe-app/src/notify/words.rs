@@ -81,6 +81,7 @@ pub(crate) fn stop_reason_key(code: &str) -> Key {
         "disk_low" => Key::LibraryWaitingDiskLow,
         "disk_check_failed" => Key::LibraryWaitingDiskCheck,
         "capture_device_unavailable" => Key::LibraryWaitingDevice,
+        "capture_incomplete" => Key::LibraryWaitingIncomplete,
         "journal_error" => Key::LibraryWaitingWrite,
         "start_failed" => Key::NotifyStopStartFailed,
         _ => Key::LibraryWaitingUnexpected,

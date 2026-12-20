@@ -3003,6 +3003,8 @@ mod tests {
         let agenda: UpcomingCalendar = serde_json::from_value(
             daemon
                 .handle(Request::new(Call::CalendarUpcoming {
+                    include_active: false,
+                    include_today: false,
                     limit: 10,
                     library: None,
                 }))
@@ -3130,6 +3132,8 @@ mod tests {
             let agenda = || async {
                 let result = daemon
                     .handle(Request::new(Call::CalendarUpcoming {
+                        include_active: false,
+                        include_today: false,
                         limit: 10,
                         library: None,
                     }))
@@ -3294,6 +3298,8 @@ mod tests {
             let agenda = || async {
                 let result = daemon
                     .handle(Request::new(Call::CalendarUpcoming {
+                        include_active: false,
+                        include_today: false,
                         limit: 10,
                         library: None,
                     }))
@@ -3509,6 +3515,8 @@ mod tests {
         let agenda: UpcomingCalendar = serde_json::from_value(
             daemon
                 .handle(Request::new(Call::CalendarUpcoming {
+                    include_active: false,
+                    include_today: false,
                     limit: 10,
                     library: None,
                 }))
@@ -3546,6 +3554,8 @@ mod tests {
         let recovered: UpcomingCalendar = serde_json::from_value(
             daemon
                 .handle(Request::new(Call::CalendarUpcoming {
+                    include_active: false,
+                    include_today: false,
                     limit: 10,
                     library: None,
                 }))
@@ -3680,6 +3690,8 @@ mod tests {
         let agenda: UpcomingCalendar = serde_json::from_value(
             daemon
                 .handle(Request::new(Call::CalendarUpcoming {
+                    include_active: false,
+                    include_today: false,
                     limit: 10,
                     library: None,
                 }))
@@ -3930,6 +3942,8 @@ mod tests {
             let agenda: UpcomingCalendar = serde_json::from_value(
                 daemon
                     .handle(Request::new(Call::CalendarUpcoming {
+                        include_active: false,
+                        include_today: false,
                         limit: 10,
                         library: None,
                     }))

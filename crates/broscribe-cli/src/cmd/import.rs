@@ -159,6 +159,10 @@ fn add_participants(
         tx.clear_missing_participant_links(&mut participants)?;
         for id in meetings {
             let mut m = tx.library().load_meeting(id)?;
+            // Deduplication is by file contents, independent of the requested kind.
+            if !m.import_kind.is_meeting() {
+                continue;
+            }
             let before = m.participants.len();
             for p in &participants {
                 if !m.participants.iter().any(|q| same_participant(q, p)) {
@@ -191,14 +195,19 @@ fn env<'a>(
     }
 }
 
-/// Whether the active ASR model takes a language. Models with automatic
-/// language detection (Parakeet TDT v3) do not: their registry entry has no
-/// `language` parameter (design §6.3).
-fn asr_takes_language(data_dir: &Path, config: &Config) -> Result<bool> {
+/// Whisper resolves tags through its decoder, including aliases. Other
+/// recognizers advertise their language parameter and coverage in the registry.
+fn asr_takes_language(data_dir: &Path, config: &Config, lang: &str) -> Result<bool> {
     let registry = Registry::load(data_dir)?;
-    Ok(registry
-        .get(&config.profile.asr)
-        .is_some_and(|e| e.params.contains_key("language")))
+    Ok(registry.get(&config.profile.asr).is_some_and(|entry| {
+        if entry.runtime == broscribe_models::whisper::RUNTIME {
+            return matches!(
+                broscribe_models::whisper::whisper_language(lang),
+                Ok(Some(_))
+            );
+        }
+        entry.params.contains_key("language") && entry.supports_language(lang)
+    }))
 }
 
 fn outcome_line(o: &ImportOutcome) -> String {
@@ -486,6 +495,16 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
         Some(p) => p.meeting.import_kind,
         None => checked_kind(&a)?,
     };
+    if !kind.is_meeting()
+        && (!a.participants.is_empty()
+            || prepared
+                .as_ref()
+                .is_some_and(|p| !p.meeting.participants.is_empty()))
+    {
+        return Err(Error::InvalidInput(
+            "Participants require a meeting import.".into(),
+        ));
+    }
     if a.title.is_some() && a.path.as_deref().is_some_and(Path::is_dir) {
         return Err(Error::InvalidInput(
             "Choose a single recording to specify a title.".into(),
@@ -510,6 +529,19 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
     }
     if a.dry_run {
         return preview(ctx, &a, kind);
+    }
+    let mut notes = Vec::new();
+    if a.manifest.is_none()
+        && a.manifest_content.is_none()
+        && let Some(lang) = &a.lang
+        && !asr_takes_language(ctx.data_dir(), &config, lang)?
+    {
+        let note = format!(
+            "--lang {lang} has no effect on recognition with {}.",
+            config.profile.asr
+        );
+        ctx.note(format!("note: {note}"));
+        notes.push(note);
     }
     if a.transcribe_only {
         return transcript::transcribe(ctx, &config, &a, kind);
@@ -601,15 +633,6 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
             "give a file or folder to import, or --manifest <file>".into(),
         ));
     };
-    let mut notes = Vec::new();
-    if let Some(lang) = &a.lang
-        && !asr_takes_language(ctx.data_dir(), &config)?
-    {
-        notes.push(format!(
-            "--lang {lang} is stored on the meeting but has no effect on recognition: {} detects the language automatically",
-            config.profile.asr
-        ));
-    }
     let participants =
         participants_from_args(Some(&lib), &config, &a.participants, prepared.as_ref())?;
     let opts = ImportOptions {
@@ -632,9 +655,6 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
     }
     let progress = ctx.background_notes();
     let env = env(deps, &lib, &config, &progress);
-    for n in &notes {
-        ctx.note(format!("note: {n}"));
-    }
     let mut completed = Vec::new();
     let result = if let Some(prepared) = prepared {
         save_transcript(
@@ -685,7 +705,7 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
             return Err(e);
         }
     };
-    if outcome.already_exists {
+    if outcome.already_exists && outcome.import_kind.is_meeting() {
         add_participants(
             &lib,
             std::slice::from_ref(&outcome.meeting_id),
@@ -717,7 +737,11 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
     }
     value["completed_moves"] = to_value(&completed)?;
     value["notes"] = json!(notes);
-    value["participants"] = json!(participants.len());
+    value["participants"] = json!(if outcome.import_kind.is_meeting() {
+        participants.len()
+    } else {
+        0
+    });
     ctx.emit(value, |out| {
         writeln!(out, "{}", outcome_line(&outcome))?;
         for line in completed.iter().filter_map(completed_move_line) {
@@ -788,7 +812,11 @@ fn finish_folder(
         value["enrichment"] = enrichment;
     }
     value["notes"] = json!(notes);
-    value["participants"] = json!(participants.len());
+    let has_meetings = report
+        .imported
+        .iter()
+        .any(|outcome| outcome.import_kind.is_meeting());
+    value["participants"] = json!(if has_meetings { participants.len() } else { 0 });
     ctx.emit(value, |out| {
         for o in &report.imported {
             writeln!(out, "{}", outcome_line(o))?;

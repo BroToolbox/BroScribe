@@ -582,6 +582,23 @@ impl AgentLibraryFlag {
     }
 }
 
+/// GPUI coalesces notifications. Only skip an observer's work if it has
+/// seen a new transcript line *and* no change to the recording or jobs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ActivityUpdates {
+    transcript: u64,
+    status: u64,
+}
+
+impl ActivityUpdates {
+    pub(crate) fn changed(&mut self, client: &DaemonClient) -> bool {
+        let next = client.activity_updates;
+        let changed = self.status != next.status || self.transcript == next.transcript;
+        *self = next;
+        changed
+    }
+}
+
 pub struct DaemonClient {
     pub connected: bool,
     pub(crate) connecting: bool,
@@ -592,6 +609,7 @@ pub struct DaemonClient {
     /// A process that receives a persisted jump-list task starts with a
     /// separate generation and cannot adopt that task as a new command.
     pub(crate) recording_menu_generation: u64,
+    activity_updates: ActivityUpdates,
     install: Option<broscribe_ipc::InstallHold>,
     /// The library the newest state reported, as reported; `None` before
     /// the first state and once the stream ends.
@@ -698,6 +716,7 @@ impl DaemonClient {
             menu_start_refusal: None,
             panel,
             recording_menu_generation: rand::random(),
+            activity_updates: ActivityUpdates::default(),
             install: None,
             reported_library: None,
             open_library: None,
@@ -780,6 +799,10 @@ impl DaemonClient {
 
     pub fn recording_menu_generation(&self) -> u64 {
         self.recording_menu_generation
+    }
+
+    pub(crate) fn activity_updates(&self) -> ActivityUpdates {
+        self.activity_updates
     }
 
     pub fn is_connecting(&self) -> bool {
@@ -877,6 +900,11 @@ impl DaemonClient {
         // A new recording resets the levels too.
         self.sync_meters(cx);
         if (changed && !matches!(event, Event::Meters { .. })) || menu_changed {
+            if matches!(event, Event::LiveTranscript { .. }) && !reconnected {
+                self.activity_updates.transcript = self.activity_updates.transcript.wrapping_add(1);
+            } else {
+                self.activity_updates.status = self.activity_updates.status.wrapping_add(1);
+            }
             cx.notify();
         }
         // Rows missed while disconnected come back from the authoritative
@@ -955,6 +983,7 @@ impl DaemonClient {
             self.sync_meters(cx);
         }
         if changed || was_connected {
+            self.activity_updates.status = self.activity_updates.status.wrapping_add(1);
             cx.emit(DaemonEvent::Disconnected);
             cx.notify();
         }
@@ -1002,7 +1031,7 @@ impl DaemonClient {
                 if let Some(state) = state {
                     if this.panel.reconcile_legacy_tracks(state) {
                         this.sync_meters(cx);
-                        cx.notify();
+                        this.notify_status(cx);
                     }
                 } else if !is_retry {
                     this.retry_legacy_track_read(token, cx);
@@ -1063,7 +1092,7 @@ impl DaemonClient {
                         .ok()
                 });
                 if this.panel.apply_snapshot(&session, snapshot) {
-                    cx.notify();
+                    this.notify_status(cx);
                 }
             })
             .ok();
@@ -1101,7 +1130,7 @@ impl DaemonClient {
     /// success clears an earlier failure of the same command.
     pub fn send(&mut self, call: Call, cx: &mut Context<Self>) {
         if matches!(call, Call::RecordStart(_)) && self.menu_start_refusal.take().is_some() {
-            cx.notify();
+            self.notify_status(cx);
         }
         self.tracked(call, every_failure, cx).detach();
     }
@@ -1130,7 +1159,7 @@ impl DaemonClient {
         let this = self.this.clone();
         cx.spawn(async move |cx| {
             if starting {
-                this.update(cx, |_, cx| cx.notify()).ok();
+                this.update(cx, Self::notify_status).ok();
             }
             let result = answer.await;
             if let Err(error) = &result {
@@ -1174,7 +1203,7 @@ impl DaemonClient {
             }
         );
         if starting {
-            cx.notify();
+            self.notify_status(cx);
         }
         match outcome {
             Ok(()) => {
@@ -1232,14 +1261,21 @@ impl DaemonClient {
             error,
         });
         if changed {
-            cx.notify();
+            self.notify_status(cx);
         }
     }
 
     fn clear_error(&mut self, cx: &mut Context<Self>) {
         if self.shown.take().is_some() {
-            cx.notify();
+            self.notify_status(cx);
         }
+    }
+
+    // A command or snapshot can settle in the same GPUI flush as a live
+    // transcript. Never let the transcript-only fast path hide that change.
+    fn notify_status(&mut self, cx: &mut Context<Self>) {
+        self.activity_updates.status = self.activity_updates.status.wrapping_add(1);
+        cx.notify();
     }
 }
 

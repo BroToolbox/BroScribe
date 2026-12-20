@@ -23,7 +23,7 @@ container and removes it afterwards. The output folder gets ten PNG screenshots
 `review.png`, `search.png`, `actions.png`, `settings.png`, `recording.png`;
 1280×800 each, no PNG metadata) and `manifest.json` with the source commit and
 each image's file and pixel SHA-256. The images cover Today, the Meetings list,
-a saved meeting with its summary and transcript in light and dark mode, People,
+a saved meeting’s Summary tab in light mode and Transcript tab in dark mode, People,
 the Review queue, global Search, cross-meeting Actions & Decisions, Privacy
 settings and the recording controls.
 Logs and AT-SPI dumps go to

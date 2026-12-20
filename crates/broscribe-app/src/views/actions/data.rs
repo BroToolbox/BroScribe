@@ -121,8 +121,8 @@ pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &s
 /// returns no rows. Refresh it when the library changes, not on every keystroke.
 #[derive(Default)]
 pub(super) struct Catalog {
-    actions: Vec<ActionItem>,
-    decisions: Vec<DecisionItem>,
+    actions: Vec<Arc<ActionItem>>,
+    decisions: Vec<Arc<DecisionItem>>,
     pub manual_actions: usize,
     pub summary_meetings: usize,
     pub people: Vec<PersonSummary>,
@@ -224,8 +224,8 @@ impl Catalog {
             .map(|topic| OptionItem::new(topic.clone(), topic))
             .collect();
         Ok(Self {
-            actions,
-            decisions,
+            actions: actions.into_iter().map(Arc::new).collect(),
+            decisions: decisions.into_iter().map(Arc::new).collect(),
             manual_actions,
             summary_meetings,
             people,
@@ -240,8 +240,8 @@ impl Catalog {
 
 pub(super) struct Results {
     pub catalog: Arc<Catalog>,
-    pub actions: Vec<ActionItem>,
-    pub decisions: Vec<DecisionItem>,
+    pub actions: Vec<Arc<ActionItem>>,
+    pub decisions: Vec<Arc<DecisionItem>>,
     pub today: NaiveDate,
     pub open_count: usize,
 }
@@ -294,15 +294,19 @@ pub(super) fn read_in(
         let meeting = &filter.meeting;
         let shared = filter.dates.is_some() || meeting.is_some() || text.is_some();
         let mut actions = if shared || filter.owner.is_some() {
-            index.list_actions(&ActionQuery {
-                owner: filter.owner.clone(),
-                status: filter.status.query(),
-                since,
-                until,
-                meeting: meeting.clone(),
-                text: text.clone(),
-                ..Default::default()
-            })?
+            index
+                .list_actions(&ActionQuery {
+                    owner: filter.owner.clone(),
+                    status: filter.status.query(),
+                    since,
+                    until,
+                    meeting: meeting.clone(),
+                    text: text.clone(),
+                    ..Default::default()
+                })?
+                .into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
         } else {
             catalog
                 .actions
@@ -335,14 +339,18 @@ pub(super) fn read_in(
             }),
         }
         let mut decisions = if shared || filter.topic.is_some() {
-            index.list_decisions(&DecisionQuery {
-                topic: filter.topic.clone(),
-                since,
-                until,
-                meeting: meeting.clone(),
-                text,
-                ..Default::default()
-            })?
+            index
+                .list_decisions(&DecisionQuery {
+                    topic: filter.topic.clone(),
+                    since,
+                    until,
+                    meeting: meeting.clone(),
+                    text,
+                    ..Default::default()
+                })?
+                .into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
         } else {
             catalog.decisions.clone()
         };

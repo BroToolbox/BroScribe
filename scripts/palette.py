@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sys
+from pathlib import Path
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 CSS = os.path.join(ROOT, 'crates', 'broscribe-app', 'assets', 'brand', 'color.css')
@@ -129,11 +130,11 @@ def scales_css():
 
 
 def write():
-    css = open(CSS).read()
+    css = Path(CSS).read_text(encoding="utf-8")
     new = re.sub(r'/\* scales:begin.*?/\* scales:end \*/', lambda m: scales_css(), css, flags=re.S)
     if new == css and 'scales:begin' not in css:
         sys.exit('color.css has no scales:begin / scales:end markers')
-    open(CSS, 'w').write(new)
+    Path(CSS).write_text(new, encoding="utf-8")
 
 
 # ── Reading the semantic tokens back ──
@@ -170,7 +171,7 @@ def _resolve(tokens, value, depth=0):
 
 
 def load(more=False):
-    light, dark = _blocks(open(CSS).read(), more)
+    light, dark = _blocks(Path(CSS).read_text(encoding="utf-8"), more)
     res = {}
     for theme, toks in (('light', light), ('dark', dark)):
         res[theme] = {k.replace('-', '_'): v for k in toks if (v := _resolve(toks, toks[k]))}
@@ -370,7 +371,7 @@ def _alpha_hex(value):
 
 
 def raw_tokens(more):
-    light, dark = _blocks(open(CSS).read(), more)
+    light, dark = _blocks(Path(CSS).read_text(encoding="utf-8"), more)
     return {'light': light, 'dark': dark}
 
 
@@ -650,13 +651,13 @@ def generated():
 
 def write_generated():
     for path, text in generated().items():
-        open(path, 'w').write(text)
+        Path(path).write_text(text, encoding="utf-8")
         print('wrote', os.path.relpath(path, ROOT))
 
 
 def check_generated():
     stale = [os.path.relpath(p, ROOT) for p, text in generated().items()
-             if not os.path.exists(p) or open(p).read() != text]
+             if not os.path.exists(p) or Path(p).read_text(encoding="utf-8") != text]
     if stale:
         sys.exit('out of date (run palette.py --theme-json): ' + ', '.join(stale))
     print('The app’s theme and brand table match color.css.')

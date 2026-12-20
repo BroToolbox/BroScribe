@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -3214,7 +3215,7 @@ pub fn review_queue(lib: &Library, limit: Option<usize>) -> Result<Vec<ReviewEnt
 pub struct ReviewFiles<'a> {
     lib: &'a Library,
     lookup: Option<Result<crate::library::MeetingLookup<'a>>>,
-    meetings: HashMap<MeetingId, Result<(PathBuf, Meeting)>>,
+    meetings: HashMap<MeetingId, Result<(PathBuf, Arc<Meeting>)>>,
 }
 
 impl<'a> ReviewFiles<'a> {
@@ -3226,14 +3227,18 @@ impl<'a> ReviewFiles<'a> {
         }
     }
 
-    pub fn find(&mut self, id: &MeetingId) -> Result<&(PathBuf, Meeting), &Error> {
+    pub fn find(&mut self, id: &MeetingId) -> Result<&(PathBuf, Arc<Meeting>), &Error> {
         let lookup = self
             .lookup
             .get_or_insert_with(|| self.lib.meeting_lookup())
             .as_ref()?;
         self.meetings
             .entry(id.clone())
-            .or_insert_with(|| lookup.find(id))
+            .or_insert_with(|| {
+                lookup
+                    .find(id)
+                    .map(|(dir, meeting)| (dir, Arc::new(meeting)))
+            })
             .as_ref()
     }
 
@@ -3249,7 +3254,7 @@ impl<'a> ReviewFiles<'a> {
             .as_ref()
             .filter(|_| sample_reads_meeting(src))
         {
-            Some(id) => self.find(id).ok().map(|(_, meeting)| meeting),
+            Some(id) => self.find(id).ok().map(|(_, meeting)| meeting.as_ref()),
             None => None,
         };
         clip_of_sample_in_meeting(meeting, person, src)
@@ -3338,7 +3343,10 @@ fn read_review_entries(
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
         let placement = review_placement(
-            meeting.as_ref().ok().map(|(dir, m)| (dir.as_path(), m)),
+            meeting
+                .as_ref()
+                .ok()
+                .map(|(dir, m)| (dir.as_path(), m.as_ref())),
             item.speaker_id,
             min_speech_s,
         );
@@ -3585,7 +3593,7 @@ fn indexed_review_queue(
             // can be newer than this snapshot.
             let current = files.find(&item.meeting_id).ok();
             let placement = review_placement(
-                current.map(|(dir, meeting)| (dir.as_path(), meeting)),
+                current.map(|(dir, meeting)| (dir.as_path(), meeting.as_ref())),
                 item.speaker_id,
                 min,
             );

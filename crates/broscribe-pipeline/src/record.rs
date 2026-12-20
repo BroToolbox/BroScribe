@@ -1352,6 +1352,8 @@ fn publish_pass(
     if let Some(events) = calendar {
         check_calendar_authorities(events, calendar_authority)?;
         events[0].apply_to(&mut meeting);
+        // Only a unique, consent-checked occurrence may link back from Today.
+        meeting.calendar_occurrence = events[0].recording_policy_id();
         link_calendar_attendees(&mut meeting, &known_people, &removed);
     }
     let thresholds = env.thresholds(&model);
@@ -3233,14 +3235,15 @@ mod tests {
             account_generation: None,
             google: Some(GOOGLE_AUTHORITY),
             remote: None,
-            ical_uid: None,
-            occurrence_id: None,
+            ical_uid: Some("synthetic-occurrence".into()),
+            occurrence_id: Some(at.to_rfc3339()),
             attendees: vec![broscribe_integrations::Attendee {
                 name: Some("Casey Example".into()),
                 email: Some("casey@example.invalid".into()),
                 is_self: false,
             }],
         };
+        let occurrence = event.recording_policy_id().unwrap();
         broscribe_core::fsutil::write_json_atomic(
             &dir.join("calendar.json"),
             &broscribe_integrations::CalendarCache {
@@ -3269,6 +3272,10 @@ mod tests {
         .unwrap();
         let meeting = fixture.lib.load_meeting(&id).unwrap();
         assert_eq!(meeting.title.as_deref(), Some("Synthetic planning"));
+        assert_eq!(
+            meeting.calendar_occurrence.as_deref(),
+            Some(occurrence.as_str())
+        );
         assert_eq!(meeting.title_source, Some(schema::TitleSource::Calendar));
         assert!(
             meeting

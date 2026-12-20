@@ -1830,7 +1830,7 @@ impl Server {
                 action: Some(EnrichCmd::Template {
                     action: match p.template.0 {
                         Some(id) => DefaultTemplateCmd::Set { id },
-                        None => DefaultTemplateCmd::Clear,
+                        None => DefaultTemplateCmd::Clear { expect: None },
                     },
                 }),
                 args: EnrichArgs::default(),

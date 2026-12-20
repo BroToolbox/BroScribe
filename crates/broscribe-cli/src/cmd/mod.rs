@@ -36,6 +36,7 @@ mod dictate;
 mod doctor;
 mod enrich;
 mod export;
+mod follow_up;
 pub(crate) mod identity_checks;
 pub(crate) mod identity_review;
 mod import;
@@ -600,6 +601,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }
         },
         Command::Templates { action } => templates::run(ctx, action),
+        Command::FollowUp { meeting, action } => follow_up::run(ctx, &meeting, action),
         Command::Export(mut a) => {
             if a.spec_stdin {
                 let spec = ctx.input_json::<ExportSpec>("export")?;

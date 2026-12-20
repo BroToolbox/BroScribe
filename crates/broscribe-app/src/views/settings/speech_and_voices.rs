@@ -89,8 +89,9 @@ impl SettingsView {
                     .gap(kit::SPACE_3)
                     .child(
                         kit::stack()
-                            .flex_1()
-                            .min_w(rems(14.))
+                            .flex_grow(1.)
+                            .flex_basis(rems(14.))
+                            .min_w_0()
                             .gap(kit::SPACE_HALF)
                             .child(
                                 row()
@@ -134,36 +135,31 @@ impl SettingsView {
         )
     }
 
+    pub(super) fn speech_language_warning(&self, cx: &App) -> Option<(String, String)> {
+        let locale = i18n::locale(cx);
+        let state = self.state.read(cx);
+        let config = state.config();
+        let catalog = state.model_catalog().read(cx);
+        let language = self.language.read(cx).value();
+        let list = catalog.list();
+        list.rows
+            .iter()
+            .find(|row| row.id == config.profile.asr)
+            .filter(|row| {
+                crate::model_catalog::language_score(row, &language)
+                    == crate::model_catalog::LanguageSupport::Unsupported
+            })
+            .map(|row| {
+                (
+                    list.model_name_in(locale, &row.id),
+                    crate::ui::format::language_display_name_in(locale, &language),
+                )
+            })
+    }
+
     fn render_speech_language_section(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
-        let warning_info = {
-            let state = self.state.read(cx);
-            let config = state.config();
-            let catalog = state.model_catalog().read(cx);
-            let active_profile = catalog
-                .list()
-                .profiles
-                .iter()
-                .find(|profile| profile.asr == config.profile.asr);
-            let language = self.language.read(cx).value();
-            active_profile
-                .filter(|profile| {
-                    !language.is_empty()
-                        && !profile.languages.iter().any(|code| {
-                            code == "*"
-                                || code.eq_ignore_ascii_case(language.as_ref())
-                                || language
-                                    .split_once('-')
-                                    .is_some_and(|(base, _)| code.eq_ignore_ascii_case(base))
-                        })
-                })
-                .map(|profile| {
-                    (
-                        profile.description.clone(),
-                        crate::ui::format::language_display_name_in(locale, &language),
-                    )
-                })
-        };
+        let warning_info = self.speech_language_warning(cx);
         let heading_label = i18n::t_in(locale, Key::SettingsSpeechLanguageHeading);
         let picker = self.render_language_picker_control(heading_label.into(), cx);
         let card = settings_group(cx)

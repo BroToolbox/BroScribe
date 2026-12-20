@@ -6,6 +6,7 @@ use super::*;
 use crate::views::speaker_review::{
     SampleButtons, SampleControls, playback_status_line, reference_voice_button,
 };
+use gpui::base::ElementExt as _;
 
 impl MeetingView {
     // ---- rendering ----
@@ -751,14 +752,23 @@ impl MeetingView {
                 "meeting-voices-to-name",
                 StatusKind::Attention,
                 Role::Note,
-                i18n::plural(i18n::PluralKey::MeetingIdentityNeedsNames, count as u64, cx),
+                i18n::plural(
+                    i18n::PluralKey::LibraryListSpeakersToCheck,
+                    count as u64,
+                    cx,
+                ),
                 cx,
             )
             .child(action),
         )
     }
 
-    fn page_start(&self, data: &MeetingData, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn page_start(
+        &self,
+        data: &MeetingData,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         div()
             .id("meeting-page-start")
             .track_focus(&self.page_start_focus)
@@ -823,6 +833,61 @@ impl MeetingView {
                         ))
                     }),
             )
+            .child(self.document_tabs(cx))
+    }
+
+    fn transcript_hint(&self, data: &MeetingData, cx: &Context<Self>) -> Stateful<Div> {
+        let (id, text) = if self.translation.active()
+            && let Some(saved) = data.meeting.translations.get(self.translation.language())
+        {
+            let provider = saved.model.as_ref().map_or_else(
+                || saved.provider.clone(),
+                |model| format!("{} · {model}", saved.provider),
+            );
+            (
+                "translation-credit",
+                i18n::fmt(
+                    Key::MeetingTranslationCredit,
+                    &[("provider", &provider)],
+                    cx,
+                ),
+            )
+        } else {
+            let menu = if NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs
+            {
+                i18n::t(Key::MeetingLineControlClick, cx)
+            } else {
+                i18n::t(Key::MeetingLineMenuShortcut, cx)
+            };
+            let edits = if data.meeting.import_kind.is_meeting() {
+                i18n::t(Key::MeetingLineEditKeys, cx)
+            } else {
+                i18n::t(Key::MeetingLineEditKey, cx)
+            };
+            (
+                "transcript-navigation-hint",
+                i18n::fmt(
+                    if matches!(self.playable(), Playable::Nothing) {
+                        Key::MeetingLineNavigation
+                    } else {
+                        Key::MeetingLineNavigationAudio
+                    },
+                    &[("edits", edits), ("menu", menu)],
+                    cx,
+                ),
+            )
+        };
+        text_line(id, Role::Note, text.clone())
+            .debug_selector(move || id.into())
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .px(kit::SPACE_3)
+            .py(kit::SPACE_1)
+            .text_role(TextRole::Caption)
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .tooltip(kit::title_tooltip(text))
     }
 
     fn transcript_start(&self, data: &MeetingData, cx: &Context<Self>) -> Div {
@@ -856,6 +921,11 @@ impl MeetingView {
                 )
             })
             .child(self.transcript_tools(cx))
+            .when(!data.lines.is_empty(), |row| {
+                row.child(self.transcript_hint(data, cx))
+            })
+            .children(self.translation_status(cx))
+            .children(self.edit_line(&EditTarget::Merge, "meeting-merge-status", cx))
             .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
                 let detail = error.message_in(i18n::locale(cx), None);
                 tools.child(
@@ -984,6 +1054,22 @@ impl Render for MeetingView {
         let root =
             div()
                 .id("meeting-view")
+                .on_prepaint({
+                    let size = self.content_size;
+                    let view = cx.weak_entity();
+                    move |bounds, window, cx| {
+                        if Some(bounds.size) != size {
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    if this.content_size != Some(bounds.size) {
+                                        this.content_size = Some(bounds.size);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                })
                 .role(if self.embedded {
                     Role::Region
                 } else {
@@ -1050,12 +1136,29 @@ impl Render for MeetingView {
                 .bg(theme.background)
                 .text_color(theme.foreground);
         self.prepare_render(window, cx);
-        let theme = cx.theme();
         let Some(data) = self.data.as_ref() else {
-            return root.child(self.load_status(cx));
+            return root
+                .child(self.load_status(cx))
+                .when(self.notes.dirty(cx), |root| root.child(self.notes_card(cx)));
         };
-        if self.stacked {
+        let rail_only = self.stacked && self.tab == MeetingTab::Speakers;
+        if self.stacked && !rail_only && self.primary_tab == MeetingTab::Transcript {
             return root.child(self.transcript(cx));
+        }
+        if self.stacked && !rail_only && self.primary_tab == MeetingTab::Notes {
+            return root.child(
+                kit::scroll_y("notes-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(kit::SPACE_2)
+                    .child(self.page_start(data, window, cx))
+                    .child(self.notes_card(cx)),
+            );
+        }
+        if self.stacked && (rail_only || self.primary_tab == MeetingTab::Overview) {
+            return root.child(self.section_card(rail_only, window, cx));
         }
         root.child(self.page_start(data, window, cx)).child(
             div()
@@ -1066,52 +1169,36 @@ impl Render for MeetingView {
                 .min_h_0()
                 .gap(kit::SPACE_3)
                 .px(kit::DESK_PADDING)
-                .pt(kit::SPACE_2)
-                .pb(kit::SPACE_3)
-                .child(self.about_card(window, cx))
-                .child(
-                    kit::desk_card("meeting-transcript-card", cx)
-                        .role(Role::Region)
-                        .aria_label(i18n::t(Key::ShortcutsGroupTranscript, cx))
-                        .debug_selector(|| "meeting-transcript-card".into())
-                        .min_w_0()
-                        .min_h_0()
-                        .flex_1()
-                        .child(self.transcript_start(data, cx))
-                        .child(self.transcript(cx))
-                        .when(!data.lines.is_empty(), |card| {
-                            let menu = if NativePlatform::host_platform()
-                                == broscribe_platform::HostPlatform::MacOs
-                            {
-                                i18n::t(Key::MeetingLineControlClick, cx)
-                            } else {
-                                i18n::t(Key::MeetingLineMenuShortcut, cx)
-                            };
-                            let edits = if data.meeting.import_kind.is_meeting() {
-                                i18n::t(Key::MeetingLineEditKeys, cx)
-                            } else {
-                                i18n::t(Key::MeetingLineEditKey, cx)
-                            };
-                            let hint = i18n::fmt(
-                                if matches!(self.playable(), Playable::Nothing) {
-                                    Key::MeetingLineNavigation
-                                } else {
-                                    Key::MeetingLineNavigationAudio
-                                },
-                                &[("edits", edits), ("menu", menu)],
-                                cx,
-                            );
-                            card.child(
-                                text_line("transcript-navigation-hint", Role::Note, hint)
-                                    .border_t_1()
-                                    .border_color(theme.border)
-                                    .px(kit::SPACE_3)
-                                    .py(kit::SPACE_1)
-                                    .text_role(TextRole::Caption)
-                                    .text_color(theme.muted_foreground),
-                            )
-                        }),
-                ),
+                .when(
+                    window.viewport_size().height >= window.rem_size() * 35.,
+                    |row| row.pt(kit::SPACE_2).pb(kit::SPACE_3),
+                )
+                .when(
+                    !rail_only && self.primary_tab == MeetingTab::Overview,
+                    |row| row.child(self.about_card(window, cx)),
+                )
+                .when(!rail_only && self.primary_tab == MeetingTab::Notes, |row| {
+                    row.child(self.notes_card(cx))
+                })
+                .when(
+                    !rail_only && self.primary_tab == MeetingTab::Transcript,
+                    |row| {
+                        row.child(
+                            kit::desk_card("meeting-transcript-card", cx)
+                                .role(Role::Region)
+                                .aria_label(i18n::t(Key::ShortcutsGroupTranscript, cx))
+                                .debug_selector(|| "meeting-transcript-card".into())
+                                .min_w_0()
+                                .min_h_0()
+                                .flex_1()
+                                .child(self.transcript_start(data, cx))
+                                .child(self.transcript(cx)),
+                        )
+                    },
+                )
+                .when(!self.stacked || rail_only, |row| {
+                    row.child(self.section_card(true, window, cx))
+                }),
         )
     }
 }

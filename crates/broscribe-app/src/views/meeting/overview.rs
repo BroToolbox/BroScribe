@@ -107,6 +107,7 @@ impl MeetingView {
             summary.child(self.generate.clone())
         });
         if let Some(parsed) = &self.overview.summary {
+            summary = summary.children(self.generate.read(cx).summary_run_details(cx));
             let blocks = &parsed.blocks;
             let mut document = kit::stack()
                 .id("summary-reading")
@@ -402,6 +403,8 @@ impl MeetingView {
                             .flex_wrap()
                             .gap(kit::SPACE_2)
                             .items_center()
+                            .id("meeting-action-sort")
+                            .track_focus(&self.action_sort_focus)
                             .child(kit::focus_target(self.action_sort(
                                 SortColumn::Owner,
                                 true,
@@ -1166,9 +1169,10 @@ mod tests {
                 copy.right() <= regenerate.left(),
                 "{copy:?}, {regenerate:?}"
             );
+            let column = visual.debug_bounds("meeting-about").unwrap();
             assert!(
-                regenerate.right() <= card.right(),
-                "{regenerate:?}, {card:?}"
+                regenerate.right() <= column.right(),
+                "{regenerate:?}, {column:?}"
             );
             assert!(
                 regenerate.bottom() <= card.top(),
@@ -1329,6 +1333,7 @@ mod tests {
             (Locale::FrFr, "Les plus tardives d’abord"),
         ] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            draw(&mut visual);
             let tree = visual.update(draw_and_read);
             tree.assert_button_label("sort-action-owner", i18n::t_in(locale, Key::ActionsOwner));
             assert!(
@@ -2415,15 +2420,10 @@ mod tests {
                 view.about_expansion.expand_all();
                 view.focus_about(Section::Summary, window, cx);
             });
-            let stacked = view.read_with(visual, |view, _| view.stacked);
             crate::ui::kit::assert_tab_region(
                 visual,
                 &format!("About at {size:?}"),
-                if stacked {
-                    "meeting-about-focus-item"
-                } else {
-                    "enrichment-content"
-                },
+                "enrichment-content",
                 &["custom instructions"],
             );
             // The templates section is laid out in the card, not scrolled.

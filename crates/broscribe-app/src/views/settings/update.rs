@@ -761,6 +761,9 @@ impl UpdateHold {
 pub struct UpdateNotices {
     latest: Option<AutoCheck>,
     feed_scope: Option<String>,
+    // Later lives for this session. Skip comes from the current feed's config.
+    later: BTreeMap<String, u64>,
+    skipped_build: Option<u64>,
     // Keep a verified notice through transient check failures.
     verified_release: Option<Release>,
     staged_or_installed_build: Option<u64>,
@@ -808,8 +811,8 @@ impl UpdateNotices {
         }
     }
 
-    /// The eligible offer, before recording and update holds defer display.
-    pub(crate) fn verified_notice(&self, cx: &App) -> Option<(&str, &Release)> {
+    /// Remember the offer across launches even if Later hides it for this session.
+    fn eligible_notice(&self, cx: &App) -> Option<(&str, &Release)> {
         let scope = self.feed_scope.as_deref()?;
         let release = self.verified_release.as_ref()?;
         let dismissed = self
@@ -817,8 +820,25 @@ impl UpdateNotices {
             .and_then(|saved| saved.dismissed_build);
         self.staged_or_installed_build
             .max(dismissed)
+            .max(self.skipped_build)
             .is_none_or(|build| release.build > build)
             .then_some((scope, release))
+    }
+
+    pub(crate) fn verified_notice(&self, cx: &App) -> Option<(&str, &Release)> {
+        self.eligible_notice(cx).filter(|(scope, release)| {
+            self.later
+                .get(*scope)
+                .is_none_or(|build| release.build > *build)
+        })
+    }
+
+    fn postponed_version(&self, recording: bool, cx: &App) -> Option<String> {
+        if self.notice_deferred(recording) {
+            return None;
+        }
+        let (scope, release) = self.eligible_notice(cx)?;
+        (self.later.get(scope) == Some(&release.build)).then(|| release.version.clone())
     }
 
     pub(crate) fn notice_deferred(&self, recording: bool) -> bool {
@@ -854,16 +874,36 @@ impl UpdateNotices {
         (saved.feed_scope.as_deref() == Some(scope)).then_some(saved)
     }
 
+    fn sync_preferences(
+        &mut self,
+        settings: &UpdateSettings,
+        skips: &BTreeMap<String, u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_preferences(settings, cx);
+        let skipped = self
+            .feed_scope
+            .as_ref()
+            .and_then(|scope| skips.get(scope))
+            .copied();
+        if self.skipped_build != skipped {
+            self.skipped_build = skipped;
+            cx.notify();
+        }
+    }
+
     fn set_preferences(&mut self, settings: &UpdateSettings, cx: &mut Context<Self>) {
         if !checks_allowed(settings) {
             if self.feed_scope.take().is_some() || self.latest != Some(AutoCheck::Off) {
                 ui_state::remember_update_notice(cx, |saved| saved.last_attempt = None);
+                self.skipped_build = None;
                 self.checked_at = None;
                 self.clear_offer(Some(AutoCheck::Off), cx);
             }
         } else {
             let scope = feed_scope(settings);
             if self.feed_scope != scope || self.latest == Some(AutoCheck::Off) {
+                self.skipped_build = None;
                 self.feed_scope = scope;
                 if let Some(scope) = &self.feed_scope {
                     // Compare with the persisted scope, including on a fresh launch.
@@ -891,7 +931,11 @@ impl UpdateNotices {
                 UpdateHold::Waiting(update) => UpdateMenu::Finish(update.version.clone()),
                 _ => UpdateMenu::Recover,
             }
-        } else if let Some(offer) = self.visible_offer(recording) {
+        } else if let Some(offer) = self.visible_offer(recording)
+            && self
+                .skipped_build
+                .is_none_or(|build| offer.release.build > build)
+        {
             UpdateMenu::Available(offer.release.version.to_string())
         } else {
             UpdateMenu::Check
@@ -957,7 +1001,7 @@ impl UpdateNotices {
         if !matches!(self.latest, Some(AutoCheck::Failed(_))) {
             self.verified_release = self.offer().map(|offer| offer.release.clone());
             let outstanding = self
-                .verified_notice(cx)
+                .eligible_notice(cx)
                 .map(|(_, release)| SavedUpdateOffer {
                     version: release.version.clone(),
                     build: release.build,
@@ -1129,11 +1173,10 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
                 continue;
             }
             let Ok(attempt) = state.update(cx, |state, cx| {
-                let settings = config
-                    .as_ref()
-                    .map_or(&state.config().updates, |config| &config.updates);
+                let config = config.as_ref().unwrap_or_else(|_| state.config());
+                let settings = &config.updates;
                 let attempt = notices.update(cx, |notices, cx| {
-                    notices.set_preferences(settings, cx);
+                    notices.sync_preferences(settings, &config.update_skips, cx);
                     if retry_status || !checks_allowed(settings) {
                         return None;
                     }
@@ -1370,6 +1413,9 @@ enum StepMessage {
 pub struct UpdateView {
     cli: CliRunner,
     state: Option<WeakEntity<AppState>>,
+    deferred_install: Option<Release>,
+    skipping: bool,
+    skip_failure: Option<(String, u64)>,
     admin_open: bool,
     admin_copied: bool,
     snapshot: Option<UpdateSnapshot>,
@@ -1413,6 +1459,9 @@ impl UpdateView {
         let mut this = Self {
             cli,
             state: None,
+            deferred_install: None,
+            skipping: false,
+            skip_failure: None,
             admin_open: false,
             admin_copied: false,
             snapshot: None,
@@ -1451,15 +1500,20 @@ impl UpdateView {
         let view = cx.new(|cx| {
             let mut view = Self::new(cli, cx);
             view.state = Some(state.downgrade());
-            let mut settings = state.read(cx).config().updates.clone();
-            view.notices
-                .update(cx, |notices, cx| notices.set_preferences(&settings, cx));
+            let config = state.read(cx).config();
+            let mut settings = config.updates.clone();
+            let mut skips = config.update_skips.clone();
+            view.notices.update(cx, |notices, cx| {
+                notices.sync_preferences(&settings, &skips, cx)
+            });
             cx.observe(state, move |view, state, cx| {
-                let next = &state.read(cx).config().updates;
-                if *next != settings {
-                    settings = next.clone();
-                    view.notices
-                        .update(cx, |notices, cx| notices.set_preferences(&settings, cx));
+                let config = state.read(cx).config();
+                if config.updates != settings || config.update_skips != skips {
+                    settings.clone_from(&config.updates);
+                    skips.clone_from(&config.update_skips);
+                    view.notices.update(cx, |notices, cx| {
+                        notices.sync_preferences(&settings, &skips, cx)
+                    });
                 }
             })
             .detach();
@@ -1569,7 +1623,7 @@ impl UpdateView {
 
     fn apply_config(&self, config: Config, cx: &mut Context<Self>) {
         self.notices.update(cx, |notices, cx| {
-            notices.set_preferences(&config.updates, cx)
+            notices.sync_preferences(&config.updates, &config.update_skips, cx)
         });
     }
 
@@ -2012,6 +2066,18 @@ impl UpdateView {
                 }
                 Step::Confirm => {
                     self.kept = true;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(8)).await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.kept
+                                && view.status_message.is_none()
+                                && !view.notices.read(cx).holding()
+                            {
+                                view.dismiss_kept(cx);
+                            }
+                        });
+                    })
+                    .detach();
                     let version =
                         self.snapshot
                             .as_ref()
@@ -2067,12 +2133,18 @@ impl UpdateView {
                 Step::ChannelSet { channel, .. } => {
                     self.message = Some(StepMessage::Success(Key::UpdateDoneChannel));
                     let enabled = self.snapshot.as_ref().is_none_or(|s| s.enabled);
+                    let settings = self
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.upgrade())
+                        .map(|state| state.read(cx).config().updates.clone())
+                        .unwrap_or_default();
                     self.notices.update(cx, |notices, cx| {
                         notices.set_preferences(
                             &UpdateSettings {
                                 enabled,
                                 channel: channel.as_str().into(),
-                                ..Default::default()
+                                ..settings
                             },
                             cx,
                         );
@@ -2385,6 +2457,10 @@ impl UpdateView {
     }
 
     pub fn keep(&mut self, cx: &mut Context<Self>) {
+        // The CLI and agent on disk can already be new while this UI is still old.
+        if self.restart.is_some() {
+            return;
+        }
         if self
             .snapshot
             .as_ref()
@@ -2735,6 +2811,24 @@ impl UpdateView {
         parts
     }
 
+    fn visible_hold<'a>(&'a self, cx: &'a App) -> Option<&'a UpdateHold> {
+        self.notices
+            .read(cx)
+            .hold
+            .as_ref()
+            .filter(|hold| self.restart.is_none() || !matches!(hold, UpdateHold::Waiting(_)))
+    }
+
+    fn install_wait_reason(&self, cx: &App) -> &'static str {
+        let reason = match self.snapshot.as_ref() {
+            Some(s) if s.agent_running != Some(true) => Key::UpdateWaitAgent,
+            Some(s) if s.admission_held => Key::UpdateWaitRecovery,
+            _ if self.recording(cx) => Key::UpdateWaitInstall,
+            _ => Key::UpdateWaitBusy,
+        };
+        i18n::t(reason, cx)
+    }
+
     fn hold_banner(&self, hold: &UpdateHold, id: &'static str, cx: &Context<Self>) -> Div {
         let idle = self.phase == Phase::Ready && !self.recording(cx);
         kit::banner(
@@ -3020,15 +3114,7 @@ impl UpdateView {
                                 || snapshot.agent_running != Some(true)
                                 || snapshot.admission_held
                                 || self.recording(cx),
-                            if snapshot.agent_running != Some(true) {
-                                i18n::t(Key::UpdateWaitAgent, cx)
-                            } else if snapshot.admission_held {
-                                i18n::t(Key::UpdateWaitRecovery, cx)
-                            } else if self.recording(cx) {
-                                i18n::t(Key::UpdateWaitInstall, cx)
-                            } else {
-                                i18n::t(Key::UpdateWaitBusy, cx)
-                            },
+                            self.install_wait_reason(cx),
                             cx,
                         ))
                         .child(
@@ -3058,7 +3144,7 @@ impl UpdateView {
             }
             UpdateState::AwaitingConfirmation(_) | UpdateState::Interrupted { .. } => {}
         }
-        if let Some(hold) = &self.notices.read(cx).hold {
+        if let Some(hold) = self.visible_hold(cx) {
             parts.push(Part::control(self.hold_banner(hold, "updates-hold", cx)));
         }
         parts
@@ -3101,6 +3187,13 @@ impl Render for UpdateView {
 #[derive(Default, PartialEq, Eq)]
 pub(crate) struct UpdateBannerState {
     available: Option<Release>,
+    details: Option<String>,
+    staged: Option<Release>,
+    downloading: Option<(u64, u64)>,
+    restart: Option<Restart>,
+    skip_failed: bool,
+    skipping: bool,
+    highlights: Vec<String>,
     hold: Option<UpdateHold>,
     enabled: bool,
     pending: Option<Key>,
@@ -3112,6 +3205,9 @@ pub(crate) struct UpdateBannerState {
 impl UpdateBannerState {
     pub(crate) fn has_controls(&self) -> bool {
         self.available.is_some()
+            || self.staged.is_some()
+            || self.downloading.is_some()
+            || self.restart.is_some()
             || matches!(self.hold, Some(UpdateHold::Waiting(_)))
             || (self.enabled
                 && matches!(
@@ -3123,16 +3219,139 @@ impl UpdateBannerState {
 }
 
 impl UpdateView {
+    pub(crate) fn postponed_version(&self, cx: &App) -> Option<String> {
+        if self.restart.is_some() || self.recording(cx) || self.notices.read(cx).holding() {
+            return None;
+        }
+        if let Some(release) = self.staged_release()
+            && self.deferred_install.as_ref() == Some(&release)
+        {
+            return Some(release.version);
+        }
+        self.notices.read(cx).postponed_version(false, cx)
+    }
+
+    fn staged_release(&self) -> Option<Release> {
+        match &self.snapshot.as_ref()?.state {
+            UpdateState::Staged(update) => Some(Release::from(&update.to)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn main_card(updates: &Entity<Self>, cx: &App) -> Option<gpui::AnyElement> {
+        let state = updates.read(cx).card_state(cx)?;
+        let theme = cx.theme();
+        Some(
+            kit::scroll_y("main-update-card")
+                .tab_index(2)
+                .tab_stop(false)
+                .tab_group()
+                .debug_selector(|| "main-update-card".into())
+                // Reserve its own row so controls at the foot of the page
+                // remain reachable during downloads and recovery.
+                .flex_none()
+                .ml(kit::SPACE_3)
+                .mb(kit::SPACE_3)
+                .w(gpui::rems(24.))
+                .max_w(gpui::relative(0.9))
+                .max_h(gpui::relative(0.35))
+                .when(!state.has_controls(), |el| {
+                    el.text_region(i18n::t(Key::SettingsPageUpdatesTitle, cx))
+                })
+                .occlude()
+                .bg(theme.popover)
+                .rounded(kit::RADIUS_INSET)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_lg()
+                .p(kit::SPACE_3)
+                .child(UpdateBanner(updates.clone()))
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn card_state(&self, cx: &App) -> Option<UpdateBannerState> {
+        if self.recording(cx) {
+            return None;
+        }
+        let message = self.message_in(i18n::locale(cx));
+        let notices = self.notices.read(cx);
+        if self.restart.is_some() || notices.holding() || self.kept {
+            let mut state = self.banner_state(cx).unwrap_or_default();
+            state.restart = self.restart;
+            state.message = message;
+            return Some(state);
+        }
+        let mut state = UpdateBannerState::default();
+        match self.phase {
+            Phase::Running(Step::Download) => state.downloading = Some((0, 0)),
+            Phase::Downloading { bytes, total } => state.downloading = Some((bytes, total)),
+            Phase::Running(step @ (Step::Install | Step::Rollback | Step::Recover)) => {
+                state.pending = Some(step.running_key());
+            }
+            _ => {
+                if let Some(release) = self.staged_release() {
+                    if self.deferred_install.as_ref() == Some(&release) {
+                        return None;
+                    }
+                    state.staged = Some(release);
+                    state.enabled = self.phase == Phase::Ready
+                        && !self.last_status_failed
+                        && self.snapshot.as_ref().is_some_and(|s| {
+                            s.admission_known && !s.admission_held && s.agent_running == Some(true)
+                        });
+                } else {
+                    state = self.banner_state(cx)?;
+                    state.enabled = self.phase == Phase::Ready && !state.skipping;
+                    if let Some(offer) = notices.visible_offer(false)
+                        && state.available.as_ref() == Some(&offer.release)
+                    {
+                        state.details = Some(i18n::fmt(
+                            Key::UpdateOffer,
+                            &[
+                                ("version", &offer.release.version),
+                                ("installed", &offer.installed.version),
+                                (
+                                    "size",
+                                    &crate::ui::format::bytes_in(i18n::locale(cx), offer.size),
+                                ),
+                            ],
+                            cx,
+                        ));
+                    }
+                }
+                state.message = message.filter(|(failed, _)| *failed);
+            }
+        }
+        Some(state)
+    }
+
     pub(crate) fn banner_state(&self, cx: &App) -> Option<UpdateBannerState> {
         let notices = self.notices.read(cx);
         let recording = self.recording(cx);
         let available = notices
             .verified_notice(cx)
-            .filter(|_| !notices.notice_deferred(recording))
+            .filter(|_| self.restart.is_none() && !notices.notice_deferred(recording))
             .map(|(_, release)| release.clone());
-        let hold = notices.hold.clone();
+        let hold = self.visible_hold(cx).cloned();
         if hold.is_none() && !self.kept {
             return available.map(|release| UpdateBannerState {
+                skip_failed: self.skip_failure.as_ref().is_some_and(|(scope, build)| {
+                    notices.feed_scope.as_ref() == Some(scope) && *build == release.build
+                }),
+                skipping: self.skipping,
+                highlights: notices
+                    .offer()
+                    .filter(|offer| offer.release == release)
+                    .map(|offer| {
+                        offer
+                            .localized_highlights(i18n::locale(cx))
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 available: Some(release),
                 ..Default::default()
             });
@@ -3150,6 +3369,7 @@ impl UpdateView {
             pending,
             message: self.message_in(i18n::locale(cx)),
             dismissible,
+            ..Default::default()
         })
     }
 
@@ -3162,8 +3382,62 @@ impl UpdateView {
         }
     }
 
-    fn available_banner(&self, release: Release, cx: &Context<Self>) -> Div {
+    fn skip_offer(&mut self, scope: String, build: u64, cx: &mut Context<Self>) {
+        let Some(state) = self.state.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let notices = self.notices.read(cx);
+        if self.skipping
+            || notices.notice_deferred(self.recording(cx))
+            || !notices
+                .verified_notice(cx)
+                .is_some_and(|(current, release)| current == scope && release.build == build)
+        {
+            return;
+        }
+        let expected = scope.clone();
+        let save = super::try_update_config_result(
+            &state,
+            move |config| {
+                if feed_scope(&config.updates).as_deref() != Some(expected.as_str())
+                    || !checks_allowed(&config.updates)
+                {
+                    return Err(broscribe_core::Error::InvalidInput(CONFIG_STALE.into()));
+                }
+                let skipped = config.update_skips.entry(expected).or_default();
+                *skipped = (*skipped).max(build);
+                Ok(())
+            },
+            cx,
+        );
+        self.skipping = true;
+        self.skip_failure = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let failed = save.await.is_err();
+            let _ = this.update(cx, |this, cx| {
+                this.skipping = false;
+                this.skip_failure = failed.then_some((scope, build));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn available_banner(
+        &self,
+        release: Release,
+        highlights: Vec<String>,
+        details: Option<String>,
+        skip_failed: bool,
+        retry: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let scope = self.notices.read(cx).feed_scope.clone();
+        let skip_scope = scope.clone();
+        let download_scope = scope.clone();
+        let offered = release.clone();
+        let direct = details.is_some();
         kit::banner(
             "main-update-available",
             StatusKind::Info,
@@ -3175,6 +3449,27 @@ impl UpdateView {
             ),
             cx,
         )
+        .when_some(details, |el, details| {
+            el.child(
+                text_line("main-update-details", Role::Label, details).text_role(TextRole::Caption),
+            )
+        })
+        .when(!highlights.is_empty(), |banner| {
+            banner.child(div().flex().flex_col().min_w_0().children(
+                highlights.into_iter().enumerate().map(|(index, text)| {
+                    text_line(("main-update-highlight", index), Role::Note, text)
+                        .text_role(TextRole::Caption)
+                }),
+            ))
+        })
+        .when(skip_failed, |banner| {
+            banner.child(kit::status_line(
+                "main-update-skip-error",
+                StatusKind::Failed,
+                i18n::t(Key::SettingsSaveFailed, cx),
+                cx,
+            ))
+        })
         .child(
             div()
                 .flex()
@@ -3183,16 +3478,63 @@ impl UpdateView {
                 .max_w_full()
                 .items_center()
                 .gap_2()
+                .when(direct, |row| {
+                    row.child(
+                        Button::new("main-update-download")
+                            .debug_selector(|| "main-update-download".into())
+                            .label(i18n::t(
+                                if retry {
+                                    Key::CommonTryAgain
+                                } else {
+                                    Key::CommonDownload
+                                },
+                                cx,
+                            ))
+                            .tab_stop(true)
+                            .disabled(self.phase != Phase::Ready || self.skipping)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let n = this.notices.read(cx);
+                                if !this.skipping
+                                    && n.feed_scope == download_scope
+                                    && n.verified_notice(cx).is_some_and(|(_, r)| r == &offered)
+                                    && n.visible_offer(this.recording(cx))
+                                        .is_some_and(|o| o.release == offered)
+                                {
+                                    this.download(cx);
+                                }
+                            })),
+                    )
+                })
                 .child(
                     Button::new("main-update-open")
                         .debug_selector(|| "main-update-open".into())
-                        .label(i18n::t(Key::UpdateBannerAction, cx))
+                        .label(i18n::t(
+                            if direct && self.snapshot.is_some() {
+                                Key::UpdateCardDetails
+                            } else {
+                                Key::UpdateBannerAction
+                            },
+                            cx,
+                        ))
                         .tab_stop(true)
                         .outline()
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(crate::menu::CheckForUpdates), cx)
                         }),
                 )
+                .when_some(skip_scope, |row, skip_scope| {
+                    row.child(
+                        Button::new("main-update-skip")
+                            .debug_selector(|| "main-update-skip".into())
+                            .label(i18n::t(Key::UpdateBannerSkip, cx))
+                            .tab_stop(true)
+                            .ghost()
+                            .disabled(self.skipping)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.skip_offer(skip_scope.clone(), release.build, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("main-update-later")
                         .debug_selector(|| "main-update-later".into())
@@ -3205,11 +3547,12 @@ impl UpdateView {
                                 Some(current_scope) == scope.as_deref()
                                     && current.build == release.build
                             }) {
-                                ui_state::remember_update_notice(cx, |state| {
-                                    state.dismissed_build = Some(release.build);
-                                    state.outstanding_offer = None;
+                                this.notices.update(cx, |notices, cx| {
+                                    if let Some(scope) = &notices.feed_scope {
+                                        notices.later.insert(scope.clone(), release.build);
+                                        cx.notify();
+                                    }
                                 });
-                                this.notices.update(cx, |_, cx| cx.notify());
                             }
                         })),
                 ),
@@ -3224,9 +3567,104 @@ pub(crate) struct UpdateBanner(pub Entity<UpdateView>);
 impl gpui::RenderOnce for UpdateBanner {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         self.0.update(cx, |this, cx| {
-            div().when_some(this.banner_state(cx), |el, state| {
+            div().when_some(this.card_state(cx), |el, state| {
+                let retry = state.message.as_ref().is_some_and(|(failed, _)| *failed);
+                let el = el
+                    .when_some(state.downloading, |el, (bytes, total)| {
+                        let (fraction, label) =
+                            download_progress_in(i18n::locale(cx), bytes, total);
+                        el.child(kit::status_line(
+                            "main-update-download-status",
+                            StatusKind::Pending,
+                            label.clone(),
+                            cx,
+                        ))
+                        .when(total > 0, |el| {
+                            el.child(kit::progress("main-update-progress", label, fraction))
+                        })
+                        .child(kit::button(
+                            "main-update-cancel",
+                            i18n::t(Key::CommonCancel, cx),
+                            true,
+                            cx,
+                            |view, _, cx| view.cancel(cx),
+                        ))
+                    })
+                    .when_some(state.staged, |el, release| {
+                        let warning = i18n::t(Key::UpdateConfirmInstallWarning, cx);
+                        el.child(text_line(
+                            "main-update-ready",
+                            Role::Status,
+                            i18n::fmt(
+                                Key::UpdateStaged,
+                                &[("release", &release.label_in(i18n::locale(cx)))],
+                                cx,
+                            ),
+                        ))
+                        .child(
+                            text_line("main-update-warning", Role::Note, warning)
+                                .text_role(TextRole::Caption),
+                        )
+                        .child(
+                            super::row()
+                                .child(this.replacement_button(
+                                    true,
+                                    "main-update-install",
+                                    !state.enabled,
+                                    this.install_wait_reason(cx),
+                                    cx,
+                                ))
+                                .child(
+                                    Button::new("main-update-next")
+                                        .label(i18n::t(Key::UpdateCardNextLaunch, cx))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.staged_release().as_ref() == Some(&release)
+                                                && this.phase == Phase::Ready
+                                            {
+                                                this.deferred_install = Some(release.clone());
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(state.restart, |el, restart| {
+                        el.child(kit::button(
+                            "main-update-restart",
+                            i18n::t(
+                                match restart {
+                                    Restart::Relaunch => Key::UpdateActionRestart,
+                                    Restart::QuitForRunner => Key::CommonQuitBroscribe,
+                                },
+                                cx,
+                            ),
+                            !this.busy(),
+                            cx,
+                            move |view, _, cx| {
+                                if view.restart == Some(restart)
+                                    && !view.busy()
+                                    && !view.recording(cx)
+                                    && !view.refuse_exit_for_drafts(cx)
+                                {
+                                    match restart {
+                                        Restart::Relaunch => cx.restart(),
+                                        Restart::QuitForRunner => cx.quit(),
+                                    }
+                                }
+                            },
+                        ))
+                    });
                 el.when_some(state.available, |el, release| {
-                    el.child(this.available_banner(release, cx))
+                    el.child(this.available_banner(
+                        release,
+                        state.highlights,
+                        state.details,
+                        state.skip_failed,
+                        retry,
+                        cx,
+                    ))
                 })
                 .when_some(state.hold, |el, hold| {
                     el.child(this.hold_banner(&hold, "main-update-hold", cx))
@@ -3997,6 +4435,119 @@ mod tests {
     }
 
     #[gpui::test]
+    fn main_card_keyboard_reaches_controls_and_installation_status(cx: &mut gpui::TestAppContext) {
+        struct Host(Entity<UpdateView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .relative()
+                    .size_full()
+                    .children(UpdateView::main_card(&self.0, cx))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (_daemon, view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            test_notice_state(&state, cx)
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        let (host, visual) =
+            kit::root_window(cx, 600., 480., |_, cx| cx.new(|_| Host(view.clone())));
+        kit::assert_tab_region(
+            visual,
+            "Update offer",
+            "main-update-card",
+            &["Later", "Skip this version"],
+        );
+        view.update(visual, |view, _| view.phase = Phase::Running(Step::Install));
+        host.update(visual, |_, cx| cx.notify());
+        kit::assert_text_region(visual, "Installation", "main-update-card", "Updates");
+    }
+
+    #[gpui::test]
+    fn card_tracks_download_and_defers_only_the_staged_release(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (_daemon, view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            test_notice_state(&state, cx)
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        view.update(cx, |view, cx| {
+            assert!(view.card_state(cx).unwrap().details.is_some());
+            view.phase = Phase::Downloading {
+                bytes: 42,
+                total: 100,
+            };
+            assert_eq!(view.card_state(cx).unwrap().downloading, Some((42, 100)));
+            view.phase = Phase::Ready;
+            view.snapshot = Some(parse_status(&json!({"update":staged(10,11)})));
+            let card = view.card_state(cx).unwrap();
+            assert!(!card.enabled, "an unknown agent cannot install");
+            view.deferred_install = Some(card.staged.unwrap());
+            assert!(view.card_state(cx).is_none());
+            view.snapshot = Some(parse_status(&json!({"update":staged(10,12)})));
+            assert!(view.card_state(cx).unwrap().staged.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn skipping_an_offer_is_persistent_scoped_and_leaves_manual_download_available(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (daemon, view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            test_notice_state(&state, cx)
+        });
+        cx.run_until_parked();
+        let scope = notices.read_with(cx, |notices, _| notices.feed_scope.clone().unwrap());
+        publish_offer(&notices, 11, cx);
+        view.update(cx, |view, cx| view.skip_offer(scope.clone(), 10, cx));
+        cx.run_until_parked();
+        assert!(Config::load(&data).unwrap().update_skips.is_empty());
+        view.update(cx, |view, cx| view.skip_offer(scope.clone(), 11, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            Config::load(&data).unwrap().update_skips.get(&scope),
+            Some(&11)
+        );
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        notices.read_with(cx, |notices, cx| {
+            assert!(notices.verified_notice(cx).is_none());
+            assert!(notices.postponed_version(false, cx).is_none());
+            assert!(notices.visible_offer(false).is_some());
+            assert!(matches!(
+                notices.menu_state(false),
+                crate::menu::UpdateMenu::Check
+            ));
+        });
+        publish_offer(&notices, 12, cx);
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_some()));
+
+        // A feed change on disk between display and click cannot skip a build on another feed.
+        Config::update(&data, |config| {
+            config.updates.channel = "nightly".into();
+            Ok(())
+        })
+        .unwrap();
+        view.update(cx, |view, cx| view.skip_offer(scope.clone(), 12, cx));
+        cx.run_until_parked();
+        let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.update_skips.len(), 1);
+        assert_eq!(saved.update_skips.get(&scope), Some(&11));
+        assert!(view.read_with(cx, |view, _| view.skip_failure.is_some()));
+        drop(daemon);
+    }
+
+    #[gpui::test]
     fn banner_actions_are_named_and_later_dismisses_only_through_that_build(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -4035,6 +4586,7 @@ mod tests {
             ),
             ("main-update-open", "Button", "Update"),
             ("main-update-later", "Button", "Later"),
+            ("main-update-skip", "Button", "Skip this version"),
         ] {
             let node = &tree.nodes[tree.find(id)];
             assert_eq!(node.role, role);
@@ -4050,12 +4602,18 @@ mod tests {
             ui_state::UiState::load(&dir.path().join("ui-state.json"))
                 .update_notices
                 .dismissed_build,
-            Some(11)
+            None,
+            "Later must not persist a skipped build"
         );
         cx.update(|_, cx| ui_state::install(dir.path(), cx));
         cx.update(draw_and_read);
         assert!(cx.debug_bounds("main-update-later").is_none());
         notices.update(cx, |notices, cx| {
+            assert_eq!(
+                notices.postponed_version(false, cx).as_deref(),
+                Some("1.2.0")
+            );
+            assert!(notices.postponed_version(true, cx).is_none());
             notices.set(
                 Some(AutoCheck::Checked(CheckResult::Available(Offer {
                     release: release(12),
@@ -4066,7 +4624,8 @@ mod tests {
                     signer_pin: None,
                 }))),
                 cx,
-            )
+            );
+            assert!(notices.postponed_version(false, cx).is_none());
         });
         cx.update(draw_and_read);
         assert!(cx.debug_bounds("main-update-later").is_some());
@@ -5980,6 +6539,14 @@ mod tests {
         assert!(!available(cx));
         cx.run_until_parked();
         assert!(available(cx));
+        // After an in-place rollback an offer may arrive before relaunch.
+        view.update(cx, |view, cx| {
+            view.restart = Some(Restart::Relaunch);
+            let card = view.card_state(cx).unwrap();
+            assert!(card.available.is_none());
+            assert_eq!(card.restart, Some(Restart::Relaunch));
+            view.restart = None;
+        });
         notices.update(cx, |notices, cx| {
             notices.hold = Some(UpdateHold::Held { handed_off: true });
             cx.notify();
@@ -7357,6 +7924,24 @@ exec sleep 60
                 ..FakeStepReply::default()
             },
         );
+        // An in-place install updates the on-disk CLI before the old UI restarts.
+        view.update(cx, |this, cx| {
+            this.restart = Some(Restart::Relaunch);
+            this.keep(cx);
+            assert!(this.visible_hold(cx).is_none());
+            assert!(this.card_state(cx).unwrap().hold.is_none());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(draw_and_read);
+        assert!(cx.debug_bounds("updates-keep").is_none());
+        assert_eq!(ran(dir.path(), "update confirm"), 0);
+        view.update(cx, |this, cx| {
+            this.restart = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(draw_and_read);
         let keep = cx.debug_bounds("updates-keep").unwrap();
         cx.simulate_click(keep.center(), gpui::Modifiers::none());
         view.update(cx, |this, cx| this.keep(cx));

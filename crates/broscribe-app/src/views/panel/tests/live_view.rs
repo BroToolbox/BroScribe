@@ -125,12 +125,14 @@ mod cases {
             text(visual, "live-privacy"),
             "Audio stays on this computer. The live transcript is a draft; the final version is made when you stop."
         );
-        assert!(
-            h.agent
-                .calls()
-                .iter()
-                .any(|call| matches!(call, Call::CalendarUpcoming { limit: 1, .. }))
-        );
+        assert!(h.agent.calls().iter().any(|call| matches!(
+            call,
+            Call::CalendarUpcoming {
+                limit: 1,
+                include_active: true,
+                ..
+            }
+        )));
         click(visual, "live-start");
         assert!(matches!(
             h.agent.calls().last(),
@@ -165,7 +167,7 @@ mod cases {
         click(visual, "live-record-this");
         assert!(matches!(
             h.agent.calls().last(),
-            Some(Call::RecordStart(params)) if params.title.as_deref() == Some("Orbit sync")
+            Some(Call::RecordStart(params)) if params.title_detected && params.title.as_deref() == Some("Orbit sync")
         ));
     }
 
@@ -365,7 +367,7 @@ mod cases {
                     h.agent.calls().iter().rev().find(|call| matches!(call, Call::RecordStart(_))),
                     Some(Call::RecordStart(params))
                         if params.language.as_deref() == Some("auto")
-                            && params.title.as_deref() == Some("Synthetic start")
+                            && !params.title_detected && params.title.as_deref() == Some("Synthetic start")
                 ),
                 "event first: {event_first}"
             );

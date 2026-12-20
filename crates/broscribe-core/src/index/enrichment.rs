@@ -900,11 +900,64 @@ impl Index {
         };
         sql.push(" ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id");
         sql.limit(q.limit);
-        let rows = self.action_rows(&sql)?;
+        self.action_items(&sql)
+    }
+
+    fn action_items(&self, sql: &Sql) -> Result<Vec<ActionItem>> {
+        let rows = self.action_rows(sql)?;
         let mut names: Option<(String, Names)> = None;
         rows.into_iter()
             .map(|row| self.action_item(&mut names, row))
             .collect()
+    }
+
+    /// Open actions for the entire day, including unassigned manual actions.
+    pub fn open_actions_due_on(&self, date: NaiveDate) -> Result<Vec<ActionItem>> {
+        self.read_snapshot(|| {
+            let query = ActionQuery {
+                status: Some(ActionStatus::Open),
+                ..Default::default()
+            };
+            let Some(mut sql) = action_sql(&query, self.version, self.dated_meetings())? else {
+                return Ok(Vec::new());
+            };
+            let due = sql.bind(date.to_string());
+            sql.push(&format!(
+                " AND m.due = ?{due} ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id"
+            ));
+            self.action_items(&sql)
+        })
+    }
+
+    /// Count all open items for the owner, resolving names only for the preview.
+    pub fn open_action_preview(
+        &self,
+        owner: PersonId,
+        limit: usize,
+    ) -> Result<(usize, Vec<ActionItem>)> {
+        self.read_snapshot(|| {
+            let query = ActionQuery {
+                status: Some(ActionStatus::Open),
+                owner: Some(owner),
+                ..Default::default()
+            };
+            let Some(mut sql) = action_sql(&query, self.version, self.dated_meetings())? else {
+                return Ok((0, Vec::new()));
+            };
+            let total = self
+                .conn
+                .query_row(
+                    &format!("SELECT count(*) FROM ({})", sql.text),
+                    params_from_iter(&sql.params),
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(db)?;
+            sql.push(
+                " ORDER BY m.due IS NULL, m.due, m.started_unix DESC, m.id, m.ord, m.action_id",
+            );
+            sql.limit(Some(limit));
+            Ok((total as usize, self.action_items(&sql)?))
+        })
     }
 
     /// One page of [`Index::list_actions`]: the same items in the same

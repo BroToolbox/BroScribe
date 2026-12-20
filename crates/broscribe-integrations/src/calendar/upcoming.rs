@@ -43,6 +43,12 @@ pub struct UpcomingCalendar {
 pub struct UpcomingEvent {
     /// Absent when the provider did not supply a stable occurrence identity.
     pub event_id: Option<String>,
+    /// Calendar copies disagree about when this occurrence starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicting_start: bool,
+    /// Optional invitee and join details were omitted to fit the IPC response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub details_omitted: bool,
     pub title: Option<String>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -121,10 +127,43 @@ impl CalendarCache {
     /// Upcoming starts in chronological order. Copies of one occurrence at the same
     /// scheduled start are shown once. Conflicting start times remain visible.
     pub fn upcoming(&self, now: DateTime<Utc>, limit: usize) -> Vec<&CalendarEvent> {
+        self.agenda(now, limit, false)
+    }
+
+    /// The Today screen can also show earlier starts on this local date.
+    pub fn agenda(
+        &self,
+        now: DateTime<Utc>,
+        limit: usize,
+        include_today: bool,
+    ) -> Vec<&CalendarEvent> {
+        self.agenda_rows(now, limit, include_today, false)
+    }
+
+    /// Live needs ongoing occurrences even across midnight. A one-row limit
+    /// should prefer an ongoing occurrence over a later start.
+    pub fn active_and_upcoming(&self, now: DateTime<Utc>, limit: usize) -> Vec<&CalendarEvent> {
+        self.agenda_rows(now, limit, false, true)
+    }
+
+    fn agenda_rows(
+        &self,
+        now: DateTime<Utc>,
+        limit: usize,
+        include_today: bool,
+        include_active: bool,
+    ) -> Vec<&CalendarEvent> {
+        let today = now.with_timezone(&chrono::Local).date_naive();
         let mut upcoming: Vec<_> = self
             .events
             .iter()
-            .filter(|event| event.is_upcoming(now))
+            .filter(|event| {
+                event.is_upcoming(now)
+                    || (include_active && event.start < now && event.end > now)
+                    || (include_today
+                        && event.end > event.start
+                        && event.start.with_timezone(&chrono::Local).date_naive() == today)
+            })
             .collect();
         upcoming.sort_by_key(|event| {
             (
@@ -140,6 +179,15 @@ impl CalendarCache {
                 .recording_policy_id()
                 .is_none_or(|id| seen.insert((id, event.start)))
         });
+        // Earlier meetings may fill a busy day. Make room for the next start
+        // without changing the order, dropping the oldest past rows first.
+        if include_today && limit > 0 && upcoming.len() > limit {
+            let past = upcoming.partition_point(|event| event.start < now);
+            let keep_past = limit.saturating_sub(upcoming.len() - past);
+            // Reserve at least one slot for today's history when possible.
+            let keep_past = keep_past.max((limit / 2).min(past));
+            upcoming.drain(..past.saturating_sub(keep_past));
+        }
         upcoming.truncate(limit);
         upcoming
     }
@@ -379,6 +427,28 @@ mod tests {
             occurrence_id: Some(start.to_rfc3339()),
         };
         let id = event.recording_policy_id().unwrap();
+        let cache = CalendarCache {
+            events: vec![event.clone()],
+        };
+        let just_after = start + TimeDelta::nanoseconds(1);
+        assert!(cache.upcoming(just_after, 10).is_empty());
+        let mut later = event.clone();
+        later.start += TimeDelta::hours(4);
+        later.end += TimeDelta::hours(4);
+        let live = CalendarCache {
+            events: vec![later.clone(), event.clone()],
+        };
+        assert_eq!(
+            live.active_and_upcoming(just_after, 1)[0].start,
+            event.start
+        );
+        assert_eq!(live.active_and_upcoming(event.end, 1)[0].start, later.start);
+        assert_eq!(cache.agenda(just_after, 10, true).len(), 1);
+        assert!(
+            cache
+                .agenda(start + TimeDelta::days(2), 10, true)
+                .is_empty()
+        );
         assert!(event.is_upcoming(start));
         assert!(!event.is_upcoming(start + TimeDelta::nanoseconds(1)));
         assert_eq!(event_policy(data.path(), &id).unwrap(), None);

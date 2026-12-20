@@ -752,6 +752,15 @@ fn settle_handoff(ctx: &Ctx<'_>) -> Result<()> {
                     .into(),
         });
     }
+    // The external runner can be the only working copy between renames.
+    // Keep its retry record through preflight and replace it atomically
+    // when a new recovery handoff is ready.
+    if matches!(
+        broscribe_updates::pending_replacement(&state_dir(data_dir))?,
+        UpdateStatus::Interrupted { .. }
+    ) {
+        return Ok(());
+    }
     Handoff::remove(data_dir)
 }
 
@@ -1296,9 +1305,12 @@ fn install(ctx: &mut Ctx<'_>, expected: Option<UpdateExpectation>) -> Result<()>
             &lease,
             record,
             HandoffAction::Install { expected },
-            paths,
-            home,
-            profiles,
+            RunnerPaths {
+                protected: paths,
+                home,
+                profiles,
+                recovery_root: None,
+            },
         );
     }
     match with_inventory_warnings(ctx, &mut updater, |updater| {
@@ -1343,7 +1355,7 @@ fn install(ctx: &mut Ctx<'_>, expected: Option<UpdateExpectation>) -> Result<()>
 
 /// After a failed install, rollback or recovery step: when nothing is left
 /// half-replaced (idle or staged) the admission ends, otherwise it stays
-/// held so nothing records until `update recover` finishes.
+/// held until the pending version is confirmed or recovery finishes.
 fn settle_failed_step(
     ctx: &mut Ctx<'_>,
     lease: &AgentLease,
@@ -1363,6 +1375,10 @@ fn settle_failed_step(
             }
             InstallRecord::remove(&data_dir)
         }
+        Ok(UpdateStatus::AwaitingConfirmation { .. }) => {
+            ctx.note("Recording stays off. To keep the installed version, run `broscribe update confirm`.");
+            Ok(())
+        }
         _ => {
             ctx.note(
                 "The install admission stays held, so nothing records; run `broscribe update \
@@ -1373,19 +1389,23 @@ fn settle_failed_step(
     }
 }
 
+struct RunnerPaths {
+    protected: Vec<PathBuf>,
+    home: Vec<PathBuf>,
+    profiles: ProfileProtection,
+    recovery_root: Option<PathBuf>,
+}
+
 /// Hands `action` to the external runner with the confirmed admission and
 /// returns while the runner waits for this process to exit.
 fn hand_off(
     ctx: &mut Ctx<'_>,
-    lease: &AgentLease,
+    lease: &dyn InstallLease,
     record: InstallRecord,
     action: HandoffAction,
-    mut protected_paths: Vec<PathBuf>,
-    contained_paths: Vec<PathBuf>,
-    profiles: ProfileProtection,
+    paths: RunnerPaths,
 ) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
-    protected_paths.extend(profiles.paths.iter().cloned());
     // The runner can still refuse a rollback. Keep the original confirmation
     // proof until it has actually taken the journal into recovery.
     let install = if matches!(action, HandoffAction::Rollback { .. }) {
@@ -1406,19 +1426,19 @@ fn hand_off(
         &data_dir,
         &record,
         &action,
-        protected_paths,
-        contained_paths,
-        profiles,
+        paths,
     );
     let pid = match started {
         Ok(pid) => pid,
         Err(error) => {
-            Handoff::remove(&data_dir)?;
+            if !matches!(action, HandoffAction::Recover) {
+                Handoff::remove(&data_dir)?;
+            }
             // Nothing was replaced. Only an install's admission was asked
             // for this step; a rollback or recovery keeps the admission
             // its pending update holds, so nothing records meanwhile.
             if matches!(action, HandoffAction::Install { .. }) {
-                release(&data_dir, lease.fence)?;
+                release(&data_dir, lease.fence())?;
                 InstallRecord::remove(&data_dir)?;
             }
             return Err(error);
@@ -1434,7 +1454,7 @@ fn hand_off(
     );
     emit(
         ctx,
-        json!({ "state": "handed_off", "action": action, "fence": lease.fence, "runner_pid": pid }),
+        json!({ "state": "handed_off", "action": action, "fence": lease.fence(), "runner_pid": pid }),
     )
 }
 
@@ -1446,12 +1466,31 @@ fn start_runner(
     data_dir: &Path,
     record: &InstallRecord,
     action: &HandoffAction,
-    protected_paths: Vec<PathBuf>,
-    contained_paths: Vec<PathBuf>,
-    profiles: ProfileProtection,
+    paths: RunnerPaths,
 ) -> Result<u32> {
-    let installation_root = platform.installation()?.root;
-    let executable = installed_executable(None)?;
+    let RunnerPaths {
+        protected: mut protected_paths,
+        home: contained_paths,
+        profiles,
+        recovery_root,
+    } = paths;
+    protected_paths.extend(profiles.paths.iter().cloned());
+    let source_root = platform.installation()?.root;
+    let source_cli = installed_executable(None)?;
+    // Recovery may be run from a parked copy. Only the source of the
+    // external helper lives there. Restart from the journaled installation.
+    let installation_root = recovery_root.unwrap_or_else(|| source_root.clone());
+    let executable = if installation_root == source_root {
+        source_cli.clone()
+    } else {
+        let relative = source_cli
+            .strip_prefix(&source_root)
+            .map_err(|_| Error::Service {
+                code: codes::LOCATION_UNSUPPORTED,
+                message: "the recovery command is outside its qualified installation".into(),
+            })?;
+        installation_root.join(relative)
+    };
     let handoff = Handoff {
         schema: Handoff::SCHEMA,
         data_dir: data_dir.to_path_buf(),
@@ -1466,7 +1505,7 @@ fn start_runner(
         fence: record.fence,
         action: action.clone(),
     };
-    let source = handoff.executable.with_file_name(runner_file_name());
+    let source = source_cli.with_file_name(runner_file_name());
     let dir = runner_dir(data_dir);
     let runner: PathBuf = dir.join(runner_file_name());
     let mut command = Command::new(&runner);
@@ -1640,17 +1679,25 @@ fn confirm(ctx: &mut Ctx<'_>) -> Result<()> {
     protect_profiles(ctx, &mut updater)?;
     updater.protect_from_containing(home_paths(ctx)?)?;
     let status = updater.status()?;
-    let UpdateStatus::AwaitingConfirmation { to, .. } = &status else {
+    let UpdateStatus::AwaitingConfirmation { from, to, .. } = &status else {
         return Err(not_awaiting(&status));
     };
-    let record = InstallRecord::load(&data_dir)?
-        .filter(|record| record.expected == *to)
+    let mut record = InstallRecord::load(&data_dir)?
+        .filter(|record| {
+            record.expected == *to || (record.expected == *from && record.unchanged == *to)
+        })
         .ok_or_else(|| Error::Service {
             code: "update_confirm_record_missing",
             message: "there is no record of the agent that ran before this install, so the new \
                       agent cannot be proven; run `broscribe update rollback --yes`"
                 .into(),
         })?;
+    // A refused recovery of a rollback can return to confirmation with
+    // the rollback proof. Require the exact pair and prove the kept build.
+    let canceled_rollback = record.expected != *to;
+    if canceled_rollback {
+        std::mem::swap(&mut record.expected, &mut record.unchanged);
+    }
     updater.protect_paths(record.agent_library.iter().cloned())?;
     if env!("CARGO_PKG_VERSION") != to.version {
         return Err(Error::Service {
@@ -1668,11 +1715,13 @@ fn confirm(ctx: &mut Ctx<'_>) -> Result<()> {
     let recovery_error = |error| confirm_registration_error(error, &deps.agents.cli);
     let state = match observed {
         Some(state)
-            if can_rebind
-                && runs_build(&state, &record.expected).is_err()
-                && runs_build(&state, &record.unchanged).is_ok() =>
+            if (canceled_rollback && state.pid == record.agent_pid)
+                || (can_rebind
+                    && runs_build(&state, &record.expected).is_err()
+                    && runs_build(&state, &record.unchanged).is_ok()) =>
         {
-            // A legacy macOS updater could re-register the moved bundle.
+            // Prove a new process after a canceled rollback. A legacy
+            // macOS updater could also re-register the moved bundle.
             verify_durable_fence(&state, record.fence)?;
             prove_restart_library(&state, &record)?;
             updater.prepare_confirmation()?;
@@ -1768,9 +1817,12 @@ fn rollback(ctx: &mut Ctx<'_>, expected: Option<UpdateExpectation>) -> Result<()
                 expected,
                 agent_pid: Some(before.pid),
             },
-            paths,
-            home,
-            profiles,
+            RunnerPaths {
+                protected: paths,
+                home,
+                profiles,
+                recovery_root: None,
+            },
         );
     }
     match with_inventory_warnings(ctx, &mut updater, |updater| {
@@ -1849,16 +1901,63 @@ fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
     let profiles = protect_profiles(ctx, &mut updater)?;
     if let UpdateStatus::Interrupted { from, .. } = updater.status()? {
         check_replacement_working_directory(ctx, &config, &profiles.config_base)?;
+        let detached = deps.updates.platform.replacement() == Replacement::AfterExit;
+        if detached && agent_state(&data_dir)?.is_none() {
+            // A previous runner stopped the agent before moving the old
+            // installation aside. Preserve its proof and exact admission.
+            let offline = |dir: &Path| -> Result<bool> {
+                Ok(agent_state(dir)?.is_some()
+                    || super::daemon::agent_instance_held(dir, deps.agent_instance.as_ref())?)
+            };
+            let original = InstallRecord::load(&data_dir)?.ok_or_else(agent_required)?;
+            updater.protect_paths(original.agent_library.iter().cloned())?;
+            let pending = with_inventory_warnings(ctx, &mut updater, Updater::prepare_recovery)?
+                .ok_or_else(|| Error::Internal("the interrupted replacement disappeared".into()))?;
+            let lease =
+                broscribe_update_runner::StoppedAgentLease::new(pending.fence, &data_dir, &offline);
+            lease.confirm()?;
+            let record = Some(original)
+                .filter(|record| {
+                    record.fence == pending.fence
+                        && (record.expected == from
+                            || (record.expected == pending.expected.to && record.unchanged == from))
+                })
+                .ok_or_else(agent_required)?;
+            if broscribe_platform_native::ipc::durable_install_fence(&data_dir)?
+                != Some(record.fence)
+            {
+                return Err(agent_required());
+            }
+            let paths = protected_paths(ctx, &config, None)?;
+            drop(updater);
+            return hand_off(
+                ctx,
+                &lease,
+                record,
+                HandoffAction::Recover,
+                RunnerPaths {
+                    protected: paths,
+                    home,
+                    profiles,
+                    recovery_root: Some(pending.root),
+                },
+            );
+        }
         let (lease, before) = AgentLease::held_or_acquire(&data_dir)?;
         let paths = protected_paths(ctx, &config, Some(&before))?;
         updater.protect_paths(paths.iter().cloned())?;
-        with_inventory_warnings(ctx, &mut updater, Updater::prepare_recovery)?;
+        let pending = with_inventory_warnings(ctx, &mut updater, Updater::prepare_recovery)?
+            .ok_or_else(|| Error::Internal("the interrupted replacement disappeared".into()))?;
         let record = InstallRecord {
             schema: InstallRecord::SCHEMA,
             fence: lease.fence,
             agent_pid: before.pid,
             agent_library: Some(PathBuf::from(&before.library)),
-            unchanged: from.clone(),
+            unchanged: if pending.rolling_back {
+                pending.expected.to.clone()
+            } else {
+                from.clone()
+            },
             expected: from,
             runner_pid: None,
         };
@@ -1873,9 +1972,12 @@ fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
                 &lease,
                 record,
                 HandoffAction::Recover,
-                paths,
-                home,
-                profiles,
+                RunnerPaths {
+                    protected: paths,
+                    home,
+                    profiles,
+                    recovery_root: Some(pending.root),
+                },
             );
         }
         return match with_inventory_warnings(ctx, &mut updater, |updater| updater.recover(&lease)) {

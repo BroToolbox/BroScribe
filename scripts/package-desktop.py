@@ -25,7 +25,7 @@ import zipfile
 
 from desktop_artifacts import (
     BINARIES, DESKTOP, ICONS, LICENCES, REPO, TARGETS, artifact_record, build_root_spellings,
-    build_roots, builder_paths, json_bytes, json_object, sibling,
+    build_roots, builder_paths, json_bytes, json_object, native_build_fingerprint, sibling,
 )
 
 metadata = sibling("release-metadata")
@@ -124,15 +124,10 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
     for language in ("CFLAGS", "CXXFLAGS"):
         name = f"{language}_{target_key}"
         env[name] = " ".join(value for value in (env.get(name), maps) if value)
-    # Invalidate stale GGML CMake outputs whenever native compiler
-    # prefix-map flags change (mirrors bundle-macos.sh).
     stamp_payload = json.dumps({
         "target": target,
-        "cflags": env.get(f"CFLAGS_{target_key}", ""),
-        "cxxflags": env.get(f"CXXFLAGS_{target_key}", ""),
-        "cmake_generator": env.get("CMAKE_GENERATOR", ""),
+        "native_settings": native_build_fingerprint(env),
         "linker": linker or ("ld.lld" if (not windows and shutil.which("ld.lld")) else ""),
-        "source_date_epoch": env.get("SOURCE_DATE_EPOCH", ""),
     }, sort_keys=True).encode("utf-8")
     native_stamp = hashlib.sha256(stamp_payload).hexdigest()
     stamp_file = None
@@ -140,6 +135,8 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         release_dir = target_dir / target / "release"
         stamp_file = release_dir / ".broscribe-native-build-flags"
         if not stamp_file.is_file() or stamp_file.read_text(encoding="utf-8").strip() != native_stamp:
+            # A failed rebuild can leave new CMake objects under the old settings.
+            stamp_file.unlink(missing_ok=True)
             build_dir = release_dir / "build"
             if build_dir.is_dir():
                 for native in ("whisper-rs-sys", "transcribe-cpp-sys"):

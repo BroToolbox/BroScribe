@@ -1998,6 +1998,16 @@ impl Config {
         let Some(user_ids) = Self::user_model_ids(data_dir) else {
             return Vec::new();
         };
+        if let Some(id) = &mut self.dictation.asr_model {
+            for retired in retired_models() {
+                if retired.role == "asr"
+                    && id.trim() == retired.id
+                    && !user_ids.contains(&retired.id)
+                {
+                    id.clone_from(&retired.replacement);
+                }
+            }
+        }
         migrate_profile(&mut self.profile, |id| user_ids.contains(id))
     }
 
@@ -2936,11 +2946,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             Config::path(dir.path()),
-            "[profile]\nasr = \"whisper-base\"\nspeaker_embedding = \"nemo-titanet-small\"\n",
+            "[profile]\nasr = \"whisper-base\"\nspeaker_embedding = \"nemo-titanet-small\"\n[dictation]\nasr_model = \"whisper-base\"\n",
         )
         .unwrap();
 
         let (eff, migrations) = Config::load_effective(dir.path()).unwrap();
+        assert_eq!(eff.dictation.asr_model.as_deref(), Some("whisper-small"));
         assert_eq!(eff.profile.asr, "whisper-small");
         assert_eq!(eff.profile.speaker_embedding, "nemo-titanet-large");
         assert_eq!(
@@ -2973,6 +2984,10 @@ mod tests {
         )
         .unwrap();
         let (restored, migrations) = Config::load_effective(dir.path()).unwrap();
+        assert_eq!(
+            restored.dictation.asr_model.as_deref(),
+            Some("whisper-base")
+        );
         assert_eq!(restored.profile.asr, "whisper-base");
         assert_eq!(restored.profile.speaker_embedding, "nemo-titanet-large");
         assert_eq!(migrations.len(), 1);

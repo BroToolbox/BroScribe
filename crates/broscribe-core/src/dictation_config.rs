@@ -368,15 +368,26 @@ fn normalize_chord(chord: &str) -> Option<String> {
             .map(str::to_ascii_lowercase)
             .collect();
         let part = match collapsed.as_str() {
-            "rightctrl" | "rightcontrol" => "rightctrl".to_owned(),
+            "rightctrl" | "rightcontrol" | "right-ctrl" | "right-control" => "rightctrl".to_owned(),
             "leftctrl" | "leftcontrol" => "leftctrl".to_owned(),
             "rightalt" => "rightalt".to_owned(),
             "leftalt" => "leftalt".to_owned(),
             "rightshift" => "rightshift".to_owned(),
             "leftshift" => "leftshift".to_owned(),
-            "option" => "alt".to_owned(),
+            "option" | "opt" => "alt".to_owned(),
             "control" => "ctrl".to_owned(),
-            "command" => "cmd".to_owned(),
+            "command" | "super" | "win" | "meta" => "cmd".to_owned(),
+            "globe" => "fn".to_owned(),
+            "escape" => "esc".to_owned(),
+            "return" => "enter".to_owned(),
+            "arrowleft" => "left".to_owned(),
+            "arrowright" => "right".to_owned(),
+            "arrowup" => "up".to_owned(),
+            "arrowdown" => "down".to_owned(),
+            key if key.starts_with('f') => match key[1..].parse::<u8>() {
+                Ok(n @ 1..=24) => format!("f{n}"),
+                _ => trimmed.to_lowercase(),
+            },
             _ => trimmed.to_lowercase(),
         };
         if !seen.insert(part.clone()) {
@@ -531,6 +542,27 @@ mod tests {
             toml::from_str(&std::fs::read_to_string(&custom_toml).unwrap()).unwrap();
         assert_eq!(legacy.hotwords, ["BroScribe"]);
         assert!(legacy.dictation.is_default());
+    }
+
+    #[test]
+    fn shortcut_aliases_cannot_hide_a_duplicate_binding() {
+        for (alias, canonical) in [
+            ("Opt+Space", "Option+Space"),
+            ("right-ctrl", "RightCtrl"),
+            ("right-control", "Right Ctrl"),
+            ("Globe", "Fn"),
+            ("Win+Return", "Command+Enter"),
+            ("Super+ArrowLeft", "Meta+Left"),
+            ("Ctrl+F01", "Control+F1"),
+        ] {
+            let config = DictationConfig {
+                hold_key: Some(alias.into()),
+                toggle_key: Some(canonical.into()),
+                ..DictationConfig::default()
+            };
+            assert!(!config.shortcut_conflicts().is_empty(), "{alias}");
+            assert!(config.validate().is_err(), "{alias}");
+        }
     }
 
     #[test]

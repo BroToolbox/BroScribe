@@ -843,7 +843,9 @@ impl MacTapSession {
                 .join()
                 .map_err(|_| Error::Internal("system-audio worker panicked".into()))??;
         }
-        Ok(())
+        // The last callback can report a ring failure after supervision stops.
+        self.failure()
+            .map_or(Ok(()), |reason| Err(Error::Internal(reason)))
     }
 }
 

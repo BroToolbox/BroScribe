@@ -75,8 +75,8 @@ pub use transport::{
     ResponseValidators, Transport,
 };
 pub use updater::{
-    CheckOutcome, InstallOutcome, RecoveryOutcome, StagedUpdate, UpdateExpectation, UpdateOffer,
-    UpdateStatus, Updater, pending_replacement,
+    CheckOutcome, InstallOutcome, InterruptedReplacement, RecoveryOutcome, StagedUpdate,
+    UpdateExpectation, UpdateOffer, UpdateStatus, Updater, pending_replacement,
 };
 
 use broscribe_core::Error;

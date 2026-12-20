@@ -239,6 +239,7 @@ pub(crate) struct Active {
     /// this session, seeded to new/resynced subscribers so panels don't sit at
     /// `-120 dBFS` until the next whole-dB crossing.
     last_meters: Arc<Mutex<Option<(Instant, f32, f32)>>>,
+    discard_requested: Arc<AtomicBool>,
 }
 
 impl Active {
@@ -1867,8 +1868,22 @@ impl Daemon {
             }
             Call::DetectStatus => crate::detection::status(&s),
             Call::DetectReload => self.reload_detection().await,
-            Call::CalendarUpcoming { limit, library } => {
-                blocking(move || crate::calendar::upcoming(&s, limit, library.as_deref())).await
+            Call::CalendarUpcoming {
+                limit,
+                include_active,
+                library,
+                include_today,
+            } => {
+                blocking(move || {
+                    crate::calendar::upcoming(
+                        &s,
+                        limit,
+                        library.as_deref(),
+                        include_today,
+                        include_active,
+                    )
+                })
+                .await
             }
             Call::CalendarPolicy { event_id, policy } => {
                 blocking(move || crate::calendar::set_policy(&s, &event_id, Some(policy), false))
@@ -2588,12 +2603,13 @@ fn discard_recording(s: &Arc<Shared>, session_id: &str) -> Result<Value, IpcErro
         let session = lock(&s.session);
         let active = session
             .as_ref()
-            .is_some_and(|a| a.handle.session_id() == session_id);
-        if active {
+            .filter(|a| a.handle.session_id() == session_id);
+        if let Some(active) = active {
             lifecycle::write_active_discard_intent(&s.lib, &root, session_id)
                 .map_err(IpcError::from)?;
+            active.discard_requested.store(true, Ordering::Release);
         }
-        active
+        active.is_some()
     };
     if was_active {
         if let Some(Err(error)) = stop_session(s, Some(session_id), true) {
@@ -4500,6 +4516,8 @@ struct DaemonEvents {
     /// A state publication for changed capture health is scheduled and
     /// has not read the state yet: later changes join it.
     health_dirty: Arc<AtomicBool>,
+    // Outlives the discard marker on disk when notification work is delayed.
+    discard_requested: Arc<AtomicBool>,
 }
 
 impl DaemonEvents {
@@ -4598,6 +4616,7 @@ impl CaptureEvents for DaemonEvents {
                 }
                 let session = self.session_id.clone();
                 let notice_id = format!("stopped-{session}");
+                let discard_requested = Arc::clone(&self.discard_requested);
                 self.rt.spawn(async move {
                     let stopped = blocking({
                         let s = s.clone();
@@ -4612,6 +4631,9 @@ impl CaptureEvents for DaemonEvents {
                     .await;
                     if let Err(e) = stopped {
                         tracing::warn!("closing the stopped recording: {e}");
+                    }
+                    if discard_requested.load(Ordering::Acquire) {
+                        return;
                     }
                     // The code stays in the log above; the notice says it in
                     // words. No action and no meeting: a state snapshot never
@@ -4786,6 +4808,7 @@ fn start_recording(
     let Prepared {
         live_queue,
         last_meters,
+        discard_requested,
         resolved_in_person,
         binding,
     } = prepared;
@@ -4849,6 +4872,7 @@ fn start_recording(
         reader_refusal: None,
         reader_shown: None,
         last_meters,
+        discard_requested,
     });
     // The session owns admission now: every admission refuses while it
     // exists, so the slot is released under the same mutex.
@@ -4869,6 +4893,7 @@ fn start_recording(
 struct Prepared {
     live_queue: Arc<LiveQueue>,
     last_meters: Arc<Mutex<Option<(Instant, f32, f32)>>>,
+    discard_requested: Arc<AtomicBool>,
     resolved_in_person: bool,
     binding: Option<AutoStopApp>,
 }
@@ -4925,7 +4950,9 @@ fn open_session(
         live_queue.set_language(0, language);
     }
     let last_meters = Arc::new(Mutex::new(None));
+    let discard_requested = Arc::new(AtomicBool::new(false));
     let events = Arc::new(DaemonEvents {
+        discard_requested: Arc::clone(&discard_requested),
         shared: Arc::downgrade(s),
         rt: rt.clone(),
         session_id: session_id.to_owned(),
@@ -4961,6 +4988,7 @@ fn open_session(
         Prepared {
             live_queue,
             last_meters,
+            discard_requested,
             resolved_in_person: resolved.in_person_setup.is_some(),
             binding,
         },
@@ -12530,7 +12558,7 @@ pub(crate) mod tests {
     /// The sentence of each stop code the recorder emits
     /// (`broscribe-capture/src/session.rs`), with a cause as that code
     /// carries one.
-    const STOP_SENTENCES: [(&str, &str); 6] = [
+    const STOP_SENTENCES: [(&str, &str); 7] = [
         (
             "disk_low",
             "The disk is almost full, so recording stopped to protect what was already \
@@ -12545,6 +12573,10 @@ pub(crate) mod tests {
             "capture_device_unavailable",
             "The microphone or audio output was disconnected. What was recorded until then \
              is kept.",
+        ),
+        (
+            "capture_incomplete",
+            "Some audio may be missing at the end of the recording. The audio received was saved.",
         ),
         (
             "journal_error: writing /synthetic/journal/mic/7.f32: No space left on device \
@@ -12572,10 +12604,11 @@ pub(crate) mod tests {
     /// needs the session's owner to let go of it without a stop, which
     /// dropping a `RecorderSession` never does. Both keep their sentence
     /// ([`STOP_SENTENCES`]) without a path to this notice.
-    const STOPS_WHILE_RECORDING: [&str; 4] = [
+    const STOPS_WHILE_RECORDING: [&str; 5] = [
         "disk_low",
         "disk_check_failed",
         "capture_device_unavailable",
+        "capture_incomplete",
         "journal_error",
     ];
 

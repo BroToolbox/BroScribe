@@ -1369,9 +1369,9 @@ impl PeopleView {
             .content(kit::layered(
                 "person-directory-layer",
                 i18n::t(Key::PeopleSectionDirectoryTitle, cx),
-                move |_, _, cx| {
+                move |_, window, cx| {
                     view.update(cx, |this, cx| {
-                        this.render_directory(&name, cx).into_any_element()
+                        this.render_directory(&name, window, cx).into_any_element()
                     })
                     .unwrap_or_else(|_| div().into_any_element())
                 },
@@ -1379,7 +1379,12 @@ impl PeopleView {
     }
 
     /// Directory calls remain bound to the person and the signed-in account.
-    fn render_directory(&self, name: &str, cx: &Context<Self>) -> impl IntoElement {
+    fn render_directory(
+        &self,
+        name: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let dir = &self.directory;
         let accounts = &self.photo_accounts;
@@ -1432,8 +1437,8 @@ impl PeopleView {
         kit::scroll_y("person-directory-content")
             .role(Role::Group)
             .aria_label(i18n::t(Key::PeopleSectionWorkDirectory, cx))
-            .w(gpui::rems(25.))
-            .max_h(gpui::rems(27.5))
+            .w((window.rem_size() * 25.).min(window.viewport_size().width - gpui::px(48.)))
+            .max_h((window.rem_size() * 27.5).min(window.viewport_size().height - gpui::px(48.)))
             .flex()
             .flex_col()
             .gap_2()

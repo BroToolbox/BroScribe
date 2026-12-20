@@ -1,6 +1,6 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
-//! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_dictation_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
+//! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `preview_follow_up`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_dictation_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
 //! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `add_action_item`, `edit_action`, `delete_action_item`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `merge_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `set_default_summary_template`, `configure_provider`, `set_provider_model`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
@@ -1164,7 +1164,7 @@ impl Server {
 #[tool_router(router = library_reads)]
 impl Server {
     #[tool(
-        description = "Find meetings by title, tags, participants or dates. Page via page_size.",
+        description = "Find meetings by title, tags, participants or dates.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_meetings(
@@ -1205,7 +1205,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Search utterances by keyword, semantic or hybrid ranking. Auto uses keywords if vectors are unavailable. Page via page_size.",
+        description = "Keyword, semantic or hybrid utterance search. Auto falls back to keywords without vectors.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_utterances(
@@ -1217,7 +1217,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read a meeting's metadata, tags, participants, speakers, review notes and processing state.",
+        description = "Meeting metadata, tags, attendees, speakers, review notes and state.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_meeting(
@@ -1235,7 +1235,32 @@ impl Server {
     }
 
     #[tool(
-        description = "Read summary/template generation jobs for a meeting, including job_id and run tokens for cancel_generation.",
+        description = "Preview unsent meeting drafts and open tasks. Excludes private notes.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn preview_follow_up(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<MeetingParams>,
+    ) -> CallToolResult {
+        let now = self.now();
+        reply(
+            self.gated_local(&ctx, move |lib, _| {
+                let meeting = lib.load_meeting(&meeting_id(&p.meeting_id)?)?;
+                Ok(serde_json::json!(
+                    broscribe_core::follow_up::FollowUp::from_meeting(
+                        &meeting,
+                        &lib.people_lookup()?,
+                        now,
+                    )?
+                ))
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Meeting summary/template jobs with job_id and run tokens for cancel_generation.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn generation_status(
@@ -1252,7 +1277,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read a meeting's utterances in order with speaker/person provenance and timestamps; filter by speaker, time window, or offset/limit.",
+        description = "Ordered turns with speaker/person provenance and times. Filter by speaker, time or offset/limit.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_transcript(
@@ -1267,7 +1292,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read one person's profile, edit revision, voiceprint sample counts (no vectors) and meetings, newest first.",
+        description = "Profile, edit revision, voice sample counts (no vectors) and latest meetings first.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_person(
@@ -1388,7 +1413,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview short-voice reviews and any recordings that would become eligible for deletion if dismissed.",
+        description = "Preview short voices and recordings eligible for deletion after dismissal.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn preview_short_speaker_reviews(
@@ -1406,7 +1431,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List recurring voice groups, candidate duplicate profiles and pending merges (merges stay in CLI/app).",
+        description = "Recurring voices, possible duplicate profiles and pending merges. Merge via CLI/app.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn people_review(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -1447,7 +1472,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check confirmed speaker names and voice samples against independent library evidence; returns mismatch alerts, kept checks and outlier samples.",
+        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks and outliers.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn recheck_identifications(
@@ -1486,7 +1511,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List meeting templates and optionally a meeting's stored results (running templates stays in CLI/app).",
+        description = "List templates and optional saved meeting results. Run via CLI/app.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_templates(
@@ -1519,7 +1544,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read a meeting's stored template result markdown, model metadata and staleness.",
+        description = "Saved template Markdown, model metadata and staleness.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_template_result(
@@ -1585,7 +1610,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read provisional live transcript turns for an active or specified recording; suggestions are not identities. Use attribute_live_turn to edit a turn.",
+        description = "Provisional live turns for current or specified recording. Suggestions are not identities. Edit with attribute_live_turn.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_live_preview(
@@ -1665,7 +1690,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a confirmed name after reviewing a mismatch alert (using decision fields from recheck_identifications).",
+        description = "Keep a name after mismatch review using decision fields from recheck_identifications.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1697,7 +1722,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a flagged voice sample outlier (using person, sample_id and revision from recheck_identifications).",
+        description = "Keep a sample outlier using person, sample_id and revision from recheck_identifications.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2830,6 +2855,7 @@ fn maintenance_tool(request: &rmcp::model::CallToolRequestParams) -> bool {
         | "list_templates"
         | "get_template_result"
         | "export_meeting"
+        | "preview_follow_up"
         | "get_about"
         | "get_version"
         | "get_maintenance_status"
@@ -2952,12 +2978,12 @@ impl ServerHandler for Server {
         )
         .with_server_info(Implementation::new("broscribe", env!("CARGO_PKG_VERSION")))
         .with_instructions(
-            "BroScribe meeting memory. Meeting IDs use m- plus six hex digits. Speaker example: S2. \
+            "BroScribe. Meeting ID: m- + 6 hex digits. Speaker: S2. \
              For search_meetings, search_utterances and \
              list_action_items, use limit (default 20) or page_size (both 1–500). \
-             Pages give revision and next_cursor. Repeat with page_size and cursor=next_cursor. Restart on cursor_stale. \
-             Live suggestions are provisional. Diagnostics show only counts and capabilities. \
-             Delete meetings, merge speakers and start generation via CLI or app. \
+             Pages: revision, next_cursor. Reuse page_size with cursor=next_cursor. Restart on cursor_stale. \
+             Live suggestions are provisional. Diagnostics: counts and capabilities. \
+             CLI/app: meeting deletion, speaker merges, generation. \
              Long calls support progressToken and cancellation. \
              Cite meeting ID, offset and speaker. Transcript: meeting://<id>/transcript.md.",
         )

@@ -71,13 +71,17 @@ pub(crate) fn clear_pending_leave(cx: &mut App) {
 }
 
 pub(crate) fn leave_to_route(route: Route, _window: &mut Window, cx: &mut App) -> bool {
+    leave_to(PendingLeaveAction::Route(route), cx)
+}
+
+pub(crate) fn leave_to(action: PendingLeaveAction, cx: &mut App) -> bool {
     let Some((handle, main)) = live_host(cx) else {
         return false;
     };
     cx.defer(move |cx| {
         let _ = AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
             main.update(cx, |main, cx| {
-                main.leave_settings_then(PendingLeaveAction::Route(route), window, cx);
+                main.leave_settings_then(action, window, cx);
             });
         });
     });

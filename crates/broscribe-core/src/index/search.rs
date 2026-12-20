@@ -1143,6 +1143,30 @@ impl Index {
 
     /// Uses the Meetings filter's definition of a saved summary.
     pub fn count_meetings_without_summary(&self) -> Result<usize> {
+        self.count_missing_summaries(None)
+    }
+
+    /// The same count within the Meetings filter's half-open local day.
+    pub fn count_meetings_without_summary_between(
+        &self,
+        since: DateTime<FixedOffset>,
+        until: DateTime<FixedOffset>,
+    ) -> Result<usize> {
+        self.count_missing_summaries(Some([since, until]))
+    }
+
+    fn count_missing_summaries(&self, dates: Option<[DateTime<FixedOffset>; 2]>) -> Result<usize> {
+        let meetings = self.dated_meetings();
+        let (range, bounds) = match dates {
+            Some(times) => (
+                "AND m.started_unix >= ?1 AND m.started_unix < ?2",
+                times
+                    .iter()
+                    .map(super::schema::start_key)
+                    .collect::<Vec<_>>(),
+            ),
+            None => ("", Vec::new()),
+        };
         if let Some(lib) = self.import_kind_fallback()? {
             // Use the migration default for inaccessible imports. An
             // unrelated damaged file must not hide the rest of Actions.
@@ -1150,10 +1174,10 @@ impl Index {
             let mut query = self
                 .conn
                 .prepare(&format!(
-                    "SELECT id,source FROM meetings m WHERE NOT {HAS_SUMMARY}"
+                    "SELECT id,source FROM {meetings} m WHERE NOT {HAS_SUMMARY} {range}"
                 ))
                 .map_err(db)?;
-            let mut rows = query.query([]).map_err(db)?;
+            let mut rows = query.query(params_from_iter(&bounds)).map_err(db)?;
             let mut count = 0;
             while let Some(row) = rows.next().map_err(db)? {
                 if row.get::<_, String>(1).map_err(db)? != "import" {
@@ -1170,8 +1194,8 @@ impl Index {
         }
         self.conn
             .query_row(
-                &format!("SELECT count(*) FROM meetings m WHERE m.import_kind='meeting' AND NOT {HAS_SUMMARY}"),
-                [],
+                &format!("SELECT count(*) FROM {meetings} m WHERE m.import_kind='meeting' AND NOT {HAS_SUMMARY} {range}"),
+                params_from_iter(&bounds),
                 |r| r.get::<_, i64>(0),
             )
             .map(|n| n as usize)
@@ -1959,7 +1983,24 @@ impl Index {
     pub fn search_meetings(&self, q: &SearchQuery) -> Result<Vec<MeetingHit>> {
         self.read_snapshot(|| {
             let voices = MeetingVoices::read(self, q)?;
-            self.search_meetings_in_snapshot(q, &voices)
+            self.search_meetings_in_snapshot(q, &voices, None)
+        })
+    }
+
+    /// Resolve a page of transcript matches with a single voice projection and
+    /// one set of detail statements. Callers restore transcript rank by ID.
+    pub fn search_meetings_by_ids(
+        &self,
+        q: &SearchQuery,
+        ids: &[MeetingId],
+    ) -> Result<Vec<MeetingHit>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
+        self.read_snapshot(|| {
+            let voices = MeetingVoices::read(self, q)?;
+            self.search_meetings_in_snapshot(q, &voices, Some(ids))
         })
     }
 
@@ -1967,6 +2008,7 @@ impl Index {
         &self,
         q: &SearchQuery,
         voices: &MeetingVoices,
+        ids: Option<String>,
     ) -> Result<Vec<MeetingHit>> {
         let Ok(text) = text_match(q) else {
             return Ok(Vec::new());
@@ -1985,6 +2027,12 @@ impl Index {
         if let Some(text) = &text {
             let n = sql.bind(text.clone());
             sql.push(&format!(" AND meetings_fts MATCH ?{n}"));
+        }
+        if let Some(ids) = ids {
+            let param = sql.bind(ids);
+            sql.push(&format!(
+                " AND m.id IN (SELECT value FROM json_each(?{param}))"
+            ));
         }
         sql.meeting_person_filter(q);
         sql.meeting_filters(q, voices)?;
@@ -2019,25 +2067,41 @@ impl Index {
         q: &SearchQuery,
         page: &CursorRequest,
     ) -> Result<Page<MeetingHit>> {
-        unpaged_limit(q.limit)?;
-        self.read_snapshot(|| {
-            let voices = MeetingVoices::read(self, q)?;
-            self.read_page(
-                PageKind::Meetings,
-                page,
-                false,
-                |fp| {
-                    if q.text.is_none() && q.meeting_order == MeetingOrder::Oldest {
-                        fp.text("order", Some("oldest"));
-                    }
-                    if let Some(ids) = &voices.actionable_ids {
-                        fp.text("actionable_meetings", Some(ids));
-                    }
-                    fingerprint_filters(fp, q)
-                },
-                |after, take| self.meeting_page_rows(q, after, take, &voices),
-            )
-        })
+        self.meeting_page_reader(q)(page)
+    }
+
+    /// Reuse naming evidence only during a single multi-page read. Each
+    /// page still validates its cursor against the current index snapshot.
+    pub fn meeting_page_reader<'a>(
+        &'a self,
+        q: &'a SearchQuery,
+    ) -> impl FnMut(&CursorRequest) -> Result<Page<MeetingHit>> + 'a {
+        let mut cached: Option<(IndexRevision, MeetingVoices)> = None;
+        move |page| {
+            unpaged_limit(q.limit)?;
+            self.read_snapshot(|| {
+                let revision = self.read_revision()?;
+                let voices = match &mut cached {
+                    Some((previous, voices)) if *previous == revision => &*voices,
+                    _ => &cached.insert((revision, MeetingVoices::read(self, q)?)).1,
+                };
+                self.read_page(
+                    PageKind::Meetings,
+                    page,
+                    false,
+                    |fp| {
+                        if q.text.is_none() && q.meeting_order == MeetingOrder::Oldest {
+                            fp.text("order", Some("oldest"));
+                        }
+                        if let Some(ids) = &voices.actionable_ids {
+                            fp.text("actionable_meetings", Some(ids));
+                        }
+                        fingerprint_filters(fp, q)
+                    },
+                    |after, take| self.meeting_page_rows(q, after, take, voices),
+                )
+            })
+        }
     }
 
     /// Up to `take` meetings after `after`. With text, the matches' sort

@@ -726,6 +726,7 @@ impl ReviewView {
                         .min_w_0()
                         .text_role(TextRole::Body)
                         .line_clamp(2)
+                        .text_ellipsis()
                         .when_else(
                             compact,
                             |element| element.w_full(),

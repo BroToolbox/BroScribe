@@ -227,9 +227,51 @@ impl TodayView {
             ));
         }
 
+        // Alerts and recording prompts must not displace any of the three totals.
+        rows.truncate(NEEDS_LIMIT);
+        let remaining_decisions = NEEDS_LIMIT - rows.len();
+        if let Some(library) = &self.rows
+            && library.speakers_to_check > 0
+        {
+            rows.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .child(kit::focus_target(kit::text_action(
+                        "today-speakers-to-check",
+                        i18n::plural(
+                            PluralKey::LibraryListSpeakersToCheck,
+                            library.speakers_to_check as u64,
+                            cx,
+                        ),
+                        cx,
+                        |view, _, cx| view.state.update(cx, |state, cx| state.open_review(cx)),
+                    ))),
+            );
+        }
+        if let Some(library) = &self.rows
+            && library.missing_summaries_today > 0
+        {
+            rows.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .child(kit::focus_target(kit::text_action(
+                        "today-missing-summaries",
+                        i18n::plural(
+                            PluralKey::TodayNeedsSummaries,
+                            library.missing_summaries_today as u64,
+                            cx,
+                        ),
+                        cx,
+                        |view, _, cx| view.emit(AppEvent::MeetingsWithoutSummary, cx),
+                    ))),
+            );
+        }
         if let Some(due) = self.due_today(cx) {
             rows.push(due);
         }
+        let limit = rows.len() + remaining_decisions;
         let count = self.review_count.filter(|count| *count > 0);
         if count.is_some()
             && let Some(library) = &self.rows
@@ -320,13 +362,16 @@ impl TodayView {
                 kit::desk_card("today-needs-list", cx)
                     .role(Role::List)
                     .aria_label(t(Key::TodayNeedsList))
-                    .children(rows.into_iter().take(NEEDS_LIMIT).enumerate().map(
-                        |(index, need)| {
-                            row(("today-need-row", index), index != 0, cx)
-                                .role(Role::ListItem)
-                                .child(need)
-                        },
-                    )),
+                    .children(
+                        rows.into_iter()
+                            .take(limit)
+                            .enumerate()
+                            .map(|(index, need)| {
+                                row(("today-need-row", index), index != 0, cx)
+                                    .role(Role::ListItem)
+                                    .child(need)
+                            }),
+                    ),
             );
         }
         Some(section.children(self.review_error.as_ref().map(|message| {
@@ -581,7 +626,66 @@ impl TodayView {
             .map(kit::focus_target)
             .into_any_element()
         });
-        let section = section("today-recent", t(Key::TodayRecentTitle), None, all, cx);
+        let day = chrono::Local::now().date_naive();
+        let pending = self.today_activity.pending_recordings.iter().filter(|row| {
+            row.display_time
+                .is_some_and(|time| time.with_timezone(&chrono::Local).date_naive() == day)
+                && !self.rows.as_ref().is_some_and(|rows| {
+                    rows.recent.iter().any(|r| {
+                        Some(&r.hit.meeting_id) == row.meeting_id.as_ref()
+                            || r.recording_session.as_deref() == Some(&row.session_id)
+                    })
+                })
+        });
+        let has_pending = pending.clone().next().is_some();
+        let recorded = has_pending || self.rows.as_ref().is_some_and(|rows| rows.recorded_today);
+        let section = section(
+            "today-recent",
+            t(if recorded {
+                Key::TodayRecorded
+            } else {
+                Key::TodayRecentTitle
+            }),
+            None,
+            all,
+            cx,
+        )
+        .when(has_pending, |section| {
+            section.child(
+                kit::desk_card("today-pending-list", cx)
+                    .role(Role::List)
+                    .aria_label(t(Key::TodayRecorded))
+                    .p(kit::SPACE_3)
+                    .gap(kit::SPACE_2)
+                    .children(pending.enumerate().map(|(i, row)| {
+                        let (_, phase, detail, _) =
+                            crate::views::library::waiting_phase_badge_and_status(
+                                row,
+                                i18n::locale(cx),
+                            );
+                        let label = [Some(row.title.clone()), Some(phase), detail]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        div()
+                            .id(("today-pending-item", i))
+                            .role(Role::ListItem)
+                            .child(kit::focus_target(kit::text_action(
+                                ("today-pending-recording", i),
+                                label,
+                                cx,
+                                |view, _, cx| view.navigate(Route::Activity, cx),
+                            )))
+                    })),
+            )
+        });
+        if has_pending
+            && !self.rows.as_ref().is_some_and(|rows| rows.recorded_today)
+            && self.index_problem.is_none()
+        {
+            return section;
+        }
         if empty {
             let start = self.start_button("today-empty-start", ActionVariant::Primary, cx);
             let import = kit::design_button(

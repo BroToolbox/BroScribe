@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use broscribe_core::dictation::{DictationEntry, DictationId};
+use broscribe_core::dictation::{DictationDeliveryRecord, DictationEntry, DictationId};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
@@ -30,6 +30,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             duration,
         } => {
             let entry = start(ctx, &mut client, ai, translate, duration)?;
+            if let DictationDeliveryRecord::SavedOnly {
+                reason: Some(reason),
+            } = &entry.outcome
+            {
+                ctx.note(format!(
+                    "Dictation incomplete. Recovered text was saved. {reason}"
+                ));
+                ctx.exit_code = Some(1);
+            }
             return ctx.emit(value(&entry)?, |out| writeln!(out, "{}", entry.text));
         }
         DictateCmd::Status => Call::DictationStatus,

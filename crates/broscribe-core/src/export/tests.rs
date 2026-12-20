@@ -857,3 +857,26 @@ fn render_export_omits_saved_notes_when_notes_section_is_excluded() {
     .unwrap();
     assert!(!rendered.content.contains("PRIVATE_SAVED_NOTE_BODY"));
 }
+
+#[test]
+fn follow_up_keeps_only_current_open_tasks_and_never_includes_private_notes() {
+    use crate::follow_up::FollowUp;
+    let mut m = meeting();
+    m.notes_body = Some("Synthetic private edit".into());
+    let now = chrono::Utc::now();
+    let revision = crate::ops::attribution_revision(&m);
+    m.enrichment.as_mut().unwrap().attribution_revision = revision;
+    let draft = FollowUp::from_meeting(&m, &people(), now).unwrap();
+    assert!(!draft.summary_stale);
+    assert_eq!(draft.tasks.len(), 1);
+    assert_eq!(draft.tasks[0].owner.as_deref(), Some("Bo Invented"));
+    assert!(
+        !serde_json::to_string(&draft)
+            .unwrap()
+            .contains("Synthetic private edit")
+    );
+    m.enrichment.as_mut().unwrap().stale = true;
+    let stale = FollowUp::from_meeting(&m, &people(), now).unwrap();
+    assert!(stale.summary_stale && stale.tasks.is_empty());
+    assert!(stale.mail.body.is_empty() && stale.invite.agenda.is_empty());
+}

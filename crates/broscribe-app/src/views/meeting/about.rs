@@ -28,6 +28,10 @@ impl Section {
         Self::Details,
     ];
 
+    fn rail(self) -> bool {
+        matches!(self, Self::Speakers | Self::Timeline)
+    }
+
     fn labels(self) -> (&'static str, Key) {
         match self {
             Self::Summary => ("about-summary", Key::MeetingAboutSummary),
@@ -85,16 +89,19 @@ impl MeetingView {
     pub(super) fn sync_about_visibility(&self, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
         let has_summary = data.meeting.enrichment.is_some();
-        let summary = self.about_expansion.is_open(Section::Summary, has_summary);
+        let visible = self.primary_tab == MeetingTab::Overview
+            && (!self.stacked || self.tab != MeetingTab::Speakers);
+        let summary = visible && self.about_expansion.is_open(Section::Summary, has_summary);
         self.generate.update(cx, |panel, cx| {
             panel.set_visible(summary, cx);
             if summary {
                 panel.ensure_loaded(cx);
             }
         });
-        let templates = self
-            .about_expansion
-            .is_open(Section::Templates, has_summary);
+        let templates = visible
+            && self
+                .about_expansion
+                .is_open(Section::Templates, has_summary);
         self.templates
             .update(cx, |panel, cx| panel.set_visible(templates, cx));
     }
@@ -137,25 +144,42 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if section.rail() {
+            if self.stacked {
+                self.set_tab(MeetingTab::Speakers, cx);
+            }
+        } else if self.primary_tab != MeetingTab::Overview || self.tab == MeetingTab::Speakers {
+            self.set_tab(MeetingTab::Overview, cx);
+        }
         self.about_section_focus[section as usize].focus(window, cx);
         self.reveal_about(section);
         cx.notify();
     }
 
     pub(super) fn reveal_about(&mut self, section: Section) {
-        if self.stacked {
-            self.narrow_section_target = Some(section);
-            self.place_transcript().scroll_to(gpui::ListOffset {
-                item_ix: self.transcript_item(self.transcript_entries.len()),
-                offset_in_item: gpui::Pixels::ZERO,
-            });
+        let scroll = if section.rail() {
+            &self.rail_scroll
         } else {
-            self.enrichment_scroll
-                .scroll_to_top_of_item(section as usize);
-        }
+            &self.enrichment_scroll
+        };
+        let index = Section::ALL
+            .iter()
+            .filter(|s| s.rail() == section.rail())
+            .position(|s| *s == section)
+            .unwrap_or_default();
+        scroll.scroll_to_top_of_item(index + usize::from(self.stacked));
     }
 
     pub(super) fn about_card(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        self.section_card(false, window, cx)
+    }
+
+    pub(super) fn section_card(
+        &self,
+        rail: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let Some(data) = self.data.as_ref() else {
             return kit::desk_card("meeting-about", cx);
         };
@@ -168,177 +192,207 @@ impl MeetingView {
             ABOUT_MEASURE.to_pixels(window.rem_size())
         };
         let view = cx.weak_entity();
-        let sections = Section::ALL.into_iter().map(|section| {
-            let (id, key) = section.labels();
-            let title = i18n::t(key, cx);
-            let label: SharedString = if section == Section::Timeline && !self.timeline.is_empty() {
-                let notes = self
-                    .timeline
-                    .iter()
-                    .filter(|marker| marker.is_note())
-                    .count();
-                let bookmarks = self.timeline.len() - notes;
-                let counts = [
-                    (bookmarks, PluralKey::MeetingAboutBookmarks),
-                    (notes, PluralKey::MeetingAboutNotes),
-                ]
-                .into_iter()
-                .filter(|(total, _)| *total > 0)
-                .map(|(total, key)| i18n::plural(key, total as u64, cx))
-                .collect::<Vec<_>>()
-                .join(" · ");
-                format!("{title} · {counts}").into()
-            } else {
-                title.into()
-            };
-            let expanded = self.about_expansion.is_open(section, has_summary);
-            let inline_generation =
-                section == Section::Summary && has_summary && expanded && !self.stacked;
-            let count = match section {
-                Section::Decisions => result.map(|result| result.decisions.len()),
-                Section::Actions => result.map(|result| result.actions.len()),
-                Section::Topics => result.map(|result| result.topics.len()),
-                _ => None,
-            }
-            .filter(|count| *count > 0);
-            let content = expanded.then(|| {
-                let content = match section {
-                    Section::Summary => Some(self.summary_section(!inline_generation, cx)),
-                    Section::Decisions => result
-                        .and_then(|result| self.overview_decisions(data, result, cx))
-                        .map(IntoElement::into_any_element),
-                    Section::Actions => self
-                        .overview_actions(data, width_for_layout >= window.rem_size() * 42., cx)
-                        .map(IntoElement::into_any_element),
-                    Section::Topics => result
-                        .and_then(|result| overview::topics(result, cx))
-                        .map(IntoElement::into_any_element),
-                    Section::Templates => Some(self.templates.clone().into_any_element()),
-                    Section::Speakers => Some(
-                        kit::stack()
-                            .items_stretch()
-                            .children(self.overview_review(data, window, cx))
-                            .child(self.speakers(data, window, cx))
-                            .into_any_element(),
-                    ),
-                    Section::Timeline => self
-                        .overview_timeline(cx)
-                        .map(IntoElement::into_any_element),
-                    Section::Details => Some(self.meeting_details(data, cx).into_any_element()),
-                };
-                content.unwrap_or_else(|| {
-                    text_line(
-                        format!("{id}-empty"),
-                        Role::Label,
-                        match section {
-                            Section::Decisions => i18n::t(Key::MeetingAboutNoDecisions, cx),
-                            Section::Actions => i18n::t(Key::MeetingAboutNoActions, cx),
-                            Section::Topics => i18n::t(Key::MeetingAboutNoTopics, cx),
-                            Section::Timeline => i18n::t(Key::MeetingAboutNoMarkers, cx),
-                            _ => "",
-                        },
-                    )
-                    .text_role(TextRole::Caption)
-                    .into_any_element()
-                })
-            });
-            let disclosure =
-                kit::section_disclosure(id, label, count, expanded, cx, move |this, window, cx| {
-                    this.toggle_about(section, window, cx);
-                })
+        let sections = Section::ALL
+            .into_iter()
+            .filter(move |s| s.rail() == rail)
+            .enumerate()
+            .map(|(index, section)| {
+                let (id, key) = section.labels();
+                let title = i18n::t(key, cx);
+                let label: SharedString =
+                    if section == Section::Timeline && !self.timeline.is_empty() {
+                        let notes = self
+                            .timeline
+                            .iter()
+                            .filter(|marker| marker.is_note())
+                            .count();
+                        let bookmarks = self.timeline.len() - notes;
+                        let counts = [
+                            (bookmarks, PluralKey::MeetingAboutBookmarks),
+                            (notes, PluralKey::MeetingAboutNotes),
+                        ]
+                        .into_iter()
+                        .filter(|(total, _)| *total > 0)
+                        .map(|(total, key)| i18n::plural(key, total as u64, cx))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                        format!("{title} · {counts}").into()
+                    } else {
+                        title.into()
+                    };
+                let expanded = self.about_expansion.is_open(section, has_summary);
+                let inline_generation =
+                    section == Section::Summary && has_summary && expanded && !self.stacked;
+                let count = match section {
+                    Section::Decisions => result.map(|result| result.decisions.len()),
+                    Section::Actions => result.map(|result| result.actions.len()),
+                    Section::Topics => result.map(|result| result.topics.len()),
+                    _ => None,
+                }
+                .filter(|count| *count > 0);
+                let content = expanded.then(|| {
+                    let content = match section {
+                        Section::Summary => Some(self.summary_section(!inline_generation, cx)),
+                        Section::Decisions => result
+                            .and_then(|result| self.overview_decisions(data, result, cx))
+                            .map(IntoElement::into_any_element),
+                        Section::Actions => self
+                            .overview_actions(
+                                data,
+                                !self.stacked && width_for_layout >= window.rem_size() * 42.,
+                                cx,
+                            )
+                            .map(IntoElement::into_any_element),
+                        Section::Topics => result
+                            .and_then(|result| overview::topics(result, cx))
+                            .map(IntoElement::into_any_element),
+                        Section::Templates => Some(self.templates.clone().into_any_element()),
+                        Section::Speakers => Some(
+                            kit::stack()
+                                .items_stretch()
+                                .children(self.overview_review(data, window, cx))
+                                .child(self.speakers(data, window, cx))
+                                .into_any_element(),
+                        ),
+                        Section::Timeline => self
+                            .overview_timeline(cx)
+                            .map(IntoElement::into_any_element),
+                        Section::Details => Some(self.meeting_details(data, cx).into_any_element()),
+                    };
+                    content.unwrap_or_else(|| {
+                        text_line(
+                            format!("{id}-empty"),
+                            Role::Label,
+                            match section {
+                                Section::Decisions => i18n::t(Key::MeetingAboutNoDecisions, cx),
+                                Section::Actions => i18n::t(Key::MeetingAboutNoActions, cx),
+                                Section::Topics => i18n::t(Key::MeetingAboutNoTopics, cx),
+                                Section::Timeline => i18n::t(Key::MeetingAboutNoMarkers, cx),
+                                _ => "",
+                            },
+                        )
+                        .text_role(TextRole::Caption)
+                        .into_any_element()
+                    })
+                });
+                let disclosure = kit::section_disclosure(
+                    id,
+                    label,
+                    count,
+                    expanded,
+                    cx,
+                    move |this, window, cx| {
+                        this.toggle_about(section, window, cx);
+                    },
+                )
                 .track_focus(&self.about_section_focus[section as usize]);
-            let target = self.narrow_section_target == Some(section);
-            let entity = cx.weak_entity();
-            let actions = inline_generation.then(|| self.generate.clone().into_any_element());
-            kit::collapsible_section(
-                disclosure,
-                actions,
-                content.map(|element| kit::focus_target(element).into_any_element()),
-            )
-            .id((id, 0usize))
-            .when(!matches!(section, Section::Summary), |section| {
-                section
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt(kit::SPACE_3)
+                let actions = inline_generation.then(|| self.generate.clone().into_any_element());
+                kit::collapsible_section(
+                    disclosure,
+                    actions,
+                    content.map(|element| kit::focus_target(element).into_any_element()),
+                )
+                .id((id, 0usize))
+                .when(self.stacked, |section| {
+                    kit::as_card(section, cx)
+                        .w(gpui::auto())
+                        .mx(kit::SPACE_4)
+                        .px(kit::SPACE_4)
+                        .py(kit::SPACE_2)
+                })
+                .when(!self.stacked && index > 0, |section| {
+                    section
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt(kit::SPACE_3)
+                })
+                .debug_selector(move || id.into())
+            });
+        // Keep sections as direct scroll children: keyboard navigation
+        // reveals them by index. The stacked header stays on the desk.
+        div()
+            .id(if rail {
+                "meeting-rail"
+            } else {
+                "meeting-about"
             })
-            .debug_selector(move || id.into())
-            .when(target, |element| {
-                element.on_prepaint(move |bounds, window, cx| {
-                    let entity = entity.clone();
-                    window.defer(cx, move |_, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            if this.narrow_section_target == Some(section) {
-                                this.narrow_section_target = None;
-                                this.place_transcript().scroll_by(
-                                    bounds.top() - this.transcript_list.viewport_bounds().top(),
-                                );
-                                cx.notify();
-                            }
+            .flex()
+            .flex_col()
+            .when(!self.stacked, |card| kit::as_card(card, cx))
+            .when(!rail, |card| {
+                card.on_prepaint(move |bounds, window, cx| {
+                    if bounds.size.width != width {
+                        let view = view.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if this.about_width != bounds.size.width {
+                                    let resized = this.about_width > gpui::Pixels::ZERO;
+                                    this.about_width = bounds.size.width;
+                                    if resized
+                                        && this.stacked
+                                        && (this.action_sort_focus.contains_focused(window, cx)
+                                            || this.about_section_focus[Section::Actions as usize]
+                                                .is_focused(window))
+                                    {
+                                        this.reveal_about(Section::Actions);
+                                    }
+                                    this.generate.update(cx, |panel, cx| {
+                                        panel.set_options_width(bounds.size.width, cx)
+                                    });
+                                    cx.notify();
+                                }
+                            });
                         });
-                    });
+                    }
                 })
             })
-        });
-        kit::desk_card("meeting-about", cx)
-            .on_prepaint(move |bounds, window, cx| {
-                if bounds.size.width != width {
-                    let view = view.clone();
-                    window.defer(cx, move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            if this.about_width != bounds.size.width {
-                                this.about_width = bounds.size.width;
-                                this.generate.update(cx, |panel, cx| {
-                                    panel.set_options_width(bounds.size.width, cx)
-                                });
-                                cx.notify();
-                            }
-                        });
-                    });
-                }
-            })
-            .track_focus(&self.about_focus)
-            .when(self.stacked, |card| card.w_full())
-            .role(Role::Region)
-            .aria_label(self.about_label(cx))
-            .debug_selector(|| "meeting-about".into())
-            .min_w_0()
-            .when(!self.stacked, |card| {
-                let card = card.min_h_0().flex_none();
-                if window.viewport_size().width >= window.rem_size() * 120. {
-                    // A very wide window still has room for the sortable action table.
-                    card.w(relative(0.41)).max_w(rems(44.))
-                } else {
-                    card.w(ABOUT_MEASURE).max_w(relative(0.42))
-                }
-            })
-            .child(if self.stacked {
-                // Stacked, the card is an item of the transcript list, which
-                // scrolls it; a section opened from the header owns the scroll.
-                let content = div()
-                    .id("enrichment-content")
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap(kit::SPACE_3)
-                    .p(kit::SPACE_4)
-                    .children(sections);
-                kit::focus_list_item("meeting-about-focus-item", &self.transcript_list, content)
-                    .suspend_reveal(self.narrow_section_target.is_some())
-                    .into_any_element()
+            .track_focus(if rail {
+                &self.rail_focus
             } else {
-                kit::scroll_y("enrichment-content")
-                    .track_scroll(&self.enrichment_scroll)
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap(kit::SPACE_3)
-                    .p(kit::SPACE_4)
-                    .flex_1()
-                    .min_h_0()
-                    .children(sections)
-                    .into_any_element()
+                &self.about_focus
             })
+            .role(Role::Region)
+            .aria_label(if rail {
+                i18n::t(Key::MeetingRailTitle, cx)
+            } else {
+                self.about_label(cx)
+            })
+            .debug_selector(move || {
+                if rail {
+                    "meeting-rail".into()
+                } else {
+                    "meeting-about".into()
+                }
+            })
+            .min_w_0()
+            .min_h_0()
+            .when(rail && !self.stacked, |card| {
+                card.flex_none().w(ABOUT_MEASURE).max_w(relative(0.35))
+            })
+            .when(!rail || self.stacked, |card| card.flex_1())
+            .child(
+                kit::scroll_y(if rail {
+                    "meeting-rail-content"
+                } else {
+                    "enrichment-content"
+                })
+                .track_scroll(if rail {
+                    &self.rail_scroll
+                } else {
+                    &self.enrichment_scroll
+                })
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(kit::SPACE_3)
+                .when(!self.stacked, |scroll| scroll.p(kit::SPACE_4))
+                .flex_1()
+                .min_h_0()
+                .when(self.stacked, |card| {
+                    card.child(self.page_start(data, window, cx))
+                })
+                .children(sections),
+            )
     }
 
     fn meeting_details(&self, data: &MeetingData, cx: &Context<Self>) -> Div {

@@ -22,6 +22,7 @@
 //! delivered: such audio fails the capture instead.
 use broscribe_platform::{Error, MicChunk, MicSink, Result};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -164,6 +165,7 @@ impl TimedRing {
     /// Mixes every placeable packet into `mixer`. Packets of a non-clock
     /// stream wait in the ring until the clock stream has started.
     pub fn drain(&self, mixer: &mut Mixer, clock: bool) -> Result<()> {
+        let mut result = Ok(());
         let mut packet_read = self.packet_read.load(Ordering::Relaxed);
         let packet_write = self.packet_write.load(Ordering::Acquire);
         let mut sample_read = self.sample_read.load(Ordering::Relaxed);
@@ -172,21 +174,38 @@ impl TimedRing {
             let ticks = packet.ticks.load(Ordering::Relaxed);
             let time_ns = packet.time_ns.load(Ordering::Relaxed);
             let n = packet.len.load(Ordering::Relaxed);
-            let Some(start) = mixer.position(self, ticks, time_ns, n, clock) else {
+            let Some((start, rebase)) = mixer.position(self, ticks, time_ns, clock) else {
                 break;
             };
-            mixer.add(self, sample_read, start, n, self.records(), clock)?;
+            // Consume each positioned packet once, even on an alignment
+            // error. The final drain must never mix the valid prefix twice.
+            match mixer.add(self, sample_read, start, n, time_ns, clock) {
+                Ok(()) => {
+                    // A rejected jump must not change the reference for
+                    // the valid audio still waiting to be delivered.
+                    if rebase {
+                        self.origin_ticks.store(ticks, Ordering::Relaxed);
+                        self.origin_frame.store(start, Ordering::Relaxed);
+                    }
+                    self.next_frame
+                        .store(start.saturating_add(n as i64), Ordering::Relaxed);
+                }
+                Err(error) => result = result.and(Err(error)),
+            }
             sample_read = sample_read.wrapping_add(n);
             packet_read = packet_read.wrapping_add(1);
         }
         self.sample_read.store(sample_read, Ordering::Release);
         self.packet_read.store(packet_read, Ordering::Release);
-        Ok(())
+        result
+    }
+    pub fn has_packets(&self) -> bool {
+        self.packet_read.load(Ordering::Relaxed) != self.packet_write.load(Ordering::Acquire)
     }
     /// Fails when packets are still waiting for a clock that never started
     /// (after the last drain of a stream).
     pub fn ensure_drained(&self) -> Result<()> {
-        if self.packet_read.load(Ordering::Relaxed) != self.packet_write.load(Ordering::Acquire) {
+        if self.has_packets() {
             return Err(crate::platform_error(
                 "aligning PipeWire streams",
                 "application audio arrived before the graph clock started",
@@ -325,17 +344,15 @@ impl Mixer {
         let offset = (i128::from(cycle_ns) - i128::from(clock_ns)) * i128::from(RATE);
         i64::try_from(i128::from(clock_frame) + (offset + NANOS / 2).div_euclid(NANOS)).ok()
     }
-    /// Session frame of a packet's first sample (negative: before the
-    /// session origin); `None` while a non-clock stream must wait for the
-    /// clock.
+    /// Candidate frame and whether it starts a new tick origin. A stream
+    /// waits for the clock before placing its first packet.
     fn position(
-        &mut self,
+        &self,
         ring: &TimedRing,
         ticks: u64,
         cycle_ns: u64,
-        n: usize,
         clock: bool,
-    ) -> Option<i64> {
+    ) -> Option<(i64, bool)> {
         let expected = match ring.next_frame.load(Ordering::Relaxed) {
             NO_FRAME => None,
             frame => Some(frame),
@@ -344,56 +361,50 @@ impl Mixer {
             NO_FRAME => None,
             origin => {
                 let origin_ticks = ring.origin_ticks.load(Ordering::Relaxed);
-                Some(origin + (ticks as i64).wrapping_sub(origin_ticks as i64))
+                Some(origin.saturating_add((ticks as i64).wrapping_sub(origin_ticks as i64)))
             }
         };
-        let rebase = |frame: i64| {
-            ring.origin_ticks.store(ticks, Ordering::Relaxed);
-            ring.origin_frame.store(frame, Ordering::Relaxed);
-            frame
-        };
-        let frame = if clock {
+        Some(if clock {
             match (expected, tick_mapped) {
-                (Some(expected), Some(mapped)) if mapped > expected + ALIGN_TOLERANCE => {
+                (Some(expected), Some(mapped))
+                    if mapped > expected.saturating_add(ALIGN_TOLERANCE) =>
+                {
                     // A missed cycle moves the clock on by its ticks, so
                     // later packets of other streams never land on (and sum
                     // into) the quantum it skipped.
-                    mapped
+                    (mapped, false)
                 }
-                (Some(expected), Some(mapped)) if mapped + ALIGN_TOLERANCE >= expected => expected,
+                (Some(expected), Some(mapped))
+                    if mapped.saturating_add(ALIGN_TOLERANCE) >= expected =>
+                {
+                    (expected, false)
+                }
                 // Ticks went backwards: the clock follows its sample count.
-                (Some(expected), _) => rebase(expected),
+                (Some(expected), _) => (expected, true),
                 // The clock's first packet starts the session.
-                (None, _) => rebase(0),
+                (None, _) => (0, true),
             }
         } else {
             match (expected, tick_mapped) {
                 (Some(expected), Some(mapped))
                     if expected.abs_diff(mapped) <= ALIGN_TOLERANCE.unsigned_abs() =>
                 {
-                    expected
+                    (expected, false)
                 }
                 // A gap in the stream (paused playback) keeps its place.
-                (Some(expected), Some(mapped)) if mapped > expected => mapped,
+                (Some(expected), Some(mapped)) if mapped > expected => (mapped, false),
                 // First packet, or ticks rebased backwards: join at the
                 // packet's own cycle, never over the stream's own audio.
                 _ => {
                     self.cursor?;
                     let joined = self.frame_at(cycle_ns)?;
-                    rebase(expected.map_or(joined, |expected| joined.max(expected)))
+                    (
+                        expected.map_or(joined, |expected| joined.max(expected)),
+                        true,
+                    )
                 }
             }
-        };
-        ring.next_frame
-            .store(frame.saturating_add(n as i64), Ordering::Relaxed);
-        if clock {
-            self.clock_last = Some((frame, cycle_ns));
-            if self.clock_cycles.len() == CLOCK_HISTORY {
-                self.clock_cycles.pop_front();
-            }
-            self.clock_cycles.push_back((cycle_ns, frame));
-        }
-        Some(frame)
+        })
     }
     fn add(
         &mut self,
@@ -401,43 +412,87 @@ impl Mixer {
         sample_read: usize,
         start: i64,
         n: usize,
-        audible: bool,
+        cycle_ns: u64,
         clock: bool,
     ) -> Result<()> {
-        // Only the clock's first packet arrives before the session origin
-        // exists (other streams wait in `position`).
-        let cursor = *self.cursor.get_or_insert(start);
-        let end = start.saturating_add(n as i64);
-        if clock {
-            self.clock_end = self.clock_end.max(end);
-        }
-        // Samples before the cursor were already delivered (or precede the
-        // session): audible audio there after delivery began is late.
-        let skip = usize::try_from(cursor.saturating_sub(start).clamp(0, n as i64)).unwrap_or(n);
-        if audible && skip > 0 && self.emitted {
-            return Err(late());
-        }
-        if skip == n {
+        let audible = ring.records();
+        let cursor = self.cursor.unwrap_or(start);
+        if n == 0 {
             return Ok(());
         }
-        let offset = usize::try_from(start + skip as i64 - cursor).unwrap_or(usize::MAX);
-        let length = offset.saturating_add(n - skip);
-        if length > CAPACITY {
+        // A monitor's first cycle may predate the clock's first cycle.
+        // Before delivery, extend the timeline back without moving samples
+        // relative to the graph clock. Published frames can never be revised.
+        let first = if audible && start < cursor {
+            if self.emitted {
+                return Err(late());
+            }
+            start
+        } else {
+            cursor
+        };
+        let prefix = usize::try_from(cursor.abs_diff(first)).unwrap_or(usize::MAX);
+        let offset = usize::try_from(start.saturating_sub(first).max(0)).unwrap_or(usize::MAX);
+        let length = offset.saturating_add(n);
+        if length > CAPACITY || prefix > CAPACITY - self.data.len() {
             return Err(crate::platform_error(
                 "aligning PipeWire streams",
                 "graph clock jumped or delivery exceeded two seconds",
             ));
         }
+        self.cursor = Some(first);
+        if clock {
+            self.clock_end = self.clock_end.max(start.saturating_add(n as i64));
+            self.clock_last = Some((start, cycle_ns));
+            if self.clock_cycles.len() == CLOCK_HISTORY {
+                self.clock_cycles.pop_front();
+            }
+            self.clock_cycles.push_back((cycle_ns, start));
+        }
+        if prefix != 0 {
+            for _ in 0..prefix {
+                self.data.push_front(0.0);
+            }
+        }
         if self.data.len() < length {
             self.data.resize(length, 0.0);
         }
         if audible {
-            for i in skip..n {
-                self.data[offset + i - skip] += ring.sample(sample_read.wrapping_add(i));
+            for i in 0..n {
+                self.data[offset + i] += ring.sample(sample_read.wrapping_add(i));
             }
         }
         Ok(())
     }
+    /// Drain the graph clock first, including on the very first cycle.
+    /// A target can disappear before its first packet gets a clock position.
+    /// Keep its ring until it can join the same timeline as the live streams.
+    pub fn drain_system<'a>(
+        &mut self,
+        clock: &TimedRing,
+        live: impl Iterator<Item = &'a TimedRing>,
+        ended: &mut Vec<Arc<TimedRing>>,
+        sink: &mut MicSink,
+        final_drain: bool,
+    ) -> Result<()> {
+        let mut result = clock.drain(self, true);
+        if self.cursor.is_some() || final_drain {
+            for ring in ended.drain(..) {
+                result = result
+                    .and(ring.drain(self, false))
+                    .and(ring.ensure_drained());
+            }
+        }
+        for ring in live {
+            result = result.and(ring.drain(self, false));
+            if final_drain {
+                result = result.and(ring.ensure_drained());
+            }
+        }
+        // Keep the first error but still deliver the valid part of the mix.
+        result.and(self.deliver(sink, final_drain))
+    }
+
     /// Delivers the mix up to the holdback before the clock's end, stamped
     /// with its first sample's instant on the graph clock.
     pub fn deliver(&mut self, sink: &mut MicSink, final_drain: bool) -> Result<()> {
@@ -447,11 +502,17 @@ impl Mixer {
         // A short graph-clock holdback lets all per-app callbacks publish the
         // same cycle before it is mixed. No timestamps are based on arrival
         // time or the delivery worker's scheduling jitter.
-        let holdback = if final_drain { 0 } else { i64::from(RATE / 20) };
-        let end = (self.clock_end - holdback).max(cursor);
-        let n = usize::try_from(end - cursor)
-            .unwrap_or(0)
-            .min(self.data.len());
+        let n = if final_drain {
+            // An application's last packet can precede the matching clock
+            // callback at shutdown. All samples here are already positioned
+            // against the clock and bounded by CAPACITY in add().
+            self.data.len()
+        } else {
+            let end = self.clock_end - i64::from(RATE / 20);
+            usize::try_from(end - cursor)
+                .unwrap_or(0)
+                .min(self.data.len())
+        };
         if n == 0 {
             return Ok(());
         }
@@ -828,6 +889,95 @@ mod tests {
         assert_eq!(chunks[1].host_time, Some(at + Duration::from_millis(80)));
         assert_eq!(chunks[1].samples_mono_f32[0], 3.0);
         assert!(ring.pop_into(&mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn rejected_clock_jump_preserves_the_time_of_pending_audio() {
+        let (mut sink, out) = collecting();
+        let (base, at) = anchor();
+        let mut mixer = Mixer::new(base);
+        let clock = TimedRing::new(0);
+        let app = TimedRing::new(CAPACITY);
+        let mut ended = Vec::new();
+        clock.push(0, BASE_NS as u64, 480, |_| 0.0);
+        app.push(0, BASE_NS as u64, 480, |_| 1.0);
+        mixer
+            .drain_system(&clock, [&app].into_iter(), &mut ended, &mut sink, false)
+            .unwrap();
+        clock.push(240_000, BASE_NS as u64 + 10_000_000, 480, |_| 0.0);
+        assert!(
+            mixer
+                .drain_system(&clock, [&app].into_iter(), &mut ended, &mut sink, false)
+                .is_err()
+        );
+        assert!(out.lock().unwrap().is_empty());
+        mixer
+            .drain_system(&clock, [&app].into_iter(), &mut ended, &mut sink, true)
+            .unwrap();
+        let chunks = out.lock().unwrap();
+        assert_eq!(samples(&chunks), [1.0; 480]);
+        assert_eq!(chunks[0].host_time, Some(at));
+    }
+
+    #[test]
+    fn a_target_can_end_before_the_first_clock_drain() {
+        for (clock_ready, delay_ns) in [
+            (false, 0),
+            (true, 0),
+            (false, 10_000_000),
+            (true, 10_000_000),
+        ] {
+            let (mut sink, out) = collecting();
+            let clock = TimedRing::new(0);
+            let (anchor, at) = anchor();
+            let mut mixer = Mixer::new(anchor);
+            let mut ended = vec![Arc::new(TimedRing::new(CAPACITY))];
+            ended[0].push(0, BASE_NS as u64, 480, |_| 1.0);
+            ended[0].push(480, BASE_NS as u64 + 10_000_000, 480, |_| 2.0);
+            if !clock_ready {
+                mixer
+                    .drain_system(&clock, std::iter::empty(), &mut ended, &mut sink, false)
+                    .unwrap();
+                assert_eq!(ended.len(), 1);
+            }
+            clock.push(0, BASE_NS as u64 + delay_ns, 480, |_| 0.0);
+            mixer
+                .drain_system(&clock, std::iter::empty(), &mut ended, &mut sink, true)
+                .unwrap();
+            assert!(ended.is_empty());
+            let chunks = out.lock().unwrap();
+            assert_eq!(chunks[0].host_time, Some(at));
+            let audio = samples(&chunks);
+            assert_eq!(audio.len(), 960);
+            assert_eq!(audio[..480], [1.0; 480]);
+            assert_eq!(audio[480..], [2.0; 480]);
+        }
+    }
+
+    #[test]
+    fn final_drain_keeps_application_packets_ahead_of_the_last_clock_packet() {
+        let (mut sink, out) = collecting();
+        let clock = TimedRing::new(0);
+        let app = TimedRing::new(CAPACITY);
+        let (anchor, at) = anchor();
+        let mut mixer = Mixer::new(anchor);
+        clock.push(0, BASE_NS as u64, 480, |_| 0.0);
+        app.push(0, BASE_NS as u64, 480, |_| 1.0);
+        app.push(480, BASE_NS as u64 + 10_000_000, 480, |_| 2.0);
+        clock.drain(&mut mixer, true).unwrap();
+        app.drain(&mut mixer, false).unwrap();
+        app.ensure_drained().unwrap();
+        mixer.deliver(&mut sink, false).unwrap();
+        assert!(out.lock().unwrap().is_empty());
+        mixer.deliver(&mut sink, true).unwrap();
+        mixer.deliver(&mut sink, true).unwrap();
+        let chunks = out.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].host_time, Some(at));
+        let audio = samples(&chunks);
+        assert_eq!(audio.len(), 960);
+        assert_eq!(audio[..480], [1.0; 480]);
+        assert_eq!(audio[480..], [2.0; 480]);
     }
 
     #[test]

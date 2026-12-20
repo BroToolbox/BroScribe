@@ -470,9 +470,16 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: TemplatesCmd,
     },
-    /// Write a meeting's transcript and generated content as Markdown,
-    /// plain text or JSON.
+    /// Write a meeting as Markdown, plain text or JSON, or its transcript as SRT subtitles.
     Export(ExportArgs),
+    /// Preview local drafts or explicitly open mail, calendar or create reminders.
+    FollowUp {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Only preview reads the meeting without handing anything to another app.
+        #[arg(value_enum,default_value_t = FollowUpAction::Preview)]
+        action: FollowUpAction,
+    },
     /// List or update action items, or create and delete manual ones.
     #[command(args_conflicts_with_subcommands = true)]
     Actions {
@@ -861,7 +868,11 @@ pub(crate) enum DefaultTemplateCmd {
         id: String,
     },
     /// Go back to the standard summary.
-    Clear,
+    Clear {
+        /// Only clear if this template is still the default.
+        #[arg(long)]
+        expect: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -993,6 +1004,14 @@ pub(crate) enum ExportFormatArg {
     Txt,
     Json,
     Srt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum FollowUpAction {
+    Preview,
+    Mail,
+    Invite,
+    Reminders,
 }
 
 #[derive(Debug, Args)]
@@ -3689,6 +3708,9 @@ pub(crate) enum ParticipantArg {
 pub(crate) enum CalendarCmd {
     /// List the next events from BroScribe Agent’s local cache.
     Upcoming {
+        /// Include earlier events from today's local calendar date.
+        #[arg(long)]
+        include_today: bool,
         #[arg(long, default_value_t = broscribe_integrations::upcoming::UPCOMING_DEFAULT)]
         limit: usize,
     },

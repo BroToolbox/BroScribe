@@ -3,6 +3,7 @@
 use std::io::{self, BufRead};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::mpsc;
 
 use broscribe_ipc::asr::{Reply, TimedWord, read_region};
 use transcribe_cpp::{
@@ -18,6 +19,41 @@ fn main() -> ExitCode {
     }
 }
 
+/// The parent is gone or the protocol failed. Native inference may still
+/// own Metal buffers, so running C++ exit handlers here would race their
+/// use and can abort during device teardown. Replies are already flushed.
+fn stop_helper(status: i32) -> ! {
+    // SAFETY: _exit takes only an integer status and never returns.
+    unsafe { libc::_exit(status) }
+}
+
+/// The recognizer keeps stdin open for the entire session, with at most
+/// one request outstanding. Observe its death even while native code is
+/// blocked loading a model or decoding a region. The parent's timeout and
+/// Drop handler cannot help once the worker itself has been killed.
+fn regions() -> mpsc::Receiver<(Option<String>, Vec<f32>)> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            match input.fill_buf() {
+                Ok([]) => stop_helper(0),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => stop_helper(1),
+            }
+            let Ok(region) = read_region(&mut input) else {
+                stop_helper(1);
+            };
+            // Never block the EOF observer behind a stalled decoder.
+            if tx.try_send(region).is_err() {
+                stop_helper(1);
+            }
+        }
+    });
+    rx
+}
+
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().ok_or("missing model")?;
@@ -26,6 +62,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("missing thread count")?
         .to_string_lossy()
         .parse::<i32>()?;
+    let requests = regions();
     let backend = match args.next().as_deref().and_then(|s| s.to_str()) {
         Some("auto") => Backend::Auto,
         Some("cpu") => {
@@ -49,14 +86,12 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         n_threads: n_threads.clamp(1, 64),
         ..Default::default()
     })?;
-    let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     Reply::Ready {
         backend: model.backend(),
     }
     .write(&mut output)?;
-    while !input.fill_buf()?.is_empty() {
-        let (language, samples) = read_region(&mut input)?;
+    for (language, samples) in requests {
         // Nano can hallucinate a word on digital silence. Keep very quiet
         // speech untouched and let the normal VAD handle background noise.
         if samples.iter().all(|&sample| sample == 0.0) {

@@ -345,9 +345,17 @@ impl SettingsView {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    && !notes.iter().any(|existing| existing == proxy)
                 {
-                    notes.push(proxy.to_owned());
+                    let text = if row.is_built_in
+                        && proxy == i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy)
+                    {
+                        i18n::t_in(locale, Key::SpeechModelsFleursProxy)
+                    } else {
+                        proxy
+                    };
+                    if !notes.iter().any(|existing| existing == text) {
+                        notes.push(text.to_owned());
+                    }
                 }
             }
             muted("settings-speech-fleurs-note", notes.join(" "), cx)

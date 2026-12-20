@@ -532,7 +532,11 @@ fn run_cli(
     let dismissing_receipt =
         (item.id == SCHEDULED_STORAGE_ROW || older_notice) && verb == ActivityVerb::Cancel;
     let args: Vec<OsString> = command.iter().map(OsString::from).collect();
-    let instructions = command.iter().any(|arg| arg == "--instructions-stdin");
+    // A template ID after the option terminator can itself look like a flag.
+    let instructions = command
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--instructions-stdin");
     let job_id = item.id.clone();
     let target = job_id.clone();
     let started_at = item.started_at;
@@ -640,6 +644,19 @@ fn run_cli(
                         Key::ActivityFeedbackCancelRequested
                     },
                 ),
+                Err(error)
+                    if verb == ActivityVerb::Retry
+                        && (error.provider_approval_changed()
+                            || (matches!(
+                                item.kind,
+                                ActivityKind::Summary | ActivityKind::Translation
+                            ) && error.code == broscribe_core::confirmation::CHANGED_CODE)) =>
+                {
+                    ActionFeedback::Label(
+                        kit::StatusKind::Failed,
+                        Key::FeedbackCauseProviderChanged,
+                    )
+                }
                 Err(error) => {
                     let what = if older_notice {
                         Key::ActivityFeedbackDismissOlderFailed

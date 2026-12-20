@@ -109,6 +109,10 @@ pub struct Meeting {
     /// titles the newer explicit edit wins (see [`Meeting::offer_user_title`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_set_at: Option<DateTime<FixedOffset>>,
+    /// Opaque occurrence key from the recording's consent-checked calendar match.
+    /// No calendar identifier or join URL is retained here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_occurrence: Option<String>,
     pub started_at: DateTime<FixedOffset>,
     #[serde(default)]
     pub duration_s: f64,
@@ -239,6 +243,7 @@ impl Meeting {
             title: None,
             title_source: Some(TitleSource::File),
             title_set_at: None,
+            calendar_occurrence: None,
             started_at,
             duration_s: 0.0,
             app: None,

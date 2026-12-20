@@ -354,6 +354,7 @@ pub(super) struct SidebarProps<'a> {
     pub overlay: bool,
     pub host: HostPlatform,
     pub selected_place: Option<usize>,
+    pub postponed_update: Option<String>,
     pub cursor: usize,
     pub meetings_count: Option<usize>,
     pub review_count: Option<usize>,
@@ -684,18 +685,22 @@ pub(super) fn render_sidebar(
         .map(|index| nav_row(index, &props, rail, cx));
 
     let settings_label = i18n::t_in(locale, Key::NavSettings);
+    let settings_name = props.postponed_update.as_deref().map_or_else(
+        || settings_label.to_owned(),
+        |version| {
+            let update = i18n::fmt_in(locale, Key::UpdateBannerAvailable, &[("version", version)]);
+            format!("{settings_label} · {update}")
+        },
+    );
     let on_settings = props.on_open_settings.clone();
     let settings_button = Button::new("nav-settings")
         .tab_stop(true)
         .flex_none()
-        .accessibility_label(settings_label)
+        .accessibility_label(settings_name.clone())
         .ghost()
-        .when(rail, |btn| {
-            btn.justify_center().px(kit::SPACE_1).tooltip_with_action(
-                settings_label,
-                &crate::menu::OpenSettings,
-                None,
-            )
+        .when(rail, |btn| btn.justify_center().px(kit::SPACE_1))
+        .when(rail || props.postponed_update.is_some(), |btn| {
+            btn.tooltip_with_action(settings_name, &crate::menu::OpenSettings, None)
         })
         .when(!rail, |btn| btn.justify_start().px(kit::SPACE_2))
         .child(
@@ -710,6 +715,16 @@ pub(super) fn render_sidebar(
                     div()
                         .flex_none()
                         .debug_selector(|| "nav-settings-icon".into())
+                        .relative()
+                        .when(props.postponed_update.is_some(), |icon| {
+                            icon.child(
+                                status_dot(theme.primary)
+                                    .debug_selector(|| "nav-settings-update-dot".into())
+                                    .absolute()
+                                    .top_0()
+                                    .right_0(),
+                            )
+                        })
                         .child(icons::icon(icons::SETTINGS).text_color(theme.muted_foreground)),
                 )
                 .when(!rail, |row| row.child(settings_label)),

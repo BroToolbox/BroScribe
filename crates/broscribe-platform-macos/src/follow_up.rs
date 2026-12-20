@@ -104,6 +104,15 @@ fn reminders_script(tasks: &[TaskDraft]) -> Result<String> {
     validate_task_drafts(tasks)?;
     let mut script = String::from("set addedCount to 0\ntry\ntell application \"Reminders\"\n");
     for task in tasks {
+        // AppleScript strips control characters. Validate what can actually
+        // reach Reminders before starting the script for any item in the batch.
+        if !task
+            .title
+            .chars()
+            .any(|c| !c.is_control() && !c.is_whitespace())
+        {
+            return Err(Error::InvalidInput("a task has no title".into()));
+        }
         let notes: Vec<String> = task
             .owner
             .as_deref()
@@ -238,6 +247,20 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "invalid_input"
+        );
+    }
+
+    #[test]
+    fn control_only_title_refuses_the_whole_batch_before_launch() {
+        let tasks = [task("First", None, None), task(" \n\0\u{7f}\t", None, None)];
+        assert_eq!(
+            reminders_script(&tasks).unwrap_err().code(),
+            "invalid_input"
+        );
+        assert!(
+            reminders_script(&[task("\0Visible", None, None)])
+                .unwrap()
+                .contains("Visible")
         );
     }
 
