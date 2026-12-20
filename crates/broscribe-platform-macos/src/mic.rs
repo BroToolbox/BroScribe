@@ -209,7 +209,6 @@ fn spawn_worker(
             ) {
                 tracing::warn!(%error, "microphone worker priority unavailable");
             }
-            let mut reported_drops = 0;
             loop {
                 // Read the flags before draining so the final drain after a
                 // stop still delivers everything captured.
@@ -223,12 +222,9 @@ fn spawn_worker(
                     sink(chunk);
                 }
                 let dropped = ring.dropped();
-                if dropped > reported_drops {
-                    tracing::warn!(
-                        samples = dropped - reported_drops,
-                        "microphone samples dropped: the capture worker fell behind"
-                    );
-                    reported_drops = dropped;
+                if dropped != 0 {
+                    failure.record(|| format!("microphone delivery overrun ({dropped} samples)"));
+                    return;
                 }
                 if stopping || failing {
                     // Dropping the sink tells its owner capture is over.
@@ -304,6 +300,9 @@ impl MacCaptureSession {
             && worker.join().is_err()
         {
             result = Err(Error::Internal("microphone worker panicked".into()));
+        }
+        if let Some(message) = self.failure.message() {
+            return Err(Error::Internal(message));
         }
         result
     }
@@ -494,13 +493,40 @@ mod tests {
             capture.failure().as_deref(),
             Some(StreamFailure::UNDESCRIBED)
         );
-        capture.stop().unwrap();
+        assert!(capture.stop().is_err());
 
         let failure = Arc::new(StreamFailure::default());
         let capture = session(failure.clone());
         failure.record(|| "device unplugged".into());
         failure.record(|| "a later error".into());
         assert_eq!(capture.failure().as_deref(), Some("device unplugged"));
+    }
+
+    #[test]
+    fn overrun_in_final_drain_is_reported_by_stop() {
+        let ring = Arc::new(TimedRing::new(4));
+        ring.push(5, 0, |_| 1.);
+        let failure = Arc::new(StreamFailure::default());
+        let stop = Arc::new(AtomicBool::new(true));
+        let worker = spawn_worker(
+            ring,
+            16_000,
+            Box::new(|_| {}),
+            stop.clone(),
+            failure.clone(),
+        )
+        .unwrap();
+        let mut capture = MacCaptureSession {
+            stream: None,
+            worker: Some(worker),
+            stop,
+            failure,
+            sample_rate: 16_000,
+            device_id: None,
+            device_name: "synthetic".into(),
+        };
+        assert!(capture.finish().is_err());
+        assert!(capture.failure().unwrap().contains("overrun"));
     }
 
     #[test]

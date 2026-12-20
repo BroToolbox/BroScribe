@@ -484,7 +484,7 @@ pub fn library_blocked(code: &str) -> bool {
 /// fsync, rename, fsync of the directory. Compact JSON: the chunk lists grow all session long and the
 /// whole manifest is rewritten on every change.
 pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
-    write_manifest_bytes(dir, manifest).map(|_| ())
+    write_manifest_tracked(dir, manifest, &mut false)
 }
 
 /// [`write_manifest`], setting `*published = true` once the new `session.json`
@@ -494,18 +494,19 @@ pub fn write_manifest_tracked(
     manifest: &SessionManifest,
     published: &mut bool,
 ) -> Result<()> {
-    let path = dir.join(MANIFEST_FILE);
-    let bytes = serde_json::to_vec(manifest)
-        .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
-    broscribe_core::fsutil::write_atomic_tracked(&path, &bytes, published)
+    write_manifest_bytes(dir, manifest, published).map(|_| ())
 }
 
-/// [`write_manifest`], returning the bytes written.
-fn write_manifest_bytes(dir: &Path, manifest: &SessionManifest) -> Result<u64> {
+/// [`write_manifest_tracked`], returning the bytes written.
+fn write_manifest_bytes(
+    dir: &Path,
+    manifest: &SessionManifest,
+    published: &mut bool,
+) -> Result<u64> {
     let path = dir.join(MANIFEST_FILE);
     let bytes = serde_json::to_vec(manifest)
         .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
-    broscribe_core::fsutil::write_atomic(&path, &bytes)?;
+    broscribe_core::fsutil::write_atomic_tracked(&path, &bytes, published)?;
     Ok(bytes.len() as u64)
 }
 
@@ -1031,7 +1032,7 @@ impl JournalWriter {
             notes: Vec::new(),
             participants: Vec::new(),
         };
-        let manifest_bytes = write_manifest_bytes(&dir, &manifest)?;
+        let manifest_bytes = write_manifest_bytes(&dir, &manifest, &mut false)?;
         Ok(Self {
             dir,
             manifest,
@@ -1121,7 +1122,11 @@ impl JournalWriter {
 
     /// Writes the manifest with every pending change.
     fn save(&mut self) -> Result<()> {
-        let bytes = write_manifest_bytes(&self.dir, &self.manifest)?;
+        self.save_tracked(&mut false)
+    }
+
+    fn save_tracked(&mut self, published: &mut bool) -> Result<()> {
+        let bytes = write_manifest_bytes(&self.dir, &self.manifest, published)?;
         self.unwritten_since = None;
         self.stats.manifest_writes += 1;
         self.stats.manifest_bytes += bytes;
@@ -1297,7 +1302,9 @@ impl JournalWriter {
         // so recovery always knows the start of a chunk's audio.
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
+            // A failed mark may leave the cursor in the middle of the file.
+            // Continuing capture must only ever append after previous samples.
+            .append(true)
             .create_new(true)
             .open(&path)
             .map_err(|e| Error::io_at(&path, e))?;
@@ -1346,24 +1353,29 @@ impl JournalWriter {
     /// closed.
     fn close(&mut self, track: Track) -> Result<bool> {
         let t = track.index();
-        let Some(open) = self.open[t].take() else {
+        let Some(open) = self.open[t].as_mut() else {
             return Ok(false);
         };
-        let audio = std::mem::take(&mut self.open_audio[t]);
         let path = chunk_path(&self.dir, track, open.seq);
-        let mut file = open.file;
-        broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(&path, e))?;
+        // A rejected pause can be retried. Keep the handle and preview until
+        // both fallible operations have completed.
+        broscribe_core::fsutil::sync_file(&open.file).map_err(|e| Error::io_at(&path, e))?;
         self.stats.chunk_fsyncs += 1;
+        let mark = (open.frames != 0)
+            .then(|| full_handle_mark(&path, &mut open.file))
+            .transpose()?;
+        let open = self.open[t].take().expect("chunk still open");
+        let audio = std::mem::take(&mut self.open_audio[t]);
         let journal = self.manifest.track_mut(track);
         if open.frames == 0 {
             // Nothing was written: forget the chunk entirely.
             journal.chunks.retain(|c| c.seq != open.seq);
-            remove_created(&path, &file);
+            remove_created(&path, &open.file);
             self.next_seq[t] = open.seq;
         } else {
             if let Some(entry) = journal.chunks.iter_mut().find(|c| c.seq == open.seq) {
                 // The bytes this writer wrote, never whatever the path names now.
-                entry.mark = Some(full_handle_mark(&path, &mut file)?);
+                entry.mark = mark;
                 entry.frames = Some(open.frames);
             }
             if self.keep_audio {
@@ -1434,23 +1446,31 @@ impl JournalWriter {
             self.next_after_gap[track.index()] = true;
             self.expected_ns[track.index()] = None;
         }
-        self.paused = true;
         self.manifest.pauses.push(PauseSpan {
             from_ns: host_ns,
             to_ns: None,
         });
-        self.save()
+        self.write_or_restore(|m| {
+            m.pauses.pop();
+        })?;
+        self.paused = true;
+        Ok(())
     }
 
     pub fn resume(&mut self, host_ns: u64) -> Result<()> {
         if !self.paused {
             return Ok(());
         }
-        self.paused = false;
         if let Some(span) = self.manifest.pauses.last_mut() {
             span.to_ns = Some(host_ns.max(span.from_ns));
         }
-        self.save()
+        self.write_or_restore(|m| {
+            if let Some(span) = m.pauses.last_mut() {
+                span.to_ns = None;
+            }
+        })?;
+        self.paused = false;
+        Ok(())
     }
 
     pub fn set_language(&mut self, host_ns: u64, language: &str) -> Result<()> {
@@ -1537,12 +1557,21 @@ impl JournalWriter {
         self.write_or_restore(|m| m.participants = before)
     }
 
-    /// Writes the manifest; on failure `restore` puts back what the caller
-    /// changed, so the in-memory manifest matches what is on disk.
+    /// An unsuccessful command leaves the previous state in effect.
     fn write_or_restore(&mut self, restore: impl FnOnce(&mut SessionManifest)) -> Result<()> {
-        let written = self.save();
+        let mut published = false;
+        let written = self.save_tracked(&mut published);
         if written.is_err() {
             restore(&mut self.manifest);
+            // A directory sync error can leave the rejected edit visible
+            // to crash recovery. Republish the restored state once, keeping
+            // any chunks closed by the operation and the original error.
+            if published && let Err(error) = self.save() {
+                tracing::warn!(
+                    code = error.code(),
+                    "could not confirm recording journal rollback"
+                );
+            }
         }
         written
     }
@@ -1663,6 +1692,79 @@ mod tests {
 
     fn ramp(n: usize, start: f32) -> Vec<f32> {
         (0..n).map(|i| start + i as f32).collect()
+    }
+
+    #[test]
+    fn rejected_pause_preserves_open_chunk_and_preview_after_a_mark_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.keep_closed_audio();
+        let track = Track::Mic;
+        w.begin_segment(track, 0, None, 100, 0).unwrap();
+        w.append(track, 0, &[0.25; 5]).unwrap();
+        let open = w.open[track.index()].as_mut().unwrap();
+        let seq = open.seq;
+        // A write-only handle allows sync but fails the verification read.
+        let write_only = OpenOptions::new()
+            .write(true)
+            .open(chunk_path(&w.dir, track, seq))
+            .unwrap();
+        let mut original = std::mem::replace(&mut open.file, write_only);
+        assert!(w.pause(50_000_000).is_err());
+        assert!(!w.is_paused());
+        original.rewind().unwrap();
+        w.open[track.index()].as_mut().unwrap().file = original;
+        w.append(track, 50_000_000, &[0.5; 2]).unwrap();
+        w.pause(70_000_000).unwrap();
+        let samples = w.take_closed_audio(track, seq).unwrap();
+        assert_eq!(samples, [0.25, 0.25, 0.25, 0.25, 0.25, 0.5, 0.5]);
+        let bytes: Vec<_> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(fs::read(chunk_path(&w.dir, track, seq)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn failed_pause_and_resume_keep_capture_and_manifest_in_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        let dir = w.dir().to_owned();
+        let blocked = root.path().join("blocked");
+        for pausing in [true, false] {
+            // Block a manifest replacement even under a privileged test runner.
+            fs::rename(&dir, &blocked).unwrap();
+            fs::write(&dir, b"blocked").unwrap();
+            let result = if pausing { w.pause(1) } else { w.resume(6) };
+            fs::remove_file(&dir).unwrap();
+            fs::rename(&blocked, &dir).unwrap();
+            assert!(result.is_err());
+            assert_eq!(w.is_paused(), !pausing);
+            // A directory sync can fail after the new manifest is already
+            // visible. Check it before a later note can hide a disagreement.
+            #[cfg(debug_assertions)]
+            {
+                let before = load_manifest(&dir).unwrap().pauses;
+                broscribe_core::fsutil::fail_next_dir_sync_for(Some(MANIFEST_FILE));
+                let result = if pausing { w.pause(1) } else { w.resume(6) };
+                assert!(result.is_err());
+                assert_eq!(w.is_paused(), !pausing);
+                assert_eq!(w.manifest().pauses, before);
+                assert_eq!(load_manifest(&dir).unwrap().pauses, before);
+            }
+            w.note(if pausing { 2 } else { 7 }, "Synthetic note")
+                .unwrap();
+            let pauses = load_manifest(&dir).unwrap().pauses;
+            if pausing {
+                assert!(pauses.is_empty());
+                w.pause(5).unwrap();
+            } else {
+                assert_eq!(pauses.len(), 1);
+                assert_eq!(pauses[0].to_ns, None);
+                w.resume(9).unwrap();
+            }
+        }
+        let pauses = load_manifest(&dir).unwrap().pauses;
+        assert_eq!(pauses.len(), 1);
+        assert_eq!((pauses[0].from_ns, pauses[0].to_ns), (5, Some(9)));
+        assert!(!w.is_paused());
     }
 
     /// A manifest write that fails leaves no unwritten attendance or tag in

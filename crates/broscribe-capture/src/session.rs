@@ -1078,14 +1078,8 @@ impl Job {
                         levels[audio.track.index()].max(audio.chunk.level_peak);
                     append(&mut journal, anchor, audio, &tracks.runs)?;
                 }
-                for track in Track::ALL {
-                    let lost = dropped[track.index()].swap(0, Ordering::Relaxed);
-                    if lost > 0 {
-                        journal.add_dropped(track, lost);
-                        lock(&health).tracks[track.index()].dropped_frames =
-                            journal.manifest().track(track).dropped_frames;
-                        tracks.health_notice.changed(false);
-                    }
+                if collect_dropped(&mut journal, &dropped, &health) {
+                    tracks.health_notice.changed(false);
                 }
                 journal.flush_due()?;
                 publish(&mut journal, &feed, &mut emitted, &*out.events);
@@ -1237,9 +1231,16 @@ impl Job {
                 }
                 drop(command_rx);
                 let Tracks { mut runs, ops, .. } = tracks;
-                for run in &mut runs {
-                    if let Some(capture) = run.capture.take() {
-                        let _ = capture.stop();
+                let mut incomplete = false;
+                let mut finish = |track: Track, capture: Box<dyn CaptureSession>| {
+                    if let Err(error) = capture.stop() {
+                        tracing::warn!(?track, code = error.code(), "finishing recording track");
+                        incomplete = true;
+                    }
+                };
+                for track in Track::ALL {
+                    if let Some(capture) = runs[track.index()].capture.take() {
+                        finish(track, capture);
                     }
                 }
                 // No restart outlives the session.
@@ -1247,21 +1248,26 @@ impl Job {
                 let _ = device_thread.join();
                 for started in started_rx.try_iter() {
                     if let Ok((capture, _)) = started.result {
-                        let _ = capture.stop();
+                        finish(started.track, capture);
                     }
                 }
+                incomplete |= collect_dropped(&mut journal, &dropped, &health);
                 let result = (|| -> Result<StoppedSession> {
                     // Leave room to close the journal when writing audio failed.
                     if reason != "disk_low" && !reason.starts_with("journal_error:") {
                         while let Ok(audio) = audio_rx.try_recv() {
                             if let Err(error) = append(&mut journal, anchor, audio, &runs) {
-                                reason.clone_from(
-                                    stopped_reason
-                                        .get_or_insert_with(|| format!("journal_error: {error}")),
-                                );
+                                stopped_reason
+                                    .get_or_insert_with(|| format!("journal_error: {error}"));
                                 break;
                             }
                         }
+                    }
+                    if incomplete && stopped_reason.is_none() {
+                        stopped_reason = Some("capture_incomplete".into());
+                    }
+                    if let Some(stop) = &stopped_reason {
+                        reason.clone_from(stop);
                     }
                     let now = ns(anchor);
                     report(&status, &journal, now);
@@ -1398,6 +1404,26 @@ fn dbfs(level: f32) -> f32 {
     } else {
         -120.0
     }
+}
+
+// Read once more after every producer has stopped. A full delivery queue
+// can lose samples during the final drain, after the last health update.
+fn collect_dropped(
+    journal: &mut JournalWriter,
+    dropped: &[AtomicU64; 2],
+    health: &Mutex<Health>,
+) -> bool {
+    let mut changed = false;
+    for track in Track::ALL {
+        let lost = dropped[track.index()].swap(0, Ordering::Relaxed);
+        if lost > 0 {
+            journal.add_dropped(track, lost);
+            lock(health).tracks[track.index()].dropped_frames =
+                journal.manifest().track(track).dropped_frames;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn sink(
@@ -1919,6 +1945,8 @@ mod tests {
         failed: AtomicBool,
         refuse: AtomicUsize,
         restart_held: Mutex<bool>,
+        final_packets: AtomicUsize,
+        fail_stop: AtomicBool,
         restart_ready: Condvar,
     }
     struct FlakySession(Arc<Flaky>, usize);
@@ -1974,7 +2002,13 @@ mod tests {
         }
         fn stop(self: Box<Self>) -> Result<()> {
             if self.0.epoch.load(Ordering::SeqCst) == self.1 {
+                for _ in 0..self.0.final_packets.load(Ordering::SeqCst) {
+                    self.0.push(vec![0.25; 16]);
+                }
                 lock(&self.0.sink).take();
+                if self.0.fail_stop.load(Ordering::SeqCst) {
+                    return Err(Error::Internal("synthetic stop failure".into()));
+                }
             }
             Ok(())
         }
@@ -1994,6 +2028,44 @@ mod tests {
         }
         fn start(&self, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
             self.0.open(sink)
+        }
+    }
+
+    #[test]
+    fn final_drain_keeps_audio_and_reports_device_errors_and_queue_loss() {
+        for packets in [1, AUDIO_QUEUE + 2] {
+            let root = tempfile::tempdir().unwrap();
+            let mic = Arc::new(Flaky::default());
+            mic.final_packets.store(packets, Ordering::SeqCst);
+            mic.fail_stop.store(packets == 1, Ordering::SeqCst);
+            let events = Arc::new(Quiet::default());
+            let session = Recorder::new(
+                Arc::new(FlakySource(mic)),
+                Arc::new(FlakySource(Arc::new(Flaky::default()))),
+                Arc::new(FakeSystemInfo::default()),
+                Arc::new(FakeProcessPriority::default()),
+            )
+            .with_timings(fast_timings())
+            .start_session(
+                config(root.path(), None),
+                CaptureOutputs {
+                    live: events.clone(),
+                    events: events.clone(),
+                },
+            )
+            .unwrap();
+            let stopped = Box::new(session).stop().unwrap();
+            let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
+            assert_eq!(manifest.stop_reason.as_deref(), Some("capture_incomplete"));
+            assert_eq!(
+                manifest.mic.dropped_frames,
+                (packets.saturating_sub(AUDIO_QUEUE) * 16) as u64
+            );
+            let kept: u64 = manifest.mic.chunks.iter().filter_map(|c| c.frames).sum();
+            assert_eq!(kept + manifest.mic.dropped_frames, (packets * 16) as u64);
+            assert!(lock(&events.0).iter().any(
+                |n| matches!(n, CaptureNotice::Stopped { reason } if reason == "capture_incomplete")
+            ));
         }
     }
 

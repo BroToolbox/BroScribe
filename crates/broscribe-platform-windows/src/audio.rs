@@ -49,6 +49,9 @@ impl Session {
         if let Some(t) = self.thread.take() {
             t.join()
                 .map_err(|_| Error::Internal("capture worker panicked".into()))?;
+            if let Some(message) = self.failure() {
+                return Err(Error::Internal(message));
+            }
         }
         Ok(())
     }
@@ -153,6 +156,7 @@ impl MicCapture for WinMicCapture {
         start_worker("broscribe-wasapi-mic", move |state, ready| {
             let _com = crate::Com::new()?;
             let host = cpal::default_host();
+            let follows_default = selected.is_none();
             let device = if let Some(id) = selected {
                 host.input_devices()
                     .map_err(|e| crate::error("listing microphones", e))?
@@ -161,6 +165,8 @@ impl MicCapture for WinMicCapture {
                 host.default_input_device()
             }
             .ok_or_else(|| Error::NotFound("microphone".into()))?;
+            let default_id = follows_default.then(|| device.id().ok()).flatten();
+            let mut last_check = std::time::Instant::now();
             let supported = device
                 .default_input_config()
                 .map_err(|e| microphone_error("default microphone format", e))?;
@@ -198,12 +204,24 @@ impl MicCapture for WinMicCapture {
             ready
                 .send(Ok((rate, device_name(&device))))
                 .map_err(|e| crate::error("capture startup", e))?;
+            let mut input_changed = false;
             while !state.stop.load(Ordering::Acquire) {
+                if let Some(initial) = &default_id
+                    && last_check.elapsed() >= Duration::from_secs(1)
+                {
+                    last_check = std::time::Instant::now();
+                    if host
+                        .default_input_device()
+                        .and_then(|d| d.id().ok())
+                        .as_ref()
+                        != Some(initial)
+                    {
+                        input_changed = true;
+                        break;
+                    }
+                }
                 if ring.dropped() != 0 {
-                    return Err(Error::Internal(
-                        "microphone delivery overrun; segment stopped instead of losing samples"
-                            .into(),
-                    ));
+                    break;
                 }
                 let mut samples = Vec::new();
                 while let Some(time) = ring.pop(&mut samples) {
@@ -219,6 +237,12 @@ impl MicCapture for WinMicCapture {
                 let mut chunk = MicChunk::new(std::mem::take(&mut tail), rate);
                 chunk.host_time = clock.instant(time);
                 sink(chunk);
+            }
+            if ring.dropped() != 0 {
+                return Err(Error::Internal("microphone delivery overrun".into()));
+            }
+            if input_changed {
+                return Err(Error::Internal("default microphone changed".into()));
             }
             Ok(())
         })
@@ -332,47 +356,51 @@ impl SystemAudioCapture for WinSystemAudioCapture {
                     "WASAPI system output (helper tree excluded)".into(),
                 )))
                 .map_err(|e| crate::error("loopback startup", e))?;
+            let mut drain = || -> Result<()> {
+                loop {
+                    let frames = capture
+                        .get_next_packet_size()
+                        .map_err(|e| crate::error("loopback packet", e))?
+                        .unwrap_or(0);
+                    if frames == 0 {
+                        break;
+                    }
+                    let needed = frames as usize * 8;
+                    if bytes.len() < needed {
+                        bytes.resize(needed, 0);
+                    }
+                    let (frames, info) = capture
+                        .read_from_device(&mut bytes)
+                        .map_err(|e| crate::error("reading process loopback", e))?;
+                    if info.flags.data_discontinuity && seen {
+                        return Err(Error::Internal(
+                            "WASAPI discontinuity; restarting audio segment".into(),
+                        ));
+                    }
+                    let mono: Vec<f32> = bytes[..frames as usize * 8]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|b| {
+                            (f32::from_le_bytes(b[..4].try_into().expect("four bytes"))
+                                + f32::from_le_bytes(b[4..].try_into().expect("four bytes")))
+                                * 0.5
+                        })
+                        .collect();
+                    let mut chunk = MicChunk::new(mono, rate);
+                    chunk.host_time = if info.flags.timestamp_error {
+                        None
+                    } else {
+                        clock.instant(info.timestamp)
+                    };
+                    sink(chunk);
+                    seen = true;
+                }
+                Ok(())
+            };
             let result = (|| {
                 while !state.stop.load(Ordering::Acquire) {
-                    loop {
-                        let frames = capture
-                            .get_next_packet_size()
-                            .map_err(|e| crate::error("loopback packet", e))?
-                            .unwrap_or(0);
-                        if frames == 0 {
-                            break;
-                        }
-                        let needed = frames as usize * 8;
-                        if bytes.len() < needed {
-                            bytes.resize(needed, 0);
-                        }
-                        let (frames, info) = capture
-                            .read_from_device(&mut bytes)
-                            .map_err(|e| crate::error("reading process loopback", e))?;
-                        if info.flags.data_discontinuity && seen {
-                            return Err(Error::Internal(
-                                "WASAPI discontinuity; restarting audio segment".into(),
-                            ));
-                        }
-                        let mono: Vec<f32> = bytes[..frames as usize * 8]
-                            .as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|b| {
-                                (f32::from_le_bytes(b[..4].try_into().expect("four bytes"))
-                                    + f32::from_le_bytes(b[4..].try_into().expect("four bytes")))
-                                    * 0.5
-                            })
-                            .collect();
-                        let mut chunk = MicChunk::new(mono, rate);
-                        chunk.host_time = if info.flags.timestamp_error {
-                            None
-                        } else {
-                            clock.instant(info.timestamp)
-                        };
-                        sink(chunk);
-                        seen = true;
-                    }
+                    drain()?;
                     if let Err(e) = event.wait_for_event(100)
                         && !matches!(e, wasapi::WasapiError::EventTimeout)
                     {
@@ -384,7 +412,10 @@ impl SystemAudioCapture for WinSystemAudioCapture {
             client
                 .stop_stream()
                 .map_err(|e| crate::error("stopping loopback", e))?;
-            result
+            // Stop freezes the capture buffer. Include packets that arrived
+            // while waiting for the last event without extending the segment.
+            result?;
+            drain()
         })
     }
 }

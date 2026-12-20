@@ -80,6 +80,9 @@ pub fn stop_notice(reason: &str) -> (&str, &'static str) {
         "capture_device_unavailable" => {
             "The microphone or audio output was disconnected. What was recorded until then is kept."
         }
+        "capture_incomplete" => {
+            "Some audio may be missing at the end of the recording. The audio received was saved."
+        }
         "journal_error" => {
             "BroScribe couldn't write the recording to disk. What was written until then is kept. Check that the library folder is still available."
         }

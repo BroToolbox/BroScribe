@@ -134,6 +134,7 @@ impl MicCapture for LinuxMicCapture {
                     Some(id) => { let id: cpal::DeviceId = id.parse().map_err(|e| crate::platform_error("parsing microphone id", e))?; cpal::host_from_id(id.host()).map_err(|e| crate::platform_error("opening microphone host", e))? }
                     None => host(),
                 };
+                let follows_default = device_id.is_none();
                 let device = match device_id {
                     Some(id) => host.device_by_id(&id.parse().map_err(|e| crate::platform_error("parsing microphone id", e))?).ok_or_else(|| Error::NotFound("selected microphone".into()))?,
                     None => host.default_input_device().ok_or_else(|| Error::NotFound("default microphone".into()))?,
@@ -159,9 +160,10 @@ impl MicCapture for LinuxMicCapture {
                     other => return Err(Error::Unsupported(format!("CPAL microphone sample format {other}"))),
                 }?;
                 stream.play().map_err(|e| crate::platform_error("starting microphone", e))?;
-                Ok((stream, ring, failed, rate, device.to_string()))
+                let default_id = follows_default.then(|| device.id().ok()).flatten();
+                Ok((stream, ring, failed, rate, device.to_string(), host, default_id))
             })();
-            let (stream, ring, failed, rate, name) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
+            let (stream, ring, failed, rate, name, host, default_id) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
             if ready.send(Ok((rate, name))).is_err() { return; }
             // CPAL stamps each block with its capture instant on the stream's
             // own clock; pairing that clock with `Instant` on every pass maps
@@ -170,8 +172,18 @@ impl MicCapture for LinuxMicCapture {
             let anchor = |stream: &cpal::Stream| {
                 ClockAnchor::new(stream.now().as_nanos() as i128, Instant::now())
             };
+            let mut last_check = Instant::now();
             let mut clock = anchor(&stream);
             while !thread_stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+                if let Some(initial) = &default_id
+                    && last_check.elapsed() >= Duration::from_secs(1)
+                {
+                    last_check = Instant::now();
+                    if host.default_input_device().and_then(|d| d.id().ok()).as_ref() != Some(initial) {
+                        fail(&thread_failure, "default microphone changed");
+                        break;
+                    }
+                }
                 clock = anchor(&stream);
                 if let Err(error) = deliver_timed(&ring, rate, clock, &mut sink) {
                     fail(&thread_failure, error.to_string());
@@ -184,6 +196,9 @@ impl MicCapture for LinuxMicCapture {
             if failed.load(Ordering::Acquire) { fail(&thread_failure, "microphone stream failed or device/format was lost"); }
             if let Err(error) = deliver_timed(&ring, rate, clock, &mut sink) {
                 fail(&thread_failure, error.to_string());
+            }
+            if ring.dropped() != 0 {
+                fail(&thread_failure, "microphone delivery overrun");
             }
         })?;
         match started.recv() {
@@ -341,13 +356,30 @@ struct MetadataBinding {
     _listener: pw::metadata::MetadataListener,
     _metadata: pw::metadata::Metadata,
 }
+// Several metadata callbacks can run before the worker gets control again.
+// Remember a route change even if the old sink is restored in the same batch.
+#[derive(Clone, Default)]
+struct DefaultSink {
+    name: Option<String>,
+    revision: u64,
+}
+
+impl DefaultSink {
+    fn update(&mut self, name: Option<String>) {
+        if self.name != name {
+            self.name = name;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
 struct Graph {
     revision: Rc<Cell<u64>>,
     nodes: Rc<RefCell<HashMap<u32, Node>>>,
     clients: Rc<RefCell<HashMap<u32, HashMap<String, String>>>>,
     _client_bindings: Rc<RefCell<HashMap<u32, ClientBinding>>>,
     links: Rc<RefCell<HashMap<u32, (u32, u32)>>>,
-    default_sink: Rc<RefCell<Option<String>>>,
+    default_sink: Rc<RefCell<DefaultSink>>,
     _bindings: Rc<RefCell<HashMap<u32, NodeBinding>>>,
     _metadata: Rc<RefCell<HashMap<u32, MetadataBinding>>>,
     _listener: pw::registry::Listener,
@@ -365,12 +397,13 @@ impl Graph {
         let cr = clients.clone();
         let cbr = client_bindings.clone();
         let links = Rc::new(RefCell::new(HashMap::new()));
-        let default_sink = Rc::new(RefCell::new(None));
+        let default_sink = Rc::new(RefCell::new(DefaultSink::default()));
         let bindings = Rc::new(RefCell::new(HashMap::new()));
         let metadata = Rc::new(RefCell::new(HashMap::new()));
         let n = nodes.clone();
         let l = links.clone();
         let d = default_sink.clone();
+        let removed_sink = default_sink.clone();
         let b = bindings.clone();
         let m = metadata.clone();
         let r = registry.clone();
@@ -498,9 +531,9 @@ impl Graph {
                             let default_sink = d.clone();
                             let listener = metadata
                                 .add_listener_local()
-                                .property(move |_, key, _, value| {
+                                .property(move |subject, key, _, value| {
                                     if key == Some("default.audio.sink") {
-                                        *default_sink.borrow_mut() = value
+                                        let name = value
                                             .and_then(|v| {
                                                 serde_json::from_str::<serde_json::Value>(v).ok()
                                             })
@@ -509,6 +542,9 @@ impl Graph {
                                                     .and_then(|n| n.as_str())
                                                     .map(str::to_owned)
                                             });
+                                        default_sink.borrow_mut().update(name);
+                                    } else if subject == 0 && key.is_none() {
+                                        default_sink.borrow_mut().update(None);
                                     }
                                     0
                                 })
@@ -530,7 +566,9 @@ impl Graph {
                 nr.borrow_mut().remove(&id);
                 lr.borrow_mut().remove(&id);
                 br.borrow_mut().remove(&id);
-                mr.borrow_mut().remove(&id);
+                if mr.borrow_mut().remove(&id).is_some() {
+                    removed_sink.borrow_mut().update(None);
+                }
                 cr.borrow_mut().remove(&id);
                 cbr.borrow_mut().remove(&id);
                 removed.set(removed.get().wrapping_add(1));
@@ -878,6 +916,7 @@ impl<F: Fn(u32) -> bool> OwnProcesses<F> {
 struct CaptureData {
     ring: Arc<TimedRing>,
     format: spa::param::audio::AudioInfoRaw,
+    invalid_audio: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     negotiated: Arc<AtomicBool>,
 }
@@ -895,6 +934,7 @@ impl Monitor {
         target: Option<&str>,
         record: bool,
         clock: bool,
+        invalid_audio: &Arc<AtomicBool>,
     ) -> Result<Self> {
         let mut props = properties! { "media.type" => "Audio", "media.category" => "Capture", "media.role" => "Production", "application.name" => "BroScribe", "stream.capture.sink" => "true", "node.passive" => "true", "node.dont-reconnect" => "true" };
         if clock {
@@ -912,6 +952,7 @@ impl Monitor {
         let data = CaptureData {
             ring: ring.clone(),
             format: Default::default(),
+            invalid_audio: invalid_audio.clone(),
             failed: failed.clone(),
             negotiated: negotiated.clone(),
         };
@@ -937,7 +978,7 @@ impl Monitor {
                     || data.format.channels() != 1
                     || data.format.format() != spa::param::audio::AudioFormat::F32LE
                 {
-                    data.failed.store(true, Ordering::Release);
+                    data.invalid_audio.store(true, Ordering::Release);
                 } else {
                     data.negotiated.store(true, Ordering::Release);
                 }
@@ -947,7 +988,7 @@ impl Monitor {
                     return;
                 }
                 let Ok(time) = stream.time() else {
-                    data.failed.store(true, Ordering::Release);
+                    data.invalid_audio.store(true, Ordering::Release);
                     return;
                 };
                 // The cycle's graph-clock position only aligns streams; the
@@ -956,24 +997,25 @@ impl Monitor {
                 // (`clock.nsec`), shared by every stream of the graph.
                 let rate = time.rate();
                 let Some(ticks) = scaled_ticks(time.ticks(), rate.num, rate.denom) else {
-                    data.failed.store(true, Ordering::Release);
+                    data.invalid_audio.store(true, Ordering::Release);
                     return;
                 };
                 // The driver's cycle time places the stream on the session
                 // timeline and stamps delivered chunks; a cycle without one
                 // cannot be placed.
                 let Ok(cycle_ns) = u64::try_from(time.now()) else {
-                    data.failed.store(true, Ordering::Release);
+                    data.invalid_audio.store(true, Ordering::Release);
                     return;
                 };
                 if cycle_ns == 0 {
-                    data.failed.store(true, Ordering::Release);
+                    data.invalid_audio.store(true, Ordering::Release);
                     return;
                 }
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
                 let Some(data_buffer) = buffer.datas_mut().first_mut() else {
+                    data.invalid_audio.store(true, Ordering::Release);
                     return;
                 };
                 let offset = data_buffer.chunk().offset() as usize;
@@ -984,13 +1026,13 @@ impl Monitor {
                     .contains(spa::buffer::ChunkFlags::CORRUPTED)
                     || !matches!(data_buffer.chunk().stride(), 0 | 4)
                 {
-                    data.failed.store(true, Ordering::Release);
+                    data.invalid_audio.store(true, Ordering::Release);
                     return;
                 }
                 if let Some(bytes) = data_buffer.data() {
                     let end = offset.saturating_add(size);
                     if end > bytes.len() || !size.is_multiple_of(4) {
-                        data.failed.store(true, Ordering::Release);
+                        data.invalid_audio.store(true, Ordering::Release);
                         return;
                     }
                     let bytes = &bytes[offset..end];
@@ -1002,6 +1044,8 @@ impl Monitor {
                             bytes[i * 4 + 3],
                         ])
                     });
+                } else if size != 0 {
+                    data.invalid_audio.store(true, Ordering::Release);
                 }
             })
             .register()
@@ -1074,13 +1118,26 @@ fn system_worker(
     roundtrip(loop_.loop_(), &core, &error)?;
     let initial_sink = graph.default_sink.borrow().clone();
     let mut monitors = HashMap::<u32, Monitor>::new();
+    // A stream may disconnect normally when its target exits or we stop it.
+    // Rejected audio, even from a monitor already reaped, is session-wide.
+    let invalid_audio = Arc::new(AtomicBool::new(false));
+    let mut overrun = false;
+    let mut stream_lost = false;
     // The sink monitor supplies the graph clock; its PCM is never copied out
     // of PipeWire. Per-app monitors, not unmixing an already-mixed sink,
     // leave out BroScribe's own playback and the excluded processes.
     monitors.insert(
         CLOCK_MONITOR,
-        Monitor::new(&core, initial_sink.as_deref(), false, true)?,
+        Monitor::new(
+            &core,
+            initial_sink.name.as_deref(),
+            false,
+            true,
+            &invalid_audio,
+        )?,
     );
+    let clock = monitors[&CLOCK_MONITOR].ring.clone();
+    let mut ended_rings = Vec::new();
     let self_pid = std::process::id();
     let mut own = OwnProcesses::new(|pid| {
         crate::process_tree::is_own_process(pid, self_pid, crate::process_tree::proc_info)
@@ -1089,145 +1146,193 @@ fn system_worker(
     let mut announced = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut graph_revision = u64::MAX;
-    while !stop.load(Ordering::Acquire) {
-        if generation.load(Ordering::Acquire) != initial_generation {
-            return Err(crate::platform_error(
-                "capturing system audio",
-                "process exclusions changed; start a fresh capture segment",
-            ));
-        }
-        if let Some(error) = error.borrow().as_ref() {
-            return Err(crate::platform_error("capturing PipeWire graph", error));
-        }
-        if *graph.default_sink.borrow() != initial_sink {
-            return Err(crate::platform_error(
-                "capturing system audio",
-                "default output route changed; start a fresh capture segment",
-            ));
-        }
-        if graph.revision.get() != graph_revision {
-            let targets = capture_targets(
-                &graph.nodes.borrow(),
-                &graph.clients.borrow(),
-                excluded,
-                |pid| own.is_own(pid),
-            )?;
-            own.end_revision();
-            let removed: Vec<_> = monitors
-                .keys()
-                .copied()
-                .filter(|id| *id != CLOCK_MONITOR && !targets.contains_key(id))
-                .collect();
-            for id in removed {
-                if let Some(monitor) = monitors.remove(&id) {
-                    reap(monitor, &mut mixer)?;
-                }
-            }
-            for (id, target) in targets {
-                if let std::collections::hash_map::Entry::Vacant(entry) = monitors.entry(id) {
-                    entry.insert(Monitor::new(&core, Some(&target), true, false)?);
-                }
-            }
-            graph_revision = graph.revision.get();
-        }
-        loop_.loop_().iterate(pw::loop_::Timeout::Finite(TICK));
-        let failed = |monitors: &HashMap<u32, Monitor>| -> Vec<u32> {
-            monitors
-                .iter()
-                .filter(|(_, m)| m.failed.load(Ordering::Acquire))
-                .map(|(id, _)| *id)
-                .collect()
-        };
-        let mut decision = reaped_monitors(&failed(&monitors), |id| {
-            graph.nodes.borrow().contains_key(&id)
-        });
-        if matches!(decision, Err(id) if id != CLOCK_MONITOR) {
-            // The target's removal may still be queued behind its monitor's
-            // failure: settle the graph once before deciding.
-            roundtrip(loop_.loop_(), &core, &error)?;
-            decision = reaped_monitors(&failed(&monitors), |id| {
-                graph.nodes.borrow().contains_key(&id)
-            });
-        }
-        match decision {
-            Ok(ended) => {
-                for id in ended {
-                    if let Some(monitor) = monitors.remove(&id) {
-                        reap(monitor, &mut mixer)?;
-                    }
-                }
-            }
-            Err(_) => {
+    // A graph or route error also ends a segment. Preserve its valid tail.
+    let capture = (|| -> Result<()> {
+        while !stop.load(Ordering::Acquire) {
+            if generation.load(Ordering::Acquire) != initial_generation {
                 return Err(crate::platform_error(
                     "capturing system audio",
-                    "PipeWire stream failed or output/format was lost",
+                    "process exclusions changed; start a fresh capture segment",
+                ));
+            }
+            if graph.revision.get() != graph_revision {
+                let targets = capture_targets(
+                    &graph.nodes.borrow(),
+                    &graph.clients.borrow(),
+                    excluded,
+                    |pid| own.is_own(pid),
+                )?;
+                own.end_revision();
+                let removed: Vec<_> = monitors
+                    .keys()
+                    .copied()
+                    .filter(|id| *id != CLOCK_MONITOR && !targets.contains_key(id))
+                    .collect();
+                for id in removed {
+                    if let Some(monitor) = monitors.remove(&id) {
+                        overrun |= reap(monitor, &mut ended_rings);
+                    }
+                }
+                if overrun || invalid_audio.load(Ordering::Acquire) {
+                    break;
+                }
+                for (id, target) in targets {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = monitors.entry(id) {
+                        entry.insert(Monitor::new(
+                            &core,
+                            Some(&target),
+                            true,
+                            false,
+                            &invalid_audio,
+                        )?);
+                    }
+                }
+                graph_revision = graph.revision.get();
+            }
+            loop_.loop_().iterate(pw::loop_::Timeout::Finite(TICK));
+            let failed = |monitors: &HashMap<u32, Monitor>| -> Vec<u32> {
+                monitors
+                    .iter()
+                    .filter(|(_, m)| m.failed.load(Ordering::Acquire))
+                    .map(|(id, _)| *id)
+                    .collect()
+            };
+            let mut decision = reaped_monitors(&failed(&monitors), |id| {
+                graph.nodes.borrow().contains_key(&id)
+            });
+            if matches!(decision, Err(id) if id != CLOCK_MONITOR) {
+                // The target's removal may still be queued behind its monitor's
+                // failure: settle the graph once before deciding.
+                roundtrip(loop_.loop_(), &core, &error)?;
+                decision = reaped_monitors(&failed(&monitors), |id| {
+                    graph.nodes.borrow().contains_key(&id)
+                });
+            }
+            // Stop can arrive inside iterate or the settling roundtrip.
+            // Check the last graph events before leaving this iteration.
+            if let Some(error) = error.borrow().as_ref() {
+                return Err(crate::platform_error("capturing PipeWire graph", error));
+            }
+            if graph.default_sink.borrow().revision != initial_sink.revision {
+                return Err(crate::platform_error(
+                    "capturing system audio",
+                    "default output route changed; start a fresh capture segment",
+                ));
+            }
+            match decision {
+                Ok(ended) => {
+                    for id in ended {
+                        if let Some(monitor) = monitors.remove(&id) {
+                            overrun |= reap(monitor, &mut ended_rings);
+                        }
+                    }
+                }
+                Err(_) => stream_lost = true,
+            }
+            overrun |= monitors.values().any(|m| m.ring.dropped() != 0);
+            if stream_lost
+                || overrun
+                || invalid_audio.load(Ordering::Acquire)
+                || generation.load(Ordering::Acquire) != initial_generation
+            {
+                break;
+            }
+            let configured = monitors
+                .values()
+                .all(|m| m.negotiated.load(Ordering::Acquire));
+            if !announced && configured {
+                ready
+                    .send(Ok(()))
+                    .map_err(|e| crate::platform_error("starting system capture", e))?;
+                announced = true;
+            }
+            if !announced && Instant::now() >= deadline {
+                return Err(crate::platform_error(
+                    "starting system capture",
+                    "PipeWire format negotiation timed out",
+                ));
+            }
+            mixer.drain_system(
+                &clock,
+                monitors
+                    .iter()
+                    .filter(|(id, _)| **id != CLOCK_MONITOR)
+                    .map(|(_, m)| m.ring.as_ref()),
+                &mut ended_rings,
+                &mut sink,
+                false,
+            )?;
+            if !ended_rings.is_empty() && Instant::now() >= deadline {
+                return Err(crate::platform_error(
+                    "capturing system audio",
+                    "PipeWire graph clock did not start",
                 ));
             }
         }
-        if monitors.values().any(|m| m.ring.dropped() != 0) {
-            return Err(crate::platform_error(
-                "capturing system audio",
-                "delivery overrun; capture stopped rather than losing audio silently",
-            ));
+        Ok(())
+    })();
+    // Stop and drop every producer even if an earlier disconnect failed.
+    // Keep ownership of their rings until all the callbacks have stopped.
+    let mut disconnected = Ok(());
+    for (id, monitor) in monitors {
+        disconnected = disconnected.and(
+            monitor
+                .stream
+                .disconnect()
+                .map_err(|e| crate::platform_error("stopping PipeWire monitor", e)),
+        );
+        if id != CLOCK_MONITOR {
+            ended_rings.push(monitor.ring);
         }
-        let configured = monitors
-            .values()
-            .all(|m| m.negotiated.load(Ordering::Acquire));
-        if !announced && configured {
-            ready
-                .send(Ok(()))
-                .map_err(|e| crate::platform_error("starting system capture", e))?;
-            announced = true;
-        }
-        if !announced && Instant::now() >= deadline {
-            return Err(crate::platform_error(
-                "starting system capture",
-                "PipeWire format negotiation timed out",
-            ));
-        }
-        deliver_mix(&monitors, &mut mixer, &mut sink, false)?;
     }
-    // Disconnect all producers before draining their last samples.
-    for monitor in monitors.values() {
-        monitor
-            .stream
-            .disconnect()
-            .map_err(|e| crate::platform_error("stopping PipeWire monitor", e))?;
+    // Never publish pending audio after the exclusion set has changed.
+    if generation.load(Ordering::Acquire) != initial_generation {
+        return capture.and(Err(crate::platform_error(
+            "capturing system audio",
+            "process exclusions changed; start a fresh capture segment",
+        )));
     }
-    deliver_mix(&monitors, &mut mixer, &mut sink, true)?;
+    overrun |= clock.dropped() != 0 || ended_rings.iter().any(|ring| ring.dropped() != 0);
+    let drained = mixer.drain_system(
+        &clock,
+        std::iter::empty(),
+        &mut ended_rings,
+        &mut sink,
+        true,
+    );
+    capture.and(drained)?;
+    if stream_lost || invalid_audio.load(Ordering::Acquire) {
+        return Err(crate::platform_error(
+            "capturing system audio",
+            "PipeWire stream failed or output/format was lost",
+        ));
+    }
+    if overrun {
+        return Err(crate::platform_error(
+            "capturing system audio",
+            "delivery overrun",
+        ));
+    }
     if !announced {
         fail(
             failure,
             "system capture stopped before its format was negotiated",
         );
     }
-    Ok(())
+    disconnected
 }
-/// Stops a per-app monitor and mixes in its last samples.
-fn reap(monitor: Monitor, mixer: &mut Mixer) -> Result<()> {
+
+/// PipeWire may have disconnected an ended target already. Its last packets
+/// join the next clock-first drain, even if a subsequent graph change fails.
+fn reap(monitor: Monitor, ended: &mut Vec<Arc<TimedRing>>) -> bool {
     let _ = monitor.stream.disconnect();
-    monitor.ring.drain(mixer, false)?;
-    monitor.ring.ensure_drained()
-}
-fn deliver_mix(
-    monitors: &HashMap<u32, Monitor>,
-    mixer: &mut Mixer,
-    sink: &mut MicSink,
-    final_drain: bool,
-) -> Result<()> {
-    // The clock monitor is never audible (see `system_worker`).
-    if let Some(clock) = monitors.get(&CLOCK_MONITOR) {
-        clock.ring.drain(mixer, true)?;
+    let ring = monitor.ring.clone();
+    drop(monitor);
+    let overrun = ring.dropped() != 0;
+    if ring.has_packets() {
+        ended.push(ring);
     }
-    for (id, monitor) in monitors {
-        if *id != CLOCK_MONITOR {
-            monitor.ring.drain(mixer, false)?;
-            if final_drain {
-                monitor.ring.ensure_drained()?;
-            }
-        }
-    }
-    mixer.deliver(sink, final_drain)
+    overrun
 }
 
 #[cfg(test)]
