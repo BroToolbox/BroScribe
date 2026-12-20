@@ -3090,6 +3090,10 @@ impl SetupAssistant {
         if self.step == Step::Calendars {
             self.deactivate_calendars(cx);
         }
+        if self.step == Step::Agents {
+            self.agents
+                .update(cx, |agents, cx| agents.reset_subview(cx));
+        }
         self.accessibility_poll = None;
         self.cancel_capture(cx);
         if self.voice_job.is_some() {

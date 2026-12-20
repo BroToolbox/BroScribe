@@ -6077,6 +6077,7 @@
   "settings.ai_tools.mcp_heading": "Acesso por MCP",
   "settings.ai_tools.mcp_last_change": "Última alteração · {date}",
   "settings.ai_tools.mcp_off_none": "MCP e skill desligados: nenhum agente lê suas reuniões.",
+  "settings.ai_tools.mcp_off_with_command": "O MCP está desligado. Os agentes ainda podem ler as reuniões pelo comando do terminal. Desligue a skill acima para remover o comando.",
   "settings.ai_tools.mcp_off_with_skill": "MCP desligado. Os agentes ainda leem suas reuniões pela skill. Para cortar esse acesso também, desligue a skill acima.",
   "settings.ai_tools.mcp_scope": "Com o acesso básico do MCP, os apps conectados podem consultar transcrições, resumos, próximos eventos do calendário e todos os perfis da biblioteca, incluindo endereços de e-mail, empresas e cargos (e mais se você ativar outras ferramentas). Cada app decide quais dados envia ao próprio serviço de IA.",
   "settings.ai_tools.mcp_subtitle": "Para apps que não usam skills. Cada app conectado vê só as ferramentas que você escolher.",
@@ -6109,6 +6110,7 @@
     "other": "Pronta em {n} agentes: {agents}. Fica atualizada sozinha."
   },
   "settings.ai_tools.skill_ready_no_agents": "Pronta na pasta compartilhada. Nenhum agente de IA encontrado neste computador ainda.",
+  "settings.ai_tools.skill_removal_incomplete": "Alguns itens continuam instalados. Desligue a skill de novo para tentar removê-los.",
   "settings.ai_tools.skill_removing": "Removendo dos agentes…",
   "settings.ai_tools.skill_subtitle": "Os agentes de IA deste computador usam a skill para buscar e ler suas reuniões. Gasta poucos tokens: o agente só carrega a skill quando precisa.",
   "settings.ai_tools.skill_use": "Usar a skill nos agentes deste computador",

@@ -6281,6 +6281,7 @@
   "settings.ai_tools.mcp_heading": "MCP access",
   "settings.ai_tools.mcp_last_change": "Last change · {date}",
   "settings.ai_tools.mcp_off_none": "MCP and the skill are off: no agent can read your meetings.",
+  "settings.ai_tools.mcp_off_with_command": "MCP is off. Agents can still read meetings through the terminal command. Turn off the skill above to remove the command.",
   "settings.ai_tools.mcp_off_with_skill": "MCP is off. Agents can still read your meetings through the skill. To cut that access too, turn the skill off above.",
   "settings.ai_tools.mcp_scope": "With basic MCP access, connected apps can read transcripts, summaries, upcoming calendar events and all profiles in your library, including email addresses, companies and roles (and more if you turn on additional tools). Each app decides what data it sends to its own AI service.",
   "settings.ai_tools.mcp_subtitle": "For apps that don't use skills. Each connected app sees only the tools you choose.",
@@ -6313,6 +6314,7 @@
     "other": "Ready in {n} agents: {agents}. It stays up to date by itself."
   },
   "settings.ai_tools.skill_ready_no_agents": "Ready in the shared folder. No AI tools found on this computer yet.",
+  "settings.ai_tools.skill_removal_incomplete": "Some items are still installed. Turn the switch off again to retry removal.",
   "settings.ai_tools.skill_removing": "Removing from the agents…",
   "settings.ai_tools.skill_subtitle": "AI tools on this computer use the skill to search and read your meetings. It costs few tokens: the AI tool loads the skill only when it needs it.",
   "settings.ai_tools.skill_use": "Use the skill in this computer's agents",

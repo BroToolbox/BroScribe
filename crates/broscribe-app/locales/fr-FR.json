@@ -6078,6 +6078,7 @@
   "settings.ai_tools.mcp_heading": "Accès MCP",
   "settings.ai_tools.mcp_last_change": "Dernière modification · {date}",
   "settings.ai_tools.mcp_off_none": "MCP et skill désactivés : aucun agent ne lit vos réunions.",
+  "settings.ai_tools.mcp_off_with_command": "MCP est désactivé. Les agents peuvent encore lire les réunions avec la commande du terminal. Désactivez la skill ci-dessus pour supprimer la commande.",
   "settings.ai_tools.mcp_off_with_skill": "MCP désactivé. Les agents lisent encore vos réunions via la skill. Pour couper cet accès aussi, désactivez la skill ci-dessus.",
   "settings.ai_tools.mcp_scope": "Avec l’accès MCP de base, les applications connectées peuvent consulter les transcriptions, les résumés, les événements à venir du calendrier et tous les profils de la bibliothèque, y compris les adresses e-mail, les entreprises et les postes (et davantage si vous activez d’autres outils). Chaque application décide quelles données envoyer à son propre service d’IA.",
   "settings.ai_tools.mcp_subtitle": "Pour les apps qui n’utilisent pas les skills. Chaque app connectée ne voit que les outils choisis.",
@@ -6110,6 +6111,7 @@
     "other": "Prête dans {n} agents : {agents}. Elle se met à jour toute seule."
   },
   "settings.ai_tools.skill_ready_no_agents": "Prête dans le dossier partagé. Aucun agent d’IA détecté sur cet ordinateur pour l’instant.",
+  "settings.ai_tools.skill_removal_incomplete": "Certains éléments sont encore installés. Désactivez à nouveau la skill pour réessayer de les supprimer.",
   "settings.ai_tools.skill_removing": "Retrait des agents…",
   "settings.ai_tools.skill_subtitle": "Les agents d’IA de cet ordinateur utilisent la skill pour chercher et lire vos réunions. Elle coûte peu de jetons : l’agent ne la charge que quand il en a besoin.",
   "settings.ai_tools.skill_use": "Utiliser la skill dans les agents de cet ordinateur",
