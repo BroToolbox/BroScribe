@@ -126,7 +126,12 @@ fn mcp_agents(env: &AgentEnv) -> Vec<Agent> {
 fn agents_json(agents: &[Agent]) -> Value {
     agents
         .iter()
-        .map(|a| json!({ "name": a.spec.id, "display_name": a.spec.name, "path": text(&a.path) }))
+        .map(|a| {
+            json!({
+                "name": a.spec.id, "display_name": a.spec.name,
+                "path": text(&a.path), "binary_found": a.binary.is_some()
+            })
+        })
         .collect()
 }
 
@@ -1196,6 +1201,16 @@ fn tools_line(summary: &Value) -> String {
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ToolsInput {
+    Set(McpToolsConfig),
+    Edit {
+        expected_enabled: Vec<String>,
+        tools: McpToolsConfig,
+    },
+}
+
 /// `mcp tools [show|set]`: the tools agents see. Reads and saves
 /// `[mcp] tools` whether or not MCP is on, so they can be chosen first.
 pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Result<()> {
@@ -1206,6 +1221,7 @@ pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Resul
             tools,
             spec_stdin,
         } => {
+            let mut expected = None;
             let spec = match (preset, tools, spec_stdin) {
                 (Some(preset), None, false) => McpToolsConfig::Preset(match preset {
                     McpToolsPresetArg::Basic => McpToolsPreset::Basic,
@@ -1213,7 +1229,16 @@ pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Resul
                     McpToolsPresetArg::All => McpToolsPreset::All,
                 }),
                 (None, Some(tools), false) => McpToolsConfig::List(tools),
-                (None, None, true) => ctx.input_json("mcp tools set")?,
+                (None, None, true) => match ctx.input_json("mcp tools set")? {
+                    ToolsInput::Set(spec) => spec,
+                    ToolsInput::Edit {
+                        expected_enabled,
+                        tools,
+                    } => {
+                        expected = Some(expected_enabled);
+                        tools
+                    }
+                },
                 _ => {
                     return Err(Error::InvalidInput(
                         "give one of --preset, --tools or --spec-stdin".into(),
@@ -1222,6 +1247,17 @@ pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Resul
             };
             let spec = catalog::validate(spec)?;
             Config::update(ctx.data_dir(), |c| {
+                // Compare under the write lock. A picker opened before a CLI
+                // restriction must never restore the old permissions.
+                if let Some(names) = expected
+                    && (!c.mcp_enabled() || catalog::selection(c).enabled.into_iter().ne(names))
+                {
+                    return Err(Error::Service {
+                        code: "mcp_tools_changed",
+                        message: "MCP access changed. Check the current tools and try again."
+                            .into(),
+                    });
+                }
                 c.mcp.tools = Some(spec);
                 Ok(())
             })?

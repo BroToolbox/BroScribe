@@ -6224,6 +6224,7 @@
   "settings.ai_tools.choose.preset_basic": "Basic",
   "settings.ai_tools.choose.preset_custom": "Custom",
   "settings.ai_tools.choose.preset_read": "Read only",
+  "settings.ai_tools.choose.changed": "MCP access changed. Check the current selection and try again.",
   "settings.ai_tools.choose.save_failed": "Couldn't save the MCP tool selection.",
   "settings.ai_tools.choose.search_placeholder": "Search tools",
   "settings.ai_tools.choose.subtitle": "Every tool that is on is described to the AI tool in every conversation. Fewer tools use fewer tokens and the AI tool picks better. Start with the basics and turn on more when you need them.",

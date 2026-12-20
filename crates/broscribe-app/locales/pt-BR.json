@@ -6020,6 +6020,7 @@
   "settings.ai_tools.choose.preset_basic": "Básicas",
   "settings.ai_tools.choose.preset_custom": "Personalizado",
   "settings.ai_tools.choose.preset_read": "Só leitura",
+  "settings.ai_tools.choose.changed": "O acesso MCP mudou. Confira a seleção atual e tente de novo.",
   "settings.ai_tools.choose.save_failed": "Não foi possível salvar a seleção de ferramentas MCP.",
   "settings.ai_tools.choose.search_placeholder": "Buscar ferramenta",
   "settings.ai_tools.choose.subtitle": "Cada ferramenta ligada é descrita ao agente em toda conversa. Menos ferramentas gastam menos tokens e o agente escolhe melhor. Comece pelas básicas e ligue mais quando precisar.",

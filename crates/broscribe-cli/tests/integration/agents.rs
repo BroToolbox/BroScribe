@@ -1197,6 +1197,26 @@ fn mcp_tools_set_accepts_spec_stdin_and_quotes_empty_tool_error() {
 }
 
 #[test]
+fn picker_cannot_restore_revoked_mcp_tools() {
+    let f = Fixture::new(&[]);
+    let set = &["mcp", "tools", "set", "--spec-stdin"];
+    f.json(&["mcp", "enable"]);
+    let current = f.json(&["mcp", "tools"]);
+    let edit = json!({"expected_enabled": current["enabled_tools"], "tools": ["get_meeting"]});
+    let (code, saved) = f.stdin_json(set, &edit.to_string());
+    assert_eq!(code, 0, "{saved}");
+    f.json(&["mcp", "tools", "set", "--tools", "search_meetings"]);
+    let stale = json!({"expected_enabled": saved["enabled_tools"], "tools": "all"});
+    let (code, err) = f.stdin_json(set, &stale.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(err["error"]["code"], "mcp_tools_changed");
+    assert_eq!(
+        f.json(&["mcp", "tools"])["enabled_tools"],
+        json!(["search_meetings"])
+    );
+}
+
+#[test]
 fn mcp_register_refuses_malformed_config_before_running_vendor_command() {
     let f = Fixture::new(&[("codex", STATEFUL)]);
     let data = f.deps.paths.data_dir();

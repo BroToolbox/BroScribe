@@ -1736,10 +1736,15 @@ impl SettingsView {
                     ) {
                         this.providers.update(cx, |view, cx| view.reload(cx));
                     }
+                    if matches!(
+                        this.window_page,
+                        Some(SettingsPage::AiTools | SettingsPage::Privacy)
+                    ) {
+                        this.agents.update(cx, |view, cx| view.reload(cx));
+                    }
                     if this.window_page == Some(SettingsPage::Privacy) {
                         this.providers.update(cx, |view, cx| view.reload(cx));
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
-                        this.agents.update(cx, |view, cx| view.reload(cx));
                         this.integrations.update(cx, |view, cx| view.reload(cx));
                         let updates = this.ensure_updates_view(cx);
                         updates.update(cx, |view, cx| view.refresh(cx));

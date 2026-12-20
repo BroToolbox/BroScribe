@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use broscribe_core::config::{McpToolsConfig, McpToolsPreset as SavedPreset};
 use broscribe_platform::{HostPlatform, shell::cli_arg_quote};
@@ -63,6 +64,7 @@ const WARN_128: &str = "more_than_128_tools";
 const ERR_ALREADY_EXISTS: &str = "already_exists";
 const ERR_NOT_FOUND: &str = "not_found";
 const ERR_AGENT_COMMAND_FAILED: &str = "agent_command_failed";
+const ERR_TOOLS_CHANGED: &str = "mcp_tools_changed";
 const ACTION_REGISTER: &str = "register";
 const ACTION_UNREGISTER: &str = "unregister";
 const TIMED_OUT_NEEDLE: &str = "timed out";
@@ -73,6 +75,8 @@ struct RegistryAgent {
     name: &'static str,
     has_mcp_add: bool,
 }
+
+static AGENT_REGISTRY: LazyLock<Vec<RegistryAgent>> = LazyLock::new(parse_agent_registry);
 
 fn parse_agent_registry() -> Vec<RegistryAgent> {
     let quoted = |line: &'static str, key: &str| -> Option<&'static str> {
@@ -131,15 +135,15 @@ fn parse_agent_registry() -> Vec<RegistryAgent> {
 }
 
 fn registry_name(id: &str) -> Option<&'static str> {
-    parse_agent_registry()
-        .into_iter()
+    AGENT_REGISTRY
+        .iter()
         .find(|entry| entry.id == id)
         .map(|entry| entry.name)
 }
 
 fn mcp_capable_agent_ids() -> Vec<&'static str> {
-    parse_agent_registry()
-        .into_iter()
+    AGENT_REGISTRY
+        .iter()
         .filter(|entry| entry.has_mcp_add)
         .map(|entry| entry.id)
         .collect()
@@ -181,6 +185,7 @@ pub(crate) enum AiToolsPrivacyState {
 pub struct DetectedAgent {
     pub name: String,
     pub display_name: String,
+    pub binary_found: bool,
     pub path: String,
 }
 
@@ -401,6 +406,9 @@ pub enum AccessFailure {
 impl AccessFailure {
     fn text_in(&self, locale: Locale, action: Key) -> String {
         let cause = match self {
+            Self::Command(error) if error.code == ERR_TOOLS_CHANGED => {
+                i18n::t_in(locale, Key::SettingsAiToolsChooseChanged).to_owned()
+            }
             Self::Command(error) => error.user_text_in(locale),
             Self::Unexpected => i18n::t_in(locale, Key::CommonUnexpectedAnswer).to_owned(),
         };
@@ -570,6 +578,7 @@ pub fn parse_status(v: &Value) -> Option<AgentsStatus> {
                     Some(DetectedAgent {
                         name: id.to_owned(),
                         display_name: display,
+                        binary_found: a["binary_found"].as_bool().unwrap_or(true),
                         path: text_or_empty(&a["path"]),
                     })
                 })
@@ -999,6 +1008,7 @@ pub struct AgentsView {
     in_setup: bool,
     status: Option<Result<AgentsStatus, AccessFailure>>,
     status_generation: u64,
+    status_loading: bool,
     running: Option<AgentsAction>,
     skill_notice: Option<SkillNotice>,
     mcp_notice: Option<McpNotice>,
@@ -1032,6 +1042,7 @@ impl AgentsView {
             in_setup: false,
             status: None,
             status_generation: 0,
+            status_loading: false,
             running: None,
             skill_notice: None,
             mcp_notice: None,
@@ -1071,6 +1082,9 @@ impl AgentsView {
         let generation = self.status_generation;
         if self.status.as_ref().is_some_and(Result::is_err) {
             self.status = None;
+        }
+        if self.is_choosing_tools() {
+            self.load_tools_picker(cx);
         }
         cx.notify();
         self.spawn_status_fetch(generation, cx);
@@ -1172,6 +1186,7 @@ impl AgentsView {
     }
 
     fn spawn_status_fetch(&mut self, generation: u64, cx: &mut Context<Self>) {
+        self.status_loading = true;
         let task = self
             .state
             .read(cx)
@@ -1182,10 +1197,15 @@ impl AgentsView {
                 if this.status_generation != generation {
                     return;
                 }
+                this.status_loading = false;
                 this.status = Some(match result {
                     Ok(v) => parse_status(&v).ok_or(AccessFailure::Unexpected),
                     Err(e) => Err(AccessFailure::Command(e)),
                 });
+                if this.is_choosing_tools() && matches!(&this.status, Some(Ok(s)) if !s.mcp.enabled)
+                {
+                    this.reset_subview(cx);
+                }
                 cx.notify();
             });
         })
@@ -1230,6 +1250,7 @@ impl AgentsView {
         }
         self.copied = None;
         self.running = Some(action.clone());
+        self.status_loading = false;
         self.status_generation += 1;
         let expected_gen = self.status_generation;
         cx.notify();
@@ -1372,6 +1393,9 @@ impl AgentsView {
 
     fn open_tools_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.subview = AiToolsSubview::ChooseTools;
+        if !self.tools_saving {
+            self.tools_save_error = None;
+        }
         self.copied = None;
         self.tools_load_error = None;
         self.clear_tools_search_on_open = true;
@@ -1506,11 +1530,13 @@ impl AgentsView {
     }
 
     fn save_tools(&mut self, spec: McpToolsConfig, cx: &mut Context<Self>) {
-        if !self.controls_enabled() || self.tools_report.is_none() {
+        let Some(report) = &self.tools_report else {
+            return;
+        };
+        if !self.controls_enabled() || self.status_loading {
             return;
         }
-        // Discard older reads. No other change or refresh starts during this save.
-        self.status_generation += 1;
+        let edit = json!({"expected_enabled": report.enabled_tools, "tools": spec});
         self.tools_load_generation += 1;
         self.tools_saving = true;
         self.tools_save_error = None;
@@ -1519,7 +1545,7 @@ impl AgentsView {
         let task = self.state.read(cx).run_cli_with_stdin(
             mcp_tools_set_args(),
             ChildKind::Command,
-            serde_json::to_vec(&spec).expect("MCP selection contains only strings"),
+            edit.to_string().into_bytes(),
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1543,12 +1569,14 @@ impl AgentsView {
                                 status.mcp.tools = None;
                             }
                             this.reload(cx);
-                            if this.is_choosing_tools() {
-                                this.load_tools_picker(cx);
-                            }
                         }
                     }
-                    Err(err) => this.tools_save_error = Some(AccessFailure::Command(err)),
+                    Err(err) => {
+                        if err.code == ERR_TOOLS_CHANGED {
+                            this.reload(cx);
+                        }
+                        this.tools_save_error = Some(AccessFailure::Command(err));
+                    }
                 }
                 cx.notify();
             });
@@ -2340,7 +2368,10 @@ impl AgentsView {
 
             for (agent_ix, agent_id) in visible_mcp_agents(status).into_iter().enumerate() {
                 let name = agent_display_name(status, agent_id).into_owned();
-                let detected = status.agents.iter().any(|a| a.name == agent_id);
+                let detected = status
+                    .agents
+                    .iter()
+                    .any(|a| a.name == agent_id && a.binary_found);
                 let reg_entry = status
                     .mcp
                     .last
@@ -2633,6 +2664,7 @@ impl AgentsView {
                                         .child(
                                             div()
                                                 .id("mcp-other-json-box")
+                                                .spoken(Role::Label, json_text.clone())
                                                 .text_role(TextRole::Mono)
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .flex_1()
@@ -2782,7 +2814,7 @@ impl AgentsView {
             ));
         }
 
-        let editable = self.controls_enabled();
+        let editable = self.controls_enabled() && !self.status_loading;
         let preset_group = ChoiceGroup::new(
             kit::choice_row(),
             TOOLS_PRESET_CONTROL,
@@ -2936,85 +2968,99 @@ impl AgentsView {
             }
             visible_groups += 1;
 
-            let group_enabled = group.tools.iter().filter(|t| t.enabled).count();
-            let group_total = group.tools.len();
-            let all_on = group_total > 0 && group_enabled == group_total;
-            let some_on = group_enabled > 0 && group_enabled < group_total;
             let expanded = searching || self.expanded_groups.contains(&group.name);
 
             let group_title = mcp_group_title_key(&group.name)
                 .map(|k| i18n::t_in(locale, k))
                 .unwrap_or(group.name.as_str());
-            let enabled_str = integer_in(locale, group_enabled);
-            let total_str = integer_in(locale, group_total);
-            let group_count = i18n::fmt_in(
-                locale,
-                Key::SettingsAiToolsChooseGroupCount,
-                &[("enabled", &enabled_str), ("total", &total_str)],
-            );
+            // Search reveals only matching rows. Never let a group action
+            // change permissions that are hidden by the filter.
+            let mut card = if searching {
+                settings_card(cx).child(settings_card_row(false, cx).child(text_line(
+                    ("mcp-group-title", group_ix),
+                    Role::Label,
+                    group_title.to_owned(),
+                )))
+            } else {
+                let group_enabled = group.tools.iter().filter(|t| t.enabled).count();
+                let group_total = group.tools.len();
+                let all_on = group_total > 0 && group_enabled == group_total;
+                let some_on = group_enabled > 0 && group_enabled < group_total;
+                let enabled_str = integer_in(locale, group_enabled);
+                let total_str = integer_in(locale, group_total);
+                let group_count = i18n::fmt_in(
+                    locale,
+                    Key::SettingsAiToolsChooseGroupCount,
+                    &[("enabled", &enabled_str), ("total", &total_str)],
+                );
 
-            let group_tokens = token_count_in(
-                locale,
-                group
-                    .tools
-                    .iter()
-                    .filter(|t| t.enabled)
-                    .map(|t| t.tokens)
-                    .sum(),
-            );
-            let group_name_for_toggle = group.name.clone();
-            let group_name_for_check = group.name.clone();
-            let disclosure_btn = kit::disclosure(
-                ("mcp-tool-group-toggle", group_ix),
-                group_title,
-                expanded,
-                cx,
-                move |this, _, cx| {
-                    this.toggle_group_expanded(group_name_for_toggle.clone(), cx);
-                },
-            );
+                let group_tokens = token_count_in(
+                    locale,
+                    group
+                        .tools
+                        .iter()
+                        .filter(|t| t.enabled)
+                        .map(|t| t.tokens)
+                        .sum(),
+                );
+                let group_name_for_toggle = group.name.clone();
+                let group_name_for_check = group.name.clone();
+                let disclosure_btn = kit::disclosure(
+                    ("mcp-tool-group-toggle", group_ix),
+                    group_title,
+                    expanded,
+                    cx,
+                    move |this, _, cx| {
+                        this.toggle_group_expanded(group_name_for_toggle.clone(), cx);
+                    },
+                );
 
-            let checkbox_a11y = i18n::fmt_in(
-                locale,
-                Key::SettingsAiToolsRowSpoken,
-                &[("name", group_title), ("status", &group_count)],
-            );
-            let group_checkbox = Checkbox::new(("mcp-tool-group", group_ix))
-                .accessibility_label(checkbox_a11y)
-                .disabled(!editable)
-                .checked(all_on)
-                .indeterminate(some_on)
-                .on_change(cx.listener(move |this, checked, _, cx| {
-                    this.toggle_tools(|tool| tool.group == group_name_for_check, *checked, cx);
-                }));
+                let checkbox_a11y = i18n::fmt_in(
+                    locale,
+                    Key::SettingsAiToolsRowSpoken,
+                    &[("name", group_title), ("status", &group_count)],
+                );
+                let group_checkbox = Checkbox::new(("mcp-tool-group", group_ix))
+                    .accessibility_label(checkbox_a11y)
+                    .disabled(!editable)
+                    .checked(all_on)
+                    .indeterminate(some_on)
+                    .on_change(cx.listener(move |this, checked, _, cx| {
+                        this.toggle_tools(|tool| tool.group == group_name_for_check, *checked, cx);
+                    }));
 
-            let mut card = settings_card(cx).child(
-                settings_card_row(false, cx).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(kit::CONTROL_GAP)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(kit::CONTROL_GAP)
-                                .child(kit::focus_target(disclosure_btn))
-                                .child(muted(("mcp-tool-group-count", group_ix), group_count, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(kit::CONTROL_GAP)
-                                .child(muted(("mcp-group-tokens", group_ix), group_tokens, cx))
-                                .child(kit::focus_target(group_checkbox)),
-                        ),
-                ),
-            );
+                settings_card(cx).child(
+                    settings_card_row(false, cx).child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(kit::CONTROL_GAP)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(kit::CONTROL_GAP)
+                                    .child(kit::focus_target(disclosure_btn))
+                                    .child(muted(
+                                        ("mcp-tool-group-count", group_ix),
+                                        group_count,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(kit::CONTROL_GAP)
+                                    .child(muted(("mcp-group-tokens", group_ix), group_tokens, cx))
+                                    .child(kit::focus_target(group_checkbox)),
+                            ),
+                    ),
+                )
+            };
 
             if expanded {
                 for (entry_ix, tool) in matching_tools {
@@ -3390,7 +3436,12 @@ pub mod tests {
         let bytes = std::fs::read(dir.join("tools.json"))
             .map_err(|e| CliError::new("io", e.to_string()))?;
         let mut out: Value = serde_json::from_slice(&bytes).unwrap();
-        let spec: McpToolsConfig = serde_json::from_slice(stdin.unwrap_or_default())
+        let edit: Value = serde_json::from_slice(stdin.unwrap_or_default())
+            .map_err(|e| CliError::answered("invalid_input", e.to_string()))?;
+        if edit["expected_enabled"] != out["enabled_tools"] {
+            return Err(CliError::answered(ERR_TOOLS_CHANGED, "selection changed"));
+        }
+        let spec: McpToolsConfig = serde_json::from_value(edit["tools"].clone())
             .map_err(|e| CliError::answered("invalid_input", e.to_string()))?;
         let mut names = Vec::new();
         let mut tokens = 0;
@@ -4170,6 +4221,16 @@ pub mod tests {
             view.read_with(visual, |v, _| v.tools_report.as_ref().unwrap().preset),
             McpToolsPreset::All
         );
+        // A CLI change while the picker was open must survive the next edit.
+        std::fs::remove_file(dir.path().join("tools.json")).unwrap();
+        seed_tools_report(dir.path());
+        click_id(visual, "mcp-tool-0");
+        assert!(has_node(visual, "mcp-tools-save-error"));
+        assert_eq!(
+            view.read_with(visual, |v, _| v.tools_report.as_ref().unwrap().preset),
+            McpToolsPreset::Basic
+        );
+
         // Select Read only via JSON stdin.
         click_id(visual, "mcp-preset-read");
         assert!(
@@ -4211,11 +4272,18 @@ pub mod tests {
         click_id(visual, "mcp-tools-back");
         assert!(has_node(visual, "mcp-tools-save-error"));
         click_id(visual, "mcp-choose-tools");
-        assert!(has_node(visual, "mcp-tools-save-error"));
-        click_id(visual, "mcp-preset-basic");
         assert!(!has_node(visual, "mcp-tools-save-error"));
 
-        // Filter search hides non-matching groups and shows empty state for unknown query.
+        // A search result never grants access to hidden tools in the same group.
+        visual.update(|w, cx| {
+            let input = view.read(cx).tools_search.clone().unwrap();
+            input.update(cx, |input, cx| input.set_value("get_transcript", w, cx));
+        });
+        visual.run_until_parked();
+        assert!(has_node(visual, "mcp-group-title-0"));
+        assert!(!has_node(visual, "mcp-tool-group-0"));
+
+        // An unknown query shows the empty state.
         visual.update(|w, cx| {
             let input = view.read(cx).tools_search.clone().unwrap();
             input.update(cx, |input, cx| input.set_value("nonexistent_tool", w, cx));
@@ -4229,32 +4297,17 @@ pub mod tests {
         click_id(visual, "mcp-choose-tools");
         assert!(!has_node(visual, "mcp-tools-empty"));
 
-        // Locales render cleanly in French and Portuguese.
-        visual.update(|_, cx| {
-            let _ = i18n::apply_locale(Locale::FrFr, cx);
-        });
-        visual.run_until_parked();
-        let fr_tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-        let fr_dump = fr_tree
-            .nodes
-            .iter()
-            .map(|n| n.name.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(fr_dump.contains("De base"), "{fr_dump}");
-
-        visual.update(|_, cx| {
-            let _ = i18n::apply_locale(Locale::PtBr, cx);
-        });
-        visual.run_until_parked();
-        let pt_tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-        let pt_dump = pt_tree
-            .nodes
-            .iter()
-            .map(|n| n.name.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(pt_dump.contains("Básicas"), "{pt_dump}");
+        for (locale, spoken) in [
+            (Locale::FrFr, "get_transcript · lit · 210 jetons"),
+            (Locale::PtBr, "get_transcript · lê · 210 tokens"),
+        ] {
+            visual.update(|_, cx| {
+                let _ = i18n::apply_locale(locale, cx);
+            });
+            visual.run_until_parked();
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(tree.nodes.iter().any(|n| n.name == spoken), "{spoken}");
+        }
     }
 
     #[gpui::test]

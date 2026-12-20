@@ -6021,6 +6021,7 @@
   "settings.ai_tools.choose.preset_basic": "De base",
   "settings.ai_tools.choose.preset_custom": "Personnalisé",
   "settings.ai_tools.choose.preset_read": "Lecture seule",
+  "settings.ai_tools.choose.changed": "L’accès MCP a changé. Vérifiez la sélection actuelle et réessayez.",
   "settings.ai_tools.choose.save_failed": "Impossible d’enregistrer la sélection d’outils MCP.",
   "settings.ai_tools.choose.search_placeholder": "Rechercher un outil",
   "settings.ai_tools.choose.subtitle": "Chaque outil activé est décrit à l’agent à chaque conversation. Moins d’outils consomment moins de jetons et l’agent choisit mieux. Commencez par les outils de base.",

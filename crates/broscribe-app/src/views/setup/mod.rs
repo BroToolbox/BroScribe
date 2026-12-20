@@ -2847,6 +2847,9 @@ impl SetupAssistant {
             // model store may have changed.
             cx.observe_window_activation(window, |this, window, cx| {
                 if this.visible && window.is_window_active() {
+                    if this.step == Step::Agents {
+                        this.agents.update(cx, |agents, cx| agents.reload(cx));
+                    }
                     if this.step != Step::Welcome {
                         this.state.update(cx, |s, cx| s.schedule_config_reload(cx));
                         let catalog = this.state.read(cx).model_catalog().clone();
