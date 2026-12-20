@@ -132,16 +132,15 @@ impl TranscribeAsr {
     }
 }
 
-fn language_for(entry: &ModelEntry, hint: Option<&str>) -> Result<Option<String>> {
+fn language_for(entry: &ModelEntry, hint: Option<&str>) -> Option<String> {
     let code = normalize_lang_tag(hint.unwrap_or_default());
     match code.as_str() {
-        "" | "auto" | "und" => Ok(None),
-        _ if entry.supports_language(&code) => Ok(Some(code)),
-        _ => Err(Error::InvalidInput(format!(
-            "{} requires a supported language. Choose Automatic or one of {}.",
-            entry.id,
-            entry.languages.join(", ")
-        ))),
+        "" | "auto" | "und" => None,
+        _ if entry.supports_language(&code) => Some(code),
+        _ => {
+            tracing::warn!("unsupported speech language hint, detecting the region automatically");
+            None
+        }
     }
 }
 
@@ -154,7 +153,7 @@ impl Asr for TranscribeAsr {
         if audio.is_empty() {
             return Ok(AsrOutput::default());
         }
-        let code = language_for(&self.entry, language)?;
+        let code = language_for(&self.entry, language);
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         match worker.decode(audio, code.as_deref()) {
             Err(_) if worker.accelerated => {
@@ -213,16 +212,12 @@ mod tests {
     fn auto_and_explicit_languages_are_resolved_per_region() {
         let registry = Registry::builtin().unwrap();
         let entry = registry.require("cohere-transcribe-2.0").unwrap();
-        for hint in [None, Some("und"), Some("auto")] {
-            assert_eq!(language_for(entry, hint).unwrap(), None);
+        for hint in [None, Some("und"), Some("auto"), Some("ru-RU")] {
+            assert_eq!(language_for(entry, hint), None);
         }
         for (hint, code) in [("pt-BR", "pt"), ("FR_ca", "fr"), ("zh-Hans", "zh")] {
-            assert_eq!(
-                language_for(entry, Some(hint)).unwrap().as_deref(),
-                Some(code)
-            );
+            assert_eq!(language_for(entry, Some(hint)).as_deref(), Some(code));
         }
-        assert!(language_for(entry, Some("ru")).is_err());
     }
 
     #[test]

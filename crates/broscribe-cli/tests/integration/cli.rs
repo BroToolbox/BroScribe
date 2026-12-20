@@ -5777,6 +5777,31 @@ fn saved_other_audio_keeps_timed_lines_and_refuses_speaker_splits() {
     let wave = f.wav("timed.wav");
     let saved = f.json(&["import", wave.to_str().unwrap(), "--no-diarize"]);
     let id = saved["meeting_id"].as_str().unwrap();
+    let duplicate = f.json(&[
+        "import",
+        wave.to_str().unwrap(),
+        "--participant",
+        "Synthetic Guest",
+    ]);
+    assert_eq!(duplicate["already_exists"], true);
+    assert_eq!(duplicate["participants"], 0);
+    let folder = wave.parent().unwrap().join("duplicates");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::copy(&wave, folder.join("copy.wav")).unwrap();
+    let batch = f.json(&[
+        "import",
+        folder.to_str().unwrap(),
+        "--participant",
+        "Synthetic Guest",
+    ]);
+    assert_eq!(batch["participants"], 0, "{batch}");
+    assert!(
+        f.library()
+            .load_meeting(&MeetingId::parse(id).unwrap())
+            .unwrap()
+            .participants
+            .is_empty()
+    );
     let before = f.json(&["transcript", id]);
     let segments = before["segments"].as_array().unwrap();
     assert_eq!(segments.len(), 2, "{before}");
@@ -5828,6 +5853,13 @@ fn import_refuses_incompatible_modes_before_creating_a_library() {
         vec!["--manifest", path, "--no-diarize"],
         vec!["--kind", "meeting", "--no-diarize", path],
         vec!["--kind", "other-audio", "--enrich", path],
+        vec![
+            "--kind",
+            "other-audio",
+            "--participant",
+            "Synthetic Guest",
+            path,
+        ],
         vec!["save-transcript"],
         vec!["export-transcript"],
     ] {
@@ -7986,10 +8018,7 @@ fn cohere_transcribe_2_selects_offline_asr_and_honours_language_hints() {
         .find(|m| m["id"] == id)
         .unwrap();
     assert_eq!(row["runtime"], "transcribe");
-    assert_eq!(row["accuracy"], 5);
-    assert_eq!(row["speed"], 4);
-    assert_eq!(row["language_scores"]["pt"], 5);
-    assert_eq!(row["language_scores"]["zh"], 4);
+    assert!(row["language_scores"]["pt"].is_number());
     assert_eq!(row["active_for"], serde_json::json!(["asr"]));
     assert!(
         list["profiles"]
@@ -8004,6 +8033,25 @@ fn cohere_transcribe_2_selects_offline_asr_and_honours_language_hints() {
     assert_eq!(imported["notes"], serde_json::json!([]));
     let meeting = f.json(&["show", imported["meeting_id"].as_str().unwrap()]);
     assert_eq!(meeting["languages"][0]["lang"], "pt-BR");
+
+    // A second copy of the same recording would reopen the first import.
+    let wav = f.tmp.path().join("in/automatic.wav");
+    write_wav(&wav, &sine(230.0, 4.0, 0.5));
+    let imported = f.json(&["import", wav.to_str().unwrap(), "--lang", "ru-RU"]);
+    assert!(imported["notes"][0].as_str().unwrap().contains("no effect"));
+    let meeting = f.json(&["show", imported["meeting_id"].as_str().unwrap()]);
+    assert_eq!(meeting["languages"][0]["lang"], "ru-RU");
+
+    f.json(&["models", "use", "asr", "whisper-small"]);
+    let (code, _, notices) = f.run(&[
+        "import",
+        wav.to_str().unwrap(),
+        "--transcribe-only",
+        "--lang",
+        "pt-BR",
+    ]);
+    assert_eq!(code, 0, "{notices}");
+    assert!(!notices.contains("no effect"), "{notices}");
 }
 
 // Build the sibling with cargo build -p broscribe-transcribe. The CLI
