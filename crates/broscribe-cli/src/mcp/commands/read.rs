@@ -398,7 +398,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List cached upcoming calendar events and recording policies.",
+        description = "Cached upcoming events and recording policies.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_upcoming_calendar_events(
@@ -410,6 +410,7 @@ impl Server {
             &ctx,
             Command::Calendar {
                 action: CalendarCmd::Upcoming {
+                    include_today: args.include_today.unwrap_or_default(),
                     limit: args
                         .limit
                         .unwrap_or(broscribe_integrations::upcoming::UPCOMING_DEFAULT),

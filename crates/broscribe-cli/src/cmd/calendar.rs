@@ -18,7 +18,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         }
     );
     let call = match action {
-        CalendarCmd::Upcoming { limit } => Call::CalendarUpcoming {
+        CalendarCmd::Upcoming {
+            limit,
+            include_today,
+        } => Call::CalendarUpcoming {
+            include_active: false,
+            include_today,
             limit,
             library: Some(broscribe_platform::stable_path(
                 &ctx.library_path(&ctx.config()?).0,
@@ -84,6 +89,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
                 event.title.as_deref().unwrap_or("Untitled event"),
                 event.policy_label,
             )?;
+            if event.details_omitted {
+                writeln!(
+                    out,
+                    "  Some details were omitted. Request fewer events for full details."
+                )?;
+            }
+            if event.conflicting_start {
+                writeln!(out, "  Calendar copies have different start times.")?;
+            }
             if let Some(app) = event.app {
                 writeln!(out, "  {app}")?;
             }

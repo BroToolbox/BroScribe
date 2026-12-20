@@ -1160,7 +1160,9 @@ pub(super) struct ExportFileInput {
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct UpcomingCalendarArgs {
-    /// Max events, 1–100 (default 10).
+    /// Include earlier events today.
+    pub(super) include_today: Option<bool>,
+    /// 1–100, default 10.
     pub(super) limit: Option<usize>,
 }
 

@@ -25,6 +25,8 @@ pub(crate) fn upcoming(
     shared: &Shared,
     limit: usize,
     library: Option<&Path>,
+    include_today: bool,
+    include_active: bool,
 ) -> Result<Value, IpcError> {
     if !(1..=UPCOMING_MAX).contains(&limit) {
         return Err(IpcError::from(broscribe_core::Error::InvalidInput(
@@ -41,7 +43,22 @@ pub(crate) fn upcoming(
     }
     let (CalendarRead { cache, incomplete }, sources) = cached_calendars(shared, true)?;
     let now = Utc::now();
-    let rows = cache.upcoming(now, limit);
+    let rows = if include_active {
+        cache.active_and_upcoming(now, limit)
+    } else {
+        cache.agenda(now, limit, include_today)
+    };
+    // Inspect even copies outside the returned page. A sync after recording can
+    // bring in a rescheduled copy sharing the same stable occurrence ID.
+    let mut starts = BTreeMap::new();
+    for event in &cache.events {
+        if let Some(id) = event.recording_policy_id() {
+            let start = starts.entry(id).or_insert(Some(event.start));
+            if *start != Some(event.start) {
+                *start = None;
+            }
+        }
+    }
     let people = if rows.is_empty() {
         Vec::new()
     } else {
@@ -96,6 +113,10 @@ pub(crate) fn upcoming(
                 effective_policy = detected.then(|| from_detection(detection.policy));
             }
             UpcomingEvent {
+                conflicting_start: event_id
+                    .as_ref()
+                    .is_some_and(|id| starts.get(id) == Some(&None)),
+                details_omitted: false,
                 event_id,
                 title: event.title.clone(),
                 start: event.start,
@@ -122,12 +143,48 @@ pub(crate) fn upcoming(
         })
         .collect();
 
-    serde_json::to_value(UpcomingCalendar {
+    agenda_value(UpcomingCalendar {
         read_at: now,
         sources,
         events,
     })
-    .map_err(|_| IpcError::new("internal", "could not encode upcoming calendar events"))
+}
+
+/// Leave room for the IPC envelope. Keep every time, policy and occurrence.
+/// If necessary, drop optional details for earlier and distant starts first.
+fn agenda_value(mut agenda: UpcomingCalendar) -> Result<Value, IpcError> {
+    const BUDGET: usize = broscribe_ipc::MAX_LINE_BYTES - 8192;
+    let encode_error = |_| IpcError::new("internal", "could not encode upcoming calendar events");
+    let mut events = std::mem::take(&mut agenda.events);
+    let mut bytes = serde_json::to_vec(&agenda).map_err(encode_error)?.len() + events.len();
+    let mut sizes = Vec::with_capacity(events.len());
+    for event in &events {
+        let size = serde_json::to_vec(event).map_err(encode_error)?.len();
+        sizes.push(size);
+        bytes += size;
+    }
+    let next = events.partition_point(|e| e.start < agenda.read_at);
+    for ix in (0..next).chain((next..events.len()).rev()) {
+        if bytes <= BUDGET {
+            break;
+        }
+        let event = &mut events[ix];
+        if event.attendees.is_empty() && event.join_links.is_empty() {
+            continue;
+        }
+        event.attendees.clear();
+        event.join_links.clear();
+        event.details_omitted = true;
+        bytes = bytes - sizes[ix] + serde_json::to_vec(event).map_err(encode_error)?.len();
+    }
+    if bytes > BUDGET {
+        return Err(IpcError::new(
+            "calendar_too_large",
+            "Calendar entries are too large. Request fewer events.",
+        ));
+    }
+    agenda.events = events;
+    serde_json::to_value(agenda).map_err(encode_error)
 }
 
 fn pending_for<'a>(
@@ -431,6 +488,50 @@ mod prop_tests {
     };
     use chrono::TimeDelta;
     use proptest::prelude::*;
+
+    #[test]
+    fn large_agenda_fits_wire_budget_and_keeps_next_guest_list_and_all_occurrences() {
+        let now = Utc::now();
+        let attendees = (0..150)
+            .map(|i| {
+                json!({
+                    "name":format!("Synthetic participant {i:03}"),
+                    "email":format!("participant-{i:03}@example.invalid"),
+                    "is_self":false,"person_id":null
+                })
+            })
+            .collect::<Vec<_>>();
+        let events = (0..100)
+            .map(|i| {
+                let start = now + TimeDelta::minutes(i - 20);
+                serde_json::from_value::<UpcomingEvent>(json!({
+                    "event_id":i.to_string(),"start":start,"end":start+TimeDelta::minutes(10),
+                    "join_links":[],"meeting_app_detected":false,"attendees":attendees,
+                    "policy_overridden":false,"policy_applies":false,"policy_label":"Ask"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let agenda = UpcomingCalendar {
+            read_at: now,
+            sources: vec![],
+            events,
+        };
+        assert!(serde_json::to_vec(&agenda).unwrap().len() > broscribe_ipc::MAX_LINE_BYTES);
+        let wire = agenda_value(agenda).unwrap();
+        assert!(serde_json::to_vec(&wire).unwrap().len() < broscribe_ipc::MAX_LINE_BYTES - 4096);
+        let saved: UpcomingCalendar = serde_json::from_value(wire).unwrap();
+        assert_eq!(saved.events.len(), 100);
+        assert!(saved.events[0].details_omitted);
+        assert_eq!(saved.events[20].attendees.len(), 150);
+        assert!(
+            saved
+                .events
+                .iter()
+                .enumerate()
+                .all(|(i, e)| e.event_id.as_ref() == Some(&i.to_string()))
+        );
+    }
 
     fn prop_config(long_cases: u32) -> ProptestConfig {
         let cases = std::env::var("PROPTEST_CASES")

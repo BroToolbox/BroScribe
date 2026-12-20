@@ -3708,6 +3708,9 @@ pub(crate) enum ParticipantArg {
 pub(crate) enum CalendarCmd {
     /// List the next events from BroScribe Agent’s local cache.
     Upcoming {
+        /// Include earlier events from today's local calendar date.
+        #[arg(long)]
+        include_today: bool,
         #[arg(long, default_value_t = broscribe_integrations::upcoming::UPCOMING_DEFAULT)]
         limit: usize,
     },

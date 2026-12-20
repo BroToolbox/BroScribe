@@ -979,6 +979,8 @@ impl TodayView {
         let root = self.state.read(cx).library().root().to_owned();
         let read = daemon.request(
             Call::CalendarUpcoming {
+                include_active: false,
+                include_today: true,
                 limit: CALENDAR_LIMIT,
                 library: Some(root),
             },

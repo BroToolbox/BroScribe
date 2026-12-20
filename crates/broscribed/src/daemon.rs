@@ -1868,8 +1868,22 @@ impl Daemon {
             }
             Call::DetectStatus => crate::detection::status(&s),
             Call::DetectReload => self.reload_detection().await,
-            Call::CalendarUpcoming { limit, library } => {
-                blocking(move || crate::calendar::upcoming(&s, limit, library.as_deref())).await
+            Call::CalendarUpcoming {
+                limit,
+                include_active,
+                library,
+                include_today,
+            } => {
+                blocking(move || {
+                    crate::calendar::upcoming(
+                        &s,
+                        limit,
+                        library.as_deref(),
+                        include_today,
+                        include_active,
+                    )
+                })
+                .await
             }
             Call::CalendarPolicy { event_id, policy } => {
                 blocking(move || crate::calendar::set_policy(&s, &event_id, Some(policy), false))

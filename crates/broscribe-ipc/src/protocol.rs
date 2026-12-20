@@ -227,7 +227,7 @@ pub struct RecordStartParams {
     pub setup: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// `title` is an observed window title, not one the user typed; a matching
+    /// `title` is a window or calendar suggestion. A matching
     /// calendar event may replace it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub title_detected: bool,
@@ -480,6 +480,11 @@ pub enum Call {
     #[serde(rename = "calendar.upcoming")]
     CalendarUpcoming {
         limit: usize,
+        /// Live also needs the occurrence that started before the panel opened.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_active: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_today: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         library: Option<std::path::PathBuf>,
     },
