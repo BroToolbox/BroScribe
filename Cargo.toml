@@ -2,10 +2,10 @@
 members = ["crates/*"]
 exclude = [
     "spikes/*",
-    "third_party/gpui-pre-0.3.12",
-    "third_party/gpui-pre-linux-0.3.12",
-    "third_party/gpui-pre-macos-0.3.12",
-    "third_party/gpui-pre-windows-0.3.12",
+    "third_party/gpui-0.3.0",
+    "third_party/gpui_platform_linux-0.3.0",
+    "third_party/gpui_platform_macos-0.3.0",
+    "third_party/gpui_platform_windows-0.3.0",
 ]
 resolver = "3"
 
@@ -80,7 +80,7 @@ tracing = "0.1.44"
 # The subscriber writes to stderr only: stdout is reserved for command output and MCP.
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # The whole UI line through one crate (design §13): gpui-kit re-exports GPUI
-# (gpui-pre =0.3.12) at its root, gpui-component as `gpui::component`,
+# (gpui =0.3.0) at its root, gpui-component as `gpui::component`,
 # gpui-base as `gpui::base`, gpui-kit-assets as `gpui::assets` and the
 # platform crate as `gpui::platform`. Keeping the dependency key `gpui` keeps
 # `#[gpui::test]`, `actions!` and every `gpui::` path working. The kit always
@@ -90,10 +90,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # scripts/verify-macos-artifact.py rightly refuses) and the Linux `x11` and
 # `wayland` backends (without them the Linux app opens no window and has no
 # AT-SPI tree). Its optional `gpui-fast` backend stays off.
-gpui = { package = "gpui-kit", version = "=0.10.0" }
+gpui = { package = "gpui-kit", version = "=1.0.0" }
 # The SVG renderer GPUI itself locks (same version, no new crate); used only by
 # the app's render_brand example to regenerate brand files.
-resvg = { version = "=0.46.0", default-features = false, features = ["text"] }
+resvg = { version = "=0.49.0", default-features = false, features = ["text"] }
 # The borrowed native window handle GPUI's windows expose; the version GPUI
 # itself locks, so the recording overlay adds no new crate.
 raw-window-handle = "=0.6.2"
@@ -126,11 +126,11 @@ sonora-simd = "=0.3.0"
 # The pinned Apache-2.0 base enables selector geometry in release test-support
 # builds. Normal shipping graphs do not enable that dev-only feature.
 [patch.crates-io]
-gpui-pre = { path = "third_party/gpui-pre-0.3.12" }
+gpui = { path = "third_party/gpui-0.3.0" }
 # Keep the platform crates on the same AccessKit API as the GPUI base.
-gpui-pre-linux = { path = "third_party/gpui-pre-linux-0.3.12" }
-gpui-pre-macos = { path = "third_party/gpui-pre-macos-0.3.12" }
-gpui-pre-windows = { path = "third_party/gpui-pre-windows-0.3.12" }
+gpui_platform_linux = { path = "third_party/gpui_platform_linux-0.3.0" }
+gpui_platform_macos = { path = "third_party/gpui_platform_macos-0.3.0" }
+gpui_platform_windows = { path = "third_party/gpui_platform_windows-0.3.0" }
 
 # Strip debug info from third-party dependencies in dev/test builds while
 # keeping workspace crates' debug/line-table info intact. Substantially cuts
@@ -143,21 +143,21 @@ debug = 0
 # audio decoding, AST scans, and archive compression). Workspace crates remain
 # at opt-level = 0 for fast incremental builds and debugging, while cold
 # third-party crates stay at opt-level = 0 for fast clean CI builds.
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 2
-[profile.dev.package.gpui-pre-macos]
+[profile.dev.package.gpui_platform_macos]
 opt-level = 2
-[profile.dev.package.gpui-pre-linux]
+[profile.dev.package.gpui_platform_linux]
 opt-level = 2
-[profile.dev.package.gpui-pre-windows]
+[profile.dev.package.gpui_platform_windows]
 opt-level = 2
-[profile.dev.package.gpui-pre-collections]
+[profile.dev.package.gpui_util]
 opt-level = 2
-[profile.dev.package.gpui-pre-scheduler]
+[profile.dev.package.gpui_scheduler]
 opt-level = 2
-[profile.dev.package.gpui-pre-shared-string]
+[profile.dev.package.gpui_shared_string]
 opt-level = 2
-[profile.dev.package.gpui-pre-sum-tree]
+[profile.dev.package.gpui_sum_tree]
 opt-level = 2
 [profile.dev.package.gpui-base]
 opt-level = 2
@@ -166,8 +166,6 @@ opt-level = 2
 [profile.dev.package.gpui-kit]
 opt-level = 2
 [profile.dev.package.taffy]
-opt-level = 2
-[profile.dev.package.lyon_tessellation]
 opt-level = 2
 [profile.dev.package.lyon_path]
 opt-level = 2

@@ -7566,7 +7566,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, settings) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         let other = cx.update(|cx| {
-            cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            cx.open_window_sync(gpui::WindowOptions::default(), |_, cx| {
                 cx.new(|_| OtherWindow)
             })
             .unwrap()

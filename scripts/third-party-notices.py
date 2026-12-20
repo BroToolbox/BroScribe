@@ -708,10 +708,14 @@ def generate(metadata: dict, triple: str, out_dir: Path, policy: Policy, native_
     errors = [f"{r.name} {r.version}: {r.detail}" for r in results if r.status == "error"]
     present = {(r.name, r.version) for r in results}
     present_names = {r.name for r in results}
-    for name, version in sorted(policy.texts):
-        if name in present_names and (name, version) not in present:
+    for (name, version), entries in sorted(policy.texts.items()):
+        # A target-specific dependency can coexist with a different version
+        # used everywhere. Always verify its text if the exact crate ships.
+        if name not in present_names or (name, version) in present:
+            continue
+        if any("required_on" not in entry or triple in entry["required_on"] for entry in entries):
             errors.append(
-                f"{name} {version}: stale reviewed [[text]] entry (crate is present at another version only)")
+                f"{name} {version}: stale reviewed [[text]] entry (version absent on {triple})")
     errors += [f"native {n['library']}: {n['detail']}" for n in natives if n["status"] == "error"]
     assets = embedded_assets(asset_manifest, policy) if asset_manifest else []
     errors += [f"embedded {a['file']}: {a['detail']}" for a in assets if a["status"] == "error"]

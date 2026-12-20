@@ -133,7 +133,7 @@ exec setpriv --reuid=broscribe --regid=broscribe --init-groups \
 cd /src
 cargo --version
 cargo tree --locked -e features --workspace > /target/linux-features.txt
-# gpui-pre-wgpu enables wgpu's "metal" feature on Linux too; it reaches only
+# gpui_renderer_wgpu enables wgpu's "metal" feature on Linux too; it reaches only
 # wgpu and wgpu-core, whose Metal dependencies (wgpu-core-deps-apple) are
 # Apple-only, so it builds nothing here. Any other metal feature or crate fails,
 # including wgpu-hal's, which would compile MSL output on Linux.

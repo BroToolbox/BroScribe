@@ -4,11 +4,11 @@
 Subcommands:
   normalize-vendor-mtimes [root] [--target-dir <dir>]
       Sets a fixed past UTC mtime (2020-01-01T00:00:00Z) on every file inside
-      `third_party/gpui-pre*`. Only runs when:
+      `third_party/gpui*`. Only runs when:
         - no cache was restored (`CACHE_MATCHED_KEY == ""`) AND `--target-dir`
           (when given) is absent or empty, OR
         - `CACHE_MATCHED_KEY` matched the cache key prefix through the vendored
-          `third_party/gpui-pre*/**` hash.
+          `third_party/gpui*/**` hash.
 
   stage-registry <cargo-home> <stage-dir>
       Moves `<cargo-home>/registry/{index,cache}` (omitting unpacked `src/`)
@@ -57,11 +57,11 @@ def should_normalize_vendor_mtimes(
     matched_key: str,
     target_dir: Path | None = None,
 ) -> bool:
-    """Return True iff normalizing `third_party/gpui-pre*` mtimes is sound.
+    """Return True iff normalizing `third_party/gpui*` mtimes is sound.
 
     Cache keys end with `-<base-hash>-<cargo-hash>`, where `<base-hash>` covers
     `rust-toolchain.toml`, `third_party/sherpa-onnx/SHA256SUMS`, and
-    `third_party/gpui-pre*/**` (plus `scripts/docker-linux-test.sh` on Linux),
+    `third_party/gpui*/**` (plus `scripts/docker-linux-test.sh` on Linux),
     and hashes are hexadecimal strings containing no hyphens.
     """
     if not matched_key:
@@ -83,7 +83,7 @@ def normalize_vendor_mtimes(root: Path, mtime: int = FIXED_VENDOR_MTIME) -> int:
     if not third_party.is_dir():
         return 0
     touched = 0
-    for vendor_dir in sorted(third_party.glob("gpui-pre*")):
+    for vendor_dir in sorted(third_party.glob("gpui*")):
         if not vendor_dir.is_dir():
             continue
         for current_root, _, filenames in os.walk(vendor_dir):
@@ -425,10 +425,10 @@ def main(argv: list[str] | None = None) -> int:
         primary_key = os.environ.get("CACHE_PRIMARY_KEY", "")
         matched_key = os.environ.get("CACHE_MATCHED_KEY", "")
         if not should_normalize_vendor_mtimes(primary_key, matched_key, target_dir=target_dir):
-            print("skipping vendor mtime normalization: restored cache did not match vendored gpui-pre hash")
+            print("skipping vendor mtime normalization: restored cache did not match vendored GPUI hash")
             return 0
         count = normalize_vendor_mtimes(root)
-        print(f"normalized mtimes for {count} vendored gpui-pre files")
+        print(f"normalized mtimes for {count} vendored GPUI files")
         return 0
     if cmd == "stage-registry":
         if len(args) != 3:

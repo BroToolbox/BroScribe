@@ -3,11 +3,10 @@
 use super::templates::{ParsedResult, result_document};
 use super::*;
 use crate::ui::format::{due_labels_in, integer_in};
-use crate::ui::kit::{Checkbox, DateField};
+use crate::ui::kit::{Checkbox, DateField, DateSelection};
 use crate::ui::rich_text::OpenLink;
 use gpui::FocusHandle;
 use gpui::base::TestTextExt as _;
-use gpui::component::calendar::Date;
 use gpui::component::popover::Popover;
 use gpui::component::table::{Table, TableCell, TableHead, TableHeader, TableRow};
 use gpui::component::{Disableable as _, IconName, Selectable as _};
@@ -746,7 +745,7 @@ impl MeetingView {
                     window,
                     cx,
                 );
-                field.set_date(Date::Single(due), window, cx);
+                field.set_date(DateSelection::Single(due), window, cx);
                 field
             });
             (ActionEditorKind::Due(field), None)

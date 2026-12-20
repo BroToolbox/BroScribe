@@ -281,8 +281,9 @@ impl ActionsView {
                 _ => {}
             }),
             cx.subscribe(&dates, |this, dates, _: &DateFieldEvent, cx| {
-                let date = dates.read(cx).date(cx);
-                let next = date.start().zip(date.end());
+                let kit::DateSelection::Range(next) = dates.read(cx).date(cx) else {
+                    return;
+                };
                 if next != this.filters.dates {
                     this.filters.dates = next;
                     this.filter_changed(false, cx);
@@ -437,11 +438,7 @@ impl ActionsView {
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filters = Filters::default();
         self.dates.update(cx, |date, cx| {
-            date.set_date(
-                gpui::component::calendar::Date::Range(None, None),
-                window,
-                cx,
-            )
+            date.set_date(kit::DateSelection::Range(None), window, cx)
         });
         self.words.update(cx, |input, cx| {
             input.set_value("", window, cx);

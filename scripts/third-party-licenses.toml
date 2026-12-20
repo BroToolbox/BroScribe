@@ -218,6 +218,9 @@ evidence = "https://github.com/rust-bakery/cookie-factory/blob/d36b805dbd7dd65f2
 [[text]]
 name = "harfrust"
 version = "0.5.2"
+# cosmic-text adds this version on Linux. usvg uses a newer release with
+# its own LICENSE on every desktop platform.
+required_on = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 license = "MIT"
 file = "licenses/harfrust-0.5.2-LICENSE.txt"
 sha256 = "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2"
@@ -281,11 +284,11 @@ evidence = "sonora-agc2 embeds Chromium/WebRTC's RNNoise RNN VAD weights (ported
 
 [[text]]
 name = "taffy"
-version = "0.15.1"
+version = "0.16.1"
 license = "MIT"
-file = "licenses/taffy-0.15.1-LICENSE.txt"
+file = "licenses/taffy-0.16.1-LICENSE.txt"
 sha256 = "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a"
-evidence = "https://github.com/DioxusLabs/taffy/blob/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE (repository root at the commit in .cargo_vcs_info.json)."
+evidence = "https://github.com/DioxusLabs/taffy/blob/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE (repository root at the commit in .cargo_vcs_info.json)."
 
 [[text]]
 name = "valuable"
@@ -366,3 +369,19 @@ license = "MIT"
 file = "licenses/xim-rs-LICENSE.txt"
 sha256 = "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e"
 evidence = "https://github.com/Riey/xim-rs/blob/7300de35a111de2df1a694bf70454532a8419685/LICENSE (repository root at the commit in .cargo_vcs_info.json; the xim-parser folder has none). MIT, Copyright (c) 2020 Riey; byte-identical to the LICENSE zed-xim 0.4.0-zed ships. Linux-only, through GPUI's X11 input method."
+
+[[text]]
+name = "zed-xim-ctext"
+version = "0.3.0"
+license = "MIT"
+file = "licenses/xim-rs-LICENSE.txt"
+sha256 = "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e"
+evidence = "The zed-xim 0.3.0 crate ships the root LICENSE at commit 79288e8e39c58620da46eb2be632b304e81b05bb. Its .cargo_vcs_info.json matches zed-xim-ctext 0.3.0, whose subdirectory omits the licence."
+
+[[text]]
+name = "zed-xim-parser"
+version = "0.3.0"
+license = "MIT"
+file = "licenses/xim-rs-LICENSE.txt"
+sha256 = "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e"
+evidence = "The zed-xim 0.3.0 crate ships the root LICENSE at commit 79288e8e39c58620da46eb2be632b304e81b05bb. Its .cargo_vcs_info.json matches zed-xim-parser 0.3.0, whose subdirectory omits the licence."

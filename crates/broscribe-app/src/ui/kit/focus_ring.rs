@@ -132,14 +132,6 @@ pub(crate) fn ring_quads(
     ]
 }
 
-impl IntoElement for FocusRing {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for FocusRing {
     type RequestLayoutState = ();
     type PrepaintState = ();

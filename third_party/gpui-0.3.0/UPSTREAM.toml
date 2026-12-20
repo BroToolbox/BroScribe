@@ -1,0 +1,65 @@
+[upstream]
+name = "gpui"
+version = "0.3.0"
+license = "Apache-2.0"
+archive = "https://static.crates.io/crates/gpui/gpui-0.3.0.crate"
+sha256 = "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c"
+published_at = "2026-12-09T17:39:16Z"
+omitted_files = ["Cargo.lock", ".cargo_vcs_info.json"]
+
+[patch]
+purpose = "Record real painted selector geometry in optimized test-support builds without enabling debug assertions."
+activation = "cfg(any(test, feature = 'test-support'))"
+files = ["src/elements/div.rs", "src/app/test_context.rs"]
+shipping_requirement = "test-support must remain absent from the normal shipping dependency graph."
+# Never patch ~/.cargo/registry: all callers resolve this audited local base.
+
+[patch.aria_live]
+purpose = "Expose StatefulInteractiveElement::aria_live(accesskit::Live) and write node.set_live(live) so Status and Alert elements expose live regions to AccessKit (U05 / ACC-01)."
+activation = "always"
+files = ["src/elements/div.rs"]
+
+[patch.aria_expanded]
+purpose = "Expose aria_expanded through InteractiveElement so GPUI Component buttons retain expanded and collapsed accessibility states when they replace bespoke disclosure buttons (U15 / SYS-02)."
+activation = "always"
+files = ["src/elements/div.rs"]
+
+[patch.can_select_mixed_files_and_dirs]
+purpose = "Allow TestAppContext to toggle TestPlatform::can_select_mixed_files_and_dirs so tests can exercise both mixed (macOS) and split (Windows/Linux) file pickers (U04 / LIB-01). The field and the toggle exist only under test-support; a bench-support-only TestPlatform still answers true, as upstream does."
+activation = "cfg(any(test, feature = 'test-support'))"
+files = ["src/platform/test/platform.rs", "src/app/test_context.rs"]
+
+[patch.test_window_decorations]
+purpose = "Let tests set the window system's answer for test windows (TestAppContext::set_window_system: decorations and supported window controls; simulate_window_maximized) and read the window manager requests a window made (TestAppContext::window_requests, TestWindowRequests: start_window_move, zoom, minimize, show_window_menu), which the test window records instead of panicking with unimplemented!(). Proves the title bar BroScribe draws under client-side decorations (U11 / SHL-03)."
+activation = "cfg(any(test, feature = 'test-support')) for the public API; the test platform itself is compiled only with test or test-support/bench-support"
+files = ["src/platform.rs", "src/platform/test.rs", "src/platform/test/platform.rs", "src/platform/test/window.rs", "src/app/test_context.rs"]
+shipping_requirement = "Test platform only: no change to any real platform window; test-support must remain absent from the normal shipping dependency graph."
+
+[patch.a11y_tree_for_tests]
+purpose = "Let a test build a window's real accessibility tree: Window::activate_a11y_for_tests marks assistive technology as connected (test windows never connect one), so Window::debug_a11y_tree_json returns the tree GPUI's node writer built for the next frame, with each node's parent, role and name (U08 / MTG-53, INS-01)."
+activation = "cfg(any(test, feature = 'test-support'))"
+files = ["src/window.rs", "src/window/a11y.rs"]
+
+[patch.a11y_ancestor_metadata]
+purpose = "Let a confirmation heading name and describe the existing AlertDialog host without adding a duplicate role or changing the pinned gpui-component (U18 / SYS-23)."
+activation = "always"
+files = ["src/window/a11y.rs"]
+
+[patch.native_menu_disabled_state]
+purpose = "Preserve explicit disabled flags during native menu auto-validation while keeping each item's action and accelerator (U27)."
+activation = "always"
+files = ["src/app.rs", "src/platform/app_menu.rs"]
+
+[patch.sync_window_creation]
+purpose = "Expose App::open_window_sync with the quit guard for callers that register a window handle or handle its creation failure within the same GPUI update."
+activation = "always"
+files = ["src/app.rs"]
+
+[patch.accesskit]
+purpose = "Upgrade to AccessKit 0.25 and its matching desktop adapters to pick up the upstream AT-SPI disabled-state fix (#788). The Linux, macOS and Windows GPUI 0.3.0 manifests select the corresponding adapter releases."
+files = ["Cargo.toml", "src/window.rs", "src/window/a11y.rs"]
+api_change = "Use TreeInfo in the initial and per-frame accessibility tree updates; Tree is a deprecated alias."
+
+[notes.macos_menu_actions]
+backend = "../gpui_platform_macos-0.3.0/src/platform.rs"
+limitation = "MacPlatform::set_menus and set_dock_menu share a process-lifetime action table. create_menu_item appends a cloned action without reclaiming the previous menu's entries. BroScribe skips equivalent catalogs, so replacements grow the table only when the installed menu or a command's captured target changes."

@@ -2914,7 +2914,7 @@ fn open_panel(
     );
     let overlay = overlay.clone();
     let mut created = None;
-    let opened = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window_sync(options, |window, cx| {
         crate::ui::theme::follow_appearance(window, cx);
         let view = cx.new(|cx| {
             // Its frame on each display, written once it stops moving.
@@ -5297,22 +5297,19 @@ mod tests {
             visual.update(|window, cx| {
                 let viewport = viewport.scale(window.scale_factor());
                 let thumb_color: gpui::Background = cx.theme().tokens.scrollbar_thumb.into();
-                let thumb = window
-                    .painted_quads()
+                let (thumb, visible) = crate::ui::kit::painted_boxes(window, thumb_color)
                     .into_iter()
-                    .find(|quad| {
-                        quad.background == thumb_color
-                            && quad.bounds.right()
-                                >= viewport.right() - Pixels::from(12.).scale(window.scale_factor())
-                            && quad.bounds.size.height > quad.bounds.size.width
+                    .find(|(bounds, _)| {
+                        bounds.right() >= viewport.right() - Pixels::from(12.).scale(window.scale_factor())
+                            && bounds.size.height > bounds.size.width
                     })
                     .expect("recording scrollbar thumb");
-                let lower_edge_gap = viewport.bottom() - thumb.bounds.bottom();
+                let lower_edge_gap = viewport.bottom() - thumb.bottom();
                 let tolerance = Pixels::from(4.).scale(window.scale_factor());
                 assert!(
                     lower_edge_gap.0.abs() <= tolerance.0
-                        && thumb.content_mask.bounds.bottom() >= thumb.bounds.bottom(),
-                    "{reading_size:?}: thumb {thumb:?} must reach the bottom of {viewport:?}"
+                        && visible.bottom() >= thumb.bottom(),
+                    "{reading_size:?}: thumb {thumb:?} clipped to {visible:?} must reach the bottom of {viewport:?}"
                 );
             });
         }

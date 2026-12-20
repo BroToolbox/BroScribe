@@ -27,6 +27,8 @@ chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
 gpui.workspace = true
+# CalendarState and TimeFieldState expose Jiff civil values (already in gpui-base).
+jiff = "1.1.1"
 # The X11 window icon: GPUI takes it as an `image::RgbaImage` (already
 # locked through GPUI, which enables its PNG decoder).
 image = { version = "=0.25.10", default-features = false, features = ["png"] }

@@ -1530,14 +1530,9 @@ fn people_rows_keep_one_height_and_use_a_cached_photo_or_neutral_initials(cx: &m
             assert_eq!(first, second, "An elongated name must not wrap");
             let size = (window.rem_size() * 1.75).scale(window.scale_factor());
             let fill: gpui::Background = cx.theme().muted.into();
-            window
-                .painted_quads()
+            crate::ui::kit::painted_boxes(window, fill)
                 .iter()
-                .filter(|quad| {
-                    quad.background == fill
-                        && quad.bounds.size.width == size
-                        && quad.bounds.size.height == size
-                })
+                .filter(|(bounds, _)| bounds.size.width == size && bounds.size.height == size)
                 .count()
         })
     };

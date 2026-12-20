@@ -92,7 +92,7 @@ pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Opt
         ..assets::window_options(cx)
     };
     let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let opened = cx.open_window(options, {
+    let opened = cx.open_window_sync(options, {
         let slot = slot.clone();
         move |window, cx| {
             crate::ui::theme::follow_appearance(window, cx);

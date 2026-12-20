@@ -755,7 +755,7 @@ fn main() {
                 px(1280.).min(available.width - px(64.)),
                 px(1000.).min(available.height - px(120.)),
             );
-            cx.open_window(
+            cx.open_window_sync(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                         None, dimensions, cx,

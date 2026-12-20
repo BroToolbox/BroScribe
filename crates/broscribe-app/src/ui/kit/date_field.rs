@@ -25,7 +25,7 @@ use std::rc::Rc;
 use chrono::{Datelike as _, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime};
 use gpui::base::{CalendarView, TimeSegment};
 use gpui::component::button::ButtonVariants as _;
-use gpui::component::calendar::{CalendarEvent, CalendarState, Date};
+use gpui::component::calendar::{CalendarEvent, CalendarState, Date as CalendarDate};
 use gpui::component::time_field::{HourCycle, TimeFieldEvent, TimeFieldState, TimePrecision};
 use gpui::component::{ActiveTheme as _, Disableable as _, IconName};
 use gpui::prelude::FluentBuilder as _;
@@ -34,6 +34,7 @@ use gpui::{
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Rems, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rems,
 };
+use jiff::civil;
 
 use super::{
     Button, CONTROL_MD, KitPopover, RADIUS_CONTROL, RADIUS_SMALL, SPACE_1, SPACE_2, SPACE_HALF,
@@ -88,6 +89,61 @@ pub(crate) enum DateFieldEvent {
 /// Presets for a range field, worked out from today.
 pub(crate) type Presets = Rc<dyn Fn(NaiveDate) -> Vec<(SharedString, NaiveDate, NaiveDate)>>;
 
+// Keep the app's calendar dates independent of GPUI's civil time types.
+// Only the widget can hold a half-picked range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DateSelection {
+    Single(Option<NaiveDate>),
+    Range(Option<(NaiveDate, NaiveDate)>),
+}
+
+impl DateSelection {
+    pub(crate) fn start(self) -> Option<NaiveDate> {
+        match self {
+            Self::Single(day) => day,
+            Self::Range(range) => range.map(|(start, _)| start),
+        }
+    }
+
+    fn calendar_value(self) -> CalendarDate {
+        match self {
+            Self::Single(day) => CalendarDate::Single(day.and_then(civil_day)),
+            Self::Range(range) => {
+                match range.and_then(|(start, end)| civil_day(start).zip(civil_day(end))) {
+                    Some((start, end)) => CalendarDate::Range(Some(start), Some(end)),
+                    None => CalendarDate::Range(None, None),
+                }
+            }
+        }
+    }
+}
+
+// Chrono supports a wider range of years. Keep an out-of-range value in
+// the applied selection without wrapping its year or preselecting another day.
+fn civil_day(day: NaiveDate) -> Option<civil::Date> {
+    civil::Date::new(
+        day.year().try_into().ok()?,
+        day.month() as i8,
+        day.day() as i8,
+    )
+    .ok()
+}
+
+fn local_day(day: civil::Date) -> NaiveDate {
+    NaiveDate::from_ymd_opt(day.year().into(), day.month() as u32, day.day() as u32)
+        .expect("every Jiff date fits in Chrono")
+}
+
+fn local_time(time: civil::Time) -> NaiveTime {
+    NaiveTime::from_hms_nano_opt(
+        time.hour() as u32,
+        time.minute() as u32,
+        time.second() as u32,
+        time.subsec_nanosecond() as u32,
+    )
+    .expect("every Jiff time fits in Chrono")
+}
+
 pub(crate) struct DateField {
     id: SharedString,
     /// The accessible name: what the field is for.
@@ -103,7 +159,7 @@ pub(crate) struct DateField {
     /// read this, and reopening the calendar starts from it, so a range
     /// left half chosen never shows or applies (round 15, R15C-2: the
     /// button read "not set" while the previous range still filtered).
-    applied: Date,
+    applied: DateSelection,
     /// Speak the placeholder while empty, where it says what an empty
     /// field means ("Use recording or file date"), not just "not set".
     speak_placeholder: bool,
@@ -131,13 +187,13 @@ impl DateField {
         cx: &mut Context<Self>,
     ) -> Self {
         let empty = if range {
-            Date::Range(None, None)
+            DateSelection::Range(None)
         } else {
-            Date::Single(None)
+            DateSelection::Single(None)
         };
         let calendar = cx.new(|cx| {
             let mut calendar = CalendarState::new(window, cx);
-            calendar.set_date(empty, window, cx);
+            calendar.set_date(empty.calendar_value(), window, cx);
             calendar
         });
         let time = time.then(|| {
@@ -154,8 +210,17 @@ impl DateField {
                 let CalendarEvent::Selected(date) = event;
                 // A day, or a range once both ends are chosen; a field with
                 // a time stays open for it.
-                if date.is_complete() {
-                    this.applied = *date;
+                let selection = match *date {
+                    CalendarDate::Single(Some(day)) => {
+                        Some(DateSelection::Single(Some(local_day(day))))
+                    }
+                    CalendarDate::Range(Some(start), Some(end)) => Some(DateSelection::Range(
+                        Some((local_day(start), local_day(end))),
+                    )),
+                    _ => None,
+                };
+                if let Some(selection) = selection {
+                    this.applied = selection;
                     cx.emit(DateFieldEvent::Change);
                     if this.time.is_none() {
                         this.popover.dismiss(window, cx);
@@ -262,7 +327,7 @@ impl DateField {
     }
 
     /// The day or range in effect (see `applied`).
-    pub(crate) fn date(&self, _: &App) -> Date {
+    pub(crate) fn date(&self, _: &App) -> DateSelection {
         self.applied
     }
 
@@ -272,15 +337,21 @@ impl DateField {
         let time = self
             .time
             .as_ref()
-            .map_or(NaiveTime::MIN, |time| time.read(cx).time());
+            .map_or(NaiveTime::MIN, |time| local_time(time.read(cx).time()));
         Some(day.and_time(time))
     }
 
     /// Set the day or range (no event, as the toolkit's picker).
-    pub(crate) fn set_date(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_date(
+        &mut self,
+        date: DateSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.applied = date;
-        self.calendar
-            .update(cx, |calendar, cx| calendar.set_date(date, window, cx));
+        self.calendar.update(cx, |calendar, cx| {
+            calendar.set_date(date.calendar_value(), window, cx)
+        });
         cx.notify();
     }
 
@@ -293,9 +364,21 @@ impl DateField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_date(Date::Single(value.map(|value| value.date())), window, cx);
+        self.set_date(
+            DateSelection::Single(value.map(|value| value.date())),
+            window,
+            cx,
+        );
         if let (Some(time), Some(value)) = (&self.time, value) {
-            time.update(cx, |time, cx| time.set_time(value.time(), window, cx));
+            use chrono::Timelike as _;
+            let clock = civil::Time::new(
+                value.hour() as i8,
+                value.minute() as i8,
+                value.second() as i8,
+                value.nanosecond() as i32,
+            )
+            .unwrap();
+            time.update(cx, |time, cx| time.set_time(clock, window, cx));
         }
     }
 
@@ -313,12 +396,12 @@ impl DateField {
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.popover.is_open(cx) {
             self.stop = None;
-            let applied = self.applied;
+            let applied = self.applied.calendar_value();
             self.calendar.update(cx, |calendar, cx| {
                 // An edit left unfinished (one end of a range) is dropped.
                 calendar.set_date(applied, window, cx);
                 let shown = applied.start().unwrap_or_else(|| calendar.today());
-                calendar.select_year(shown.year());
+                calendar.select_year(shown.year().into());
                 calendar.select_month(shown.month() as u8);
                 calendar.set_view(CalendarView::Day);
                 cx.notify();
@@ -339,13 +422,13 @@ impl DateField {
             u32::from(calendar.current_month()),
             1,
         )
-        .unwrap_or_else(|| calendar.today());
+        .unwrap_or_else(|| local_day(calendar.today()));
         let shown = |day: &NaiveDate| day.year() == first.year() && day.month() == first.month();
         self.stop
             .into_iter()
-            .chain(calendar.date().start())
-            .chain(calendar.date().end())
-            .chain([calendar.today()])
+            .chain(calendar.date().start().map(local_day))
+            .chain(calendar.date().end().map(local_day))
+            .chain([local_day(calendar.today())])
             .find(shown)
             .unwrap_or(first)
     }
@@ -388,15 +471,15 @@ impl DateField {
             ("pagedown", true) => day.checked_add_months(Months::new(12)),
             _ => return,
         };
-        if let Some(next) = next {
+        if let Some(next) = next.filter(|day| civil_day(*day).is_some()) {
             self.move_to(next, window, cx);
         }
         cx.stop_propagation();
     }
 
     /// Choose `day`, as a press or Enter on it does.
-    fn choose_day(&mut self, day: NaiveDate, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop = Some(day);
+    fn choose_day(&mut self, day: civil::Date, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop = Some(local_day(day));
         self.days.focus(window, cx);
         self.calendar
             .update(cx, |calendar, cx| calendar.activate_date(day, cx));
@@ -428,9 +511,9 @@ impl DateField {
 
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let empty = if self.range {
-            Date::Range(None, None)
+            DateSelection::Range(None)
         } else {
-            Date::Single(None)
+            DateSelection::Single(None)
         };
         self.set_date(empty, window, cx);
         cx.emit(DateFieldEvent::Change);
@@ -444,7 +527,7 @@ impl DateField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_date(Date::Range(Some(start), Some(end)), window, cx);
+        self.set_date(DateSelection::Range(Some((start, end))), window, cx);
         cx.emit(DateFieldEvent::Change);
         self.popover.dismiss(window, cx);
     }
@@ -453,15 +536,18 @@ impl DateField {
     pub(crate) fn shown_label(&self, cx: &App) -> SharedString {
         let locale = i18n::locale(cx);
         match self.applied {
-            Date::Single(Some(_)) if self.time.is_some() => self
+            DateSelection::Single(Some(_)) if self.time.is_some() => self
                 .date_time_value(cx)
                 .map(|value| crate::ui::format::calendar_date_time_in(locale, value).into()),
-            Date::Single(Some(day)) => Some(month_day_year(locale, day).into()),
-            Date::Range(..) => match locale {
-                i18n::Locale::EnUs => self.applied.format("%m/%d/%Y"),
-                i18n::Locale::PtBr | i18n::Locale::FrFr => self.applied.format("%d/%m/%Y"),
-            },
-            Date::Single(None) => None,
+            DateSelection::Single(Some(day)) => Some(month_day_year(locale, day).into()),
+            DateSelection::Range(Some((start, end))) => {
+                let format_day = |day: NaiveDate| match locale {
+                    i18n::Locale::EnUs => day.format("%m/%d/%Y"),
+                    i18n::Locale::PtBr | i18n::Locale::FrFr => day.format("%d/%m/%Y"),
+                };
+                Some(format!("{} - {}", format_day(start), format_day(end)).into())
+            }
+            DateSelection::Single(None) | DateSelection::Range(None) => None,
         }
         .unwrap_or_else(|| self.placeholder.clone())
     }
@@ -479,8 +565,14 @@ impl DateField {
         let month = u32::from(state.current_month());
         let (previous, next) = match view {
             CalendarView::Day => (
-                (t(Key::CalendarPreviousMonth, cx), true),
-                (t(Key::CalendarNextMonth, cx), true),
+                (
+                    t(Key::CalendarPreviousMonth, cx),
+                    (year, month) != (i32::from(civil::Date::MIN.year()), 1),
+                ),
+                (
+                    t(Key::CalendarNextMonth, cx),
+                    (year, month) != (i32::from(civil::Date::MAX.year()), 12),
+                ),
             ),
             CalendarView::Month => (
                 (t(Key::CalendarPreviousMonth, cx), false),
@@ -672,9 +764,8 @@ impl DateField {
         let date = state.date();
         let today = state.today();
         let month = u32::from(state.current_month());
-        let first = NaiveDate::from_ymd_opt(state.current_year(), month, 1).unwrap_or(today);
-        let stop = self.stop_day(cx);
-        let range = matches!(date, Date::Range(..));
+        let stop = civil_day(self.stop_day(cx));
+        let range = matches!(date, CalendarDate::Range(..));
         let locale = i18n::locale(cx);
         let weekdays = div().flex().gap(DAY_GAP).children((0..7).map(|offset| {
             let weekday = short_weekday(
@@ -703,7 +794,7 @@ impl DateField {
                     let disabled = state
                         .disabled_matcher_ref()
                         .is_some_and(|matcher| matcher.matched(&day));
-                    let mut words = vec![calendar_day_in(i18n::locale(cx), day)];
+                    let mut words = vec![calendar_day_in(locale, local_day(day))];
                     if day == today {
                         words.push(t(Key::FormatTodayLower, cx).into());
                     }
@@ -724,9 +815,9 @@ impl DateField {
                         .p_0()
                         .rounded(RADIUS_CONTROL)
                         .text_role(TextRole::Body)
-                        .tab_stop(day == stop)
+                        .tab_stop(Some(day) == stop)
                         .disabled(disabled)
-                        .when(day.month() != month, |button| {
+                        .when(day.month() as u32 != month, |button| {
                             button.text_color(theme.muted_foreground)
                         })
                         .when(day == today && !chosen, |button| {
@@ -745,7 +836,7 @@ impl DateField {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.choose_day(day, window, cx);
                         }));
-                    if day == stop {
+                    if Some(day) == stop {
                         button.track_focus(&self.days)
                     } else {
                         button
@@ -755,7 +846,11 @@ impl DateField {
         div()
             .id(SharedString::from(format!("{id}-days")))
             .role(Role::Group)
-            .aria_label(format!("{} {}", month_name(month, cx), first.year()))
+            .aria_label(format!(
+                "{} {}",
+                month_name(month, cx),
+                state.current_year()
+            ))
             .flex()
             .flex_col()
             .gap(DAY_GAP)
@@ -818,10 +913,11 @@ impl Render for DateField {
             t(Key::CalendarEmpty, cx)
         };
         let value = match self.applied {
-            Date::Single(Some(day)) => {
+            DateSelection::Single(Some(day)) => {
                 let date = calendar_day_in(locale, day);
                 if let Some(time) = &self.time {
-                    let clock = crate::ui::format::time_in(locale, &time.read(cx).time());
+                    let clock =
+                        crate::ui::format::time_in(locale, &local_time(time.read(cx).time()));
                     i18n::fmt_in(
                         locale,
                         Key::FormatDateAtTime,
@@ -831,7 +927,7 @@ impl Render for DateField {
                     date
                 }
             }
-            Date::Range(Some(start), Some(end)) => i18n::fmt(
+            DateSelection::Range(Some((start, end))) => i18n::fmt(
                 Key::CalendarRange,
                 &[
                     ("start", &calendar_day_in(locale, start)),
@@ -852,7 +948,7 @@ impl Render for DateField {
         let today = Local::now().date_naive();
         let presets = self.presets.as_ref().map(|presets| presets(today));
         // A value in effect, or one end of a range chosen.
-        let can_clear = self.applied.is_complete() || self.calendar.read(cx).date().is_some();
+        let can_clear = self.applied.start().is_some() || self.calendar.read(cx).date().is_some();
         let open = self.popover.is_open(cx);
         let calendar = open.then(|| self.render_calendar(cx));
         let time = self
@@ -934,8 +1030,21 @@ mod tests {
         VisualTestContext, Window, div,
     };
 
-    use super::{Date, DateField};
+    use super::{DateField, DateSelection};
     use crate::ui::kit;
+
+    #[test]
+    fn calendar_preserves_leap_days_and_never_partially_applies_an_unrepresentable_range() {
+        let leap = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let day = DateSelection::Single(Some(leap)).calendar_value();
+        assert_eq!(day.start().map(super::local_day), Some(leap));
+        let range = DateSelection::Range(Some((leap, NaiveDate::MAX)));
+        assert_eq!(
+            range.calendar_value(),
+            super::CalendarDate::Range(None, None)
+        );
+        assert_eq!(range.start(), Some(leap));
+    }
 
     struct Probe {
         field: Entity<DateField>,
@@ -1052,15 +1161,16 @@ mod tests {
                 let right = days.iter().map(|day| day.right()).max().unwrap();
                 let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= gpui::px(1.);
                 assert!(
-                    near(previous.left(), left) && near(next.right(), right),
-                    "{reading:?}: the month header ({:?}..{:?}) spans the grid ({left:?}..{right:?})",
-                    previous.left(),
-                    next.right()
+                    near(previous.left(), left),
+                    "the previous month button must align with the left edge of the grid"
+                );
+                assert!(
+                    near(next.right(), right),
+                    "the next month button must align with the right edge of the grid"
                 );
                 for bounds in days.iter().chain([&previous, &next]) {
                     assert!(
-                        panel.contains(&bounds.origin)
-                            && panel.contains(&bounds.bottom_right()),
+                        panel.contains(&bounds.origin) && panel.contains(&bounds.bottom_right()),
                         "{reading:?}: {bounds:?} lies inside the popover {panel:?}"
                     );
                 }
@@ -1161,7 +1271,7 @@ mod tests {
         let chosen = probe.read_with(visual, |probe, cx| probe.field.read(cx).date(cx));
         assert_eq!(
             chosen,
-            Date::Range(Some(month_earlier), Some(month_earlier + Days::new(1)))
+            DateSelection::Range(Some((month_earlier, month_earlier + Days::new(1))))
         );
         assert!(
             !probe.read_with(visual, |probe, cx| probe.field.read(cx).is_open(cx)),
@@ -1175,10 +1285,10 @@ mod tests {
 
         let (probe, visual) = range(cx);
         let field = probe.read_with(visual, |probe, _| probe.field.clone());
-        let dates = Date::Range(
-            NaiveDate::from_ymd_opt(2025, 9, 23),
-            NaiveDate::from_ymd_opt(2026, 12, 31),
-        );
+        let dates = DateSelection::Range(Some((
+            NaiveDate::from_ymd_opt(2025, 9, 23).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        )));
         visual.update(|window, cx| field.update(cx, |field, cx| field.set_date(dates, window, cx)));
         for (locale, shown, spoken) in [
             (
@@ -1219,7 +1329,7 @@ mod tests {
     fn r15_a_half_chosen_range_never_replaces_the_one_in_effect(cx: &mut gpui::TestAppContext) {
         let (probe, visual) = range(cx);
         let today = Local::now().date_naive();
-        let week = Date::Range(Some(today - Days::new(6)), Some(today));
+        let week = DateSelection::Range(Some((today - Days::new(6), today)));
         let value = |visual: &mut VisualTestContext| {
             probe.read_with(visual, |probe, cx| probe.field.read(cx).date(cx))
         };

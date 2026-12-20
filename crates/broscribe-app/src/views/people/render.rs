@@ -4,7 +4,6 @@ use crate::ui::Spoken as _;
 use crate::ui::format::{due_in, length_in};
 use crate::ui::kit::{InSet as _, SetSize as _};
 use gpui::Div;
-use gpui::component::scroll::ScrollableElement as _;
 
 const PERSON_WIDTH: gpui::Rems = gpui::rems(45.);
 
@@ -181,7 +180,7 @@ impl PeopleView {
                 .size_full()
                 .pr(kit::LIST_SCROLLBAR_GUTTER),
             )
-            .vertical_scrollbar(&self.list_scroll);
+            .child(kit::vertical_scrollbar(&self.list_scroll));
         let columns = div()
             .id("people-columns")
             .flex()

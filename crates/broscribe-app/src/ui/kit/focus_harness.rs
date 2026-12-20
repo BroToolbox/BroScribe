@@ -1052,8 +1052,7 @@ fn assert_ring_not_fill(
 ) {
     let scale = window.scale_factor();
     let quads = window.painted_quads();
-    let unscaled = |quad: &gpui::Quad| {
-        let b = quad.bounds;
+    let unscaled = |b: Bounds<gpui::ScaledPixels>| {
         Bounds::new(
             point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
             size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
@@ -1069,7 +1068,7 @@ fn assert_ring_not_fill(
     // (An accessibility node's bounds can include the element's margins.)
     let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.5);
     let ringed = quads.iter().any(|quad| {
-        let drawn = unscaled(quad);
+        let drawn = unscaled(quad.bounds);
         let fits_side = |drawn: Pixels, node: Pixels| {
             drawn >= node * 0.75 && drawn <= node + RING_OUTSET * 2. + px(1.5)
         };
@@ -1087,7 +1086,9 @@ fn assert_ring_not_fill(
          focus ring around it (kit::focus_ring)"
     );
     let filled = quads.iter().find(|quad| {
-        let drawn = unscaled(quad);
+        // GPUI can paint a square border as solid quads the size of the
+        // entire box, each clipped to one thin strip along its edge.
+        let drawn = unscaled(quad.bounds.intersect(&quad.content_mask.bounds));
         quad.background.as_solid().is_some_and(hue)
             && area(&drawn.intersect(&bounds)) >= area(&bounds) / 4.
     });

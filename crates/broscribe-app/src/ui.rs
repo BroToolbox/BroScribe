@@ -4283,7 +4283,7 @@ pub fn open_already_running_window(
 ) -> gpui::Result<WindowHandle<Root>> {
     let on_close: Rc<dyn Fn(&mut App)> = Rc::new(on_close);
     let title = i18n::t(Key::AlreadyRunningTitle, cx);
-    let handle = cx.open_window(
+    let handle = cx.open_window_sync(
         fixed_window_options(title, windows::NOTICE_SIZE, windows::NOTICE_SIZE, cx),
         move |window, cx| {
             theme::follow_appearance(window, cx);
@@ -4377,7 +4377,7 @@ fn open_startup_window<V: Render + 'static>(
     view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
-    let handle = cx.open_window(
+    let handle = cx.open_window_sync(
         fixed_window_options(title, windows::STARTUP_SIZE, windows::STARTUP_MIN, cx),
         |window, cx| {
             theme::follow_appearance(window, cx);
@@ -4472,7 +4472,7 @@ fn open_main_window_with_focus(
     let main_deps = deps.clone();
     let mut options = main_window_options(cx);
     options.focus = focus;
-    let handle = cx.open_window(options, |window, cx| {
+    let handle = cx.open_window_sync(options, |window, cx| {
         theme::follow_appearance(window, cx);
         let view = cx.new(|cx| MainWindow::new(main_state, main_deps, window, cx));
         let close_view = view.downgrade();
@@ -4778,14 +4778,6 @@ mod live_announcer {
     impl LiveMarker {
         pub(super) fn node(priority: AnnouncementPriority, text: SharedString) -> Self {
             Self::Node { priority, text }
-        }
-    }
-
-    impl IntoElement for LiveMarker {
-        type Element = Self;
-
-        fn into_element(self) -> Self::Element {
-            self
         }
     }
 
