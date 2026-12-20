@@ -66,7 +66,7 @@ pub fn parse_hotkey(input: &str) -> Result<HotkeyBinding> {
     for part in parts {
         let flag = match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => &mut modifiers.ctrl,
-            "option" | "alt" => &mut modifiers.option,
+            "option" | "alt" | "opt" => &mut modifiers.option,
             "shift" => &mut modifiers.shift,
             "command" | "cmd" | "super" | "win" | "meta" => &mut modifiers.command,
             _ => return Err(invalid()),
@@ -77,7 +77,8 @@ pub fn parse_hotkey(input: &str) -> Result<HotkeyBinding> {
     }
     let key = match key.as_str() {
         "fn" | "globe" => HotkeyKey::Fn,
-        "rightctrl" | "rightcontrol" => HotkeyKey::RightCtrl,
+        "rightctrl" | "rightcontrol" | "right-ctrl" | "right-control" | "right ctrl"
+        | "right control" => HotkeyKey::RightCtrl,
         "space" => HotkeyKey::Space,
         "esc" | "escape" => HotkeyKey::Esc,
         "enter" | "return" => HotkeyKey::Enter,
@@ -382,6 +383,9 @@ mod tests {
         for (input, expected) in [
             ("Fn", "Fn"),
             ("RightCtrl", "RightCtrl"),
+            ("right-ctrl", "RightCtrl"),
+            ("Right Control", "RightCtrl"),
+            ("Opt+Space", "Option+Space"),
             ("Option+Space", "Option+Space"),
             ("Shift+Option+Space", "Option+Shift+Space"),
             (" Ctrl + Shift + Space ", "Ctrl+Shift+Space"),

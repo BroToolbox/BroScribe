@@ -307,10 +307,14 @@ impl Manager {
         let audio = Arc::new(Mutex::new(Audio::default()));
         let sink_audio = audio.clone();
         let limit = self.capture_limit;
+        let mic = broscribe_capture::session::pinned_input(
+            self.mic.as_ref(),
+            config.dictation.mic.as_deref(),
+        );
         let capture = self
             .mic
             .start(
-                config.dictation.mic.as_deref(),
+                mic.as_ref().map(|device| device.id.as_str()),
                 Box::new(move |chunk| {
                     let mut audio = lock(&sink_audio);
                     let rate = *audio.rate.get_or_insert(chunk.sample_rate);
@@ -425,7 +429,7 @@ impl Manager {
             state.active.as_ref().is_none_or(|active| !active.recording)
                 && !state.stopping_capture
                 && state.starting.is_none()
-                && (state.mute_recovery_pending || self.marker.exists())
+                && state.mute_recovery_pending
                 && state
                     .last_mute_recovery
                     .is_none_or(|last| time.duration_since(last) >= MUTE_RECOVERY_INTERVAL)
@@ -682,7 +686,7 @@ impl Manager {
 
     fn refresh(&self) -> Result<Config, IpcError> {
         lock(&self.state).checked_config = Some(Instant::now());
-        let config = Config::load(&self.data_dir).inspect_err(|error| {
+        let (config, _) = Config::load_effective(&self.data_dir).inspect_err(|error| {
             self.invalidate_worker();
             self.issue(format!(
                 "Dictation settings could not be read ({})",
@@ -801,6 +805,7 @@ impl Manager {
             let capture = lock(&self.capture).take();
             let _ = self.stop_capture(capture, active.muted);
             lock(&self.state).stopping_capture = false;
+            self.wake.notify_one();
         }
         // Reap before a meeting, update or another dictation can open resources.
         drop(worker);
@@ -1003,10 +1008,25 @@ impl Manager {
         if let Err(error) = self.send_audio(time) {
             self.end(End::Failed(error.code()));
         }
-        if self.is_active() {
+        let state = lock(&self.state);
+        if state.active.is_some()
+            || state
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.pending.is_some())
+        {
             Duration::from_millis(50)
+        } else if state.worker.is_some() {
+            Duration::from_secs(1)
+        } else if state.mute_recovery_pending {
+            MUTE_RECOVERY_INTERVAL
         } else {
-            Duration::from_millis(250)
+            // Start and warmup wake us immediately. Only retention needs a timer.
+            state.last_sweep.map_or(Duration::from_secs(1), |last| {
+                Duration::from_secs(60)
+                    .saturating_sub(last.elapsed())
+                    .max(Duration::from_secs(1))
+            })
         }
     }
 
@@ -1712,6 +1732,22 @@ mod tests {
             });
             replies
         }
+    }
+
+    #[test]
+    fn disconnected_pin_falls_back_and_idle_dictation_waits_for_retention() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        Config::update(fixture.data.path(), |config| {
+            config.dictation.mic = Some("synthetic-unplugged".into());
+            Ok(())
+        })
+        .unwrap();
+        let (_id, _events) = fixture.start();
+        assert_eq!(*lock(&fixture.mic.started), [None]);
+        assert_eq!(fixture.manager.tick(), Duration::from_millis(50));
+        fixture.manager.disconnect(OWNER);
+        lock(&fixture.manager.state).checked_config = None;
+        assert!(fixture.manager.tick() > Duration::from_secs(30));
     }
 
     #[test]

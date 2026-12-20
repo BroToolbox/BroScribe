@@ -222,7 +222,7 @@ impl SystemAudioMuter for LinuxSystemAudioMuter {
         let Ok(graph) = SinkGraph::open() else {
             return Ok(MuteOutcome::Unsupported);
         };
-        let Some(name) = graph.graph.default_sink.borrow().clone() else {
+        let Some(name) = graph.graph.default_sink.borrow().name.clone() else {
             return Ok(MuteOutcome::Unsupported);
         };
         graph

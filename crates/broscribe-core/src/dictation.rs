@@ -235,7 +235,7 @@ impl DictationStore {
 
         if let Some(saved) = entries.iter_mut().find(|saved| saved.id == entry.id)
             && let Some(wav) = wav_bytes
-            && let Some(expiry) = retention_expiry(entry.created_at, keep_audio)?
+            && let Some(expiry) = retention_expiry(entry.created_at.min(now), keep_audio)?
             && expiry > now
         {
             let name = entry.id.audio_name();
@@ -270,6 +270,31 @@ impl DictationStore {
         let (_lock, entry, entries) = self.begin_append(entry)?;
         self.save(&entries)?;
         Ok(entry)
+    }
+
+    /// Delivery happens in the app after the agent has published the text.
+    /// Never reinsert an entry removed by the user or retention in the meantime.
+    pub fn record_delivery(
+        &self,
+        id: &DictationId,
+        outcome: DictationDeliveryRecord,
+    ) -> Result<()> {
+        if !self.root_exists()? {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut entries = self.list()?;
+        let Some(entry) = entries.iter_mut().find(|saved| &saved.id == id) else {
+            return Ok(());
+        };
+        if matches!(
+            entry.outcome,
+            DictationDeliveryRecord::SavedOnly { reason: None }
+        ) {
+            entry.outcome = outcome;
+            self.save(&entries)?;
+        }
+        Ok(())
     }
 
     pub fn remove(&self, id: &DictationId) -> Result<bool> {
@@ -402,7 +427,7 @@ impl DictationStore {
         entries.truncate(history_max.into());
         for entry in entries {
             let (expiry, has_audio) = if entry.audio_file.is_some() {
-                let policy_expiry = retention_expiry(entry.created_at, keep_audio)?;
+                let policy_expiry = retention_expiry(entry.created_at.min(now), keep_audio)?;
                 let expiry = policy_expiry
                     .zip(entry.audio_expires_at)
                     .map(|(policy, saved)| policy.min(saved))
@@ -876,6 +901,28 @@ mod tests {
     }
 
     #[test]
+    fn late_delivery_updates_only_a_still_saved_dictation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let mut e = entry(now());
+        e.outcome = DictationDeliveryRecord::SavedOnly { reason: None };
+        let id = e.id.clone();
+        store.append_without_retention(e).unwrap();
+        store
+            .record_delivery(&id, DictationDeliveryRecord::Pasted)
+            .unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().outcome,
+            DictationDeliveryRecord::Pasted
+        );
+        store.remove(&id).unwrap();
+        store
+            .record_delivery(&id, DictationDeliveryRecord::Pasted)
+            .unwrap();
+        assert!(store.get(&id).unwrap().is_none());
+    }
+
+    #[test]
     fn empty_store_reads_without_creating_files_and_ids_are_strict() {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
@@ -962,6 +1009,44 @@ mod tests {
             5
         );
         assert!(store.list().unwrap().iter().all(|e| e.audio_file.is_none()));
+    }
+
+    #[test]
+    fn future_creation_cannot_extend_audio_retention_after_clock_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let today = now();
+        let future = today + Duration::days(30);
+        let saved = store
+            .append(
+                entry(future),
+                Some(b"synthetic audio"),
+                5,
+                DictationAudioRetention::Weeks2,
+                today,
+            )
+            .unwrap();
+        assert_eq!(saved.created_at, future);
+        assert_eq!(saved.audio_expires_at, Some(today + Duration::days(14)));
+
+        // A clock correction also bounds existing files, without moving that
+        // deadline forward on later sweeps or changing the displayed date.
+        let corrected = today - Duration::days(1);
+        store
+            .prune_retained(corrected, 5, DictationAudioRetention::Days3)
+            .unwrap();
+        let deadline = corrected + Duration::days(3);
+        assert_eq!(
+            store.get(&saved.id).unwrap().unwrap().audio_expires_at,
+            Some(deadline)
+        );
+        store
+            .sweep(deadline, 5, DictationAudioRetention::Weeks2)
+            .unwrap();
+        let expired = store.get(&saved.id).unwrap().unwrap();
+        assert!(expired.audio_file.is_none());
+        assert_eq!(expired.created_at, future);
+        assert!(store.audio_path(&saved).unwrap().is_none());
     }
 
     #[test]
