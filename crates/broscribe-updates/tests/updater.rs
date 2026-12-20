@@ -1383,6 +1383,15 @@ fn an_interrupted_two_step_replacement_is_rolled_back() {
     assert!(!world.root.exists());
 
     let mut updater = world.updater();
+    // The existing version is still responsible for completing the merge.
+    // A concurrent library writer must not strand the installation.
+    let folder = tempfile::tempdir().unwrap();
+    let library = broscribe_core::Library::open(folder.path()).unwrap();
+    updater.protect_paths([library.root().to_owned()]).unwrap();
+    let guard = broscribe_core::Library::guard_rollback(library.root()).unwrap();
+    assert!(guard.is_some());
+    let receipt = library.root().join(".pending-line-merge.json");
+    std::fs::write(&receipt, b"interrupted").unwrap();
     assert!(matches!(
         updater.status().unwrap(),
         UpdateStatus::Interrupted { .. }
@@ -1394,6 +1403,8 @@ fn an_interrupted_two_step_replacement_is_rolled_back() {
             restored: identity("1.0.0", 10)
         }
     );
+    assert_eq!(std::fs::read(&receipt).unwrap(), b"interrupted");
+    drop(guard);
     assert_eq!(world.installed(), identity("1.0.0", 10));
     assert!(!world.staging().exists());
     assert_eq!(updater.status().unwrap(), UpdateStatus::Idle);
@@ -1523,7 +1534,73 @@ fn legacy_rollback_checks_profile_files_even_without_the_index() {
     // Old releases can still be restored for libraries with ordinary profiles.
     person.role = None;
     library.write(|tx| tx.save_person(&person)).unwrap();
+    // Interrupt after writing RollingBack but before replacing the root.
+    let stopped = updater.rollback_with(&expect(&staged), &*lease, || {
+        Err(broscribe_core::Error::Internal("interrupted".into()))
+    });
+    assert!(stopped.is_err());
+    assert!(matches!(
+        updater.status().unwrap(),
+        UpdateStatus::Interrupted { .. }
+    ));
+    person.company = Some("Example".into());
+    library.write(|tx| tx.save_person(&person)).unwrap();
+    assert_eq!(
+        updater.recover(&*lease).unwrap_err().code(),
+        codes::DOWNGRADE
+    );
+    assert_eq!(world.installed(), new);
+    assert!(matches!(
+        updater.status().unwrap(),
+        UpdateStatus::AwaitingConfirmation { .. }
+    ));
+    assert_eq!(
+        library.load_person(&person.id).unwrap().company,
+        person.company
+    );
+    person.company = None;
+    library.write(|tx| tx.save_person(&person)).unwrap();
     assert_eq!(updater.rollback(&expect(&staged), &*lease).unwrap(), old);
+}
+
+#[test]
+fn refused_rollback_between_moves_recovers_the_compatible_build_for_confirmation() {
+    let mut world = World::new();
+    world.platform.atomic_exchange = false;
+    let old = identity("0.6.0", 10);
+    FakeUpdatePlatform::write_payload(&world.root, &old, SIGNER).unwrap();
+    let new = identity("1.1.0", 11);
+    world.publish("1.1.0", 11, &payload(&new, SIGNER));
+    let mut updater = world.updater();
+    let staged = stage(&world, &mut updater);
+    let lease = world.admission.acquire().unwrap();
+    updater
+        .install(&expect(&staged), &*lease, &Cancel::new())
+        .unwrap();
+    let library = broscribe_core::Library::open(world.temp.path().join("library")).unwrap();
+    updater.protect_paths([library.root().to_owned()]).unwrap();
+    world.platform.set_fault(Some(FakeFault::CrashBeforeChange(
+        world.platform.log().len() + 1,
+    )));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            updater.rollback(&expect(&staged), &*lease)
+        }))
+        .is_err()
+    );
+    world.platform.set_fault(None);
+    assert!(!world.root.exists());
+    let mut person = broscribe_core::schema::Person::new(library.new_person_id(), "Avery Example");
+    person.role = Some("Researcher".into());
+    library.write(|tx| tx.save_person(&person)).unwrap();
+    assert_eq!(
+        updater.recover(&*lease).unwrap_err().code(),
+        codes::DOWNGRADE
+    );
+    assert_eq!(world.installed(), new);
+    assert_eq!(updater.confirm().unwrap(), new);
+    assert_eq!(library.load_person(&person.id).unwrap().role, person.role);
+    assert_eq!(updater.status().unwrap(), UpdateStatus::Idle);
 }
 
 #[test]

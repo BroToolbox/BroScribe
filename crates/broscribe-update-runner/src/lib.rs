@@ -102,8 +102,9 @@ pub struct InstallRecord {
     pub expected: PayloadIdentity,
     /// The installation in place when the step ends without replacing
     /// anything: the one an install started from, the installed update a
-    /// rollback would have replaced. A recovery only ever ends with
-    /// `expected` restored, so it records `expected` here too. Kept from
+    /// rollback would have replaced. An interrupted rollback can leave
+    /// that update awaiting confirmation again. A failed install being
+    /// restored records `expected` here too. Kept from
     /// before the handoff, so a failed step whose updater state is gone
     /// (discarded stage, restored installation) can still be proven.
     pub unchanged: PayloadIdentity,

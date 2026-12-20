@@ -315,6 +315,63 @@ fn publish(
 }
 
 #[test]
+fn replay_after_first_rename_requires_the_durable_fence_and_restores_the_original() {
+    use broscribe_platform::update::FakeFault;
+    use broscribe_update_runner::InstallRecord;
+    let world = World::new();
+    world.stage();
+    let handoff = world.handoff(HandoffAction::Install {
+        expected: world.staged_expectation(),
+    });
+    let dir = world.data_dir();
+    InstallRecord {
+        schema: InstallRecord::SCHEMA,
+        fence: handoff.fence,
+        agent_pid: 123,
+        agent_library: None,
+        expected: identity(11),
+        unchanged: identity(10),
+        runner_pid: None,
+    }
+    .save(&dir)
+    .unwrap();
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
+    world
+        .platform
+        .set_fault(Some(FakeFault::CrashBeforeChange(1)));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            world.run(&handoff, &listening)
+        }))
+        .is_err()
+    );
+    world.platform.set_fault(None);
+    assert!(!world.root.exists());
+    assert!(!listening(&dir).unwrap());
+    assert!(matches!(world.run(&handoff, &listening).outcome,
+        RunnerOutcome::Failed { ref code, .. } if code == broscribe_updates::codes::ADMISSION_LOST));
+    assert!(!world.root.exists());
+    assert!(!listening(&dir).unwrap());
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    std::fs::write(
+        dir.join("run/install-admission.json"),
+        br#"{"last_fence":7,"held":{"fence":7,"durable":true}}"#,
+    )
+    .unwrap();
+    let saved = Handoff::load(&dir).unwrap().unwrap();
+    assert_eq!(
+        world.run(&saved, &listening).outcome,
+        RunnerOutcome::RolledBack {
+            restored: identity(10)
+        }
+    );
+    assert_eq!(world.installed(), identity(10));
+    assert!(listening(&dir).unwrap());
+    assert!(Handoff::load(&dir).unwrap().is_none());
+    assert_eq!(world.updater().status().unwrap(), UpdateStatus::Idle);
+}
+
+#[test]
 fn a_handed_off_install_replaces_after_exit_and_restarts_the_agent() {
     let world = World::new();
     world.stage();

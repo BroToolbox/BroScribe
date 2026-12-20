@@ -34,6 +34,18 @@ pub use framing::{read_line, read_line_into};
 pub use server::{Connection, ConnectionReader, ConnectionWriter, ListenError, Listener};
 pub use stdin::NonBlockingStdin;
 
+/// An offline replacement may only continue under the exact admission
+/// confirmed by the agent before it stopped.
+pub fn durable_install_fence(data_dir: &Path) -> broscribe_core::Result<Option<u64>> {
+    Ok(broscribe_ipc::install_admission::Persisted::load(data_dir)?
+        .and_then(|record| {
+            record
+                .held
+                .filter(|hold| hold.durable && hold.fence == record.last_fence)
+        })
+        .map(|hold| hold.fence))
+}
+
 pub struct NativeAgentInstanceProbe;
 
 impl broscribe_platform::AgentInstanceProbe for NativeAgentInstanceProbe {

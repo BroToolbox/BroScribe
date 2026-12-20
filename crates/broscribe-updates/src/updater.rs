@@ -124,6 +124,16 @@ pub enum RecoveryOutcome {
     },
 }
 
+/// Qualified under the state and installation locks. The installed root
+/// may be empty mid-swap, and a detached helper runs outside that root.
+pub struct InterruptedReplacement {
+    pub root: PathBuf,
+    pub staging: PathBuf,
+    pub rolling_back: bool,
+    pub expected: UpdateExpectation,
+    pub fence: u64,
+}
+
 /// Pending updates carry the identities and the journaled signer an
 /// [`UpdateExpectation`] names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1151,7 +1161,7 @@ impl<'a> Updater<'a> {
     }
 
     /// Qualifies the trees an interrupted swap would move before a restart or handoff.
-    pub fn prepare_recovery(&mut self) -> Result<()> {
+    pub fn prepare_recovery(&mut self) -> Result<Option<InterruptedReplacement>> {
         if let Some(journal) = self.journal()?
             && matches!(
                 journal.phase,
@@ -1160,9 +1170,26 @@ impl<'a> Updater<'a> {
         {
             self.lock_installation(&journal.install_root)?;
             self.check_stage(&journal)?;
+            self.check_location(&journal.staging)?;
             self.check_restore_trees(&journal)?;
+            return Ok(Some(InterruptedReplacement {
+                root: journal.install_root,
+                staging: journal.staging,
+                rolling_back: journal.phase == Phase::RollingBack,
+                expected: UpdateExpectation {
+                    from: journal.from,
+                    to: journal.to,
+                    signer: journal.signer,
+                },
+                fence: journal.fence.ok_or_else(|| {
+                    fail(
+                        codes::ADMISSION_LOST,
+                        "the interrupted update has no install fence",
+                    )
+                })?,
+            }));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Completes or undoes whatever an earlier owner of this state folder
@@ -1227,9 +1254,9 @@ impl<'a> Updater<'a> {
         // Releases through 0.6.0 silently discard company and role on save.
         // Fence a requested rollback before touching the journal. Interrupted
         // swaps must still be able to restore a working installation.
-        if journal.phase == Phase::Committed
-            && release_version(&journal.from.version)
-                .is_none_or(|v| v <= semver::Version::new(0, 6, 0))
+        // Writers could run after an interrupted rollback released its
+        // locks. Recheck before any remaining downgrade, including a retry.
+        if release_version(&journal.from.version).is_none_or(|v| v <= semver::Version::new(0, 6, 0))
         {
             for root in &roots {
                 let dir = root.join(broscribe_core::paths::PEOPLE_DIR);
@@ -1268,8 +1295,30 @@ impl<'a> Updater<'a> {
         self.check_location(&journal.install_root)?;
         self.check_location(&journal.staging)?;
         self.check_restore_trees(journal)?;
-        let _guards = self.guard_rollback(journal)?;
-        journal.phase = Phase::RollingBack;
+        // A failed swap restores the version already managing these libraries.
+        // It must work even when that version is writing or recovering a merge.
+        // Keep the swap phase until cleanup so a crash here retries the same
+        // recovery. A requested downgrade (including a retry) keeps its guards.
+        let already_restored = journal.phase == Phase::RollingBack
+            && self.identity_at(&journal.install_root).as_ref() == Some(&journal.from);
+        let _guards =
+            if already_restored || matches!(journal.phase, Phase::Swapping | Phase::Swapped) {
+                None
+            } else {
+                let guards = match self.guard_rollback(journal) {
+                    Ok(guards) => guards,
+                    Err(error) => {
+                        // A profile may have changed after a rollback was interrupted.
+                        // Keep the compatible build available for explicit confirmation.
+                        if journal.phase == Phase::RollingBack && error.code() == codes::DOWNGRADE {
+                            self.cancel_legacy_rollback(journal)?;
+                        }
+                        return Err(error);
+                    }
+                };
+                journal.phase = Phase::RollingBack;
+                Some(guards)
+            };
         journal.owner_pid = std::process::id();
         journal.updated_at = Utc::now();
         self.state.write_journal(journal, self.platform)?;
@@ -1319,6 +1368,37 @@ impl<'a> Updater<'a> {
         self.remove_replacement_stage(journal)?;
         self.state.clear_journal(self.platform)?;
         Ok(journal.from.clone())
+    }
+
+    // Called after checking all restore trees, under the installation lock
+    // and durable admission. A two-step move may have parked the installed
+    // update before the crash. Never overwrite another tree or discard either
+    // copy while reinstating the choice to keep the update.
+    fn cancel_legacy_rollback(&self, journal: &mut Journal) -> Result<()> {
+        let root = &journal.install_root;
+        if !root.try_exists().map_err(|e| Error::io_at(root, e))? {
+            let parked = [journal.incoming(), journal.previous(), journal.discard()]
+                .into_iter()
+                .find(|slot| self.identity_at(slot).as_ref() == Some(&journal.to))
+                .ok_or_else(|| {
+                    fail(
+                        codes::RECOVERY_FAILED,
+                        "the installed update could not be located",
+                    )
+                })?;
+            self.rename_new(&parked, root)?;
+        }
+        if self.platform.inspect(root)? != journal.to {
+            return Err(fail(
+                codes::INSTALLATION_CHANGED,
+                "the interrupted rollback did not leave the installed update in place",
+            ));
+        }
+        self.check_release_tree(root, journal, &journal.to)?;
+        journal.phase = Phase::Committed;
+        journal.owner_pid = std::process::id();
+        journal.updated_at = Utc::now();
+        self.state.write_journal(journal, self.platform)
     }
 
     fn check_release_tree(

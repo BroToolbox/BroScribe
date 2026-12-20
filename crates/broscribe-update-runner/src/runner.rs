@@ -168,6 +168,7 @@ pub struct StoppedAgentLease<'a> {
     fence: u64,
     data_dir: &'a Path,
     listening: &'a (dyn Fn(&Path) -> Result<bool> + Sync),
+    recovering: bool,
 }
 
 impl<'a> StoppedAgentLease<'a> {
@@ -180,8 +181,19 @@ impl<'a> StoppedAgentLease<'a> {
             fence,
             data_dir,
             listening,
+            recovering: false,
         }
     }
+}
+
+fn require_durable_admission(data_dir: &Path, fence: u64) -> Result<()> {
+    if broscribe_platform_native::ipc::durable_install_fence(data_dir)? != Some(fence) {
+        return Err(Error::Service {
+            code: codes::ADMISSION_LOST,
+            message: "the interrupted update no longer holds its durable install admission".into(),
+        });
+    }
+    Ok(())
 }
 
 impl InstallLease for StoppedAgentLease<'_> {
@@ -190,6 +202,9 @@ impl InstallLease for StoppedAgentLease<'_> {
     }
 
     fn confirm(&self) -> Result<()> {
+        if self.recovering {
+            require_durable_admission(self.data_dir, self.fence)?;
+        }
         if (self.listening)(self.data_dir)? {
             return Err(Error::Service {
                 code: codes::ADMISSION_LOST,
@@ -204,7 +219,8 @@ impl InstallLease for StoppedAgentLease<'_> {
 /// Runs `handoff`: waits for its processes to exit, stops the agent in an
 /// orderly way, runs the step, starts the agent again (on whatever
 /// installation is in place afterwards) and saves the report. The durable
-/// admission stays held in every case; the handoff is removed.
+/// admission stays held in every case. An interrupted replacement keeps
+/// its handoff so the external copy can retry even with no installed CLI.
 pub fn run_handoff(handoff: &Handoff, deps: &RunnerDeps<'_>) -> Result<RunnerReport> {
     let admission = broscribe_core::maintenance::ModeLease::acquire_with_claims(
         &handoff.data_dir,
@@ -218,21 +234,32 @@ pub fn run_handoff(handoff: &Handoff, deps: &RunnerDeps<'_>) -> Result<RunnerRep
             code: error.code().to_owned(),
             message: error.to_string(),
         });
-    let agent_start_error = handoff
-        .agent_library
-        .as_deref()
-        .map_or_else(
-            || deps.autostart.start(),
-            |library| {
-                let guard = deps.autostart.lock_login_registration(
-                    broscribe_platform::LoginRegistrationGuard::DEFAULT_WAIT,
-                )?;
-                deps.autostart
-                    .start_for_update(&guard, &handoff.data_dir, library)
-            },
-        )
-        .err()
-        .map(|e| e.to_string());
+    // Never launch the contents of an unverified, interrupted swap. A
+    // transient refusal (open files, stale admission) must leave a retry.
+    let interrupted = matches!(outcome, RunnerOutcome::Failed { .. })
+        && matches!(
+            broscribe_updates::pending_replacement(&state_dir(&handoff.data_dir)),
+            Ok(broscribe_updates::UpdateStatus::Interrupted { .. }) | Err(_)
+        );
+    let agent_start_error = if interrupted {
+        None
+    } else {
+        handoff
+            .agent_library
+            .as_deref()
+            .map_or_else(
+                || deps.autostart.start(),
+                |library| {
+                    let guard = deps.autostart.lock_login_registration(
+                        broscribe_platform::LoginRegistrationGuard::DEFAULT_WAIT,
+                    )?;
+                    deps.autostart
+                        .start_for_update(&guard, &handoff.data_dir, library)
+                },
+            )
+            .err()
+            .map(|e| e.to_string())
+    };
     let report = RunnerReport {
         schema: RunnerReport::SCHEMA,
         fence: handoff.fence,
@@ -242,7 +269,9 @@ pub fn run_handoff(handoff: &Handoff, deps: &RunnerDeps<'_>) -> Result<RunnerRep
         warnings,
     };
     save(&report_path(&handoff.data_dir), &report)?;
-    Handoff::remove(&handoff.data_dir)?;
+    if !interrupted {
+        Handoff::remove(&handoff.data_dir)?;
+    }
     Ok(report)
 }
 
@@ -339,13 +368,51 @@ fn step_with_updater(
     updater.protect_profiles(profile_dirs, handoff.config_base.clone())?;
     updater.protect_paths(registered.into_iter().filter_map(|profile| profile.library))?;
     updater.protect_paths(handoff.agent_library.iter().cloned())?;
-    match &handoff.action {
-        HandoffAction::Install { expected } => {
-            updater.prepare_install(Some(expected))?;
+    // The original handoff survives a crash between the two renames.
+    // Replaying it must restore the journaled build, never start a second
+    // installation or derive the root from the external runner's location.
+    let recovery = updater.prepare_recovery()?;
+    let action = if let Some(pending) = &recovery {
+        let matches = match &handoff.action {
+            HandoffAction::Install { expected } | HandoffAction::Rollback { expected, .. } => {
+                *expected == pending.expected && pending.fence == handoff.fence
+            }
+            HandoffAction::Recover => true,
+        };
+        let record = crate::InstallRecord::load(&handoff.data_dir)?;
+        if !matches
+            || pending.root != handoff.installation_root
+            || !handoff.executable.starts_with(&pending.root)
+            || !record.is_some_and(|record| {
+                record.fence == handoff.fence
+                    && record.agent_library == handoff.agent_library
+                    && (record.expected == pending.expected.from
+                        || (record.expected == pending.expected.to
+                            && record.unchanged == pending.expected.from))
+            })
+        {
+            return Err(Error::Service {
+                code: codes::EXPECTATION_CHANGED,
+                message: "the recovery handoff does not match the interrupted replacement".into(),
+            });
         }
-        HandoffAction::Rollback { expected, .. } => updater.awaiting_expected(expected)?,
-        HandoffAction::Recover => updater.prepare_recovery()?,
-    }
+        require_durable_admission(&handoff.data_dir, handoff.fence)?;
+        &HandoffAction::Recover
+    } else {
+        match &handoff.action {
+            HandoffAction::Install { expected } => {
+                updater.prepare_install(Some(expected))?;
+            }
+            HandoffAction::Rollback { expected, .. } => updater.awaiting_expected(expected)?,
+            HandoffAction::Recover => {
+                return Err(Error::Service {
+                    code: codes::EXPECTATION_CHANGED,
+                    message: "the pending replacement is no longer interrupted".into(),
+                });
+            }
+        }
+        &handoff.action
+    };
     // Orderly: the agent saves and exits; nothing records under the
     // durable admission, so no recording is cut short.
     deps.autostart.stop()?;
@@ -359,6 +426,14 @@ fn step_with_updater(
             deps,
             "every BroScribe program running from the installation to exit (quit the app)",
             || {
+                if let Some(pending) = &recovery
+                    && !deps
+                        .platform
+                        .installation_processes(&pending.staging)?
+                        .is_empty()
+                {
+                    return Ok(false);
+                }
                 Ok(deps
                     .platform
                     .installation_processes(&handoff.installation_root)?
@@ -366,8 +441,9 @@ fn step_with_updater(
             },
         )?;
     }
-    let lease = StoppedAgentLease::new(handoff.fence, &handoff.data_dir, deps.agent_listening);
-    match &handoff.action {
+    let mut lease = StoppedAgentLease::new(handoff.fence, &handoff.data_dir, deps.agent_listening);
+    lease.recovering = recovery.is_some();
+    match action {
         HandoffAction::Install { expected } => {
             let installed = updater.install(expected, &lease, &Cancel::new())?;
             Ok(RunnerOutcome::Installed {

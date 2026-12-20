@@ -327,7 +327,13 @@ fn shipped_executables(root: &Path) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|e| Error::io_at(&dir, e))? {
+        // Between the two renames of a swap the installation itself can
+        // be absent. The runner must still be able to enumerate processes.
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+            result => result.map_err(|e| Error::io_at(&dir, e))?,
+        };
+        for entry in entries {
             let path = entry.map_err(|e| Error::io_at(&dir, e))?.path();
             let meta = std::fs::symlink_metadata(&path).map_err(|e| Error::io_at(&path, e))?;
             if is_reparse(&meta) {
@@ -772,6 +778,7 @@ mod tests {
     fn shipped_executables_are_found_throughout_the_installation() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("BroScribe");
+        assert!(shipped_executables(&root).unwrap().is_empty());
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("BroScribe-App.exe"), b"MZ").unwrap();
         std::fs::write(root.join("bin").join("broscribe.exe"), b"MZ").unwrap();
