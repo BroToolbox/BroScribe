@@ -1,5 +1,5 @@
 //! Model registry (design §8), model store, `pull`, runtime adapter traits
-//! and their sherpa-onnx implementations.
+//! and their local and remote implementations.
 
 pub mod adapters;
 pub mod execution;
@@ -13,6 +13,7 @@ pub mod registry;
 pub mod sherpa;
 pub mod store;
 pub mod text_embedding;
+mod transcribe;
 pub mod webrtc_vad;
 pub mod whisper;
 

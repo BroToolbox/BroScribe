@@ -294,7 +294,7 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(cargo tree --locked --offline --target aarch64-apple-darwin --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
           if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
             echo "error: shipping dependency graph activates a dev-only test feature" >&2
             exit 1
@@ -609,7 +609,7 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
           if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
             echo "error: shipping dependency graph activates a dev-only test feature" >&2
             exit 1
@@ -816,7 +816,7 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
           if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
             echo "error: shipping dependency graph activates a dev-only test feature" >&2
             exit 1

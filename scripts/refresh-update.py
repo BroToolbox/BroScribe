@@ -50,7 +50,8 @@ def verify_disk_image(packages: Path) -> None:
     verifier = metadata.load_sibling("verify-macos-artifact.py")
     if verifier.main(["--dmg", str(dmg), "--compare-zip", str(zip_path),
                       "--provenance", str(zip_path.with_name(zip_path.stem + ".provenance.json")),
-                      "--require-complete-licences", "--codesign", "--require-stapled"]) != 0:
+                      "--require-complete-licences", "--codesign", "--require-stapled"],
+                     refreshing=True) != 0:
         raise ValueError(f"{dmg.name} failed verification against {zip_path.name}")
 
 

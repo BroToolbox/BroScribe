@@ -82,6 +82,7 @@ REQUIRED = (
     "Contents/MacOS/broscribe-app",
     "Contents/MacOS/broscribe",
     "Contents/MacOS/broscribe-worker",
+    "Contents/MacOS/broscribe-transcribe",
     "Contents/MacOS/broscribe-update-runner",
     f"{HELPER}/Contents/Info.plist",
     f"{HELPER}/Contents/MacOS/broscribed",
@@ -130,8 +131,12 @@ def sha256_file(path: Path) -> str:
 
 
 def check_bundle(bundle: Bundle, forbid: list[str], require_complete: bool, *,
-                 strict_layout: bool = False) -> list[str]:
-    problems = [f"missing {name}" for name in REQUIRED if name not in bundle.files]
+                 strict_layout: bool = False, refreshing: bool = False) -> list[str]:
+    # A previously published image can predate the optional GGUF runtime.
+    missing = set(REQUIRED) - set(bundle.files)
+    if refreshing:
+        missing.discard("Contents/MacOS/broscribe-transcribe")
+    problems = [f"missing {name}" for name in REQUIRED if name in missing]
     problems += [f"{name} must not ship: the daemon runs only from the login-item helper"
                  for name in FORBIDDEN if name in bundle.files]
     for name in sorted(bundle.files):
@@ -764,7 +769,8 @@ def dmg_checksum_problems(dmg: Path, compare_zip: Path, record: dict | None, raw
 
 
 def check_disk_image(dmg: Path, compare_zip: Path, provenance: Path | None, forbid: list[str],
-                     require_complete: bool, codesign: bool, stapled: bool) -> list[str]:
+                     require_complete: bool, codesign: bool, stapled: bool, *,
+                     refreshing: bool = False) -> list[str]:
     if not dmg.is_file() or not zipfile.is_zipfile(compare_zip):
         raise ValueError("--dmg needs a disk image file and --compare-zip a ZIP")
     if dmg.name.removesuffix(".dmg") != compare_zip.name.removesuffix(".zip") or dmg.suffix != ".dmg":
@@ -802,7 +808,7 @@ def check_disk_image(dmg: Path, compare_zip: Path, provenance: Path | None, forb
         mounted = tree_entries(app)
         problems += compare_trees(mounted, archived)
         bundle = TreeBundle(app, mounted)
-        problems += check_bundle(bundle, forbid, require_complete)
+        problems += check_bundle(bundle, forbid, require_complete, refreshing=refreshing)
         if record is not None and "Contents/Info.plist" in bundle.files:
             info = plistlib.loads(bundle.read("Contents/Info.plist"))
             if (record.get("version"), str(record.get("build"))) != (
@@ -824,7 +830,7 @@ def check_disk_image(dmg: Path, compare_zip: Path, provenance: Path | None, forb
             shutil.rmtree(work, ignore_errors=True)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, refreshing: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("artifact", type=Path, nargs="?")
     parser.add_argument("--dmg", type=Path, help="check this disk image (requires --compare-zip)")
@@ -855,7 +861,8 @@ def main(argv: list[str] | None = None) -> int:
         forbid = [*builder_paths(MACOS_SHERPA, build_roots()), *args.forbid]
         if args.dmg is not None:
             problems = check_disk_image(args.dmg, args.compare_zip, args.provenance, forbid,
-                                        args.require_complete_licences, args.codesign, args.require_stapled)
+                                        args.require_complete_licences, args.codesign, args.require_stapled,
+                                        refreshing=refreshing)
         elif args.symbols:
             problems = check_symbols(args.artifact, forbid)
         else:

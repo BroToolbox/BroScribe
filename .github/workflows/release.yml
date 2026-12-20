@@ -861,7 +861,7 @@ jobs:
               $timestamp.TimestampServer = $env:WINDOWS_TIMESTAMP_SERVER
               $status = 'authenticode-timestamped'
             }
-            foreach ($name in @('broscribe-app', 'broscribe', 'broscribed', 'broscribe-worker', 'broscribe-update-runner')) {
+            foreach ($name in @('broscribe-app', 'broscribe', 'broscribed', 'broscribe-worker', 'broscribe-transcribe', 'broscribe-update-runner')) {
               $path = Join-Path $release "$name.exe"
               $signed = $null
               for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -1107,7 +1107,7 @@ jobs:
           fi
           scripts/build-target.sh "$RELEASE_TARGET" clippy --locked --workspace --all-targets -- -D warnings
           shipped="$(cargo tree --locked --offline --target "$RELEASE_TARGET" --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
           if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$shipped"; then
             echo "error: shipping dependency graph activates a dev-only test feature" >&2
             exit 1

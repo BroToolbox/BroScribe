@@ -30,7 +30,7 @@ const PROVIDER: &str = "cpu";
 const DEFAULT_THREADS: i64 = 6;
 
 /// Loads registry models from `<data_dir>/models/` through sherpa-onnx, or
-/// whisper.cpp for ASR models on the `whisper` runtime.
+/// the offline ASR engine named by the registry.
 #[derive(Clone, Debug)]
 pub struct SherpaProvider {
     registry: Registry,
@@ -234,10 +234,18 @@ impl SherpaProvider {
 
     /// The profile's ASR model on whichever runtime the registry names.
     pub fn load_any_asr(&self, id: &str) -> Result<Box<dyn Asr + Send>> {
-        if self.registry.require(id)?.runtime == whisper::RUNTIME {
-            Ok(Box::new(self.load_whisper(id)?))
-        } else {
-            Ok(Box::new(self.load_asr(id)?))
+        match self.registry.require(id)?.runtime.as_str() {
+            whisper::RUNTIME => Ok(Box::new(self.load_whisper(id)?)),
+            crate::transcribe::RUNTIME => {
+                let (entry, root) = self.installed_on(id, Role::Asr, crate::transcribe::RUNTIME)?;
+                let path = model_path(entry, &root, MODEL)?;
+                Ok(Box::new(crate::transcribe::TranscribeAsr::load(
+                    entry,
+                    Path::new(&path),
+                    threads(entry, DEFAULT_THREADS)?,
+                )?))
+            }
+            _ => Ok(Box::new(self.load_asr(id)?)),
         }
     }
 }
@@ -411,7 +419,8 @@ pub(crate) fn check_archive_files(
             },
             ("onnx", Role::Live) => &[ENCODER, DECODER, JOINER, TOKENS],
             ("onnx", Role::Diarization) => &[SEGMENTATION],
-            ("onnx", Role::Vad | Role::SpeakerEmbedding) | ("whisper", Role::Asr) => &[MODEL],
+            ("onnx", Role::Vad | Role::SpeakerEmbedding)
+            | (whisper::RUNTIME | crate::transcribe::RUNTIME, Role::Asr) => &[MODEL],
             _ => continue,
         };
         for &path in required {

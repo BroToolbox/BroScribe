@@ -253,6 +253,15 @@ class VerifierTests(unittest.TestCase):
     def test_complete_bundle_passes(self):
         self.assertEqual(self.problems(make_bundle(self.root), complete=True), [])
 
+    def test_only_refresh_accepts_a_bundle_from_before_the_gguf_helper(self):
+        app = make_bundle(self.root)
+        (app / "Contents/MacOS/broscribe-transcribe").unlink()
+        self.assertEqual(self.problems(app), ["missing Contents/MacOS/broscribe-transcribe"])
+        self.assertEqual(verify.check_bundle(verify.Bundle(app), [], True, refreshing=True), [])
+        (app / "Contents/MacOS/broscribe-worker").unlink()
+        self.assertEqual(verify.check_bundle(verify.Bundle(app), [], True, refreshing=True),
+                         ["missing Contents/MacOS/broscribe-worker"])
+
     def test_outer_daemon_copy_is_rejected(self):
         app = make_bundle(self.root)
         (app / "Contents/MacOS/broscribed").write_bytes(b"duplicate")
@@ -320,6 +329,7 @@ class VerifierTests(unittest.TestCase):
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         paths = [app / path for path in ("Contents/MacOS/broscribe-worker", "Contents/MacOS/broscribe",
+                                         "Contents/MacOS/broscribe-transcribe",
                                          "Contents/MacOS/broscribe-update-runner", verify.HELPER, "")]
         logged = calls.read_text().splitlines()
         self.assertEqual(len(logged), len(paths) + 1)

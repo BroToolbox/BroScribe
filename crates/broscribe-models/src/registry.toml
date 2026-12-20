@@ -1,5 +1,5 @@
 # Built-in model registry (design §8.3). SHA-256 and sizes were computed from the
-# downloaded files on 2026-11-14. A user file <data_dir>/models.toml with the same
+# downloaded files. A user file <data_dir>/models.toml with the same
 # [[model]] format adds models or replaces entries with the same id.
 
 [[model]]
@@ -347,6 +347,74 @@ bytes = 250807309
 archive = true
 path_in_archive_root = "sherpa-onnx-moonshine-base-en-int8"
 
+# Handy v0.10.3, src-tauri/src/catalog/catalog.json (Q8_0, transcribe.cpp 0.6.0).
+# FLEURS test scores use the same WER/CER bands as Parakeet above. Summary
+# bars are provisional. Speed uses the 4750U CPU results (5.09x and 18.93x
+# realtime), closest to the Whisper small and Parakeet v3 tiers respectively.
+[[model]]
+id = "cohere-transcribe-2.0"
+display_name = "Cohere Transcribe 2"
+roles = ["asr"]
+runtime = "transcribe"
+runtime_label = "transcribe.cpp · GGUF Q8_0"
+platforms = ["macos", "windows", "linux"]
+languages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
+accuracy = 5
+speed = 4
+language_scores = { ar = 3, de = 5, el = 4, en = 5, es = 5, fr = 5, it = 5, ja = 5, ko = 5, nl = 5, pl = 5, pt = 5, vi = 5, zh = 4 }
+license = "Apache-2.0"
+license_verified = true
+accepts_hotwords = false
+live_model = "parakeet-tdt-0.6b-v3"
+
+[model.params]
+language = "auto"
+model = "cohere-transcribe-2.0-Q8_0.gguf"
+num_threads = 4
+
+[[model.files]]
+url = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf"
+sha256 = "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+bytes = 2352361856
+
+# Public-domain English example for setup try --model-example.
+[[model.files]]
+url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav"
+sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
+bytes = 352078
+
+[[model]]
+id = "cohere-transcribe-2.0-nano"
+display_name = "Cohere Transcribe 2 Nano"
+roles = ["asr"]
+runtime = "transcribe"
+runtime_label = "transcribe.cpp · GGUF Q8_0"
+platforms = ["macos", "windows", "linux"]
+languages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
+accuracy = 4
+speed = 5
+language_scores = { ar = 3, de = 5, el = 3, en = 5, es = 5, fr = 5, it = 5, ja = 5, ko = 5, nl = 4, pl = 4, pt = 5, vi = 4, zh = 3 }
+license = "Apache-2.0"
+license_verified = true
+accepts_hotwords = false
+live_model = "parakeet-tdt-0.6b-v3"
+
+[model.params]
+language = "auto"
+model = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+num_threads = 4
+
+[[model.files]]
+url = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf"
+sha256 = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+bytes = 527797280
+
+# Public-domain English example for setup try --model-example.
+[[model.files]]
+url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav"
+sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
+bytes = 352078
+
 # ---------------------------------------------------------------------------
 # Profiles (design §4.1, §8.3): named presets offered by `setup --profile` and
 # `reprocess --profile` (the desktop setup assistant picks individual ASR models
@@ -397,6 +465,22 @@ id = "moonshine-base"
 description = "Moonshine Base"
 vad = "silero-vad"
 asr = "moonshine-base"
+diarization = "pyannote-segmentation-3.0"
+speaker_embedding = "nemo-titanet-large"
+
+[[profile]]
+id = "cohere-transcribe-2.0"
+description = "Cohere Transcribe 2"
+vad = "silero-vad"
+asr = "cohere-transcribe-2.0"
+diarization = "pyannote-segmentation-3.0"
+speaker_embedding = "nemo-titanet-large"
+
+[[profile]]
+id = "cohere-transcribe-2.0-nano"
+description = "Cohere Transcribe 2 Nano"
+vad = "silero-vad"
+asr = "cohere-transcribe-2.0-nano"
 diarization = "pyannote-segmentation-3.0"
 speaker_embedding = "nemo-titanet-large"
 

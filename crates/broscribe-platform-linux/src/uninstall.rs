@@ -595,6 +595,7 @@ mod tests {
             "broscribe-app",
             "broscribed",
             "broscribe-worker",
+            "broscribe-transcribe",
             "broscribe-update-runner",
             "LICENSE",
             "NOTICE",
@@ -651,6 +652,7 @@ mod tests {
             "reinstalled",
         ] {
             run("install.sh", &[]);
+            assert!(prefix.join("broscribe-transcribe").is_file());
             match mode {
                 "symlink" => {
                     std::fs::remove_file(&desktop).unwrap();

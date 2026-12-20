@@ -124,7 +124,7 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
     for language in ("CFLAGS", "CXXFLAGS"):
         name = f"{language}_{target_key}"
         env[name] = " ".join(value for value in (env.get(name), maps) if value)
-    # Invalidate stale whisper-rs-sys CMake outputs whenever native compiler
+    # Invalidate stale GGML CMake outputs whenever native compiler
     # prefix-map flags change (mirrors bundle-macos.sh).
     stamp_payload = json.dumps({
         "target": target,
@@ -142,8 +142,9 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         if not stamp_file.is_file() or stamp_file.read_text(encoding="utf-8").strip() != native_stamp:
             build_dir = release_dir / "build"
             if build_dir.is_dir():
-                for child in build_dir.glob("whisper-rs-sys*"):
-                    shutil.rmtree(child)
+                for native in ("whisper-rs-sys", "transcribe-cpp-sys"):
+                    for child in build_dir.glob(native + "*"):
+                        shutil.rmtree(child)
     # --config appends these to the repository's MSVC +crt-static rustflags.
     # RUSTFLAGS would discard that required target policy. The flags go in a
     # file: Git Bash's argument parser turns the escaped backslashes of an

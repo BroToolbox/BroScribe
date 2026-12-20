@@ -615,7 +615,11 @@ pub fn best_speech_model<'a>(
 /// Runtimes the loaders accept for `role`.
 fn role_runtimes(role: Role) -> &'static [&'static str] {
     match role {
-        Role::Asr => &[crate::sherpa::RUNTIME, crate::whisper::RUNTIME],
+        Role::Asr => &[
+            crate::sherpa::RUNTIME,
+            crate::whisper::RUNTIME,
+            crate::transcribe::RUNTIME,
+        ],
         Role::Vad => &[crate::sherpa::RUNTIME, BUILTIN_RUNTIME],
         Role::Live | Role::Diarization | Role::SpeakerEmbedding => &[crate::sherpa::RUNTIME],
         Role::TextEmbedding => &[crate::text_embedding::RTEN_RUNTIME],
@@ -1286,6 +1290,55 @@ live_model = "parakeet-tdt-0.6b-v3"
             .apply(&Profile::default());
         assert_eq!(profile.asr, "moonshine-base");
         assert_eq!(r.live_model(&profile).unwrap().id, "parakeet-tdt-0.6b-v3");
+    }
+
+    #[test]
+    fn cohere_ggufs_are_scored_offline_models_with_a_separate_live_dependency() {
+        let reg = Registry::builtin().unwrap();
+        for (id, bytes, accuracy, speed, scores) in [
+            (
+                "cohere-transcribe-2.0",
+                2_352_361_856_u64,
+                5,
+                4,
+                [3, 5, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4],
+            ),
+            (
+                "cohere-transcribe-2.0-nano",
+                527_797_280,
+                4,
+                5,
+                [3, 5, 3, 5, 5, 5, 5, 5, 5, 4, 4, 5, 4, 3],
+            ),
+        ] {
+            let entry = reg.require_as(id, Role::Asr).unwrap();
+            assert_eq!(entry.runtime, crate::transcribe::RUNTIME);
+            assert_eq!(entry.roles, [Role::Asr]);
+            assert_eq!(entry.license, "Apache-2.0");
+            assert!(entry.license_verified && !entry.accepts_hotwords);
+            let name = format!("{id}-Q8_0.gguf");
+            assert_eq!(entry.param_str("model").unwrap(), Some(name.as_str()));
+            assert_eq!(entry.files[0].file_name(), name);
+            assert_eq!(entry.files[0].bytes, bytes);
+            assert_eq!((entry.accuracy, entry.speed), (Some(accuracy), Some(speed)));
+            assert_eq!(entry.languages.len(), 14);
+            assert_eq!(entry.language_scores.len(), 14);
+            for (lang, score) in "ar de el en es fr it ja ko nl pl pt vi zh"
+                .split_whitespace()
+                .zip(scores)
+            {
+                assert_eq!(
+                    language_score(entry, lang),
+                    LanguageSupport::Score(score),
+                    "{id} {lang}"
+                );
+            }
+            assert!(is_recommended(entry, &["pt-BR".into(), "fr".into()]));
+            assert_eq!(language_score(entry, "ru"), LanguageSupport::Unsupported);
+            let profile = reg.profile(id).unwrap().apply(&Profile::default());
+            assert_eq!(profile.asr, id);
+            assert_eq!(reg.live_model(&profile).unwrap().id, "parakeet-tdt-0.6b-v3");
+        }
     }
 
     #[test]

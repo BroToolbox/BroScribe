@@ -99,12 +99,13 @@ fn proc_info_in(proc: &Path, pid: u32) -> Option<ProcessInfo> {
     })
 }
 
-/// BroScribe's executables: daemon, app, CLI and worker.
-const OWN_BINARIES: [&str; 4] = [
+/// BroScribe's executables: daemon, app, CLI and inference workers.
+const OWN_BINARIES: [&str; 5] = [
     "broscribed",
     "broscribe-app",
     "broscribe",
     "broscribe-worker",
+    "broscribe-transcribe",
 ];
 /// Players BroScribe starts for playback and audio checks.
 const PLAYERS: [&str; 1] = ["ffplay"];

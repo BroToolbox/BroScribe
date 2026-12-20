@@ -163,7 +163,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="$macos_min"
 export SHERPA_ONNX_LIB_DIR="$sherpa_lib"
 
-# whisper-rs-sys builds whisper.cpp through the cmake crate, which keeps the C
+# Both GGML runtimes build through the cmake crate, which keeps the C
 # flags and MACOSX_DEPLOYMENT_TARGET out of Cargo's view: its build script
 # reruns only when its headers, a few bindgen variables or the Rust flags
 # change, so a cached build would ship the paths and minimum of an earlier one.
@@ -173,13 +173,15 @@ export SHERPA_ONNX_LIB_DIR="$sherpa_lib"
 native_flags="$(env | LC_ALL=C sort | grep -E '^(CFLAGS|CXXFLAGS|HOST_CFLAGS|HOST_CXXFLAGS|TARGET_CFLAGS|TARGET_CXXFLAGS|CC|CXX|AR|CMAKE|SDKROOT|DEVELOPER_DIR|MACOSX_DEPLOYMENT_TARGET)(=|_|-)' | shasum -a 256 | awk '{print $1}')"
 native_stamp="$out/.broscribe-native-build-flags"
 if [[ ! -f "$native_stamp" ]] || [[ "$(cat "$native_stamp")" != "$native_flags" ]]; then
-    rm -rf "$target_dir/$triple/release/build/whisper-rs-sys" \
-        "$target_dir/$triple/release/build/whisper-rs-sys-"*
+    for native in whisper-rs-sys transcribe-cpp-sys; do
+        rm -rf "$target_dir/$triple/release/build/$native" \
+            "$target_dir/$triple/release/build/$native-"*
+    done
 fi
 
-binaries=(broscribe-app broscribe broscribe-worker broscribe-update-runner broscribed)
+binaries=(broscribe-app broscribe broscribe-worker broscribe-transcribe broscribe-update-runner broscribed)
 cargo build --release --locked --target "$triple" \
-    -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner
+    -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 printf '%s\n' "$native_flags" > "$native_stamp"
 
 # `cargo pkgid` prints e.g. `path+file:///…/crates/broscribe-app#0.1.0`
@@ -229,7 +231,7 @@ mkdir -p "$app/Contents/MacOS" "$resources" \
 # and the helper finds the worker and app in the outer Contents/MacOS.
 # `broscribe update` copies broscribe-update-runner from beside itself to a
 # folder outside the app and runs it from there while BroScribe is replaced.
-for binary in broscribe-app broscribe-worker broscribe broscribe-update-runner; do
+for binary in broscribe-app broscribe-worker broscribe-transcribe broscribe broscribe-update-runner; do
     cp "$out/$binary" "$app/Contents/MacOS/$binary"
 done
 cp "$out/broscribed" "$helper/Contents/MacOS/broscribed"

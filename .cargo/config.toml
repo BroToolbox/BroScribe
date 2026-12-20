@@ -13,6 +13,9 @@ global-min-publish-age = "3 days"
 # instead of downloading. An explicit SHERPA_ONNX_LIB_DIR in the environment
 # (scripts/build-target.sh, scripts/bundle-macos.sh) takes precedence.
 [env]
+# Compile portable GGML CPU kernels rather than tuning to the build host.
+# MSVC uses the same static CRT as the other native dependencies.
+TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DTRANSCRIBE_X86_CONSERVATIVE=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"
 SHERPA_ONNX_LIB_DIR = { value = "third_party/sherpa-onnx/lib", relative = true }
 
 # Match the pinned sherpa-onnx Windows /MT libraries. The target wrapper also

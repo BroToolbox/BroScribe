@@ -74,6 +74,7 @@ BUILD_INFO = Path("Contents/Resources/build-info.json")
 CLI = Path("Contents/MacOS/broscribe")
 GUI = Path("Contents/MacOS/broscribe-app")
 WORKER = Path("Contents/MacOS/broscribe-worker")
+TRANSCRIBE = Path("Contents/MacOS/broscribe-transcribe")
 DAEMON = HELPER / "Contents/MacOS/broscribed"
 ADMISSION = ("update", "admission")
 # Agent answers that refuse the admission: something records or holds the
@@ -612,7 +613,8 @@ class Updater:
     def wait_for_agent_exit(self, app: Path, data_dir: Path) -> None:
         self.wait_until(lambda: not self.running(app / DAEMON) and self.agent_absent(app, data_dir),
                         "the unregistered agent to exit")
-        self.wait_until(lambda: not self.running(app / WORKER), "workers to exit")
+        self.wait_until(lambda: not self.running(app / WORKER) and not self.running(app / TRANSCRIBE),
+                        "workers to exit")
 
     def quit_rejected_gui(self, app: Path) -> None:
         gui = app / GUI

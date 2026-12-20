@@ -2007,6 +2007,7 @@ mod tests {
             "broscribe-integrations",
             "broscribed",
             "broscribe-worker",
+            "broscribe-transcribe",
         ]
         .iter()
         .map(|c| crates.join(c).join("src"))
