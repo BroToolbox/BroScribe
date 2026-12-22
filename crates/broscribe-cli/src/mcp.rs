@@ -1118,16 +1118,8 @@ impl UtteranceHit {
 /// every search call. Evicted after 5 minutes idle or when model files change.
 const TEXT_MODEL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-#[derive(PartialEq, Eq)]
-struct TextModelCacheKey {
-    model_id: String,
-    model_dir: PathBuf,
-    models_bytes: Option<Vec<u8>>,
-    verified_bytes: Vec<u8>,
-}
-
 struct CachedTextModel {
-    key: TextModelCacheKey,
+    key: vectors::LocalTextModelKey,
     model: Arc<vectors::TextModel>,
     last_used: std::time::Instant,
 }
@@ -1169,63 +1161,29 @@ impl TextModelCache {
         secrets: &dyn SecretStore,
         execution: &ExecutionContext,
     ) -> Result<Arc<vectors::TextModel>> {
-        let model_id = config.profile.text_embedding.trim();
-        // Only cache verified local registry models; parse `models.toml` once
-        // from the exact bytes stored in the cache key and build the local
-        // embedder from that same registry entry (no reopen / no remote path).
-        if !model_id.is_empty()
-            && !broscribe_core::config::is_text_embedding_off(model_id)
-            && !model_id.contains(':')
-        {
-            let models_path = data_dir.join("models.toml");
-            if let Ok(models_bytes) = Config::read_optional_bytes(&models_path)
-                && let Ok(registry) = broscribe_models::Registry::load_from_bytes(
-                    &models_path,
-                    models_bytes.as_deref(),
-                )
-                && let Some(entry) = registry.get(model_id)
+        if let Some(spec) = vectors::resolve_local_text_model(config, data_dir) {
+            let now = std::time::Instant::now();
             {
-                let resolved_dir = broscribe_models::ModelStore::new(data_dir)
-                    .model_dir(model_id)
-                    .ok();
-                let verified_bytes = resolved_dir.as_ref().and_then(|dir| {
-                    std::fs::read(dir.join(broscribe_models::store::VERIFIED_MARKER)).ok()
-                });
-                let cache_key =
-                    resolved_dir
-                        .zip(verified_bytes)
-                        .map(|(model_dir, verified_bytes)| TextModelCacheKey {
-                            model_id: model_id.to_owned(),
-                            model_dir,
-                            models_bytes,
-                            verified_bytes,
-                        });
-                let now = std::time::Instant::now();
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = guard.as_mut()
+                    && cached.key == spec.key
+                    && now.duration_since(cached.last_used) < self.ttl
                 {
-                    let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(key) = &cache_key
-                        && let Some(cached) = guard.as_mut()
-                        && cached.key == *key
-                        && now.duration_since(cached.last_used) < self.ttl
-                    {
-                        cached.last_used = now;
-                        return Ok(Arc::clone(&cached.model));
-                    }
-                    *guard = None;
+                    cached.last_used = now;
+                    return Ok(Arc::clone(&cached.model));
                 }
-                let loaded = Arc::new(vectors::local_text_model_from_entry(entry, data_dir)?);
-                if let Some(key) = cache_key
-                    && loaded.embedder().is_some()
-                {
-                    *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTextModel {
-                        key,
-                        model: Arc::clone(&loaded),
-                        last_used: now,
-                    });
-                    self.wake.notify_one();
-                }
-                return Ok(loaded);
+                *guard = None;
             }
+            let loaded = Arc::new(spec.load(data_dir)?);
+            if loaded.embedder().is_some() {
+                *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTextModel {
+                    key: spec.key,
+                    model: Arc::clone(&loaded),
+                    last_used: now,
+                });
+                self.wake.notify_one();
+            }
+            return Ok(loaded);
         }
         // Release any previously cached local model when semantic search is
         // turned off, switched to a remote provider, or unverified.
@@ -5686,7 +5644,7 @@ mod tests {
 
         // An entry older than TTL is evicted immediately by `evict_if_idle`.
         *cache.slot.lock().unwrap() = Some(CachedTextModel {
-            key: TextModelCacheKey {
+            key: vectors::LocalTextModelKey {
                 model_id: "fake-local".into(),
                 model_dir: data_dir.join("models").join("fake-local"),
                 models_bytes: None,

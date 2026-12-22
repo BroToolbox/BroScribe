@@ -511,7 +511,10 @@ fn merge_roster(
                 && let Some(key) = email_key
             {
                 existing.email = member.email.clone();
-                by_email.entry(key).or_insert(idx);
+                by_email
+                    .entry(key)
+                    .and_modify(|cur| *cur = (*cur).min(idx))
+                    .or_insert(idx);
                 if let Some(indices) = by_name_no_email.get_mut(&union_folded[idx]) {
                     indices.retain(|&i| i != idx);
                 }
@@ -648,5 +651,41 @@ mod tests {
                 "{helper}"
             );
         }
+    }
+
+    #[test]
+    fn merge_roster_email_upgrade_keeps_earliest_member_precedence() {
+        let mut union = vec![
+            broscribe_readers::RosterMember {
+                name: "Alice Example".into(),
+                email: None,
+                is_self: false,
+            },
+            broscribe_readers::RosterMember {
+                name: "Other Example".into(),
+                email: Some("a@example.test".into()),
+                is_self: false,
+            },
+        ];
+        let snapshot = vec![
+            broscribe_readers::RosterMember {
+                name: "Alice Example".into(),
+                email: Some("a@example.test".into()),
+                is_self: false,
+            },
+            broscribe_readers::RosterMember {
+                name: "Bob Example".into(),
+                email: Some("a@example.test".into()),
+                is_self: true,
+            },
+        ];
+        merge_roster(&mut union, &snapshot);
+        assert_eq!(union.len(), 2);
+        assert_eq!(union[0].email.as_deref(), Some("a@example.test"));
+        assert!(
+            union[0].is_self,
+            "earliest upgraded member must win is_self"
+        );
+        assert!(!union[1].is_self);
     }
 }

@@ -113,8 +113,8 @@ pub use person_merge::{
     review_person_duplicates,
 };
 pub(crate) use person_merge::{
-    check_meeting_write, check_meeting_write_against, check_profile_write, merge_redirect_path,
-    pending_meeting_write_source,
+    check_meeting_write, check_meeting_write_against, check_profile_write, check_profile_writes,
+    merge_redirect_path, pending_meeting_write_source,
 };
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
@@ -4036,12 +4036,17 @@ pub fn review_work_using(
     };
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => Some(index),
-        _ => None,
+    let pending_state = Index::pending_review_state(lib.root())?;
+    let index = if pending_state.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
     };
     let pending = if index.is_some() {
-        Index::pending_review_meetings(lib.root())?
+        pending_state.meetings
     } else {
         BTreeSet::new()
     };
@@ -4098,14 +4103,18 @@ pub fn live_reviews_and_namings_indexed(
     Vec<crate::live_identity::LiveReviewMeeting>,
     Vec<crate::live_identity::RecordedSpeakerNaming>,
 )> {
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => Some(index),
-        _ => None,
+    let pending = Index::pending_review_state(lib.root())?;
+    let index = if pending.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
     };
     if let Some(index) = index {
-        let pending = Index::pending_review_meetings(lib.root())?;
         let mut files = ReviewFiles::new(lib);
-        live_reviews_and_namings_from_index(&index, &pending, &mut files)
+        live_reviews_and_namings_from_index(&index, &pending.meetings, &mut files)
     } else {
         crate::live_identity::live_reviews_and_namings(lib)
     }
@@ -4120,10 +4129,11 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
         Err(error) => return Err(error),
     };
     index.read_snapshot(|| {
-        if !index.review_evidence_ready()? {
+        let pending_state = Index::pending_review_state(lib.root())?;
+        if pending_state.rebuild || !index.review_evidence_ready()? {
             return Ok(review_work(lib, config)?.decision_count());
         }
-        let pending = Index::pending_review_meetings(lib.root())?;
+        let pending = pending_state.meetings;
         let mut files = ReviewFiles::new(lib);
         let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
         let checks =
@@ -4176,10 +4186,11 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         Err(error) => return Err(error),
     };
     index.read_snapshot(|| {
-        if !index.review_evidence_ready()? {
+        let pending_state = Index::pending_review_state(lib.root())?;
+        if pending_state.rebuild || !index.review_evidence_ready()? {
             return unindexed();
         }
-        let pending = Index::pending_review_meetings(lib.root())?;
+        let pending = pending_state.meetings;
         let mut files = ReviewFiles::new(lib);
         let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
         Ok(naming_count(&queue, true))

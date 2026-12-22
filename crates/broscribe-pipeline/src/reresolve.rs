@@ -177,6 +177,10 @@ pub(crate) struct Planned {
 }
 
 impl Planned {
+    pub(crate) fn base(&self) -> &Meeting {
+        &self.base
+    }
+
     pub(crate) fn publication(&self) -> Result<TranscriptRevision> {
         TranscriptRevision::capture(&self.meeting)
     }

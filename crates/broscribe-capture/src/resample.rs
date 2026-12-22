@@ -81,8 +81,9 @@ impl Resampler {
         let step = in_rate / out_rate;
         let passthrough = (step - 1.0).abs() < 1e-12;
         let rounded = step.round();
-        let int_step = (!passthrough && rounded >= 2.0 && (step - rounded).abs() < 1e-12)
-            .then_some(rounded as u64);
+        let int_step =
+            (!passthrough && (2.0..=1e6).contains(&rounded) && (step - rounded).abs() < 1e-12)
+                .then_some(rounded as u64);
         let rational = (!passthrough && int_step.is_none())
             .then(|| exact_rational(step))
             .flatten();
@@ -293,24 +294,6 @@ impl Resampler {
             } else {
                 (buf_end - half - 1 - pad).min(fed - half - 1)
             };
-            let step_usize = int_step as usize;
-            let max_x4_base = max_interior_base - 3 * int_step as i64;
-            while n + 4 <= out.len() {
-                let base = (prod * int_step) as i64;
-                if base > max_x4_base {
-                    break;
-                }
-                let off = (base + 1 - half - buf_start) as usize;
-                let dst: &mut [f32; 4] = (&mut out[n..n + 4]).try_into().unwrap();
-                dot4_padded(
-                    &slice[off..off + 3 * step_usize + stride],
-                    step_usize,
-                    weights_padded,
-                    dst,
-                );
-                n += 4;
-                prod += 4;
-            }
             while n < out.len() {
                 let base = (prod * int_step) as i64;
                 if base > max_interior_base {
@@ -580,33 +563,6 @@ fn dot_padded(samples: &[f32], weights: &[f32]) -> f32 {
         }
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
-}
-
-#[inline]
-fn dot4_padded(samples: &[f32], step: usize, weights: &[f32], out: &mut [f32; 4]) {
-    let n = weights.len();
-    let (w_chunks, _) = weights.as_chunks::<8>();
-    let (s0, _) = samples[..n].as_chunks::<8>();
-    let (s1, _) = samples[step..step + n].as_chunks::<8>();
-    let (s2, _) = samples[2 * step..2 * step + n].as_chunks::<8>();
-    let (s3, _) = samples[3 * step..3 * step + n].as_chunks::<8>();
-    let mut a0 = [0.0f32; 8];
-    let mut a1 = [0.0f32; 8];
-    let mut a2 = [0.0f32; 8];
-    let mut a3 = [0.0f32; 8];
-    for ((((wc, c0), c1), c2), c3) in w_chunks.iter().zip(s0).zip(s1).zip(s2).zip(s3) {
-        for lane in 0..8 {
-            let w = wc[lane];
-            a0[lane] += c0[lane] * w;
-            a1[lane] += c1[lane] * w;
-            a2[lane] += c2[lane] * w;
-            a3[lane] += c3[lane] * w;
-        }
-    }
-    out[0] = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
-    out[1] = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
-    out[2] = ((a2[0] + a2[1]) + (a2[2] + a2[3])) + ((a2[4] + a2[5]) + (a2[6] + a2[7]));
-    out[3] = ((a3[0] + a3[1]) + (a3[2] + a3[3])) + ((a3[4] + a3[5]) + (a3[6] + a3[7]));
 }
 
 #[inline]

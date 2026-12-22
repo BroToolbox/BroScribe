@@ -606,7 +606,6 @@ pub struct InvalidJob {
     pub error: String,
 }
 
-/// Every job record read in one pass of the queue folder, at one time:
 /// Snapshot of currently active, edit-blocking jobs (`kind != TRANSLATE_KIND`)
 /// captured once under the queue lock so multi-meeting checks avoid re-locking
 /// and re-listing `.queue/` for every meeting.
@@ -637,6 +636,7 @@ impl ActiveJobSnapshot {
     }
 }
 
+/// Every job record read in one pass of the queue folder, at one time:
 /// listings, scheduling order and diagnostics computed from it agree.
 #[derive(Clone, Debug)]
 pub struct QueueSnapshot {
@@ -4097,8 +4097,6 @@ pub fn matches_naming_revision(
     }
 }
 
-/// A pending refresh can carry a renewed confirmation through consecutive
-/// edits only while its original speaker, audio and forget checks still hold.
 /// Operation-scoped snapshot of claimable confirmation jobs runnable by `lib`,
 /// grouped by `meeting_id` so multi-meeting history captures scan `.queue` once
 /// instead of O(M * J).
@@ -4123,6 +4121,8 @@ impl ConfirmationSnapshot {
     }
 }
 
+/// A pending refresh can carry a renewed confirmation through consecutive
+/// edits only while its original speaker, audio and forget checks still hold.
 pub(crate) fn pending_reconfirmation(
     lib: &Library,
     meeting: &crate::schema::Meeting,

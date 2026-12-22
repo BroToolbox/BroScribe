@@ -527,34 +527,35 @@ pub(crate) fn interpolate_linear_range(x: &[f32], base: f64, step: f64, out: &mu
             let pos7 = base + (i + 7) as f64 * step;
             let b0 = pos0.floor();
             let b7 = pos7.floor();
-            let start0 = b0 as i64 - (SINC_HALF as i64 - 1);
-            if b7 as i64 == b0 as i64 + 7
-                && start0 >= 0
-                && (start0 as usize) + SINC_TAPS + 7 <= x.len()
-            {
-                let s0 = (pos0 - b0) * INTERP_PHASES as f64;
-                let s7 = (pos7 - b7) * INTERP_PHASES as f64;
-                let q0 = (s0 as usize).min(INTERP_PHASES - 1);
-                let q7 = (s7 as usize).min(INTERP_PHASES - 1);
-                if q0 == q7 {
-                    let qf = q0 as f64;
-                    let mut alphas = [0.0f32; 8];
-                    for (k, slot) in alphas.iter_mut().enumerate() {
-                        let pos = base + (i + k) as f64 * step;
-                        let frac = pos - (b0 + k as f64);
-                        *slot = (frac * INTERP_PHASES as f64 - qf) as f32;
+            let min_base = (SINC_HALF - 1) as f64;
+            if b0.is_finite() && b7.is_finite() && b0 >= min_base && b7 < x.len() as f64 {
+                let b0_u = b0 as usize;
+                let b7_u = b7 as usize;
+                let start0 = b0_u - (SINC_HALF - 1);
+                if b7_u == b0_u + 7 && start0.saturating_add(SINC_TAPS + 7) <= x.len() {
+                    let s0 = (pos0 - b0) * INTERP_PHASES as f64;
+                    let s7 = (pos7 - b7) * INTERP_PHASES as f64;
+                    let q0 = (s0 as usize).min(INTERP_PHASES - 1);
+                    let q7 = (s7 as usize).min(INTERP_PHASES - 1);
+                    if q0 == q7 {
+                        let qf = q0 as f64;
+                        let mut alphas = [0.0f32; 8];
+                        for (k, slot) in alphas.iter_mut().enumerate() {
+                            let pos = base + (i + k) as f64 * step;
+                            let frac = pos - (b0 + k as f64);
+                            *slot = (frac * INTERP_PHASES as f64 - qf) as f32;
+                        }
+                        let dst: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
+                        dot_lerp_32_x8(
+                            &x[start0..start0 + SINC_TAPS + 7],
+                            &table[q0],
+                            &table[q0 + 1],
+                            alphas,
+                            dst,
+                        );
+                        i += 8;
+                        continue;
                     }
-                    let start = start0 as usize;
-                    let dst: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
-                    dot_lerp_32_x8(
-                        &x[start..start + SINC_TAPS + 7],
-                        &table[q0],
-                        &table[q0 + 1],
-                        alphas,
-                        dst,
-                    );
-                    i += 8;
-                    continue;
                 }
             }
         }

@@ -384,7 +384,7 @@ fn window_carries_echo(
     let mic_mean = (mic_sum / count as f64) as f32;
     let reference_mean = (reference_sum / win_len as f64) as f32;
     m.clear();
-    m.reserve(win_len.saturating_sub(m.capacity()));
+    m.reserve(win_len);
     let mut m_energy = 0.0f64;
     for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
         if selected {
@@ -494,7 +494,7 @@ fn frames_carry_echo(
     let workers = if rest.len() >= 2 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 16)
+            .clamp(1, 4)
             .min(rest.len())
     } else {
         1

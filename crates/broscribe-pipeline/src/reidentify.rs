@@ -447,28 +447,44 @@ impl Run<'_> {
                     true
                 }
                 Visit::Planned(plan) => {
-                    let source = origin == Origin::Source;
-                    let changes = plan.changes.clone();
-                    // Recorded before any file is written (see `recover`).
-                    input.in_flight = Some(InFlight {
-                        meeting_id: meeting.clone(),
-                        source,
-                        changes: changes.clone(),
-                        search_confirmation: Some(search_confirmation.clone()),
-                        search_revision: Some(plan.window_revision()),
-                        publication: Some(plan.publication()?),
-                    });
-                    save(tx, lease, None, &input)?;
-                    let mut index = Index::open(tx.root())?;
-                    reresolve::publish(tx, &mut index, *plan, Some(&search_confirmation))?;
-                    evidence.own_write(&lib)?;
-                    input.in_flight = None;
-                    commit(&mut input, generation, &meeting, source, &changes);
-                    line = Some(report(&mut input).summary());
-                    self.changed.push(meeting.clone());
-                    self.publications
-                        .push(TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?);
-                    true
+                    // Re-check queue idleness live right before publishing so a
+                    // job claimed after the batch snapshot took `active_jobs`
+                    // cannot be overwritten mid-batch.
+                    match Queue::open(tx.root())?
+                        .check_meeting_idle_except(plan.base(), reresolve::IGNORED_BUSY)
+                    {
+                        Ok(()) => {
+                            let source = origin == Origin::Source;
+                            let changes = plan.changes.clone();
+                            // Recorded before any file is written (see `recover`).
+                            input.in_flight = Some(InFlight {
+                                meeting_id: meeting.clone(),
+                                source,
+                                changes: changes.clone(),
+                                search_confirmation: Some(search_confirmation.clone()),
+                                search_revision: Some(plan.window_revision()),
+                                publication: Some(plan.publication()?),
+                            });
+                            save(tx, lease, None, &input)?;
+                            let mut index = Index::open(tx.root())?;
+                            reresolve::publish(tx, &mut index, *plan, Some(&search_confirmation))?;
+                            evidence.own_write(&lib)?;
+                            input.in_flight = None;
+                            commit(&mut input, generation, &meeting, source, &changes);
+                            line = Some(report(&mut input).summary());
+                            self.changed.push(meeting.clone());
+                            self.publications
+                                .push(TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?);
+                            true
+                        }
+                        Err(Error::LibraryBusy(_)) => {
+                            active_jobs = None;
+                            report(&mut input).mark_readable(&meeting);
+                            busy = true;
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             };
             match origin {

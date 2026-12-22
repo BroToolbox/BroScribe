@@ -1692,14 +1692,26 @@ pub fn identity_checks_indexed(
             return Ok(IdentityChecks::default());
         }
     }
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => Some(index),
-        _ => None,
+    let pending = Index::pending_review_state(lib.root())?;
+    let index = if pending.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
     };
     if let Some(index) = index {
-        let pending = Index::pending_review_meetings(lib.root())?;
         let mut files = ReviewFiles::new(lib);
-        run_indexed_checks(lib, &index, config, person, &pending, &mut files, true)
+        run_indexed_checks(
+            lib,
+            &index,
+            config,
+            person,
+            &pending.meetings,
+            &mut files,
+            true,
+        )
     } else {
         identity_checks(lib, person, config)
     }

@@ -1871,6 +1871,7 @@ impl MeetingView {
                 person_id: Option<&'a broscribe_core::PersonId>,
                 line_person: Option<&'a broscribe_core::PersonId>,
                 overlapping_speech: bool,
+                label: &'a str,
             }
             let locale = i18n::locale(cx);
             let translated = self.translation.active();
@@ -1902,6 +1903,7 @@ impl MeetingView {
                             person_id: line.person_id.as_ref(),
                             line_person: line.line_person.as_ref(),
                             overlapping_speech: line.overlapping_speech,
+                            label: &line.label,
                         };
                         let label_hit = *label_matches.entry(key).or_insert_with(|| {
                             fold_search_text(&line_label_in(locale, data, line))

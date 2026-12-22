@@ -956,21 +956,15 @@ fn auto_group_meeting_inner(
         speakers_after: 0,
         skipped: None,
     };
-    let (dir, mut meeting) = match dir_hint {
-        Some(dir) => match lib.load_meeting_without_segments_at(dir) {
-            Ok(m) if m.id == *meeting_id => (dir.to_path_buf(), m),
-            _ => {
-                let dir = lib.meeting_dir(meeting_id)?;
-                let m = lib.load_meeting_without_segments_at(&dir)?;
-                (dir, m)
-            }
-        },
-        None => {
-            let dir = lib.meeting_dir(meeting_id)?;
-            let m = lib.load_meeting_without_segments_at(&dir)?;
-            (dir, m)
-        }
-    };
+    let (dir, mut meeting) = tx.find_meeting_without_segments(meeting_id)?;
+    if let Some(hint) = dir_hint
+        && hint != dir
+    {
+        return Err(Error::InvalidInput(format!(
+            "folder {} is not the authoritative folder for meeting {meeting_id}",
+            hint.display()
+        )));
+    }
     out.speakers_before = count_shown(&meeting);
     out.speakers_after = out.speakers_before;
     let editable_err = match meeting.processing.status {

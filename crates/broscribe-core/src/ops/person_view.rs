@@ -95,12 +95,42 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
         .collect();
 
     let candidates = index.person_meeting_candidates_with_dirs(id)?;
-    let mut loaded: Vec<crate::schema::Meeting> = Vec::with_capacity(candidates.len());
+    let mut meetings = Vec::with_capacity(candidates.len());
+    let mut collect_meeting = |m: crate::schema::Meeting| {
+        let speakers: Vec<SpeakerId> = effective_speakers(&m)
+            .filter(|s| s.named_person() == Some(id))
+            .map(|s| s.id)
+            .collect();
+        let lines = effective_attribution(&m)
+            .iter()
+            .filter(|a| a.line_person() == Some(id))
+            .count();
+        let live_review: Vec<LiveReviewItem> = live_review_items(&m)
+            .into_iter()
+            .filter(|i| i.person_id.as_ref() == Some(id))
+            .collect();
+        if speakers.is_empty() && lines == 0 && live_review.is_empty() {
+            return;
+        }
+        meetings.push(PersonMeeting {
+            // `fold` from +0.0: an empty float `sum` is -0.0, which would
+            // serialize as `"talk_s": -0.0` for a line-only appearance.
+            talk_s: speakers
+                .iter()
+                .fold(0.0, |total, s| total + effective_talk_s(&m, *s)),
+            meeting_id: m.id,
+            title: m.title,
+            started_at: m.started_at,
+            speakers,
+            lines,
+            live_review,
+        });
+    };
     let mut missing: HashSet<&MeetingId> = HashSet::new();
     for (candidate, rel_dir) in &candidates {
         let dir = lib.root().join(rel_dir);
         match lib.load_meeting_without_words_at(&dir) {
-            Ok(m) if m.id == candidate.meeting_id => loaded.push(m),
+            Ok(m) if m.id == candidate.meeting_id => collect_meeting(m),
             _ => {
                 missing.insert(&candidate.meeting_id);
             }
@@ -121,43 +151,12 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
                 continue;
             };
             if missing.remove(&m.id) {
-                loaded.push(m);
+                collect_meeting(m);
                 if missing.is_empty() {
                     break;
                 }
             }
         }
-    }
-    let mut meetings = Vec::with_capacity(loaded.len());
-    for m in loaded {
-        let speakers: Vec<SpeakerId> = effective_speakers(&m)
-            .filter(|s| s.named_person() == Some(id))
-            .map(|s| s.id)
-            .collect();
-        let lines = effective_attribution(&m)
-            .iter()
-            .filter(|a| a.line_person() == Some(id))
-            .count();
-        let live_review: Vec<LiveReviewItem> = live_review_items(&m)
-            .into_iter()
-            .filter(|i| i.person_id.as_ref() == Some(id))
-            .collect();
-        if speakers.is_empty() && lines == 0 && live_review.is_empty() {
-            continue;
-        }
-        meetings.push(PersonMeeting {
-            // `fold` from +0.0: an empty float `sum` is -0.0, which would
-            // serialize as `"talk_s": -0.0` for a line-only appearance.
-            talk_s: speakers
-                .iter()
-                .fold(0.0, |total, s| total + effective_talk_s(&m, *s)),
-            meeting_id: m.id,
-            title: m.title,
-            started_at: m.started_at,
-            speakers,
-            lines,
-            live_review,
-        });
     }
     meetings.sort_by(|a, b| {
         b.started_at

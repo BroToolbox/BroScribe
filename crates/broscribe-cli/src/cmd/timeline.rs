@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use broscribe_core::library::MeetingLookup;
+use broscribe_core::library::TolerantMeetingLookup;
 use broscribe_core::ops::{
     Clip, ClipFiles, ClipSource, enqueue_playback_cache, locate_clip, locate_meeting_clip_at,
 };
@@ -178,10 +178,10 @@ struct Sample<'a> {
 type Meetings = HashMap<MeetingId, Option<(PathBuf, Meeting)>>;
 type ClipAvailability = HashMap<(MeetingId, Option<String>), bool>;
 
-fn sample_row<'a>(
-    lib: &Library,
+fn sample_row<'a, 'lib>(
+    lib: &'lib Library,
     cache: &Path,
-    lookup: &MeetingLookup<'_>,
+    lookup: &mut Option<Option<TolerantMeetingLookup<'lib>>>,
     person: &PersonId,
     vp: &'a Voiceprint,
     meetings: &mut Meetings,
@@ -191,7 +191,12 @@ fn sample_row<'a>(
     let found = source.meeting_id.as_ref().and_then(|id| {
         meetings
             .entry(id.clone())
-            .or_insert_with(|| lookup.find_without_words(id).ok())
+            .or_insert_with(|| {
+                let lookup = lookup
+                    .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
+                    .as_ref()?;
+                lookup.find_without_words(id).ok()
+            })
             .as_ref()
     });
     let meeting = found.map(|(_, m)| m);
@@ -247,7 +252,7 @@ pub(super) fn samples(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = person(&lib, reference)?;
     let prints = lib.load_voiceprints(&id)?;
-    let lookup = lib.meeting_lookup()?;
+    let mut lookup = None;
     let mut meetings = Meetings::new();
     let mut availability = ClipAvailability::new();
     let rows = prints
@@ -257,7 +262,7 @@ pub(super) fn samples(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
             sample_row(
                 &lib,
                 &ctx.paths.cache_dir,
-                &lookup,
+                &mut lookup,
                 &id,
                 vp,
                 &mut meetings,
@@ -419,11 +424,11 @@ mod tests {
             strength: Strength::Confirmed,
             created_at: broscribe_core::schema::now(),
         };
-        let lookup = lib.meeting_lookup().unwrap();
+        let mut lookup = None;
         let row = sample_row(
             &lib,
             dir.path(),
-            &lookup,
+            &mut lookup,
             &person,
             &vp,
             &mut Meetings::new(),

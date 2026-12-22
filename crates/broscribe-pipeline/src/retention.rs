@@ -1883,7 +1883,7 @@ impl Planner<'_> {
                 &self.stores,
                 &meeting,
                 (self.lib, &dir),
-                Some(self.preflight()),
+                dry_run.then(|| self.preflight()),
             )
             .0
         };

@@ -500,7 +500,11 @@ impl Backend<'_> {
                 ])
             )
         };
+        let mut seen_calendars = std::collections::HashSet::with_capacity(calendar_ids.len());
         for calendar_id in calendar_ids {
+            if !seen_calendars.insert(calendar_id.as_str()) {
+                continue;
+            }
             let url = events_url(calendar_id, GOOGLE_EVENTS_MAX_RESULTS);
             let if_none_match = cached.etags.get(calendar_id).map(String::as_str);
             let result =

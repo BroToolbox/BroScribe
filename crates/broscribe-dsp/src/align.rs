@@ -213,7 +213,7 @@ pub fn estimate_alignment(
     let workers = if spans.len() >= 4 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 16)
+            .clamp(1, 8)
     } else {
         1
     };
@@ -383,38 +383,85 @@ impl<'a> AlignedReference<'a> {
         out[valid..].fill(0.0);
     }
 
-    /// Mean-square energy per `frame`-sample block without materialising the track.
-    /// Computes RMS directly on the integer-aligned source slice (a fractional
-    /// sub-sample shift changes 10 ms frame energy by < 0.01 dB, avoiding
-    /// 32-tap sinc interpolation over the full track when only gating runs).
+    /// Mean-square energy per `frame`-sample block without materialising the full
+    /// track. Uses a zero-copy slice fast path when alignment is a constant
+    /// integer shift, and exact bounded-scratch sinc interpolation (parallelised
+    /// on long drifting tracks) when fractional drift is active.
     pub(crate) fn frame_energies(&self, frame: usize) -> Vec<f32> {
         let frame = frame.max(1);
         let n_frames = self.len.div_ceil(frame);
-        let mut out = Vec::with_capacity(n_frames);
-        let sys_len = self.system.len() as i64;
-        let step = 1.0 - self.drift_rate;
-        let mut start = 0usize;
-        while start < self.len {
-            let count = (self.len - start).min(frame);
-            let src_start = match self.constant_shift {
-                Some(shift) => start as i64 - shift,
-                None => (start as f64 * step - self.offset_samples).round() as i64,
-            };
-            let src_end = src_start + count as i64;
-            if src_end <= 0 || src_start >= sys_len || count == 0 {
-                out.push(0.0);
-            } else {
-                let copy_src = src_start.max(0) as usize;
-                let copy_end = src_end.min(sys_len) as usize;
-                let copy_len = copy_end - copy_src;
-                let ms = mean_square(&self.system[copy_src..copy_end]);
-                if copy_len == count {
-                    out.push(ms);
+        if let Some(shift) = self.constant_shift {
+            let mut out = Vec::with_capacity(n_frames);
+            let sys_len = self.system.len() as i64;
+            let mut start = 0usize;
+            while start < self.len {
+                let count = (self.len - start).min(frame);
+                let src_start = start as i64 - shift;
+                let src_end = src_start + count as i64;
+                if src_end <= 0 || src_start >= sys_len || count == 0 {
+                    out.push(0.0);
                 } else {
-                    out.push(ms * (copy_len as f32 / count as f32));
+                    let copy_src = src_start.max(0) as usize;
+                    let copy_end = src_end.min(sys_len) as usize;
+                    let copy_len = copy_end - copy_src;
+                    let ms = mean_square(&self.system[copy_src..copy_end]);
+                    if copy_len == count {
+                        out.push(ms);
+                    } else {
+                        out.push(ms * (copy_len as f32 / count as f32));
+                    }
+                }
+                start += count;
+            }
+            return out;
+        }
+
+        let block_frames = (65_536 / frame).max(1);
+        let eval_range = |start_frame: usize, end_frame: usize| -> Vec<f32> {
+            let mut buf = vec![0.0f32; block_frames * frame];
+            let mut energies = Vec::with_capacity(end_frame - start_frame);
+            let mut f = start_frame;
+            while f < end_frame {
+                let take_frames = (end_frame - f).min(block_frames);
+                let start = f * frame;
+                let count = (self.len - start).min(take_frames * frame);
+                let slice = &mut buf[..count];
+                self.fill_range(start, slice);
+                for chunk in slice.chunks(frame) {
+                    energies.push(mean_square(chunk));
+                }
+                f += take_frames;
+            }
+            energies
+        };
+
+        let workers = if self.len >= 500_000 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 8)
+                .min(n_frames.div_ceil(block_frames).max(1))
+        } else {
+            1
+        };
+        if workers <= 1 {
+            return eval_range(0, n_frames);
+        }
+        let frames_per_worker = n_frames.div_ceil(workers);
+        let mut parts: Vec<Vec<f32>> = vec![Vec::new(); workers];
+        std::thread::scope(|s| {
+            for (w, slot) in parts.iter_mut().enumerate() {
+                let f0 = (w * frames_per_worker).min(n_frames);
+                let f1 = ((w + 1) * frames_per_worker).min(n_frames);
+                if f0 < f1 {
+                    s.spawn(move || {
+                        *slot = eval_range(f0, f1);
+                    });
                 }
             }
-            start += count;
+        });
+        let mut out = Vec::with_capacity(n_frames);
+        for part in parts {
+            out.extend(part);
         }
         out
     }
@@ -437,7 +484,7 @@ pub fn align_reference(
     let workers = if view.constant_shift.is_none() && len >= 500_000 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 16)
+            .clamp(1, 8)
     } else {
         1
     };
@@ -668,5 +715,37 @@ mod tests {
         steep_drift.drift_ppm = 600.0;
         assert!(!steep_drift.is_consistent_linear_fit(90.0, 30.0));
         assert!(!good.is_consistent_linear_fit(300.0, 30.0));
+    }
+
+    #[test]
+    fn aligned_reference_frame_energies_match_materialized_reference() {
+        let rate = 16_000u32;
+        let frame = 160usize;
+        // Include sharp frame-boundary impulses so fractional interpolation matters.
+        let mut system = vec![0.0f32; 20_000];
+        for i in (0..system.len()).step_by(frame) {
+            system[i] = 0.9;
+            if i + 1 < system.len() {
+                system[i + 1] = -0.6;
+            }
+        }
+        for drift_ppm in [0.0, 125.0] {
+            let alignment = Alignment {
+                offset_s: 0.015_3,
+                drift_ppm,
+                windows: Vec::new(),
+            };
+            let materialized = align_reference(&system, system.len(), rate, &alignment, 0.005);
+            let expected = crate::activity::frame_energies(&materialized, frame);
+            let view = AlignedReference::new(&system, system.len(), rate, &alignment, 0.005);
+            let actual = view.frame_energies(frame);
+            assert_eq!(actual.len(), expected.len());
+            for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-6,
+                    "drift {drift_ppm} ppm frame {idx}: actual {a} != expected {e}"
+                );
+            }
+        }
     }
 }

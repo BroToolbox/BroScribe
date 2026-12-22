@@ -113,7 +113,7 @@ pub(crate) fn quantile(values: &[f32], p: f32) -> Option<f32> {
 }
 
 /// In-place `p`-quantile (0..=1) of `values` without cloning (`None` when empty).
-pub(crate) fn quantile_mut(values: &mut [f32], p: f32) -> Option<f32> {
+fn quantile_mut(values: &mut [f32], p: f32) -> Option<f32> {
     if values.is_empty() {
         return None;
     }

@@ -4994,9 +4994,10 @@ impl MeetingView {
             let target = (position_s as f32).clamp(0.0, *max);
             slider.update(cx, |s, cx| {
                 let current = s.value().start();
-                let second_changed = (current.max(0.0) as u64) != (target.max(0.0) as u64);
+                let threshold = (*max / 200.0).min(1.0);
+                let moved = (current - target).abs() >= threshold;
                 let endpoint_changed = (target == 0.0 || target == *max) && current != target;
-                if second_changed || endpoint_changed {
+                if moved || endpoint_changed {
                     s.set_value(target, window, cx);
                 }
             });

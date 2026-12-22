@@ -294,20 +294,15 @@ enum Outcome {
     Busy,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct CachedTextKey {
-    model_id: String,
-    model_dir: PathBuf,
-    models_bytes: Option<Vec<u8>>,
-    verified_bytes: Vec<u8>,
-}
-
 #[derive(Default)]
 pub(crate) struct WorkerModels {
     meeting: Option<(broscribe_core::config::Profile, ModelSet)>,
     speech: Option<(broscribe_core::config::Profile, SpeechModels)>,
     embedder: Option<(String, Box<dyn broscribe_models::SpeakerEmbedder + Send>)>,
-    text: Option<(CachedTextKey, std::sync::Arc<crate::vectors::TextModel>)>,
+    text: Option<(
+        crate::vectors::LocalTextModelKey,
+        std::sync::Arc<crate::vectors::TextModel>,
+    )>,
 }
 
 impl WorkerModels {
@@ -359,44 +354,18 @@ impl WorkerModels {
         secrets: &dyn broscribe_platform::SecretStore,
         execution: &broscribe_models::ExecutionContext,
     ) -> Result<std::sync::Arc<crate::vectors::TextModel>> {
-        let model_id = config.profile.text_embedding.trim();
-        if !model_id.is_empty()
-            && !broscribe_core::config::is_text_embedding_off(model_id)
-            && !model_id.contains(':')
-        {
-            let models_path = data_dir.join("models.toml");
-            if let Ok(models_bytes) =
-                broscribe_core::config::Config::read_optional_bytes(&models_path)
-                && let Ok(registry) = broscribe_models::Registry::load_from_bytes(
-                    &models_path,
-                    models_bytes.as_deref(),
-                )
-                && let Some(entry) = registry.get(model_id)
-                && let Ok(model_dir) =
-                    broscribe_models::ModelStore::new(data_dir).model_dir(model_id)
-                && let Ok(verified_bytes) =
-                    std::fs::read(model_dir.join(broscribe_models::store::VERIFIED_MARKER))
+        if let Some(spec) = crate::vectors::resolve_local_text_model(config, data_dir) {
+            if let Some((cached_key, cached_model)) = &self.text
+                && *cached_key == spec.key
             {
-                let key = CachedTextKey {
-                    model_id: model_id.to_owned(),
-                    model_dir,
-                    models_bytes,
-                    verified_bytes,
-                };
-                if let Some((cached_key, cached_model)) = &self.text
-                    && *cached_key == key
-                {
-                    return Ok(std::sync::Arc::clone(cached_model));
-                }
-                self.drop_all();
-                let loaded = std::sync::Arc::new(crate::vectors::local_text_model_from_entry(
-                    entry, data_dir,
-                )?);
-                if loaded.embedder().is_some() {
-                    self.text = Some((key, std::sync::Arc::clone(&loaded)));
-                }
-                return Ok(loaded);
+                return Ok(std::sync::Arc::clone(cached_model));
             }
+            self.drop_all();
+            let loaded = std::sync::Arc::new(spec.load(data_dir)?);
+            if loaded.embedder().is_some() {
+                self.text = Some((spec.key, std::sync::Arc::clone(&loaded)));
+            }
+            return Ok(loaded);
         }
         self.drop_all();
         Ok(std::sync::Arc::new(crate::vectors::text_model(

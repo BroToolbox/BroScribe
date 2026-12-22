@@ -23,7 +23,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const VOICEPRINTS_SCHEMA_VERSION: u32 = 1;
 
 /// Files without a `schema_version` predate versioning: v1.
-fn v1() -> u32 {
+pub(crate) fn v1() -> u32 {
     1
 }
 

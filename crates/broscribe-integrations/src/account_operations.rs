@@ -1216,12 +1216,12 @@ fn route_reads(
             *cached_counts.entry(&stamp.target).or_insert(0) += 1;
         }
     }
-    let mut prev_success: HashMap<&CalendarTarget, DateTime<Utc>> =
+    let mut prev_success: HashMap<&CalendarTarget, Option<DateTime<Utc>>> =
         HashMap::with_capacity(previous.len());
     for entry in previous {
-        if let Some(ts) = entry.last_success {
-            prev_success.entry(&entry.target).or_insert(ts);
-        }
+        prev_success
+            .entry(&entry.target)
+            .or_insert(entry.last_success);
     }
     let mut outcomes: HashMap<&CalendarTarget, &CalendarTargetOutcome> =
         HashMap::with_capacity(targets.len());
@@ -1233,7 +1233,7 @@ fn route_reads(
         .iter()
         .map(|target| {
             let cached_events = cached_counts.get(target).copied().unwrap_or(0);
-            let last_success = prev_success.get(target).copied();
+            let last_success = prev_success.get(target).copied().flatten();
             let outcome = outcomes.get(target).copied();
             let (last_success, copy) = match outcome {
                 Some(CalendarTargetOutcome::Available { .. }) => (Some(now), RouteCopy::Fresh),

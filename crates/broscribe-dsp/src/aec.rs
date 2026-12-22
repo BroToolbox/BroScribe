@@ -19,7 +19,7 @@ const PARALLEL_MIN_S: usize = 120;
 /// overhead bounded and chunk boundaries deterministic from track length alone.
 const MIN_CHUNK_FRAMES: usize = 6_000;
 /// Maximum number of deterministic AEC chunks per track.
-const MAX_CHUNKS: usize = 32;
+const MAX_CHUNKS: usize = 8;
 /// Minimum active far-end speech (10 ms frames) required in a worker's warm-up
 /// window so its adaptive filter converges before its owned slice starts.
 const WARMUP_MIN_ACTIVE_FRAMES: usize = 300;

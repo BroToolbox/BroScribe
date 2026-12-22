@@ -1318,7 +1318,7 @@ impl JournalWriter {
             if self.keep_audio {
                 self.open_audio[t].extend_from_slice(&rest[..n]);
             }
-            if need_checkpoint && !full {
+            if need_checkpoint && (!full || open.checkpoint_frames == 0) {
                 self.write_open_checkpoint(track)?;
             }
             host += frames_to_ns(n as u64, rate);
@@ -2182,10 +2182,15 @@ mod tests {
         assert_eq!(m.mic.chunks.len(), 1);
         assert_eq!(m.mic.chunks[0].frames, Some(100));
         assert_eq!(m.mic.chunks[0].host_start_ns, 0);
+        assert!(m.mic.chunks[0].owned);
+        assert!(m.mic.chunks[0].mark.is_some());
+        assert!(m.mic.checkpoint_mark.is_some());
         assert_eq!(
             read_chunk(&dir, Track::Mic, &m.mic.chunks[0]).unwrap(),
             ramp(100, 0.5)
         );
+        remove(&dir).unwrap();
+        assert!(!dir.exists(), "verified journal removal should clean up");
     }
 
     /// Rolling into the next chunk writes the close with the opening, and a

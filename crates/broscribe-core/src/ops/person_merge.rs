@@ -948,7 +948,15 @@ pub(super) fn verified_enrollment_files(
 
 /// The source may already have been copied and be awaiting deletion.
 pub(crate) fn check_profile_write(lib: &Library, person: &PersonId) -> Result<()> {
-    if pending_person_merge(lib)?.is_some_and(|merge| merge.source == *person) {
+    check_profile_writes(lib, &[person])
+}
+
+/// Batch variant of [`check_profile_write`] that reads `.merge-pending.json`
+/// once for all target profiles.
+pub(crate) fn check_profile_writes(lib: &Library, people: &[&PersonId]) -> Result<()> {
+    if let Some(merge) = pending_person_merge(lib)?
+        && people.iter().any(|person| **person == merge.source)
+    {
         return Err(source_write_busy());
     }
     Ok(())
