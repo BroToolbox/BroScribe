@@ -682,11 +682,12 @@ impl Sql {
         }
     }
 
-    /// Restricts item alias `x` (kind `kind`) to FTS matches of `text`;
-    /// `false` when the text has no searchable term (nothing matches).
+    /// Restricts item alias `x` (table `table`, kind `kind`) to FTS matches of
+    /// `text`; `false` when the text has no searchable term (nothing matches).
     fn text_filter(
         &mut self,
         text: Option<&str>,
+        table: &str,
         kind: &str,
         id_column: &str,
         labels: bool,
@@ -708,10 +709,14 @@ impl Sql {
             ));
         } else {
             self.push(&format!(
-                " AND EXISTS (SELECT 1 FROM enrichment_fts f WHERE f.enrichment_fts MATCH ?{n}
-                      AND f.meeting_id = x.meeting_id AND f.kind = ?{k} AND f.item_id = x.{id_column}"
+                " AND (x.meeting_id, x.{id_column}) IN (
+                      SELECT f.meeting_id, f.item_id
+                      FROM enrichment_fts f
+                      JOIN {table} src
+                        ON src.meeting_id = f.meeting_id AND src.{id_column} = f.item_id
+                      WHERE f.enrichment_fts MATCH ?{n} AND f.kind = ?{k}"
             ));
-            self.microphone_filters(q.microphones, "x.text", labels);
+            self.microphone_filters(q.microphones, "src.text", labels);
             self.push(")");
         }
         true
@@ -815,7 +820,13 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
                             WHERE person_id = ?{n}))))"
         ));
     }
-    if !sql.text_filter(q.text.as_deref(), "action", "action_id", version >= 7) {
+    if !sql.text_filter(
+        q.text.as_deref(),
+        "actions",
+        "action",
+        "action_id",
+        version >= 7,
+    ) {
         return Ok(None);
     }
     if version >= super::schema::MANUAL_ACTIONS_VERSION && q.source != Some(ActionSource::Summary) {
@@ -1218,6 +1229,7 @@ impl Index {
         sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
         if !sql.text_filter(
             q.text.as_deref(),
+            "decisions",
             "decision",
             "decision_id",
             self.version >= 7,

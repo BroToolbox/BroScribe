@@ -8,14 +8,13 @@ use sha2::{Digest, Sha256};
 
 use super::{
     NameOutcome, ReviewEntry, ReviewFiles, SpeakerFence, effective_rejections, effective_talk_s,
-    group_of, is_grouped_member, name_speaker, resolve_or_new_person, review_dismissed,
+    group_of, is_grouped_member, resolve_or_new_person, review_dismissed,
 };
 use crate::{
     Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx,
     config::Thresholds,
     identity,
     index::Index,
-    publication::TranscriptRevision,
     queue::Queue,
     schema::{Assignment, Centroid, Meeting, ProcessingStatus},
 };
@@ -80,21 +79,7 @@ struct Candidate {
     talk_s: f64,
 }
 
-fn vector_with_norm(v: Vec<f32>) -> Option<(Vec<f32>, f64)> {
-    if v.is_empty() {
-        return None;
-    }
-    let na_sum = crate::identity::norm_sq_f64(&v);
-    (na_sum != 0.0).then(|| (v, na_sum.sqrt()))
-}
-
-#[inline]
-fn cosine_with_norms(a: &[f32], na: f64, b: &[f32], nb: f64) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    (crate::identity::dot_f64(a, b) / (na * nb)) as f32
-}
+use crate::identity::{cosine_with_norms, vector_with_norm};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct GroupEvidence {
@@ -498,12 +483,21 @@ pub fn identify_batch(
     let mut eligible = Vec::new();
     let mut skipped = Vec::new();
     for occurrence in &batch.occurrences {
-        let meeting = lib.load_meeting(&occurrence.meeting_id)?;
-        if let Some(conflict) = super::UserSpeakerEvidence::of(&meeting).conflict(
-            &meeting,
-            occurrence.speaker_id,
-            Some(&person.id),
-        ) {
+        let conflict = if let Ok((_, meeting)) = files.find(&occurrence.meeting_id) {
+            super::UserSpeakerEvidence::of(meeting).conflict(
+                meeting,
+                occurrence.speaker_id,
+                Some(&person.id),
+            )
+        } else {
+            let meeting = tx.load_meeting(&occurrence.meeting_id)?;
+            super::UserSpeakerEvidence::of(&meeting).conflict(
+                &meeting,
+                occurrence.speaker_id,
+                Some(&person.id),
+            )
+        };
+        if let Some(conflict) = conflict {
             skipped.push((occurrence, conflict));
         } else {
             eligible.push(occurrence);
@@ -525,7 +519,7 @@ pub fn identify_batch(
     let mut named = Vec::with_capacity(eligible.len());
     for occurrence in eligible {
         let meeting = &occurrence.meeting_id;
-        let outcome = name_speaker(
+        let (outcome, revision) = super::name_speaker_with_revision(
             tx,
             index,
             meeting,
@@ -536,7 +530,6 @@ pub fn identify_batch(
         )?;
         let speaker = outcome.speaker_id;
         let person = &outcome.person_id;
-        let revision = TranscriptRevision::capture(&tx.load_meeting(meeting)?)?;
         queue.enqueue_confirmation(
             tx,
             &format!("{meeting}/{speaker}/{person}/{model}"),
@@ -554,7 +547,7 @@ pub fn identify_batch(
         named.push(outcome);
     }
     for (occurrence, conflict) in &skipped {
-        let mut meeting = lib.load_meeting(&occurrence.meeting_id)?;
+        let mut meeting = tx.load_meeting(&occurrence.meeting_id)?;
         if let Some(speaker) = meeting.speaker_mut(occurrence.speaker_id) {
             speaker.identity_conflict = Some(conflict.clone());
             super::save_and_index(tx, index, &mut meeting)?;

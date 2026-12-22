@@ -63,8 +63,9 @@ pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
     RemoveSampleOutcome, RemoveSamplePreview, SampleOutlier, SampleOutlierDecision,
     identity_checks, identity_checks_for_person_indexed, identity_checks_indexed,
-    is_live_auto_sample, is_live_auto_sample_in_meeting, keep_identification, keep_sample_outlier,
-    remove_voice_sample, remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
+    identity_checks_indexed_with_clips, is_live_auto_sample, is_live_auto_sample_in_meeting,
+    keep_identification, keep_sample_outlier, remove_voice_sample, remove_voice_sample_preview,
+    reopen_identification, reopen_sample_outlier,
 };
 
 pub(crate) use attribution::generated_is_stale_with;
@@ -1668,9 +1669,30 @@ pub fn name_speaker(
     samples: Vec<ConfirmationSample>,
     embedder_model: &str,
 ) -> Result<NameOutcome> {
+    name_speaker_with_revision(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        samples,
+        embedder_model,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+pub(super) fn name_speaker_with_revision(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_ref: &str,
+    samples: Vec<ConfirmationSample>,
+    embedder_model: &str,
+) -> Result<(NameOutcome, TranscriptRevision)> {
     let lib = tx.library().clone();
     finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
-    let mut meeting = lib.load_meeting(meeting_id)?;
+    let mut meeting = tx.load_meeting(meeting_id)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));
     }
@@ -1958,6 +1980,7 @@ pub fn name_speaker(
     meeting.updated_at = schema::now();
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
+    let saved_revision = TranscriptRevision::capture(&meeting)?;
     let changed = created
         || review_cleared
         || renewed
@@ -1965,19 +1988,22 @@ pub fn name_speaker(
         || meeting.speakers != before_speakers
         || !regroup.separated.is_empty();
 
-    Ok(NameOutcome {
-        retention: changed.then(|| revision.retention_target()).flatten(),
-        person_id: pid,
-        speaker_id,
-        redirected_from,
-        created,
-        previous_person_id: previous,
-        voiceprint_added,
-        promoted,
-        members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
-        separated: regroup.separated,
-        learning,
-    })
+    Ok((
+        NameOutcome {
+            retention: changed.then(|| revision.retention_target()).flatten(),
+            person_id: pid,
+            speaker_id,
+            redirected_from,
+            created,
+            previous_person_id: previous,
+            voiceprint_added,
+            promoted,
+            members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
+            separated: regroup.separated,
+            learning,
+        },
+        saved_revision,
+    ))
 }
 
 /// What naming a group's kept speaker does to its members

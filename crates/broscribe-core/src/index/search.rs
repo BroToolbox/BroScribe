@@ -425,15 +425,28 @@ fn hit_columns(labels: bool) -> String {
 }
 
 /// The joins [`hit_columns`] needs after `utterances u`.
-fn hit_joins(labels: bool, meetings: &str) -> String {
+/// When `force_utterance_first` is true, uses `CROSS JOIN` into `meetings` so
+/// SQLite drives from a selective `utterances` index (such as `utterances_person`)
+/// rather than scanning `meetings_started` across the whole library.
+fn hit_joins_ordered(labels: bool, meetings: &str, force_utterance_first: bool) -> String {
+    let join = if force_utterance_first {
+        "CROSS JOIN"
+    } else {
+        "JOIN"
+    };
     let labels = if labels {
         " LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id"
     } else {
         ""
     };
     format!(
-        " JOIN {meetings} m ON m.id = u.meeting_id LEFT JOIN people p ON p.id = u.person_id{labels}"
+        " {join} {meetings} m ON m.id = u.meeting_id LEFT JOIN people p ON p.id = u.person_id{labels}"
     )
+}
+
+/// The joins [`hit_columns`] needs after `utterances u`.
+fn hit_joins(labels: bool, meetings: &str) -> String {
+    hit_joins_ordered(labels, meetings, false)
 }
 
 /// The joins [`hit_columns`] needs after `meetings m CROSS JOIN utterances u`.
@@ -1262,7 +1275,11 @@ impl Index {
                 ));
             } else {
                 sql.push("u.text, m.started_unix, u.id FROM utterances u");
-                sql.push(&hit_joins(labels, self.dated_meetings()));
+                sql.push(&hit_joins_ordered(
+                    labels,
+                    self.dated_meetings(),
+                    q.meeting.is_none(),
+                ));
             }
             sql.push(" WHERE 1 = 1");
             sql.person_filter(q, "u");
@@ -1611,7 +1628,11 @@ impl Index {
             ));
         } else {
             sql.push("u.text FROM utterances u");
-            sql.push(&hit_joins(labels, self.dated_meetings()));
+            sql.push(&hit_joins_ordered(
+                labels,
+                self.dated_meetings(),
+                q.meeting.is_none(),
+            ));
         }
         sql.push(" WHERE 1 = 1");
         if let Some(text) = text {
@@ -1783,7 +1804,12 @@ impl Index {
                 }
             }
         } else {
-            let from = if has_meeting_filter {
+            let from = if q.person.is_some() && q.meeting.is_none() {
+                // Drive from `windows_person` when filtering by person without
+                // a specific meeting ID so broad meeting filters (e.g. `source`)
+                // do not force a scan over every meeting in the library.
+                format!("windows w CROSS JOIN {meetings} m ON m.id = w.meeting_id")
+            } else if has_meeting_filter {
                 // Prune meetings/windows first and sort candidates by text_sha256
                 // so probes into the large `vec.vectors(model, text_sha256)` B-tree
                 // sweep monotonically instead of seeking randomly across pages.
@@ -1927,7 +1953,7 @@ impl Index {
     ) -> Result<Vec<PendingWindow>> {
         let mut sql = Sql::new(
             "SELECT w.meeting_id, w.id, w.text_sha256, u.text FROM windows w
-             JOIN utterances u ON u.window_id = w.id",
+             CROSS JOIN utterances u ON u.window_id = w.id",
         );
         let empty = sql.bind(sha256_hex(b""));
         sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));

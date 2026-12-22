@@ -87,11 +87,40 @@ fn reconcile(
     let claims =
         |r: &LiveAttribution| (active(r) || r.outcome == LiveOutcome::Forgotten) && mapped(r);
     let span = |r: &LiveAttribution| (r.from_s.unwrap_or(0.0), r.to_s.unwrap_or(0.0));
-    let keys: Vec<Key> = meeting
-        .segments
-        .iter()
-        .map(|s| key_of(&segment_fingerprint(s)))
-        .collect();
+    // Index segments per track by start time with prefix-max-end bounds so each
+    // record finds overlapping segments in O(log S + k) instead of O(S).
+    struct TrackIntervals {
+        entries: Vec<(f64, f64, usize)>,
+        prefix_max_end: Vec<f64>,
+    }
+    let mut by_track: HashMap<&str, Vec<(f64, f64, usize)>> = HashMap::new();
+    for (i, s) in meeting.segments.iter().enumerate() {
+        by_track
+            .entry(s.track.as_str())
+            .or_default()
+            .push((s.start, s.end, i));
+    }
+    let mut track_index: HashMap<&str, TrackIntervals> = HashMap::with_capacity(by_track.len());
+    for (track, mut entries) in by_track {
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        let mut prefix_max_end = Vec::with_capacity(entries.len());
+        let mut max_end = f64::NEG_INFINITY;
+        for &(_, end, _) in &entries {
+            if end.is_nan() {
+                max_end = f64::INFINITY;
+            } else if end > max_end {
+                max_end = end;
+            }
+            prefix_max_end.push(max_end);
+        }
+        track_index.insert(
+            track,
+            TrackIntervals {
+                entries,
+                prefix_max_end,
+            },
+        );
+    }
     // Final segments each claiming record overlaps by more than rounding.
     let overlapping: Vec<Vec<usize>> = records
         .iter()
@@ -99,17 +128,43 @@ fn reconcile(
             if !claims(r) {
                 return Vec::new();
             }
-            meeting
-                .segments
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    s.track == r.range.track && overlap((s.start, s.end), span(r)) > ROUNDING_S
-                })
-                .map(|(i, _)| i)
-                .collect()
+            let r_span = span(r);
+            let Some(TrackIntervals {
+                entries,
+                prefix_max_end,
+            }) = track_index.get(r.range.track.as_str())
+            else {
+                return Vec::new();
+            };
+            let mut hits = Vec::new();
+            if r_span.0.is_finite() && r_span.1.is_finite() {
+                let hi = entries.partition_point(|&(start, _, _)| start < r_span.1);
+                let lo = prefix_max_end[..hi].partition_point(|&m| m <= r_span.0);
+                for &(start, end, i) in &entries[lo..hi] {
+                    if overlap((start, end), r_span) > ROUNDING_S {
+                        hits.push(i);
+                    }
+                }
+            } else {
+                for &(start, end, i) in entries {
+                    if overlap((start, end), r_span) > ROUNDING_S {
+                        hits.push(i);
+                    }
+                }
+            }
+            hits.sort_unstable();
+            hits
         })
         .collect();
+    // Compute segment fingerprints lazily only for segments actually referenced
+    // by a record, avoiding hashing untouched segments and reusing the digest
+    // when publishing applied lines.
+    let mut keys: Vec<Option<Key>> = vec![None; meeting.segments.len()];
+    let key_of_seg = |keys: &mut [Option<Key>], segments: &[crate::schema::Segment], idx: usize| {
+        keys[idx]
+            .get_or_insert_with(|| key_of(&segment_fingerprint(&segments[idx])))
+            .clone()
+    };
     // Coverage is shared by all decisions for a person on a track. A
     // different name still conflicts at the individual segment below.
     let mut coverage = BTreeMap::<_, Vec<_>>::new();
@@ -200,7 +255,12 @@ fn reconcile(
             if record_conflict {
                 return true;
             }
-            match user_claims.get(&keys[i]) {
+            if user_claims.is_empty() {
+                return false;
+            }
+            let key =
+                keys[i].get_or_insert_with(|| key_of(&segment_fingerprint(&meeting.segments[i])));
+            match user_claims.get(key) {
                 None | Some(SegClaim::Empty) => false,
                 Some(SegClaim::Single(p)) => *p != person,
                 Some(SegClaim::Conflict) => true,
@@ -232,7 +292,10 @@ fn reconcile(
     for (idx, (outcome, _)) in outcomes.iter().enumerate() {
         if *outcome == LiveOutcome::Applied {
             for &i in &overlapping[idx] {
-                entitled.insert((records[idx].decision, keys[i].clone()));
+                entitled.insert((
+                    records[idx].decision,
+                    key_of_seg(&mut keys, &meeting.segments, i),
+                ));
             }
         }
     }
@@ -257,13 +320,14 @@ fn reconcile(
             && let Some(person) = r.person_id.clone()
         {
             for &i in &overlapping[idx] {
-                if existing_pairs.insert((keys[i].clone(), person.clone())) {
-                    let fp = segment_fingerprint(&meeting.segments[i]);
+                let key = key_of_seg(&mut keys, &meeting.segments, i);
+                if existing_pairs.insert((key.clone(), person.clone())) {
+                    let seg = &meeting.segments[i];
                     meeting.utterance_people.push(UtterancePerson {
-                        track: fp.track,
-                        start: fp.start,
-                        end: fp.end,
-                        text_sha256: fp.text_sha256,
+                        track: key.0,
+                        start: seg.start,
+                        end: seg.end,
+                        text_sha256: key.3,
                         person_id: person.clone(),
                         at: r.at,
                         live_decision: Some(r.decision),

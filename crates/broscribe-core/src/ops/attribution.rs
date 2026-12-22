@@ -24,7 +24,7 @@ use crate::schema::{
     self, Action, GeneratedContent, Meeting, Segment, Speaker, TemplateResult, UtterancePerson,
     Voiceprint, hex, sha256_hex,
 };
-use crate::{Error, MeetingId, PersonId, Result, WriteTx, learning};
+use crate::{Error, MeetingId, PersonId, Result, SpeakerId, WriteTx, learning};
 
 pub use crate::schema::SegmentFingerprint;
 
@@ -538,6 +538,114 @@ pub(super) fn queue_line_confirmations<'a>(
     Ok(true)
 }
 
+type SpeakerSpan = (f64, f64, Option<SpeakerId>);
+
+struct TrackSpeakerIntervals {
+    entries: Vec<SpeakerSpan>,
+    prefix_max_end: Vec<f64>,
+}
+
+/// Per-meeting segment lookup for batch line-confirmation checks: indexes
+/// segments by `(track, start_bits, end_bits)` and per-track sorted intervals
+/// with prefix-max-end bounds so each line resolves in O(log S + k) instead of
+/// O(S) full-transcript scans.
+struct SegmentLookup<'a> {
+    meeting: &'a Meeting,
+    by_span: HashMap<(&'a str, u64, u64), Vec<usize>>,
+    by_track: HashMap<&'a str, TrackSpeakerIntervals>,
+}
+
+impl<'a> SegmentLookup<'a> {
+    fn new(meeting: &'a Meeting) -> Self {
+        let mut by_span: HashMap<(&'a str, u64, u64), Vec<usize>> =
+            HashMap::with_capacity(meeting.segments.len());
+        let mut raw_track: HashMap<&'a str, Vec<SpeakerSpan>> = HashMap::new();
+        for (i, seg) in meeting.segments.iter().enumerate() {
+            by_span
+                .entry((seg.track.as_str(), seg.start.to_bits(), seg.end.to_bits()))
+                .or_default()
+                .push(i);
+            raw_track.entry(seg.track.as_str()).or_default().push((
+                seg.start,
+                seg.end,
+                seg.speaker,
+            ));
+        }
+        let mut by_track = HashMap::with_capacity(raw_track.len());
+        for (track, mut entries) in raw_track {
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut prefix_max_end = Vec::with_capacity(entries.len());
+            let mut max_end = f64::NEG_INFINITY;
+            for &(_, end, _) in &entries {
+                if end.is_nan() {
+                    max_end = f64::INFINITY;
+                } else if end > max_end {
+                    max_end = end;
+                }
+                prefix_max_end.push(max_end);
+            }
+            by_track.insert(
+                track,
+                TrackSpeakerIntervals {
+                    entries,
+                    prefix_max_end,
+                },
+            );
+        }
+        Self {
+            meeting,
+            by_span,
+            by_track,
+        }
+    }
+
+    fn clean_line_speaker(&self, line: &UtterancePerson) -> Option<&'a Speaker> {
+        let candidates = self.by_span.get(&(
+            line.track.as_str(),
+            line.start.to_bits(),
+            line.end.to_bits(),
+        ))?;
+        let target = candidates
+            .iter()
+            .map(|&i| &self.meeting.segments[i])
+            .find(|segment| sha256_hex(segment.text.as_bytes()) == line.text_sha256)?;
+        let speaker = self.meeting.speaker(target.speaker?)?;
+        if speaker.track != target.track || !target.speech_overlap.is_empty() {
+            return None;
+        }
+        let Some(TrackSpeakerIntervals {
+            entries,
+            prefix_max_end,
+        }) = self.by_track.get(target.track.as_str())
+        else {
+            return Some(speaker);
+        };
+        let clean = if target.start.is_finite() && target.end.is_finite() {
+            let hi = entries.partition_point(|&(start, _, _)| start < target.end);
+            let lo = prefix_max_end[..hi].partition_point(|&m| m <= target.start);
+            entries[lo..hi].iter().all(|&(start, end, other_speaker)| {
+                other_speaker == target.speaker
+                    || end.min(target.end) - start.max(target.start) <= live_identity::ROUNDING_S
+            })
+        } else {
+            entries.iter().all(|&(start, end, other_speaker)| {
+                other_speaker == target.speaker
+                    || end.min(target.end) - start.max(target.start) <= live_identity::ROUNDING_S
+            })
+        };
+        clean.then_some(speaker)
+    }
+
+    fn has_clean_range(&self, line: &UtterancePerson) -> bool {
+        self.clean_line_speaker(line).is_some_and(|speaker| {
+            speaker
+                .clean_speech
+                .iter()
+                .any(|&[from, to]| line.end.min(to) - line.start.max(from) >= MIN_CLEAN_S)
+        })
+    }
+}
+
 pub(super) fn line_confirmation_requests<'a>(
     tx: &WriteTx<'_>,
     meeting: &Meeting,
@@ -552,14 +660,18 @@ pub(super) fn line_confirmation_requests<'a>(
     {
         return Ok(Vec::new());
     }
+    let eligible: Vec<&'a UtterancePerson> = lines
+        .filter(|line| line.end - line.start >= MIN_CLEAN_S && line.live_decision.is_none())
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lookup = SegmentLookup::new(meeting);
     let mut by_owner = BTreeMap::<_, Vec<_>>::new();
-    for line in lines.filter(|line| {
-        line.end - line.start >= MIN_CLEAN_S
-            && line.live_decision.is_none()
-            && clean_line_ranges(meeting, &SegmentFingerprint::from(*line))
-                .next()
-                .is_some()
-    }) {
+    for line in eligible
+        .into_iter()
+        .filter(|line| lookup.has_clean_range(line))
+    {
         by_owner
             .entry((line.person_id.clone(), line.track.clone()))
             .or_default()

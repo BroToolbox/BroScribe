@@ -9,6 +9,15 @@ pub(crate) fn snapshot(
     config: &Config,
     person: Option<&str>,
 ) -> Result<ops::IdentityChecks> {
+    snapshot_with_clips(lib, config, person, true)
+}
+
+fn snapshot_with_clips(
+    lib: &Library,
+    config: &Config,
+    person: Option<&str>,
+    include_clips: bool,
+) -> Result<ops::IdentityChecks> {
     let id = person
         .map(|name| {
             ops::find_person(lib, name)?
@@ -16,7 +25,7 @@ pub(crate) fn snapshot(
                 .ok_or_else(|| Error::NotFound(format!("person {name}")))
         })
         .transpose()?;
-    ops::identity_checks_indexed(lib, id.as_ref(), config)
+    ops::identity_checks_indexed_with_clips(lib, id.as_ref(), config, include_clips)
 }
 
 fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
@@ -28,7 +37,7 @@ fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
 pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let checks = snapshot(&lib, &config, person)?;
+    let checks = snapshot_with_clips(&lib, &config, person, ctx.json)?;
     ctx.emit_lazy(
         || json!(checks),
         |out| {
