@@ -25,9 +25,7 @@ use crate::{
     SystemInfo, WatchHandle, WindowInfo, WindowInspector,
 };
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use broscribe_core::lock;
 
 /// Decodes every path to the same samples. `failing` decoders emit `chunks`
 /// chunks first and then fail, to exercise the chain's fallback rules.
@@ -1979,12 +1977,39 @@ impl Drop for FakeDialogButtonOrder {
     }
 }
 
+type DisplayChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct FakeDisplaySubscription {
+    listeners: Arc<Mutex<Vec<(u64, DisplayChangeCallback)>>>,
+    id: u64,
+}
+
+impl crate::DisplaySubscription for FakeDisplaySubscription {}
+
+impl Drop for FakeDisplaySubscription {
+    fn drop(&mut self) {
+        lock(&self.listeners).retain(|(id, _)| *id != self.id);
+    }
+}
+
 /// Fake [`crate::DisplayAccessibility`] (ACC-32): the settings a test sets,
 /// shared between clones, with a count of reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct FakeDisplayAccessibility {
     state: Arc<Mutex<crate::DisplayPreferences>>,
     reads: Arc<AtomicUsize>,
+    push_enabled: bool,
+    next_listener_id: Arc<std::sync::atomic::AtomicU64>,
+    listeners: Arc<Mutex<Vec<(u64, DisplayChangeCallback)>>>,
+}
+
+impl std::fmt::Debug for FakeDisplayAccessibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeDisplayAccessibility")
+            .field("push_enabled", &self.push_enabled)
+            .field("reads", &self.reads())
+            .finish()
+    }
 }
 
 impl FakeDisplayAccessibility {
@@ -1994,9 +2019,25 @@ impl FakeDisplayAccessibility {
         fake
     }
 
-    /// Changes what the next read returns, as a system setting change would.
+    /// Enables push-change subscriptions on this fake (mirroring macOS's
+    /// notification observer) so tests can verify event-driven updates with
+    /// zero timer polling.
+    pub fn with_push_notifications(mut self) -> Self {
+        self.push_enabled = true;
+        self
+    }
+
+    /// Changes what the next read returns, as a system setting change would,
+    /// and notifies any active push subscribers.
     pub fn set(&self, preferences: crate::DisplayPreferences) {
         *lock(&self.state) = preferences;
+        let callbacks: Vec<DisplayChangeCallback> = lock(&self.listeners)
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in callbacks {
+            cb();
+        }
     }
 
     /// How many times the settings were read.
@@ -2006,6 +2047,21 @@ impl FakeDisplayAccessibility {
 }
 
 impl crate::DisplayAccessibility for FakeDisplayAccessibility {
+    fn subscribe_changes(
+        &self,
+        on_change: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn crate::DisplaySubscription>> {
+        if !self.push_enabled {
+            return None;
+        }
+        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
+        lock(&self.listeners).push((id, Arc::from(on_change)));
+        Some(Box::new(FakeDisplaySubscription {
+            listeners: Arc::clone(&self.listeners),
+            id,
+        }))
+    }
+
     fn increase_contrast(&self) -> bool {
         self.preferences().increase_contrast
     }
@@ -2731,6 +2787,27 @@ mod tests {
         assert_eq!(fake.accent(false), Some(0x007aff));
         assert_eq!(fake.accent(true), Some(0x409cff));
         assert_eq!(fake.reads(), 6);
+
+        // Dropping a subscription inside its own callback must not deadlock.
+        std::thread_local! {
+            static SUB: std::cell::RefCell<Option<Box<dyn crate::DisplaySubscription>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let push = FakeDisplayAccessibility::default().with_push_notifications();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_cb = Arc::clone(&fired);
+        let sub = push
+            .subscribe_changes(Box::new(move || {
+                fired_cb.fetch_add(1, Ordering::SeqCst);
+                SUB.with(|slot| {
+                    let _ = slot.borrow_mut().take();
+                });
+            }))
+            .unwrap();
+        SUB.with(|slot| *slot.borrow_mut() = Some(sub));
+        push.set(crate::DisplayPreferences::default());
+        push.set(crate::DisplayPreferences::default());
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
     #[test]

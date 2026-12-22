@@ -838,8 +838,9 @@ impl Request {
     }
 
     pub fn parse(line: &str) -> Result<Self, ParseError> {
+        let trimmed = line.trim_end();
         let no_id = |error| ParseError { id: None, error };
-        let value: Value = serde_json::from_str(line.trim_end())
+        let value: Value = serde_json::from_str(trimmed)
             .map_err(|e| no_id(IpcError::protocol(format!("not JSON: {e}"))))?;
         let Value::Object(mut map) = value else {
             return Err(no_id(IpcError::protocol("a request is a JSON object")));
@@ -930,9 +931,7 @@ impl Response {
         to_line(&wire)
     }
 
-    fn from_value(value: Value) -> Result<Self, IpcError> {
-        let wire: WireResponse = serde_json::from_value(value)
-            .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
+    fn from_wire(wire: WireResponse) -> Result<Self, IpcError> {
         if wire.v != PROTOCOL_VERSION {
             return Err(unsupported_version(u64::from(wire.v)));
         }
@@ -947,6 +946,12 @@ impl Response {
             id: wire.id,
             outcome,
         })
+    }
+
+    fn from_value(value: Value) -> Result<Self, IpcError> {
+        let wire: WireResponse = serde_json::from_value(value)
+            .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
+        Self::from_wire(wire)
     }
 }
 
@@ -1788,7 +1793,8 @@ pub enum ServerMessage {
 
 impl ServerMessage {
     pub fn parse(line: &str) -> Result<Self, IpcError> {
-        let value: Value = serde_json::from_str(line.trim_end())
+        let trimmed = line.trim_end();
+        let value: Value = serde_json::from_str(trimmed)
             .map_err(|e| IpcError::protocol(format!("not JSON: {e}")))?;
         let Value::Object(mut map) = value else {
             return Err(IpcError::protocol("a message is a JSON object"));
@@ -2783,5 +2789,39 @@ mod extension_tests {
         assert!(meet_line.contains("\"health\""));
         assert_eq!(meet_line.len(), 454);
         assert_eq!(Request::parse(&meet_line).unwrap(), meet_req);
+    }
+
+    #[test]
+    fn positional_json_arrays_are_rejected() {
+        let line = format!("[{PROTOCOL_VERSION},\"r-1\",true,{{}},null]");
+        assert!(ServerMessage::parse(&line).is_err());
+        assert!(Request::parse(&line).is_err());
+    }
+
+    #[test]
+    fn server_message_routes_responses_containing_event_strings_and_reordered_keys() {
+        let resp = Response {
+            id: RequestId::parse("r-0123456789abcdef").unwrap(),
+            outcome: Ok(serde_json::json!({
+                "title": "Review \"event\" and \"dictation_event\" payloads",
+                "nested": {"event": "not-an-ipc-event", "dictation_event": "also-data"}
+            })),
+        };
+        let wire = resp.to_line().unwrap();
+        assert_eq!(
+            ServerMessage::parse(&wire).unwrap(),
+            ServerMessage::Response(resp.clone())
+        );
+
+        let reordered = format!(
+            r#"{{"id":"r-0123456789abcdef","ok":true,"result":{{"note":"ok"}},"v":{PROTOCOL_VERSION}}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&reordered).unwrap(),
+            ServerMessage::Response(Response {
+                id: resp.id,
+                outcome: Ok(serde_json::json!({"note": "ok"})),
+            })
+        );
     }
 }

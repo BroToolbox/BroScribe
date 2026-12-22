@@ -40,7 +40,7 @@ use std::path::PathBuf;
 
 use broscribe_platform::ffmpeg_decoder::FfmpegDecoder;
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
-use broscribe_platform::{AppPaths, DecoderChain, MediaDecoder, ProcessProbe};
+use broscribe_platform::{AppPaths, DecoderChain, ProcessProbe};
 
 pub use ax::MacAppUiReader;
 pub use browser::{MacBrowserLauncher, MacSystemSettings};
@@ -146,13 +146,11 @@ impl ProcessProbe for MacProcessProbe {
 /// then ffmpeg when `ffmpeg` and `ffprobe` are installed. A decoder that
 /// fails before emitting audio passes the file to the next one.
 pub fn decoder_chain() -> DecoderChain {
-    let mut decoders: Vec<Box<dyn MediaDecoder>> =
-        vec![Box::new(MacMediaDecoder), Box::new(SymphoniaDecoder::new())];
-    let ffmpeg = FfmpegDecoder::locate();
-    if ffmpeg.is_available() {
-        decoders.push(Box::new(ffmpeg));
-    }
-    DecoderChain::new(decoders)
+    DecoderChain::new(vec![
+        Box::new(MacMediaDecoder),
+        Box::new(SymphoniaDecoder::new()),
+        Box::new(FfmpegDecoder::locate()),
+    ])
 }
 
 #[cfg(test)]

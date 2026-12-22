@@ -6,15 +6,15 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request};
 use broscribe_platform::{HandoffListener, HandoffSender};
 use broscribe_platform_unix::{
     PeerCredentials, SocketLocation, check_private_dir, ensure_private_dir,
-    stream::{wait_readable, wait_writable},
+    stream::{wait_readable, wait_readable_or_wake, wait_writable},
     verify_same_user,
 };
 
@@ -77,43 +77,93 @@ pub(super) fn listen(
     }
     let listener = UnixListener::bind(&socket.path)?;
     fs::set_permissions(&socket.path, Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let (wake_rx, wake_tx) = UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
     let stopping = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new((Mutex::new(false), Condvar::new()));
     let credentials = crate::peer_credentials();
     let thread_stopping = stopping.clone();
-    std::thread::Builder::new()
+    let thread_exited = exited.clone();
+    let thread = std::thread::Builder::new()
         .name("broscribe-app-handoff".into())
-        .spawn(move || serve(listener, credentials, sender, handle_wait, thread_stopping))?;
+        .spawn(move || {
+            struct ExitSignal(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for ExitSignal {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _signal = ExitSignal(thread_exited);
+            serve(
+                listener,
+                wake_rx,
+                credentials,
+                sender,
+                handle_wait,
+                thread_stopping,
+            );
+        })?;
     Ok(Box::new(UnixHandoffListener {
         socket: socket.path,
         stopping,
+        wake_tx: Some(wake_tx),
+        exited,
+        thread: Some(thread),
     }))
 }
 
 /// Answers one connection at a time until the listener is dropped.
 fn serve(
     listener: UnixListener,
+    wake_rx: UnixStream,
     credentials: Box<dyn PeerCredentials>,
     sender: HandoffSender,
     handle_wait: Duration,
     stopping: Arc<AtomicBool>,
 ) {
-    for stream in listener.incoming() {
+    let mut warned_accept = false;
+    loop {
         if stopping.load(Ordering::SeqCst) {
             return;
         }
-        let stream = match stream {
-            Ok(stream) => stream,
+        match listener.accept() {
+            Ok((stream, _)) => {
+                warned_accept = false;
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Another user's connection is closed unread.
+                if verify_same_user(credentials.as_ref(), stream.as_fd()).is_err() {
+                    continue;
+                }
+                let _ = answer(stream, &sender, handle_wait);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                match wait_readable_or_wake(&listener, &wake_rx) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "app handoff listener poll failed");
+                        return;
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if broscribe_platform_unix::is_resource_exhaustion(&e) => {
                 std::thread::sleep(EXHAUSTED_PAUSE);
-                continue;
             }
-            Err(_) => continue,
-        };
-        // Another user's connection is closed unread.
-        if verify_same_user(credentials.as_ref(), stream.as_fd()).is_err() {
-            continue;
+            Err(error) => {
+                if !warned_accept {
+                    warned_accept = true;
+                    tracing::warn!(%error, "app handoff listener accept failed");
+                }
+                std::thread::sleep(EXHAUSTED_PAUSE);
+            }
         }
-        let _ = answer(stream, &sender, handle_wait);
     }
 }
 
@@ -146,6 +196,11 @@ pub(super) fn is_absent(error: &io::Error) -> bool {
 struct UnixHandoffListener {
     socket: PathBuf,
     stopping: Arc<AtomicBool>,
+    /// Closing this write end wakes `poll(2)` on `wake_rx` infallibly even if
+    /// `self.socket` was unlinked or replaced on disk.
+    wake_tx: Option<UnixStream>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HandoffListener for UnixHandoffListener {}
@@ -153,11 +208,27 @@ impl HandoffListener for UnixHandoffListener {}
 impl Drop for UnixHandoffListener {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
-        // Wakes the accept so the thread sees the flag and ends.
-        let _ = broscribe_platform_unix::stream::connect_within(
-            &self.socket,
-            Instant::now() + PROBE_WAIT,
-        );
+        if let Some(mut wake_tx) = self.wake_tx.take() {
+            let _ = wake_tx.write(&[1]);
+            drop(wake_tx);
+        }
+        // Wait up to `PROBE_WAIT` for the listener thread to exit so normal
+        // and deleted-socket shutdowns join cleanly without ever stalling UI
+        // quit behind an in-flight `answer_request` waiting on the UI thread.
+        let exited = {
+            let (lock, cvar) = &*self.exited;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, PROBE_WAIT, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            *guard
+        };
+        if exited
+            && let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
         let _ = fs::remove_file(&self.socket);
     }
 }
@@ -165,16 +236,23 @@ impl Drop for UnixHandoffListener {
 /// One line of at most [`HANDOFF_MAX_LINE`] bytes, without its newline.
 pub(super) fn read_line(stream: &mut UnixStream, deadline: Instant) -> io::Result<String> {
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut buf = [0u8; 256];
     loop {
         remaining(deadline)?;
-        match stream.read(&mut byte) {
+        let cap = buf.len().min(HANDOFF_MAX_LINE.saturating_sub(line.len()));
+        match stream.read(&mut buf[..cap]) {
             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) if line.len() + 1 >= HANDOFF_MAX_LINE => {
-                return Err(io::Error::new(ErrorKind::InvalidData, "line too long"));
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    line.extend_from_slice(&chunk[..pos]);
+                    break;
+                }
+                if line.len() + n >= HANDOFF_MAX_LINE {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "line too long"));
+                }
+                line.extend_from_slice(chunk);
             }
-            Ok(_) => line.push(byte[0]),
             Err(e) if e.kind() == ErrorKind::WouldBlock => wait_readable(stream, deadline)?,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e),

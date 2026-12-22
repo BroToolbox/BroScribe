@@ -133,6 +133,11 @@ impl MediaDecoder for WinMediaDecoder {
         let _mf = Foundation::new()?;
         Ok(open(path, 0)?.info)
     }
+    fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        let _com = crate::Com::new()?;
+        let _mf = Foundation::new()?;
+        Ok(open(path, index)?.info)
+    }
     fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
         self.decode_track(path, 0, sink)
     }
@@ -173,6 +178,14 @@ impl MediaDecoder for WinMediaDecoder {
                 }
                 if !formatted {
                     sink.format(source.info.sample_rate)?;
+                    if let Some(dur) = source.info.duration_s.filter(|d| d.is_finite() && *d > 0.0)
+                    {
+                        sink.reserve_hint(
+                            (dur * f64::from(source.info.sample_rate))
+                                .ceil()
+                                .min(usize::MAX as f64) as usize,
+                        );
+                    }
                     formatted = true;
                 }
                 if let Some(sample) = sample {

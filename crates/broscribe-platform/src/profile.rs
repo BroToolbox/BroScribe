@@ -36,6 +36,11 @@ pub fn profile_key(identity: &[u8]) -> String {
     broscribe_core::schema::sha256_hex(identity)[..16].to_owned()
 }
 
+/// Short canonical-path fingerprint binding a command or prompt to one library.
+pub fn library_fingerprint(root: &Path) -> String {
+    profile_key(stable_path(root).as_os_str().as_encoded_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

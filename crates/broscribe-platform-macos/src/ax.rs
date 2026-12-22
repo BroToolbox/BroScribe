@@ -131,7 +131,7 @@ fn registry(registry: &Registry) -> MutexGuard<'_, Elements> {
 }
 
 /// A document's URL, from an `AXURL` value (a CFURL, or a string).
-fn document_url(value: Option<&CFRetained<CFType>>) -> Option<String> {
+fn document_url(value: Option<&CFType>) -> Option<String> {
     let value = value?;
     let url = match value.downcast_ref::<CFURL>() {
         Some(url) => url.string().to_string(),
@@ -249,52 +249,51 @@ fn attribute_error(value: &CFType) -> Option<AXError> {
 /// A bulk-read slot holding a real read failure: the element did not
 /// answer in time or vanished. Unsupported and absent attributes are not
 /// failures.
-fn slot_failed(value: Option<&CFRetained<CFType>>) -> bool {
+fn slot_failed(value: Option<&CFType>) -> bool {
     value
-        .and_then(|v| attribute_error(v))
+        .and_then(attribute_error)
         .is_some_and(|e| matches!(e, AXError::CannotComplete | AXError::InvalidUIElement))
 }
 
-fn children(
-    value: Option<&CFRetained<CFType>>,
-) -> std::result::Result<Vec<CFRetained<CFType>>, AXError> {
+fn children_array(
+    value: Option<&CFType>,
+) -> std::result::Result<Option<&CFArray<CFType>>, AXError> {
     let value = value.ok_or(AXError::NoValue)?;
-    if value.downcast_ref::<CFArray>().is_some() {
-        return Ok(array_items(Some(value)));
+    if let Some(array) = value.downcast_ref::<CFArray>() {
+        // SAFETY: every AXChildren CFArray holds CF objects.
+        let array: &CFArray<CFType> = unsafe { array.cast_unchecked() };
+        return Ok(Some(array));
     }
     match attribute_error(value) {
         // A leaf may not implement AXChildren, or have no value for it.
-        Some(AXError::AttributeUnsupported | AXError::NoValue) => Ok(Vec::new()),
+        Some(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
         Some(error) => Err(error),
-        None if value.downcast_ref::<CFNull>().is_some() => Ok(Vec::new()),
+        None if value.downcast_ref::<CFNull>().is_some() => Ok(None),
         // An unexpected type is not evidence that traversal reached a leaf.
         None => Err(AXError::Failure),
     }
 }
 
-fn text(value: Option<&CFRetained<CFType>>) -> Option<String> {
+fn text(value: Option<&CFType>) -> Option<String> {
     let s = value?.downcast_ref::<CFString>()?.to_string();
     (!s.is_empty()).then_some(s)
 }
 
-fn ax_point(value: Option<&CFRetained<CFType>>) -> Option<CGPoint> {
+fn ax_point(value: Option<&CFType>) -> Option<CGPoint> {
     let value = value?.downcast_ref::<AXValue>()?;
     let mut point = CGPoint::new(0.0, 0.0);
     // SAFETY: `point` matches `AXValueType::CGPoint`.
     unsafe { value.value(AXValueType::CGPoint, NonNull::from(&mut point).cast()) }.then_some(point)
 }
 
-fn ax_size(value: Option<&CFRetained<CFType>>) -> Option<CGSize> {
+fn ax_size(value: Option<&CFType>) -> Option<CGSize> {
     let value = value?.downcast_ref::<AXValue>()?;
     let mut size = CGSize::new(0.0, 0.0);
     // SAFETY: `size` matches `AXValueType::CGSize`.
     unsafe { value.value(AXValueType::CGSize, NonNull::from(&mut size).cast()) }.then_some(size)
 }
 
-fn ax_frame(
-    position: Option<&CFRetained<CFType>>,
-    size: Option<&CFRetained<CFType>>,
-) -> Option<AxRect> {
+fn ax_frame(position: Option<&CFType>, size: Option<&CFType>) -> Option<AxRect> {
     let pos = ax_point(position)?;
     let size = ax_size(size)?;
     let rect = AxRect {
@@ -306,13 +305,19 @@ fn ax_frame(
     rect.is_valid().then_some(rect)
 }
 
-fn array_items(value: Option<&CFRetained<CFType>>) -> Vec<CFRetained<CFType>> {
+fn class_list(value: Option<&CFType>) -> Vec<String> {
     let Some(array) = value.and_then(|v| v.downcast_ref::<CFArray>()) else {
         return Vec::new();
     };
-    // SAFETY: every CFArray holds CF objects.
+    // SAFETY: every AXDOMClassList CFArray holds CF objects.
     let array: &CFArray<CFType> = unsafe { array.cast_unchecked() };
-    array.iter().collect()
+    if array.is_empty() {
+        return Vec::new();
+    }
+    array
+        .iter()
+        .filter_map(|c| c.downcast_ref::<CFString>().map(|s| s.to_string()))
+        .collect()
 }
 
 type Read<'r> = dyn Fn(
@@ -355,26 +360,28 @@ impl Walk<'_> {
         read: &Read<'_>,
     ) -> std::result::Result<AxNode, AXError> {
         let values = read(element, &self.names)?;
-        let v: Vec<CFRetained<CFType>> = values.iter().collect();
-        let at = |i: usize| v.get(i);
+        let at = |i: usize| values.get(i);
         self.nodes += 1;
         // A slot that timed out or whose element vanished is a read
         // failure: what it would have said is unknown.
-        if (0..ATTRIBUTES.len()).any(|i| i != 8 && slot_failed(at(i))) {
+        if (0..ATTRIBUTES.len()).any(|i| i != 8 && slot_failed(at(i).as_deref())) {
             self.incomplete.read_failed = true;
         }
+        let role = text(at(0).as_deref()).unwrap_or_default();
+        let read_value = role != "AXWebArea" || self.scope.policy().document_text;
         let mut node = AxNode {
-            role: text(at(0)).unwrap_or_default(),
-            subrole: text(at(1)),
-            title: text(at(2)),
-            value: text(at(3)),
-            description: text(at(4)),
-            identifier: text(at(5)).or_else(|| text(at(6))),
-            classes: array_items(at(7))
-                .iter()
-                .filter_map(|c| c.downcast_ref::<CFString>().map(|s| s.to_string()))
-                .collect(),
-            frame: ax_frame(at(11), at(12)),
+            role,
+            subrole: text(at(1).as_deref()),
+            title: text(at(2).as_deref()),
+            value: if read_value {
+                text(at(3).as_deref())
+            } else {
+                None
+            },
+            description: text(at(4).as_deref()),
+            identifier: text(at(5).as_deref()).or_else(|| text(at(6).as_deref())),
+            classes: class_list(at(7).as_deref()),
+            frame: ax_frame(at(11).as_deref(), at(12).as_deref()),
             document: None,
             children: Vec::new(),
         };
@@ -390,6 +397,7 @@ impl Walk<'_> {
             Some(
                 hidden.unwrap_or(false)
                     || at(10)
+                        .as_deref()
                         .and_then(|v| v.downcast_ref::<CFBoolean>())
                         .map(CFBoolean::as_bool)
                         .unwrap_or(true),
@@ -405,10 +413,8 @@ impl Walk<'_> {
         }
         if node.role == "AXWebArea" {
             let id = self.identity(element);
-            let context = DocumentContext::new(document_url(at(9)), id, hidden.unwrap_or(true));
-            if !self.scope.policy().document_text {
-                node.value = None;
-            }
+            let url = document_url(at(9).as_deref());
+            let context = DocumentContext::new(url, id, hidden.unwrap_or(true));
             let permitted = self.scope.permits(context.url());
             node.document = Some(context);
             if !permitted {
@@ -416,37 +422,40 @@ impl Walk<'_> {
                 return Ok(node);
             }
         }
-        let children = match children(at(8)) {
-            Ok(children) => children,
+        let children_slot = at(8);
+        let children_arr = match children_array(children_slot.as_deref()) {
+            Ok(arr) => arr,
             Err(_) => {
                 self.incomplete.read_failed = true;
-                Vec::new()
+                None
             }
         };
-        for child in children {
-            if depth + 1 > self.limits.max_depth {
-                self.incomplete.depth_cap = true;
-                break;
-            }
-            if self.nodes >= self.limits.max_nodes {
-                self.incomplete.node_cap = true;
-                break;
-            }
-            if Instant::now() >= self.deadline {
-                self.incomplete.time_budget = true;
-                break;
-            }
-            // A child that is no element, or that could not be read (it
-            // vanished between the two calls, or did not answer), leaves the
-            // snapshot partial: it is still returned, but marked incomplete
-            // so nothing treats it as a whole tree.
-            let Some(child) = child.downcast_ref::<AXUIElement>() else {
-                self.incomplete.read_failed = true;
-                continue;
-            };
-            match self.node(child, depth + 1, hidden, read) {
-                Ok(n) => node.children.push(n),
-                Err(_) => self.incomplete.read_failed = true,
+        if let Some(children_arr) = children_arr {
+            for child in children_arr.iter() {
+                if depth + 1 > self.limits.max_depth {
+                    self.incomplete.depth_cap = true;
+                    break;
+                }
+                if self.nodes >= self.limits.max_nodes {
+                    self.incomplete.node_cap = true;
+                    break;
+                }
+                if Instant::now() >= self.deadline {
+                    self.incomplete.time_budget = true;
+                    break;
+                }
+                // A child that is no element, or that could not be read (it
+                // vanished between the two calls, or did not answer), leaves the
+                // snapshot partial: it is still returned, but marked incomplete
+                // so nothing treats it as a whole tree.
+                let Some(child) = child.downcast_ref::<AXUIElement>() else {
+                    self.incomplete.read_failed = true;
+                    continue;
+                };
+                match self.node(child, depth + 1, hidden, read) {
+                    Ok(n) => node.children.push(n),
+                    Err(_) => self.incomplete.read_failed = true,
+                }
             }
         }
         Ok(node)
@@ -514,30 +523,38 @@ pub struct MacAppUiReader {}
 impl MacAppUiReader {
     fn walk(&self, scope: &AxScope, registry: &Registry, limits: AxLimits) -> Result<AxTree> {
         limits.validate()?;
-        let pid = scope.pid();
-        let timeout_s = limits.element_timeout.as_secs_f32();
-        let app = application(pid, timeout_s)?;
-        let names: Vec<CFRetained<CFString>> =
-            ATTRIBUTES.iter().map(|a| CFString::from_str(a)).collect();
-        let mut walk = Walk {
-            names: CFArray::from_retained_objects(&names),
-            limits,
-            deadline: Instant::now() + limits.budget,
-            nodes: 0,
-            incomplete: AxIncomplete::default(),
-            scope,
-            registry,
-        };
-        let read = |element: &AXUIElement, names: &CFArray<CFString>| {
-            set_timeout(element, timeout_s);
-            copy_attributes(element, names)
-        };
-        let root = walk
-            .node(&app, 0, None, &read)
-            .map_err(|e| ax_error("accessibility snapshot", pid, e))?;
-        Ok(AxTree {
-            root,
-            incomplete: walk.incomplete,
+        objc2::rc::autoreleasepool(|_| {
+            let pid = scope.pid();
+            let timeout_s = limits.element_timeout.as_secs_f32();
+            let app = application(pid, timeout_s)?;
+            thread_local! {
+                static ATTR_NAMES: CFRetained<CFArray<CFString>> = {
+                    let names: Vec<CFRetained<CFString>> =
+                        ATTRIBUTES.iter().map(|a| CFString::from_str(a)).collect();
+                    CFArray::from_retained_objects(&names)
+                };
+            }
+            let names = ATTR_NAMES.with(CFRetained::clone);
+            let mut walk = Walk {
+                names,
+                limits,
+                deadline: Instant::now() + limits.budget,
+                nodes: 0,
+                incomplete: AxIncomplete::default(),
+                scope,
+                registry,
+            };
+            let read = |element: &AXUIElement, names: &CFArray<CFString>| {
+                set_timeout(element, timeout_s);
+                copy_attributes(element, names)
+            };
+            let root = walk
+                .node(&app, 0, None, &read)
+                .map_err(|e| ax_error("accessibility snapshot", pid, e))?;
+            Ok(AxTree {
+                root,
+                incomplete: walk.incomplete,
+            })
         })
     }
 }

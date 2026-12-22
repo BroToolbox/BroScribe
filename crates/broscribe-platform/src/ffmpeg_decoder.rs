@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -25,43 +26,102 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Most of ffmpeg's stderr kept for error messages.
 const STDERR_TAIL: usize = 4 * 1024;
 
-#[derive(Clone, Debug, Default)]
+/// Drains `reader` through EOF and returns at most the last `cap` bytes,
+/// bounding intermediate buffering to at most `2 * cap + 8 KiB` so noisy
+/// subprocesses cannot grow memory without bound.
+pub(crate) fn drain_tail(mut reader: impl Read, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) if cap > 0 => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap.saturating_mul(2) {
+                    let drop = buf.len() - cap;
+                    buf.drain(..drop);
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if buf.len() > cap {
+        let drop = buf.len() - cap;
+        buf.drain(..drop);
+    }
+    buf
+}
+
+type BinaryPair = (Option<PathBuf>, Option<PathBuf>);
+type BinaryLocator = fn() -> BinaryPair;
+
+#[derive(Clone, Debug)]
 pub struct FfmpegDecoder {
-    ffmpeg: Option<PathBuf>,
-    ffprobe: Option<PathBuf>,
+    resolved: OnceLock<BinaryPair>,
+    locator: Option<BinaryLocator>,
+}
+
+impl Default for FfmpegDecoder {
+    fn default() -> Self {
+        Self::with_binaries(None, None)
+    }
+}
+
+fn default_locate_binaries() -> BinaryPair {
+    (find_binary("ffmpeg"), find_binary("ffprobe"))
 }
 
 impl FfmpegDecoder {
     pub const NAME: &'static str = "ffmpeg";
 
-    /// Finds `ffmpeg` and `ffprobe` in `PATH`, then in [`EXTRA_BIN_DIRS`].
+    /// Lazily finds `ffmpeg` and `ffprobe` in `PATH`, then in
+    /// [`EXTRA_BIN_DIRS`], on the first availability check or decode attempt
+    /// so non-audio CLI commands never traverse `PATH` at startup.
     pub fn locate() -> Self {
+        Self::locate_with(default_locate_binaries)
+    }
+
+    /// Lazily resolves `(ffmpeg, ffprobe)` with a platform-supplied finder.
+    pub fn locate_with(locator: BinaryLocator) -> Self {
         Self {
-            ffmpeg: find_binary("ffmpeg"),
-            ffprobe: find_binary("ffprobe"),
+            resolved: OnceLock::new(),
+            locator: Some(locator),
         }
     }
 
     /// Uses the given binaries (`None` = not installed).
     pub fn with_binaries(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>) -> Self {
-        Self { ffmpeg, ffprobe }
+        let resolved = OnceLock::new();
+        let _ = resolved.set((ffmpeg, ffprobe));
+        Self {
+            resolved,
+            locator: None,
+        }
+    }
+
+    fn pair(&self) -> &BinaryPair {
+        self.resolved
+            .get_or_init(|| self.locator.map_or((None, None), |locate| locate()))
     }
 
     /// Both `ffmpeg` and `ffprobe` were found.
     pub fn is_available(&self) -> bool {
-        self.ffmpeg.is_some() && self.ffprobe.is_some()
+        let (ffmpeg, ffprobe) = self.pair();
+        ffmpeg.is_some() && ffprobe.is_some()
     }
 
     pub fn ffmpeg_path(&self) -> Option<&Path> {
-        self.ffmpeg.as_deref()
+        self.pair().0.as_deref()
     }
 
     pub fn ffprobe_path(&self) -> Option<&Path> {
-        self.ffprobe.as_deref()
+        self.pair().1.as_deref()
     }
 
     fn binaries(&self) -> Result<(&Path, &Path)> {
-        match (&self.ffmpeg, &self.ffprobe) {
+        match self.pair() {
             (Some(ffmpeg), Some(ffprobe)) => Ok((ffmpeg, ffprobe)),
             _ => Err(Error::Unsupported(
                 "ffmpeg and ffprobe are not installed".into(),
@@ -103,8 +163,16 @@ impl MediaDecoder for FfmpegDecoder {
         Self::NAME
     }
 
+    fn is_available(&self) -> bool {
+        FfmpegDecoder::is_available(self)
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
-        self.probe_track(path, 0)
+        FfmpegDecoder::probe_track(self, path, 0)
+    }
+
+    fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        FfmpegDecoder::probe_track(self, path, index)
     }
 
     fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
@@ -137,19 +205,27 @@ impl MediaDecoder for FfmpegDecoder {
             .stdout
             .take()
             .ok_or_else(|| Error::Internal("ffmpeg stdout not captured".into()))?;
-        let mut stderr = child
+        let stderr = child
             .stderr
             .take()
             .ok_or_else(|| Error::Internal("ffmpeg stderr not captured".into()))?;
-        // Drained on its own thread so a chatty ffmpeg never blocks on a full pipe.
-        let stderr_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
+        // Drained on its own thread so a chatty ffmpeg never blocks on a full pipe,
+        // keeping only the bounded tail needed for error diagnostics.
+        let stderr_reader = std::thread::spawn(move || drain_tail(stderr, STDERR_TAIL * 4));
 
+        let hint_frames = info
+            .duration_s
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|dur| (dur * f64::from(rate)).ceil().min(usize::MAX as f64) as usize);
         let mut formatted = false;
-        let pumped = pump(&mut stdout, channels, rate, sink, &mut formatted);
+        let pumped = pump(
+            &mut stdout,
+            channels,
+            rate,
+            hint_frames,
+            sink,
+            &mut formatted,
+        );
         if pumped.is_err() {
             let _ = child.kill();
         }
@@ -181,6 +257,7 @@ fn pump(
     reader: &mut dyn Read,
     channels: u16,
     rate: u32,
+    hint_frames: Option<usize>,
     sink: &mut dyn PcmSink,
     formatted: &mut bool,
 ) -> Result<u64> {
@@ -213,6 +290,9 @@ fn pump(
         if !mono.is_empty() {
             if !*formatted {
                 sink.format(rate)?;
+                if let Some(hint) = hint_frames {
+                    sink.reserve_hint(hint);
+                }
                 *formatted = true;
             }
             sink.samples(&mono)?;
@@ -431,7 +511,7 @@ mod tests {
             data: &bytes,
             step: 3,
         };
-        let n = pump(&mut reader, 2, 48_000, &mut sink, &mut formatted).unwrap();
+        let n = pump(&mut reader, 2, 48_000, Some(4), &mut sink, &mut formatted).unwrap();
         assert_eq!(n, 4);
         assert!(formatted);
         assert_eq!(sink.format_calls, 1);
@@ -498,5 +578,29 @@ mod tests {
         let mut sink = CollectSink::default();
         assert_eq!(ff.decode(&path, &mut sink).unwrap_err().code(), "decode");
         assert_eq!(sink.format_calls, 0);
+    }
+
+    #[test]
+    fn drain_tail_matches_naive_suffix_across_chunk_sizes() {
+        struct ChunkReader<'a> {
+            data: &'a [u8],
+            chunk: usize,
+        }
+        impl Read for ChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.data.len().min(self.chunk).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        let data: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        for cap in [0, 1, 7, 16, 64, 500, 1024] {
+            let expected = &data[data.len().saturating_sub(cap)..];
+            for chunk in [1, 3, 7, 15, 16, 17, 63, 64, 128, 600] {
+                let got = drain_tail(ChunkReader { data: &data, chunk }, cap);
+                assert_eq!(got.as_slice(), expected, "cap={cap}, chunk={chunk}");
+            }
+        }
     }
 }

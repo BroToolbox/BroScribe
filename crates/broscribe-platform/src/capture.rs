@@ -4,8 +4,6 @@
 //! the setup "Try it" step; `SystemAudioCapture` and `MicUsageMonitor` arrive
 //! with the recorder (M4).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-
 use crate::Result;
 
 /// Captures the system output (other participants) as one mono track.
@@ -131,78 +129,13 @@ pub struct MicUser {
 /// Which processes are using a microphone (polled by the daemon's detector).
 pub trait MicUsageMonitor: Send + Sync {
     fn mic_users(&self) -> Result<Vec<MicUser>>;
-}
 
-/// Single-producer single-consumer ring of f32 samples, preallocated.
-///
-/// The producer (a real-time audio callback) neither allocates nor locks:
-/// samples are stored as `f32` bits in atomics and published with one
-/// release store per block. When the consumer falls behind, new samples are
-/// dropped and counted.
-pub struct SampleRing {
-    buf: Box<[AtomicU32]>,
-    /// Total samples written (wrapping).
-    write: AtomicUsize,
-    /// Total samples read (wrapping).
-    read: AtomicUsize,
-    dropped: AtomicU64,
-}
-
-impl SampleRing {
-    pub fn with_capacity(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        Self {
-            buf: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
-            write: AtomicUsize::new(0),
-            read: AtomicUsize::new(0),
-            dropped: AtomicU64::new(0),
-        }
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// Producer side: writes `n` samples produced by `sample(i)`; returns how
-    /// many were stored (the rest were dropped). Call from one thread only.
-    pub fn push_with(&self, n: usize, mut sample: impl FnMut(usize) -> f32) -> usize {
-        let cap = self.buf.len();
-        let write = self.write.load(Ordering::Relaxed);
-        let read = self.read.load(Ordering::Acquire);
-        let free = cap - write.wrapping_sub(read).min(cap);
-        let stored = n.min(free);
-        for i in 0..stored {
-            let slot = write.wrapping_add(i) % cap;
-            self.buf[slot].store(sample(i).to_bits(), Ordering::Relaxed);
-        }
-        self.write
-            .store(write.wrapping_add(stored), Ordering::Release);
-        if stored < n {
-            self.dropped
-                .fetch_add((n - stored) as u64, Ordering::Relaxed);
-        }
-        stored
-    }
-
-    /// Consumer side: appends every available sample to `out`; returns the
-    /// count. Call from one thread only.
-    pub fn drain_into(&self, out: &mut Vec<f32>) -> usize {
-        let cap = self.buf.len();
-        let read = self.read.load(Ordering::Relaxed);
-        let write = self.write.load(Ordering::Acquire);
-        let n = write.wrapping_sub(read).min(cap);
-        out.reserve(n);
-        for i in 0..n {
-            let slot = read.wrapping_add(i) % cap;
-            out.push(f32::from_bits(self.buf[slot].load(Ordering::Relaxed)));
-        }
-        self.read.store(read.wrapping_add(n), Ordering::Release);
-        n
-    }
-
-    /// Samples dropped because the consumer fell behind.
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+    /// Non-blocking fast path: returns `Some(Ok(Vec::new()))` only when an
+    /// in-memory cache already knows no process holds a microphone without
+    /// performing OS or blocking I/O. Returns `None` when a blocking
+    /// [`mic_users`](Self::mic_users) scan is required.
+    fn try_mic_users_nonblocking(&self) -> Option<Result<Vec<MicUser>>> {
+        None
     }
 }
 
@@ -219,47 +152,5 @@ mod tests {
         let (peak, rms) = levels(&[0.0, -1.0]);
         assert!((peak - 1.0).abs() < 1e-6);
         assert!((rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
-    }
-
-    #[test]
-    fn ring_round_trips_and_counts_drops() {
-        let ring = SampleRing::with_capacity(4);
-        assert_eq!(ring.push_with(3, |i| i as f32), 3);
-        let mut out = Vec::new();
-        assert_eq!(ring.drain_into(&mut out), 3);
-        assert_eq!(out, vec![0.0, 1.0, 2.0]);
-
-        // Wraps around the end of the buffer.
-        assert_eq!(ring.push_with(4, |i| 10.0 + i as f32), 4);
-        assert_eq!(ring.push_with(2, |_| 99.0), 0);
-        assert_eq!(ring.dropped(), 2);
-        out.clear();
-        assert_eq!(ring.drain_into(&mut out), 4);
-        assert_eq!(out, vec![10.0, 11.0, 12.0, 13.0]);
-        assert_eq!(ring.drain_into(&mut out), 0);
-    }
-
-    #[test]
-    fn ring_across_threads() {
-        let ring = std::sync::Arc::new(SampleRing::with_capacity(1024));
-        let producer = {
-            let ring = ring.clone();
-            std::thread::spawn(move || {
-                let mut next = 0usize;
-                while next < 10_000 {
-                    let base = next;
-                    next += ring.push_with(64.min(10_000 - base), |i| (base + i) as f32);
-                    std::thread::yield_now();
-                }
-            })
-        };
-        let mut out = Vec::new();
-        while out.len() < 10_000 {
-            ring.drain_into(&mut out);
-            std::thread::yield_now();
-        }
-        producer.join().unwrap();
-        // Samples a full ring refused were offered again, so the stream is contiguous.
-        assert!(out.iter().enumerate().all(|(i, &s)| s == i as f32));
     }
 }

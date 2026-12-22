@@ -4,6 +4,8 @@
 //! ring (no allocation, no locks). A worker drains it every 20 ms; each block
 //! retains the Core Audio host time of its first sample.
 
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -15,6 +17,11 @@ use broscribe_platform::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
+use objc2_core_audio::{
+    AudioObjectID, AudioObjectPropertyAddress, kAudioDevicePropertyDeviceIsAlive,
+    kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultInputDevice,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioObjectUnknown,
+};
 
 /// Seconds of audio the ring holds if the worker stalls.
 const RING_SECONDS: usize = 2;
@@ -146,13 +153,18 @@ impl MicCapture for MacMicCapture {
 
         let stop = Arc::new(AtomicBool::new(false));
         let worker = spawn_worker(ring, sample_rate, sink, stop.clone(), failure.clone())?;
+        let tracked_device_id = follows_default.then_some(device_id).flatten();
+        let route_observer = tracked_device_id
+            .as_ref()
+            .and_then(|_| RouteObserver::start());
         Ok(Box::new(MacCaptureSession {
             stream: Some(stream),
             worker: Some(worker),
             stop,
             failure,
             sample_rate,
-            device_id: follows_default.then_some(device_id).flatten(),
+            device_id: tracked_device_id,
+            route_observer,
             device_name,
         }))
     }
@@ -275,6 +287,99 @@ impl StreamFailure {
     }
 }
 
+/// Monotonic counter bumped by any Core Audio HAL input route / rate / liveness
+/// property callback. Using a process-lifetime atomic instead of a per-observer
+/// heap allocation eliminates both callback use-after-free risk and per-session
+/// leaked allocations.
+static ROUTE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+unsafe extern "C-unwind" fn route_property_changed(
+    _: AudioObjectID,
+    _: u32,
+    _: NonNull<AudioObjectPropertyAddress>,
+    _: *mut c_void,
+) -> i32 {
+    // No allocation, lock, dereference, or HAL query happens in this callback.
+    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+    0
+}
+
+/// Low-frequency safety poll interval (ms) in case a HAL notification is
+/// missed or a device settles asynchronously without a second event.
+const ROUTE_SAFETY_POLL_MS: u64 = 5_000;
+
+/// Core Audio HAL property listeners watching the default input route and its
+/// nominal sample rate / liveness so `MacCaptureSession::failure` does not poll
+/// `cpal` at 50 Hz over Mach IPC during recording.
+struct RouteObserver {
+    seen_generation: std::sync::atomic::AtomicU64,
+    force_dirty: AtomicBool,
+    started: std::time::Instant,
+    last_check_ms: std::sync::atomic::AtomicU64,
+    _listeners: crate::devices::HalListeners,
+}
+
+impl RouteObserver {
+    fn start() -> Option<Self> {
+        let system = kAudioObjectSystemObject as AudioObjectID;
+        let global = kAudioObjectPropertyScopeGlobal;
+        let input_dev =
+            crate::devices::value::<u32>(system, kAudioHardwarePropertyDefaultInputDevice, global)
+                .ok()
+                .filter(|&id| id != kAudioObjectUnknown)?;
+
+        let listeners = match crate::devices::HalListeners::install(
+            Some(route_property_changed),
+            [
+                (system, kAudioHardwarePropertyDefaultInputDevice),
+                (input_dev, kAudioDevicePropertyNominalSampleRate),
+                (input_dev, kAudioDevicePropertyDeviceIsAlive),
+            ],
+        ) {
+            Ok(listeners) => listeners,
+            Err(status) => {
+                tracing::debug!(
+                    status,
+                    "Core Audio input route listener unavailable; falling back to polling"
+                );
+                return None;
+            }
+        };
+        // Start with `force_dirty = true` so the first `failure()` check closes
+        // any race window between opening the stream and registering listeners.
+        Some(Self {
+            seen_generation: std::sync::atomic::AtomicU64::new(
+                ROUTE_GENERATION.load(Ordering::Acquire),
+            ),
+            force_dirty: AtomicBool::new(true),
+            started: std::time::Instant::now(),
+            last_check_ms: std::sync::atomic::AtomicU64::new(0),
+            _listeners: listeners,
+        })
+    }
+
+    fn should_check(&self) -> bool {
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let cur_gen = ROUTE_GENERATION.load(Ordering::Acquire);
+        let gen_changed = self.seen_generation.swap(cur_gen, Ordering::AcqRel) != cur_gen;
+        let forced = self.force_dirty.swap(false, Ordering::AcqRel);
+        if gen_changed || forced {
+            self.last_check_ms.store(now_ms, Ordering::Release);
+            return true;
+        }
+        let prev = self.last_check_ms.load(Ordering::Acquire);
+        if now_ms.saturating_sub(prev) >= ROUTE_SAFETY_POLL_MS {
+            self.last_check_ms.store(now_ms, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn mark_dirty(&self) {
+        self.force_dirty.store(true, Ordering::Release);
+    }
+}
+
 struct MacCaptureSession {
     stream: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
@@ -282,12 +387,14 @@ struct MacCaptureSession {
     failure: Arc<StreamFailure>,
     sample_rate: u32,
     device_id: Option<String>,
+    route_observer: Option<RouteObserver>,
     device_name: String,
 }
 
 impl MacCaptureSession {
     fn finish(&mut self) -> Result<()> {
         let mut result = Ok(());
+        drop(self.route_observer.take());
         if let Some(stream) = self.stream.take() {
             if let Err(e) = stream.pause() {
                 tracing::debug!("pausing the microphone stream: {e}");
@@ -322,6 +429,14 @@ impl CaptureSession for MacCaptureSession {
             return Some(failure);
         }
         if let Some(id) = &self.device_id {
+            // Skip Core Audio HAL IPC unless a property listener notified us,
+            // the low-frequency safety interval elapsed, or listener
+            // registration fell back to polling.
+            if let Some(observer) = &self.route_observer
+                && !observer.should_check()
+            {
+                return None;
+            }
             let current = cpal::default_host().default_input_device();
             if current
                 .as_ref()
@@ -330,13 +445,24 @@ impl CaptureSession for MacCaptureSession {
                 .as_ref()
                 != Some(id)
             {
-                return Some("default microphone changed".into());
+                let message = "default microphone changed";
+                self.failure.record(|| message.into());
+                return Some(message.into());
             }
-            if current
-                .and_then(|d| d.default_input_config().ok())
-                .is_some_and(|config| config.sample_rate() != self.sample_rate)
-            {
-                return Some("microphone sample rate changed".into());
+            match current.as_ref().map(|d| d.default_input_config()) {
+                Some(Ok(config)) if config.sample_rate() != self.sample_rate => {
+                    let message = "microphone sample rate changed";
+                    self.failure.record(|| message.into());
+                    return Some(message.into());
+                }
+                Some(Err(_)) | None => {
+                    // Transient HAL reconfiguration error: re-arm so the next
+                    // poll retries instead of suppressing rate-change detection.
+                    if let Some(observer) = &self.route_observer {
+                        observer.mark_dirty();
+                    }
+                }
+                Some(Ok(_)) => {}
             }
         }
         None
@@ -431,6 +557,7 @@ impl TimedRing {
         let start = block.start.load(Ordering::Relaxed);
         let frames = block.frames.load(Ordering::Relaxed);
         samples.clear();
+        samples.reserve(frames);
         samples.extend((0..frames).map(|i| {
             f32::from_bits(
                 self.samples[start.wrapping_add(i) % self.samples.len()].load(Ordering::Relaxed),
@@ -475,6 +602,7 @@ mod tests {
             sample_rate: 48_000,
             // A pinned device: no default-device comparison in these tests.
             device_id: None,
+            route_observer: None,
             device_name: "synthetic".into(),
         })
     }
@@ -523,6 +651,7 @@ mod tests {
             failure,
             sample_rate: 16_000,
             device_id: None,
+            route_observer: None,
             device_name: "synthetic".into(),
         };
         assert!(capture.finish().is_err());

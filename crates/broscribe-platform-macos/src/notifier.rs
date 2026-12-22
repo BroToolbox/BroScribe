@@ -12,7 +12,7 @@ use broscribe_platform::system::{
     NotificationDelivery, NotificationLabels, NotificationPreview,
 };
 use broscribe_platform::{Error, Notifier, Result};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_foundation::{NSArray, NSError, NSObject, NSSet, NSString};
@@ -30,22 +30,25 @@ pub(crate) fn authorization_status() -> Option<&'static str> {
     if !bundled() {
         return None;
     }
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let completion = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
-        // The notification centre owns settings for this callback.
-        let status = unsafe { settings.as_ref() }.authorizationStatus();
-        let words = match status {
-            UNAuthorizationStatus::NotDetermined => "not_determined",
-            UNAuthorizationStatus::Denied => "denied",
-            UNAuthorizationStatus::Authorized
-            | UNAuthorizationStatus::Provisional
-            | UNAuthorizationStatus::Ephemeral => "granted",
-            _ => "unknown",
-        };
-        let _ = sender.try_send(words);
+    let receiver = autoreleasepool(|_| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let completion = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+            // The notification centre owns settings for this callback.
+            let status = unsafe { settings.as_ref() }.authorizationStatus();
+            let words = match status {
+                UNAuthorizationStatus::NotDetermined => "not_determined",
+                UNAuthorizationStatus::Denied => "denied",
+                UNAuthorizationStatus::Authorized
+                | UNAuthorizationStatus::Provisional
+                | UNAuthorizationStatus::Ephemeral => "granted",
+                _ => "unknown",
+            };
+            let _ = sender.try_send(words);
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .getNotificationSettingsWithCompletionHandler(&completion);
+        receiver
     });
-    UNUserNotificationCenter::currentNotificationCenter()
-        .getNotificationSettingsWithCompletionHandler(&completion);
     receiver
         .recv_timeout(std::time::Duration::from_secs(2))
         .ok()

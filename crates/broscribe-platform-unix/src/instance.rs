@@ -95,16 +95,6 @@ impl PidFile {
         Ok(pid)
     }
 
-    /// The pid recorded in the pid file at `path`, if any (the process may
-    /// be gone).
-    pub fn read_pid(path: &Path) -> io::Result<Option<u32>> {
-        match fs::read_to_string(path) {
-            Ok(text) => Ok(text.trim().parse().ok()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -209,8 +199,15 @@ fn lock_endpoint(socket: &Path) -> Result<EndpointLock, InstanceError> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(socket.with_extension("lock"))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "endpoint lock is not a regular file",
+        )
+        .into());
+    }
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {

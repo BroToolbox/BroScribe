@@ -8,6 +8,7 @@ pub mod capture;
 pub mod devices;
 pub mod dictation;
 pub mod encoder;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fakes;
 pub mod ffmpeg_decoder;
 pub mod ffmpeg_encoder;
@@ -39,11 +40,12 @@ pub use broscribe_core::process::ProcessProbe;
 pub use broscribe_core::secret;
 pub use broscribe_core::{Error, Result};
 pub use calendar::{
-    CalendarAuthority, CalendarAuthorization, CalendarProvider, CalendarQuery,
-    FakeCalendarAuthority, FakeSystemCalendar, SystemCalendar, SystemCalendarAttendee,
-    SystemCalendarEvent, SystemCalendarInfo, UnsupportedCalendarAuthority,
+    CalendarAuthority, CalendarAuthorization, CalendarProvider, CalendarQuery, SystemCalendar,
+    SystemCalendarAttendee, SystemCalendarEvent, SystemCalendarInfo, UnsupportedCalendarAuthority,
     UnsupportedSystemCalendar,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use calendar::{FakeCalendarAuthority, FakeSystemCalendar};
 pub use capture::{
     AudioDevice, CaptureSession, MicCapture, MicChunk, MicSink, MicUsageMonitor, MicUser,
     SystemAudioCapture,
@@ -59,7 +61,9 @@ pub use paths::{AppPaths, ResolvedPaths, resolve_paths};
 pub use player::{AudioPlayer, PlayerState};
 pub use priority::{PriorityClass, ProcessPriority};
 pub use process_tree::{ProcessTreeControl, ProcessTreeHandle, TreeExit, wait_tree};
-pub use profile::{paths_overlap, profile_key, same_path, secret_namespace, stable_path};
+pub use profile::{
+    library_fingerprint, paths_overlap, profile_key, same_path, secret_namespace, stable_path,
+};
 pub use shell::{
     ActivationPolicy, AppActivation, Handoff, HandoffListener, HandoffReceiver, HandoffRequest,
     HandoffSender, InstanceChannel, StatusIconPlace, handoff_channel,
@@ -74,9 +78,10 @@ pub use ui::{
     AX_ROLES, AX_TRANSIENT, AnnouncementPriority, Announcer, AppUiReader, AxChange,
     AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect, AxScope,
     AxScopePolicy, AxTree, DialogButtonOrder, DisplayAccessibility, DisplayPreferences,
-    DocumentContext, MenuItemSpec, NoDisplayAccessibility, NoVisualTileReader, NoopAnnouncer,
-    StatusClickSender, StatusIcon, StatusItem, TaskbarState, VisualInspectOutcome, VisualTileQuery,
-    VisualTileReader, VisualTileResult, WindowInfo, WindowInspector, ax_transient, is_ax_transient,
+    DisplaySubscription, DocumentContext, MenuItemSpec, NoDisplayAccessibility, NoVisualTileReader,
+    NoopAnnouncer, StatusClickSender, StatusIcon, StatusItem, TaskbarState, VisualInspectOutcome,
+    VisualTileQuery, VisualTileReader, VisualTileResult, WindowInfo, WindowInspector, ax_transient,
+    is_ax_transient,
 };
 pub use verbatim::plain_verbatim;
 pub use watch::{ChangeCallback, LibraryWatcher, WatchHandle};

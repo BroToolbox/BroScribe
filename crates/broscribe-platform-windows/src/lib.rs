@@ -119,10 +119,12 @@ mod windows_only {
         broscribe_platform::DecoderChain::new(vec![
             Box::new(WinMediaDecoder),
             Box::new(SymphoniaDecoder),
-            Box::new(FfmpegDecoder::with_binaries(
-                crate::native::find_binary("ffmpeg.exe"),
-                crate::native::find_binary("ffprobe.exe"),
-            )),
+            Box::new(FfmpegDecoder::locate_with(|| {
+                (
+                    crate::native::find_binary("ffmpeg.exe"),
+                    crate::native::find_binary("ffprobe.exe"),
+                )
+            })),
         ])
     }
 }

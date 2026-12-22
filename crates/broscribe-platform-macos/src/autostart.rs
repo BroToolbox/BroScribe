@@ -10,7 +10,7 @@ use broscribe_platform::{
     AppPaths, Autostart, Error, LoginJob, LoginRegistrationGuard, Result, stable_path,
 };
 use broscribe_platform_unix::dirs::{account_home, open_login_registration_lock};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
@@ -70,13 +70,15 @@ impl MacAutostart {
         }
     }
     pub fn status(&self) -> AgentStatus {
-        // SAFETY: status is the NSInteger SMAppServiceStatus getter.
-        match unsafe { msg_send![&*self.service(), status] } {
-            1isize => AgentStatus::Enabled,
-            2isize => AgentStatus::RequiresApproval,
-            3isize => AgentStatus::NotFound,
-            _ => AgentStatus::NotRegistered,
-        }
+        autoreleasepool(|_| {
+            // SAFETY: status is the NSInteger SMAppServiceStatus getter.
+            match unsafe { msg_send![&*self.service(), status] } {
+                1isize => AgentStatus::Enabled,
+                2isize => AgentStatus::RequiresApproval,
+                3isize => AgentStatus::NotFound,
+                _ => AgentStatus::NotRegistered,
+            }
+        })
     }
     fn dev_plist(&self) -> Result<PathBuf> {
         let home =
@@ -101,48 +103,50 @@ impl MacAutostart {
             return Ok(None);
         }
         let profile = path.to_str().and_then(|path| {
-            // The plist is data. Never execute its program to identify it.
-            #[allow(deprecated)]
-            let plist = unsafe {
-                NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfFile(
-                    &NSString::from_str(path),
-                )?
-            };
-            let arguments = plist
-                .objectForKey(&NSString::from_str("ProgramArguments"))?
-                .downcast::<NSArray>()
-                .ok()?;
-            let arguments = arguments
-                .iter()
-                .map(|arg| arg.downcast::<NSString>().ok().map(|arg| arg.to_string()))
-                .collect::<Option<Vec<_>>>()?;
-            let program = match plist.objectForKey(&NSString::from_str("Program")) {
-                Some(program) => Some(program.downcast::<NSString>().ok()?.to_string()),
-                None => None,
-            };
-            let env = match plist.objectForKey(&NSString::from_str("EnvironmentVariables")) {
-                Some(env) => Some(env.downcast::<NSDictionary>().ok()?),
-                None => None,
-            };
-            let mut job = paths_from_job(
-                program.as_deref(),
-                arguments.iter().map(String::as_str),
-                |name| {
-                    env.as_ref()
-                        .and_then(|env| env.objectForKey(&NSString::from_str(name)))
-                        .and_then(|value| value.downcast::<NSString>().ok())
-                        .map(|value| value.to_string())
-                },
-                account_home,
-            )?;
-            job.working_dir = plist
-                .objectForKey(&NSString::from_str("WorkingDirectory"))
-                .and_then(|value| value.downcast::<NSString>().ok())
-                .map_or_else(
-                    || PathBuf::from("/"),
-                    |value| PathBuf::from(value.to_string()),
-                );
-            Some(job)
+            autoreleasepool(|_| {
+                // The plist is data. Never execute its program to identify it.
+                #[allow(deprecated)]
+                let plist = unsafe {
+                    NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfFile(
+                        &NSString::from_str(path),
+                    )?
+                };
+                let arguments = plist
+                    .objectForKey(&NSString::from_str("ProgramArguments"))?
+                    .downcast::<NSArray>()
+                    .ok()?;
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| arg.downcast::<NSString>().ok().map(|arg| arg.to_string()))
+                    .collect::<Option<Vec<_>>>()?;
+                let program = match plist.objectForKey(&NSString::from_str("Program")) {
+                    Some(program) => Some(program.downcast::<NSString>().ok()?.to_string()),
+                    None => None,
+                };
+                let env = match plist.objectForKey(&NSString::from_str("EnvironmentVariables")) {
+                    Some(env) => Some(env.downcast::<NSDictionary>().ok()?),
+                    None => None,
+                };
+                let mut job = paths_from_job(
+                    program.as_deref(),
+                    arguments.iter().map(String::as_str),
+                    |name| {
+                        env.as_ref()
+                            .and_then(|env| env.objectForKey(&NSString::from_str(name)))
+                            .and_then(|value| value.downcast::<NSString>().ok())
+                            .map(|value| value.to_string())
+                    },
+                    account_home,
+                )?;
+                job.working_dir = plist
+                    .objectForKey(&NSString::from_str("WorkingDirectory"))
+                    .and_then(|value| value.downcast::<NSString>().ok())
+                    .map_or_else(
+                        || PathBuf::from("/"),
+                        |value| PathBuf::from(value.to_string()),
+                    );
+                Some(job)
+            })
         });
         profile.map(Some).ok_or_else(|| {
             Error::InvalidInput(
@@ -170,26 +174,28 @@ impl MacAutostart {
             .is_ok_and(|executable| bundled_at(&executable))
     }
     fn change_service(&self, enabled: bool) -> Result<()> {
-        let service = self.service();
-        let mut error: *mut NSError = std::ptr::null_mut();
-        // SAFETY: documented BOOL registerAndReturnError:/unregisterAndReturnError:
-        // selectors with a valid autoreleasing NSError out-pointer.
-        let ok: bool = unsafe {
-            if enabled {
-                msg_send![&*service, registerAndReturnError: &mut error]
-            } else {
-                msg_send![&*service, unregisterAndReturnError: &mut error]
+        autoreleasepool(|_| {
+            let service = self.service();
+            let mut error: *mut NSError = std::ptr::null_mut();
+            // SAFETY: documented BOOL registerAndReturnError:/unregisterAndReturnError:
+            // selectors with a valid autoreleasing NSError out-pointer.
+            let ok: bool = unsafe {
+                if enabled {
+                    msg_send![&*service, registerAndReturnError: &mut error]
+                } else {
+                    msg_send![&*service, unregisterAndReturnError: &mut error]
+                }
+            };
+            if ok {
+                return Ok(());
             }
-        };
-        if ok {
-            return Ok(());
-        }
-        let detail = if error.is_null() {
-            "service registration failed".into()
-        } else {
-            unsafe { &*error }.localizedDescription().to_string()
-        };
-        Err(Error::Unsupported(detail))
+            let detail = if error.is_null() {
+                "service registration failed".into()
+            } else {
+                unsafe { &*error }.localizedDescription().to_string()
+            };
+            Err(Error::Unsupported(detail))
+        })
     }
     fn dev_install(&self, enabled: bool, registration: &LoginRegistrationGuard) -> Result<()> {
         let plist = self.dev_plist()?;

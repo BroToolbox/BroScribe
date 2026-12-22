@@ -7,6 +7,12 @@ license.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# Test doubles (`fakes`, `FakeAboutReader`, `FakeDesktopUninstall`,
+# `FakeSystemCalendar`, `FakeCalendarAuthority`). Enabled only through
+# dev-dependencies; never active in shipping binaries.
+test-support = []
+
 [dependencies]
 broscribe-core.workspace = true
 chrono.workspace = true

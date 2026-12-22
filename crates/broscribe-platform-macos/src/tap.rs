@@ -30,7 +30,10 @@ use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSString, NSUUID};
 const RING_SECONDS: usize = 2;
 const BLOCK_CAPACITY: usize = 2_048;
 const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
-const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+// Property listeners (kAudioHardwarePropertyProcessObjectList, default output,
+// rate, alive, tap format) set `ring.refresh` immediately on change; this
+// interval is only a belt-and-suspenders safety poll.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const OVERFLOW: u8 = 1;
 const FORMAT_CHANGED: u8 = 2;
 const ROUTE_CHANGED: u8 = 3;

@@ -130,7 +130,7 @@ impl NativePlatform {
 
     /// Processes holding a microphone (meeting detection).
     pub fn mic_usage_monitor() -> Box<dyn MicUsageMonitor> {
-        Box::new(imp::MacMicUsageMonitor)
+        Box::new(imp::MacMicUsageMonitor::new())
     }
 
     /// On-screen windows (meeting detection); titles only with Screen Recording.
@@ -525,8 +525,11 @@ impl NativePlatform {
     /// (SYS-151): `CancelFirst` on macOS and Linux, `ActionFirst` on Windows,
     /// unless a test installed [`broscribe_platform::fakes::FakeDialogButtonOrder`].
     pub fn dialog_button_order() -> broscribe_platform::DialogButtonOrder {
-        broscribe_platform::fakes::dialog_button_order_override()
-            .unwrap_or_else(imp::dialog_button_order)
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(order) = broscribe_platform::fakes::dialog_button_order_override() {
+            return order;
+        }
+        imp::dialog_button_order()
     }
 
     /// The desktop app's own single-instance channel for `data_dir`
@@ -543,8 +546,11 @@ impl NativePlatform {
     /// StatusNotifierWatcher runs and nowhere otherwise; unless a test
     /// installed [`broscribe_platform::fakes::FakeStatusIconPlace`].
     pub fn status_icon_place() -> broscribe_platform::StatusIconPlace {
-        broscribe_platform::fakes::status_icon_place_override()
-            .unwrap_or_else(imp::status_icon_place)
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(place) = broscribe_platform::fakes::status_icon_place_override() {
+            return place;
+        }
+        imp::status_icon_place()
     }
 
     /// The secret namespace of `data_dir`: `base` when it is the native

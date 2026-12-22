@@ -255,6 +255,7 @@ pub fn retire_release_tree(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct FakeDesktopUninstall {
     pub installation: Option<PathBuf>,
@@ -264,6 +265,7 @@ pub struct FakeDesktopUninstall {
     pub credentials_unreachable: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl DesktopUninstall for FakeDesktopUninstall {
     fn layout(&self, _: &Path) -> Result<Layout> {
         Ok(Layout {

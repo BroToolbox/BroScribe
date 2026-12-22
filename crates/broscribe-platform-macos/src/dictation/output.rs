@@ -6,7 +6,7 @@ use broscribe_platform::{
 };
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace,
@@ -267,57 +267,59 @@ fn snapshot_bounded(pasteboard: &NSPasteboard, count: isize, max_bytes: usize) -
     }) {
         return items;
     }
-    let transient = NSString::from_str(TRANSIENT);
-    let concealed = NSString::from_str(CONCEALED);
-    let mut saved = Vec::new();
-    let mut total_bytes: usize = 0;
-    if let Some(items) = pasteboard.pasteboardItems() {
-        for original in items.iter().take(MAX_SNAPSHOT_ITEMS) {
-            if total_bytes >= max_bytes {
-                break;
-            }
-            let types = original.types();
-            if types
-                .iter()
-                .any(|kind| *kind == *transient || *kind == *concealed)
-            {
-                continue;
-            }
-            let item = NSPasteboardItem::new();
-            let mut has_data = false;
-            for kind in types.iter().take(MAX_SNAPSHOT_TYPES_PER_ITEM) {
+    autoreleasepool(|_| {
+        let transient = NSString::from_str(TRANSIENT);
+        let concealed = NSString::from_str(CONCEALED);
+        let mut saved = Vec::new();
+        let mut total_bytes: usize = 0;
+        if let Some(items) = pasteboard.pasteboardItems() {
+            for original in items.iter().take(MAX_SNAPSHOT_ITEMS) {
                 if total_bytes >= max_bytes {
                     break;
                 }
-                let name = kind.to_string();
-                // Public AppKit has no general query for a lazy provider.
-                // Skip known file promises and oversized or empty representations.
-                if matches!(
-                    name.as_str(),
-                    "com.apple.pasteboard.promised-file-url"
-                        | "com.apple.pasteboard.promised-file-content-type"
-                        | "NSFilesPromisePboardType"
-                        | "NSPromiseContentsPboardType"
-                ) {
+                let types = original.types();
+                if types
+                    .iter()
+                    .any(|kind| *kind == *transient || *kind == *concealed)
+                {
                     continue;
                 }
-                if let Some(data) = original.dataForType(&kind) {
-                    let len = data.length();
-                    if len == 0 || total_bytes.saturating_add(len) > max_bytes {
+                let item = NSPasteboardItem::new();
+                let mut has_data = false;
+                for kind in types.iter().take(MAX_SNAPSHOT_TYPES_PER_ITEM) {
+                    if total_bytes >= max_bytes {
+                        break;
+                    }
+                    let name = kind.to_string();
+                    // Public AppKit has no general query for a lazy provider.
+                    // Skip known file promises and oversized or empty representations.
+                    if matches!(
+                        name.as_str(),
+                        "com.apple.pasteboard.promised-file-url"
+                            | "com.apple.pasteboard.promised-file-content-type"
+                            | "NSFilesPromisePboardType"
+                            | "NSPromiseContentsPboardType"
+                    ) {
                         continue;
                     }
-                    if item.setData_forType(&data, &kind) {
-                        has_data = true;
-                        total_bytes = total_bytes.saturating_add(len);
+                    if let Some(data) = original.dataForType(&kind) {
+                        let len = data.length();
+                        if len == 0 || total_bytes.saturating_add(len) > max_bytes {
+                            continue;
+                        }
+                        if item.setData_forType(&data, &kind) {
+                            has_data = true;
+                            total_bytes = total_bytes.saturating_add(len);
+                        }
                     }
                 }
-            }
-            if has_data {
-                saved.push(ProtocolObject::from_retained(item));
+                if has_data {
+                    saved.push(ProtocolObject::from_retained(item));
+                }
             }
         }
-    }
-    NSArray::from_retained_slice(&saved)
+        NSArray::from_retained_slice(&saved)
+    })
 }
 
 fn snapshot(pasteboard: &NSPasteboard, count: isize) -> PasteboardItems {

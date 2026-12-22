@@ -1,6 +1,7 @@
 //! Helper-owned system-calendar access. No credentials or native objects cross this boundary.
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -156,6 +157,7 @@ pub struct CalendarQuery {
 }
 
 /// Deterministic calendar permission/data seam; defaults to no permission or data.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct FakeSystemCalendar {
     pub authorization: Mutex<CalendarAuthorization>,
@@ -166,9 +168,9 @@ pub struct FakeSystemCalendar {
     pub calendar_reads: AtomicUsize,
     pub event_queries: Mutex<Vec<CalendarQuery>>,
 }
-fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(|e| e.into_inner())
-}
+#[cfg(any(test, feature = "test-support"))]
+use broscribe_core::lock;
+#[cfg(any(test, feature = "test-support"))]
 impl SystemCalendar for FakeSystemCalendar {
     fn authorization(&self) -> Result<CalendarAuthorization> {
         Ok(*lock(&self.authorization))
@@ -207,6 +209,7 @@ impl SystemCalendar for FakeSystemCalendar {
 }
 
 /// Live native-calendar generation; defaults to no opt-in.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct FakeCalendarAuthority {
     /// EventKit (system calendar).
@@ -227,6 +230,7 @@ pub struct FakeCalendarAuthority {
     /// Service code returned instead of the Google authority (agent down, outdated…).
     pub google_error: Mutex<Option<&'static str>>,
 }
+#[cfg(any(test, feature = "test-support"))]
 impl CalendarAuthority for FakeCalendarAuthority {
     fn active_generation(&self, provider: CalendarProvider) -> Result<Option<u64>> {
         lock(&self.queries).push(provider);

@@ -65,12 +65,26 @@ impl DisplayPreferences {
     }
 }
 
+/// Keeps a platform display-accessibility notification subscription active
+/// until dropped (mirrors [`crate::OverlayPresence`]).
+pub trait DisplaySubscription {}
+
 /// Reads the system's display accessibility settings (ACC-32).
 pub trait DisplayAccessibility: Send + Sync {
     /// Whether the snapshot must be read on the UI loop. The app reads other
     /// sources in the background because the Linux portal can block.
     fn requires_main_thread(&self) -> bool {
         false
+    }
+
+    /// Optional push-notification subscription invoked whenever system display
+    /// accessibility or accent preferences change. Platforms returning `None`
+    /// fall back to periodic polling while a window is open.
+    fn subscribe_changes(
+        &self,
+        _on_change: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn DisplaySubscription>> {
+        None
     }
 
     /// macOS Increase Contrast; the Linux portal's higher-contrast setting.
