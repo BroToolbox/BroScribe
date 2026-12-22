@@ -311,7 +311,7 @@ fn dispatch_work_queue<T: Send>(
 /// directly into the 10 ms render buffer without materialising a full-track
 /// shifted reference copy, and computing 10 ms energies in the same pass.
 /// Long tracks (`>= 120 s`) partition deterministically by track length and
-/// far-end activity (at least 60 s per chunk, up to 32 chunks), with `>= 3 s`
+/// far-end activity (at least 60 s per chunk, up to 8 chunks), with `>= 3 s`
 /// active-speech warm-up and 10 ms linear seam crossfades, then dispatch those
 /// chunks across available worker threads so output is identical regardless of
 /// CPU core count.

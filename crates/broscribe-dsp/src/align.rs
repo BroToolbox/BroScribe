@@ -435,23 +435,26 @@ impl<'a> AlignedReference<'a> {
             energies
         };
 
+        let total_blocks = n_frames.div_ceil(block_frames);
         let workers = if self.len >= 500_000 {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .clamp(1, 8)
-                .min(n_frames.div_ceil(block_frames).max(1))
+                .min(total_blocks.max(1))
         } else {
             1
         };
         if workers <= 1 {
             return eval_range(0, n_frames);
         }
-        let frames_per_worker = n_frames.div_ceil(workers);
+        // Partition on whole `block_frames` multiples so every `fill_range` call
+        // starts at the exact same sample offset regardless of CPU core count.
+        let blocks_per_worker = total_blocks.div_ceil(workers);
         let mut parts: Vec<Vec<f32>> = vec![Vec::new(); workers];
         std::thread::scope(|s| {
             for (w, slot) in parts.iter_mut().enumerate() {
-                let f0 = (w * frames_per_worker).min(n_frames);
-                let f1 = ((w + 1) * frames_per_worker).min(n_frames);
+                let f0 = (w * blocks_per_worker * block_frames).min(n_frames);
+                let f1 = ((w + 1) * blocks_per_worker * block_frames).min(n_frames);
                 if f0 < f1 {
                     s.spawn(move || {
                         *slot = eval_range(f0, f1);

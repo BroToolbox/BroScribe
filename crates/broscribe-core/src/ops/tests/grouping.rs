@@ -1203,17 +1203,21 @@ fn auto_group_meeting_if_changed_rejects_noncanonical_backup_copy() {
     canonical.title = Some("Canonical edited meeting".into());
     let (_tmp, lib) = setup(people(), vec![canonical.clone()]);
 
-    // Place a differently named restored backup copy holding an older version
-    // of the same meeting ID with speakers that would otherwise auto-group.
+    // Place a differently named restored backup copy in the real `<root>/YYYY/MM/<name>`
+    // layout so `list_meeting_dirs()` actually enumerates it alongside the canonical folder.
     let mut backup = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
     backup.title = Some("Stale backup copy".into());
-    let backup_dir = lib.root().join("meetings/2026/01/backup");
+    let backup_dir = lib.root().join("2026/01/backup");
     fs::create_dir_all(&backup_dir).unwrap();
     fs::write(
         backup_dir.join(paths::MEETING_JSON),
         serde_json::to_vec(&backup).unwrap(),
     )
     .unwrap();
+    assert!(
+        lib.list_meeting_dirs().unwrap().contains(&backup_dir),
+        "backup folder must be enumerated as a realistic restored copy"
+    );
 
     let err = lib
         .write(|tx| {

@@ -8022,3 +8022,58 @@ fn every_speaker_count_surface_agrees() {
     lib.write(|tx| Index::rebuild(tx)).unwrap();
     assert_counts_agree(&lib, &config, &expected_with_recurring);
 }
+
+#[test]
+fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
+    let m1 = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+    let m2 = meeting(MB, 2, vec![spk(1, Some(basis(1)))]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m1, m2]);
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+
+    // Corrupt MB's meeting.json and rebuild so SQLite omits MB while setting
+    // `pending.rebuild = true`.
+    let mb_json = lib.meeting_dir(&mid(MB)).unwrap().join(paths::MEETING_JSON);
+    let saved_mb = fs::read(&mb_json).unwrap();
+    fs::write(&mb_json, b"{").unwrap();
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert!(
+        Index::pending_review_state(lib.root()).unwrap().rebuild,
+        "skipped unreadable meeting must leave pending.rebuild set"
+    );
+
+    // Restore MB on disk while `pending.rebuild` remains set.
+    fs::write(&mb_json, saved_mb).unwrap();
+    assert!(Index::pending_review_state(lib.root()).unwrap().rebuild);
+
+    let fallback_work = review_work(&lib, &config).unwrap();
+    let fallback_keys: Vec<_> = fallback_work
+        .queue
+        .entries
+        .iter()
+        .map(|e| (e.item.meeting_id.clone(), e.item.speaker_id))
+        .collect();
+    let fallback_count = review_count(&lib, &config).unwrap();
+    let fallback_voices = voices_needing_names(&lib, &config).unwrap();
+    assert!(
+        fallback_keys.contains(&(mid(MB), sid(1))),
+        "restored meeting absent from SQLite must appear in Review while rebuild is pending"
+    );
+
+    // A clean rebuild must yield the exact same queue membership and counts.
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert!(!Index::pending_review_state(lib.root()).unwrap().rebuild);
+    let rebuilt_work = review_work(&lib, &config).unwrap();
+    let rebuilt_keys: Vec<_> = rebuilt_work
+        .queue
+        .entries
+        .iter()
+        .map(|e| (e.item.meeting_id.clone(), e.item.speaker_id))
+        .collect();
+    assert_eq!(fallback_keys, rebuilt_keys);
+    assert_eq!(fallback_count, review_count(&lib, &config).unwrap());
+    assert_eq!(
+        fallback_voices,
+        voices_needing_names(&lib, &config).unwrap()
+    );
+}

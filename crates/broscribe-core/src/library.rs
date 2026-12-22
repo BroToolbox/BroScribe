@@ -2103,6 +2103,13 @@ impl WriteTx<'_> {
     /// Writes a batch of `person.md` profiles with one pending-merge check,
     /// one O(1)-tracked hue pass, one `.index/pending.json` batch mark, and
     /// one `people/` directory sync for newly created person folders.
+    ///
+    /// As in [`Self::save_person_with_notes`], if writing `.index/pending.json`
+    /// renames the file into place before its directory sync fails, the newly
+    /// marked IDs stay conservatively listed for the next index repair with no
+    /// canonical data loss. Once `.index/pending.json` is recorded, any failure
+    /// mid-batch rolls back newly added marks for unwritten profiles while
+    /// preserving marks for published profiles and pre-existing pending items.
     pub fn save_people_batch(&mut self, batch: &[(&Person, &str)]) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
@@ -4042,5 +4049,63 @@ mod tests {
         fs::write(&vp_path, serde_json::to_vec(&future).unwrap()).unwrap();
         assert_eq!(lib.voiceprint_summary(&pid).unwrap_err().code(), "schema");
         assert_eq!(lib.voiceprint_count(&pid).unwrap_err().code(), "schema");
+    }
+
+    #[test]
+    fn save_people_batch_balances_hues_and_rolls_back_only_unwritten_marks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let id0 = PersonId::parse("p-000001").unwrap();
+        let id1 = PersonId::parse("p-000002").unwrap();
+        let id2 = PersonId::parse("p-000003").unwrap();
+
+        // Save p0 first so it has a stored hue (1) and a pre-existing pending mark.
+        let mut p0 = Person::new(id0.clone(), "Zero Existing");
+        p0.hue = Some(1);
+        lib.write(|tx| tx.save_person_with_notes(&p0, "keep zero notes"))
+            .unwrap();
+
+        // Inject a post-rename dir sync failure on the first `person.md` written
+        // by the batch (p1): p1 is published on disk before the error, while p2
+        // is never written and p0 was already pending.
+        let p1 = Person::new(id1.clone(), "One Published");
+        let p2 = Person::new(id2.clone(), "Two Unwritten");
+        fsutil::fail_next_dir_sync_for(Some(paths::PERSON_MD));
+        let err = lib
+            .write(|tx| tx.save_people_batch(&[(&p1, "notes one"), (&p2, "notes two")]))
+            .unwrap_err();
+        assert_eq!(err.code(), "io");
+
+        // p1 was published and received the next least-used hue (2); p2 was never written.
+        let (loaded1, notes1) = lib.load_person_with_notes(&id1).unwrap();
+        assert_eq!(loaded1.hue, Some(2));
+        assert_eq!(notes1, "notes one");
+        assert!(lib.load_person(&id2).is_err());
+
+        // Pending repair must retain pre-existing p0 and published p1, and roll back unwritten p2.
+        let pending_path = lib
+            .root()
+            .join(paths::INDEX_DIR)
+            .join(crate::index::PENDING_REPAIR);
+        let pending: serde_json::Value = fsutil::read_json(&pending_path).unwrap();
+        let pending_people: Vec<&str> = pending["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(pending_people.contains(&id0.as_str()));
+        assert!(pending_people.contains(&id1.as_str()));
+        assert!(!pending_people.contains(&id2.as_str()));
+
+        // A clean retry saves p0 (preserving its hue & notes) and p2 (getting hue 3).
+        lib.write(|tx| tx.save_people_batch(&[(&p0, "keep zero notes"), (&p2, "notes two")]))
+            .unwrap();
+        let (loaded0, notes0) = lib.load_person_with_notes(&id0).unwrap();
+        let (loaded2, notes2) = lib.load_person_with_notes(&id2).unwrap();
+        assert_eq!(loaded0.hue, Some(1));
+        assert_eq!(notes0, "keep zero notes");
+        assert_eq!(loaded2.hue, Some(3));
+        assert_eq!(notes2, "notes two");
     }
 }

@@ -1360,3 +1360,86 @@ fn retired_speaker_model_in_config_migrates_before_reidentify_check() {
     assert_eq!(lab.status().state, JobState::Done);
     assert_eq!(lab.state(&m, 1), (Assignment::Auto, Some(ana)));
 }
+
+/// Holding the cleanup fence around `reidentify`'s final live idle check and
+/// publication excludes concurrent lease-free retry claims, and a claimed retry
+/// job causes `reidentify` to defer the meeting until the job completes.
+#[test]
+fn reidentify_publication_is_fenced_against_retryable_failed_job_claims() {
+    use broscribe_core::queue::{JOB_JSON, JobState, Queue};
+    use broscribe_platform::fakes::FakeProcessProbe;
+
+    let lab = Lab::new(MODEL, usual());
+    let a = lab.meeting(&[e(0)]);
+    let b = lab.meeting(&[e(0)]);
+    let ana = lab.name(&a, 1, "Ana Invented").person_id;
+    let lib = lab.lib();
+
+    // Enqueue a reprocess job on `b` and transition it to a retryable Failed
+    // state with no lease (`is_active == false`).
+    let queue = lab.queue();
+    let job_id = reprocessing(&lab, &b);
+    let pid = std::process::id();
+    let probe = FakeProcessProbe::new(pid);
+    let first_lease = queue.claim(lib, &job_id, &probe).unwrap().unwrap();
+    first_lease.fail(lib, "transient failure").unwrap();
+    first_lease.release(lib).unwrap();
+    let failed = queue.get(&job_id).unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(failed.lease.is_none());
+
+    // 1. Verify that holding `cleanup::fenced` (as `reidentify` does across its
+    // live idle check and publication) blocks a concurrent lease-free claim on
+    // the retryable failed job until the fence is released.
+    let lib_bg = lib.clone();
+    let job_id_bg = job_id.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+    let claim_thread = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        let q = Queue::open(lib_bg.root()).unwrap();
+        let lease = q
+            .claim(&lib_bg, &job_id_bg, &FakeProcessProbe::new(pid))
+            .unwrap();
+        claimed_tx.send(lease.is_some()).unwrap();
+        lease
+    });
+    let fence_blocked = broscribe_core::cleanup::fenced(lib.root(), || {
+        entered_tx.send(()).unwrap();
+        Ok(claimed_rx
+            .recv_timeout(std::time::Duration::from_millis(80))
+            .is_err())
+    })
+    .unwrap();
+    assert!(
+        fence_blocked,
+        "lease-free retry claim must block while cleanup::fenced is held"
+    );
+    assert!(
+        claimed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "retry claim should proceed once cleanup::fenced is released"
+    );
+    let active_lease = claim_thread.join().unwrap().unwrap();
+
+    // 2. While that claimed retry job is active, `reidentify` must defer `b`
+    // rather than publishing over it, then name `b/S1` once the job finishes.
+    lab.request(Some(&a));
+    let out = lab.run(10);
+    assert!(!out.continues);
+    assert_eq!(lab.state(&b, 1), (Assignment::None, None));
+    assert_eq!(lab.status().deferred, vec![b.clone()]);
+
+    active_lease
+        .commit(lib, JobState::Done, |_, _| Ok(()))
+        .unwrap();
+    active_lease.release(lib).unwrap();
+    let reid_id = learning::job_id(MODEL);
+    let mut reid_job = queue.get(&reid_id).unwrap();
+    reid_job.not_before = Some(schema::now() - chrono::TimeDelta::seconds(1));
+    fsutil::write_json_atomic(&queue.job_dir(&reid_id).join(JOB_JSON), &reid_job).unwrap();
+    lab.finish();
+    assert_eq!(lab.state(&b, 1), (Assignment::Auto, Some(ana)));
+    assert_eq!(lab.status().state, JobState::Done);
+}

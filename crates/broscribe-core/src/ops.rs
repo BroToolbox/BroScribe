@@ -3412,6 +3412,9 @@ impl<'a> ReviewFiles<'a> {
     }
 
     pub fn find(&mut self, id: &MeetingId) -> Result<&(PathBuf, Arc<Meeting>), &Error> {
+        if self.meetings.contains_key(id) {
+            return self.meetings[id].as_ref();
+        }
         let lookup = self
             .lookup
             .get_or_insert_with(|| self.lib.meeting_lookup())
@@ -3543,12 +3546,83 @@ fn finish_review_queue(
     ReviewQueue { entries, groups }
 }
 
+fn canonical_review_items(
+    lib: &Library,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<crate::index::ReviewItem>> {
+    let people: HashMap<PersonId, Person> = lib
+        .list_people()?
+        .into_iter()
+        .map(|person| (person.id.clone(), person))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for dir in lib.list_meeting_dirs()? {
+        let meeting = match lib.load_meeting_without_words_at(&dir) {
+            Ok(meeting) => meeting,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "skipping an unreadable meeting in speaker review"
+                );
+                continue;
+            }
+        };
+        if !seen.insert(meeting.id.clone()) {
+            continue;
+        }
+        for speaker in effective_speakers(&meeting) {
+            let person = speaker.person_id.as_ref().and_then(|id| people.get(id));
+            let is_candidate =
+                !matches!(speaker.assignment, Assignment::Confirmed | Assignment::Auto)
+                    || person.is_some_and(|p| p.needs_review)
+                    || (speaker.assignment == Assignment::Auto && person.is_none());
+            if !is_candidate {
+                continue;
+            }
+            let suggested_person_id = speaker.suggestion.as_ref().map(|s| s.person_id.clone());
+            items.push(crate::index::ReviewItem {
+                meeting_id: meeting.id.clone(),
+                meeting_title: meeting.title.clone(),
+                started_at: meeting.started_at,
+                speaker_id: speaker.id,
+                talk_s: effective_talk_s(&meeting, speaker.id),
+                assignment: speaker.assignment,
+                person_id: speaker.person_id.clone(),
+                person_name: person.and_then(display_name_for),
+                score: speaker.score,
+                suggested_name: suggested_person_id
+                    .as_ref()
+                    .and_then(|id| people.get(id))
+                    .and_then(display_name_for),
+                suggested_person_id,
+                suggested_score: speaker.suggestion.as_ref().map(|s| s.score),
+            });
+        }
+        files
+            .meetings
+            .insert(meeting.id.clone(), Ok((dir, Arc::new(meeting))));
+    }
+    items.sort_by(|a, b| {
+        b.talk_s
+            .total_cmp(&a.talk_s)
+            .then_with(|| b.started_at.cmp(&a.started_at))
+            .then_with(|| a.meeting_id.cmp(&b.meeting_id))
+            .then_with(|| a.speaker_id.cmp(&b.speaker_id))
+    });
+    Ok(items)
+}
+
 fn read_review_entries(
     lib: &Library,
     min_speech_s: f64,
     files: &mut ReviewFiles<'_>,
 ) -> Result<Vec<ReviewEntry>> {
-    let items = Index::open_unmigrated(lib.root())?.review_queue(None)?;
+    let items = if Index::pending_review_state(lib.root())?.rebuild {
+        canonical_review_items(lib, files)?
+    } else {
+        Index::open_unmigrated(lib.root())?.review_queue(None)?
+    };
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -4198,17 +4272,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
 }
 
 /// Placement for meeting surfaces, using the same evidence and recurring
-/// voice promotion as the Review queue.
-pub(crate) fn indexed_meeting_naming_queue(
-    lib: &Library,
-    index: &Index,
-    config: &Config,
-) -> Result<ReviewQueue> {
-    let pending = Index::pending_review_meetings(lib.root())?;
-    Ok(indexed_meeting_naming_queue_tracked(lib, index, config, &pending)?.0)
-}
-
-/// Same as [`indexed_meeting_naming_queue`], also reporting whether any
+/// voice promotion as the Review queue, while also reporting whether any
 /// on-disk probe (pending meeting or audio-file presence check) ran so callers
 /// can safely cache index-pure snapshots by [`crate::index::IndexRevision`].
 pub(crate) fn indexed_meeting_naming_queue_tracked(
@@ -4247,8 +4311,10 @@ fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQ
     };
     index
         .read_snapshot(|| {
-            if index.review_evidence_ready()? {
-                indexed_meeting_naming_queue(lib, &index, config)
+            let pending_state = Index::pending_review_state(lib.root())?;
+            if !pending_state.rebuild && index.review_evidence_ready()? {
+                indexed_meeting_naming_queue_tracked(lib, &index, config, &pending_state.meetings)
+                    .map(|(queue, _)| queue)
             } else {
                 configured_review_queue(lib, config)
             }
