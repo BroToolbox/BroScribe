@@ -351,8 +351,9 @@ pub(super) fn rerender_meetings_of(
     let lib = tx.library().clone();
     let mut n = 0;
     for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_at(&dir)?;
-        if ops::meeting_references_person(&m, &person.id) {
+        let summary = lib.load_meeting_without_segments_at(&dir)?;
+        if ops::meeting_references_person(&summary, &person.id) {
+            let m = lib.load_meeting_at(&dir)?;
             tx.save_meeting(&m)?;
             index.upsert_meeting(tx, &m)?;
             n += 1;

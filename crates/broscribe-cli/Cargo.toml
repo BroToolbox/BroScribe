@@ -15,6 +15,11 @@ name = "broscribe"
 path = "src/main.rs"
 test = false
 
+[features]
+# Test-only `AgentEnv::isolated` constructor; enabled only through
+# dev-dependencies and never active in shipping binaries.
+test-support = ["broscribe-platform/test-support", "broscribe-models/test-support"]
+
 [dependencies]
 broscribe-core.workspace = true
 broscribe-models.workspace = true
@@ -35,7 +40,7 @@ rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util", "sync", "time"] }
 toml.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
@@ -47,7 +52,10 @@ tracing-subscriber.workspace = true
 broscribe-models = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
+broscribe-cli = { path = ".", features = ["test-support"] }
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+broscribe-models = { workspace = true, features = ["test-support"] }
+broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribed.workspace = true
 rmcp = { workspace = true, features = ["client"] }
 tempfile.workspace = true

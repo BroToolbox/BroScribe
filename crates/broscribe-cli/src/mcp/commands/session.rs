@@ -213,7 +213,7 @@ impl Server {
                     .await
                 }
                 .await;
-                return reply(res);
+                return reply_value(res);
             }
             SessionEdit::RemoveSample {
                 person,
@@ -237,7 +237,7 @@ impl Server {
                         }))
                     })
                     .await;
-                return reply(res);
+                return reply_value(res);
             }
             SessionEdit::Unconfirm {
                 meeting,

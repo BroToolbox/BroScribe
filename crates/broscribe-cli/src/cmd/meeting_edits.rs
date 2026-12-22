@@ -15,7 +15,7 @@ pub(super) fn review_notes(
 ) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = meeting_id(meeting)?;
-    let shown = lib.load_meeting(&id)?;
+    let shown = lib.load_meeting_without_words(&id)?;
     if let Some(position) = dismiss {
         let expected = expect
             .map(str::to_owned)

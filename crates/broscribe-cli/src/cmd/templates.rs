@@ -149,7 +149,7 @@ fn list(ctx: &mut Ctx<'_>, meeting: Option<&str>) -> Result<()> {
     let loaded = match meeting {
         Some(m) => Some(
             ctx.library_existing(&config)?
-                .load_meeting(&meeting_id(m)?)?,
+                .load_meeting_without_words(&meeting_id(m)?)?,
         ),
         None => None,
     };
@@ -427,7 +427,7 @@ fn run_template(
         let (job, baseline, run) = lib.write(|tx| {
             let baseline = tx
                 .library()
-                .load_meeting(&id)?
+                .load_meeting_without_segments(&id)?
                 .template_result(template)
                 .map(|result| result.created_at);
             let job = enqueue_template_request(

@@ -101,13 +101,13 @@ pub(super) fn delete(
     let probe = ctx.deps.process.as_ref();
     let mut changed = false;
     let check_library = || super::check_expected_library(lib.root(), expected_library);
+    check_library()?;
     let preference = config.actions.on_meeting_delete;
     let mut report = if record_refusal {
-        lifecycle::remember_delete_refusal(&lib, probe, &opts, &id)?
+        lifecycle::remember_delete_refusal_checked(&lib, probe, &opts, &id, check_library)?
     } else if dry_run {
         lifecycle::delete_plan(&lib, probe, &opts, &id)?
     } else {
-        check_library()?;
         match lifecycle::delete_meeting_with_actions(
             &lib,
             probe,
@@ -124,6 +124,7 @@ pub(super) fn delete(
                 if expected.is_some()
                     && error.code() == broscribe_core::confirmation::CHANGED_CODE =>
             {
+                check_library()?;
                 changed = true;
                 lifecycle::delete_plan(&lib, probe, &opts, &id)?
             }

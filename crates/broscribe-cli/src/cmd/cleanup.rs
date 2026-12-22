@@ -168,39 +168,42 @@ pub(super) fn dismiss(
     let target = Target::parse(target)?;
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let (storage_rule, consequence, details, keep) = lib.write(|tx| {
-        super::check_expected_library(tx.root(), expected_library)?;
-        let entry = cleanup::pending_entry(tx.root(), &target)?
-            .filter(|entry| expected.is_none_or(|token| entry.retry_token() == token))
-            .ok_or_else(not_pending)?;
-        if foreign {
-            cleanup::dismiss_foreign(tx, &entry)?;
-        } else {
-            cleanup::dismiss(tx, &entry)?;
-        }
-        let keep = !foreign && entry.clone().for_profile(&lib).can_keep_discard();
-        let kept_unlisted =
-            !foreign && !entry.untouched && matches!(entry.target, Target::Recording(_));
-        let consequence = if keep {
-            Some("BroScribe can transcribe and save this recording as a meeting.")
-        } else if kept_unlisted {
-            Some("The listed files stay in place.")
-        } else {
-            foreign.then(|| dismissal_consequence(&entry)).flatten()
-        };
-        let details = consequence
-            .filter(|_| !entry.untouched)
-            .map(|consequence| format!("{consequence}\n{}", entry.details_for_profile(&lib)));
-        Ok((
-            matches!(entry.target, Target::Recording(_))
-                && !kept_unlisted
-                && !entry.delete_now
-                && !entry.preview_only,
-            consequence,
-            details,
-            keep,
-        ))
-    })?;
+    let (storage_rule, consequence, details, keep) = lib.write_checked(
+        || super::check_expected_library(lib.root(), expected_library),
+        |tx| {
+            super::check_expected_library(tx.root(), expected_library)?;
+            let entry = cleanup::pending_entry(tx.root(), &target)?
+                .filter(|entry| expected.is_none_or(|token| entry.retry_token() == token))
+                .ok_or_else(not_pending)?;
+            if foreign {
+                cleanup::dismiss_foreign(tx, &entry)?;
+            } else {
+                cleanup::dismiss(tx, &entry)?;
+            }
+            let keep = !foreign && entry.clone().for_profile(&lib).can_keep_discard();
+            let kept_unlisted =
+                !foreign && !entry.untouched && matches!(entry.target, Target::Recording(_));
+            let consequence = if keep {
+                Some("BroScribe can transcribe and save this recording as a meeting.")
+            } else if kept_unlisted {
+                Some("The listed files stay in place.")
+            } else {
+                foreign.then(|| dismissal_consequence(&entry)).flatten()
+            };
+            let details = consequence
+                .filter(|_| !entry.untouched)
+                .map(|consequence| format!("{consequence}\n{}", entry.details_for_profile(&lib)));
+            Ok((
+                matches!(entry.target, Target::Recording(_))
+                    && !kept_unlisted
+                    && !entry.delete_now
+                    && !entry.preview_only,
+                consequence,
+                details,
+                keep,
+            ))
+        },
+    )?;
     if keep && let Err(error) = super::kick_agent(ctx) {
         ctx.note(format!(
             "note: the agent could not refresh Recording controls: {error}"
@@ -433,7 +436,7 @@ pub(super) fn retry(
             &target,
             Target::Recording(id)
                 if lib
-                    .load_meeting(id)
+                    .load_meeting_without_segments(id)
                     .ok()
                     .and_then(|m| m.recording)
                     .and_then(|r| r.retention_override)

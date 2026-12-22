@@ -1506,10 +1506,10 @@ impl Server {
         Parameters(p): Parameters<EnrollVoiceInput>,
     ) -> CallToolResult {
         if let Err(error) = p.validate() {
-            return reply::<Value>(Err(error));
+            return reply_value(Err(error));
         }
         if !p.confirm {
-            return reply(Ok(p.plan()));
+            return reply_value(Ok(p.plan()));
         }
         self.command_write(
             &ctx,

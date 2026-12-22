@@ -346,7 +346,7 @@ pub(crate) fn tokens(tool: &rmcp::model::Tool) -> usize {
 pub(crate) fn entries() -> &'static [Entry] {
     static ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
-        let router = Server::read_tools() + Server::write_tools();
+        let router = Server::shared_router();
         CATALOG
             .iter()
             .filter_map(|&(name, group, access)| {

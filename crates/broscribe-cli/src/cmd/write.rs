@@ -1110,13 +1110,14 @@ pub(crate) fn review_listing(
     limit: Option<usize>,
     short_only: bool,
 ) -> Result<ReviewListing> {
+    let mut files = ops::ReviewFiles::new(lib);
     let mut listing = ReviewListing {
         speakers: Vec::new(),
         without_transcript: Vec::new(),
         too_short: Vec::new(),
-        dismissed: ops::dismissed_speakers_using(lib, &mut ops::ReviewFiles::new(lib))?.len(),
+        dismissed: ops::dismissed_speakers_count_using(lib, &mut files)?,
     };
-    for entry in ops::configured_review_queue(lib, config)?.entries {
+    for entry in ops::configured_review_queue_using(lib, config, &mut files)?.entries {
         if entry.too_short {
             if !short_only || listing.too_short.len() < limit.unwrap_or(usize::MAX) {
                 listing.too_short.push(entry);
@@ -1333,7 +1334,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         SpeakersCmd::Samples { meeting, speaker } => {
             let mid = meeting_id(&meeting)?;
             let sid = speaker_id(&speaker)?;
-            let m = lib.load_meeting(&mid)?;
+            let m = lib.load_meeting_without_words(&mid)?;
             if m.speaker(sid).is_none() {
                 return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
             }
@@ -1394,7 +1395,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             // A merged member names its group's kept speaker, whose clean
             // turns are embedded here, outside the lock; the fence refuses
             // the naming if the speakers were regrouped meanwhile.
-            let current = lib.load_meeting(&mid)?;
+            let current = lib.load_meeting_without_words(&mid)?;
             if let Some(expected) = &expect {
                 ops::check_speaker_revision(&current, sid, expected)?;
             }
@@ -1746,7 +1747,7 @@ pub(crate) fn undo_recording_name(
     meeting: &MeetingId,
     speaker: SpeakerId,
 ) -> Result<live_identity::LiveSpeakerNaming> {
-    let current = tx.library().load_meeting(meeting)?;
+    let current = tx.library().load_meeting_without_words(meeting)?;
     let naming = live_identity::speaker_namings(&current)
         .into_iter()
         .find(|naming| naming.speaker_id == speaker)
@@ -1771,7 +1772,7 @@ fn live_review(
     let (meetings, promotions) = match meeting {
         None => live_identity::live_reviews_and_namings(lib)?,
         Some(meeting) => {
-            let m = lib.load_meeting(&meeting_id(meeting)?)?;
+            let m = lib.load_meeting_without_words(&meeting_id(meeting)?)?;
             let items = live_identity::live_review_items(&m);
             let promotions = live_identity::speaker_namings(&m)
                 .into_iter()

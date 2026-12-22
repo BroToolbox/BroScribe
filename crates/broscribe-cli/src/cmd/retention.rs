@@ -1035,7 +1035,7 @@ pub(super) fn delete_now(
                     ..RetentionOptions::default()
                 },
             )?;
-            let meeting = lib.load_meeting(&id).ok();
+            let meeting = lib.load_meeting_without_segments(&id).ok();
             let recording_present = report.interruption.is_some()
                 && meeting
                     .as_ref()

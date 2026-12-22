@@ -457,7 +457,7 @@ fn meetings(lib: &Library, profile: Option<&Profile>) -> Result<MeetingCounts> {
     };
     let mut tallies: [ModelTally; 4] = Default::default();
     for dir in &dirs {
-        match lib.load_meeting_at(dir) {
+        match lib.load_meeting_without_segments_at(dir) {
             Ok(meeting) => counts.add(&meeting, &mut tallies, profile),
             Err(e) => *counts.unreadable.entry(e.code()).or_insert(0) += 1,
         }
@@ -1442,8 +1442,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>) -> Result<()> {
     let local = collect_local(library_path.as_deref(), config.as_ref(), ctx.data_dir());
     let profile_claims_error = ctx.admission.and_then(|lease| lease.profile_claims_error());
     let report = finish(local, &agent, profile_claims_error);
-    let value = crate::to_value(&report)?;
-    ctx.emit(value, |out| human(out, &report))
+    ctx.emit_try_lazy(|| crate::to_value(&report), |out| human(out, &report))
 }
 
 /// A serialized unit enum's name.

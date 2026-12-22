@@ -139,6 +139,7 @@ impl AgentEnv {
 
     /// Nothing outside `root`: home `root/home`, CLI `root/bin/broscribe`, no
     /// agent search folders and an empty environment (tests).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn isolated(root: &Path) -> Self {
         use broscribe_platform::about::{
             FakeAboutReader, InspectedInstallation, Packaging, SealState, SignatureFacts,
@@ -212,6 +213,10 @@ where
         self.get()?.load(profile)
     }
 
+    fn load_ephemeral(&self, profile: &Profile) -> Result<broscribe_models::EphemeralModels> {
+        self.get()?.load_ephemeral(profile)
+    }
+
     fn load_vad(&self, model_id: &str) -> Result<Box<dyn Vad + Send>> {
         self.get()?.load_vad(model_id)
     }
@@ -248,6 +253,36 @@ pub fn run(
     err: &mut (dyn Write + Send),
 ) -> i32 {
     run_inner(args, deps, None, EnvSelectors::Process, out, err)
+}
+
+/// Fast path for plain `broscribe version` / `--version` / `-V` invocations so
+/// they avoid constructing platform adapters, scanning `PATH`, or parsing the
+/// full CLI grammar. Returns `None` for any other flags (e.g. `--library`) or
+/// when `version` subcommand runs with `BROSCRIBE_DATA_DIR`/`BROSCRIBE_LIBRARY`
+/// set so normal env-var validation still runs.
+pub fn try_fast_version(args: &[OsString], out: &mut dyn Write) -> Option<i32> {
+    let version = env!("CARGO_PKG_VERSION");
+    let rest = args.get(1..)?;
+    let (as_json, is_subcommand) = match rest {
+        [a] if a == "--version" || a == "-V" => (false, false),
+        [a] if a == "version" => (false, true),
+        [a, b] if (a == "version" && b == "--json") || (a == "--json" && b == "version") => {
+            (true, true)
+        }
+        _ => return None,
+    };
+    if is_subcommand
+        && (std::env::var_os("BROSCRIBE_DATA_DIR").is_some()
+            || std::env::var_os("BROSCRIBE_LIBRARY").is_some())
+    {
+        return None;
+    }
+    let res = if as_json {
+        writeln!(out, "{{\"version\":\"{version}\"}}")
+    } else {
+        writeln!(out, "broscribe {version}")
+    };
+    Some(if res.is_ok() { 0 } else { 1 })
 }
 
 /// Runs one command in process while ignoring ambient `BROSCRIBE_DATA_DIR` and
@@ -602,9 +637,10 @@ impl Ctx<'_> {
     }
 
     /// Effective configuration with any retired built-in model IDs migrated in
-    /// memory (respecting user `models.toml` overrides).
+    /// memory (respecting user `models.toml` overrides), backed by a shared
+    /// byte-validated [`broscribe_core::config::ConfigCache`].
     pub fn config(&self) -> Result<Config> {
-        Config::load_effective(self.data_dir()).map(|(config, _)| config)
+        Ok((*shared_config_cache().load_effective(self.data_dir())?).clone())
     }
 
     /// Raw on-disk configuration before in-memory model migrations (used by
@@ -702,8 +738,31 @@ impl Ctx<'_> {
         value: serde_json::Value,
         human: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
+        self.emit_lazy(|| value, human)
+    }
+
+    /// Like [`Self::emit`], constructing the JSON value only when `--json` is active.
+    pub fn emit_lazy(
+        &mut self,
+        value: impl FnOnce() -> serde_json::Value,
+        human: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
         if self.json {
-            self.emit_json(value)
+            self.emit_json(value())
+        } else {
+            human(self.out).map_err(|e| Error::io("writing output", e))
+        }
+    }
+
+    /// Like [`Self::emit_lazy`], for JSON builders that return [`Result`].
+    pub fn emit_try_lazy(
+        &mut self,
+        value: impl FnOnce() -> Result<serde_json::Value>,
+        human: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
+        if self.json {
+            let v = value()?;
+            self.emit_json(v)
         } else {
             human(self.out).map_err(|e| Error::io("writing output", e))
         }
@@ -894,10 +953,28 @@ impl Drop for CloseNotes<'_, '_> {
     }
 }
 
-/// Writes `value` as one compact JSON document and a newline.
+/// Shared fail-closed byte-keyed config cache used by both CLI commands and MCP
+/// admission so repeated lookups within one long-lived process skip TOML parsing
+/// while still reacting immediately to any file change or permission failure.
+pub(crate) fn shared_config_cache() -> &'static broscribe_core::config::ConfigCache {
+    static CACHE: broscribe_core::config::ConfigCache = broscribe_core::config::ConfigCache::new();
+    &CACHE
+}
+
+/// Writes `value` as one compact JSON document and a newline without
+/// materializing an intermediate full-document `String`.
 pub fn print_json(out: &mut dyn Write, value: &serde_json::Value) -> Result<()> {
-    let text = serde_json::to_string(value).map_err(|e| Error::Internal(e.to_string()))?;
-    writeln!(out, "{text}").map_err(|e| Error::io("writing output", e))
+    let mut buf = std::io::BufWriter::with_capacity(64 * 1024, out);
+    serde_json::to_writer(&mut buf, value).map_err(|e| {
+        if e.is_io() {
+            Error::io("writing output", e.into())
+        } else {
+            Error::Internal(e.to_string())
+        }
+    })?;
+    buf.write_all(b"\n")
+        .and_then(|()| buf.flush())
+        .map_err(|e| Error::io("writing output", e))
 }
 
 /// Stable error code/message; `account_exists` also names the existing account handle.

@@ -154,7 +154,7 @@ fn queue(
                 confirmation::admit(Some(expected.as_str()), || {
                     reprocess_preview(
                         lib,
-                        &lib.load_meeting(id)?,
+                        &lib.load_meeting_without_words(id)?,
                         &config,
                         broscribe_core::schema::now(),
                     )

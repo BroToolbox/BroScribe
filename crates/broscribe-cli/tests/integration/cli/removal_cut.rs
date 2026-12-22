@@ -3072,3 +3072,43 @@ fn r93_restored_interrupted_recording_removal_has_no_waiting_label_in_cli() {
         "{cleanup_text}"
     );
 }
+
+#[test]
+fn delete_dry_run_record_refusal_enforces_expect_library_fingerprint() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let right_fp = broscribe_platform::library_fingerprint(lib.root());
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_lib = broscribe_core::Library::open(other_dir.path().join("other")).unwrap();
+    let wrong_fp = broscribe_platform::library_fingerprint(other_lib.root());
+    assert_ne!(right_fp, wrong_fp);
+
+    // Mismatched `--expect-library` must be refused even on `--dry-run --record-refusal`.
+    let (code, out, err) = f.run(&[
+        "delete",
+        id.as_str(),
+        "--dry-run",
+        "--record-refusal",
+        "--expect-library",
+        &wrong_fp,
+        "--json",
+    ]);
+    assert_ne!(code, 0, "mismatched --expect-library must fail: {out}");
+    let combined = format!("{out}\n{err}");
+    assert!(
+        combined.contains("invalid_input") || combined.contains("different library"),
+        "expected mismatched library refusal, got: {combined}"
+    );
+
+    // Matching `--expect-library` succeeds on `--dry-run --record-refusal`.
+    let ok = f.json(&[
+        "delete",
+        id.as_str(),
+        "--dry-run",
+        "--record-refusal",
+        "--expect-library",
+        &right_fp,
+    ]);
+    assert!(ok["preview_confirmation"].is_string(), "{ok}");
+}

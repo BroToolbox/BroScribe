@@ -3942,6 +3942,7 @@ import sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute('PRAGMA journal_mode = DELETE').fetchall()
     db.executescript('''
+        DROP INDEX IF EXISTS speakers_dismissed;
         ALTER TABLE speakers DROP COLUMN review_evidence;
         ALTER TABLE speakers DROP COLUMN check_evidence;
         ALTER TABLE meetings DROP COLUMN has_live_review;

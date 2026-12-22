@@ -29,7 +29,9 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let checks = snapshot(&lib, &config, person)?;
-    ctx.emit(json!(checks), |out| {
+    ctx.emit_lazy(
+        || json!(checks),
+        |out| {
         let people = checks.groups.len();
         writeln!(
             out,
