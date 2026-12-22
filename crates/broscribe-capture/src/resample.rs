@@ -25,8 +25,8 @@ pub struct Resampler {
     rational: Option<(u64, u64)>,
     /// Kernel half-width in input samples (`taps = 2 * half`).
     half: usize,
-    /// Row stride in `poly`: `(2 * half).next_multiple_of(8)` with trailing
-    /// zero weights so interior dot products run in pure 8-lane SIMD chunks
+    /// Row stride in `poly`: `(2 * half).next_multiple_of(16)` with trailing
+    /// zero weights so interior dot products run in pure 16-lane FMA chunks
     /// with no scalar remainder loop.
     stride: usize,
     /// Polyphase kernel rows of length `stride`.
@@ -95,7 +95,7 @@ impl Resampler {
             (ZERO_CROSSINGS as f64 / fc).ceil() as usize
         };
         let taps = 2 * half;
-        let stride = taps.next_multiple_of(8);
+        let stride = taps.next_multiple_of(16);
         let poly = if passthrough {
             Vec::new()
         } else if int_step.is_some() {
@@ -329,9 +329,16 @@ impl Resampler {
             let mut prod = *produced;
             let mut phase = (prod % den) as usize;
             let den_usize = den as usize;
+            // Incremental integer step replaces per-sample `u128` division
+            // (`___udivti3`) while remaining bit-for-bit identical for all
+            // `prod >= 0` (`rem < den <= 256` never overflows).
+            let q_step = (num / den) as i64;
+            let r_step = num % den;
+            let prod_num = prod as u128 * num as u128;
+            let mut base = (prod_num / den as u128) as i64;
+            let mut rem = (prod_num % den as u128) as u64;
             // Leading edge
             while n < out.len() {
-                let base = ((prod as u128 * num as u128) / den as u128) as i64;
                 if !ended && base + half >= fed {
                     *produced = prod;
                     return n;
@@ -348,10 +355,16 @@ impl Resampler {
                 if phase == den_usize {
                     phase = 0;
                 }
+                base += q_step;
+                rem += r_step;
+                if rem >= den {
+                    rem -= den;
+                    base += 1;
+                }
             }
             // Branchless padded interior: single `dot_padded` per output sample.
+            assert!(self.poly.len() >= den_usize * stride);
             while n < out.len() {
-                let base = ((prod as u128 * num as u128) / den as u128) as i64;
                 if base > max_interior_base {
                     break;
                 }
@@ -364,10 +377,15 @@ impl Resampler {
                 if phase == den_usize {
                     phase = 0;
                 }
+                base += q_step;
+                rem += r_step;
+                if rem >= den {
+                    rem -= den;
+                    base += 1;
+                }
             }
             // Trailing edge
             while n < out.len() {
-                let base = ((prod as u128 * num as u128) / den as u128) as i64;
                 if !ended && base + half >= fed {
                     break;
                 }
@@ -378,6 +396,12 @@ impl Resampler {
                 phase += 1;
                 if phase == den_usize {
                     phase = 0;
+                }
+                base += q_step;
+                rem += r_step;
+                if rem >= den {
+                    rem -= den;
+                    base += 1;
                 }
             }
             *produced = prod;
@@ -432,7 +456,8 @@ impl Resampler {
             n += 1;
             prod += 1;
         }
-        // Branchless padded interior (pure 8-lane SIMD, zero remainder loop).
+        // Branchless padded interior (pure 16-lane FMA SIMD, zero remainder).
+        assert!(self.poly.len() >= (PHASES + 1) * stride);
         while n < out.len() {
             let p = prod as f64 * self.step;
             let base = p.floor() as i64;
@@ -440,8 +465,8 @@ impl Resampler {
                 break;
             }
             let frac = p - base as f64;
-            let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
-            let q = u.floor() as usize;
+            let u = ((1.0 - frac) * PHASES as f64).max(0.0);
+            let q = (u as usize).min(PHASES);
             let off = (base + 1 - half - buf_start) as usize;
             let window = &slice[off..off + stride];
             out[n] = if q >= PHASES {
@@ -554,74 +579,53 @@ impl Resampler {
 
 #[inline]
 fn dot_padded(samples: &[f32], weights: &[f32]) -> f32 {
-    let (s_chunks, _) = samples.as_chunks::<8>();
-    let (w_chunks, _) = weights.as_chunks::<8>();
-    let mut acc = [0.0f32; 8];
+    let (s_chunks, _) = samples.as_chunks::<16>();
+    let (w_chunks, _) = weights.as_chunks::<16>();
+    let mut acc = [0.0f32; 16];
     for (sc, wc) in s_chunks.iter().zip(w_chunks) {
-        for lane in 0..8 {
-            acc[lane] += sc[lane] * wc[lane];
+        for lane in 0..16 {
+            acc[lane] = sc[lane].mul_add(wc[lane], acc[lane]);
         }
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    s0 + s1
 }
 
+/// Expressed as two independent [`dot_padded`] passes so LLVM emits 4-wide FMA
+/// instead of degrading to 2-lane SLP on dual-accumulator loops.
 #[inline]
 fn dot_lerp_padded(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
-    let (s_chunks, _) = samples.as_chunks::<8>();
-    let (c0_chunks, _) = w0.as_chunks::<8>();
-    let (c1_chunks, _) = w1.as_chunks::<8>();
-    let mut a0 = [0.0f32; 8];
-    let mut a1 = [0.0f32; 8];
-    for ((sc, c0), c1) in s_chunks.iter().zip(c0_chunks).zip(c1_chunks) {
-        for lane in 0..8 {
-            let s = sc[lane];
-            a0[lane] += s * c0[lane];
-            a1[lane] += s * c1[lane];
-        }
-    }
-    let s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
-    let s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+    let s0 = dot_padded(samples, w0);
+    let s1 = dot_padded(samples, w1);
     s0 * (1.0 - f) + s1 * f
 }
 
 #[inline]
 fn dot(samples: &[f32], weights: &[f32]) -> f32 {
     let n = samples.len().min(weights.len());
-    let (s_chunks, s_rem) = samples[..n].as_chunks::<8>();
-    let (w_chunks, w_rem) = weights[..n].as_chunks::<8>();
-    let mut acc = [0.0f32; 8];
+    let (s_chunks, s_rem) = samples[..n].as_chunks::<16>();
+    let (w_chunks, w_rem) = weights[..n].as_chunks::<16>();
+    let mut acc = [0.0f32; 16];
     for (sc, wc) in s_chunks.iter().zip(w_chunks) {
-        for lane in 0..8 {
-            acc[lane] += sc[lane] * wc[lane];
+        for lane in 0..16 {
+            acc[lane] = sc[lane].mul_add(wc[lane], acc[lane]);
         }
     }
     for (lane, (&s, &w)) in s_rem.iter().zip(w_rem).enumerate() {
-        acc[lane] += s * w;
+        acc[lane] = s.mul_add(w, acc[lane]);
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    s0 + s1
 }
 
 #[inline]
 fn dot_lerp(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
-    let n = samples.len().min(w0.len()).min(w1.len());
-    let (s_chunks, s_rem) = samples[..n].as_chunks::<8>();
-    let (c0_chunks, c0_rem) = w0[..n].as_chunks::<8>();
-    let (c1_chunks, c1_rem) = w1[..n].as_chunks::<8>();
-    let mut a0 = [0.0f32; 8];
-    let mut a1 = [0.0f32; 8];
-    for ((sc, c0), c1) in s_chunks.iter().zip(c0_chunks).zip(c1_chunks) {
-        for lane in 0..8 {
-            let s = sc[lane];
-            a0[lane] += s * c0[lane];
-            a1[lane] += s * c1[lane];
-        }
-    }
-    for (lane, ((&s, &c0), &c1)) in s_rem.iter().zip(c0_rem).zip(c1_rem).enumerate() {
-        a0[lane] += s * c0;
-        a1[lane] += s * c1;
-    }
-    let s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
-    let s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+    let s0 = dot(samples, w0);
+    let s1 = dot(samples, w1);
     s0 * (1.0 - f) + s1 * f
 }
 

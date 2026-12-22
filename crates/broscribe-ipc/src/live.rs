@@ -50,6 +50,7 @@ const KIND_AUDIO_SILENCE: u8 = 4;
 /// Symmetric full-scale factor for 16-bit compact PCM so `-1.0`, `0.0` and
 /// `1.0` round-trip exactly with ≤ 0.5 LSB (≈ 1.53e-5, ~−96 dB) error.
 const PCM_I16_SCALE: f32 = 32_767.0;
+const INV_PCM_I16_SCALE: f32 = 1.0 / PCM_I16_SCALE;
 /// Samples with magnitude strictly below half an i16 LSB quantize to zero.
 const PCM_I16_SILENCE_THRESHOLD: f32 = 0.5 / PCM_I16_SCALE;
 
@@ -195,17 +196,23 @@ fn encode_frame_into(frame: &Frame, compact: bool, buf: &mut Vec<u8>) -> io::Res
                     write_header(buf, track, KIND_AUDIO_SILENCE, f.start_sample, count);
                 }
                 AudioEncoding::I16 => {
-                    buf.reserve(FRAME_HEADER_BYTES + f.samples.len() * 2);
+                    let payload_bytes = f.samples.len() * 2;
+                    buf.reserve(FRAME_HEADER_BYTES + payload_bytes);
                     write_header(buf, track, KIND_AUDIO_I16, f.start_sample, count);
-                    for &s in &f.samples {
-                        buf.extend_from_slice(&quantize_sample_i16(s).to_le_bytes());
+                    buf.resize(FRAME_HEADER_BYTES + payload_bytes, 0);
+                    let (dst_chunks, _) = buf[FRAME_HEADER_BYTES..].as_chunks_mut::<2>();
+                    for (dst, &s) in dst_chunks.iter_mut().zip(&f.samples) {
+                        *dst = quantize_sample_i16(s).to_le_bytes();
                     }
                 }
                 AudioEncoding::F32 => {
-                    buf.reserve(FRAME_HEADER_BYTES + f.samples.len() * 4);
+                    let payload_bytes = f.samples.len() * 4;
+                    buf.reserve(FRAME_HEADER_BYTES + payload_bytes);
                     write_header(buf, track, KIND_AUDIO, f.start_sample, count);
-                    for &s in &f.samples {
-                        buf.extend_from_slice(&s.to_le_bytes());
+                    buf.resize(FRAME_HEADER_BYTES + payload_bytes, 0);
+                    let (dst_chunks, _) = buf[FRAME_HEADER_BYTES..].as_chunks_mut::<4>();
+                    for (dst, &s) in dst_chunks.iter_mut().zip(&f.samples) {
+                        *dst = s.to_le_bytes();
                     }
                 }
             }
@@ -301,14 +308,22 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             start_sample
                 .checked_add(n as u64)
                 .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
-            let mut bytes = vec![0u8; n * 4];
-            r.read_exact(&mut bytes)?;
-            let samples = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            let mut samples = Vec::with_capacity(n);
+            let mut buf = [0u8; 4096];
+            let mut rem = n;
+            while rem > 0 {
+                let take = rem.min(buf.len() / 4);
+                let slice = &mut buf[..take * 4];
+                r.read_exact(slice)?;
+                samples.extend(
+                    slice
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c)),
+                );
+                rem -= take;
+            }
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
                 start_sample,
@@ -321,14 +336,22 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             start_sample
                 .checked_add(n as u64)
                 .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
-            let mut bytes = vec![0u8; n * 2];
-            r.read_exact(&mut bytes)?;
-            let samples = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f32::from(i16::from_le_bytes(*c)) / PCM_I16_SCALE)
-                .collect();
+            let mut samples = Vec::with_capacity(n);
+            let mut buf = [0u8; 4096];
+            let mut rem = n;
+            while rem > 0 {
+                let take = rem.min(buf.len() / 2);
+                let slice = &mut buf[..take * 2];
+                r.read_exact(slice)?;
+                samples.extend(
+                    slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from(i16::from_le_bytes(*c)) * INV_PCM_I16_SCALE),
+                );
+                rem -= take;
+            }
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
                 start_sample,

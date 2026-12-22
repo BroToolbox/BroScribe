@@ -25,7 +25,7 @@ use crate::activity::{VadConfig, energy_vad, frame_energies, frame_len};
 use crate::aec::{AEC_MIN_ERLE_DB, measured_erle_from_energies, run_aec_aligned};
 use crate::align::{AlignConfig, AlignedReference, Alignment, estimate_alignment};
 use crate::fft::Correlator;
-use crate::gate::{GateConfig, apply_gate, gate_decisions_with_energies};
+use crate::gate::{GateConfig, apply_gate, apply_gate_copy, gate_decisions_with_energies};
 use crate::setup::Setup;
 
 /// Echo handling for the mic track; also the audio-check recommendation.
@@ -286,9 +286,14 @@ pub fn process_echo<'a>(
     }
     report.applied = EchoHandling::ResidueGating;
     report.gated_fraction = decisions.gated_fraction();
-    // Copies only a borrowed mic: the gated track is new audio.
-    let mut gated = gate_input.into_owned();
-    apply_gate(&mut gated, &decisions.gated, rate, &cfg.gate);
+    // Avoid an extra full-track copy when gating the borrowed mic directly.
+    let gated = match gate_input {
+        Cow::Borrowed(src) => apply_gate_copy(src, &decisions.gated, rate, &cfg.gate),
+        Cow::Owned(mut owned) => {
+            apply_gate(&mut owned, &decisions.gated, rate, &cfg.gate);
+            owned
+        }
+    };
     Ok(EchoResult {
         mic: Cow::Owned(gated),
         report,
@@ -383,19 +388,21 @@ fn window_carries_echo(
     let reference_sum: f64 = r.iter().map(|&y| f64::from(y)).sum();
     let mic_mean = (mic_sum / count as f64) as f32;
     let reference_mean = (reference_sum / win_len as f64) as f32;
-    m.clear();
-    m.reserve(win_len);
+    m.resize(win_len, 0.0);
     let mut m_energy = 0.0f64;
+    let mut write_pos = 0usize;
     for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
+        let dst = &mut m[write_pos..write_pos + slice.len()];
         if selected {
-            for &x in slice {
+            for (slot, &x) in dst.iter_mut().zip(slice) {
                 let centered = x - mic_mean;
                 m_energy += f64::from(centered) * f64::from(centered);
-                m.push(centered);
+                *slot = centered;
             }
         } else {
-            m.resize(m.len() + slice.len(), 0.0);
+            dst.fill(0.0);
         }
+        write_pos += slice.len();
     });
     let mut r_energy = 0.0f64;
     for y in r.iter_mut() {
@@ -428,7 +435,7 @@ fn window_carries_echo(
         }
     }
     correlator
-        .amplitude_correlation(r, m, min_lag, max_lag)
+        .amplitude_correlation_with_scale(r, m, min_lag, max_lag, scale)
         .is_some_and(|peak| peak >= min_peak)
 }
 
@@ -494,7 +501,7 @@ fn frames_carry_echo(
     let workers = if rest.len() >= 2 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 4)
+            .clamp(1, 8)
             .min(rest.len())
     } else {
         1

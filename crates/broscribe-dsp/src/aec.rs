@@ -45,6 +45,9 @@ fn build_apm(rate: u32, stream_delay_ms: i32, aligned_known: bool) -> (AudioProc
     if aligned_known && (0..=500).contains(&stream_delay_ms) {
         aec3.delay.use_external_delay_estimator = true;
         aec3.delay.down_sampling_factor = 8;
+        if (0..=120).contains(&stream_delay_ms) {
+            aec3.delay.num_filters = 0;
+        }
     }
     let mut apm = AudioProcessing::builder()
         .config(config)

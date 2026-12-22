@@ -141,6 +141,7 @@ fn next_smooth_len(min_n: usize) -> usize {
 pub(crate) struct Correlator {
     plans: Option<Arc<Plans>>,
     cross: Vec<Complex32>,
+    accum: Vec<Complex32>,
     scratch: Vec<Complex32>,
 }
 
@@ -149,6 +150,7 @@ impl Correlator {
         Self {
             plans: None,
             cross: Vec::new(),
+            accum: Vec::new(),
             scratch: Vec::new(),
         }
     }
@@ -176,22 +178,135 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
     ) -> Option<Correlation> {
-        let (n, mag_sum) = self.cross_spectrum(reference, signal, max_lag, true)?;
+        let n = self.cross_spectrum(reference, signal, max_lag, true, true)?;
+        self.whiten_and_find_peak(n, max_lag)
+    }
+
+    /// Block-averaged (Welch) GCC-PHAT for long alignment windows (`len > block_len`).
+    /// Accumulates unwhitened cross-spectra over fixed-size blocks (`N = 65,536`
+    /// at 16 kHz / 0.5 s max lag, fitting inside L2 cache) before applying one
+    /// PHAT whitening pass and one inverse real FFT. Falls back directly to
+    /// exact single-block [`Self::correlate`] when `len <= block_len`.
+    pub(crate) fn correlate_welch(
+        &mut self,
+        reference: &[f32],
+        signal: &[f32],
+        max_lag: usize,
+    ) -> Option<Correlation> {
+        let len = reference.len().min(signal.len());
+        if len == 0 {
+            return None;
+        }
+        let block_len = max_lag.saturating_mul(4).next_power_of_two().max(32_768);
+        if len <= block_len {
+            return self.correlate(reference, signal, max_lag);
+        }
+        let n = block_len.saturating_mul(2).next_power_of_two().max(4);
         let half = n / 2;
+        self.ensure_plans(n);
+        let zero = Complex32::new(0.0, 0.0);
+        if self.cross.len() != n {
+            self.cross.resize(n, zero);
+        }
+        self.accum.clear();
+        self.accum.resize(half + 1, zero);
+        let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
+
+        // 25% overlap (`hop = 3/4 * block_len >= 3 * max_lag`) ensures any
+        // echo burst up to `max_lag` long lies wholly inside at least one block.
+        let hop = (block_len / 4) * 3;
+        let mut any_block = false;
+        let mut pos = 0usize;
+        loop {
+            let end = (pos + block_len).min(len);
+            let start = end.saturating_sub(block_len);
+            let r_blk = &reference[start..end];
+            let s_blk = &signal[start..end];
+            let mut r_nz = false;
+            let mut s_nz = false;
+            for ((dst, &r), &s) in self.cross[..block_len].iter_mut().zip(r_blk).zip(s_blk) {
+                r_nz |= r != 0.0;
+                s_nz |= s != 0.0;
+                *dst = Complex32::new(r, s);
+            }
+            if r_nz && s_nz {
+                any_block = true;
+                self.cross[block_len..n].fill(zero);
+                forward.process_with_scratch(&mut self.cross, &mut self.scratch);
+                let z0 = self.cross[0];
+                self.accum[0].re += z0.im * z0.re;
+                let zh = self.cross[half];
+                self.accum[half].re += zh.im * zh.re;
+                for k in 1..half {
+                    let zk = self.cross[k];
+                    let znk = self.cross[n - k].conj();
+                    let r_k = (zk + znk) * 0.5;
+                    let s_k = Complex32::new(0.5 * (zk.im - znk.im), -0.5 * (zk.re - znk.re));
+                    self.accum[k] += s_k * r_k.conj();
+                }
+            }
+            if end == len {
+                break;
+            }
+            pos += hop;
+        }
+        if !any_block {
+            return None;
+        }
+        self.cross[..=half].copy_from_slice(&self.accum[..=half]);
+        self.whiten_and_find_peak(n, max_lag)
+    }
+
+    /// Applies PHAT whitening (reusing magnitudes stored in the unused upper
+    /// half `self.cross[half + 1..n]` to avoid a second `sqrt` pass, with exact
+    /// `f64` fallback for subnormal spectra), computes the real inverse FFT,
+    /// and locates the sub-sample parabolic peak in `-max_lag..=max_lag`.
+    fn whiten_and_find_peak(&mut self, n: usize, max_lag: usize) -> Option<Correlation> {
+        let half = n / 2;
+        let c0_re = f64::from(self.cross[0].re);
+        let ch_re = f64::from(self.cross[half].re);
+        let mut mag_sum = c0_re.abs() + ch_re.abs();
+        let mut any_subnormal = false;
+        let (lo_half, hi_half) = self.cross.split_at_mut(half + 1);
+        for (c, mag_slot) in lo_half[1..half].iter().zip(hi_half.iter_mut()) {
+            let sq = c.re * c.re + c.im * c.im;
+            if sq >= f32::MIN_POSITIVE && sq.is_finite() {
+                let m = sq.sqrt();
+                mag_slot.re = m;
+                mag_sum += 2.0 * f64::from(m);
+            } else {
+                any_subnormal = true;
+                let (re, im) = (f64::from(c.re), f64::from(c.im));
+                mag_sum += 2.0 * (re * re + im * im).sqrt();
+            }
+        }
         let mean_mag = mag_sum / n as f64;
         if !mean_mag.is_finite() || mean_mag <= 0.0 {
             return None;
         }
         // Magnitude floor: bins with almost no energy carry noise only, so
-        // they are not lifted to unit weight. Computing `1.0 / denom` in `f64`
-        // keeps even subnormal `f32` cross-spectra exact and finite without a
-        // separate `Vec<f64>` magnitude buffer.
+        // they are not lifted to unit weight.
         let floor = mean_mag * 1e-3;
-        for c in &mut self.cross[..=half] {
-            let (re, im) = (f64::from(c.re), f64::from(c.im));
-            let inv = 1.0 / (re * re + im * im).sqrt().max(floor);
-            c.re = (re * inv) as f32;
-            c.im = (im * inv) as f32;
+        if !any_subnormal && floor >= f64::from(f32::MIN_POSITIVE) {
+            let floor_f32 = floor as f32;
+            lo_half[0].re = (c0_re / c0_re.abs().max(floor)) as f32;
+            lo_half[0].im = 0.0;
+            lo_half[half].re = (ch_re / ch_re.abs().max(floor)) as f32;
+            lo_half[half].im = 0.0;
+            for (c, mag_slot) in lo_half[1..half].iter_mut().zip(hi_half.iter()) {
+                let inv = 1.0f32 / mag_slot.re.max(floor_f32);
+                c.re *= inv;
+                c.im *= inv;
+            }
+        } else {
+            // Exact `f64` whitening keeps subnormal cross-spectra finite and
+            // accurate without a separate `Vec<f64>` magnitude buffer.
+            for c in &mut lo_half[..=half] {
+                let (re, im) = (f64::from(c.re), f64::from(c.im));
+                let inv = 1.0 / (re * re + im * im).sqrt().max(floor);
+                c.re = (re * inv) as f32;
+                c.im = (im * inv) as f32;
+            }
         }
         self.inverse_real(n);
         let half_buf = &self.cross[..half];
@@ -228,22 +343,20 @@ impl Correlator {
         })
     }
 
-    /// Maximum absolute amplitude correlation over the allowed lags.
-    /// Callers centre the inputs before masking. The full-window energies
-    /// keep partial overlap from inflating the evidence at large lags.
-    pub(crate) fn amplitude_correlation(
+    /// Maximum absolute amplitude correlation over the allowed lags using a
+    /// caller-provided `scale = (energy(reference) * energy(signal)).sqrt()`.
+    pub(crate) fn amplitude_correlation_with_scale(
         &mut self,
         reference: &[f32],
         signal: &[f32],
         min_lag: isize,
         max_lag: usize,
+        scale: f64,
     ) -> Option<f64> {
-        let energy = |samples: &[f32]| samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
-        let scale = (energy(reference) * energy(signal)).sqrt();
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let (n, _) = self.cross_spectrum(reference, signal, max_lag, false)?;
+        let n = self.cross_spectrum(reference, signal, max_lag, false, false)?;
         let half = n / 2;
         self.inverse_real(n);
         let max_lag = max_lag.min(half - 1) as isize;
@@ -257,6 +370,22 @@ impl Correlator {
             best = best.max(f64::from(real_at(half_buf, n, lag)).abs());
         }
         Some(best / (half as f64 * scale))
+    }
+
+    /// Maximum absolute amplitude correlation over the allowed lags.
+    /// Callers centre the inputs before masking. The full-window energies
+    /// keep partial overlap from inflating the evidence at large lags.
+    #[cfg(test)]
+    pub(crate) fn amplitude_correlation(
+        &mut self,
+        reference: &[f32],
+        signal: &[f32],
+        min_lag: isize,
+        max_lag: usize,
+    ) -> Option<f64> {
+        let energy = |samples: &[f32]| samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        let scale = (energy(reference) * energy(signal)).sqrt();
+        self.amplitude_correlation_with_scale(reference, signal, min_lag, max_lag, scale)
     }
 
     /// Computes the Hermitian cross-spectrum `S[k] * conj(R[k])` for `k = 0..=n/2`
@@ -274,11 +403,12 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
         full_pad: bool,
-    ) -> Option<(usize, f64)> {
+        check_nonzero: bool,
+    ) -> Option<usize> {
         if reference.is_empty()
             || signal.is_empty()
-            || !reference.iter().any(|&x| x != 0.0)
-            || !signal.iter().any(|&x| x != 0.0)
+            || (check_nonzero
+                && (!reference.iter().any(|&x| x != 0.0) || !signal.iter().any(|&x| x != 0.0)))
         {
             return None;
         }
@@ -321,29 +451,17 @@ impl Correlator {
         forward.process_with_scratch(&mut self.cross, &mut self.scratch);
         let half = n / 2;
         let z0 = self.cross[0];
-        let c0 = Complex32::new(z0.im * z0.re, 0.0);
-        self.cross[0] = c0;
+        self.cross[0] = Complex32::new(z0.im * z0.re, 0.0);
         let zh = self.cross[half];
-        let ch = Complex32::new(zh.im * zh.re, 0.0);
-        self.cross[half] = ch;
-        let mut mag_sum = if full_pad {
-            f64::from(c0.re).abs() + f64::from(ch.re).abs()
-        } else {
-            0.0
-        };
+        self.cross[half] = Complex32::new(zh.im * zh.re, 0.0);
         for k in 1..half {
             let zk = self.cross[k];
             let znk = self.cross[n - k].conj();
             let r_k = (zk + znk) * 0.5;
             let s_k = Complex32::new(0.5 * (zk.im - znk.im), -0.5 * (zk.re - znk.re));
-            let c = s_k * r_k.conj();
-            self.cross[k] = c;
-            if full_pad {
-                let (re, im) = (f64::from(c.re), f64::from(c.im));
-                mag_sum += 2.0 * (re * re + im * im).sqrt();
-            }
+            self.cross[k] = s_k * r_k.conj();
         }
-        Some((n, mag_sum))
+        Some(n)
     }
 
     /// Computes the real inverse FFT of Hermitian `self.cross[0..=n/2]` in place
@@ -367,13 +485,21 @@ impl Correlator {
         // k = 0 pairs X[0] with conj(X[half]), twiddle = 1.
         self.cross[0] = unpack_pair(self.cross[0], self.cross[half], Complex32::new(1.0, 0.0));
 
-        // Pair k with half - k in-place using twiddles[half - k] = -twiddles[k].conj().
-        for k in 1..quarter {
-            let xk = self.cross[k];
-            let xmk = self.cross[half - k];
-            let tw = twiddles[k];
-            self.cross[k] = unpack_pair(xk, xmk, tw);
-            self.cross[half - k] = unpack_pair(xmk, xk, Complex32::new(-tw.re, tw.im));
+        // Pair k with half - k in-place using disjoint slices so LLVM removes
+        // bounds checks and vectorizes cleanly.
+        if quarter > 1 {
+            let (lo, rest) = self.cross[1..half].split_at_mut(quarter - 1);
+            let hi = &mut rest[1..];
+            for ((xk, xmk), &tw) in lo
+                .iter_mut()
+                .zip(hi.iter_mut().rev())
+                .zip(&twiddles[1..quarter])
+            {
+                let a = *xk;
+                let b = *xmk;
+                *xk = unpack_pair(a, b, tw);
+                *xmk = unpack_pair(b, a, Complex32::new(-tw.re, tw.im));
+            }
         }
 
         // Midpoint k = half / 2 pairs with itself (half >= 2 is always even).
@@ -456,8 +582,26 @@ pub(crate) fn sinc_table() -> &'static SincTable {
     &SINC_TABLE
 }
 
-/// 8-lane unrolled dual dot product over `SINC_TAPS = 32` (`4 × 8` lanes, no
-/// remainder) so LLVM auto-vectorizes to NEON/AVX2 FMA instructions.
+/// 16-lane unrolled FMA dot product over `SINC_TAPS = 32` (`2 × 16` lanes):
+/// keeps one weight row live in 8 NEON/4 AVX2 registers with zero spills and
+/// avoids LLVM's 2-lane SLP degradation on dual-accumulator loops.
+#[inline(always)]
+fn dot_32(src: &[f32; SINC_TAPS], w: &[f32; SINC_TAPS]) -> f32 {
+    let mut acc = [0.0f32; 16];
+    for lane in 0..16 {
+        acc[lane] = src[lane] * w[lane];
+    }
+    for lane in 0..16 {
+        acc[lane] = src[16 + lane].mul_add(w[16 + lane], acc[lane]);
+    }
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    s0 + s1
+}
+
+/// Dual windowed-sinc dot product over `SINC_TAPS = 32` expressed as two
+/// independent [`dot_32`] calls so LLVM vectorizes to 4-wide FMA instructions.
 #[inline(always)]
 fn dot_lerp_32(
     src: &[f32; SINC_TAPS],
@@ -465,50 +609,35 @@ fn dot_lerp_32(
     w1: &[f32; SINC_TAPS],
     alpha: f32,
 ) -> f32 {
-    let mut acc0 = [0.0f32; 8];
-    let mut acc1 = [0.0f32; 8];
-    let mut i = 0usize;
-    while i < SINC_TAPS {
-        for lane in 0..8 {
-            let s = src[i + lane];
-            acc0[lane] += s * w0[i + lane];
-            acc1[lane] += s * w1[i + lane];
-        }
-        i += 8;
-    }
-    let a0 =
-        ((acc0[0] + acc0[1]) + (acc0[2] + acc0[3])) + ((acc0[4] + acc0[5]) + (acc0[6] + acc0[7]));
-    let a1 =
-        ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3])) + ((acc1[4] + acc1[5]) + (acc1[6] + acc1[7]));
-    a0 + alpha * (a1 - a0)
+    let a0 = dot_32(src, w0);
+    let a1 = dot_32(src, w1);
+    (a1 - a0).mul_add(alpha, a0)
 }
 
-/// Vertical 8-output windowed-sinc interpolation over a contiguous interior
-/// window sharing a single phase index `q` (`x[start..start + SINC_TAPS + 7]`):
-/// eliminates horizontal SIMD reductions and broadcasts each tap weight across
-/// 8 contiguous output samples at once.
-#[inline(always)]
+/// 8-output windowed-sinc interpolation over a contiguous interior window
+/// sharing phase index `q` (`x[start..start + SINC_TAPS + 7]`). Two separate
+/// passes keep one weight row hot in SIMD registers at a time with zero stack
+/// spills (`#[inline(never)]` prevents outer-loop unrolling from blowing
+/// register pressure).
+#[inline(never)]
 fn dot_lerp_32_x8(
-    x: &[f32],
+    x: &[f32; SINC_TAPS + 7],
     w0: &[f32; SINC_TAPS],
     w1: &[f32; SINC_TAPS],
-    alphas: [f32; 8],
+    alpha0: f32,
+    d_alpha: f32,
     out: &mut [f32; 8],
 ) {
     let mut a0 = [0.0f32; 8];
-    let mut a1 = [0.0f32; 8];
-    for t in 0..SINC_TAPS {
-        let wt0 = w0[t];
-        let wt1 = w1[t];
-        let xs = &x[t..t + 8];
-        for lane in 0..8 {
-            let s = xs[lane];
-            a0[lane] += s * wt0;
-            a1[lane] += s * wt1;
-        }
+    for (k, slot) in a0.iter_mut().enumerate() {
+        let s: &[f32; SINC_TAPS] = x[k..k + SINC_TAPS].try_into().unwrap();
+        *slot = dot_32(s, w0);
     }
-    for lane in 0..8 {
-        out[lane] = a0[lane] + alphas[lane] * (a1[lane] - a0[lane]);
+    for (k, (slot, &v0)) in out.iter_mut().zip(&a0).enumerate() {
+        let s: &[f32; SINC_TAPS] = x[k..k + SINC_TAPS].try_into().unwrap();
+        let v1 = dot_32(s, w1);
+        let alpha = (k as f32).mul_add(d_alpha, alpha0);
+        *slot = (v1 - v0).mul_add(alpha, v0);
     }
 }
 
@@ -520,6 +649,7 @@ pub(crate) fn interpolate_linear_range(x: &[f32], base: f64, step: f64, out: &mu
     let table = sinc_table();
     let len = x.len() as i64;
     let near_unit = step > 0.0 && (step - 1.0).abs() < 0.05;
+    let d_alpha = ((step - 1.0) * INTERP_PHASES as f64) as f32;
     let mut i = 0usize;
     while i < out.len() {
         if near_unit && i + 8 <= out.len() {
@@ -538,21 +668,11 @@ pub(crate) fn interpolate_linear_range(x: &[f32], base: f64, step: f64, out: &mu
                     let q0 = (s0 as usize).min(INTERP_PHASES - 1);
                     let q7 = (s7 as usize).min(INTERP_PHASES - 1);
                     if q0 == q7 {
-                        let qf = q0 as f64;
-                        let mut alphas = [0.0f32; 8];
-                        for (k, slot) in alphas.iter_mut().enumerate() {
-                            let pos = base + (i + k) as f64 * step;
-                            let frac = pos - (b0 + k as f64);
-                            *slot = (frac * INTERP_PHASES as f64 - qf) as f32;
-                        }
+                        let alpha0 = (s0 - q0 as f64) as f32;
+                        let win: &[f32; SINC_TAPS + 7] =
+                            x[start0..start0 + SINC_TAPS + 7].try_into().unwrap();
                         let dst: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
-                        dot_lerp_32_x8(
-                            &x[start0..start0 + SINC_TAPS + 7],
-                            &table[q0],
-                            &table[q0 + 1],
-                            alphas,
-                            dst,
-                        );
+                        dot_lerp_32_x8(win, &table[q0], &table[q0 + 1], alpha0, d_alpha, dst);
                         i += 8;
                         continue;
                     }
@@ -860,6 +980,23 @@ mod tests {
             (fft_val - direct).abs() < 1e-5,
             "fft {fft_val} vs direct {direct}"
         );
+    }
+
+    #[test]
+    fn welch_gcc_phat_matches_exact_delay_on_long_window() {
+        let len = 480_000usize; // 30 s @ 16 kHz (exceeds single Welch block)
+        let delay = 640usize;
+        let system = crate::synth::noise(len, -20.0, 77);
+        let mut mic = crate::synth::noise(len, -55.0, 78);
+        for (m, s) in mic[delay..].iter_mut().zip(&system) {
+            *m += 0.35 * s;
+        }
+        let mut corr = Correlator::new();
+        let w = corr
+            .correlate_welch(&system, &mic, 8_000)
+            .expect("welch peak");
+        assert!((w.lag - delay as f64).abs() < 0.05, "{w:?}");
+        assert!(w.peak > 0.3, "{w:?}");
     }
 
     /// Non-default timing harness:

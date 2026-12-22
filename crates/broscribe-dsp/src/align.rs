@@ -198,7 +198,7 @@ pub fn estimate_alignment(
         let sys = &system[start..end];
         let rms_db = db(mean_square(sys));
         if rms_db >= cfg.min_system_dbfs
-            && let Some(c) = corr.correlate(sys, &mic[start..end], max_lag)
+            && let Some(c) = corr.correlate_welch(sys, &mic[start..end], max_lag)
             && c.peak >= cfg.min_peak
         {
             return Some(WindowLag {
@@ -213,7 +213,8 @@ pub fn estimate_alignment(
     let workers = if spans.len() >= 4 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 8)
+            .clamp(1, 12)
+            .min(spans.len())
     } else {
         1
     };
@@ -224,22 +225,34 @@ pub fn estimate_alignment(
             .filter_map(|span| eval_span(&mut correlator, span))
             .collect()
     } else {
-        let chunk_size = spans.len().div_ceil(workers);
-        let chunks: Vec<&[(usize, usize)]> = spans.chunks(chunk_size).collect();
-        let mut results: Vec<Vec<WindowLag>> = vec![Vec::new(); chunks.len()];
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let next_ref = &next;
+        let spans_ref = &spans;
+        let slots: Vec<Mutex<Option<WindowLag>>> =
+            (0..spans.len()).map(|_| Mutex::new(None)).collect();
+        let slots_ref = &slots;
         std::thread::scope(|s| {
-            for (chunk, slot) in chunks.into_iter().zip(&mut results) {
+            for _ in 0..workers {
                 s.spawn(move || {
                     let mut local = Correlator::new();
-                    for &span in chunk {
-                        if let Some(w) = eval_span(&mut local, span) {
-                            slot.push(w);
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= spans_ref.len() {
+                            break;
+                        }
+                        if let Some(w) = eval_span(&mut local, spans_ref[idx]) {
+                            *slots_ref[idx].lock().expect("window lag slot") = Some(w);
                         }
                     }
                 });
             }
         });
-        results.into_iter().flatten().collect()
+        slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().expect("window lag slot"))
+            .collect()
     };
     if windows.is_empty() {
         return None;
@@ -391,27 +404,47 @@ impl<'a> AlignedReference<'a> {
         let frame = frame.max(1);
         let n_frames = self.len.div_ceil(frame);
         if let Some(shift) = self.constant_shift {
-            let mut out = Vec::with_capacity(n_frames);
             let sys_len = self.system.len() as i64;
-            let mut start = 0usize;
-            while start < self.len {
-                let count = (self.len - start).min(frame);
-                let src_start = start as i64 - shift;
-                let src_end = src_start + count as i64;
-                if src_end <= 0 || src_start >= sys_len || count == 0 {
-                    out.push(0.0);
-                } else {
-                    let copy_src = src_start.max(0) as usize;
-                    let copy_end = src_end.min(sys_len) as usize;
-                    let copy_len = copy_end - copy_src;
-                    let ms = mean_square(&self.system[copy_src..copy_end]);
-                    if copy_len == count {
-                        out.push(ms);
+            let eval_const = |start_frame: usize, out_slice: &mut [f32]| {
+                for (offset, dst) in out_slice.iter_mut().enumerate() {
+                    let start = (start_frame + offset) * frame;
+                    let count = (self.len - start).min(frame);
+                    let src_start = start as i64 - shift;
+                    let src_end = src_start + count as i64;
+                    *dst = if src_end <= 0 || src_start >= sys_len || count == 0 {
+                        0.0
                     } else {
-                        out.push(ms * (copy_len as f32 / count as f32));
-                    }
+                        let copy_src = src_start.max(0) as usize;
+                        let copy_end = src_end.min(sys_len) as usize;
+                        let copy_len = copy_end - copy_src;
+                        let ms = mean_square(&self.system[copy_src..copy_end]);
+                        if copy_len == count {
+                            ms
+                        } else {
+                            ms * (copy_len as f32 / count as f32)
+                        }
+                    };
                 }
-                start += count;
+            };
+            let mut out = vec![0.0f32; n_frames];
+            let workers = if self.len >= 1_000_000 {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .clamp(1, 8)
+                    .min(n_frames.max(1))
+            } else {
+                1
+            };
+            if workers <= 1 {
+                eval_const(0, &mut out);
+            } else {
+                let per_worker = n_frames.div_ceil(workers);
+                std::thread::scope(|s| {
+                    for (idx, chunk) in out.chunks_mut(per_worker).enumerate() {
+                        let start_frame = idx * per_worker;
+                        s.spawn(move || eval_const(start_frame, chunk));
+                    }
+                });
             }
             return out;
         }

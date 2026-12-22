@@ -840,6 +840,30 @@ impl Request {
     pub fn parse(line: &str) -> Result<Self, ParseError> {
         let trimmed = line.trim_end();
         let no_id = |error| ParseError { id: None, error };
+        // Fast zero-DOM path: peek envelope header (`v`, `id`) skipping all
+        // other fields with `IgnoredAny`, then stream `Call` directly while
+        // filtering out `"v"` and `"id"` without allocating a `Value` tree.
+        #[derive(Deserialize)]
+        struct RequestHeader {
+            v: u64,
+            id: String,
+        }
+        if let Ok(header) = serde_json::from_str::<RequestHeader>(trimmed) {
+            let id = RequestId::parse(&header.id).map_err(no_id)?;
+            let with_id = |error| ParseError {
+                id: Some(id.clone()),
+                error,
+            };
+            if header.v != u64::from(PROTOCOL_VERSION) {
+                return Err(with_id(unsupported_version(header.v)));
+            }
+            let call = deserialize_call_skipping_envelope(trimmed)
+                .map_err(|e| with_id(IpcError::new(IpcError::INVALID_REQUEST, e.to_string())))?;
+            return Ok(Self { id, call });
+        }
+
+        // Slow fallback for malformed JSON, non-objects, missing/non-string
+        // `id`, or non-integer `v` — preserves exact error codes and `id` echo.
         let value: Value = serde_json::from_str(trimmed)
             .map_err(|e| no_id(IpcError::protocol(format!("not JSON: {e}"))))?;
         let Value::Object(mut map) = value else {
@@ -1794,6 +1818,41 @@ pub enum ServerMessage {
 impl ServerMessage {
     pub fn parse(line: &str) -> Result<Self, IpcError> {
         let trimmed = line.trim_end();
+        // Fast zero-DOM path: peek envelope discriminant and version without
+        // building an intermediate `serde_json::Value` map, then deserialize
+        // the concrete message type directly from the JSON slice.
+        #[derive(Deserialize)]
+        struct ServerHeader {
+            #[serde(default)]
+            v: Option<u64>,
+            #[serde(default, deserialize_with = "present")]
+            event: bool,
+            #[serde(default, deserialize_with = "present")]
+            dictation_event: bool,
+        }
+        #[derive(Deserialize)]
+        struct WireDictation {
+            dictation_event: crate::dictation::DictationEvent,
+        }
+        if let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed) {
+            if header.dictation_event {
+                check_version_u64(header.v)?;
+                let wire: WireDictation = serde_json::from_str(trimmed)
+                    .map_err(|_| IpcError::protocol("invalid private dictation event"))?;
+                return Ok(Self::Dictation(wire.dictation_event));
+            }
+            if header.event {
+                check_version_u64(header.v)?;
+                let event: Event = serde_json::from_str(trimmed)
+                    .map_err(|e| IpcError::protocol(format!("invalid event: {e}")))?;
+                return Ok(Self::Event(event));
+            }
+            let wire: WireResponse = serde_json::from_str(trimmed)
+                .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
+            return Response::from_wire(wire).map(Self::Response);
+        }
+
+        // Slow fallback for malformed JSON, non-objects, or non-integer `v`.
         let value: Value = serde_json::from_str(trimmed)
             .map_err(|e| IpcError::protocol(format!("not JSON: {e}")))?;
         let Value::Object(mut map) = value else {
@@ -1816,6 +1875,85 @@ impl ServerMessage {
 }
 
 // ---- helpers ----
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(d)?;
+    Ok(true)
+}
+
+fn check_version_u64(v: Option<u64>) -> Result<(), IpcError> {
+    match v {
+        Some(n) if n == u64::from(PROTOCOL_VERSION) => Ok(()),
+        Some(n) => Err(unsupported_version(n)),
+        None => Err(IpcError::new(
+            IpcError::INVALID_REQUEST,
+            "missing protocol version \"v\"",
+        )),
+    }
+}
+
+/// Deserializes a top-level [`Call`] directly from JSON while skipping the
+/// outer envelope keys `"v"` and `"id"` without allocating a `Value` DOM.
+fn deserialize_call_skipping_envelope(trimmed: &str) -> Result<Call, serde_json::Error> {
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+
+    struct SkipMap<A>(A);
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for SkipMap<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            loop {
+                let Some(key) = self.0.next_key::<std::borrow::Cow<'de, str>>()? else {
+                    return Ok(None);
+                };
+                if key == "v" || key == "id" {
+                    let _ = self.0.next_value::<de::IgnoredAny>()?;
+                    continue;
+                }
+                return seed
+                    .deserialize(de::value::CowStrDeserializer::new(key))
+                    .map(Some);
+            }
+        }
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.next_value_seed(seed)
+        }
+    }
+
+    struct SkipVisitor<V>(V);
+    impl<'de, V: Visitor<'de>> Visitor<'de> for SkipVisitor<V> {
+        type Value = V::Value;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.expecting(f)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            self.0.visit_map(SkipMap(map))
+        }
+    }
+
+    struct SkipEnvelope<'a, 'de>(&'a mut serde_json::Deserializer<serde_json::de::StrRead<'de>>);
+    impl<'de> Deserializer<'de> for SkipEnvelope<'_, 'de> {
+        type Error = serde_json::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.0.deserialize_map(SkipVisitor(visitor))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let call = Call::deserialize(SkipEnvelope(&mut de))?;
+    de.end()?;
+    Ok(call)
+}
 
 fn check_version(v: Option<Value>) -> Result<(), IpcError> {
     match v.as_ref().and_then(Value::as_u64) {
