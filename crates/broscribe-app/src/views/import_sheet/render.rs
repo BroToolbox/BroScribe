@@ -1064,30 +1064,68 @@ impl ImportSheet {
 
 impl Render for ImportSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.paths_list_len != self.paths.len() {
-            self.paths_list_len = self.paths.len();
-            self.paths_list_state.reset(self.paths_list_len);
-        } else {
+        let locale = i18n::locale(cx);
+        let paths_stamp = (
+            self.path_revision,
+            self.info.is_some(),
+            matches!(self.flow, Flow::Draft),
+            locale,
+        );
+        if self.paths_list_keys != self.paths {
+            // Structural splice preserves scroll position when removing a path
+            // instead of jumping back to the top.
+            let new_at: std::collections::HashMap<&PathBuf, usize> =
+                self.paths.iter().enumerate().map(|(j, p)| (p, j)).collect();
+            let mut kept: Vec<(usize, usize)> = Vec::new();
+            for (i, key) in self.paths_list_keys.iter().enumerate() {
+                if let Some(&j) = new_at.get(key)
+                    && kept.last().is_none_or(|&(_, last)| j > last)
+                {
+                    kept.push((i, j));
+                }
+            }
+            let mut end = (self.paths_list_keys.len(), self.paths.len());
+            for &(i, j) in kept.iter().rev() {
+                if (i + 1, j + 1) != end {
+                    self.paths_list_state
+                        .splice((i + 1)..end.0, end.1 - (j + 1));
+                }
+                end = (i, j);
+            }
+            if (0, 0) != end {
+                self.paths_list_state.splice(0..end.0, end.1);
+            }
+            self.paths_list_keys = self.paths.clone();
+            if self.paths_list_stamp != Some(paths_stamp) {
+                self.paths_list_stamp = Some(paths_stamp);
+                self.paths_list_state.remeasure();
+            }
+        } else if self.paths_list_stamp != Some(paths_stamp) {
+            self.paths_list_stamp = Some(paths_stamp);
             self.paths_list_state.remeasure();
         }
         if let Flow::Submitted(ids) = &self.flow {
-            let next_ids: Vec<u64> = self
-                .runs
-                .read(cx)
-                .runs
-                .iter()
-                .filter(|run| ids.contains(&run.id))
-                .map(|run| run.id)
-                .collect();
-            if self.submitted_list_ids != next_ids {
-                self.submitted_list_ids = next_ids;
-                self.submitted_list_state
-                    .reset(self.submitted_list_ids.len());
-            } else {
-                self.submitted_list_state.remeasure();
+            let runs = self.runs.read(cx);
+            let stamp = (runs.revision(), locale);
+            if self.submitted_list_stamp != Some(stamp) {
+                let next_ids: Vec<u64> = runs
+                    .runs
+                    .iter()
+                    .filter(|run| ids.contains(&run.id))
+                    .map(|run| run.id)
+                    .collect();
+                if self.submitted_list_ids != next_ids {
+                    self.submitted_list_ids = next_ids;
+                    self.submitted_list_state
+                        .reset(self.submitted_list_ids.len());
+                } else {
+                    self.submitted_list_state.remeasure();
+                }
+                self.submitted_list_stamp = Some(stamp);
             }
-        } else if !self.submitted_list_ids.is_empty() {
+        } else if !self.submitted_list_ids.is_empty() || self.submitted_list_stamp.is_some() {
             self.submitted_list_ids.clear();
+            self.submitted_list_stamp = None;
             self.submitted_list_state.reset(0);
         }
         let empty = self.paths.is_empty();

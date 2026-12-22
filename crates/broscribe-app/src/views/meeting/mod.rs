@@ -1574,6 +1574,7 @@ struct UnchangedProbe {
     retention_pending_saved: bool,
     retention_pending: Option<broscribe_core::cleanup::PendingEntry>,
     recording_in_use: bool,
+    voice_review: ops::MeetingVoiceReview,
 }
 
 enum ReloadOutcome {
@@ -1613,11 +1614,11 @@ fn probe_unchanged_meeting(
         Some(RecordingState::Available) => match ops::recording_path(lib, &prior.meeting).ok()? {
             Some(path)
                 if path.is_file()
-                    && prior
-                        .meeting
-                        .recording
-                        .as_ref()
-                        .is_none_or(|r| r.sources.iter().all(|s| s.path.is_file())) =>
+                    && prior.meeting.recording.as_ref().is_none_or(|r| {
+                        r.sources
+                            .iter()
+                            .all(|s| s.path.is_absolute() && s.path.is_file())
+                    }) =>
             {
                 available(lib, &prior.meeting, path, cache_dir)
             }
@@ -1695,7 +1696,13 @@ fn probe_unchanged_meeting(
     if cache_ahead != prior.cache_ahead {
         return None;
     }
-    // Re-check `meeting.json` after reading queue/retention to bracket-validate.
+    // Cross-meeting recurring voice promotion/demotion can change this
+    // meeting's Review placement without modifying its own `meeting.json`.
+    let voice_review = ops::meeting_voice_review(lib, config, &prior.meeting).ok()?;
+    if voice_review != prior.voice_review {
+        return None;
+    }
+    // Re-check `meeting.json` after reading queue/retention/voice-review to bracket-validate.
     if meeting_json_version_if_regular(&dir) != Some(prior.meeting_json_version) {
         return None;
     }
@@ -2999,6 +3006,10 @@ pub struct MeetingView {
     participants_expanded: bool,
     job_display: header::JobDisplay,
     load_generation: u64,
+    /// True from when a full reload begins until its generation finishes in
+    /// `apply_load`, preventing a subsequent meetings-only notification from
+    /// cancelling the in-flight full reload with an `IndexMetadataOnly` probe.
+    full_reload_pending: bool,
     seen_meetings_revision: u64,
     seen_people_revision: u64,
     seen_short_voice_settings: (f64, String, Option<Thresholds>),
@@ -3346,6 +3357,7 @@ impl MeetingView {
             participants_expanded: false,
             job_display: header::JobDisplay::default(),
             load_generation: 0,
+            full_reload_pending: false,
             seen_meetings_revision: meetings_revision,
             seen_people_revision: people_revision,
             seen_short_voice_settings: voice_settings,
@@ -3901,6 +3913,9 @@ impl MeetingView {
     ) {
         self.load_generation += 1;
         let generation = self.load_generation;
+        if probe.is_none() {
+            self.full_reload_pending = true;
+        }
         // The speaker may change: a voice result in flight is dropped; the
         // scores shown stay until the reload completes.
         if probe.is_none()
@@ -3986,6 +4001,7 @@ impl MeetingView {
         if generation != self.load_generation {
             return;
         }
+        self.full_reload_pending = false;
         self.translation.loaded();
         let data = match result {
             Ok(data) => data,
@@ -4622,9 +4638,13 @@ impl MeetingView {
                 && !voice_changed
                 && !job_transition
                 && !completed_triggered
+                && !self.full_reload_pending
                 && self.load_error.is_none())
             .then(|| {
                 let d = self.data.as_ref()?;
+                let Ok(voice_review) = d.voice_review.as_ref() else {
+                    return None;
+                };
                 // Reference clips for suggested/conflicting speakers can come from
                 // other meetings, so fall back to a full reload when any exist.
                 let has_reference_candidates = d.speakers.iter().any(|row| {
@@ -4646,6 +4666,7 @@ impl MeetingView {
                     retention_pending_saved: d.retention_pending_saved,
                     retention_pending: d.retention_pending.clone(),
                     recording_in_use: d.recording_in_use,
+                    voice_review: voice_review.clone(),
                 })
             })
             .flatten();
@@ -17267,6 +17288,164 @@ mod lane_tests {
                 edit.textarea.read(cx).value().as_str(),
                 "Line one draft preserved"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn unrelated_meeting_change_during_in_flight_people_reload_does_not_drop_full_reload(
+        cx: &mut TestAppContext,
+    ) {
+        let (meeting, visual, app, lib, synthetic, _dir) =
+            fixture::open_edited_rooted(cx, |m, s| {
+                m.speakers[0].person_id = Some(s.ana.clone());
+                m.speakers[0].assignment = Assignment::Confirmed;
+            });
+        let person_id = synthetic.ana.clone();
+        meeting.read_with(visual, |view, _| {
+            let data = view.data.as_ref().unwrap();
+            let before = data.people.display_name(&person_id);
+            assert!(before.is_some(), "assigned person must be loaded initially");
+            assert_ne!(before, Some("Renamed Participant"));
+        });
+
+        // Rename the assigned person on disk so a full reload is required to
+        // refresh their display name in the open meeting.
+        ops::with_index(&lib, |tx, index| {
+            let mut person = tx.library().load_person(&person_id)?;
+            person.name = "Renamed Participant".into();
+            tx.save_person(&person)?;
+            index.upsert_person(tx, &person)
+        })
+        .unwrap();
+
+        // Trigger people_changed (starts full reload N), then immediately
+        // trigger an unrelated meetings_changed BEFORE reload N completes.
+        // Without `full_reload_pending`, the probe for N+1 would cancel N with
+        // `IndexMetadataOnly` and leave the old person name on screen forever.
+        app.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    people: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        app.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        meeting.read_with(visual, |view, _| {
+            assert!(!view.full_reload_pending);
+            let data = view.data.as_ref().unwrap();
+            assert_eq!(
+                data.people.display_name(&person_id),
+                Some("Renamed Participant"),
+                "in-flight full reload must not be superseded by IndexMetadataOnly"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn cross_meeting_recurring_voice_promotion_refreshes_open_meeting(cx: &mut TestAppContext) {
+        use crate::views::person_picker::fixtures::sid;
+        use broscribe_core::schema::{Centroid, Segment, Source, Speaker};
+
+        let embed_model = broscribe_core::config::Config::default()
+            .profile
+            .speaker_embedding;
+        let embed_model_setup = embed_model.clone();
+        let (meeting, visual, app, lib, _synthetic, _dir) =
+            fixture::open_edited_rooted(cx, |m, _| {
+                // Add an unnamed short speaker (2.0 s < default 10 s minimum)
+                // with a speaker centroid so it starts in `too_short`.
+                let mut sp = Speaker::new(sid(9), "system");
+                sp.talk_s = 2.0;
+                sp.assignment = Assignment::None;
+                sp.centroid = Some(Centroid::new(&embed_model_setup, &[0.0, 1.0, 0.0, 0.0], 1));
+                m.speakers.push(sp);
+                m.segments.push(Segment {
+                    id: 99,
+                    track: "system".into(),
+                    start: 50.0,
+                    end: 52.0,
+                    text: "Brief remark".into(),
+                    original_text: None,
+                    speaker: Some(sid(9)),
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                });
+            });
+
+        // Initially S9 is too short to appear in `needs_names`.
+        meeting.read_with(visual, |view, _| {
+            let review = view.data.as_ref().unwrap().voice_review.as_ref().unwrap();
+            assert!(
+                review.too_short.contains(&sid(9)),
+                "expected S9 in too_short initially: {review:?}"
+            );
+            assert!(!review.needs_names.contains(&sid(9)));
+        });
+
+        // Save a second meeting with the SAME recurring unnamed voice (9.0 s)
+        // so combined speech (2.0 + 9.0 = 11.0 s >= 10 s) promotes S9 into
+        // `needs_names` WITHOUT touching the open meeting's `meeting.json`.
+        let mut second = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        second.processing.status = ProcessingStatus::Done;
+        let mut sp2 = Speaker::new(sid(1), "system");
+        sp2.talk_s = 9.0;
+        sp2.assignment = Assignment::None;
+        sp2.centroid = Some(Centroid::new(&embed_model, &[0.0, 1.0, 0.0, 0.0], 1));
+        second.speakers.push(sp2);
+        second.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            start: 0.0,
+            end: 9.0,
+            text: "Follow up remark".into(),
+            original_text: None,
+            speaker: Some(sid(1)),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&second)?;
+            tx.save_meeting(&second)?;
+            index.upsert_meeting(tx, &second)
+        })
+        .unwrap();
+
+        app.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        meeting.read_with(visual, |view, _| {
+            let review = view.data.as_ref().unwrap().voice_review.as_ref().unwrap();
+            assert!(
+                review.needs_names.contains(&sid(9)),
+                "recurring voice promotion in another meeting must promote S9 in open meeting: {review:?}"
+            );
+            assert!(!review.too_short.contains(&sid(9)));
         });
     }
 }

@@ -86,7 +86,7 @@ fn reconcile_selected_speakers(
         .collect();
     let mut forgotten_by_track: std::collections::HashMap<&str, Vec<(f64, f64)>> =
         std::collections::HashMap::new();
-    for record in &meeting.live_attributions {
+    for record in records.values() {
         if record.outcome == LiveOutcome::Forgotten
             && let (Some(a), Some(b)) = (record.from_s, record.to_s)
         {

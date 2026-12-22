@@ -119,7 +119,9 @@ impl PlacementIndex {
         self.prefix_max_end.push(max_end);
     }
 
-    /// Exact `O(log N)` equivalent of [`journal_point`].
+    /// Exact equivalent of [`journal_point`]: `O(log N + k)` via prefix-max-end
+    /// pruning for typical non-overlapping or bounded-overlap chunk placements
+    /// (`O(N)` worst case if one long interval spans many expired shorter ones).
     pub fn journal_point(&self, sample: u64) -> Option<JournalPoint> {
         let hi = self.placements.partition_point(|p| p.start <= sample);
         let mut end_match: Option<&Placement> = None;

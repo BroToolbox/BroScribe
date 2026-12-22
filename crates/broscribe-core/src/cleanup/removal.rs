@@ -1167,8 +1167,17 @@ fn hash_file_for(
 }
 
 #[derive(Deserialize)]
+struct CaptureSegment {
+    index: u32,
+}
+
+#[derive(Deserialize)]
 struct CaptureChunk {
     seq: u64,
+    #[serde(default)]
+    segment: u32,
+    #[serde(default)]
+    frames: Option<u64>,
     #[serde(default)]
     owned: bool,
     file_id: Option<String>,
@@ -1178,6 +1187,8 @@ struct CaptureChunk {
 
 #[derive(Default, Deserialize)]
 struct CaptureTrack {
+    #[serde(default)]
+    segments: Vec<CaptureSegment>,
     #[serde(default)]
     checkpoint_mark: Option<crate::ledger::Mark>,
     #[serde(default)]
@@ -1189,9 +1200,144 @@ struct CaptureManifest {
     #[serde(rename = "version")]
     _version: crate::lifecycle::JournalVersion,
     #[serde(default)]
+    session_id: String,
+    #[serde(default)]
     mic: Option<CaptureTrack>,
     #[serde(default)]
     system: Option<CaptureTrack>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum CaptureWalRecord {
+    Header {
+        session_id: String,
+        base_sha256: String,
+    },
+    OpenChunk {
+        track: String,
+        entry: CaptureChunk,
+    },
+    CloseChunk {
+        track: String,
+        seq: u64,
+        frames: u64,
+        #[serde(default)]
+        mark: Option<crate::ledger::Mark>,
+        #[serde(default)]
+        checkpoint_mark: Option<crate::ledger::Mark>,
+    },
+    RemoveEmptyChunk {
+        track: String,
+        seq: u64,
+    },
+}
+
+/// Applies a verified `session.wal` onto `manifest` when its authenticated
+/// header proves it belongs to `manifest.session_id`, returning the WAL's full
+/// bytes mark so [`CaptureWalk`] can verify and remove it alongside the journal.
+fn load_capture_wal(
+    dir: &Path,
+    manifest_bytes: &[u8],
+    manifest: &mut CaptureManifest,
+) -> Result<Option<crate::ledger::Mark>> {
+    let wal_path = dir.join(crate::lifecycle::SESSION_WAL);
+    match fs::symlink_metadata(&wal_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io_at(&wal_path, e)),
+    }
+    let wal_bytes = match fs::read(&wal_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io_at(&wal_path, e)),
+    };
+    let Some(verified) = crate::lifecycle::verify_wal_prefix(&wal_bytes) else {
+        return Ok(None);
+    };
+    let Ok(CaptureWalRecord::Header {
+        session_id,
+        base_sha256,
+    }) = serde_json::from_slice::<CaptureWalRecord>(verified.header_json)
+    else {
+        return Ok(None);
+    };
+    if session_id != manifest.session_id || manifest.session_id.is_empty() {
+        return Ok(None);
+    }
+    let wal_mark = crate::ledger::full_bytes_mark(&wal_bytes);
+    if base_sha256 != crate::schema::sha256_hex(manifest_bytes) {
+        // Stale WAL from this session (e.g., crash between session.json rename
+        // and WAL unlink): manifest already has newer state, WAL can be removed.
+        return Ok(Some(wal_mark));
+    }
+    fn capture_track_mut<'a>(
+        manifest: &'a mut CaptureManifest,
+        track: &str,
+    ) -> Option<&'a mut CaptureTrack> {
+        match track {
+            "mic" => Some(manifest.mic.get_or_insert_with(CaptureTrack::default)),
+            "system" => Some(manifest.system.get_or_insert_with(CaptureTrack::default)),
+            _ => None,
+        }
+    }
+    for payload in verified.entries {
+        let Ok(record) = serde_json::from_slice::<CaptureWalRecord>(payload) else {
+            break;
+        };
+        match record {
+            CaptureWalRecord::Header { .. } => break,
+            CaptureWalRecord::OpenChunk { track, entry } => {
+                let Some(t) = capture_track_mut(manifest, &track) else {
+                    break;
+                };
+                if entry.frames.is_some()
+                    || entry.mark.is_some()
+                    || !t.segments.iter().any(|s| s.index == entry.segment)
+                    || t.chunks.last().is_some_and(|c| c.seq >= entry.seq)
+                {
+                    break;
+                }
+                t.chunks.push(entry);
+            }
+            CaptureWalRecord::CloseChunk {
+                track,
+                seq,
+                frames,
+                mark,
+                checkpoint_mark,
+            } => {
+                let Some(t) = capture_track_mut(manifest, &track) else {
+                    break;
+                };
+                let Some(chunk) = t.chunks.iter_mut().rev().find(|c| c.seq == seq) else {
+                    break;
+                };
+                if chunk.frames.is_some() {
+                    break;
+                }
+                chunk.frames = Some(frames);
+                chunk.mark = mark;
+                if checkpoint_mark.is_some() {
+                    t.checkpoint_mark = checkpoint_mark;
+                }
+            }
+            CaptureWalRecord::RemoveEmptyChunk { track, seq } => {
+                let Some(t) = capture_track_mut(manifest, &track) else {
+                    break;
+                };
+                let Some(pos) = t.chunks.iter().rposition(|c| c.seq == seq) else {
+                    break;
+                };
+                if t.chunks[pos].frames.is_some() {
+                    break;
+                }
+                t.chunks.remove(pos);
+            }
+        }
+    }
+    Ok(Some(wal_mark))
 }
 
 /// Session metadata a capture journal may hold beside its audio.
@@ -1220,6 +1366,7 @@ impl CaptureWalk {
         location: &Path,
         shown: &Path,
         manifest: &CaptureManifest,
+        wal_mark: Option<&crate::ledger::Mark>,
         track: Option<Option<&CaptureTrack>>,
     ) -> Result<Contents> {
         let name = location.file_name().expect("contained leaf");
@@ -1243,13 +1390,27 @@ impl CaptureWalk {
                     } else {
                         &manifest.system
                     };
-                    Some(self.folder(&folder, &at, &path, manifest, Some(listed.as_ref()))?)
+                    Some(self.folder(&folder, &at, &path, manifest, None, Some(listed.as_ref()))?)
                 }
                 (None, Some(crate::lifecycle::SESSION_MANIFEST)) if version.kind == Kind::File => {
                     Some(Contents {
                         version,
                         value: Content::File(hash_file(&folder, &at, version)?),
                     })
+                }
+                (None, Some(crate::lifecycle::SESSION_WAL)) if version.kind == Kind::File => {
+                    if let Some(expected) = wal_mark
+                        && let Ok(mark) = hash_file_for(&folder, &at, version, true)
+                        && mark == *expected
+                    {
+                        Some(Contents {
+                            version,
+                            value: Content::File(mark),
+                        })
+                    } else {
+                        self.left.push((path, Left::Unlisted));
+                        None
+                    }
                 }
                 (None, Some(t)) if CAPTURE_METADATA.contains(&t) && version.kind == Kind::File => {
                     if let Ok(Some((expected, _))) =
@@ -1679,10 +1840,27 @@ impl Removal {
             }
             return;
         }
-        let manifest: CaptureManifest = match crate::fsutil::read_json(&manifest_path) {
+        let manifest_bytes = match fs::read(&manifest_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.failed(&Error::io_at(&manifest_path, e), &manifest_path);
+                return;
+            }
+        };
+        let mut manifest: CaptureManifest = match serde_json::from_slice(&manifest_bytes) {
             Ok(m) => m,
             Err(error) => {
-                self.failed(&error, &manifest_path);
+                self.failed(
+                    &Error::Schema(format!("{}: {error}", manifest_path.display())),
+                    &manifest_path,
+                );
+                return;
+            }
+        };
+        let wal_mark = match load_capture_wal(dir, &manifest_bytes, &mut manifest) {
+            Ok(mark) => mark,
+            Err(error) => {
+                self.failed(&error, &dir.join(crate::lifecycle::SESSION_WAL));
                 return;
             }
         };
@@ -1707,7 +1885,8 @@ impl Removal {
             let parent = Dir::open(location.parent().expect("contained parent"))
                 .map_err(|e| Error::io_at(dir, e))?;
             let stamp = parent.stamp().map_err(|e| Error::io_at(dir, e))?;
-            let contents = walk.folder(&parent, &location, dir, &manifest, None)?;
+            let contents =
+                walk.folder(&parent, &location, dir, &manifest, wal_mark.as_ref(), None)?;
             Ok((contents, stamp))
         };
         let (contents, stamp) = match read() {

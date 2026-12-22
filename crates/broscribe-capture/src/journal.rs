@@ -452,61 +452,178 @@ enum WalRecord {
     },
 }
 
-/// Applies `session.wal` onto `manifest` when its header proves it belongs to
-/// this exact `session.json` snapshot. Returns the WAL's full-content mark
-/// when matched so recovery / offline cleanup can remove only the verified WAL.
+enum WalOutcome {
+    /// No regular `session.wal` present, or WAL is foreign/unauthenticated.
+    None,
+    /// Authenticated WAL belonging to `manifest.session_id`, but for an older
+    /// `session.json` snapshot (e.g., crash between rename and WAL unlink).
+    StaleOwned(Mark),
+    /// Authenticated WAL matching this exact `session.json` snapshot, replayed
+    /// onto `manifest`.
+    Matched(Mark),
+}
+
+/// Combined cache stamp of `session.json` and `session.wal` for live readers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestVersion {
+    manifest: broscribe_core::cleanup::FileVersion,
+    wal: Option<broscribe_core::cleanup::FileVersion>,
+}
+
+/// Result of inspecting a journal directory's manifest + WAL stamps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManifestStamp {
+    /// `session.json` does not exist (`NotFound`).
+    Missing,
+    /// One of the files could not be safely cached (non-regular, I/O error, or
+    /// coarse filesystem timestamp without subsecond resolution).
+    Uncacheable,
+    /// Both `session.json` and optional `session.wal` have cacheable versions.
+    Version(ManifestVersion),
+}
+
+enum FileStampResult {
+    Missing,
+    Uncacheable,
+    Present(broscribe_core::cleanup::FileVersion),
+}
+
+fn cacheable_file_version(path: &Path) -> FileStampResult {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return FileStampResult::Uncacheable,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileStampResult::Missing,
+        Err(_) => return FileStampResult::Uncacheable,
+    };
+    let has_subsec = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.subsec_nanos() != 0);
+    if !has_subsec {
+        return FileStampResult::Uncacheable;
+    }
+    let Ok(file) = File::open(path) else {
+        return FileStampResult::Uncacheable;
+    };
+    match broscribe_core::cleanup::FileVersion::from_file(&file) {
+        Ok(v) => FileStampResult::Present(v),
+        Err(_) => FileStampResult::Uncacheable,
+    }
+}
+
+/// Inspects both `session.json` and `session.wal` to produce a cache stamp
+/// safe for polling readers (such as the live-speakers worker).
+pub fn manifest_stamp(dir: &Path) -> ManifestStamp {
+    let manifest = match cacheable_file_version(&dir.join(MANIFEST_FILE)) {
+        FileStampResult::Missing => return ManifestStamp::Missing,
+        FileStampResult::Uncacheable => return ManifestStamp::Uncacheable,
+        FileStampResult::Present(v) => v,
+    };
+    let wal = match cacheable_file_version(&dir.join(WAL_FILE)) {
+        FileStampResult::Missing => None,
+        FileStampResult::Uncacheable => return ManifestStamp::Uncacheable,
+        FileStampResult::Present(v) => Some(v),
+    };
+    ManifestStamp::Version(ManifestVersion { manifest, wal })
+}
+
+/// Formats one hash-chained WAL line (`<64-hex> <json>\n`) into `buf` and
+/// updates `chain` to the new 64-char hex digest.
+fn append_chained_wal_line(
+    buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    chain: &mut Option<String>,
+    record: &WalRecord,
+    wal_path: &Path,
+) -> Result<()> {
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, record)
+        .map_err(|e| Error::Internal(format!("serializing {}: {e}", wal_path.display())))?;
+    let next_chain = broscribe_core::lifecycle::wal_chain_hash(chain.as_deref(), scratch);
+    buf.extend_from_slice(next_chain.as_bytes());
+    buf.push(b' ');
+    buf.extend_from_slice(scratch);
+    buf.push(b'\n');
+    *chain = Some(next_chain);
+    Ok(())
+}
+
+/// Applies `session.wal` onto `manifest` when its authenticated chained header
+/// proves it belongs to this exact `session.json` snapshot. Propagates I/O
+/// inspection errors, stops cleanly at the first torn/corrupt WAL line, and
+/// validates record state transitions before applying them.
 fn apply_wal_if_matching(
     dir: &Path,
     manifest_bytes: &[u8],
     manifest: &mut SessionManifest,
-) -> Result<Option<Mark>> {
+) -> Result<WalOutcome> {
     let wal_path = dir.join(WAL_FILE);
-    if !broscribe_core::cleanup::regular_file(&wal_path).unwrap_or(false) {
-        return Ok(None);
+    match fs::symlink_metadata(&wal_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Ok(WalOutcome::None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WalOutcome::None),
+        Err(e) => return Err(Error::io_at(&wal_path, e)),
     }
     let wal_bytes = match fs::read(&wal_path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WalOutcome::None),
         Err(e) => return Err(Error::io_at(&wal_path, e)),
     };
-    // Only newline-terminated records are complete; a crash mid-append leaves a
-    // torn tail without `\n` that recovery safely ignores.
-    let Some(last_nl) = wal_bytes.iter().rposition(|&b| b == b'\n') else {
-        return Ok(None);
-    };
-    let complete = &wal_bytes[..=last_nl];
-    let mut lines = complete
-        .split(|&b| b == b'\n')
-        .filter(|line| !line.is_empty());
-    let Some(first_line) = lines.next() else {
-        return Ok(None);
+    let Some(verified) = broscribe_core::lifecycle::verify_wal_prefix(&wal_bytes) else {
+        return Ok(WalOutcome::None);
     };
     let Ok(WalRecord::Header {
         session_id,
         base_sha256,
-    }) = serde_json::from_slice::<WalRecord>(first_line)
+    }) = serde_json::from_slice::<WalRecord>(verified.header_json)
     else {
-        return Ok(None);
+        return Ok(WalOutcome::None);
     };
-    if session_id != manifest.session_id
-        || base_sha256 != broscribe_core::schema::sha256_hex(manifest_bytes)
-    {
-        return Ok(None);
+    if session_id != manifest.session_id {
+        return Ok(WalOutcome::None);
     }
-    let mut records = Vec::new();
-    for line in lines {
-        let record: WalRecord = serde_json::from_slice(line)
+    let mark = full_bytes_mark(&wal_bytes);
+    if base_sha256 != broscribe_core::schema::sha256_hex(manifest_bytes) {
+        return Ok(WalOutcome::StaleOwned(mark));
+    }
+    if verified.truncated {
+        tracing::warn!(
+            path = %wal_path.display(),
+            session = %manifest.session_id,
+            kept_records = verified.entries.len(),
+            "stopping journal WAL replay at torn or corrupted tail"
+        );
+    }
+    let mut records = Vec::with_capacity(verified.entries.len());
+    for payload in verified.entries {
+        let record: WalRecord = serde_json::from_slice(payload)
             .map_err(|e| Error::Schema(format!("{}: {e}", wal_path.display())))?;
         records.push(record);
     }
     for record in records {
         match record {
-            WalRecord::Header { .. } => {}
+            WalRecord::Header { .. } => {
+                return Err(Error::Schema(format!(
+                    "{}: unexpected duplicate header record",
+                    wal_path.display()
+                )));
+            }
             WalRecord::OpenChunk { track, entry } => {
-                let chunks = &mut manifest.track_mut(track).chunks;
-                if !chunks.iter().any(|c| c.seq == entry.seq) {
-                    chunks.push(entry);
+                let journal = manifest.track_mut(track);
+                if entry.frames.is_some()
+                    || entry.mark.is_some()
+                    || !journal.segments.iter().any(|s| s.index == entry.segment)
+                    || journal.chunks.last().is_some_and(|c| c.seq >= entry.seq)
+                {
+                    return Err(Error::Schema(format!(
+                        "{}: invalid open_chunk transition for {} seq {}",
+                        wal_path.display(),
+                        track.as_str(),
+                        entry.seq
+                    )));
                 }
+                journal.chunks.push(entry);
             }
             WalRecord::CloseChunk {
                 track,
@@ -516,37 +633,90 @@ fn apply_wal_if_matching(
                 checkpoint_mark,
             } => {
                 let journal = manifest.track_mut(track);
-                if let Some(entry) = journal.chunks.iter_mut().rev().find(|c| c.seq == seq) {
-                    entry.frames = Some(frames);
-                    entry.mark = mark;
+                let Some(entry) = journal.chunks.iter_mut().rev().find(|c| c.seq == seq) else {
+                    return Err(Error::Schema(format!(
+                        "{}: close_chunk for unknown {} seq {}",
+                        wal_path.display(),
+                        track.as_str(),
+                        seq
+                    )));
+                };
+                if entry.frames.is_some() {
+                    return Err(Error::Schema(format!(
+                        "{}: duplicate close_chunk for {} seq {}",
+                        wal_path.display(),
+                        track.as_str(),
+                        seq
+                    )));
                 }
+                entry.frames = Some(frames);
+                entry.mark = mark;
                 if checkpoint_mark.is_some() {
                     journal.checkpoint_mark = checkpoint_mark;
                 }
             }
             WalRecord::RemoveEmptyChunk { track, seq } => {
-                manifest.track_mut(track).chunks.retain(|c| c.seq != seq);
+                let journal = manifest.track_mut(track);
+                let Some(pos) = journal.chunks.iter().rposition(|c| c.seq == seq) else {
+                    return Err(Error::Schema(format!(
+                        "{}: remove_empty_chunk for unknown {} seq {}",
+                        wal_path.display(),
+                        track.as_str(),
+                        seq
+                    )));
+                };
+                if journal.chunks[pos].frames.is_some() {
+                    return Err(Error::Schema(format!(
+                        "{}: remove_empty_chunk refused for already closed {} seq {}",
+                        wal_path.display(),
+                        track.as_str(),
+                        seq
+                    )));
+                }
+                journal.chunks.remove(pos);
             }
         }
     }
-    Ok(Some(full_bytes_mark(&wal_bytes)))
+    Ok(WalOutcome::Matched(mark))
 }
 
-fn load_manifest_with_wal(dir: &Path) -> Result<(SessionManifest, Option<Mark>)> {
+fn load_manifest_with_wal(dir: &Path) -> Result<(SessionManifest, Option<(Mark, bool)>)> {
     let path = dir.join(MANIFEST_FILE);
-    let bytes = fs::read(&path).map_err(|e| Error::io_at(&path, e))?;
-    let mut manifest: SessionManifest = serde_json::from_slice(&bytes)
-        .map_err(|e| Error::Schema(format!("{}: {e}", path.display())))?;
-    if manifest.version != MANIFEST_VERSION {
-        return Err(Error::Schema(format!(
-            "{}: unsupported journal version {}",
-            path.display(),
-            manifest.version
-        )));
+    for attempt in 0..4 {
+        let bytes = fs::read(&path).map_err(|e| Error::io_at(&path, e))?;
+        let mut manifest: SessionManifest = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Schema(format!("{}: {e}", path.display())))?;
+        if manifest.version != MANIFEST_VERSION {
+            return Err(Error::Schema(format!(
+                "{}: unsupported journal version {}",
+                path.display(),
+                manifest.version
+            )));
+        }
+        match apply_wal_if_matching(dir, &bytes, &mut manifest)? {
+            WalOutcome::Matched(mark) => {
+                validate_sample_rates(&manifest)?;
+                return Ok((manifest, Some((mark, true))));
+            }
+            outcome @ (WalOutcome::None | WalOutcome::StaleOwned(_)) => {
+                // Retry if a concurrent compaction replaced `session.json` and
+                // rotated/unlinked `session.wal` between our two reads.
+                if attempt < 3
+                    && let Ok(after) = fs::read(&path)
+                    && after != bytes
+                {
+                    continue;
+                }
+                let wal_info = match outcome {
+                    WalOutcome::StaleOwned(mark) => Some((mark, false)),
+                    _ => None,
+                };
+                validate_sample_rates(&manifest)?;
+                return Ok((manifest, wal_info));
+            }
+        }
     }
-    let wal_mark = apply_wal_if_matching(dir, &bytes, &mut manifest)?;
-    validate_sample_rates(&manifest)?;
-    Ok((manifest, wal_mark))
+    unreachable!("loop returns on final attempt")
 }
 
 pub fn load_manifest(dir: &Path) -> Result<SessionManifest> {
@@ -735,9 +905,17 @@ pub fn recover(dir: &Path) -> Result<SessionManifest> {
 fn recover_manifest(
     dir: &Path,
     mut manifest: SessionManifest,
-    wal_mark: Option<Mark>,
+    wal_info: Option<(Mark, bool)>,
 ) -> Result<SessionManifest> {
     if manifest.state == SessionState::Stopped {
+        if let Some((mark, matched)) = wal_info {
+            if matched {
+                write_manifest(dir, &manifest)?;
+            }
+            if let Ok(Some(store)) = broscribe_core::cleanup::StoreRoot::open(dir) {
+                let _ = store.remove_file(&dir.join(WAL_FILE), &mark);
+            }
+        }
         return Ok(manifest);
     }
     let mut last_ns = 0u64;
@@ -807,7 +985,7 @@ fn recover_manifest(
         manifest.stop_reason = Some("recovered".into());
     }
     write_manifest(dir, &manifest)?;
-    if let Some(mark) = wal_mark
+    if let Some((mark, _)) = wal_info
         && let Ok(Some(store)) = broscribe_core::cleanup::StoreRoot::open(dir)
     {
         let _ = store.remove_file(&dir.join(WAL_FILE), &mark);
@@ -910,7 +1088,7 @@ fn remove_created(path: &Path, created: &File) {
 /// Deletes a session's journal without touching unlisted or unowned chunks.
 /// Refuses while it is still recording.
 pub fn remove(dir: &Path) -> Result<()> {
-    let manifest = load_manifest(dir)?;
+    let (manifest, wal_info) = load_manifest_with_wal(dir)?;
     if manifest.state == SessionState::Recording {
         return Err(Error::InvalidInput(format!(
             "recording session {} is still recording",
@@ -946,6 +1124,9 @@ pub fn remove(dir: &Path) -> Result<()> {
     }
     if kept_any {
         return Ok(());
+    }
+    if let Some((mark, _)) = wal_info {
+        let _ = store.remove_file(&dir.join(WAL_FILE), &mark);
     }
     for name in broscribe_core::cleanup::CAPTURE_METADATA
         .into_iter()
@@ -985,7 +1166,7 @@ pub fn clean_offline_files(dir: &Path, discard_unsaved: bool, apply: bool) -> Re
     if !broscribe_core::cleanup::regular_file(&dir.join(MANIFEST_FILE))? {
         return Ok(verified);
     }
-    let Ok((manifest, wal_mark)) = load_manifest_with_wal(dir) else {
+    let Ok((manifest, wal_info)) = load_manifest_with_wal(dir) else {
         return Ok(verified);
     };
     if dir.file_name().and_then(|name| name.to_str()) != Some(&manifest.session_id) {
@@ -1013,7 +1194,7 @@ pub fn clean_offline_files(dir: &Path, discard_unsaved: bool, apply: bool) -> Re
         }
     }
     if discard_unsaved
-        && let Some(mark) = wal_mark
+        && let Some((mark, _)) = wal_info
         && store
             .verify_or_remove_file(&dir.join(WAL_FILE), &mark, None, apply)
             .unwrap_or(false)
@@ -1130,8 +1311,14 @@ pub struct JournalWriter {
     manifest_sha256: String,
     /// Open append-only `session.wal` for steady-state chunk turnover.
     wal_file: Option<File>,
+    /// Owned `session.wal` retained after an uncertain write/sync or post-rename
+    /// directory sync error until a subsequent durable `save_tracked` completes.
+    stale_wal: Option<File>,
+    /// Latest authenticated chain SHA-256 written to `wal_file`.
+    wal_chain: Option<String>,
     wal_entries: usize,
     pending_wal_ops: Vec<WalRecord>,
+    wal_line_buf: Vec<u8>,
     open: [Option<OpenChunk>; 2],
     proofs: [Option<File>; 2],
     next_seq: [u64; 2],
@@ -1226,8 +1413,11 @@ impl JournalWriter {
             manifest,
             manifest_sha256,
             wal_file: None,
+            stale_wal: None,
+            wal_chain: None,
             wal_entries: 0,
             pending_wal_ops: Vec::new(),
+            wal_line_buf: Vec::new(),
             open: [None, None],
             proofs: [None, None],
             next_seq: [0, 0],
@@ -1327,12 +1517,28 @@ impl JournalWriter {
         let next_sha256 = broscribe_core::schema::sha256_hex(&self.manifest_buf);
         let result =
             broscribe_core::fsutil::write_atomic_tracked(&path, &self.manifest_buf, published);
-        if result.is_ok() || *published {
+        if result.is_ok() {
             self.manifest_sha256 = next_sha256;
             self.pending_wal_ops.clear();
             self.wal_entries = 0;
+            self.wal_chain = None;
+            let wal_path = self.dir.join(WAL_FILE);
             if let Some(wal) = self.wal_file.take() {
-                remove_owned_wal(&self.dir.join(WAL_FILE), wal);
+                remove_owned_wal(&wal_path, wal);
+            }
+            if let Some(wal) = self.stale_wal.take() {
+                remove_owned_wal(&wal_path, wal);
+            }
+        } else if *published {
+            // The rename published `next_sha256` to live readers, but directory
+            // sync failed. Retain the WAL file on disk until a subsequent full
+            // `save_tracked` succeeds durably, and prevent WAL-only appends in
+            // the meantime.
+            self.manifest_sha256 = next_sha256;
+            self.wal_chain = None;
+            self.wal_entries = WAL_COMPACT_INTERVAL;
+            if let Some(wal) = self.wal_file.take() {
+                self.stale_wal = Some(wal);
             }
         }
         result?;
@@ -1348,6 +1554,9 @@ impl JournalWriter {
     /// directory sync on every 5-second chunk turnover. Falls back cleanly to a
     /// full [`Self::save`] if an unexpected pre-existing `session.wal` is found.
     fn append_wal(&mut self, open_record: &WalRecord) -> Result<()> {
+        if self.stale_wal.is_some() {
+            return self.save();
+        }
         let wal_path = self.dir.join(WAL_FILE);
         let mut created_now = false;
         if self.wal_file.is_none() {
@@ -1358,6 +1567,7 @@ impl JournalWriter {
             {
                 Ok(file) => {
                     self.wal_file = Some(file);
+                    self.wal_chain = None;
                     created_now = true;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1366,24 +1576,38 @@ impl JournalWriter {
                 Err(e) => return Err(Error::io_at(&wal_path, e)),
             }
         }
+        let prev_chain = self.wal_chain.clone();
+        let mut next_chain = prev_chain.clone();
         self.manifest_buf.clear();
         if created_now {
             let header = WalRecord::Header {
                 session_id: self.manifest.session_id.clone(),
                 base_sha256: self.manifest_sha256.clone(),
             };
-            serde_json::to_writer(&mut self.manifest_buf, &header)
-                .map_err(|e| Error::Internal(format!("serializing {}: {e}", wal_path.display())))?;
-            self.manifest_buf.push(b'\n');
+            append_chained_wal_line(
+                &mut self.manifest_buf,
+                &mut self.wal_line_buf,
+                &mut next_chain,
+                &header,
+                &wal_path,
+            )?;
         }
         for op in &self.pending_wal_ops {
-            serde_json::to_writer(&mut self.manifest_buf, op)
-                .map_err(|e| Error::Internal(format!("serializing {}: {e}", wal_path.display())))?;
-            self.manifest_buf.push(b'\n');
+            append_chained_wal_line(
+                &mut self.manifest_buf,
+                &mut self.wal_line_buf,
+                &mut next_chain,
+                op,
+                &wal_path,
+            )?;
         }
-        serde_json::to_writer(&mut self.manifest_buf, open_record)
-            .map_err(|e| Error::Internal(format!("serializing {}: {e}", wal_path.display())))?;
-        self.manifest_buf.push(b'\n');
+        append_chained_wal_line(
+            &mut self.manifest_buf,
+            &mut self.wal_line_buf,
+            &mut next_chain,
+            open_record,
+            &wal_path,
+        )?;
 
         let write_res = {
             let wal = self.wal_file.as_mut().expect("wal open");
@@ -1399,18 +1623,23 @@ impl JournalWriter {
                 })
         };
         if let Err(err) = write_res {
+            self.wal_chain = prev_chain;
             if created_now {
                 if let Some(wal) = self.wal_file.take() {
                     remove_owned_wal(&wal_path, wal);
                 }
             } else {
-                // Force full compaction on the next write rather than appending
-                // after an uncertain write/sync failure.
-                self.wal_file = None;
+                // Keep the owned handle so the next durable compaction unlinks
+                // it cleanly instead of stranding an orphaned `session.wal`.
+                if let Some(wal) = self.wal_file.take() {
+                    self.stale_wal = Some(wal);
+                }
+                self.wal_chain = None;
                 self.wal_entries = WAL_COMPACT_INTERVAL;
             }
             return Err(err);
         }
+        self.wal_chain = next_chain;
         self.pending_wal_ops.clear();
         self.unwritten_since = None;
         self.wal_entries += 1;
@@ -1657,11 +1886,13 @@ impl JournalWriter {
             file_id: Some(file_id),
             mark: None,
         };
-        let wal_open =
-            (seq > 0 && self.wal_entries < WAL_COMPACT_INTERVAL).then(|| WalRecord::OpenChunk {
-                track,
-                entry: entry.clone(),
-            });
+        let wal_open = (seq > 0
+            && self.wal_entries < WAL_COMPACT_INTERVAL
+            && self.stale_wal.is_none())
+        .then(|| WalRecord::OpenChunk {
+            track,
+            entry: entry.clone(),
+        });
         self.manifest.track_mut(track).chunks.push(entry);
         let persist = match &wal_open {
             Some(record) => self.append_wal(record),
@@ -3031,19 +3262,204 @@ mod tests {
         w.append(Track::Mic, 0, &ramp(100, 0.0)).unwrap();
         let dir = w.dir().to_owned();
         let finished = w.finish(1_000_000_000, "user").unwrap();
-        // Drop a stale WAL with a mismatched base_sha256: load_manifest must
-        // ignore it completely.
-        fs::write(
-            dir.join(WAL_FILE),
-            concat!(
-                r#"{"op":"header","session_id":"s1","base_sha256":"0000"}"#,
-                "\n",
-                r#"{"op":"remove_empty_chunk","track":"mic","seq":0}"#,
-                "\n",
-            ),
+        // Drop a hash-authenticated stale WAL with a mismatched base_sha256:
+        // load_manifest must ignore its records, and recover / remove must
+        // clean up the stale owned WAL cleanly.
+        let mut stale_buf = Vec::new();
+        let mut scratch = Vec::new();
+        let mut chain = None;
+        let wal_path = dir.join(WAL_FILE);
+        append_chained_wal_line(
+            &mut stale_buf,
+            &mut scratch,
+            &mut chain,
+            &WalRecord::Header {
+                session_id: "s1".into(),
+                base_sha256: "0000".into(),
+            },
+            &wal_path,
         )
         .unwrap();
+        append_chained_wal_line(
+            &mut stale_buf,
+            &mut scratch,
+            &mut chain,
+            &WalRecord::RemoveEmptyChunk {
+                track: Track::Mic,
+                seq: 0,
+            },
+            &wal_path,
+        )
+        .unwrap();
+        fs::write(&wal_path, &stale_buf).unwrap();
         let loaded = load_manifest(&dir).unwrap();
         assert_eq!(loaded, finished);
+
+        // recover() on a stopped session must unlink the stale owned WAL.
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(recovered, finished);
+        assert!(
+            !wal_path.exists(),
+            "recover must clean up stale session.wal even on stopped sessions"
+        );
+
+        // Re-drop the stale WAL and verify journal::remove() cleans the entire folder.
+        fs::write(&wal_path, &stale_buf).unwrap();
+        remove(&dir).unwrap();
+        assert!(
+            !dir.exists(),
+            "journal::remove must clean up stale session.wal and journal dir"
+        );
+    }
+
+    #[test]
+    fn wal_corrupt_complete_line_keeps_valid_prefix_and_rejects_invalid_transitions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.defer_close_writes(Duration::from_secs(60));
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        // Chunk 0 writes session.json; chunks 1 and 2 write to session.wal.
+        w.append(Track::Mic, 0, &ramp(100, 0.0)).unwrap();
+        w.append(Track::Mic, 1_000_000_000, &ramp(100, 100.0))
+            .unwrap();
+        w.append(Track::Mic, 2_000_000_000, &ramp(50, 200.0))
+            .unwrap();
+        let dir = w.dir().to_owned();
+        let wal_path = dir.join(WAL_FILE);
+        let good_wal = fs::read(&wal_path).unwrap();
+        std::mem::forget(w);
+
+        // 1. A corrupt/zeroed complete line mid-WAL (followed by another line)
+        // must stop replay cleanly at the valid authenticated prefix rather
+        // than bricking automatic recovery with Error::Schema.
+        let mut with_corrupt = good_wal.clone();
+        with_corrupt.extend_from_slice(b"\0\0\0corrupt-complete-line\n{\"op\":\"open_chunk\"}\n");
+        fs::write(&wal_path, &with_corrupt).unwrap();
+        let loaded = load_manifest(&dir).unwrap();
+        assert_eq!(loaded.mic.chunks.len(), 3);
+        assert_eq!(loaded.mic.chunks[1].frames, Some(100));
+
+        // 2. A hash-authenticated record with an invalid state transition
+        // (RemoveEmptyChunk targeting an already-closed chunk 0) must be rejected.
+        let manifest_bytes = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        let base_sha = broscribe_core::schema::sha256_hex(&manifest_bytes);
+        let mut bad_buf = Vec::new();
+        let mut scratch = Vec::new();
+        let mut chain = None;
+        append_chained_wal_line(
+            &mut bad_buf,
+            &mut scratch,
+            &mut chain,
+            &WalRecord::Header {
+                session_id: "s1".into(),
+                base_sha256: base_sha,
+            },
+            &wal_path,
+        )
+        .unwrap();
+        append_chained_wal_line(
+            &mut bad_buf,
+            &mut scratch,
+            &mut chain,
+            &WalRecord::RemoveEmptyChunk {
+                track: Track::Mic,
+                seq: 0,
+            },
+            &wal_path,
+        )
+        .unwrap();
+        fs::write(&wal_path, &bad_buf).unwrap();
+        // Close chunk 0 in session.json first so seq 0 is closed when WAL replays.
+        assert!(load_manifest(&dir).is_ok()); // seq 0 was open in session.json before WAL close
+        // Append CloseChunk then RemoveEmptyChunk for the SAME seq 0: must fail!
+        let mut bad_buf2 = Vec::new();
+        let mut chain2 = None;
+        let base_sha2 = broscribe_core::schema::sha256_hex(&manifest_bytes);
+        append_chained_wal_line(
+            &mut bad_buf2,
+            &mut scratch,
+            &mut chain2,
+            &WalRecord::Header {
+                session_id: "s1".into(),
+                base_sha256: base_sha2,
+            },
+            &wal_path,
+        )
+        .unwrap();
+        append_chained_wal_line(
+            &mut bad_buf2,
+            &mut scratch,
+            &mut chain2,
+            &WalRecord::CloseChunk {
+                track: Track::Mic,
+                seq: 0,
+                frames: 100,
+                mark: None,
+                checkpoint_mark: None,
+            },
+            &wal_path,
+        )
+        .unwrap();
+        append_chained_wal_line(
+            &mut bad_buf2,
+            &mut scratch,
+            &mut chain2,
+            &WalRecord::RemoveEmptyChunk {
+                track: Track::Mic,
+                seq: 0,
+            },
+            &wal_path,
+        )
+        .unwrap();
+        fs::write(&wal_path, &bad_buf2).unwrap();
+        assert!(
+            matches!(load_manifest(&dir), Err(Error::Schema(_))),
+            "RemoveEmptyChunk targeting a closed chunk must be rejected"
+        );
+
+        // Restore valid WAL with corrupt tail and verify recover() succeeds cleanly.
+        fs::write(&wal_path, &with_corrupt).unwrap();
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(recovered.state, SessionState::Stopped);
+        assert_eq!(recovered.mic.chunks.len(), 3);
+        assert_eq!(recovered.mic.chunks[2].frames, Some(50));
+        assert!(!wal_path.exists());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn failed_compaction_dir_sync_retains_wal_until_next_durable_save() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.defer_close_writes(Duration::from_secs(60));
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        // Open chunk 0 (session.json) and chunk 1 (creates session.wal).
+        w.append(Track::Mic, 0, &ramp(100, 0.0)).unwrap();
+        w.append(Track::Mic, 1_000_000_000, &ramp(100, 100.0))
+            .unwrap();
+        let dir = w.dir().to_owned();
+        let wal_path = dir.join(WAL_FILE);
+        assert!(wal_path.is_file());
+
+        // Inject a post-rename directory sync failure on the next session.json save
+        // (`set_meta` calls `save()` directly without an automatic rollback re-save).
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(MANIFEST_FILE));
+        let err = w.set_meta(SessionMeta::default());
+        assert!(err.is_err(), "injected dir sync failure must return Err");
+        assert!(
+            wal_path.is_file(),
+            "session.wal must stay on disk when compaction dir sync fails"
+        );
+
+        // Next chunk turnover must force a durable full save (not WAL append)
+        // and unlink session.wal only after that save succeeds durably.
+        w.append(Track::Mic, 2_000_000_000, &ramp(100, 200.0))
+            .unwrap();
+        assert!(
+            !wal_path.exists(),
+            "subsequent durable save must remove retained stale session.wal"
+        );
+        let finished = w.finish(3_000_000_000, "user").unwrap();
+        assert_eq!(finished.mic.chunks.len(), 3);
     }
 }

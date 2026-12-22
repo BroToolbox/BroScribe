@@ -838,6 +838,7 @@ pub struct LibraryView {
     import_focus: FocusHandle,
     import_list_state: gpui::ListState,
     import_list_ids: Vec<u64>,
+    import_list_stamp: Option<(u64, Locale)>,
     missing_models: Option<(usize, u64)>,
     models_check_pending: bool,
     waiting_dirty: bool,
@@ -1110,6 +1111,7 @@ impl LibraryView {
             import_list_state: kit::list_state(gpui::ListAlignment::Top, px(160.))
                 .with_uniform_item_height(px(36.)),
             import_list_ids: Vec::new(),
+            import_list_stamp: None,
             missing_models: None,
             models_check_pending: false,
             waiting_dirty: false,

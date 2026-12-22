@@ -715,20 +715,25 @@ impl LibraryView {
             run_ids.push(run.id);
         }
         if total == 0 {
-            if !self.import_list_ids.is_empty() {
+            if !self.import_list_ids.is_empty() || self.import_list_stamp.is_some() {
                 self.import_list_ids.clear();
+                self.import_list_stamp = None;
                 self.import_list_state.reset(0);
             }
             return None;
         }
-        if self.import_list_ids != run_ids {
-            self.import_list_ids = run_ids;
-            self.import_list_state.reset(self.import_list_ids.len());
-        } else {
-            self.import_list_state.remeasure();
+        let locale = i18n::locale(cx);
+        let stamp = (runs.revision(), locale);
+        if self.import_details && self.import_list_stamp != Some(stamp) {
+            if self.import_list_ids != run_ids {
+                self.import_list_ids = run_ids;
+                self.import_list_state.reset(self.import_list_ids.len());
+            } else {
+                self.import_list_state.remeasure();
+            }
+            self.import_list_stamp = Some(stamp);
         }
         let active = runs.progress();
-        let locale = i18n::locale(cx);
         let mut estimated_rems = 0.0f32;
         for run in runs.summary_runs().take(4) {
             let lines = (run.words(locale).chars().count() as f32 / 48.0)

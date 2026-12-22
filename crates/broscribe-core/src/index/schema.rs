@@ -17,6 +17,7 @@ pub(super) const IMPORT_KIND_VERSION: u32 = 16;
 pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
 pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
+pub(super) const MANUAL_ACTIONS_DIGEST: &str = "manual_actions_digest";
 pub(super) const PRECISE_START_VERSION: u32 = 12;
 /// The first layout with Review placement evidence that accounts for visible conflicts.
 pub(super) const REVIEW_EVIDENCE_VERSION: u32 = 13;

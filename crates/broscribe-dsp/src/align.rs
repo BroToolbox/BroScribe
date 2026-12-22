@@ -256,53 +256,11 @@ pub fn estimate_alignment(
         }
     };
 
-    // Adaptive two-stage stratified probing on long recordings (`spans.len() > 16`):
-    // probe 12 evenly spaced spans covering `[0..end]`. If at least 6 correlate
-    // with unanimous agreement (`<= outlier_s`), plausible drift, and >= 50%
-    // track span coverage, return directly without scanning the other 90% of
-    // windows. Otherwise evaluate every remaining span so sparse speech or
-    // mid-call delay jumps get exact full-track coverage.
-    const STRATIFIED_MIN_SPANS: usize = 16;
-    const PROBE_COUNT: usize = 12;
-    const MIN_PROBES_FOR_EARLY_EXIT: usize = 6;
-    let mut windows: Vec<WindowLag> = if spans.len() > STRATIFIED_MIN_SPANS {
-        let mut is_probe = vec![false; spans.len()];
-        let mut probe_spans = Vec::with_capacity(PROBE_COUNT);
-        for i in 0..PROBE_COUNT {
-            let idx = (i * (spans.len() - 1)) / (PROBE_COUNT - 1);
-            if !is_probe[idx] {
-                is_probe[idx] = true;
-                probe_spans.push(spans[idx]);
-            }
-        }
-        let mut probed = eval_batch(&probe_spans);
-        if probed.len() >= MIN_PROBES_FOR_EARLY_EXIT {
-            let (offset, slope) = fit(&probed);
-            let drift_ppm = slope * 1e6;
-            let all_agree = probed
-                .iter()
-                .all(|w| (w.lag_s - (offset + slope * w.center_s)).abs() <= cfg.outlier_s);
-            let candidate = Alignment {
-                offset_s: offset,
-                drift_ppm,
-                windows: probed.clone(),
-            };
-            let track_len_s = len as f64 / fs;
-            if all_agree && candidate.is_consistent_linear_fit(track_len_s, cfg.window_s) {
-                return Some(candidate);
-            }
-        }
-        let rest_spans: Vec<(usize, usize)> = spans
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, span)| (!is_probe[i]).then_some(span))
-            .collect();
-        probed.extend(eval_batch(&rest_spans));
-        probed.sort_by(|a, b| a.center_s.total_cmp(&b.center_s));
-        probed
-    } else {
-        eval_batch(&spans)
-    };
+    // Evaluate every window across the track (parallelized across up to 12
+    // workers) so even a brief temporary route change confined to a single
+    // window is detected before AEC3 decides whether to disable adaptive delay
+    // tracking.
+    let mut windows: Vec<WindowLag> = eval_batch(&spans);
     if windows.is_empty() {
         return None;
     }
@@ -835,8 +793,10 @@ mod tests {
     }
 
     #[test]
-    fn stratified_alignment_handles_long_consistent_and_midcall_jump() {
-        // 20 windows (window_s = 2.0, hop_s = 2.0 => 40 s > STRATIFIED_MIN_SPANS = 16).
+    fn alignment_detects_temporary_single_window_delay_excursion() {
+        // 20 windows (window_s = 2.0, hop_s = 2.0 => 40 s): a temporary route
+        // change confined solely to window 2 ([4s..6s]) must still be measured
+        // and reject a fixed-delay linear fit so AEC3 keeps adaptive tracking.
         let len = 40 * RATE as usize;
         let system = crate::synth::noise(len, -20.0, 51);
         let delay1 = 400usize; // 25 ms
@@ -850,31 +810,31 @@ mod tests {
             ..AlignConfig::default()
         };
         let consistent = estimate_alignment(&mic, &system, RATE, &cfg).expect("consistent");
-        assert!(
-            consistent.windows.len() <= 12,
-            "stratified probe should short-circuit on unanimous linear track: got {}",
-            consistent.windows.len()
-        );
+        assert_eq!(consistent.windows.len(), 20);
         assert!(consistent.is_consistent_linear_fit(40.0, 2.0));
         assert!((consistent.offset_s - delay1 as f64 / f64::from(RATE)).abs() < 1e-4);
 
-        // Now inject a mid-call delay jump from 25 ms to 180 ms at 20 s:
-        // stratified probe must detect disagreement and fall back to all 20 windows.
+        // Inject a temporary delay excursion (25 ms -> 180 ms -> 25 ms) confined
+        // strictly to window 2 ([4 s..6 s]).
         let delay2 = 2_880usize; // 180 ms
-        let jump = 20 * RATE as usize;
-        let mut mic_jump = crate::synth::noise(len, -70.0, 53);
-        for i in delay1..jump {
-            mic_jump[i] += 0.45 * system[i - delay1];
+        let win2_start = 4 * RATE as usize;
+        let win2_end = 6 * RATE as usize;
+        let mut mic_excursion = crate::synth::noise(len, -70.0, 53);
+        for i in delay1..len {
+            let d = if (win2_start..win2_end).contains(&i) {
+                delay2
+            } else {
+                delay1
+            };
+            if i >= d {
+                mic_excursion[i] += 0.45 * system[i - d];
+            }
         }
-        for i in jump.max(delay2)..len {
-            mic_jump[i] += 0.45 * system[i - delay2];
-        }
-        let jumped = estimate_alignment(&mic_jump, &system, RATE, &cfg).expect("jumped");
+        let excursion = estimate_alignment(&mic_excursion, &system, RATE, &cfg).expect("excursion");
+        assert_eq!(excursion.windows.len(), 20);
         assert!(
-            jumped.windows.len() > 12,
-            "mid-call jump must trigger full Stage 2 scan: got {} windows",
-            jumped.windows.len()
+            !excursion.is_consistent_linear_fit(40.0, 2.0),
+            "temporary single-window delay excursion must keep adaptive AEC tracking"
         );
-        assert!(!jumped.is_consistent_linear_fit(40.0, 2.0));
     }
 }

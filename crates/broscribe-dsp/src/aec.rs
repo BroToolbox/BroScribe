@@ -112,8 +112,13 @@ fn run_aec_chunk(
         end_frame
     };
 
-    let allow_bypass = end_frame.saturating_sub(emit_start_frame)
-        > SILENCE_HOLD_FRAMES + WAKE_PREROLL_FRAMES + BYPASS_MIN_SPAN_FRAMES;
+    // Only allow silence bypass at single-band sample rates (`<= 16 kHz`).
+    // Multi-band rates (32/48 kHz) route capture through Sonora APM's QMF
+    // splitting filterbank with non-zero group delay; crossfading delayed
+    // `capture_out` against raw `cap_in` would introduce comb filtering.
+    let allow_bypass = rate <= 16_000
+        && end_frame.saturating_sub(emit_start_frame)
+            > SILENCE_HOLD_FRAMES + WAKE_PREROLL_FRAMES + BYPASS_MIN_SPAN_FRAMES;
     let mut peek_buf = if allow_bypass {
         vec![0.0f32; n]
     } else {
@@ -983,6 +988,60 @@ mod tests {
             assert!(
                 (got - want).abs() <= 1e-6 * want.max(1.0),
                 "frame {i}: got {got} != want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_bypass_stays_disabled_at_multiband_sample_rates() {
+        let rate = 48_000u32;
+        let frame = frame_len(rate);
+        // 14 s track with 6 s of silent far-end in the middle; at 48 kHz QMF
+        // multi-band processing must run continuously rather than crossfading
+        // raw `cap_in` against filterbank-delayed `capture_out`.
+        let len = 14 * rate as usize;
+        let mut system = vec![0.0f32; len];
+        system[..3 * rate as usize].copy_from_slice(&crate::synth::noise(
+            3 * rate as usize,
+            -20.0,
+            211,
+        ));
+        system[10 * rate as usize..].copy_from_slice(&crate::synth::noise(
+            4 * rate as usize,
+            -20.0,
+            212,
+        ));
+        let delay = 960usize; // 20 ms at 48 kHz
+        let mut mic = crate::synth::noise(len, -70.0, 213);
+        for i in delay..len {
+            mic[i] += 0.45 * system[i - delay];
+        }
+        let near = crate::synth::noise(3 * rate as usize, -18.0, 214);
+        for (m, &s) in mic[5 * rate as usize..8 * rate as usize]
+            .iter_mut()
+            .zip(&near)
+        {
+            *m += s;
+        }
+        let sys_e = frame_energies(&system, frame);
+        let sys_active = energy_vad(&sys_e, &VadConfig::default());
+        let alignment = Alignment {
+            offset_s: delay as f64 / f64::from(rate),
+            drift_ppm: 0.0,
+            windows: Vec::new(),
+        };
+        let reference = AlignedReference::new(&system, len, rate, &alignment, 0.01);
+        let out =
+            run_aec_aligned_with_plan(&mic, &reference, rate, 10, true, &sys_active, 1, 1).unwrap();
+        // Because multi-band QMF stays active instead of bypassing to raw `mic`,
+        // the middle near-end span passes through the APM filterbank (not bit-identical raw mic).
+        let mid = 6 * rate as usize..7 * rate as usize;
+        assert_ne!(out.cancelled[mid.clone()], mic[mid]);
+        let recomputed = frame_energies(&out.cancelled, frame);
+        for (i, (&got, &want)) in out.after_e.iter().zip(&recomputed).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6 * want.max(1.0),
+                "48kHz frame {i}: got {got} != want {want}"
             );
         }
     }

@@ -1345,6 +1345,74 @@ fn record_live_driver_refuses_hops_below_the_minimum() {
     assert!(Driver::new(&s).is_ok());
 }
 
+/// Steady-state recording with deferred close writes (`250 ms`) and blocks
+/// straddling 5-second chunk boundaries persists turnovers to `session.wal`
+/// without touching `session.json`. The live driver must observe every WAL
+/// append immediately rather than stalling on a `session.json`-only cache.
+#[test]
+fn record_live_driver_tracks_wal_only_chunk_turnovers_without_gaps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = journal(tmp.path());
+    j.defer_close_writes(std::time::Duration::from_millis(250));
+    let dir = j.dir().to_owned();
+    let person = Library::open(tmp.path().join("library"))
+        .unwrap()
+        .new_person_id();
+    let mut ev = evidence(std::slice::from_ref(&person), None);
+    let embedder = ToneEmbedder::new("tone", 16);
+    let models = SpeakerModels {
+        diarizer: &ToneDiarizer,
+        embedder: &embedder,
+    };
+    let mut driver = Driver::new(&start(&dir)).unwrap();
+    let mut events = Vec::new();
+
+    // Feed 32 seconds in 1.3-second blocks so every 5-second chunk boundary is
+    // straddled and the next open immediately flushes the prior close to
+    // `session.wal` without rewriting `session.json`.
+    let block_samples = sample(1.3) as usize;
+    let block_audio = tone(200.0, 1.3);
+    let mut t_ns = 0u64;
+    let mut base_manifest_bytes = None;
+    let mut windows_seen = 0usize;
+    for i in 0..25usize {
+        j.append(CaptureTrack::System, t_ns, &block_audio[..block_samples])
+            .unwrap();
+        t_ns += 1_300_000_000;
+        if i == 0 {
+            base_manifest_bytes =
+                Some(std::fs::read(dir.join(broscribe_capture::journal::MANIFEST_FILE)).unwrap());
+        }
+        let step = driver
+            .step(&models, &mut ev, &|_| {}, &mut |e| {
+                events.push(e);
+                Ok(())
+            })
+            .unwrap();
+        windows_seen += step.windows;
+    }
+
+    assert!(
+        dir.join(broscribe_capture::journal::WAL_FILE).is_file(),
+        "straddling chunk turnovers with deferred closes should write session.wal"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(broscribe_capture::journal::MANIFEST_FILE)).unwrap(),
+        base_manifest_bytes.unwrap(),
+        "session.json should remain unchanged across WAL-only turnovers"
+    );
+    assert!(
+        windows_seen >= 3,
+        "driver must analyse windows continuously across WAL-only turnovers, got {windows_seen}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, SpeakersEvent::Gap { .. })),
+        "WAL-only turnovers must not stall the driver into emitting a Gap: {events:?}"
+    );
+}
+
 /// Two adjacent decisions of the same person jointly support one final
 /// line. The user clears that line through the public correction: both
 /// decisions are overridden, the line never comes back from either on a

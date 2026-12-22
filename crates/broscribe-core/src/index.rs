@@ -100,16 +100,22 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) enum ManualActionDelta<'a> {
     Create {
         expected_before_count: usize,
+        before_digest: &'a str,
+        after_digest: &'a str,
         after: &'a ManualAction,
     },
     Update {
         expected_before_count: usize,
+        before_digest: &'a str,
+        after_digest: &'a str,
         before_revision: &'a str,
         text_changed: bool,
         after: &'a ManualAction,
     },
     Delete {
         expected_before_count: usize,
+        before_digest: &'a str,
+        after_digest: &'a str,
         before_revision: &'a str,
         id: &'a str,
     },
@@ -600,8 +606,9 @@ impl Index {
     }
 
     /// Applies a single-item manual-action delta incrementally when the index is
-    /// proven current (no prior pending repair or backfill, matching row count
-    /// and target revision), falling back to a full replacement otherwise.
+    /// proven current (no prior pending repair or backfill, matching row count,
+    /// collection digest and target revision), falling back to a full replacement
+    /// otherwise.
     pub(crate) fn apply_manual_action_delta(
         &mut self,
         can_apply_delta: bool,
@@ -615,22 +622,43 @@ impl Index {
         let current_count: i64 = t
             .query_row("SELECT count(*) FROM manual_actions", [], |r| r.get(0))
             .map_err(db)?;
-        let expected_before = match delta {
+        let stored_digest: Option<String> = t
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [schema::MANUAL_ACTIONS_DIGEST],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        let (expected_before, before_digest, after_digest) = match delta {
             ManualActionDelta::Create {
                 expected_before_count,
+                before_digest,
+                after_digest,
                 ..
             }
             | ManualActionDelta::Update {
                 expected_before_count,
+                before_digest,
+                after_digest,
                 ..
             }
             | ManualActionDelta::Delete {
                 expected_before_count,
+                before_digest,
+                after_digest,
                 ..
-            } => i64::try_from(expected_before_count).unwrap_or(-1),
+            } => (
+                i64::try_from(expected_before_count).unwrap_or(-1),
+                before_digest,
+                after_digest,
+            ),
         };
+        let digest_matches = stored_digest.as_deref() == Some(before_digest)
+            || (stored_digest.is_none() && expected_before == 0 && current_count == 0);
         let mut incremental_ok = !schema::has_mark(&t, schema::MANUAL_ACTIONS_BACKFILL)?
-            && current_count == expected_before;
+            && current_count == expected_before
+            && digest_matches;
         if incremental_ok {
             match delta {
                 ManualActionDelta::Create { after, .. } => {
@@ -736,7 +764,13 @@ impl Index {
                 }
             }
         }
-        if !incremental_ok {
+        if incremental_ok {
+            t.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![schema::MANUAL_ACTIONS_DIGEST, after_digest],
+            )
+            .map_err(db)?;
+        } else {
             t.execute_batch("DELETE FROM manual_actions; DELETE FROM manual_actions_fts;")
                 .map_err(db)?;
             write_manual_actions(&t, all_items)?;
@@ -1965,6 +1999,12 @@ fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()>
             .map_err(db)?;
         words.execute([&a.id, &a.text]).map_err(db)?;
     }
+    let digest = manual_actions::collection_digest(items);
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![schema::MANUAL_ACTIONS_DIGEST, digest],
+    )
+    .map_err(db)?;
     Ok(())
 }
 
@@ -3150,7 +3190,9 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     )
     .map_err(db)?;
     conn.execute(
-        "DELETE FROM meeting_fts_rowids WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM meeting_fts_rowids
+         WHERE kind IN ('meeting', 'enrichment')
+           AND meeting_id IN (SELECT value FROM json_each(?1))",
         [&ids_json],
     )
     .map_err(db)?;

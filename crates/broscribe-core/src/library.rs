@@ -1190,12 +1190,39 @@ impl Library {
                 ids.insert(pid.clone());
             }
         }
+        fn visit_placeholder_people(text: &str, ids: &mut BTreeSet<PersonId>) {
+            let mut rest = text;
+            while let Some(start) = rest.find("{{") {
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find("}}") {
+                    if let Ok(pid) = PersonId::parse(&after[..end]) {
+                        ids.insert(pid);
+                    }
+                    rest = &after[end + 2..];
+                } else {
+                    break;
+                }
+            }
+        }
         for enrichment in meeting
             .enrichment
             .iter()
             .chain(meeting.previous_enrichment.iter())
         {
             ids.extend(enrichment.line_people.values().cloned());
+            visit_placeholder_people(&enrichment.summary, &mut ids);
+            for decision in &enrichment.decisions {
+                visit_placeholder_people(&decision.text, &mut ids);
+                if let Some(by) = &decision.by_name {
+                    visit_placeholder_people(by, &mut ids);
+                }
+            }
+            for action in &enrichment.actions {
+                visit_placeholder_people(&action.text, &mut ids);
+                if let Some(owner) = &action.owner_name {
+                    visit_placeholder_people(owner, &mut ids);
+                }
+            }
         }
         for template in meeting
             .template_results
@@ -1203,6 +1230,7 @@ impl Library {
             .chain(meeting.previous_template_results.values())
         {
             ids.extend(template.line_people.values().cloned());
+            visit_placeholder_people(&template.markdown, &mut ids);
         }
         ids
     }
@@ -4351,6 +4379,28 @@ mod tests {
             lookup.display_name(&p_unused.id),
             None,
             "unreferenced people must not be loaded"
+        );
+
+        // Literal {{p-...}} placeholders inside enrichment/template prose (even
+        // when absent from line_people/speakers/participants) must also be loaded.
+        let p_inline_enr = Person::new(lib.new_person_id(), "Inline Enrich Example");
+        let p_inline_tpl = Person::new(lib.new_person_id(), "Inline Template Example");
+        lib.write(|tx| {
+            tx.save_people_batch_returning(&[(&p_inline_enr, ""), (&p_inline_tpl, "")])?;
+            Ok(())
+        })
+        .unwrap();
+        meeting.enrichment.as_mut().unwrap().summary =
+            format!("Follow up with {{{{{}}}}}", p_inline_enr.id);
+        meeting.template_results[0].markdown = format!("Owner: {{{{{}}}}}", p_inline_tpl.id);
+        let lookup2 = lib.people_lookup_for_meeting(&meeting).unwrap();
+        assert_eq!(
+            lookup2.display_name(&p_inline_enr.id),
+            Some("Inline Enrich Example")
+        );
+        assert_eq!(
+            lookup2.display_name(&p_inline_tpl.id),
+            Some("Inline Template Example")
         );
     }
 }

@@ -112,11 +112,11 @@ impl ShaLookupCache {
     }
 }
 
-/// Evidence-fingerprint-validated cache of loaded voiceprint samples across
-/// consecutive [`finish_meeting_with_cache`] calls in a batch.
+/// Evidence-fingerprint- and reader-source-validated cache of loaded voiceprint
+/// samples across consecutive [`finish_meeting_with_cache`] calls in a batch.
 pub(crate) struct CachedPeopleSamples {
     model: String,
-    cached: Option<(String, ops::PeopleSamples)>,
+    cached: Option<(String, ops::TrackedPeopleSamples)>,
 }
 
 impl CachedPeopleSamples {
@@ -129,15 +129,14 @@ impl CachedPeopleSamples {
 
     fn get_or_reload(&mut self, lib: &Library) -> Result<&ops::PeopleSamples> {
         let fp = evidence_fingerprint(lib)?;
-        let stale = self
-            .cached
-            .as_ref()
-            .is_none_or(|(expected, _)| expected != &fp);
+        let stale = self.cached.as_ref().is_none_or(|(expected, tracked)| {
+            expected != &fp || !tracked.reader_sources_current(lib)
+        });
         if stale {
-            let loaded = ops::load_person_samples(lib, &self.model)?;
+            let loaded = ops::load_person_samples_tracked(lib, &self.model)?;
             self.cached = Some((fp, loaded));
         }
-        Ok(&self.cached.as_ref().expect("populated above").1)
+        Ok(&self.cached.as_ref().expect("populated above").1.samples)
     }
 }
 
@@ -1477,5 +1476,100 @@ pub(crate) mod unreadable_lookup_tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.id, meeting.id);
+    }
+
+    #[test]
+    fn cached_people_samples_invalidates_when_reader_evidence_source_meeting_changes() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength,
+            UtterancePerson, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
+            encode_vector, sha256_hex,
+        };
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Caption Speaker");
+        let mut source_meeting = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let seg = Segment {
+            id: 1,
+            track: "system".into(),
+            start: 0.0,
+            end: 5.0,
+            text: "hello team".into(),
+            original_text: None,
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        };
+        source_meeting.segments.push(seg.clone());
+        let mut speaker = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        speaker.talk_s = 5.0;
+        speaker.assignment = Assignment::Auto;
+        speaker.auto_source = Some(AutoNameSource::Captions);
+        speaker.person_id = Some(person.id.clone());
+        source_meeting.speakers.push(speaker);
+        let vp = Voiceprint {
+            id: "vp-cap-1".into(),
+            model: "test-embed".into(),
+            dim: 4,
+            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+            strength: Strength::Weak,
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Captions,
+                meeting_id: Some(source_meeting.id.clone()),
+                sha256: None,
+                start: 0.0,
+                end: 5.0,
+                ranges: vec![[0.0, 5.0]],
+                speaker_id: Some(SpeakerId::new(1).unwrap()),
+                speaker_track: Some("system".into()),
+                speaker_namespace: source_meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            created_at: broscribe_core::schema::now(),
+        };
+        let mut vps = Voiceprints::empty(person.id.clone());
+        vps.embeddings.push(vp);
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_voiceprints(&vps)?;
+            tx.create_meeting_dir(&source_meeting)?;
+            tx.save_meeting(&source_meeting)
+        })
+        .unwrap();
+
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        assert_eq!(
+            cache.get_or_reload(lib).unwrap().all().len(),
+            1,
+            "initial reader-derived voiceprint should be allowed"
+        );
+
+        // Correct the line in source_meeting to a different person WITHOUT
+        // touching people/*/voiceprints.json (evidence_fingerprint stays identical).
+        let other = Person::new(lib.new_person_id(), "Other Speaker");
+        source_meeting.utterance_people.push(UtterancePerson {
+            track: seg.track,
+            start: seg.start,
+            end: seg.end,
+            text_sha256: sha256_hex(seg.text.as_bytes()),
+            person_id: other.id.clone(),
+            at: broscribe_core::schema::now(),
+            live_decision: None,
+        });
+        // Keep `voiceprints.json` untouched; only save source_meeting.
+        lib.write(|tx| tx.save_meeting(&source_meeting)).unwrap();
+
+        assert_eq!(
+            cache.get_or_reload(lib).unwrap().all().len(),
+            0,
+            "cached samples must invalidate when the source meeting invalidates reader evidence"
+        );
     }
 }

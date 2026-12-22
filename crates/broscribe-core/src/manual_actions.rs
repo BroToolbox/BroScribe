@@ -283,6 +283,27 @@ enum PublishDelta<'a> {
     },
 }
 
+pub(crate) fn collection_digest(items: &[ManualAction]) -> String {
+    let entries: Vec<(&str, String)> = items
+        .iter()
+        .map(|a| (a.id.as_str(), a.revision()))
+        .collect();
+    collection_digest_entries(entries)
+}
+
+fn collection_digest_entries(mut entries: Vec<(&str, String)>) -> String {
+    use sha2::{Digest as _, Sha256};
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut h = Sha256::new();
+    for (id, rev) in entries {
+        h.update((id.len() as u64).to_le_bytes());
+        h.update(id.as_bytes());
+        h.update((rev.len() as u64).to_le_bytes());
+        h.update(rev.as_bytes());
+    }
+    schema::hex(&h.finalize())
+}
+
 fn publish_delta(
     tx: &WriteTx<'_>,
     index: &mut Index,
@@ -293,10 +314,38 @@ fn publish_delta(
     // owner ID). A bad redirect must never turn an apparently failed create
     // into a duplicate on retry.
     let rows = resolve_items(tx.library(), items)?;
+    let after_entries: Vec<(&str, String)> =
+        rows.iter().map(|a| (a.id.as_str(), a.revision())).collect();
+    let before_digest = match kind {
+        PublishDelta::Create { .. } => {
+            collection_digest_entries(after_entries[..after_entries.len() - 1].to_vec())
+        }
+        PublishDelta::Update {
+            index: pos,
+            before_revision,
+            ..
+        } => {
+            let mut entries = after_entries.clone();
+            entries[pos].1 = before_revision.to_owned();
+            collection_digest_entries(entries)
+        }
+        PublishDelta::Delete {
+            before_revision,
+            id,
+            ..
+        } => {
+            let mut entries = after_entries.clone();
+            entries.push((id, before_revision.to_owned()));
+            collection_digest_entries(entries)
+        }
+    };
+    let after_digest = collection_digest_entries(after_entries);
     let fresh_mark = save_marking(tx, items)?;
     let delta = match kind {
         PublishDelta::Create { before_count } => crate::index::ManualActionDelta::Create {
             expected_before_count: before_count,
+            before_digest: &before_digest,
+            after_digest: &after_digest,
             after: rows.last().expect("inserted action"),
         },
         PublishDelta::Update {
@@ -306,6 +355,8 @@ fn publish_delta(
             text_changed,
         } => crate::index::ManualActionDelta::Update {
             expected_before_count: before_count,
+            before_digest: &before_digest,
+            after_digest: &after_digest,
             before_revision,
             text_changed,
             after: &rows[pos],
@@ -316,6 +367,8 @@ fn publish_delta(
             id,
         } => crate::index::ManualActionDelta::Delete {
             expected_before_count: before_count,
+            before_digest: &before_digest,
+            after_digest: &after_digest,
             before_revision,
             id,
         },
@@ -763,5 +816,79 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].action_id, a1.id);
+    }
+
+    #[test]
+    fn restored_actions_backup_with_same_count_repairs_drifted_sibling_row_and_fts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let a1 = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Audit storage budget".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let a2 = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Original zebra reminder".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        // Save a backup of actions.json with both actions (count = 2).
+        let actions_path = tmp.path().join(paths::ACTIONS_JSON);
+        let backup = std::fs::read(&actions_path).unwrap();
+
+        // Update sibling B so SQLite reflects the newer text ("Updated giraffe").
+        ops::with_index(&lib, |tx, index| {
+            edit(
+                tx,
+                index,
+                &a2.id,
+                Edit {
+                    text: Some("Updated giraffe reminder".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+
+        // Restore the backup on disk (same item count = 2, A unchanged, B reverted).
+        std::fs::write(&actions_path, backup).unwrap();
+
+        // Now update unchanged action A: collection digest mismatch must trigger
+        // full sync so sibling B and its FTS row are repaired instead of staying stale.
+        ops::with_index(&lib, |tx, index| {
+            set_status(tx, index, &a1.id, ActionStatus::Done, None)
+        })
+        .unwrap();
+
+        let ro = Index::open_for_actions(&lib).unwrap();
+        let zebra = ro
+            .list_actions(&ActionQuery {
+                text: Some("zebra".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(zebra.len(), 1);
+        assert_eq!(zebra[0].action_id, a2.id);
+        assert_eq!(zebra[0].text, "Original zebra reminder");
+        assert!(
+            ro.list_actions(&ActionQuery {
+                text: Some("giraffe".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+        );
     }
 }
