@@ -327,6 +327,111 @@ fn for_each_frame_slice(
     }
 }
 
+#[inline]
+fn dot_f64_8(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let (ac, ar) = a[..n].as_chunks::<8>();
+    let (bc, br) = b[..n].as_chunks::<8>();
+    let mut acc = [0.0f64; 8];
+    for (x, y) in ac.iter().zip(bc) {
+        for lane in 0..8 {
+            acc[lane] += f64::from(x[lane]) * f64::from(y[lane]);
+        }
+    }
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (&x, &y) in ar.iter().zip(br) {
+        sum += f64::from(x) * f64::from(y);
+    }
+    sum
+}
+
+/// Checks whether a single centered window carries echo at a causal lag in
+/// `[min_lag, max_lag]`: tries a fast direct dot-product neighborhood around
+/// the aligned `render_lead` lag first (exact lower bound on the full max),
+/// falling back to the full FFT amplitude correlation when needed.
+#[allow(clippy::too_many_arguments)]
+fn window_carries_echo(
+    mic: &[f32],
+    reference: &AlignedReference<'_>,
+    frames: &[bool],
+    frame: usize,
+    start: usize,
+    end: usize,
+    min_lag: isize,
+    max_lag: usize,
+    lead_lag: isize,
+    min_peak: f64,
+    correlator: &mut Correlator,
+    m: &mut Vec<f32>,
+    r: &mut Vec<f32>,
+) -> bool {
+    let ms = &mic[start..end];
+    let win_len = ms.len();
+    let mut count = 0usize;
+    let mut mic_sum = 0.0f64;
+    for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
+        if selected {
+            count += slice.len();
+            mic_sum += slice.iter().map(|&x| f64::from(x)).sum::<f64>();
+        }
+    });
+    if count == 0 {
+        return false;
+    }
+    r.resize(win_len, 0.0);
+    reference.fill_range(start, r);
+    let reference_sum: f64 = r.iter().map(|&y| f64::from(y)).sum();
+    let mic_mean = (mic_sum / count as f64) as f32;
+    let reference_mean = (reference_sum / win_len as f64) as f32;
+    m.clear();
+    m.reserve(win_len.saturating_sub(m.capacity()));
+    let mut m_energy = 0.0f64;
+    for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
+        if selected {
+            for &x in slice {
+                let centered = x - mic_mean;
+                m_energy += f64::from(centered) * f64::from(centered);
+                m.push(centered);
+            }
+        } else {
+            m.resize(m.len() + slice.len(), 0.0);
+        }
+    });
+    let mut r_energy = 0.0f64;
+    for y in r.iter_mut() {
+        *y -= reference_mean;
+        r_energy += f64::from(*y) * f64::from(*y);
+    }
+    let scale = (r_energy * m_energy).sqrt();
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    // Fast direct check around the aligned render lead (±4 samples): any single
+    // lag reaching `min_peak` guarantees the full lag max does too, skipping
+    // the 524k-point FFT on echo-bearing tracks.
+    let max_lag_i = (max_lag as isize).min(win_len as isize - 1);
+    let eff_min = min_lag.max(-max_lag_i);
+    for delta in [0isize, -1, 1, -2, 2, -3, 3, -4, 4] {
+        let lag = lead_lag + delta;
+        if lag < eff_min || lag > max_lag_i {
+            continue;
+        }
+        let dot = if lag >= 0 {
+            let d = lag as usize;
+            dot_f64_8(&r[..win_len - d], &m[d..])
+        } else {
+            let d = lag.unsigned_abs();
+            dot_f64_8(&r[d..], &m[..win_len - d])
+        };
+        if dot.abs() / scale >= min_peak {
+            return true;
+        }
+    }
+    correlator
+        .amplitude_correlation(r, m, min_lag, max_lag)
+        .is_some_and(|peak| peak >= min_peak)
+}
+
 /// Whether selected captured mic frames carry the system's sound at a
 /// causal lag. Only the mic is masked: common mask edges and whitening
 /// must not turn unrelated narrow-band signals into echo evidence.
@@ -337,55 +442,120 @@ fn frames_carry_echo(
     rate: u32,
     cfg: &EchoConfig,
 ) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let fs = f64::from(rate);
     let frame = frame_len(rate);
     let len = mic.len().min(reference.len());
+    if len == 0 {
+        return false;
+    }
     let window = ((cfg.align.window_s * fs) as usize).clamp(1, len.max(1));
     let max_lag = (cfg.align.max_lag_s * fs) as usize;
     let min_lag = ((cfg.render_lead_ms / 1000.0 - 0.001) * fs).ceil() as isize;
+    let lead_lag = (cfg.render_lead_ms / 1000.0 * fs).round() as isize;
+    let min_peak = f64::from(cfg.align.min_peak);
+    let spans: Vec<(usize, usize)> = (0..len)
+        .step_by(window)
+        .map(|s| {
+            let end = (s + window).min(len);
+            // A tiny tail cannot vouch for the whole recording. Overlap the
+            // previous coverage so every evidence window has the same length.
+            (end.saturating_sub(window), end)
+        })
+        .collect();
+    // Check the first window inline: on real echo tracks it returns `true`
+    // immediately without spawning worker threads.
     let mut correlator = Correlator::new();
     let (mut m, mut r) = (Vec::with_capacity(window), Vec::with_capacity(window));
-    for start in (0..len).step_by(window) {
-        let end = (start + window).min(len);
-        // A tiny tail cannot vouch for the whole recording. Overlap the
-        // previous coverage so every evidence window has the same length.
-        let start = end.saturating_sub(window);
-        let ms = &mic[start..end];
-        let win_len = ms.len();
-        let mut count = 0usize;
-        let mut mic_sum = 0.0f64;
-        for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
-            if selected {
-                count += slice.len();
-                mic_sum += slice.iter().map(|&x| f64::from(x)).sum::<f64>();
-            }
-        });
-        if count == 0 {
-            continue;
-        }
-        r.resize(win_len, 0.0);
-        reference.fill_range(start, &mut r);
-        let reference_sum: f64 = r.iter().map(|&y| f64::from(y)).sum();
-        let mic_mean = (mic_sum / count as f64) as f32;
-        let reference_mean = (reference_sum / win_len as f64) as f32;
-        m.clear();
-        for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
-            if selected {
-                m.extend(slice.iter().map(|&x| x - mic_mean));
-            } else {
-                m.resize(m.len() + slice.len(), 0.0);
-            }
-        });
-        for y in &mut r {
-            *y -= reference_mean;
-        }
-        if let Some(peak) = correlator.amplitude_correlation(&r, &m, min_lag, max_lag)
-            && peak >= f64::from(cfg.align.min_peak)
-        {
-            return true;
-        }
+    if let Some(&(start, end)) = spans.first()
+        && window_carries_echo(
+            mic,
+            reference,
+            frames,
+            frame,
+            start,
+            end,
+            min_lag,
+            max_lag,
+            lead_lag,
+            min_peak,
+            &mut correlator,
+            &mut m,
+            &mut r,
+        )
+    {
+        return true;
     }
-    false
+    let rest = &spans[1..];
+    if rest.is_empty() {
+        return false;
+    }
+    let workers = if rest.len() >= 2 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 16)
+            .min(rest.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return rest.iter().any(|&(start, end)| {
+            window_carries_echo(
+                mic,
+                reference,
+                frames,
+                frame,
+                start,
+                end,
+                min_lag,
+                max_lag,
+                lead_lag,
+                min_peak,
+                &mut correlator,
+                &mut m,
+                &mut r,
+            )
+        });
+    }
+    let found = AtomicBool::new(false);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let found = &found;
+            let next_idx = &next_idx;
+            s.spawn(move || {
+                let mut local_corr = Correlator::new();
+                let mut local_m = Vec::with_capacity(window);
+                let mut local_r = Vec::with_capacity(window);
+                while !found.load(Ordering::Relaxed) {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(start, end)) = rest.get(idx) else {
+                        break;
+                    };
+                    if window_carries_echo(
+                        mic,
+                        reference,
+                        frames,
+                        frame,
+                        start,
+                        end,
+                        min_lag,
+                        max_lag,
+                        lead_lag,
+                        min_peak,
+                        &mut local_corr,
+                        &mut local_m,
+                        &mut local_r,
+                    ) {
+                        found.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    found.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

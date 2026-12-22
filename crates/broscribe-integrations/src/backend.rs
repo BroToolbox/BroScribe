@@ -479,7 +479,7 @@ impl Backend<'_> {
         stamp: GoogleCalendarStamp,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-        cached: &GoogleConditionalCache,
+        cached: &mut GoogleConditionalCache,
     ) -> Result<GoogleCalendarRead> {
         let base = self.google_only()?;
         let from = start.to_rfc3339();
@@ -523,11 +523,10 @@ impl Backend<'_> {
             match result {
                 Ok(GoogleEventPages::NotModified { etag }) => {
                     any_read = true;
-                    if let Some(events) = cached.events_by_calendar.get(calendar_id) {
-                        for event in events {
-                            read.events.push(event.clone());
-                            read.event_calendars.push(calendar_id.clone());
-                        }
+                    if let Some(events) = cached.events_by_calendar.remove(calendar_id) {
+                        read.event_calendars
+                            .extend(std::iter::repeat_n(calendar_id.clone(), events.len()));
+                        read.events.extend(events);
                     }
                     if let Some(etag) = etag {
                         read.etags.insert(calendar_id.clone(), etag);

@@ -517,10 +517,13 @@ fn attribute_helpers(users: &mut [MicUser]) {
     if users.is_empty() {
         return;
     }
-    let table = process_table();
     let owners: std::collections::HashSet<u32> = crate::ui::top_windows(None)
         .map(|windows| windows.into_iter().map(|(_, pid)| pid).collect())
         .unwrap_or_default();
+    if users.iter().all(|user| owners.contains(&user.pid)) {
+        return;
+    }
+    let table = process_table();
     let parent_valid = |child: u32, parent: u32| match (created_at(child), created_at(parent)) {
         (Some(child), Some(parent)) => parent <= child,
         _ => true,

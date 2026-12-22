@@ -1,6 +1,7 @@
 //! FFT convolution, GCC-PHAT cross-correlation and fractional interpolation.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -58,59 +59,114 @@ struct Plans {
     twiddles: Vec<Complex32>,
 }
 
+/// Bounded global cache of immutable FFT plans + half-angle twiddles so
+/// parallel workers and repeated `Correlator::new()` calls never re-plan or
+/// recompute trigonometric twiddle tables for standard window lengths.
+const MAX_CACHED_PLANS: usize = 16;
+
+static PLAN_CACHE: LazyLock<Mutex<HashMap<usize, Arc<Plans>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_plans(n: usize) -> Arc<Plans> {
+    {
+        let cache = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plans) = cache.get(&n) {
+            return Arc::clone(plans);
+        }
+    }
+    let half = n / 2;
+    let mut planner = FftPlanner::<f32>::new();
+    let forward = planner.plan_fft_forward(n);
+    let inverse_half = planner.plan_fft_inverse(half);
+    let quarter = half / 2;
+    let mut twiddles = Vec::with_capacity(quarter + 1);
+    let step = 2.0 * std::f64::consts::PI / n as f64;
+    for k in 0..=quarter {
+        let (s, c) = (step * k as f64).sin_cos();
+        twiddles.push(Complex32::new(c as f32, s as f32));
+    }
+    let plans = Arc::new(Plans {
+        len: n,
+        forward,
+        inverse_half,
+        twiddles,
+    });
+    let mut cache = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_PLANS {
+        cache.clear();
+    }
+    Arc::clone(cache.entry(n).or_insert(plans))
+}
+
+/// Smallest 5-smooth length `>= min_n.max(4)` divisible by 4 (so `n/2` is even
+/// for the real half-length IFFT). Used for unwhitened linear correlation where
+/// any `n >= min_n` produces the exact same linear lags.
+fn next_smooth_len(min_n: usize) -> usize {
+    let target = min_n.max(4);
+    let mut best = target.next_power_of_two();
+    let mut p5 = 4usize;
+    while p5 < best {
+        let mut p3 = p5;
+        while p3 < best {
+            let mut n = p3;
+            while n < target {
+                match n.checked_mul(2) {
+                    Some(next) => n = next,
+                    None => break,
+                }
+            }
+            if n >= target && n < best {
+                best = n;
+            }
+            match p3.checked_mul(3) {
+                Some(next) => p3 = next,
+                None => break,
+            }
+        }
+        match p5.checked_mul(5) {
+            Some(next) => p5 = next,
+            None => break,
+        }
+    }
+    best
+}
+
 /// [`gcc_phat`] state kept across searches: a run of equal-length windows
-/// plans its FFTs once and reuses its buffers. Results equal [`gcc_phat`]'s.
+/// reuses its cached plans and scratch buffers. Results equal [`gcc_phat`]'s.
 ///
 /// Exploits real-valued inputs: packs both `reference` and `signal` into one
 /// complex forward FFT of length `n` (`z = ref + i * sig`), then computes the
 /// real inverse FFT in-place in `cross[..n/2]` using a single complex IFFT of
 /// length `n / 2`.
 pub(crate) struct Correlator {
-    planner: FftPlanner<f32>,
-    plans: Option<Plans>,
+    plans: Option<Arc<Plans>>,
     cross: Vec<Complex32>,
     scratch: Vec<Complex32>,
-    mags: Vec<f64>,
 }
 
 impl Correlator {
     pub(crate) fn new() -> Self {
         Self {
-            planner: FftPlanner::new(),
             plans: None,
             cross: Vec::new(),
             scratch: Vec::new(),
-            mags: Vec::new(),
         }
     }
 
-    /// Ensures plans, twiddles and scratch buffer exist for power-of-two `n >= 4`.
+    /// Ensures plans, twiddles and scratch buffer exist for `n >= 4` (`n % 4 == 0`).
     fn ensure_plans(&mut self, n: usize) {
         if self.plans.as_ref().is_some_and(|p| p.len == n) {
             return;
         }
-        let half = n / 2;
-        let forward = self.planner.plan_fft_forward(n);
-        let inverse_half = self.planner.plan_fft_inverse(half);
-        let scratch = forward
+        let plans = cached_plans(n);
+        let scratch = plans
+            .forward
             .get_inplace_scratch_len()
-            .max(inverse_half.get_inplace_scratch_len());
-        self.scratch.resize(scratch, Complex32::new(0.0, 0.0));
-        // Only compute `0..=half/2`: by half-angle symmetry,
-        // `twiddles[half - k] == -twiddles[k].conj()`.
-        let quarter = half / 2;
-        let mut twiddles = Vec::with_capacity(quarter + 1);
-        let step = 2.0 * std::f64::consts::PI / n as f64;
-        for k in 0..=quarter {
-            let (s, c) = (step * k as f64).sin_cos();
-            twiddles.push(Complex32::new(c as f32, s as f32));
+            .max(plans.inverse_half.get_inplace_scratch_len());
+        if self.scratch.len() < scratch {
+            self.scratch.resize(scratch, Complex32::new(0.0, 0.0));
         }
-        self.plans = Some(Plans {
-            len: n,
-            forward,
-            inverse_half,
-            twiddles,
-        });
+        self.plans = Some(plans);
     }
 
     /// [`gcc_phat`] with this correlator's plans and buffers.
@@ -120,33 +176,22 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
     ) -> Option<Correlation> {
-        let n = self.cross_spectrum(reference, signal, max_lag, true)?;
+        let (n, mag_sum) = self.cross_spectrum(reference, signal, max_lag, true)?;
         let half = n / 2;
-        self.mags.clear();
-        self.mags.reserve(half + 1);
-        let mut mag_sum = 0.0f64;
-        for (k, c) in self.cross[..=half].iter().enumerate() {
-            // `f64` norm_sqr never overflows or subnormals for any finite `f32`
-            // (max^2 ≈ 1.15e77, min_subnormal^2 ≈ 2e-90), compiling to hardware
-            // `fsqrt` with full precision and no branchy fallback.
-            let (re, im) = (f64::from(c.re), f64::from(c.im));
-            let mag = (re * re + im * im).sqrt();
-            let weight = if k == 0 || k == half { 1.0 } else { 2.0 };
-            mag_sum += mag * weight;
-            self.mags.push(mag);
-        }
         let mean_mag = mag_sum / n as f64;
         if !mean_mag.is_finite() || mean_mag <= 0.0 {
             return None;
         }
         // Magnitude floor: bins with almost no energy carry noise only, so
         // they are not lifted to unit weight. Computing `1.0 / denom` in `f64`
-        // keeps even subnormal `f32` cross-spectra exact and finite.
+        // keeps even subnormal `f32` cross-spectra exact and finite without a
+        // separate `Vec<f64>` magnitude buffer.
         let floor = mean_mag * 1e-3;
-        for (c, &mag) in self.cross[..=half].iter_mut().zip(&self.mags) {
-            let inv = 1.0 / mag.max(floor);
-            c.re = (f64::from(c.re) * inv) as f32;
-            c.im = (f64::from(c.im) * inv) as f32;
+        for c in &mut self.cross[..=half] {
+            let (re, im) = (f64::from(c.re), f64::from(c.im));
+            let inv = 1.0 / (re * re + im * im).sqrt().max(floor);
+            c.re = (re * inv) as f32;
+            c.im = (im * inv) as f32;
         }
         self.inverse_real(n);
         let half_buf = &self.cross[..half];
@@ -198,7 +243,7 @@ impl Correlator {
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let n = self.cross_spectrum(reference, signal, max_lag, false)?;
+        let (n, _) = self.cross_spectrum(reference, signal, max_lag, false)?;
         let half = n / 2;
         self.inverse_real(n);
         let max_lag = max_lag.min(half - 1) as isize;
@@ -229,7 +274,7 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
         full_pad: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, f64)> {
         if reference.is_empty()
             || signal.is_empty()
             || !reference.iter().any(|&x| x != 0.0)
@@ -238,17 +283,17 @@ impl Correlator {
             return None;
         }
         let full_n = reference.len().saturating_add(signal.len());
-        let min_n = if full_pad {
-            full_n
+        let n = if full_pad {
+            full_n.next_power_of_two().max(4)
         } else {
-            reference
+            let min_n = reference
                 .len()
                 .max(signal.len())
                 .saturating_add(max_lag)
                 .saturating_add(1)
-                .min(full_n)
+                .min(full_n);
+            next_smooth_len(min_n)
         };
-        let n = min_n.next_power_of_two().max(4);
         self.ensure_plans(n);
         let zero = Complex32::new(0.0, 0.0);
         if self.cross.len() != n {
@@ -276,17 +321,29 @@ impl Correlator {
         forward.process_with_scratch(&mut self.cross, &mut self.scratch);
         let half = n / 2;
         let z0 = self.cross[0];
-        self.cross[0] = Complex32::new(z0.im * z0.re, 0.0);
+        let c0 = Complex32::new(z0.im * z0.re, 0.0);
+        self.cross[0] = c0;
         let zh = self.cross[half];
-        self.cross[half] = Complex32::new(zh.im * zh.re, 0.0);
+        let ch = Complex32::new(zh.im * zh.re, 0.0);
+        self.cross[half] = ch;
+        let mut mag_sum = if full_pad {
+            f64::from(c0.re).abs() + f64::from(ch.re).abs()
+        } else {
+            0.0
+        };
         for k in 1..half {
             let zk = self.cross[k];
             let znk = self.cross[n - k].conj();
             let r_k = (zk + znk) * 0.5;
             let s_k = Complex32::new(0.5 * (zk.im - znk.im), -0.5 * (zk.re - znk.re));
-            self.cross[k] = s_k * r_k.conj();
+            let c = s_k * r_k.conj();
+            self.cross[k] = c;
+            if full_pad {
+                let (re, im) = (f64::from(c.re), f64::from(c.im));
+                mag_sum += 2.0 * (re * re + im * im).sqrt();
+            }
         }
-        Some(n)
+        Some((n, mag_sum))
     }
 
     /// Computes the real inverse FFT of Hermitian `self.cross[0..=n/2]` in place
@@ -426,13 +483,83 @@ fn dot_lerp_32(
     a0 + alpha * (a1 - a0)
 }
 
+/// Vertical 8-output windowed-sinc interpolation over a contiguous interior
+/// window sharing a single phase index `q` (`x[start..start + SINC_TAPS + 7]`):
+/// eliminates horizontal SIMD reductions and broadcasts each tap weight across
+/// 8 contiguous output samples at once.
+#[inline(always)]
+fn dot_lerp_32_x8(
+    x: &[f32],
+    w0: &[f32; SINC_TAPS],
+    w1: &[f32; SINC_TAPS],
+    alphas: [f32; 8],
+    out: &mut [f32; 8],
+) {
+    let mut a0 = [0.0f32; 8];
+    let mut a1 = [0.0f32; 8];
+    for t in 0..SINC_TAPS {
+        let wt0 = w0[t];
+        let wt1 = w1[t];
+        let xs = &x[t..t + 8];
+        for lane in 0..8 {
+            let s = xs[lane];
+            a0[lane] += s * wt0;
+            a1[lane] += s * wt1;
+        }
+    }
+    for lane in 0..8 {
+        out[lane] = a0[lane] + alphas[lane] * (a1[lane] - a0[lane]);
+    }
+}
+
 /// Fills `out` with Hann-windowed sinc interpolated values of `x` at
-/// `base + i * step` (`i = 0..out.len()`), hoisting the table lookup once.
+/// `base + i * step` (`i = 0..out.len()`), hoisting the table lookup once and
+/// vectorizing across 8 outputs whenever consecutive near-unit-step interior
+/// samples share a phase bucket.
 pub(crate) fn interpolate_linear_range(x: &[f32], base: f64, step: f64, out: &mut [f32]) {
     let table = sinc_table();
     let len = x.len() as i64;
-    for (i, dst) in out.iter_mut().enumerate() {
-        *dst = interpolate_with_table(x, len, base + i as f64 * step, table);
+    let near_unit = step > 0.0 && (step - 1.0).abs() < 0.05;
+    let mut i = 0usize;
+    while i < out.len() {
+        if near_unit && i + 8 <= out.len() {
+            let pos0 = base + i as f64 * step;
+            let pos7 = base + (i + 7) as f64 * step;
+            let b0 = pos0.floor();
+            let b7 = pos7.floor();
+            let start0 = b0 as i64 - (SINC_HALF as i64 - 1);
+            if b7 as i64 == b0 as i64 + 7
+                && start0 >= 0
+                && (start0 as usize) + SINC_TAPS + 7 <= x.len()
+            {
+                let s0 = (pos0 - b0) * INTERP_PHASES as f64;
+                let s7 = (pos7 - b7) * INTERP_PHASES as f64;
+                let q0 = (s0 as usize).min(INTERP_PHASES - 1);
+                let q7 = (s7 as usize).min(INTERP_PHASES - 1);
+                if q0 == q7 {
+                    let qf = q0 as f64;
+                    let mut alphas = [0.0f32; 8];
+                    for (k, slot) in alphas.iter_mut().enumerate() {
+                        let pos = base + (i + k) as f64 * step;
+                        let frac = pos - (b0 + k as f64);
+                        *slot = (frac * INTERP_PHASES as f64 - qf) as f32;
+                    }
+                    let start = start0 as usize;
+                    let dst: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
+                    dot_lerp_32_x8(
+                        &x[start..start + SINC_TAPS + 7],
+                        &table[q0],
+                        &table[q0 + 1],
+                        alphas,
+                        dst,
+                    );
+                    i += 8;
+                    continue;
+                }
+            }
+        }
+        out[i] = interpolate_with_table(x, len, base + i as f64 * step, table);
+        i += 1;
     }
 }
 

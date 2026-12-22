@@ -307,7 +307,15 @@ impl LivePreview {
         let fingerprint = lib.as_ref().and_then(|l| evidence_fingerprint(l).ok());
         *lock(&self.library) = lib.clone();
         if let Some(fingerprint) = fingerprint {
-            let names = |id: &str| self.name(lib.as_ref(), &fingerprint, id);
+            let seen = std::cell::RefCell::new(HashMap::<String, Option<String>>::new());
+            let names = |id: &str| {
+                if let Some(cached) = seen.borrow().get(id) {
+                    return cached.clone();
+                }
+                let resolved = self.name(lib.as_ref(), &fingerprint, id);
+                seen.borrow_mut().insert(id.to_owned(), resolved.clone());
+                resolved
+            };
             let changed = lock(&self.board).refresh_evidence(&fingerprint, &names);
             self.publish_turns(changed);
         }
@@ -376,7 +384,15 @@ impl LivePreview {
     /// An analysed window: revises the turns it covers (published).
     fn on_window(&self, window: &SpeakerWindow) {
         let lib = self.library();
-        let names = |id: &str| self.name(lib.as_ref(), &window.evidence, id);
+        let seen = std::cell::RefCell::new(HashMap::<String, Option<String>>::new());
+        let names = |id: &str| {
+            if let Some(cached) = seen.borrow().get(id) {
+                return cached.clone();
+            }
+            let resolved = self.name(lib.as_ref(), &window.evidence, id);
+            seen.borrow_mut().insert(id.to_owned(), resolved.clone());
+            resolved
+        };
         let changed = lock(&self.board).ingest_window(window, &names);
         self.publish_turns(changed);
     }

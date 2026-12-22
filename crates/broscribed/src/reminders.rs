@@ -189,15 +189,15 @@ fn due<'a>(
     let lead_delta = TimeDelta::minutes(i64::from(lead));
     let mut out: Vec<Due<'a>> = Vec::new();
     for event in events {
-        let Some(event_id) = event.recording_policy_id() else {
-            continue;
-        };
         if event.end <= event.start
             || now < event.start - lead_delta
             || now >= (event.start + CALENDAR_GRACE).min(event.end)
         {
             continue;
         }
+        let Some(event_id) = event.recording_policy_id() else {
+            continue;
+        };
         let key = format!("{event_id}|{}|{lead}", event.start.timestamp());
         if fired.contains_key(&key) || out.iter().any(|due| due.key == key) {
             continue;
@@ -226,19 +226,23 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
     // while another lock is taken.
     let due = {
         let mut reminders = lock(&s.reminders);
-        let before = reminders.marks.clone();
+        let before_len = reminders.marks.calendar.len();
         reminders
             .marks
             .calendar
             .retain(|_, start| now < *start + CALENDAR_KEEP);
+        let mut changed = reminders.marks.calendar.len() != before_len;
         let due: Vec<_> = due(&read.cache.events, lead, now, &reminders.marks.calendar);
         for due in &due {
-            reminders
+            let prev = reminders
                 .marks
                 .calendar
                 .insert(due.key.clone(), due.event.start);
+            if prev != Some(due.event.start) {
+                changed = true;
+            }
         }
-        if reminders.marks != before {
+        if changed {
             reminders.save();
         }
         due

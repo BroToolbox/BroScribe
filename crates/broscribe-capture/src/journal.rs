@@ -1318,7 +1318,7 @@ impl JournalWriter {
             if self.keep_audio {
                 self.open_audio[t].extend_from_slice(&rest[..n]);
             }
-            if need_checkpoint {
+            if need_checkpoint && !full {
                 self.write_open_checkpoint(track)?;
             }
             host += frames_to_ns(n as u64, rate);

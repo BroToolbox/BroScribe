@@ -712,32 +712,37 @@ impl Integrations {
             let stored = &mut r.accounts[index];
             let now = Utc::now();
             let mut cache = CalendarCache { events };
-            let previous = read_json_opt::<CalendarCache>(&cache_path).unwrap_or_else(|error| {
-                tracing::warn!(
-                    code = error.code(),
-                    "unreadable account calendar copy is replaced"
-                );
-                None
-            });
-            if let Some(previous) = previous {
-                // A transient failure keeps the route's last successful read.
-                cache
-                    .events
-                    .extend(previous.events.into_iter().filter(|event| {
-                        event.remote.as_ref().is_some_and(|stamp| {
-                            stamp.account == *account
-                                && stamp.generation == initial.view.generation
-                                && stamp.selection_generation == initial.view.selection_generation
-                                && stored.readable_targets.contains(&stamp.target)
-                                && targets.iter().any(|result| {
-                                    result.target == stamp.target
-                                        && matches!(
-                                            result.outcome,
-                                            CalendarTargetOutcome::Error { .. }
-                                        )
-                                })
-                        })
-                    }));
+            let errored_targets: std::collections::HashSet<&CalendarTarget> = targets
+                .iter()
+                .filter(|result| matches!(result.outcome, CalendarTargetOutcome::Error { .. }))
+                .map(|result| &result.target)
+                .collect();
+            if !errored_targets.is_empty() {
+                let previous =
+                    read_json_opt::<CalendarCache>(&cache_path).unwrap_or_else(|error| {
+                        tracing::warn!(
+                            code = error.code(),
+                            "unreadable account calendar copy is replaced"
+                        );
+                        None
+                    });
+                if let Some(previous) = previous {
+                    // A transient failure keeps the route's last successful read.
+                    let readable_targets: std::collections::HashSet<&CalendarTarget> =
+                        stored.readable_targets.iter().collect();
+                    cache
+                        .events
+                        .extend(previous.events.into_iter().filter(|event| {
+                            event.remote.as_ref().is_some_and(|stamp| {
+                                stamp.account == *account
+                                    && stamp.generation == initial.view.generation
+                                    && stamp.selection_generation
+                                        == initial.view.selection_generation
+                                    && readable_targets.contains(&stamp.target)
+                                    && errored_targets.contains(&stamp.target)
+                            })
+                        }));
+                }
             }
             cache.prune(now);
             let selection_generation = stored.view.selection_generation;
@@ -1203,22 +1208,33 @@ fn route_reads(
     previous: &[CalendarRouteRead],
     now: DateTime<Utc>,
 ) -> Vec<CalendarRouteRead> {
+    use std::collections::HashMap;
+
+    let mut cached_counts: HashMap<&CalendarTarget, usize> = HashMap::new();
+    for event in &cache.events {
+        if let Some(stamp) = &event.remote {
+            *cached_counts.entry(&stamp.target).or_insert(0) += 1;
+        }
+    }
+    let mut prev_success: HashMap<&CalendarTarget, DateTime<Utc>> =
+        HashMap::with_capacity(previous.len());
+    for entry in previous {
+        if let Some(ts) = entry.last_success {
+            prev_success.entry(&entry.target).or_insert(ts);
+        }
+    }
+    let mut outcomes: HashMap<&CalendarTarget, &CalendarTargetOutcome> =
+        HashMap::with_capacity(targets.len());
+    for result in targets {
+        outcomes.entry(&result.target).or_insert(&result.outcome);
+    }
+
     selected
         .iter()
         .map(|target| {
-            let cached_events = cache
-                .events
-                .iter()
-                .filter(|e| e.remote.as_ref().is_some_and(|s| &s.target == target))
-                .count();
-            let last_success = previous
-                .iter()
-                .find(|p| &p.target == target)
-                .and_then(|p| p.last_success);
-            let outcome = targets
-                .iter()
-                .find(|r| &r.target == target)
-                .map(|r| &r.outcome);
+            let cached_events = cached_counts.get(target).copied().unwrap_or(0);
+            let last_success = prev_success.get(target).copied();
+            let outcome = outcomes.get(target).copied();
             let (last_success, copy) = match outcome {
                 Some(CalendarTargetOutcome::Available { .. }) => (Some(now), RouteCopy::Fresh),
                 Some(CalendarTargetOutcome::Error { .. }) if cached_events != 0 => {

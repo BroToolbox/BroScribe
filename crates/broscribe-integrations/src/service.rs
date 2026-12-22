@@ -1838,14 +1838,15 @@ impl Integrations {
         let settings = self.config.settings(id);
         let backend = self.backend(id, &settings)?;
         let read_selection = |grant: &Grant| {
-            let conditional = self.load_google_conditional_cache(id, grant, window_min, window_max);
+            let mut conditional =
+                self.load_google_conditional_cache(id, grant, window_min, window_max);
             backend.calendar(
                 &grant.tokens.access_token,
                 &grant.calendars,
                 grant.calendar_stamp(),
                 window_min,
                 window_max,
-                &conditional,
+                &mut conditional,
             )
         };
         let mut grant = self.access(id, RefreshMode::IfStale)?;

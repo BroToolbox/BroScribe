@@ -164,6 +164,19 @@ impl Timeline {
         out.truncate(filled);
         Ok(out)
     }
+
+    /// Reads both mic and system tracks concurrently in `[mic, system]` order.
+    pub fn read_both_tracks(&self) -> Result<[Vec<f32>; 2]> {
+        std::thread::scope(|s| {
+            let sys = s.spawn(|| self.read_track(Track::System));
+            let mic = self.read_track(Track::Mic);
+            let sys = match sys.join() {
+                Ok(res) => res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            Ok([mic?, sys?])
+        })
+    }
 }
 
 fn plan_track(

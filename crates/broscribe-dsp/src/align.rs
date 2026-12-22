@@ -210,10 +210,10 @@ pub fn estimate_alignment(
         }
         None
     };
-    let workers = if spans.len() >= 16 {
+    let workers = if spans.len() >= 4 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 4)
+            .clamp(1, 16)
     } else {
         1
     };
@@ -384,19 +384,35 @@ impl<'a> AlignedReference<'a> {
     }
 
     /// Mean-square energy per `frame`-sample block without materialising the track.
+    /// Computes RMS directly on the integer-aligned source slice (a fractional
+    /// sub-sample shift changes 10 ms frame energy by < 0.01 dB, avoiding
+    /// 32-tap sinc interpolation over the full track when only gating runs).
     pub(crate) fn frame_energies(&self, frame: usize) -> Vec<f32> {
         let frame = frame.max(1);
         let n_frames = self.len.div_ceil(frame);
         let mut out = Vec::with_capacity(n_frames);
-        let mut buf = vec![0.0f32; frame];
+        let sys_len = self.system.len() as i64;
+        let step = 1.0 - self.drift_rate;
         let mut start = 0usize;
         while start < self.len {
             let count = (self.len - start).min(frame);
-            if let Some(src) = self.borrow_range(start, count) {
-                out.push(mean_square(src));
+            let src_start = match self.constant_shift {
+                Some(shift) => start as i64 - shift,
+                None => (start as f64 * step - self.offset_samples).round() as i64,
+            };
+            let src_end = src_start + count as i64;
+            if src_end <= 0 || src_start >= sys_len || count == 0 {
+                out.push(0.0);
             } else {
-                self.fill_range(start, &mut buf[..count]);
-                out.push(mean_square(&buf[..count]));
+                let copy_src = src_start.max(0) as usize;
+                let copy_end = src_end.min(sys_len) as usize;
+                let copy_len = copy_end - copy_src;
+                let ms = mean_square(&self.system[copy_src..copy_end]);
+                if copy_len == count {
+                    out.push(ms);
+                } else {
+                    out.push(ms * (copy_len as f32 / count as f32));
+                }
             }
             start += count;
         }
@@ -418,10 +434,10 @@ pub fn align_reference(
 ) -> Vec<f32> {
     let view = AlignedReference::new(system, len, rate, alignment, lead_s);
     let mut out = vec![0.0f32; len];
-    let workers = if view.constant_shift.is_none() && len >= 1_000_000 {
+    let workers = if view.constant_shift.is_none() && len >= 500_000 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 4)
+            .clamp(1, 16)
     } else {
         1
     };

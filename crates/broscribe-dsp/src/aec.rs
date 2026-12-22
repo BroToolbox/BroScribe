@@ -4,7 +4,7 @@ use sonora::config::{EchoCanceller, EchoCanceller3Config};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::DspError;
-use crate::activity::{db, frame_energies, frame_len, mean_square};
+use crate::activity::{frame_energies, frame_len, mean_square};
 use crate::align::{AlignedReference, Alignment};
 
 /// Acceptance bar for full AEC (plan §12.9): echo return loss enhancement on
@@ -19,7 +19,7 @@ const PARALLEL_MIN_S: usize = 120;
 /// overhead bounded and chunk boundaries deterministic from track length alone.
 const MIN_CHUNK_FRAMES: usize = 6_000;
 /// Maximum number of deterministic AEC chunks per track.
-const MAX_CHUNKS: usize = 8;
+const MAX_CHUNKS: usize = 32;
 /// Minimum active far-end speech (10 ms frames) required in a worker's warm-up
 /// window so its adaptive filter converges before its owned slice starts.
 const WARMUP_MIN_ACTIVE_FRAMES: usize = 300;
@@ -311,7 +311,7 @@ fn dispatch_work_queue<T: Send>(
 /// directly into the 10 ms render buffer without materialising a full-track
 /// shifted reference copy, and computing 10 ms energies in the same pass.
 /// Long tracks (`>= 120 s`) partition deterministically by track length and
-/// far-end activity (at least 60 s per chunk, up to 8 chunks), with `>= 3 s`
+/// far-end activity (at least 60 s per chunk, up to 32 chunks), with `>= 3 s`
 /// active-speech warm-up and 10 ms linear seam crossfades, then dispatch those
 /// chunks across available worker threads so output is identical regardless of
 /// CPU core count.
@@ -531,17 +531,24 @@ pub(crate) fn measured_erle_from_energies(
                 && eb[i].max(crate::activity::SILENCE_ENERGY) >= min_mic_e
         })
         .collect();
-    let reductions: Vec<f32> = eb
+    let mut ratios: Vec<f64> = eb
         .iter()
         .zip(ea)
         .zip(&measured)
         .filter(|(_, m)| **m)
-        .map(|((b, a), _)| db(*b) - db(*a))
+        .map(|((&b, &a), _)| {
+            f64::from(b.max(crate::activity::SILENCE_ENERGY))
+                / f64::from(a.max(crate::activity::SILENCE_ENERGY))
+        })
         .collect();
-    ErleMeasurement {
-        erle_db: crate::activity::quantile(&reductions, 0.5),
-        measured,
-    }
+    let erle_db = if ratios.is_empty() {
+        None
+    } else {
+        let idx = ((ratios.len() - 1) as f32 * 0.5).round() as usize;
+        let (_, &mut median_ratio, _) = ratios.select_nth_unstable_by(idx, f64::total_cmp);
+        Some((10.0 * median_ratio.log10()) as f32)
+    };
+    ErleMeasurement { erle_db, measured }
 }
 
 #[cfg(test)]

@@ -1157,8 +1157,7 @@ fn publish_pass(
     } = *pass;
     let model = models.embedder.model_id().to_owned();
     let me = MeEvidence::load(env.lib, &model, &[])?;
-    let mic = analysis_timeline.read_track(CaptureTrack::Mic)?;
-    let system = analysis_timeline.read_track(CaptureTrack::System)?;
+    let [mic, system] = analysis_timeline.read_both_tracks()?;
     let setup = crate::setup_final::resolve_final_setup(
         &manifest.meta,
         &system,
