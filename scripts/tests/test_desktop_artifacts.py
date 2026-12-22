@@ -1164,7 +1164,7 @@ class DesktopArtifacts(unittest.TestCase):
             calls.append((cmd, kwargs.get("cwd")))
             if "--only-keep-debug" in cmd:
                 Path(cmd[-1]).write_bytes(b"debug")
-            elif "--strip-debug" in cmd:
+            elif "--strip-unneeded" in cmd:
                 Path(cmd[-1]).write_bytes(b"stripped")
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -1175,6 +1175,6 @@ class DesktopArtifacts(unittest.TestCase):
         for idx, name in enumerate(BINARIES):
             keep, strip, link = calls[idx * 3:(idx + 1) * 3]
             self.assertEqual(keep[0][1], "--only-keep-debug")
-            self.assertEqual(strip[0][1], "--strip-debug")
+            self.assertEqual(strip[0][1], "--strip-unneeded")
             self.assertEqual(link[0][1], f"--add-gnu-debuglink={name}.debug")
             self.assertEqual(link[1], syms)

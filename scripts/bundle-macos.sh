@@ -27,8 +27,8 @@
 # (whisper.cpp, SQLite, ring, …) get -ffile-prefix-map, so HOME, CARGO_HOME
 # (registry sources), the repository and the target folder must be plain
 # absolute paths (letters, digits and . _ / + @ , -). The executables are
-# stripped of debug symbols; the matching dSYMs are archived under
-# dist/symbols/. The app ships LICENSE, NOTICE, THIRD_PARTY_NOTICES.txt and
+# stripped of debug and local symbols (`strip -x`); the matching dSYMs are
+# archived under dist/symbols/. The app ships LICENSE, NOTICE, THIRD_PARTY_NOTICES.txt and
 # third-party-inventory.json for exactly the crates and native libraries linked
 # for this target.
 set -euo pipefail
@@ -247,7 +247,7 @@ for binary in broscribe-app broscribe-worker broscribe-transcribe broscribe bros
 done
 cp "$out/broscribed" "$helper/Contents/MacOS/broscribed"
 for executable in "$app/Contents/MacOS/"* "$helper/Contents/MacOS/broscribed"; do
-    strip -S "$executable"
+    strip -x "$executable"
 done
 cp "$repo/LICENSE" "$repo/NOTICE" "$resources/"
 cp "$work/notices/THIRD_PARTY_NOTICES.txt" "$work/notices/third-party-inventory.json" \

@@ -295,7 +295,7 @@ def prepare_linux_binaries(release_dir: Path, stripped_dir: Path, symbols_stage:
         debug_file = symbols_stage / f"{name}.debug"
         stripped = stripped_dir / name
         run(objcopy, "--only-keep-debug", str(source), str(debug_file))
-        run(objcopy, "--strip-debug", str(source), str(stripped))
+        run(objcopy, "--strip-unneeded", str(source), str(stripped))
         run(objcopy, f"--add-gnu-debuglink={debug_file.name}", str(stripped.resolve()), cwd=symbols_stage)
         stripped.chmod(0o755)
 
