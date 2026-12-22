@@ -532,6 +532,7 @@ impl BulkDismiss {
                 disclosed_holds: self.disclosed_holds.clone(),
             };
             let mut retry = BTreeMap::new();
+            let mut index: Option<Index> = None;
             let at = now();
             for (id, patches) in &self.patches {
                 if outcome.error.is_some() {
@@ -596,9 +597,13 @@ impl BulkDismiss {
                     }
                     continue;
                 }
-                let saved = tx
-                    .save_meeting(&after)
-                    .and_then(|()| Index::open(tx.root())?.upsert_meeting(tx, &after));
+                let saved = tx.save_meeting(&after).and_then(|()| {
+                    let idx = match &mut index {
+                        Some(idx) => idx,
+                        None => index.insert(Index::open(tx.root())?),
+                    };
+                    idx.upsert_meeting(tx, &after)
+                });
                 if publish_result(tx, id, &eligible, redo, saved, &mut outcome) {
                     opposite.patches.insert(id.clone(), eligible);
                 } else {

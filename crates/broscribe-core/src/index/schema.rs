@@ -10,7 +10,8 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 17;
+pub const INDEX_SCHEMA_VERSION: u32 = 18;
+pub(super) const INDEX_V18_VERSION: u32 = 18;
 pub(super) const IMPORT_KIND_VERSION: u32 = 16;
 pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
@@ -58,6 +59,10 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 ///   index of other audio, so derive the column from the canonical files.
 /// - 16 → 17 adds secondary indexes on meetings, speakers, enrichments and
 ///   manual_actions; no backfill or rebuild is needed.
+/// - 17 → 18 widens `meetings_started(started_unix DESC, id)`,
+///   `speakers_assignment_talk(assignment, talk_s DESC, person_id)` and
+///   replaces `windows_meeting` with `(meeting_id, person_id)`; no backfill
+///   or rebuild is needed.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -278,7 +283,7 @@ const DATA_TABLES: &[&str] = &[
 /// [`migrate`], and [`ensure_secondary_indexes`], and dropped/rebuilt around
 /// full-rebuild bulk inserts so every definition lives in one place.
 const MEETING_INDEXES: &[(&str, &str)] = &[
-    ("meetings_started", "meetings(started_unix)"),
+    ("meetings_started", "meetings(started_unix DESC, id)"),
     ("meetings_app", "meetings(app_fold)"),
     ("meetings_source", "meetings(source)"),
     (
@@ -288,7 +293,7 @@ const MEETING_INDEXES: &[(&str, &str)] = &[
     ("speakers_person", "speakers(person_id)"),
     (
         "speakers_assignment_talk",
-        "speakers(assignment, talk_s DESC)",
+        "speakers(assignment, talk_s DESC, person_id)",
     ),
     (
         "speakers_dismissed",
@@ -297,7 +302,7 @@ const MEETING_INDEXES: &[(&str, &str)] = &[
     ("participants_meeting", "participants(meeting_id)"),
     ("participants_person", "participants(person_id)"),
     ("tags_tag", "tags(tag_fold)"),
-    ("windows_meeting", "windows(meeting_id, start_s)"),
+    ("windows_meeting", "windows(meeting_id, person_id)"),
     ("windows_person", "windows(person_id)"),
     ("windows_text", "windows(text_sha256)"),
     ("utterances_meeting", "utterances(meeting_id, start_s)"),
@@ -625,6 +630,15 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
             "INSERT OR REPLACE INTO meta(key,value) SELECT ?1,'1'
              WHERE EXISTS(SELECT 1 FROM meetings WHERE source='import')",
             [IMPORT_KIND_BACKFILL],
+        )?;
+    }
+    if from < INDEX_V18_VERSION {
+        // `CREATE INDEX IF NOT EXISTS` keeps existing definitions, so drop
+        // widened/replaced secondary indexes explicitly before recreating them.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS meetings_started;
+             DROP INDEX IF EXISTS speakers_assignment_talk;
+             DROP INDEX IF EXISTS windows_meeting;",
         )?;
     }
     create_indexes(conn, MEETING_INDEXES)?;

@@ -4059,6 +4059,30 @@ pub fn matches_naming_revision(
 
 /// A pending refresh can carry a renewed confirmation through consecutive
 /// edits only while its original speaker, audio and forget checks still hold.
+/// Operation-scoped snapshot of claimable confirmation jobs runnable by `lib`,
+/// grouped by `meeting_id` so multi-meeting history captures scan `.queue` once
+/// instead of O(M * J).
+pub(crate) struct ConfirmationSnapshot {
+    by_meeting: HashMap<String, Vec<Job>>,
+}
+
+impl ConfirmationSnapshot {
+    pub(crate) fn load(lib: &Library) -> Result<Self> {
+        let mut by_meeting: HashMap<String, Vec<Job>> = HashMap::new();
+        if let Some(queue) = Queue::open_existing(lib.root())? {
+            for job in queue.list(CONFIRM_KIND)? {
+                if !job.claimable_state() || !lib.can_run_job(&job) {
+                    continue;
+                }
+                if let Some(mid) = job.input["meeting_id"].as_str() {
+                    by_meeting.entry(mid.to_owned()).or_default().push(job);
+                }
+            }
+        }
+        Ok(Self { by_meeting })
+    }
+}
+
 pub(crate) fn pending_reconfirmation(
     lib: &Library,
     meeting: &crate::schema::Meeting,
@@ -4066,6 +4090,18 @@ pub(crate) fn pending_reconfirmation(
     person: &crate::PersonId,
     forget: &str,
     model: &str,
+) -> Result<bool> {
+    pending_reconfirmation_in(lib, meeting, speaker, person, forget, model, None)
+}
+
+pub(crate) fn pending_reconfirmation_in(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    person: &crate::PersonId,
+    forget: &str,
+    model: &str,
+    snapshot: Option<&ConfirmationSnapshot>,
 ) -> Result<bool> {
     let matches = |input: &serde_json::Value| -> Result<bool> {
         if input["meeting_id"] != meeting.id.as_str() || input["model"] != model {
@@ -4147,19 +4183,20 @@ pub(crate) fn pending_reconfirmation(
         };
         fence.matches(meeting, speaker)
     };
-    visit_pending_confirmations(lib, meeting, |_, input| matches(input))
+    visit_pending_confirmations(lib, meeting, snapshot, |_, input| matches(input))
 }
 
 /// Keep the original key, publication and removal stamps for Undo. Changing
 /// the speaker's turns alone can invalidate a pending explicit name.
-pub(crate) fn displaced_manual_names(
+pub(crate) fn displaced_manual_names_in(
     lib: &Library,
     before: &crate::schema::Meeting,
     after: &crate::schema::Meeting,
     model: &str,
+    snapshot: Option<&ConfirmationSnapshot>,
 ) -> Result<Vec<ConfirmationRequest>> {
     let mut pending = Vec::new();
-    visit_pending_confirmations(lib, before, |key, input| {
+    visit_pending_confirmations(lib, before, snapshot, |key, input| {
         if input["meeting_id"] == before.id.as_str()
             && input["model"] == model
             && input["naming_revision"].is_string()
@@ -4225,6 +4262,7 @@ pub(crate) fn pending_line_request(
 fn visit_pending_confirmations(
     lib: &Library,
     meeting: &crate::schema::Meeting,
+    snapshot: Option<&ConfirmationSnapshot>,
     mut matches: impl FnMut(&str, &serde_json::Value) -> Result<bool>,
 ) -> Result<bool> {
     for request in &meeting.pending_confirmations {
@@ -4232,6 +4270,16 @@ fn visit_pending_confirmations(
         {
             return Ok(true);
         }
+    }
+    if let Some(snapshot) = snapshot {
+        if let Some(jobs) = snapshot.by_meeting.get(meeting.id.as_str()) {
+            for job in jobs {
+                if matches(&job.key, &job.input)? {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
     }
     if let Some(queue) = Queue::open_existing(lib.root())? {
         for job in queue.list(CONFIRM_KIND)? {
@@ -4255,17 +4303,20 @@ pub(crate) fn pending_line_confirmations(
     model: &str,
 ) -> Result<Vec<crate::schema::UtterancePerson>> {
     let mut pending = Vec::new();
-    visit_pending_lines(lib, meeting, model, |line, _, _| pending.push(line.clone()))?;
+    visit_pending_lines_in(lib, meeting, model, None, |line, _, _| {
+        pending.push(line.clone())
+    })?;
     Ok(pending)
 }
 
-pub(crate) fn visit_pending_lines(
+pub(crate) fn visit_pending_lines_in(
     lib: &Library,
     meeting: &crate::schema::Meeting,
     model: &str,
+    snapshot: Option<&ConfirmationSnapshot>,
     mut visit: impl FnMut(&crate::schema::UtterancePerson, &str, &serde_json::Value),
 ) -> Result<()> {
-    visit_pending_confirmations(lib, meeting, |key, input| {
+    visit_pending_confirmations(lib, meeting, snapshot, |key, input| {
         if input.get("lines").is_none() {
             return Ok(false);
         }

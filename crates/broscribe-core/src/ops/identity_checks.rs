@@ -1675,6 +1675,36 @@ pub(super) fn indexed_checks(
     run_indexed_checks(lib, index, config, None, pending, files, include_clips)
 }
 
+/// Fast indexed identity check: uses the SQLite index plus stamp-validated
+/// voiceprint cache when the index is ready, falling back to
+/// [`identity_checks`] otherwise.
+pub fn identity_checks_indexed(
+    lib: &Library,
+    person: Option<&PersonId>,
+    config: &Config,
+) -> Result<IdentityChecks> {
+    if let Some(person) = person {
+        let model = &config.profile.speaker_embedding;
+        let below = config.identity_checks.similarity_floor;
+        let _ = super::review_voice_files::read_person_name(lib, person)?;
+        let profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
+        if profile.data.samples.is_empty() {
+            return Ok(IdentityChecks::default());
+        }
+    }
+    let index = match Index::open_readonly(lib.root()) {
+        Ok(index) if index.review_evidence_ready()? => Some(index),
+        _ => None,
+    };
+    if let Some(index) = index {
+        let pending = Index::pending_review_meetings(lib.root())?;
+        let mut files = ReviewFiles::new(lib);
+        run_indexed_checks(lib, &index, config, person, &pending, &mut files, true)
+    } else {
+        identity_checks(lib, person, config)
+    }
+}
+
 /// Fast person-scoped check for People navigation: returns immediately when the
 /// person has no usable confirmed voice samples, and uses the SQLite index plus
 /// stamp-validated voiceprint cache when the index is ready, falling back to
@@ -1684,32 +1714,7 @@ pub fn identity_checks_for_person_indexed(
     person: &PersonId,
     config: &Config,
 ) -> Result<IdentityChecks> {
-    let model = &config.profile.speaker_embedding;
-    let below = config.identity_checks.similarity_floor;
-    let _ = super::review_voice_files::read_person_name(lib, person)?;
-    let profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
-    if profile.data.samples.is_empty() {
-        return Ok(IdentityChecks::default());
-    }
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => Some(index),
-        _ => None,
-    };
-    if let Some(index) = index {
-        let pending = Index::pending_review_meetings(lib.root())?;
-        let mut files = ReviewFiles::new(lib);
-        run_indexed_checks(
-            lib,
-            &index,
-            config,
-            Some(person),
-            &pending,
-            &mut files,
-            true,
-        )
-    } else {
-        identity_checks(lib, Some(person), config)
-    }
+    identity_checks_indexed(lib, Some(person), config)
 }
 
 fn finish_checks(checks: &mut IdentityChecks) {
@@ -1784,7 +1789,7 @@ pub fn identity_checks(
     let mut speaker_rejections = BTreeMap::new();
     let mut unreadable_meeting_ids = BTreeSet::new();
     for dir in lib.list_meeting_dirs()? {
-        let Ok(meeting) = lib.load_meeting_at(&dir) else {
+        let Ok(meeting) = lib.load_meeting_without_words_at(&dir) else {
             checks.unreadable_meetings += 1;
             continue;
         };

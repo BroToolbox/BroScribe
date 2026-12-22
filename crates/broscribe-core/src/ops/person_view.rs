@@ -94,28 +94,42 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
         })
         .collect();
 
-    let candidates = index.person_meeting_candidates(id)?;
-    let wanted: HashSet<&MeetingId> = candidates.iter().map(|c| &c.meeting_id).collect();
-    let hexes: HashSet<&str> = candidates
-        .iter()
-        .map(|c| c.meeting_id.short_hex())
-        .collect();
-    let mut meetings = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        let candidate = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.rsplit_once('-'))
-            .is_some_and(|(_, hex)| hexes.contains(hex));
-        if !candidate {
-            continue;
+    let candidates = index.person_meeting_candidates_with_dirs(id)?;
+    let mut loaded: Vec<crate::schema::Meeting> = Vec::with_capacity(candidates.len());
+    let mut missing: HashSet<&MeetingId> = HashSet::new();
+    for (candidate, rel_dir) in &candidates {
+        let dir = lib.root().join(rel_dir);
+        match lib.load_meeting_without_words_at(&dir) {
+            Ok(m) if m.id == candidate.meeting_id => loaded.push(m),
+            _ => {
+                missing.insert(&candidate.meeting_id);
+            }
         }
-        let Ok(m) = lib.load_meeting_at(&dir) else {
-            continue;
-        };
-        if !wanted.contains(&m.id) {
-            continue;
+    }
+    if !missing.is_empty() {
+        let hexes: HashSet<&str> = missing.iter().map(|mid| mid.short_hex()).collect();
+        for dir in lib.list_meeting_dirs()? {
+            let candidate = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.rsplit_once('-'))
+                .is_some_and(|(_, hex)| hexes.contains(hex));
+            if !candidate {
+                continue;
+            }
+            let Ok(m) = lib.load_meeting_without_words_at(&dir) else {
+                continue;
+            };
+            if missing.remove(&m.id) {
+                loaded.push(m);
+                if missing.is_empty() {
+                    break;
+                }
+            }
         }
+    }
+    let mut meetings = Vec::with_capacity(loaded.len());
+    for m in loaded {
         let speakers: Vec<SpeakerId> = effective_speakers(&m)
             .filter(|s| s.named_person() == Some(id))
             .map(|s| s.id)

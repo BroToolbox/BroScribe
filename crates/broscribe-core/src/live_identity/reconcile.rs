@@ -1,7 +1,7 @@
 //! Project recording-time decisions onto the current transcript, both
 //! during publication and when an edit changes line ownership.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{LiveAction, LiveAttribution, LiveOutcome, ROUNDING_S, refresh_review_notes};
 use crate::ops::{SegmentFingerprint, segment_fingerprint};
@@ -130,6 +130,47 @@ fn reconcile(
         }
         *ranges = merged;
     }
+    // Reverse segment-to-claim summary: each segment records whether no
+    // claiming record touched it, all claiming records agreed on one
+    // `Option<&PersonId>`, or at least two claiming records disagreed.
+    #[derive(Clone, Copy)]
+    enum SegClaim<'a> {
+        Empty,
+        Single(Option<&'a PersonId>),
+        Conflict,
+    }
+    let mut seg_claims: Vec<SegClaim<'_>> = vec![SegClaim::Empty; meeting.segments.len()];
+    for (idx, r) in records.iter().enumerate() {
+        if !claims(r) {
+            continue;
+        }
+        let person = r.person_id.as_ref();
+        for &i in &overlapping[idx] {
+            seg_claims[i] = match seg_claims[i] {
+                SegClaim::Empty => SegClaim::Single(person),
+                SegClaim::Single(existing) if existing == person => SegClaim::Single(existing),
+                SegClaim::Single(_) | SegClaim::Conflict => SegClaim::Conflict,
+            };
+        }
+    }
+    // Index manual (non-live) line attributions by fingerprint key.
+    let mut user_claims: HashMap<Key, SegClaim<'_>> = HashMap::new();
+    for u in &meeting.utterance_people {
+        if u.live_decision.is_some() {
+            continue;
+        }
+        let k = entry_key(u);
+        let p = Some(&u.person_id);
+        user_claims
+            .entry(k)
+            .and_modify(|claim| {
+                if !matches!(*claim, SegClaim::Single(existing) if existing == p) {
+                    *claim = SegClaim::Conflict;
+                }
+            })
+            .or_insert(SegClaim::Single(p));
+    }
+
     let mut outcomes = Vec::with_capacity(records.len());
     for (idx, r) in records.iter().enumerate() {
         if !active(r) {
@@ -151,14 +192,19 @@ fn reconcile(
             .collect();
         // Another decision, or a line the user set, names someone else here.
         let conflict = segs.iter().any(|&i| {
-            records.iter().enumerate().any(|(j, other)| {
-                j != idx
-                    && claims(other)
-                    && other.person_id.as_ref() != person
-                    && overlapping[j].contains(&i)
-            }) || meeting.utterance_people.iter().any(|u| {
-                u.live_decision.is_none() && entry_key(u) == keys[i] && Some(&u.person_id) != person
-            })
+            let record_conflict = match seg_claims[i] {
+                SegClaim::Empty => false,
+                SegClaim::Single(p) => p != person,
+                SegClaim::Conflict => true,
+            };
+            if record_conflict {
+                return true;
+            }
+            match user_claims.get(&keys[i]) {
+                None | Some(SegClaim::Empty) => false,
+                Some(SegClaim::Single(p)) => *p != person,
+                Some(SegClaim::Conflict) => true,
+            }
         });
         if conflict {
             outcomes.push((LiveOutcome::Conflicting, parts));
@@ -196,6 +242,11 @@ fn reconcile(
         Some(d) => entitled.contains(&(d, entry_key(u))),
         None => true,
     });
+    let mut existing_pairs: HashSet<(Key, PersonId)> = meeting
+        .utterance_people
+        .iter()
+        .map(|u| (entry_key(u), u.person_id.clone()))
+        .collect();
 
     for (idx, (outcome, supported)) in outcomes.into_iter().enumerate() {
         let r = &mut records[idx];
@@ -206,12 +257,8 @@ fn reconcile(
             && let Some(person) = r.person_id.clone()
         {
             for &i in &overlapping[idx] {
-                let fp = segment_fingerprint(&meeting.segments[i]);
-                let present = meeting
-                    .utterance_people
-                    .iter()
-                    .any(|u| entry_key(u) == keys[i] && u.person_id == person);
-                if !present {
+                if existing_pairs.insert((keys[i].clone(), person.clone())) {
+                    let fp = segment_fingerprint(&meeting.segments[i]);
                     meeting.utterance_people.push(UtterancePerson {
                         track: fp.track,
                         start: fp.start,

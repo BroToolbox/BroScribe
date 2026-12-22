@@ -678,10 +678,16 @@ impl Library {
     /// segment, word, and overlap entry while discarding allocations). Never
     /// save the returned [`Meeting`] back to disk.
     pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_without_segments(id).map(|(_, m)| m)
+    }
+
+    /// Like [`Self::load_meeting_without_segments`], also returning the
+    /// meeting's folder from the same single read.
+    pub fn find_meeting_without_segments(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.find_meeting_with(
             id,
             |d| self.load_meeting_candidate_without_segments(d),
-            |_, m| m,
+            |d, m| (d, m),
         )
     }
 
@@ -716,7 +722,7 @@ impl Library {
     /// Reads a canonical meeting when present, validating and discarding
     /// `segments` (including `words` and `speech_overlap`) to avoid allocating
     /// transcript text when only metadata or identity references are inspected.
-    fn load_meeting_candidate_without_segments(&self, dir: &Path) -> Result<Option<Meeting>> {
+    pub fn load_meeting_candidate_without_segments(&self, dir: &Path) -> Result<Option<Meeting>> {
         Self::load_meeting_candidate_with(dir, |d| self.load_meeting_without_segments_at(d))
     }
 
@@ -994,6 +1000,26 @@ impl Library {
         }
     }
 
+    /// Counts a person's stored voiceprints without allocating base64 vectors
+    /// or sample payloads, while checking JSON syntax and schema version.
+    pub fn voiceprint_count(&self, id: &PersonId) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct VoiceprintsCount {
+            schema_version: u32,
+            #[serde(default)]
+            embeddings: Vec<serde::de::IgnoredAny>,
+        }
+        let path = self.person_dir(id).join(paths::VOICEPRINTS_JSON);
+        match fsutil::read_json::<VoiceprintsCount>(&path) {
+            Ok(v) => {
+                schema::check_voiceprints_schema_version(v.schema_version)?;
+                Ok(v.embeddings.len())
+            }
+            Err(Error::NotFound(_)) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Case-insensitive e-mail match.
     pub fn find_person_by_email(&self, email: &str) -> Result<Option<Person>> {
         let email = fold(email);
@@ -1030,7 +1056,7 @@ impl Library {
     /// Prepares library-wide checks once for batch [`Self::preflight_meeting_record_update_with`]
     /// calls so planning across many meetings avoids reloading every `person.md`,
     /// reading the pending merge file, and canonicalizing the store root per meeting.
-    pub(crate) fn prepare_meeting_update_preflight(&self) -> MeetingUpdatePreflight {
+    pub fn prepare_meeting_update_preflight(&self) -> MeetingUpdatePreflight {
         let pending_source =
             crate::ops::pending_meeting_write_source(self).map_err(|e| StoredError::from_error(&e));
         let people_ok = self
@@ -1058,7 +1084,7 @@ impl Library {
     }
 
     /// [`Self::preflight_meeting_record_update`] reusing hoisted library-wide checks.
-    pub(crate) fn preflight_meeting_record_update_with(
+    pub fn preflight_meeting_record_update_with(
         &self,
         dir: &Path,
         meeting: &Meeting,
@@ -1254,8 +1280,12 @@ impl TolerantMeetingLookup<'_> {
     /// Loads `id` without deserializing `segments[*].words`, for read-only
     /// views (Today, People) that never inspect word-level timestamps.
     pub fn load_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_without_words(id).map(|(_, meeting)| meeting)
+    }
+
+    /// Like [`Self::load_without_words`], also returning the verified folder path.
+    pub fn find_without_words(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.or_skipped(self.lookup.find_without_words(id))
-            .map(|(_, meeting)| meeting)
     }
 
     /// Returns the verified folder path for `id`.
@@ -1485,26 +1515,54 @@ impl WriteTx<'_> {
     /// change (once per transaction). Returns `true` when this call newly
     /// added `item` to `.index/pending.json`.
     pub(crate) fn index_changed(&self, item: IndexItem) -> Result<bool> {
-        let mut st = self.state();
-        st.index_synced.remove(&item);
-        if !st.index_marked.contains(&item) {
-            let added = crate::index::mark_pending(self.root(), &item)?;
-            st.index_marked.insert(item);
-            return Ok(added);
+        Ok(!self.index_changed_batch(&[item])?.is_empty())
+    }
+
+    /// Batch variant of [`Self::index_changed`] that records all newly marked
+    /// items in `.index/pending.json` with a single atomic write.
+    pub(crate) fn index_changed_batch(&self, items: &[IndexItem]) -> Result<Vec<IndexItem>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(false)
+        let mut st = self.state();
+        let mut to_mark = Vec::new();
+        for item in items {
+            st.index_synced.remove(item);
+            if !st.index_marked.contains(item) && !to_mark.contains(item) {
+                to_mark.push(item.clone());
+            }
+        }
+        if to_mark.is_empty() {
+            return Ok(Vec::new());
+        }
+        let added = crate::index::mark_pending_batch(self.root(), &to_mark)?;
+        for item in to_mark {
+            st.index_marked.insert(item);
+        }
+        Ok(added)
     }
 
     /// Rolls back a pending-repair mark that this transaction newly added when
     /// the write failed before changing any canonical file.
     pub(crate) fn index_unmark(&self, item: &IndexItem) {
+        self.index_unmark_batch(std::slice::from_ref(item));
+    }
+
+    /// Batch variant of [`Self::index_unmark`] removing all listed items in a
+    /// single `.index/pending.json` update.
+    pub(crate) fn index_unmark_batch(&self, items: &[IndexItem]) {
+        if items.is_empty() {
+            return;
+        }
         {
             let mut st = self.state();
-            st.index_marked.remove(item);
-            st.index_synced.remove(item);
+            for item in items {
+                st.index_marked.remove(item);
+                st.index_synced.remove(item);
+            }
         }
-        let one = BTreeSet::from([item.clone()]);
-        if let Err(e) = crate::index::clear_pending(self.root(), &one) {
+        let batch: BTreeSet<IndexItem> = items.iter().cloned().collect();
+        if let Err(e) = crate::index::clear_pending(self.root(), &batch) {
             tracing::warn!(
                 code = e.code(),
                 "could not roll back the index's pending-repair list"
@@ -2129,7 +2187,7 @@ impl WriteTx<'_> {
 }
 
 /// Hoisted library-wide checks shared across a batch of meeting record preflights.
-pub(crate) struct MeetingUpdatePreflight {
+pub struct MeetingUpdatePreflight {
     pending_source: std::result::Result<Option<PersonId>, StoredError>,
     people_ok: std::result::Result<(), StoredError>,
     store: std::result::Result<Option<crate::cleanup::StoreRoot>, StoredError>,

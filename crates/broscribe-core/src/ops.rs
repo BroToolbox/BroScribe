@@ -62,9 +62,9 @@ pub(crate) use identity_review::GroupEvidence;
 pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
     RemoveSampleOutcome, RemoveSamplePreview, SampleOutlier, SampleOutlierDecision,
-    identity_checks, identity_checks_for_person_indexed, is_live_auto_sample,
-    is_live_auto_sample_in_meeting, keep_identification, keep_sample_outlier, remove_voice_sample,
-    remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
+    identity_checks, identity_checks_for_person_indexed, identity_checks_indexed,
+    is_live_auto_sample, is_live_auto_sample_in_meeting, keep_identification, keep_sample_outlier,
+    remove_voice_sample, remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
 };
 
 pub(crate) use attribution::generated_is_stale_with;
@@ -109,6 +109,7 @@ pub use person_merge::{
     MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,
     dismiss_person_duplicate, merge_people, pending_person_merge, person_duplicates,
     preview_person_merge, resolve_merged_person, resolve_merged_person_id,
+    review_person_duplicates,
 };
 pub(crate) use person_merge::{
     check_meeting_write, check_meeting_write_against, check_profile_write, merge_redirect_path,
@@ -121,10 +122,11 @@ pub use recording::{
     RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver, StopKeepingEffect, clip_of,
     clip_of_sample, clip_of_sample_in_meeting, confirmations_hold_recording,
     enqueue_playback_cache, is_readable_playback_cache_name, legacy_playback_cache_sha,
-    listed_jobs, locate_clip, open_ready_playback_cache, playback_cache_candidate,
-    playback_cache_job_id, playback_cache_key, playback_cache_path, ready_playback_cache,
-    recording_available_for_keep, recording_in_use, recording_job_in_use, recording_retention,
-    reference_clip, sample_reads_meeting, set_recording_keep, set_recording_keep_checked,
+    listed_jobs, locate_clip, locate_meeting_clip_at, open_ready_playback_cache,
+    playback_cache_candidate, playback_cache_job_id, playback_cache_key, playback_cache_path,
+    ready_playback_cache, recording_available_for_keep, recording_in_use, recording_job_in_use,
+    recording_retention, reference_clip, sample_reads_meeting, set_recording_keep,
+    set_recording_keep_checked,
 };
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, MeetingSampleClips, SampleClip,
@@ -3451,6 +3453,28 @@ pub fn configured_review_queue(lib: &Library, config: &Config) -> Result<ReviewQ
     configured_review_queue_using(lib, config, &mut ReviewFiles::new(lib))
 }
 
+/// Entry-only review queue for callers that never inspect identity groups
+/// (e.g. `speakers review`). Grouping affects entry classification exclusively
+/// through short-voice promotion, so when no entry is initially `too_short`,
+/// skip complete-link vector clustering entirely.
+pub fn configured_review_entries(lib: &Library, config: &Config) -> Result<Vec<ReviewEntry>> {
+    let mut files = ReviewFiles::new(lib);
+    let min = config.review_min_speech_s();
+    let entries = read_review_entries(lib, min, &mut files)?;
+    if !entries.iter().any(|entry| entry.too_short) {
+        return Ok(entries);
+    }
+    let model = &config.profile.speaker_embedding;
+    let groups = identity_review::identity_groups_using(
+        lib,
+        &entries,
+        model,
+        config.thresholds(model).as_ref(),
+        &mut files,
+    );
+    Ok(finish_review_queue(entries, groups, min).entries)
+}
+
 pub fn configured_review_queue_using(
     lib: &Library,
     config: &Config,
@@ -3524,13 +3548,14 @@ fn read_review_entries(
     let mut evidence_by_meeting: HashMap<MeetingId, UserSpeakerEvidence> = HashMap::new();
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
-        let placement = review_placement(
+        let placement = review_placement_with_evidence(
             meeting
                 .as_ref()
                 .ok()
                 .map(|(dir, m)| (dir.as_path(), m.as_ref())),
             item.speaker_id,
             min_speech_s,
+            &mut evidence_by_meeting,
         );
         if placement == ReviewPlacement::Hidden {
             continue;
@@ -3637,6 +3662,32 @@ fn review_placement(
     })
 }
 
+fn review_placement_with_evidence(
+    meeting: Option<(&Path, &Meeting)>,
+    id: SpeakerId,
+    min_speech_s: f64,
+    evidence_by_meeting: &mut HashMap<MeetingId, UserSpeakerEvidence>,
+) -> ReviewPlacement {
+    let Some((dir, meeting)) = meeting else {
+        return ReviewPlacement::Primary;
+    };
+    let user_evidence = (!meeting.utterance_people.is_empty()).then(|| {
+        evidence_by_meeting
+            .entry(meeting.id.clone())
+            .or_insert_with(|| UserSpeakerEvidence::of(meeting)) as &UserSpeakerEvidence
+    });
+    let has_segment = first_speaker_segment(meeting, id).is_some();
+    let evidence = match user_evidence {
+        Some(user_evidence) => {
+            ReviewEvidence::of_with_evidence(meeting, id, has_segment, user_evidence)
+        }
+        None => ReviewEvidence::of_with_segment(meeting, id, has_segment),
+    };
+    evidence.placement(effective_talk_s(meeting, id), min_speech_s, || {
+        ReviewAudio::of(meeting).map_or(Some(false), |audio| audio.presence(dir))
+    })
+}
+
 /// Meeting-side inputs to the same placement rule used by the full queue
 /// and the index-only count. The threshold and audio presence are live.
 #[derive(Serialize, Deserialize)]
@@ -3655,6 +3706,24 @@ impl ReviewEvidence {
     }
 
     pub(crate) fn of_with_segment(meeting: &Meeting, id: SpeakerId, has_segment: bool) -> Self {
+        Self::build(meeting, id, has_segment, None)
+    }
+
+    pub(crate) fn of_with_evidence(
+        meeting: &Meeting,
+        id: SpeakerId,
+        has_segment: bool,
+        user_evidence: &UserSpeakerEvidence,
+    ) -> Self {
+        Self::build(meeting, id, has_segment, Some(user_evidence))
+    }
+
+    fn build(
+        meeting: &Meeting,
+        id: SpeakerId,
+        has_segment: bool,
+        user_evidence: Option<&UserSpeakerEvidence>,
+    ) -> Self {
         Self {
             dismissed: is_grouped_member(meeting, id) || review_dismissed(meeting, id),
             has_segment,
@@ -3666,7 +3735,7 @@ impl ReviewEvidence {
                         && visible_identity_conflict(meeting, speaker).is_none()
                 })
                 && !has_segment,
-            short_eligible: review_short_eligible(meeting, id),
+            short_eligible: review_short_eligible_with_evidence(meeting, id, user_evidence),
         }
     }
 
@@ -3703,7 +3772,11 @@ impl ReviewEvidence {
 
 /// Only completed, unnamed canonical voices with no suggestion or conflict
 /// qualify. The shown speaker's effective talk time is evaluated separately.
-fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
+fn review_short_eligible_with_evidence(
+    meeting: &Meeting,
+    id: SpeakerId,
+    user_evidence: Option<&UserSpeakerEvidence>,
+) -> bool {
     let unnamed = |speaker: &Speaker| {
         speaker.assignment == Assignment::None
             && speaker.person_id.is_none()
@@ -3721,9 +3794,12 @@ fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
                 .all(|member| meeting.speaker(*member).is_some_and(unnamed))
         })
         && (meeting.utterance_people.is_empty()
-            || UserSpeakerEvidence::of(meeting)
-                .conflict(meeting, id, None)
-                .is_none())
+            || match user_evidence {
+                Some(ev) => ev.conflict(meeting, id, None).is_none(),
+                None => UserSpeakerEvidence::of(meeting)
+                    .conflict(meeting, id, None)
+                    .is_none(),
+            })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3971,18 +4047,9 @@ pub fn review_work_using(
         ),
         Err(error) => (None, Err(error)),
     };
-    let (live, namings) = if let Some(index) = index {
-        let mut snapshot = crate::live_identity::LiveReviewSnapshot::default();
-        let mut candidates = pending;
-        candidates.extend(index.live_review_or_naming_ids()?);
-        for id in candidates {
-            if let Ok((_, meeting)) = files.find(&id) {
-                snapshot.add(meeting);
-            }
-        }
-        snapshot.finish()
-    } else {
-        crate::live_identity::live_reviews_and_namings(lib)?
+    let (live, namings) = match &index {
+        Some(index) => live_reviews_and_namings_from_index(index, &pending, files)?,
+        None => crate::live_identity::live_reviews_and_namings(lib)?,
     };
     Ok(ReviewWork {
         queue,
@@ -3992,6 +4059,47 @@ pub fn review_work_using(
         live,
         latest_live_naming: namings.into_iter().next(),
     })
+}
+
+fn live_reviews_and_namings_from_index(
+    index: &Index,
+    pending: &BTreeSet<MeetingId>,
+    files: &mut ReviewFiles<'_>,
+) -> Result<(
+    Vec<crate::live_identity::LiveReviewMeeting>,
+    Vec<crate::live_identity::RecordedSpeakerNaming>,
+)> {
+    let mut snapshot = crate::live_identity::LiveReviewSnapshot::default();
+    let mut candidates = pending.clone();
+    candidates.extend(index.live_review_or_naming_ids()?);
+    for id in candidates {
+        if let Ok((_, meeting)) = files.find(&id) {
+            snapshot.add(meeting);
+        }
+    }
+    Ok(snapshot.finish())
+}
+
+/// Fast indexed live-review & live-naming reader shared by CLI, MCP, and app:
+/// uses the SQLite index (`has_live_review`/`has_live_naming`) plus pending
+/// repair IDs when ready, falling back to the full canonical scan otherwise.
+pub fn live_reviews_and_namings_indexed(
+    lib: &Library,
+) -> Result<(
+    Vec<crate::live_identity::LiveReviewMeeting>,
+    Vec<crate::live_identity::RecordedSpeakerNaming>,
+)> {
+    let index = match Index::open_readonly(lib.root()) {
+        Ok(index) if index.review_evidence_ready()? => Some(index),
+        _ => None,
+    };
+    if let Some(index) = index {
+        let pending = Index::pending_review_meetings(lib.root())?;
+        let mut files = ReviewFiles::new(lib);
+        live_reviews_and_namings_from_index(&index, &pending, &mut files)
+    } else {
+        crate::live_identity::live_reviews_and_namings(lib)
+    }
 }
 
 pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {

@@ -2218,6 +2218,19 @@ pub fn plan_recording_removal(
     meeting: &Meeting,
     location: (&Library, &Path),
 ) -> (Removal, Taken) {
+    plan_recording_removal_with_preflight(probe, stores, meeting, location, None)
+}
+
+/// Like [`plan_recording_removal`], optionally reusing a hoisted
+/// [`crate::library::MeetingUpdatePreflight`] across many meetings (avoids
+/// reloading `people/*` and canonicalizing the store root per due meeting).
+pub fn plan_recording_removal_with_preflight(
+    probe: &dyn ProcessProbe,
+    stores: &Stores,
+    meeting: &Meeting,
+    location: (&Library, &Path),
+    preflight: Option<&crate::library::MeetingUpdatePreflight>,
+) -> (Removal, Taken) {
     let (lib, dir) = location;
     let mut removal = Removal::new(
         Target::Recording(meeting.id.clone()),
@@ -2292,7 +2305,12 @@ pub fn plan_recording_removal(
         .is_some_and(|rec| rec.state != crate::schema::RecordingState::Deleted)
         && !legacy_only
     {
-        lib.preflight_meeting_record_update(dir, meeting, &mut removal);
+        match preflight {
+            Some(preflight) => {
+                lib.preflight_meeting_record_update_with(dir, meeting, &mut removal, preflight);
+            }
+            None => lib.preflight_meeting_record_update(dir, meeting, &mut removal),
+        }
     }
     // Keep the audio recoverable until the meeting and its index are saved.
     removal.order_by(|_| 1);

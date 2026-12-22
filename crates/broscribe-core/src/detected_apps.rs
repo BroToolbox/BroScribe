@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 
@@ -20,15 +21,27 @@ struct App {
     name: String,
 }
 
+fn builtin_names() -> &'static BTreeMap<String, String> {
+    static BUILTIN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    BUILTIN.get_or_init(|| {
+        let builtin: Registry = toml::from_str(BUILTIN_RULES).expect("built-in detector names");
+        builtin
+            .apps
+            .into_iter()
+            .map(|app| (app.id.to_ascii_lowercase(), app.name))
+            .collect()
+    })
+}
+
 pub fn names(data_dir: &Path) -> BTreeMap<String, String> {
-    let builtin: Registry = toml::from_str(BUILTIN_RULES).expect("built-in detector names");
-    let overrides = std::fs::read_to_string(data_dir.join("detect.toml"))
+    let mut map = builtin_names().clone();
+    if let Some(overrides) = std::fs::read_to_string(data_dir.join("detect.toml"))
         .ok()
-        .and_then(|text| toml::from_str::<Registry>(&text).ok());
-    builtin
-        .apps
-        .into_iter()
-        .chain(overrides.into_iter().flat_map(|registry| registry.apps))
-        .map(|app| (app.id.to_ascii_lowercase(), app.name))
-        .collect()
+        .and_then(|text| toml::from_str::<Registry>(&text).ok())
+    {
+        for app in overrides.apps {
+            map.insert(app.id.to_ascii_lowercase(), app.name);
+        }
+    }
+    map
 }

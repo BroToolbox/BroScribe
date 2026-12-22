@@ -206,6 +206,32 @@ pub fn realign_words(
     out
 }
 
+/// Resolves `segment_ids` to segment indices preserving first-match semantics,
+/// indexing by ID when resolving more than two IDs to avoid O(K * U) scans.
+fn resolve_segment_indices(meeting: &Meeting, segment_ids: &[u32]) -> Result<Vec<usize>> {
+    let stale = || Error::InvalidInput("the transcript changed; reload".into());
+    if segment_ids.len() <= 2 {
+        return segment_ids
+            .iter()
+            .map(|id| {
+                meeting
+                    .segments
+                    .iter()
+                    .position(|s| s.id == *id)
+                    .ok_or_else(stale)
+            })
+            .collect();
+    }
+    let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
+    for (idx, seg) in meeting.segments.iter().enumerate() {
+        index_by_id.entry(seg.id).or_insert(idx);
+    }
+    segment_ids
+        .iter()
+        .map(|id| index_by_id.get(id).copied().ok_or_else(stale))
+        .collect()
+}
+
 /// Plans minimal per-segment edits for editing a merged `TranscriptLine`
 /// (`segment_ids`) to `new_text`. Unchanged leading and trailing segments are
 /// left untouched so their fingerprints, timings and attributions stay intact.
@@ -218,16 +244,8 @@ pub fn plan_line_text_edits(
     if segment_ids.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
-    let segs: Vec<&Segment> = segment_ids
-        .iter()
-        .map(|id| {
-            meeting
-                .segments
-                .iter()
-                .find(|s| s.id == *id)
-                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let seg_indices = resolve_segment_indices(meeting, segment_ids)?;
+    let segs: Vec<&Segment> = seg_indices.iter().map(|&i| &meeting.segments[i]).collect();
 
     if segs.len() == 1 {
         let seg = segs[0];
@@ -944,11 +962,28 @@ pub struct LineWordSlot {
 /// Expands a `TranscriptLine`'s segments into its ordered word slots with
 /// exact or interpolated timestamps.
 pub fn line_word_slots(meeting: &Meeting, segment_ids: &[u32]) -> Vec<LineWordSlot> {
+    let indices: Vec<usize> = if segment_ids.len() <= 2 {
+        segment_ids
+            .iter()
+            .filter_map(|id| meeting.segments.iter().position(|s| s.id == *id))
+            .collect()
+    } else {
+        let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
+        for (idx, seg) in meeting.segments.iter().enumerate() {
+            index_by_id.entry(seg.id).or_insert(idx);
+        }
+        segment_ids
+            .iter()
+            .filter_map(|id| index_by_id.get(id).copied())
+            .collect()
+    };
+    line_word_slots_at(meeting, &indices)
+}
+
+fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineWordSlot> {
     let mut slots = Vec::new();
-    for id in segment_ids {
-        let Some(seg) = meeting.segments.iter().find(|s| s.id == *id) else {
-            continue;
-        };
+    for &idx in seg_indices {
+        let seg = &meeting.segments[idx];
         let tokens: Vec<&str> = seg.text.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
@@ -994,16 +1029,7 @@ pub fn plan_line_split(
     if segment_ids.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
-    let seg_indices: Vec<usize> = segment_ids
-        .iter()
-        .map(|id| {
-            meeting
-                .segments
-                .iter()
-                .position(|s| s.id == *id)
-                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let seg_indices = resolve_segment_indices(meeting, segment_ids)?;
     if seg_indices.len() > 1 {
         let line_runs = chronological_line_runs(meeting, false);
         let contiguous = line_runs.iter().any(|run| {
@@ -1017,7 +1043,7 @@ pub fn plan_line_split(
             ));
         }
     }
-    let slots = line_word_slots(meeting, segment_ids);
+    let slots = line_word_slots_at(meeting, &seg_indices);
     if slots.len() < 2 {
         return Err(Error::InvalidInput(
             "Need at least two words to split a transcript line.".into(),
@@ -1770,16 +1796,7 @@ pub fn plan_line_merge(
     if first_line_segment_ids.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
-    let wanted = first_line_segment_ids
-        .iter()
-        .map(|id| {
-            meeting
-                .segments
-                .iter()
-                .position(|s| s.id == *id)
-                .ok_or_else(stale)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let wanted = resolve_segment_indices(meeting, first_line_segment_ids)?;
     let runs = chronological_line_runs(meeting, false);
     let at = runs
         .iter()
@@ -1830,10 +1847,13 @@ fn attached_empty_segments(
             .total_cmp(&meeting.segments[b].start)
             .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
     });
-    let position = |i: usize| order.iter().position(|&o| o == i);
+    let mut inv_pos = vec![0usize; order.len()];
+    for (pos, &seg_idx) in order.iter().enumerate() {
+        inv_pos[seg_idx] = pos;
+    }
     let (Some(lo), Some(hi)) = (
-        run.iter().filter_map(|&i| position(i)).min(),
-        run.iter().filter_map(|&i| position(i)).max(),
+        run.iter().filter_map(|&i| inv_pos.get(i).copied()).min(),
+        run.iter().filter_map(|&i| inv_pos.get(i).copied()).max(),
     ) else {
         return Vec::new();
     };

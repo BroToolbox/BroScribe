@@ -374,7 +374,18 @@ pub fn folded_name(name: &str) -> String {
 
 /// Fold case and accents in free text without changing punctuation or spacing.
 pub fn fold_search_text(text: &str) -> String {
-    text.chars().flat_map(fold_character).collect()
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.extend(fold_character(ch));
+        }
+    }
+    out
 }
 
 fn fold_character(ch: char) -> impl Iterator<Item = char> {
@@ -389,12 +400,31 @@ pub fn folded_match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize
     if query.is_empty() {
         return Vec::new();
     }
-    let mut folded = String::new();
-    let mut offsets: Vec<(usize, usize)> = Vec::new();
+    if text.is_ascii() {
+        if !query.is_ascii() {
+            return Vec::new();
+        }
+        let folded = text.to_ascii_lowercase();
+        let mut ranges = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(offset) = folded[cursor..].find(query) {
+            let match_start = cursor + offset;
+            let match_end = match_start + query.len();
+            ranges.push(match_start..match_end);
+            cursor = match_end;
+        }
+        return ranges;
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(text.len());
     for (start, ch) in text.char_indices() {
         let end = start + ch.len_utf8();
         let previous_len = folded.len();
-        folded.extend(fold_character(ch));
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+        } else {
+            folded.extend(fold_character(ch));
+        }
         let added = folded.len() - previous_len;
         if added == 0 {
             for (_, previous_end) in offsets.iter_mut().rev() {

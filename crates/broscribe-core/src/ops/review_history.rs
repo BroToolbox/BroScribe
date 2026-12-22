@@ -1848,6 +1848,7 @@ impl ReviewCapture {
         let mut affected = BTreeSet::new();
         let mut sidecars = BTreeMap::new();
         let mut pending_names = Vec::new();
+        let mut confirmations: Option<queue::ConfirmationSnapshot> = None;
         let lookup = lib.meeting_lookup()?;
         for (id, before) in &self.meetings {
             let after = lookup.load(id)?;
@@ -1882,8 +1883,17 @@ impl ReviewCapture {
                         sp.assignment == Assignment::Confirmed && sp.live_promotion.is_none()
                     })
                 {
-                    pending_names
-                        .extend(queue::displaced_manual_names(lib, before, &after, model)?);
+                    let snap = match &confirmations {
+                        Some(snap) => snap,
+                        None => confirmations.insert(queue::ConfirmationSnapshot::load(lib)?),
+                    };
+                    pending_names.extend(queue::displaced_manual_names_in(
+                        lib,
+                        before,
+                        &after,
+                        model,
+                        Some(snap),
+                    )?);
                 }
                 if change.split_or_merge(self.line_merge) {
                     if change.lines.is_none() {
@@ -2045,8 +2055,19 @@ impl ReviewCapture {
                     let speaker = delta.before.id;
                     let person = &promotion.person_id;
                     let forget = live_identity::forget_fence(lib, person.as_str())?;
-                    if queue::pending_reconfirmation(lib, before, speaker, person, &forget, model)?
-                    {
+                    let snap = match &confirmations {
+                        Some(snap) => snap,
+                        None => confirmations.insert(queue::ConfirmationSnapshot::load(lib)?),
+                    };
+                    if queue::pending_reconfirmation_in(
+                        lib,
+                        before,
+                        speaker,
+                        person,
+                        &forget,
+                        model,
+                        Some(snap),
+                    )? {
                         change
                             .pending_promotions
                             .insert(speaker, queue::naming_revision(before, speaker)?);
@@ -2054,23 +2075,33 @@ impl ReviewCapture {
                 }
                 let Some(lines) = &change.lines else { continue };
                 if lines.before.iter().any(|line| !lines.after.contains(line)) {
-                    queue::visit_pending_lines(lib, before, model, |line, key, input| {
-                        if lines.after.contains(line) {
-                            return;
-                        }
-                        // Undo must resume the original explicit request even
-                        // when a merge or split displaced the line. An automatic
-                        // refresh cannot renew the removed sample.
-                        if let Some(request) =
-                            queue::pending_line_request(lib, before, key, input, line)
-                        {
-                            if !pending_names.contains(&request) {
-                                pending_names.push(request);
+                    let snap = match &confirmations {
+                        Some(snap) => snap,
+                        None => confirmations.insert(queue::ConfirmationSnapshot::load(lib)?),
+                    };
+                    queue::visit_pending_lines_in(
+                        lib,
+                        before,
+                        model,
+                        Some(snap),
+                        |line, key, input| {
+                            if lines.after.contains(line) {
+                                return;
                             }
-                        } else {
-                            change.pending_before.push(line.clone());
-                        }
-                    })?;
+                            // Undo must resume the original explicit request even
+                            // when a merge or split displaced the line. An automatic
+                            // refresh cannot renew the removed sample.
+                            if let Some(request) =
+                                queue::pending_line_request(lib, before, key, input, line)
+                            {
+                                if !pending_names.contains(&request) {
+                                    pending_names.push(request);
+                                }
+                            } else {
+                                change.pending_before.push(line.clone());
+                            }
+                        },
+                    )?;
                 }
                 if !change.pending_before.is_empty() || !self.explicit_line_consent.is_empty() {
                     change.line_recording =
@@ -2148,7 +2179,7 @@ fn preserve_accepted_profiles(
         return Ok(());
     }
     for dir in lib.list_meeting_dirs()? {
-        let original = lib.load_meeting_at(&dir)?;
+        let original = lib.load_meeting_without_segments_at(&dir)?;
         let meeting = meetings.get(&original.id).unwrap_or(&original);
         for speaker in &meeting.speakers {
             if speaker.assignment == Assignment::Confirmed
@@ -2954,7 +2985,7 @@ impl ReviewEdit {
             && redo
         {
             for dir in lib.list_meeting_dirs()? {
-                let original = lib.load_meeting_at(&dir)?;
+                let original = lib.load_meeting_without_segments_at(&dir)?;
                 let meeting = meetings.get(&original.id).unwrap_or(&original);
                 if meeting_references_person(meeting, &merge.source)
                     || meeting

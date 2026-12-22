@@ -233,7 +233,7 @@ pub fn person_duplicates(
     )
 }
 
-pub(super) fn review_person_duplicates(
+pub fn review_person_duplicates(
     lib: &Library,
     model: &str,
     thresholds: Option<&Thresholds>,
@@ -684,6 +684,16 @@ pub fn merge_people(
         // unreadable meeting may hold a reference to the source profile.
         let mut meetings = Vec::new();
         for dir in lib.list_meeting_dirs()? {
+            let probe = lib.load_meeting_without_segments_at(&dir)?;
+            let touches_source = super::meeting_references_person(&probe, &source.id)
+                || probe
+                    .live_attributions
+                    .iter()
+                    .any(|r| r.person_id.as_ref() == Some(&source.id))
+                || pending.affected.contains(&probe.id);
+            if !touches_source {
+                continue;
+            }
             let mut meeting = lib.load_meeting_at(&dir)?;
             let changed =
                 remap_meeting(&mut meeting, &source.id, &keep, &source_fence, &keep_fence);

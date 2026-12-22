@@ -799,6 +799,20 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
         .iter()
         .map(|s| sha256_hex(s.text.as_bytes()))
         .collect();
+    // Exact position index preserves first-match semantics of `iter().position()`.
+    let mut exact_pos: HashMap<(&str, u64, u64), usize> =
+        HashMap::with_capacity(meeting.segments.len());
+    let mut by_text: HashMap<(&str, &str), Vec<usize>> =
+        HashMap::with_capacity(meeting.segments.len());
+    for (i, s) in meeting.segments.iter().enumerate() {
+        exact_pos
+            .entry((s.track.as_str(), s.start.to_bits(), s.end.to_bits()))
+            .or_insert(i);
+        by_text
+            .entry((s.track.as_str(), hashes[i].as_str()))
+            .or_default()
+            .push(i);
+    }
     let mut taken = vec![false; meeting.segments.len()];
     let mut notes = Vec::new();
     let mut kept = Vec::with_capacity(meeting.utterance_people.len());
@@ -806,11 +820,9 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
     // Exact matches first, so a moved entry never takes an unchanged one's line.
     let mut pending = Vec::new();
     for e in entries {
-        let exact = meeting.segments.iter().position(|s| {
-            s.track == e.track
-                && s.start.to_bits() == e.start.to_bits()
-                && s.end.to_bits() == e.end.to_bits()
-        });
+        let exact = exact_pos
+            .get(&(e.track.as_str(), e.start.to_bits(), e.end.to_bits()))
+            .copied();
         match exact.filter(|&i| !taken[i] && hashes[i] == e.text_sha256) {
             Some(i) => {
                 taken[i] = true;
@@ -820,12 +832,13 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
         }
     }
     for mut e in pending {
-        let best = meeting
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| !taken[*i] && s.track == e.track && hashes[*i] == e.text_sha256)
-            .filter_map(|(i, s)| {
+        let best = by_text
+            .get(&(e.track.as_str(), e.text_sha256.as_str()))
+            .into_iter()
+            .flat_map(|indices| indices.iter().copied())
+            .filter(|&i| !taken[i])
+            .filter_map(|i| {
+                let s = &meeting.segments[i];
                 let overlap = s.end.min(e.end) - s.start.max(e.start);
                 let enough = overlap > 0.0
                     && (overlap >= REAPPLY_MIN_SHARE * (e.end - e.start)

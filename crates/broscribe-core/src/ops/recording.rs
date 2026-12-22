@@ -565,23 +565,24 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
             })
         }
         ClipSource::Meeting { meeting_id, sha256 } => {
-            let meeting = match lib.load_meeting(meeting_id) {
-                Ok(m) => m,
+            let (dir, meeting) = match lib.find_meeting_without_segments(meeting_id) {
+                Ok(found) => found,
                 Err(Error::NotFound(_)) => {
                     return Ok(ClipFiles::Unavailable("The meeting was deleted.".into()));
                 }
                 Err(e) => return Err(e),
             };
-            locate_meeting_clip(lib, cache_dir, &meeting, sha256.as_deref())
+            locate_meeting_clip_at(lib, cache_dir, &dir, &meeting, sha256.as_deref())
         }
     }
 }
 
-/// [`locate_clip`] for a meeting already loaded: its recording's files,
-/// when `sha256` (if given) is still its recording.
-fn locate_meeting_clip(
+/// [`locate_clip`] for a meeting whose folder and record are already loaded:
+/// locates its recording without re-scanning the library or deserializing segments.
+pub fn locate_meeting_clip_at(
     lib: &Library,
     cache_dir: &Path,
+    meeting_dir: &Path,
     meeting: &Meeting,
     sha256: Option<&str>,
 ) -> Result<ClipFiles> {
@@ -606,14 +607,10 @@ fn locate_meeting_clip(
             ));
         }
     }
-    let addressed = match rec.sources.first() {
-        Some(source) => Some(source.path.clone()),
-        None => lib.meeting_audio_path(meeting)?,
-    };
-    let Some(audio) = addressed else {
-        return Ok(ClipFiles::Unavailable(
-            "This meeting has no recording.".into(),
-        ));
+    let audio = match rec.sources.first() {
+        Some(source) => source.path.clone(),
+        None if rec.path.is_absolute() => rec.path.clone(),
+        None => meeting_dir.join(&rec.path),
     };
     if (rec.sources.is_empty() && !audio.is_file())
         || rec.sources.iter().any(|source| !source.path.is_file())
@@ -792,13 +789,13 @@ impl<'a> ReferenceClipResolver<'a> {
         let cache_dir = self.cache_dir;
         let lookup = &self.lookup;
         let cached = self.meetings.entry(id.clone()).or_insert_with(|| {
-            let meeting = match lookup.get_or_init(|| lib.meeting_lookup_tolerant().ok()) {
-                Some(lookup) => lookup.load_without_words(id).ok()?,
-                None => lib.load_meeting_without_words(id).ok()?,
+            let (dir, meeting) = match lookup.get_or_init(|| lib.meeting_lookup_tolerant().ok()) {
+                Some(lookup) => lookup.find_without_words(id).ok()?,
+                None => lib.find_meeting_without_words(id).ok()?,
             };
             let sha256 = meeting.recording.as_ref()?.sha256.clone();
             if !matches!(
-                locate_meeting_clip(lib, cache_dir, &meeting, Some(&sha256)),
+                locate_meeting_clip_at(lib, cache_dir, &dir, &meeting, Some(&sha256)),
                 Ok(ClipFiles::Found { .. })
             ) {
                 return None;

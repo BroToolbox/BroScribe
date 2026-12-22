@@ -371,7 +371,7 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
     refresh_fts_inner(conn, id, true)
 }
 
-fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
+pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
         conn.prepare_cached("DELETE FROM enrichment_fts WHERE meeting_id = ?1")
             .map_err(db)?
@@ -699,12 +699,21 @@ impl Sql {
         };
         let n = self.bind(q.fts);
         let k = self.bind(kind.to_owned());
-        self.push(&format!(
-            " AND EXISTS (SELECT 1 FROM enrichment_fts f WHERE f.enrichment_fts MATCH ?{n}
-                  AND f.meeting_id = x.meeting_id AND f.kind = ?{k} AND f.item_id = x.{id_column}"
-        ));
-        self.microphone_filters(q.microphones, "x.text", labels);
-        self.push(")");
+        if q.microphones.is_empty() {
+            self.push(&format!(
+                " AND (x.meeting_id, x.{id_column}) IN (
+                      SELECT f.meeting_id, f.item_id
+                      FROM enrichment_fts f
+                      WHERE f.enrichment_fts MATCH ?{n} AND f.kind = ?{k})"
+            ));
+        } else {
+            self.push(&format!(
+                " AND EXISTS (SELECT 1 FROM enrichment_fts f WHERE f.enrichment_fts MATCH ?{n}
+                      AND f.meeting_id = x.meeting_id AND f.kind = ?{k} AND f.item_id = x.{id_column}"
+            ));
+            self.microphone_filters(q.microphones, "x.text", labels);
+            self.push(")");
+        }
         true
     }
 

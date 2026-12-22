@@ -1303,19 +1303,37 @@ impl Index {
 
     /// Replaces the person's rows and refreshes the meetings that mention them.
     pub fn upsert_person(&mut self, tx: &WriteTx<'_>, person: &Person) -> Result<()> {
+        self.upsert_people(tx, std::slice::from_ref(person))
+    }
+
+    /// Replaces every person's rows and refreshes affected meetings in a single
+    /// write transaction (avoids N separate SQLite commits during bulk imports).
+    pub fn upsert_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+        if people.is_empty() {
+            return Ok(());
+        }
         // The hue is the one the person's file keeps (it never changes), so
         // an incremental update indexes what a rebuild would.
-        let mut person = person.clone();
-        if let Ok(stored) = tx.library().load_person(&person.id) {
-            person.hue = Some(stored.hue());
-        }
-        let person = &person;
+        let normalized: Vec<Person> = people
+            .iter()
+            .map(|person| {
+                let mut person = person.clone();
+                if let Ok(stored) = tx.library().load_person(&person.id) {
+                    person.hue = Some(stored.hue());
+                }
+                person
+            })
+            .collect();
         let t = self.write_tx()?;
-        write_person(&t, person)?;
-        refresh_person_meetings(&t, person.id.as_str())?;
+        for person in &normalized {
+            write_person(&t, person)?;
+            refresh_person_meetings(&t, person.id.as_str())?;
+        }
         schema::bump_revision(&t)?;
         t.commit().map_err(db)?;
-        tx.index_synced(&IndexItem::Person(person.id.clone()));
+        for person in &normalized {
+            tx.index_synced(&IndexItem::Person(person.id.clone()));
+        }
         Ok(())
     }
 
@@ -1938,17 +1956,25 @@ fn write_pending(lib_root: &Path, pending: &PendingRepair) -> Result<()> {
     fsutil::write_json_atomic(&path, pending)
 }
 
-/// Lists `item` in `.index/pending.json` before its files change (no write
-/// when it is listed already). Returns `true` when this call newly added it.
-/// Under the library lock.
-pub(crate) fn mark_pending(lib_root: &Path, item: &IndexItem) -> Result<bool> {
-    let mut pending = read_pending(lib_root)?;
-    if pending.contains(item) {
-        return Ok(false);
+/// Lists every missing item from `items` in `.index/pending.json` in a single
+/// read-union-write pass. Returns the items newly added so callers can roll
+/// back only what this call added. Under the library lock.
+pub(crate) fn mark_pending_batch(lib_root: &Path, items: &[IndexItem]) -> Result<Vec<IndexItem>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
     }
-    pending.insert(item);
-    write_pending(lib_root, &pending)?;
-    Ok(true)
+    let mut pending = read_pending(lib_root)?;
+    let mut added = Vec::new();
+    for item in items {
+        if !pending.contains(item) {
+            pending.insert(item);
+            added.push(item.clone());
+        }
+    }
+    if !added.is_empty() {
+        write_pending(lib_root, &pending)?;
+    }
+    Ok(added)
 }
 
 /// Takes `items`, whose rows now match their files, off
@@ -2211,11 +2237,16 @@ fn prepare_meeting_data(
     let attr_rev = (with_attr_rev && (!m.template_results.is_empty() || m.enrichment.is_some()))
         .then(|| crate::ops::attribution_revision(m));
     let has_seg = shown_speakers_with_segments(m);
-    let user_evidence = crate::ops::UserSpeakerEvidence::of(m);
+    let user_evidence = crate::ops::UserSpeakerEvidence::of_with_attribution(m, &attribution);
     let mut needs_audio_presence = false;
     let mut speakers = Vec::new();
     for s in crate::ops::effective_speakers(m) {
-        let review = crate::ops::ReviewEvidence::of_with_segment(m, s.id, has_seg.contains(&s.id));
+        let review = crate::ops::ReviewEvidence::of_with_evidence(
+            m,
+            s.id,
+            has_seg.contains(&s.id),
+            &user_evidence,
+        );
         needs_audio_presence |= review.needs_audio_presence();
         let group = crate::ops::GroupEvidence::for_index_with_evidence(m, s.id, &user_evidence)?;
         let check = crate::ops::CheckEvidence::of(m, s);
@@ -2726,9 +2757,32 @@ fn refresh_person_meetings(conn: &Connection, person: &str) -> Result<()> {
          SELECT meeting_id FROM template_results WHERE instr(markdown, '{{' || ?1 || '}}') > 0",
         person,
     )?;
-    for id in ids {
-        refresh_meeting_fts(conn, &id)?;
-        enrichment::refresh_fts(conn, &id)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if ids.len() == 1 {
+        refresh_meeting_fts(conn, &ids[0])?;
+        enrichment::refresh_fts(conn, &ids[0])?;
+        return Ok(());
+    }
+    // `meetings_fts.meeting_id` and `enrichment_fts.meeting_id` are UNINDEXED,
+    // so deleting N meetings one by one scans both FTS tables N times. Batch
+    // each delete once via `json_each` and re-insert without per-meeting deletes.
+    let ids_json = serde_json::to_string(&ids)
+        .map_err(|e| Error::Internal(format!("encoding affected meeting IDs: {e}")))?;
+    conn.execute(
+        "DELETE FROM meetings_fts WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        [&ids_json],
+    )
+    .map_err(db)?;
+    conn.execute(
+        "DELETE FROM enrichment_fts WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        [&ids_json],
+    )
+    .map_err(db)?;
+    for id in &ids {
+        refresh_meeting_fts_inner(conn, id, false)?;
+        enrichment::refresh_fts_inner(conn, id, false)?;
     }
     Ok(())
 }

@@ -461,7 +461,7 @@ pub fn rerender_meetings_of(
     let mut n = 0;
     let mut kept_templates = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let probe = lib.load_meeting_without_words_at(&dir)?;
+        let probe = lib.load_meeting_without_segments_at(&dir)?;
         if meeting_references_person(&probe, id) {
             let m = lib.load_meeting_at(&dir)?;
             tx.save_meeting_keeping_templates(&m, Some(&mut kept_templates))?;
