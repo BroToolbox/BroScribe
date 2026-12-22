@@ -1865,18 +1865,49 @@ impl MeetingView {
         if !self.find_query.is_empty()
             && let Some(data) = &self.data
         {
+            #[derive(Hash, PartialEq, Eq)]
+            struct LabelKey<'a> {
+                speaker: Option<broscribe_core::SpeakerId>,
+                person_id: Option<&'a broscribe_core::PersonId>,
+                line_person: Option<&'a broscribe_core::PersonId>,
+                overlapping_speech: bool,
+            }
+            let locale = i18n::locale(cx);
+            let translated = self.translation.active();
+            // Memoize folded speaker labels per distinct label key so Meeting
+            // Find folds each unique speaker once instead of once per line.
+            let mut label_matches: HashMap<LabelKey<'_>, bool> = HashMap::new();
             self.find_hits.extend(
                 data.lines
                     .iter()
                     .zip(&self.transcript_line_rows)
                     .enumerate()
                     .filter_map(|(ix, (line, row))| {
-                        (row.is_some()
-                            && (fold_search_text(self.translation.text(ix, &line.text))
+                        if row.is_none() {
+                            return None;
+                        }
+                        let text_hit = if translated {
+                            fold_search_text(self.translation.text(ix, &line.text))
                                 .contains(&self.find_query)
-                                || fold_search_text(&line_label_in(i18n::locale(cx), data, line))
-                                    .contains(&self.find_query)))
-                        .then_some(ix)
+                        } else {
+                            data.folded_line_texts
+                                .get(ix)
+                                .is_some_and(|folded| folded.contains(&self.find_query))
+                        };
+                        if text_hit {
+                            return Some(ix);
+                        }
+                        let key = LabelKey {
+                            speaker: line.speaker,
+                            person_id: line.person_id.as_ref(),
+                            line_person: line.line_person.as_ref(),
+                            overlapping_speech: line.overlapping_speech,
+                        };
+                        let label_hit = *label_matches.entry(key).or_insert_with(|| {
+                            fold_search_text(&line_label_in(locale, data, line))
+                                .contains(&self.find_query)
+                        });
+                        label_hit.then_some(ix)
                     }),
             );
         }

@@ -1020,6 +1020,40 @@ impl Library {
         }
     }
 
+    /// Lightweight voiceprint metadata summary `(owner_id, count, has_enrollment)`
+    /// without deserializing base64 embedding vectors or provenance ranges.
+    pub fn voiceprint_summary(&self, id: &PersonId) -> Result<(PersonId, usize, bool)> {
+        #[derive(serde::Deserialize)]
+        struct SourceKindOnly {
+            kind: schema::VoiceprintKind,
+        }
+        #[derive(serde::Deserialize)]
+        struct EmbeddingKindOnly {
+            source: SourceKindOnly,
+        }
+        #[derive(serde::Deserialize)]
+        struct VoiceprintsSummary {
+            schema_version: u32,
+            person_id: PersonId,
+            #[serde(default)]
+            embeddings: Vec<EmbeddingKindOnly>,
+        }
+        let path = self.person_dir(id).join(paths::VOICEPRINTS_JSON);
+        match fsutil::read_json::<VoiceprintsSummary>(&path) {
+            Ok(v) => {
+                schema::check_voiceprints_schema_version(v.schema_version)?;
+                let count = v.embeddings.len();
+                let enrolled = v
+                    .embeddings
+                    .iter()
+                    .any(|e| e.source.kind == schema::VoiceprintKind::Enrollment);
+                Ok((v.person_id, count, enrolled))
+            }
+            Err(Error::NotFound(_)) => Ok((id.clone(), 0, false)),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Case-insensitive e-mail match.
     pub fn find_person_by_email(&self, email: &str) -> Result<Option<Person>> {
         let email = fold(email);

@@ -456,7 +456,7 @@ pub enum ExportEvent {
 
 pub struct ExportForm {
     state: gpui::Entity<AppState>,
-    meeting: Meeting,
+    meeting: std::sync::Arc<Meeting>,
     sections: Vec<SectionChoice>,
     timestamps: bool,
     format: ExportFormat,
@@ -467,7 +467,8 @@ pub struct ExportForm {
 impl EventEmitter<ExportEvent> for ExportForm {}
 
 impl ExportForm {
-    pub fn new(state: gpui::Entity<AppState>, meeting: Meeting) -> Self {
+    pub fn new(state: gpui::Entity<AppState>, meeting: impl Into<std::sync::Arc<Meeting>>) -> Self {
+        let meeting = meeting.into();
         Self {
             state,
             sections: section_choices(&meeting),

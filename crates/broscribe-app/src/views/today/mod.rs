@@ -768,8 +768,6 @@ impl TodayView {
             include_review: count.is_some_and(|count| count > 0),
             indexing: state.index_upgrade().blocks_review(),
         };
-        let lib = state.library().clone();
-        let config = state.config().clone();
         if let Some(prior) = &self.library_version
             && (prior.day != version.day || prior.root != version.root)
         {
@@ -795,6 +793,10 @@ impl TodayView {
                 return;
             }
         }
+        let (lib, config) = {
+            let state = self.state.read(cx);
+            (state.library().clone(), state.config().clone())
+        };
         self.library_version = Some(version.clone());
         let read = cx
             .background_executor()

@@ -531,7 +531,9 @@ mod tests {
         let hint = visual.debug_bounds("transcript-navigation-hint").unwrap();
         meeting.update_in(visual, |view, window, cx| {
             // The first read predates the async result already present on disk.
-            view.data.as_mut().unwrap().meeting.translations.clear();
+            std::sync::Arc::make_mut(&mut view.data.as_mut().unwrap().meeting)
+                .translations
+                .clear();
             view.select_translation("fr", window, cx);
             view.open_transcript_text_edit(0, window, cx);
             let edit = view.transcript_text_edit.as_ref().unwrap();

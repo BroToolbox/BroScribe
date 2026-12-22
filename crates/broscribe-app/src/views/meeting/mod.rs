@@ -1195,8 +1195,11 @@ pub(crate) fn command_menu(
 /// Everything the view shows, read off the main thread.
 #[derive(Clone, Debug)]
 pub struct MeetingData {
-    pub meeting: Meeting,
+    pub meeting: std::sync::Arc<Meeting>,
     pub lines: Vec<TranscriptLine>,
+    /// Pre-folded line texts computed once off the UI thread so Meeting Find
+    /// avoids Unicode normalization over the full transcript on every keystroke.
+    folded_line_texts: Vec<String>,
     segment_indices: HashMap<u32, usize>,
     pub speakers: Vec<SpeakerRow>,
     speakers_without_evidence: Vec<SpeakerRow>,
@@ -1226,10 +1229,79 @@ pub struct MeetingData {
     /// The names given during the recording that were not applied and wait
     /// for the user's review ([`live_review_items`]), in decision order.
     pub live_review: Vec<LiveReviewItem>,
+    /// Segment IDs matching each pending live-review decision, computed off the
+    /// UI thread so opening a meeting never runs SHA-256 hashing on paint.
+    live_review_segments: BTreeMap<u64, Vec<u32>>,
     /// The known voice ([`ops::reference_clip`]) of each person a shown
     /// speaker's proposal or identity conflict names, so the meeting's voice
     /// can be compared with theirs. A person without one has no entry.
     pub reference_voices: BTreeMap<PersonId, ops::Clip>,
+}
+
+fn index_live_review_segments(
+    meeting: &Meeting,
+    live_review: &[LiveReviewItem],
+) -> BTreeMap<u64, Vec<u32>> {
+    if live_review.is_empty() {
+        return BTreeMap::new();
+    }
+    #[derive(Hash, PartialEq, Eq)]
+    struct FingerprintKey {
+        track: String,
+        start_bits: u64,
+        end_bits: u64,
+        text_sha256: String,
+    }
+    fn f64_key(v: f64) -> u64 {
+        if v == 0.0 { 0 } else { v.to_bits() }
+    }
+    let mut by_fingerprint: HashMap<FingerprintKey, Vec<usize>> =
+        HashMap::with_capacity(meeting.segments.len());
+    for (idx, segment) in meeting.segments.iter().enumerate() {
+        if !segment.start.is_finite() || !segment.end.is_finite() {
+            continue;
+        }
+        let fp = ops::segment_fingerprint(segment);
+        by_fingerprint
+            .entry(FingerprintKey {
+                track: fp.track,
+                start_bits: f64_key(fp.start),
+                end_bits: f64_key(fp.end),
+                text_sha256: fp.text_sha256,
+            })
+            .or_default()
+            .push(idx);
+    }
+    live_review
+        .iter()
+        .map(|item| {
+            let mut seen_keys: std::collections::HashSet<FingerprintKey> =
+                std::collections::HashSet::with_capacity(item.lines.len());
+            let mut matched: Vec<usize> = Vec::new();
+            for line in &item.lines {
+                if !line.start.is_finite() || !line.end.is_finite() {
+                    continue;
+                }
+                let key = FingerprintKey {
+                    track: line.track.clone(),
+                    start_bits: f64_key(line.start),
+                    end_bits: f64_key(line.end),
+                    text_sha256: line.text_sha256.clone(),
+                };
+                if let Some(indices) = by_fingerprint.get(&key)
+                    && seen_keys.insert(key)
+                {
+                    matched.extend_from_slice(indices);
+                }
+            }
+            matched.sort_unstable();
+            let segments = matched
+                .into_iter()
+                .map(|idx| meeting.segments[idx].id)
+                .collect();
+            (item.decision, segments)
+        })
+        .collect()
 }
 
 /// [`MeetingData::reference_voices`] of each person named by a shown
@@ -1396,10 +1468,26 @@ fn load_meeting_data_inner(
                 && (!playable || row.samples.is_empty())
         });
     let reference_voices = reference_voices(lib, cache_dir, &meeting, &speakers);
+    let lines = shown_lines(&meeting, &people);
+    let folded_line_texts = lines
+        .iter()
+        .map(|line| broscribe_core::names::fold_search_text(&line.text))
+        .collect();
+    let live_review = live_review_items(&meeting);
+    let live_review_segments = index_live_review_segments(&meeting, &live_review);
+    let segment_indices = meeting
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+    let participants = participant_chips(&meeting, &people);
+    let enrichment_stale = ops::enrichment_is_stale(&meeting);
+    let app_name = meeting.app.clone();
     Ok(MeetingData {
         reference_voices,
         library_tags,
-        app_name: meeting.app.clone(),
+        app_name,
         missing_folder,
         processing_job,
         cache_ahead,
@@ -1409,23 +1497,20 @@ fn load_meeting_data_inner(
         retention_pending: None,
         retention_pending_saved: false,
         neighbours,
-        lines: shown_lines(&meeting, &people),
-        segment_indices: meeting
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.id, i))
-            .collect(),
+        lines,
+        folded_line_texts,
+        segment_indices,
         speakers,
         speakers_without_evidence,
         voice_review: Ok(ops::MeetingVoiceReview::default()),
-        participants: participant_chips(&meeting, &people),
-        enrichment_stale: ops::enrichment_is_stale(&meeting),
+        participants,
+        enrichment_stale,
         enrich_job,
         grouping: GroupingView::default(),
-        live_review: live_review_items(&meeting),
+        live_review,
+        live_review_segments,
         people,
-        meeting,
+        meeting: std::sync::Arc::new(meeting),
         audio,
     })
 }
@@ -3885,71 +3970,7 @@ impl MeetingView {
             window,
             cx,
         );
-        // Index complete segment fingerprints once (normalizing `-0.0 == 0.0`)
-        // and deduplicate review-line fingerprints per item so lookup stays
-        // O(S + R) and total work stays O(S + R + M log M) without quadratic
-        // blowup on duplicate spans, preserving canonical segment order.
-        self.live_review_segments = if data.live_review.is_empty() {
-            BTreeMap::new()
-        } else {
-            #[derive(Hash, PartialEq, Eq)]
-            struct FingerprintKey {
-                track: String,
-                start_bits: u64,
-                end_bits: u64,
-                text_sha256: String,
-            }
-            fn f64_key(v: f64) -> u64 {
-                if v == 0.0 { 0 } else { v.to_bits() }
-            }
-            let mut by_fingerprint: HashMap<FingerprintKey, Vec<usize>> =
-                HashMap::with_capacity(data.meeting.segments.len());
-            for (idx, segment) in data.meeting.segments.iter().enumerate() {
-                if !segment.start.is_finite() || !segment.end.is_finite() {
-                    continue;
-                }
-                let fp = ops::segment_fingerprint(segment);
-                by_fingerprint
-                    .entry(FingerprintKey {
-                        track: fp.track,
-                        start_bits: f64_key(fp.start),
-                        end_bits: f64_key(fp.end),
-                        text_sha256: fp.text_sha256,
-                    })
-                    .or_default()
-                    .push(idx);
-            }
-            data.live_review
-                .iter()
-                .map(|item| {
-                    let mut seen_keys: std::collections::HashSet<FingerprintKey> =
-                        std::collections::HashSet::with_capacity(item.lines.len());
-                    let mut matched: Vec<usize> = Vec::new();
-                    for line in &item.lines {
-                        if !line.start.is_finite() || !line.end.is_finite() {
-                            continue;
-                        }
-                        let key = FingerprintKey {
-                            track: line.track.clone(),
-                            start_bits: f64_key(line.start),
-                            end_bits: f64_key(line.end),
-                            text_sha256: line.text_sha256.clone(),
-                        };
-                        if let Some(indices) = by_fingerprint.get(&key)
-                            && seen_keys.insert(key)
-                        {
-                            matched.extend_from_slice(indices);
-                        }
-                    }
-                    matched.sort_unstable();
-                    let segments = matched
-                        .into_iter()
-                        .map(|idx| data.meeting.segments[idx].id)
-                        .collect();
-                    (item.decision, segments)
-                })
-                .collect()
-        };
+        self.live_review_segments = data.live_review_segments.clone();
         if let Some(place) = self.restore_place.take() {
             if let Some(draft) = place.notes_draft {
                 self.notes.restore(
@@ -4968,9 +4989,17 @@ impl MeetingView {
             }
         }
         if self.scrub.is_none()
-            && let Some((slider, ..)) = &self.slider
+            && let Some((slider, max, _)) = &self.slider
         {
-            slider.update(cx, |s, cx| s.set_value(position_s as f32, window, cx));
+            let target = (position_s as f32).clamp(0.0, *max);
+            slider.update(cx, |s, cx| {
+                let current = s.value().start();
+                let second_changed = (current.max(0.0) as u64) != (target.max(0.0) as u64);
+                let endpoint_changed = (target == 0.0 || target == *max) && current != target;
+                if second_changed || endpoint_changed {
+                    s.set_value(target, window, cx);
+                }
+            });
         }
     }
 
@@ -7645,7 +7674,7 @@ mod tests {
             ["Done", "Action", "Owner", "Due", "Said at"]
         );
         assert_eq!(
-            data.meeting.enrichment.unwrap().actions[0].status,
+            data.meeting.enrichment.as_ref().unwrap().actions[0].status,
             ActionStatus::Done
         );
     }
@@ -14523,7 +14552,9 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.word_tip_model.as_mut().unwrap().1 = Some(true);
-                view.data.as_mut().unwrap().meeting.processing.status = ProcessingStatus::Queued;
+                std::sync::Arc::make_mut(&mut view.data.as_mut().unwrap().meeting)
+                    .processing
+                    .status = ProcessingStatus::Queued;
                 cx.notify();
             })
             .unwrap();
@@ -14537,7 +14568,9 @@ mod tests {
 
         window
             .update(cx, |view, _, cx| {
-                view.data.as_mut().unwrap().meeting.processing.status = ProcessingStatus::Done;
+                std::sync::Arc::make_mut(&mut view.data.as_mut().unwrap().meeting)
+                    .processing
+                    .status = ProcessingStatus::Done;
                 cx.notify();
             })
             .unwrap();
