@@ -42,7 +42,7 @@ impl Daemon {
             .await
             .map_err(|e| broscribe_ipc::IpcError::new("internal", format!("task failed: {e}")))??;
         for event in events {
-            self.on_detection(event);
+            self.on_detection(event).await;
         }
         Ok(status)
     }
@@ -52,7 +52,7 @@ impl Daemon {
     /// or asks about it (`daemon::resume_detections`). `MeetingEnded` is
     /// detection bookkeeping: only the recording's automatic-stop evaluator
     /// ([`tick`]) stops a recording; a policy change never ends a meeting.
-    fn on_detection(&self, event: DetectEvent) {
+    async fn on_detection(&self, event: DetectEvent) {
         match event {
             DetectEvent::MeetingDetected { app_id, title, .. } => {
                 if !self.shared.is_recording() {
@@ -65,10 +65,17 @@ impl Daemon {
             }
             DetectEvent::AskUser { app_id, title, .. } => {
                 if !self.shared.is_recording() {
-                    self.ask_to_record(detected_start(app_id, title));
+                    let d = self.clone();
+                    let params = detected_start(app_id, title);
+                    let _ = tokio::task::spawn_blocking(move || d.ask_to_record_if_asking(params))
+                        .await;
                 }
             }
-            DetectEvent::AskExpired { app_id } => self.expire_prompt(&app_id),
+            DetectEvent::AskExpired { app_id } => {
+                let d = self.clone();
+                let _ = tokio::task::spawn_blocking(move || d.expire_prompt_if_not_asking(&app_id))
+                    .await;
+            }
             DetectEvent::MeetingEnded { .. } => {}
         }
     }
@@ -95,11 +102,15 @@ pub(crate) fn poll(
         let polled = detector.poll_with_event_policy(|app, at| {
             crate::calendar::detection_policy(s, &cache, app, at.wall.into())
         });
-        *lock(&s.auto_stop_candidates) = detector
+        let candidates: Vec<_> = detector
             .candidates()
             .into_iter()
             .map(|(app_id, app_name)| broscribe_ipc::AutoStopApp { app_id, app_name })
             .collect();
+        let mut slot = lock(&s.auto_stop_candidates);
+        if !slot.is_empty() || !candidates.is_empty() {
+            *slot = candidates;
+        }
         polled.map(|events| (events, detector.meeting_app_on_mic()))
     };
     let (events, on_mic) = polled?;
@@ -109,22 +120,73 @@ pub(crate) fn poll(
     Ok(Some(events))
 }
 
+fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Non-blocking fast path for idle ticks: avoids spawning a blocking task when
+/// no session is watching an app, no detection is open, and the mic monitor
+/// has a fresh non-blocking idle cache hit. Uses `try_lock` on every shared
+/// mutex (preserving `detector -> auto_stop_candidates` lock order before
+/// mutating detector state) so contention with a blocking capture/SQLite/policy
+/// task never stalls the single-threaded Tokio reactor, falling back to
+/// `spawn_blocking(poll)`.
+fn try_poll_idle(
+    s: &crate::daemon::Shared,
+) -> Option<broscribe_platform::Result<Option<Vec<DetectEvent>>>> {
+    let watched = {
+        let session = try_lock(&s.session)?;
+        session
+            .as_ref()
+            .and_then(|a| a.auto_stop.watched_app().map(str::to_owned))
+    };
+    if watched.is_some() {
+        return None;
+    }
+    let mut detector = try_lock(&s.detector)?;
+    let Some(detector) = detector.as_mut() else {
+        return Some(Ok(None));
+    };
+    let mut slot = try_lock(&s.auto_stop_candidates)?;
+    detector.set_watched(None);
+    let polled = detector.try_poll_idle()?;
+    if !slot.is_empty() {
+        slot.clear();
+    }
+    Some(polled.map(Some))
+}
+
 /// One one-Hz step: poll, act on starts/prompts (an end is bookkeeping
 /// only), then feed the running recording's automatic stop, which is the
 /// sole source of automatic stops.
 pub(crate) async fn tick(daemon: &Daemon) {
-    let s = Arc::clone(&daemon.shared);
-    match tokio::task::spawn_blocking(move || poll(&s)).await {
+    let outcome = match try_poll_idle(&daemon.shared) {
+        Some(res) => Ok(res),
+        None => {
+            let s = Arc::clone(&daemon.shared);
+            tokio::task::spawn_blocking(move || poll(&s)).await
+        }
+    };
+    match outcome {
         Ok(Ok(Some(events))) => {
             for event in events {
-                daemon.on_detection(event);
+                daemon.on_detection(event).await;
             }
         }
         Ok(Ok(None)) => return,
         Ok(Err(_)) | Err(_) => {
-            crate::daemon::auto_stop_poll_failed(&daemon.shared);
+            let s = Arc::clone(&daemon.shared);
+            let _ =
+                tokio::task::spawn_blocking(move || crate::daemon::auto_stop_poll_failed(&s)).await;
             return;
         }
+    }
+    if !daemon.shared.is_recording() {
+        return;
     }
     let s = Arc::clone(&daemon.shared);
     let decision = tokio::task::spawn_blocking(move || crate::daemon::evaluate_auto_stop(&s))

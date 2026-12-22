@@ -244,21 +244,30 @@ pub(crate) fn place_chunks(
 ) -> Result<Vec<f32>> {
     let mut recorded = vec![0.0; length];
     let mut cursor = 0usize;
+    let mut cached: Option<(u32, broscribe_capture::resample::Resampler)> = None;
+    let mut samples = Vec::new();
     for chunk in chunks {
         if !(8_000..=384_000).contains(&chunk.sample_rate) {
             return Err(Error::InvalidInput(
                 "unsupported audio check capture rate".into(),
             ));
         }
-        let mut resampler = broscribe_capture::resample::Resampler::new(
-            f64::from(chunk.sample_rate),
-            f64::from(rate),
-        );
-        let n = resampler.output_len(chunk.samples_mono_f32.len() as u64) as usize;
-        let mut samples = vec![0.0; n];
-        resampler.push(&chunk.samples_mono_f32);
-        resampler.finish();
-        let n = resampler.pull(&mut samples);
+        let resampler = match &mut cached {
+            Some((r, resampler)) if *r == chunk.sample_rate => resampler,
+            slot => {
+                &mut slot
+                    .insert((
+                        chunk.sample_rate,
+                        broscribe_capture::resample::Resampler::new(
+                            f64::from(chunk.sample_rate),
+                            f64::from(rate),
+                        ),
+                    ))
+                    .1
+            }
+        };
+        resampler.process(&chunk.samples_mono_f32, &mut samples);
+        let n = samples.len();
         let offset = chunk.host_time.map(|at| {
             if at >= epoch {
                 at.duration_since(epoch).as_secs_f64()

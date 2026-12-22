@@ -14,7 +14,7 @@ use broscribe_ipc::{
 };
 use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -133,11 +133,17 @@ fn readonly_exhausted_ids(
 
 impl<'a> StoppedJobClassifier<'a> {
     /// Builds a read-only classifier from an existing queue snapshot (no writes
-    /// to `.queue` or `s.waiting`).
-    pub(crate) fn new_readonly(s: &'a Shared, queue: &'a Queue, snap: &QueueSnapshot) -> Self {
+    /// to `.queue` or `s.waiting`), also returning the soonest rank-change wake
+    /// deadline if any job is due or waiting.
+    pub(crate) fn new_readonly_with_wake(
+        s: &'a Shared,
+        queue: &'a Queue,
+        snap: &QueueSnapshot,
+    ) -> (Self, Option<Duration>) {
         let probe = s.probe.as_ref();
         let delay = |attempts| retry_delay(s, attempts);
         let pending = snap.pending_work(probe, &delay);
+        let at = snap.at();
         let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
         let exhausted = readonly_exhausted_ids(s, snap, &pending, &runnable_refs);
         let running = lock(&s.jobs).running.clone();
@@ -150,17 +156,27 @@ impl<'a> StoppedJobClassifier<'a> {
             running.as_ref().map(|r| r.job_id.as_str()),
             now,
         );
-        Self {
+        let next_due = pending.next_due_at.map(|due| until(at, due));
+        let next_wake = match (next_due, computed.next_waiting_in) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let classifier = Self {
             s,
             queue,
-            at: snap.at(),
+            at,
             runnable: pending.runnable.into_iter().collect(),
             ranks: computed.ranks,
             total_runnable: computed.total_runnable,
             exhausted,
             running,
             given_up: s.cfg.max_attempts.min(MAX_ATTEMPTS),
-        }
+        };
+        (classifier, next_wake)
+    }
+
+    pub(crate) fn new_readonly(s: &'a Shared, queue: &'a Queue, snap: &QueueSnapshot) -> Self {
+        Self::new_readonly_with_wake(s, queue, snap).0
     }
 
     pub(crate) fn classify(&self, j: &Job) -> Option<StoppedRecordingState> {
@@ -390,40 +406,7 @@ pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
         return (false, None);
     };
     snap.jobs.retain(|job| s.lib.can_run_job(job));
-    let probe = s.probe.as_ref();
-    let delay = |attempts| retry_delay(s, attempts);
-    let pending = snap.pending_work(probe, &delay);
-    let at = snap.at();
-    let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
-    let exhausted = readonly_exhausted_ids(s, &snap, &pending, &runnable_refs);
-    let running = lock(&s.jobs).running.clone();
-    let now = Instant::now();
-    let computed = compute_runnable_ranks(
-        s,
-        &snap,
-        &runnable_refs,
-        &exhausted,
-        running.as_ref().map(|r| r.job_id.as_str()),
-        now,
-    );
-    let next_due = pending.next_due_at.map(|due| until(at, due));
-    let next_wake = match (next_due, computed.next_waiting_in) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    let classifier = StoppedJobClassifier {
-        s,
-        queue: &queue,
-        at,
-        runnable: pending.runnable.into_iter().collect(),
-        ranks: computed.ranks,
-        total_runnable: computed.total_runnable,
-        exhausted,
-        running,
-        given_up: s.cfg.max_attempts.min(MAX_ATTEMPTS),
-    };
+    let (classifier, next_wake) = StoppedJobClassifier::new_readonly_with_wake(s, &queue, &snap);
     let mut ranks = HashMap::new();
     for j in &snap.jobs {
         if j.kind != RECORD_FINAL_KIND || crate::daemon::final_job_is_finished(j) {
@@ -471,6 +454,9 @@ pub(crate) async fn run(s: Arc<Shared>) {
             move || {
                 let scan = next(&s)?;
                 let changed = apply(&s, &scan);
+                if changed && scan.job.is_none() {
+                    s.publish_state();
+                }
                 Ok::<_, broscribe_core::Error>((scan, changed))
             }
         })
@@ -479,13 +465,15 @@ pub(crate) async fn run(s: Arc<Shared>) {
         let mut sleep = s.cfg.poll_every;
         match result {
             Ok(Ok((scan, changed))) => {
+                let had_job = scan.job.is_some();
                 if let Some(job) = scan.job
                     && run_job(&s, job, scan.recover_moves).await
                 {
                     continue;
                 }
-                if changed {
-                    s.publish_state();
+                if changed && had_job {
+                    let s2 = s.clone();
+                    let _ = tokio::task::spawn_blocking(move || s2.publish_state()).await;
                 }
                 if let Some(wake) = scan.wake_in {
                     sleep = sleep.min(wake);
@@ -516,10 +504,13 @@ fn job_progress(
 }
 
 /// Publishes a job's progress. `message` is the worker's own text (counts
-/// and phases, never transcript text or names).
-fn progress(
+/// and phases, never transcript text or names). `local_session` is resolved
+/// once on a blocking thread for `RECORD_FINAL_KIND` jobs so per-line progress
+/// delivery never re-canonicalizes journal paths.
+fn progress_with_session(
     s: &Shared,
     job: &Job,
+    local_session: Option<&str>,
     phase: &str,
     fraction: Option<f64>,
     message: Option<String>,
@@ -530,7 +521,7 @@ fn progress(
     lock(&s.jobs).running = Some(event.clone());
     if job.kind == RECORD_FINAL_KIND
         && matches!(phase, "started" | "progress")
-        && let Some(session) = local_session_of(s, job)
+        && let Some(session) = local_session
     {
         // The stopped list follows the run; this event carries each step to
         // subscribers, the next state published carries the latest.
@@ -588,41 +579,108 @@ enum WaitOutcome {
     Shutdown,
 }
 
-async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
-    let started = job_progress(&job, "started", Some(0.0), None);
-    if !s.reserve_job(started) {
-        return false;
+/// Releases `jobs.running` (and optionally closes the per-run progress fence)
+/// on drop while armed, ensuring a panic during startup or finalization never
+/// leaves idle shutdown / library switching reporting busy.
+struct ClearRunning<'a> {
+    s: &'a Shared,
+    progress_active: Option<&'a Mutex<bool>>,
+    armed: bool,
+}
+
+impl<'a> ClearRunning<'a> {
+    fn new(s: &'a Shared, progress_active: Option<&'a Mutex<bool>>) -> Self {
+        Self {
+            s,
+            progress_active,
+            armed: true,
+        }
     }
-    let mut next_rank_wake = tokio::task::spawn_blocking({
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClearRunning<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(active) = self.progress_active {
+            *lock(active) = false;
+        }
+        lock(&self.s.jobs).running = None;
+    }
+}
+
+async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
+    let (reserved, local_session, mut next_rank_wake) = tokio::task::spawn_blocking({
         let s = s.clone();
-        move || rerank_queued_stopped(&s).1
+        let job = job.clone();
+        move || {
+            let started = job_progress(&job, "started", Some(0.0), None);
+            if !s.reserve_job(started) {
+                return (false, None, None);
+            }
+            let mut clear = ClearRunning::new(&s, None);
+            let local_session = (job.kind == RECORD_FINAL_KIND)
+                .then(|| local_session_of(&s, &job).map(str::to_owned))
+                .flatten();
+            let wake = rerank_queued_stopped(&s).1;
+            progress_with_session(
+                &s,
+                &job,
+                local_session.as_deref(),
+                "started",
+                Some(0.0),
+                None,
+                None,
+            );
+            s.publish_state();
+            clear.disarm();
+            (true, local_session, wake)
+        }
     })
     .await
-    .ok()
-    .flatten();
-    progress(s, &job, "started", Some(0.0), None, None);
-    s.publish_state();
+    .unwrap_or((false, None, None));
+    if !reserved {
+        return false;
+    }
     let id = job.id.to_string();
-    let args: &[&OsStr] = if recover_moves {
-        &[OsStr::new("recover-moves")]
+    let args: Vec<OsString> = if recover_moves {
+        vec![OsString::from("recover-moves")]
     } else {
-        &[OsStr::new("run-one"), OsStr::new(&id)]
+        vec![OsString::from("run-one"), OsString::from(&id)]
     };
-    let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), args);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true);
+    let spawn_result = {
+        let s = s.clone();
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+            let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), &refs);
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit())
+                .kill_on_drop(true);
+            cmd.spawn()
+        })
+        .await
+    };
     // The worker's last message, carried into the final event so the
     // result (a speaker recheck's counts) outlives the run.
     let last_message: Arc<Mutex<Option<String>>> = Arc::default();
-    let exit = match cmd.spawn() {
-        Err(_) => Exit::Exited(false),
-        Ok(mut child) => {
+    // Fences detached `spawn_blocking` progress closures if `reader` is
+    // aborted on shutdown or drain timeout: locked before `s.jobs`/`s.stopped`
+    // and set to `false` by `finalize` before emitting the terminal event.
+    let progress_active = Arc::new(Mutex::new(true));
+    let exit = match spawn_result {
+        Ok(Ok(mut child)) => {
             let pid = child.id();
             let out = child.stdout.take().expect("piped child stdout");
             let s2 = s.clone();
             let job2 = job.clone();
+            let session2 = local_session.clone();
+            let active2 = Arc::clone(&progress_active);
             let last = Arc::clone(&last_message);
             let mut reader = tokio::spawn(async move {
                 let mut lines = BufReader::new(out);
@@ -645,14 +703,26 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                     let failure_attempt = line
                         .failure_attempt
                         .filter(|_| line.job_id.as_deref() == Some(job2.id.as_str()));
-                    progress(
-                        &s2,
-                        &job2,
-                        phase,
-                        line.fraction,
-                        line.message,
-                        failure_attempt,
-                    );
+                    let s3 = s2.clone();
+                    let job3 = job2.clone();
+                    let session3 = session2.clone();
+                    let active3 = Arc::clone(&active2);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let guard = lock(&active3);
+                        if !*guard {
+                            return;
+                        }
+                        progress_with_session(
+                            &s3,
+                            &job3,
+                            session3.as_deref(),
+                            phase,
+                            line.fraction,
+                            line.message,
+                            failure_attempt,
+                        );
+                    })
+                    .await;
                 }
             });
             let outcome = {
@@ -665,20 +735,30 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                         () = s.shutdown.wait() => break WaitOutcome::Shutdown,
                         () = s.rank_wake.notified() => {
                             let s3 = s.clone();
-                            if let Ok((changed, wake)) = tokio::task::spawn_blocking(move || rerank_queued_stopped(&s3)).await {
-                                next_rank_wake = wake;
+                            if let Ok(wake) = tokio::task::spawn_blocking(move || {
+                                let (changed, wake) = rerank_queued_stopped(&s3);
                                 if changed {
-                                    s.publish_state();
+                                    s3.publish_state();
                                 }
+                                wake
+                            })
+                            .await
+                            {
+                                next_rank_wake = wake;
                             }
                         }
                         () = sleep_or_pending(next_rank_wake) => {
                             let s3 = s.clone();
-                            if let Ok((changed, wake)) = tokio::task::spawn_blocking(move || rerank_queued_stopped(&s3)).await {
-                                next_rank_wake = wake;
+                            if let Ok(wake) = tokio::task::spawn_blocking(move || {
+                                let (changed, wake) = rerank_queued_stopped(&s3);
                                 if changed {
-                                    s.publish_state();
+                                    s3.publish_state();
                                 }
+                                wake
+                            })
+                            .await
+                            {
+                                next_rank_wake = wake;
                             }
                         }
                     }
@@ -716,6 +796,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
             }
             exit
         }
+        Ok(Err(_)) | Err(_) => Exit::Exited(false),
     };
     let s2 = s.clone();
     let job2 = job.clone();
@@ -752,33 +833,41 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
     };
     let done = ended == Reconciled::Done;
     let message = lock(&*last_message).take();
-    progress(
-        s,
-        &job,
-        ended.phase(),
-        done.then_some(1.0),
-        message,
-        failure_attempt,
-    );
-    lock(&s.jobs).running = None;
-    if done
-        && job.kind == RECORD_FINAL_KIND
-        && let Some(session) = local_session_of(s, &job)
-    {
-        let s2 = s.clone();
-        let session = session.to_owned();
-        let ready = tokio::task::spawn_blocking(move || {
-            let session_id = session.as_str();
-            let meeting = saved_meeting(&s2, session_id);
+    let s2 = s.clone();
+    let job2 = job.clone();
+    let active2 = Arc::clone(&progress_active);
+    let finalize = tokio::task::spawn_blocking(move || {
+        // Close the per-run progress fence first so any in-flight detached
+        // reader closure finishes before terminal events and no later one can
+        // resurrect `jobs.running` or overwrite stopped-recording state.
+        let _clear = ClearRunning::new(&s2, Some(&active2));
+        *lock(&active2) = false;
+        progress_with_session(
+            &s2,
+            &job2,
+            local_session.as_deref(),
+            ended.phase(),
+            done.then_some(1.0),
+            message,
+            failure_attempt,
+        );
+        lock(&s2.jobs).running = None;
+        if done
+            && job2.kind == RECORD_FINAL_KIND
+            && let Some(session) = local_session.as_deref()
+        {
+            let meeting = saved_meeting(&s2, session);
             crate::daemon::recording_saved_as(
                 &s2,
-                session_id,
+                session,
                 meeting
                     .as_ref()
                     .map(|m| (m.id.to_string(), m.title.clone())),
             );
-            let settings = crate::daemon::config_or_default(&s2.cfg.data_dir).notifications;
-            meeting.filter(|_| settings.transcript_ready).map(|m| {
+            let settings = crate::daemon::config_or_default_shared(&s2.cfg.data_dir)
+                .notifications
+                .clone();
+            if let Some(m) = meeting.filter(|_| settings.transcript_ready) {
                 let shown = ready_notification(
                     &m,
                     &s2.cfg.data_dir,
@@ -788,15 +877,22 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                 let untitled = settings
                     .show_meeting_title
                     .then(|| ready_notification(&m, &s2.cfg.data_dir, s2.lib.root(), false));
-                (shown, untitled)
-            })
+                s2.notify_titled(shown, untitled);
+            }
+        }
+        s2.publish_state();
+    })
+    .await;
+    if finalize.is_err() {
+        let s2 = s.clone();
+        let active2 = Arc::clone(&progress_active);
+        let _ = tokio::task::spawn_blocking(move || {
+            *lock(&active2) = false;
+            lock(&s2.jobs).running = None;
+            s2.publish_state();
         })
         .await;
-        if let Ok(Some((notification, untitled))) = ready {
-            s.notify_titled(notification, untitled);
-        }
     }
-    s.publish_state();
     true
 }
 
@@ -1259,14 +1355,8 @@ mod tests {
             })
             .unwrap();
         for phase in ["started", "progress", "failed"] {
-            progress(
-                &daemon.shared,
-                &queue.get(&id).unwrap(),
-                phase,
-                None,
-                None,
-                None,
-            );
+            let job = queue.get(&id).unwrap();
+            progress_with_session(&daemon.shared, &job, None, phase, None, None, None);
             let event = events.try_next().unwrap();
             let Event::JobProgress(job) = event else {
                 panic!("expected job progress")
