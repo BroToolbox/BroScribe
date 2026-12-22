@@ -2,9 +2,8 @@
 //! people, and the windows still missing a vector.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
 use rusqlite::functions::FunctionFlags;
@@ -572,26 +571,10 @@ struct VoiceCounts {
     short: u32,
 }
 
-#[derive(PartialEq, Eq)]
-struct MeetingVoicesCacheKey {
-    lib_root: PathBuf,
-    revision: IndexRevision,
-    min_speech_bits: u64,
-    speaker_model: String,
-    auto_name_bits: Option<u32>,
-}
-
-struct CachedMeetingVoices {
-    key: MeetingVoicesCacheKey,
-    counts: Arc<BTreeMap<String, VoiceCounts>>,
-}
-
-static MEETING_VOICES_CACHE: Mutex<VecDeque<CachedMeetingVoices>> = Mutex::new(VecDeque::new());
-
 #[derive(Default)]
 struct MeetingVoices {
     /// Absent when a legacy snapshot still needs Review evidence backfilled.
-    counts: Option<Arc<BTreeMap<String, VoiceCounts>>>,
+    reviews: Option<Arc<BTreeMap<MeetingId, crate::ops::MeetingVoiceReview>>>,
     /// JSON array so any number of IDs fits in one bound SQL parameter.
     actionable_ids: Option<String>,
 }
@@ -608,100 +591,32 @@ impl MeetingVoices {
             };
         }
         let pending = Index::pending_review_meetings(&index.lib_root)?;
-        let cache_key = if pending.is_empty() {
-            let model = &index.review_config.profile.speaker_embedding;
-            Some(MeetingVoicesCacheKey {
-                lib_root: index.lib_root.clone(),
-                revision: index.read_revision()?,
-                min_speech_bits: index.review_config.review_min_speech_s().to_bits(),
-                speaker_model: model.clone(),
-                auto_name_bits: index
-                    .review_config
-                    .thresholds(model)
-                    .and_then(|t| t.auto_name)
-                    .map(f32::to_bits),
-            })
-        } else {
-            None
-        };
-        let counts = if let Some(key) = &cache_key {
-            let mut cache = MEETING_VOICES_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = cache.iter().position(|entry| entry.key == *key) {
-                let entry = cache.remove(pos).expect("position came from cache");
-                let hit = Arc::clone(&entry.counts);
-                cache.push_back(entry);
-                Some(hit)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let counts = match counts {
-            Some(counts) => counts,
-            None => {
-                let lib = Library::open_existing(&index.lib_root)?;
-                let (queue, used_disk_probe) = crate::ops::indexed_meeting_naming_queue_tracked(
-                    &lib,
-                    index,
-                    &index.review_config,
-                    &pending,
-                )?;
-                let mut map = BTreeMap::<_, VoiceCounts>::new();
-                for entry in queue.entries {
-                    if entry.needs_name() {
-                        map.entry(entry.item.meeting_id.to_string())
-                            .or_default()
-                            .actionable += 1;
-                    } else if entry.too_short {
-                        map.entry(entry.item.meeting_id.to_string())
-                            .or_default()
-                            .short += 1;
-                    }
-                }
-                let counts = Arc::new(map);
-                if let Some(key) = cache_key
-                    && !used_disk_probe
-                {
-                    let mut cache = MEETING_VOICES_CACHE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
-                        cache.remove(pos);
-                    }
-                    if cache.len() == 8 {
-                        cache.pop_front();
-                    }
-                    cache.push_back(CachedMeetingVoices {
-                        key,
-                        counts: Arc::clone(&counts),
-                    });
-                }
-                counts
-            }
-        };
+        let lib = Library::open_existing(&index.lib_root)?;
+        let reviews =
+            crate::ops::indexed_meeting_voice_reviews(&lib, index, &index.review_config, &pending)?;
         let actionable_ids = if q.needs_names.is_some() {
-            let ids: Vec<_> = counts
+            let ids: Vec<_> = reviews
                 .iter()
-                .filter(|(_, counts)| counts.actionable > 0)
-                .map(|(id, _)| id)
+                .filter(|(_, review)| !review.needs_names.is_empty())
+                .map(|(id, _)| id.as_str())
                 .collect();
             Some(projection_json(&ids)?)
         } else {
             None
         };
         Ok(Self {
-            counts: Some(counts),
+            reviews: Some(reviews),
             actionable_ids,
         })
     }
 
     fn count(&self, id: &str) -> Option<VoiceCounts> {
-        self.counts
-            .as_ref()
-            .map(|counts| counts.get(id).copied().unwrap_or_default())
+        self.reviews.as_ref().map(|reviews| {
+            reviews.get(id).map_or_default(|review| VoiceCounts {
+                actionable: review.needs_names.len() as u32,
+                short: review.too_short.len() as u32,
+            })
+        })
     }
 }
 
@@ -2507,7 +2422,7 @@ impl Index {
         voices: &MeetingVoices,
         include_provisional: bool,
     ) -> Result<HashMap<String, MeetingDetails>> {
-        let provisional = if include_provisional && voices.counts.is_some() {
+        let provisional = if include_provisional && voices.reviews.is_some() {
             "m.provisional_session_id"
         } else {
             "NULL"

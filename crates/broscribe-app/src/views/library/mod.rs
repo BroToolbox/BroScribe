@@ -818,7 +818,6 @@ pub struct LibraryView {
     import_details: bool,
     import_focus: FocusHandle,
     missing_models: Option<(usize, u64)>,
-    model_check_generation: u64,
     models_check_pending: bool,
     waiting_dirty: bool,
     sync_dirty: bool,
@@ -941,6 +940,7 @@ impl LibraryView {
         });
         let runs = ImportRuns::global(cx);
         let activity = state.read(cx).activity().clone();
+        let model_catalog = state.read(cx).model_catalog().clone();
         let mut subscriptions = vec![
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
                 let locale = i18n::locale(cx);
@@ -979,6 +979,9 @@ impl LibraryView {
             cx.observe_in(&activity, window, |this, _, window, cx| {
                 this.sync_waiting(Some(window), cx);
             }),
+            cx.observe(&model_catalog, |this, _, cx| {
+                this.sync_missing_models(cx);
+            }),
             cx.subscribe_in(&state, window, |_, _, event: &crate::state::AppEvent, window, cx| {
                 if matches!(event, crate::state::AppEvent::FocusImports(target) if *target == window.window_handle().window_id()) {
                     let library = cx.weak_entity();
@@ -1012,7 +1015,7 @@ impl LibraryView {
                 if window.is_window_active() {
                     if this.is_visible(cx) {
                         this.models_check_pending = false;
-                        this.check_transcription_models(cx);
+                        this.check_transcription_models(true, cx);
                     } else {
                         this.models_check_pending = true;
                     }
@@ -1083,7 +1086,6 @@ impl LibraryView {
             import_details: true,
             import_focus: cx.focus_handle(),
             missing_models: None,
-            model_check_generation: 0,
             models_check_pending: false,
             waiting_dirty: false,
             sync_dirty: false,
@@ -1107,7 +1109,7 @@ impl LibraryView {
             view.search_now(cx);
         }
         view.sync_with_window(Some(window), None, cx);
-        view.check_transcription_models(cx);
+        view.check_transcription_models(false, cx);
         view
     }
 
@@ -1149,37 +1151,38 @@ impl LibraryView {
         }
         if self.models_check_pending {
             self.models_check_pending = false;
-            self.check_transcription_models(cx);
+            self.check_transcription_models(true, cx);
         }
     }
 
-    fn check_transcription_models(&mut self, cx: &mut Context<Self>) {
-        use super::settings::parse_models_list;
-        self.model_check_generation += 1;
-        let generation = self.model_check_generation;
-        let task = self.state.read(cx).run_cli(
-            crate::views::settings::args(["models", "list"]),
-            ChildKind::Command,
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.model_check_generation == generation {
-                    let next = result.ok().and_then(|v| {
-                        let models = parse_models_list(&v);
-                        let missing = models.missing_profile_models();
-                        (!missing.is_empty())
-                            .then(|| (missing.len(), missing.iter().map(|row| row.bytes).sum()))
-                    });
-                    if next != this.missing_models {
-                        this.missing_models = next;
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
+    fn sync_missing_models(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.state.read(cx).model_catalog().read(cx);
+        if !catalog.loaded() {
+            return;
+        }
+        let next = if catalog.error().is_some() {
+            None
+        } else {
+            let missing = catalog.list().missing_profile_models();
+            (!missing.is_empty())
+                .then(|| (missing.len(), missing.iter().map(|row| row.bytes).sum()))
+        };
+        if next != self.missing_models {
+            self.missing_models = next;
+            cx.notify();
+        }
+    }
+
+    fn check_transcription_models(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        self.sync_missing_models(cx);
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |catalog, cx| {
+            if refresh {
+                catalog.schedule_refresh(cx);
+            } else {
+                catalog.ensure_loaded(cx);
+            }
+        });
     }
 
     /// The filters as currently entered.

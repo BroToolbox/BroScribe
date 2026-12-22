@@ -1200,6 +1200,10 @@ pub struct MeetingData {
     /// Pre-folded line texts computed once off the UI thread so Meeting Find
     /// avoids Unicode normalization over the full transcript on every keystroke.
     folded_line_texts: Vec<String>,
+    /// Unique `(speaker_key, first_line_index)` entries in appearance order,
+    /// precomputed off the UI thread so transcript filter controls avoid
+    /// scanning every line and allocating a `HashSet` on each paint.
+    transcript_speaker_keys: Vec<(String, usize)>,
     segment_indices: HashMap<u32, usize>,
     pub speakers: Vec<SpeakerRow>,
     speakers_without_evidence: Vec<SpeakerRow>,
@@ -1473,6 +1477,14 @@ fn load_meeting_data_inner(
         .iter()
         .map(|line| broscribe_core::names::fold_search_text(&line.text))
         .collect();
+    let mut seen_speakers = std::collections::HashSet::new();
+    let mut transcript_speaker_keys = Vec::new();
+    for (ix, line) in lines.iter().enumerate() {
+        let key = saved_transcript::line_speaker_key(line);
+        if seen_speakers.insert(key.clone()) {
+            transcript_speaker_keys.push((key, ix));
+        }
+    }
     let live_review = live_review_items(&meeting);
     let live_review_segments = index_live_review_segments(&meeting, &live_review);
     let segment_indices = meeting
@@ -1499,6 +1511,7 @@ fn load_meeting_data_inner(
         neighbours,
         lines,
         folded_line_texts,
+        transcript_speaker_keys,
         segment_indices,
         speakers,
         speakers_without_evidence,
@@ -2830,6 +2843,7 @@ pub struct MeetingView {
     timeline: Vec<saved_transcript::Marker>,
     live_review_segments: BTreeMap<u64, Vec<u32>>,
     transcript_rem: gpui::Pixels,
+    transcript_hinted_width: Option<gpui::Pixels>,
     transcript_row_builds: saved_transcript::RowBuildCount,
     following_transcript: bool,
     detail_focus: gpui::FocusHandle,
@@ -3025,6 +3039,24 @@ impl MeetingView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
             }),
+            cx.observe(
+                &state.read(cx).model_catalog().clone(),
+                |this, catalog, cx| {
+                    let catalog = catalog.read(cx);
+                    if !catalog.loaded() {
+                        return;
+                    }
+                    if let Some((model, result @ None)) = &mut this.word_tip_model {
+                        let accepts_words =
+                            catalog.error().is_none()
+                                && catalog.list().rows.iter().any(|row| {
+                                    row.id == *model && row.accepts_hotwords == Some(true)
+                                });
+                        *result = Some(accepts_words);
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(&state, window, |this, _, event, window, cx| {
                 if matches!(event, crate::state::AppEvent::LibraryChanged(changes)
                     if changes.pending && !changes.affects_meetings())
@@ -3151,6 +3183,7 @@ impl MeetingView {
             timeline: Vec::new(),
             live_review_segments: BTreeMap::new(),
             transcript_rem: window.rem_size(),
+            transcript_hinted_width: None,
             transcript_row_builds: saved_transcript::RowBuildCount::default(),
             following_transcript: true,
             transcript_menu: None,
@@ -7044,6 +7077,20 @@ impl MeetingView {
             self.transcript_rem = window.rem_size();
             self.transcript_list
                 .remeasure_items(0..self.transcript_list.item_count());
+            self.hint_transcript_row_heights();
+            self.transcript_hinted_width = None;
+        } else {
+            // GPUI clears `size_hint` on first layout and width changes; re-seed
+            // uniform row-height estimates once the viewport width settles so
+            // scrolling upward from deep in a long transcript stays proportional
+            // without measuring all rows up front.
+            let viewport_width = self.transcript_list.viewport_bounds().size.width;
+            if viewport_width > gpui::Pixels::ZERO
+                && self.transcript_hinted_width != Some(viewport_width)
+            {
+                self.transcript_hinted_width = Some(viewport_width);
+                self.hint_transcript_row_heights();
+            }
         }
         let state = self.state.read(cx);
         let data_dir = &state.paths().data_dir;
@@ -7068,34 +7115,28 @@ impl MeetingView {
                 }
                 _ => {
                     let asr = asr.clone();
-                    self.word_tip_model = Some((asr.clone(), None));
-                    let task = state.run_cli(
-                        super::settings::args(["models", "list"]),
-                        ChildKind::Command,
-                        cx,
-                    );
-                    cx.spawn(async move |this, cx| {
-                        let accepts_words = task
-                            .await
-                            .ok()
-                            .map(|reply| super::settings::parse_models_list(&reply))
-                            .is_some_and(|list| {
-                                list.rows
-                                    .iter()
-                                    .any(|row| row.id == asr && row.accepts_hotwords == Some(true))
-                            });
-                        let _ = this.update(cx, |this, cx| {
-                            if this
-                                .word_tip_model
-                                .as_ref()
-                                .is_some_and(|(model, _)| model == &asr)
-                            {
-                                this.word_tip_model = Some((asr, Some(accepts_words)));
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+                    let catalog = state.model_catalog().clone();
+                    let loaded = catalog.read(cx).loaded();
+                    if loaded {
+                        let accepts_words = catalog.read(cx).error().is_none()
+                            && catalog
+                                .read(cx)
+                                .list()
+                                .rows
+                                .iter()
+                                .any(|row| row.id == asr && row.accepts_hotwords == Some(true));
+                        self.word_tip_model = Some((asr, Some(accepts_words)));
+                        if accepts_words {
+                            self.setup_tips[0] =
+                                Some(crate::ui::once::claim(data_dir, "setup-words-tip"));
+                        }
+                    } else {
+                        self.word_tip_model = Some((asr, None));
+                        cx.spawn(async move |_, cx| {
+                            catalog.update(cx, |catalog, cx| catalog.ensure_loaded(cx));
+                        })
+                        .detach();
+                    }
                 }
             }
         }
@@ -12696,6 +12737,12 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
         handle
             .update(&mut visual, |view, window, cx| {
+                // Virtualized list must not measure all 1,500 rows on open.
+                assert!(
+                    view.transcript_row_builds.get() < 150,
+                    "initial open built {} rows (expected virtualized viewport only)",
+                    view.transcript_row_builds.get()
+                );
                 view.select_transcript_row(0, window, cx);
                 view.transcript_row_builds.reset();
             })
@@ -12729,7 +12776,7 @@ mod tests {
         handle
             .update(&mut visual, |view, window, cx| {
                 assert_eq!(view.transcript_cursor, Some(0));
-                view.transcript_list.scroll_to_reveal_item(1000);
+                kit::show_list_item(&view.transcript_list, 1000);
                 cx.notify();
                 assert!(view.transcript_rows[0].is_focused(window));
             })

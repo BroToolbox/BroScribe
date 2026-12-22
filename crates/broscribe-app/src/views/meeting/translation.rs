@@ -99,6 +99,7 @@ impl MeetingView {
                     start..start + self.transcript_rows.len(),
                     self.transcript_rows.iter().cloned().map(Some),
                 );
+                self.hint_transcript_row_heights();
             }
         }
     }
@@ -154,6 +155,7 @@ impl MeetingView {
             start..start + self.transcript_rows.len(),
             self.transcript_rows.iter().cloned().map(Some),
         );
+        self.hint_transcript_row_heights();
         cx.notify();
     }
 

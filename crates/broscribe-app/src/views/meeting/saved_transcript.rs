@@ -225,7 +225,7 @@ fn line_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> S
     line.speaker_display_name(NameStyle::Plain)
 }
 
-fn line_speaker_key(line: &TranscriptLine) -> String {
+pub(super) fn line_speaker_key(line: &TranscriptLine) -> String {
     if let Some(person) = &line.person_id {
         person.to_string()
     } else if let Some(speaker) = line.speaker {
@@ -273,6 +273,16 @@ impl MeetingView {
         scroll
     }
 
+    /// Gives unmeasured transcript rows a rough height estimate scaled to the
+    /// active reading text size so scrolling upward from deep in a long
+    /// transcript stays proportional without measuring all rows up front.
+    pub(super) fn hint_transcript_row_heights(&self) {
+        let _ = self
+            .transcript_list
+            .clone()
+            .with_uniform_item_height((self.transcript_rem * 4.5).max(px(48.)));
+    }
+
     pub(super) fn set_stacked(&mut self, stacked: bool) {
         if stacked == self.stacked {
             return;
@@ -281,6 +291,7 @@ impl MeetingView {
         if stacked {
             self.transcript_list
                 .splice_focusable(0..0, [Some(self.page_start_focus.clone())]);
+            self.hint_transcript_row_heights();
         } else {
             self.transcript_list.splice(0..1, 0);
         }
@@ -292,7 +303,7 @@ impl MeetingView {
     }
 
     pub(super) fn new_transcript_list(cx: &Context<Self>) -> ListState {
-        let list = kit::list_state(ListAlignment::Top, px(400.)).measure_all();
+        let list = kit::list_state(ListAlignment::Top, px(600.));
         let view = cx.weak_entity();
         list.set_scroll_handler(move |_, window, cx| {
             let view = view.clone();
@@ -445,6 +456,7 @@ impl MeetingView {
                 start..start + old_len,
                 self.transcript_rows.iter().cloned().map(Some),
             );
+            self.hint_transcript_row_heights();
         }
         self.transcript_cursor = cursor.and_then(index_of);
         if let Some(ix) = top.and_then(index_of) {
@@ -474,10 +486,7 @@ impl MeetingView {
             return;
         };
         let item = self.transcript_item(row);
-        if let Some(handle) = self.transcript_rows.get(row).cloned() {
-            self.transcript_list
-                .splice_focusable(item..item + 1, [Some(handle)]);
-        }
+        self.transcript_list.remeasure_items(item..item + 1);
     }
 
     pub(super) fn stop_transcript_edit_previews(&mut self, cx: &mut Context<Self>) {
@@ -1744,10 +1753,18 @@ impl MeetingView {
         self.transcript_line_rows.get(line).copied().flatten()
     }
 
+    fn reveal_item(&self, item: usize) {
+        let list = self.place_transcript();
+        if self.transcript_hinted_width.is_some() {
+            list.scroll_to_reveal_item(item);
+        } else {
+            kit::show_list_item(list, item);
+        }
+    }
+
     pub(super) fn reveal_transcript_line(&self, ix: usize) {
         if let Some(row) = self.transcript_row(ix) {
-            self.place_transcript()
-                .scroll_to_reveal_item(self.transcript_item(row));
+            self.reveal_item(self.transcript_item(row));
         }
     }
 
@@ -1771,13 +1788,12 @@ impl MeetingView {
     }
 
     fn transcript_row_outside(&self, ix: usize) -> bool {
-        self.transcript_list
-            .item_is_above_viewport(self.transcript_item(ix))
-            == Some(true)
-            || self
-                .transcript_list
-                .item_is_below_viewport(self.transcript_item(ix))
-                == Some(true)
+        if self.transcript_list.viewport_bounds().size.height <= gpui::Pixels::ZERO {
+            return false;
+        }
+        let item = self.transcript_item(ix);
+        self.transcript_list.item_is_above_viewport(item) != Some(false)
+            || self.transcript_list.item_is_below_viewport(item) != Some(false)
     }
 
     pub(super) fn active_transcript_row(&self) -> Option<usize> {
@@ -1806,8 +1822,7 @@ impl MeetingView {
 
     pub(super) fn select_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.transcript_cursor = Some(ix);
-        self.place_transcript()
-            .scroll_to_reveal_item(self.transcript_item(ix));
+        self.reveal_item(self.transcript_item(ix));
         self.transcript_rows[ix].focus(window, cx);
         cx.notify();
     }
@@ -2075,22 +2090,23 @@ impl MeetingView {
         let lines = meeting.map_or(&[][..], |data| data.lines.as_slice());
         let locale = i18n::locale(cx);
         let speaker = i18n::t_in(locale, Key::MeetingTranscriptSpeaker);
-        let mut options = vec![OptionItem::new(
+        let mut options =
+            Vec::with_capacity(1 + meeting.map_or(0, |data| data.transcript_speaker_keys.len()));
+        options.push(OptionItem::new(
             "",
             i18n::t_in(locale, Key::ActionsEveryone),
-        )];
-        let mut seen = std::collections::HashSet::new();
+        ));
         let mut selected_label = None;
         if let Some(data) = meeting {
-            for line in lines {
-                let key = line_speaker_key(line);
-                if seen.insert(key.clone()) {
-                    let label = line_label_in(locale, data, line);
-                    if key == self.transcript_speaker {
-                        selected_label = Some(label.clone());
-                    }
-                    options.push(OptionItem::new(key, label));
+            for (key, line_ix) in &data.transcript_speaker_keys {
+                let Some(line) = data.lines.get(*line_ix) else {
+                    continue;
+                };
+                let label = line_label_in(locale, data, line);
+                if key == &self.transcript_speaker {
+                    selected_label = Some(label.clone());
                 }
+                options.push(OptionItem::new(key.clone(), label));
             }
         }
         div()

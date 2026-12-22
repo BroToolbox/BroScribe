@@ -4336,9 +4336,109 @@ pub struct MeetingVoiceReview {
     pub too_short: Vec<SpeakerId>,
 }
 
-/// The naming queue the index counts per meeting (`unnamed_voice_count`):
-/// recurring-voice promotion included. `None` when the library has no index.
-fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQueue>> {
+#[derive(PartialEq, Eq)]
+struct MeetingVoiceReviewsCacheKey {
+    lib_root: std::path::PathBuf,
+    revision: crate::index::IndexRevision,
+    min_speech_bits: u64,
+    speaker_model: String,
+    auto_name_bits: Option<u32>,
+}
+
+struct CachedMeetingVoiceReviews {
+    key: MeetingVoiceReviewsCacheKey,
+    reviews: std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>,
+}
+
+static MEETING_VOICE_REVIEWS_CACHE: std::sync::Mutex<
+    std::collections::VecDeque<CachedMeetingVoiceReviews>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn voice_reviews_from_queue(queue: ReviewQueue) -> BTreeMap<MeetingId, MeetingVoiceReview> {
+    let mut map = BTreeMap::<MeetingId, MeetingVoiceReview>::new();
+    for entry in queue.entries {
+        if entry.too_short {
+            map.entry(entry.item.meeting_id)
+                .or_default()
+                .too_short
+                .push(entry.item.speaker_id);
+        } else if entry.needs_name() {
+            map.entry(entry.item.meeting_id)
+                .or_default()
+                .needs_names
+                .push(entry.item.speaker_id);
+        }
+    }
+    map
+}
+
+/// Per-meeting Review placements from an already-open index snapshot, reusing
+/// an 8-entry LRU cache keyed on `(lib_root, IndexRevision, review config)`
+/// whenever `pending` is empty and no disk probe ran. Shared across library
+/// search (`MeetingVoices`), meeting views (`meeting_voice_review`) and
+/// library-wide badge counts (`library_review_speaker_counts`).
+pub(crate) fn indexed_meeting_voice_reviews(
+    lib: &Library,
+    index: &Index,
+    config: &Config,
+    pending: &BTreeSet<MeetingId>,
+) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
+    let cache_key = if pending.is_empty() {
+        let model = &config.profile.speaker_embedding;
+        Some(MeetingVoiceReviewsCacheKey {
+            lib_root: lib.root().to_path_buf(),
+            revision: index.read_revision()?,
+            min_speech_bits: config.review_min_speech_s().to_bits(),
+            speaker_model: model.clone(),
+            auto_name_bits: config
+                .thresholds(model)
+                .and_then(|t| t.auto_name)
+                .map(f32::to_bits),
+        })
+    } else {
+        None
+    };
+    if let Some(key) = &cache_key {
+        let mut cache = MEETING_VOICE_REVIEWS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|entry| entry.key == *key) {
+            let entry = cache.remove(pos).expect("position came from cache");
+            let hit = std::sync::Arc::clone(&entry.reviews);
+            cache.push_back(entry);
+            return Ok(hit);
+        }
+    }
+    let (queue, used_disk_probe) =
+        indexed_meeting_naming_queue_tracked(lib, index, config, pending)?;
+    let reviews = std::sync::Arc::new(voice_reviews_from_queue(queue));
+    if let Some(key) = cache_key
+        && !used_disk_probe
+    {
+        let mut cache = MEETING_VOICE_REVIEWS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+            cache.remove(pos);
+        }
+        if cache.len() == 8 {
+            cache.pop_front();
+        }
+        cache.push_back(CachedMeetingVoiceReviews {
+            key,
+            reviews: std::sync::Arc::clone(&reviews),
+        });
+    }
+    Ok(reviews)
+}
+
+/// The naming-queue placements the index counts per meeting
+/// (`unnamed_voice_count`): recurring-voice promotion included. `None` when
+/// the library has no index.
+fn indexed_voice_reviews(
+    lib: &Library,
+    config: &Config,
+) -> Result<Option<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>>> {
     let index = match Index::open_unmigrated(lib.root()) {
         Ok(index) => index,
         Err(Error::NotFound(_)) => return Ok(None),
@@ -4348,10 +4448,11 @@ fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQ
         .read_snapshot(|| {
             let pending_state = Index::pending_review_state(lib.root())?;
             if !pending_state.rebuild && index.review_evidence_ready()? {
-                indexed_meeting_naming_queue_tracked(lib, &index, config, &pending_state.meetings)
-                    .map(|(queue, _)| queue)
+                indexed_meeting_voice_reviews(lib, &index, config, &pending_state.meetings)
             } else {
-                configured_review_queue(lib, config)
+                Ok(std::sync::Arc::new(voice_reviews_from_queue(
+                    configured_review_queue(lib, config)?,
+                )))
             }
         })
         .map(Some)
@@ -4470,27 +4571,16 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
     Ok(finish_review_queue(entries, groups, min))
 }
 
-fn naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
-    match indexed_naming_queue(lib, config)? {
-        Some(queue) => Ok(queue),
-        None => file_naming_queue(lib, config),
+fn meeting_voice_reviews(
+    lib: &Library,
+    config: &Config,
+) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
+    match indexed_voice_reviews(lib, config)? {
+        Some(reviews) => Ok(reviews),
+        None => Ok(std::sync::Arc::new(voice_reviews_from_queue(
+            file_naming_queue(lib, config)?,
+        ))),
     }
-}
-
-fn voice_review_of(queue: &ReviewQueue, meeting: &MeetingId) -> MeetingVoiceReview {
-    let mut review = MeetingVoiceReview::default();
-    for entry in queue
-        .entries
-        .iter()
-        .filter(|entry| &entry.item.meeting_id == meeting)
-    {
-        if entry.too_short {
-            review.too_short.push(entry.item.speaker_id);
-        } else if entry.needs_name() {
-            review.needs_names.push(entry.item.speaker_id);
-        }
-    }
-    review
 }
 
 /// Actionable unnamed voices and voices set aside as too short, read together.
@@ -4501,8 +4591,8 @@ pub fn meeting_voice_review(
     config: &Config,
     meeting: &Meeting,
 ) -> Result<MeetingVoiceReview> {
-    let queue = naming_queue(lib, config)?;
-    Ok(voice_review_of(&queue, &meeting.id))
+    let reviews = meeting_voice_reviews(lib, config)?;
+    Ok(reviews.get(&meeting.id).cloned().unwrap_or_default())
 }
 
 /// How many voices of `meeting` are still to be named in Review: the
@@ -4535,14 +4625,16 @@ pub fn library_review_speaker_counts(
     lib: &Library,
     config: &Config,
 ) -> Result<LibrarySpeakerCounts> {
+    let reviews = meeting_voice_reviews(lib, config)?;
     let mut per_meeting = BTreeMap::new();
-    let queue = naming_queue(lib, config)?;
-    for entry in queue.entries.iter().filter(|entry| entry.needs_name()) {
-        *per_meeting
-            .entry(entry.item.meeting_id.clone())
-            .or_default() += 1;
+    let mut total = 0usize;
+    for (id, review) in reviews.iter() {
+        let count = review.needs_names.len();
+        if count > 0 {
+            per_meeting.insert(id.clone(), count);
+            total += count;
+        }
     }
-    let total = per_meeting.values().sum();
     Ok(LibrarySpeakerCounts { per_meeting, total })
 }
 
