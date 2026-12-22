@@ -415,26 +415,70 @@ fn seed_people(
     index: &mut Index,
     contacts: &[Contact],
 ) -> Result<(usize, usize)> {
+    use std::collections::{BTreeSet, HashMap};
+
     let lib = tx.library().clone();
+    let mut people = lib.list_people()?;
+    let mut by_email: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let register = |idx: usize,
+                    p: &Person,
+                    by_email: &mut HashMap<String, usize>,
+                    by_name: &mut HashMap<String, usize>| {
+        for e in &p.emails {
+            let k = fold(e);
+            if !k.is_empty() {
+                by_email.entry(k).or_insert(idx);
+            }
+        }
+        let n = fold(&p.name);
+        if !n.is_empty() {
+            by_name.entry(n).or_insert(idx);
+        }
+        for a in &p.aliases {
+            let k = fold(a);
+            if !k.is_empty() {
+                by_name.entry(k).or_insert(idx);
+            }
+        }
+    };
+    for (idx, p) in people.iter().enumerate() {
+        register(idx, p, &mut by_email, &mut by_name);
+    }
+
     let (mut created, mut updated) = (0, 0);
+    let mut dirty = BTreeSet::new();
     for c in contacts {
         let mut found = None;
         for e in &c.emails {
-            if let Some(p) = lib.find_person_by_email(e)? {
-                found = Some(p);
+            let k = fold(e);
+            if !k.is_empty()
+                && let Some(&idx) = by_email.get(&k)
+            {
+                found = Some(idx);
                 break;
             }
         }
         if found.is_none()
             && let Some(n) = &c.name
         {
-            found = lib.find_person_by_name(n)?;
+            let k = fold(n);
+            if !k.is_empty() {
+                found = by_name.get(&k).copied();
+            }
         }
         match found {
-            Some(mut p) => {
-                if add_emails(&mut p, &c.emails) {
-                    tx.save_person(&p)?;
-                    index.upsert_person(tx, &p)?;
+            Some(idx) => {
+                let p = &mut people[idx];
+                if add_emails(p, &c.emails) {
+                    for e in &p.emails {
+                        let k = fold(e);
+                        if !k.is_empty() {
+                            by_email.entry(k).or_insert(idx);
+                        }
+                    }
+                    tx.save_person(p)?;
+                    dirty.insert(idx);
                     updated += 1;
                 }
             }
@@ -447,10 +491,17 @@ fn seed_people(
                 let mut p = Person::new(lib.new_person_id(), name);
                 add_emails(&mut p, &c.emails);
                 tx.save_person(&p)?;
-                index.upsert_person(tx, &p)?;
+                let idx = people.len();
+                register(idx, &p, &mut by_email, &mut by_name);
+                people.push(p);
+                dirty.insert(idx);
                 created += 1;
             }
         }
+    }
+    if !dirty.is_empty() {
+        let changed: Vec<Person> = dirty.into_iter().map(|idx| people[idx].clone()).collect();
+        index.upsert_people(tx, &changed)?;
     }
     Ok((created, updated))
 }

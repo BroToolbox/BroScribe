@@ -147,6 +147,10 @@ impl Asr for WhisperAsr {
         true
     }
 
+    fn pads_to_window(&self) -> bool {
+        true
+    }
+
     fn set_hotwords(&mut self, terms: &[String]) -> Result<()> {
         if terms == self.last_hotwords.as_slice() {
             return Ok(());

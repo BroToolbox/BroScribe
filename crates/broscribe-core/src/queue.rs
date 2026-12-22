@@ -607,6 +607,36 @@ pub struct InvalidJob {
 }
 
 /// Every job record read in one pass of the queue folder, at one time:
+/// Snapshot of currently active, edit-blocking jobs (`kind != TRANSLATE_KIND`)
+/// captured once under the queue lock so multi-meeting checks avoid re-locking
+/// and re-listing `.queue/` for every meeting.
+#[derive(Clone, Debug, Default)]
+pub struct ActiveJobSnapshot {
+    jobs: Vec<Job>,
+}
+
+impl ActiveJobSnapshot {
+    /// Returns `Error::LibraryBusy` when any active job in this snapshot
+    /// (excluding `ignored` kinds) refers to `meeting`.
+    pub fn check_meeting_idle_except(
+        &self,
+        meeting: &crate::schema::Meeting,
+        ignored: &[&str],
+    ) -> Result<()> {
+        match self
+            .jobs
+            .iter()
+            .find(|job| !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting))
+        {
+            Some(job) => Err(Error::LibraryBusy(format!(
+                "{} (a {} job is working on this meeting; try again when it ends)",
+                meeting.id, job.kind
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// listings, scheduling order and diagnostics computed from it agree.
 #[derive(Clone, Debug)]
 pub struct QueueSnapshot {
@@ -1378,18 +1408,43 @@ impl Queue {
         meeting: &crate::schema::Meeting,
         ignored: &[&str],
     ) -> Result<()> {
+        Self::active_jobs_readonly(lib_root)?.check_meeting_idle_except(meeting, ignored)
+    }
+
+    /// Snapshot of currently active, edit-blocking jobs without creating
+    /// `.queue/` or lock files. Used by multi-meeting read-only passes
+    /// (`identity re-resolve --dry-run`) so the queue is locked and listed
+    /// once instead of once per meeting.
+    pub fn active_jobs_readonly(lib_root: impl AsRef<Path>) -> Result<ActiveJobSnapshot> {
         let root = lib_root.as_ref();
         let Some(_q) = QueueLock::acquire_existing(root, QueueLock::DEFAULT_WAIT)? else {
-            return Ok(());
+            return Ok(ActiveJobSnapshot { jobs: Vec::new() });
         };
-        Self {
+        let queue = Self {
             root: root.to_path_buf(),
             dir: root.join(paths::QUEUE_DIR),
             heartbeat: Self::DEFAULT_HEARTBEAT,
             #[cfg(test)]
             lease_clock: None,
-        }
-        .meeting_idle_locked(meeting, ignored)
+        };
+        queue.active_jobs_locked()
+    }
+
+    /// Snapshot of currently active, edit-blocking jobs under the queue lock.
+    pub fn active_jobs(&self) -> Result<ActiveJobSnapshot> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        self.active_jobs_locked()
+    }
+
+    fn active_jobs_locked(&self) -> Result<ActiveJobSnapshot> {
+        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
+        let at = now();
+        let jobs = self
+            .all_jobs()?
+            .into_iter()
+            .filter(|job| job.kind != TRANSLATE_KIND && job.is_active(at, stale_after))
+            .collect();
+        Ok(ActiveJobSnapshot { jobs })
     }
 
     /// The check of [`Queue::check_meeting_idle_except`], under the queue
@@ -1399,23 +1454,8 @@ impl Queue {
         meeting: &crate::schema::Meeting,
         ignored: &[&str],
     ) -> Result<()> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
-        let at = now();
-        match self.all_jobs()?.into_iter().find(|job| {
-            !ignored.contains(&job.kind.as_str())
-                // A translation only reads the transcript and publishes
-                // against its enqueue-time fingerprint: an edit makes it
-                // fail as stale, so it never blocks one.
-                && job.kind != TRANSLATE_KIND
-                && job.is_active(at, stale_after)
-                && job_refers_to(job, meeting)
-        }) {
-            Some(job) => Err(Error::LibraryBusy(format!(
-                "{} (a {} job is working on this meeting; try again when it ends)",
-                meeting.id, job.kind
-            ))),
-            None => Ok(()),
-        }
+        self.active_jobs_locked()?
+            .check_meeting_idle_except(meeting, ignored)
     }
 
     /// Job `id` when it exists, checked to hold `(kind, key)` and not to keep

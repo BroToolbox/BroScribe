@@ -67,22 +67,34 @@ pub fn analyze(samples: &[f32], models: &mut ModelSet, opts: AnalyzeOptions) -> 
 
 /// [`analyze`] with the meeting's language spans: speech is split at span
 /// boundaries and each piece is decoded in its span's language
-/// ([`transcribe_speech`]).
+/// ([`transcribe_speech`]). VAD+ASR and diarization operate on independent
+/// models over the same read-only PCM buffer, so they run concurrently.
 pub fn analyze_with_languages(
     samples: &[f32],
     models: &mut ModelSet,
     opts: AnalyzeOptions,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let asr_regions = if opts.run_asr {
-        transcribe_speech(samples, models, languages)?
+    let (asr_regions, diar) = if opts.run_asr {
+        let vad = models.vad.as_mut();
+        let asr = models.asr.as_ref();
+        let diarizer = &mut models.diarizer;
+        std::thread::scope(|s| {
+            let diar_handle = s.spawn(move || diarizer.diarize(samples));
+            let asr_res = transcribe_regions(samples, vad, asr, languages);
+            let diar_res = match diar_handle.join() {
+                Ok(res) => res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            (asr_res, diar_res)
+        })
     } else {
-        Vec::new()
+        (Ok(Vec::new()), models.diarizer.diarize(samples))
     };
     assemble(
         samples,
-        asr_regions,
-        label_turns(&models.diarizer.diarize(samples)?),
+        asr_regions?,
+        label_turns(&diar?),
         Some(models.embedder.as_ref()),
     )
 }
@@ -104,13 +116,19 @@ pub fn analyze_ephemeral(
     models: &mut ModelSet,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let regions = transcribe_speech(samples, models, languages)?;
-    assemble(
-        samples,
-        regions,
-        label_turns(&models.diarizer.diarize(samples)?),
-        None,
-    )
+    let vad = models.vad.as_mut();
+    let asr = models.asr.as_ref();
+    let diarizer = &mut models.diarizer;
+    let (regions, diar) = std::thread::scope(|s| {
+        let diar_handle = s.spawn(move || diarizer.diarize(samples));
+        let asr_res = transcribe_regions(samples, vad, asr, languages);
+        let diar_res = match diar_handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (asr_res, diar_res)
+    });
+    assemble(samples, regions?, label_turns(&diar?), None)
 }
 
 /// Same as [`analyze_ephemeral`], using [`broscribe_models::EphemeralModels`]
@@ -120,13 +138,19 @@ pub fn analyze_ephemeral_models(
     models: &mut broscribe_models::EphemeralModels,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let regions = transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)?;
-    assemble(
-        samples,
-        regions,
-        label_turns(&models.diarizer.diarize(samples)?),
-        None,
-    )
+    let vad = models.vad.as_mut();
+    let asr = models.asr.as_ref();
+    let diarizer = &mut models.diarizer;
+    let (regions, diar) = std::thread::scope(|s| {
+        let diar_handle = s.spawn(move || diarizer.diarize(samples));
+        let asr_res = transcribe_regions(samples, vad, asr, languages);
+        let diar_res = match diar_handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (asr_res, diar_res)
+    });
+    assemble(samples, regions?, label_turns(&diar?), None)
 }
 
 fn assemble(
@@ -159,24 +183,42 @@ pub fn transcribe_speech(
     transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)
 }
 
+/// Maximum silence gap merged between consecutive VAD segments for
+/// fixed-window ASR runtimes (e.g. Whisper's 30 s mel encoder).
+const PADDED_ASR_MERGE_GAP_S: f64 = 1.5;
+
 pub(crate) fn transcribe_regions(
     samples: &[f32],
     vad: &mut dyn Vad,
     asr: &dyn Asr,
     languages: &[LanguageSpan],
 ) -> Result<Vec<AsrRegion>> {
-    let mut regions = Vec::new();
+    let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
     for seg in vad.segments(samples)? {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
-            for (start, end) in split_even(range, MAX_ASR_S) {
-                let audio = slice_s(samples, start, end);
-                let out = match lang {
-                    Some(l) => asr.transcribe_with(audio, Some(l))?,
-                    None => asr.transcribe(audio)?,
-                };
-                let words = tokens_to_words(&out.tokens, start);
-                regions.push(((start, end), words, out.text));
+            if asr.pads_to_window()
+                && let Some(((prev_start, prev_end), prev_lang)) = pieces.last_mut()
+                && *prev_lang == lang
+                && range.0 >= *prev_end
+                && range.0 - *prev_end <= PADDED_ASR_MERGE_GAP_S
+                && range.1 - *prev_start <= MAX_ASR_S
+            {
+                *prev_end = prev_end.max(range.1);
+                continue;
             }
+            pieces.push((range, lang));
+        }
+    }
+    let mut regions = Vec::new();
+    for (range, lang) in pieces {
+        for (start, end) in split_even(range, MAX_ASR_S) {
+            let audio = slice_s(samples, start, end);
+            let out = match lang {
+                Some(l) => asr.transcribe_with(audio, Some(l))?,
+                None => asr.transcribe(audio)?,
+            };
+            let words = tokens_to_words(&out.tokens, start);
+            regions.push(((start, end), words, out.text));
         }
     }
     Ok(regions)
@@ -1305,5 +1347,95 @@ mod bounded_embedding_tests {
                 broscribe_core::identity::cosine(&centroid.vector().unwrap(), &expected) > 0.99
             );
         }
+    }
+
+    #[test]
+    fn padded_asr_coalesces_adjacent_same_language_vad_regions_only() {
+        use std::sync::Mutex;
+
+        struct FixedVad(Vec<broscribe_models::SpeechSegment>);
+        impl Vad for FixedVad {
+            fn segments(&mut self, _: &[f32]) -> Result<Vec<broscribe_models::SpeechSegment>> {
+                Ok(self.0.clone())
+            }
+        }
+        struct RecordingAsr {
+            padded: bool,
+            calls: Mutex<Vec<(usize, Option<String>)>>,
+        }
+        impl Asr for RecordingAsr {
+            fn transcribe(&self, samples: &[f32]) -> Result<broscribe_models::AsrOutput> {
+                self.transcribe_with(samples, None)
+            }
+            fn transcribe_with(
+                &self,
+                samples: &[f32],
+                language: Option<&str>,
+            ) -> Result<broscribe_models::AsrOutput> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((samples.len(), language.map(str::to_owned)));
+                Ok(broscribe_models::AsrOutput {
+                    text: "ok".into(),
+                    tokens: Vec::new(),
+                })
+            }
+            fn accepts_hotwords(&self) -> bool {
+                false
+            }
+            fn pads_to_window(&self) -> bool {
+                self.padded
+            }
+        }
+
+        let audio = vec![0.0_f32; 40 * 16_000];
+        let segs = vec![
+            broscribe_models::SpeechSegment {
+                start_s: 0.0,
+                end_s: 2.0,
+            },
+            broscribe_models::SpeechSegment {
+                start_s: 3.0,
+                end_s: 5.0,
+            },
+            broscribe_models::SpeechSegment {
+                start_s: 8.0,
+                end_s: 10.0,
+            },
+            broscribe_models::SpeechSegment {
+                start_s: 10.5,
+                end_s: 12.0,
+            },
+        ];
+        let languages = vec![LanguageSpan {
+            lang: "pt".into(),
+            from_s: 10.0,
+            to_s: 15.0,
+        }];
+
+        // Padded ASR (Whisper) merges [0,2]+[3,5] (gap 1.0s, same lang None),
+        // keeps [8,10] separate (gap 3.0s > 1.5s), and keeps [10.5,12] separate (lang "pt").
+        let padded = RecordingAsr {
+            padded: true,
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut vad = FixedVad(segs.clone());
+        let regions = transcribe_regions(&audio, &mut vad, &padded, &languages).unwrap();
+        assert_eq!(regions.len(), 3);
+        assert_eq!(regions[0].0, (0.0, 5.0));
+        assert_eq!(regions[1].0, (8.0, 10.0));
+        assert_eq!(regions[2].0, (10.5, 12.0));
+        assert_eq!(padded.calls.lock().unwrap().len(), 3);
+
+        // Non-padded ASR keeps all 4 VAD regions distinct.
+        let unpadded = RecordingAsr {
+            padded: false,
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut vad = FixedVad(segs);
+        let regions = transcribe_regions(&audio, &mut vad, &unpadded, &languages).unwrap();
+        assert_eq!(regions.len(), 4);
+        assert_eq!(unpadded.calls.lock().unwrap().len(), 4);
     }
 }

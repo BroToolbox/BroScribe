@@ -403,21 +403,21 @@ pub fn refresh_publication(
     })
 }
 
-fn refresh_publication_using(
+fn refresh_publication_using<M: std::borrow::Borrow<TextModel>>(
     lib: &Library,
     publication: &SearchPublication,
     config: &Config,
     confirmation: &str,
     data_dir: &Path,
-    model_slot: &mut Option<TextModel>,
-    load_model: impl FnOnce() -> Result<TextModel>,
+    model_slot: &mut Option<M>,
+    load_model: impl FnOnce() -> Result<M>,
 ) -> Result<()> {
     let run = || {
         check_search_confirmation(config, data_dir, Some(confirmation))?;
         if model_slot.is_none() {
             *model_slot = Some(load_model()?);
         }
-        if let Some(embedder) = model_slot.as_ref().and_then(TextModel::embedder) {
+        if let Some(embedder) = model_slot.as_ref().and_then(|m| m.borrow().embedder()) {
             embed_missing_bound(
                 lib,
                 embedder,
@@ -480,6 +480,35 @@ pub fn refresh_publications(
         secrets,
         execution,
     )
+}
+
+/// Refresh a set of exact revisions under the initiating configuration,
+/// loading the text model through `load_model` at most once (so long-lived
+/// servers like MCP can reuse their warm [`TextModel`] cache).
+pub fn refresh_publications_with<M: std::borrow::Borrow<TextModel>>(
+    lib: &Library,
+    publications: &[SearchPublication],
+    config: &Config,
+    data_dir: &Path,
+    mut load_model: impl FnMut() -> Result<M>,
+) -> Result<()> {
+    if publications.is_empty() {
+        return Ok(());
+    }
+    let confirmation = search_confirmation(config, data_dir)?;
+    let mut model = None;
+    for publication in publications {
+        refresh_publication_using(
+            lib,
+            publication,
+            config,
+            &confirmation,
+            data_dir,
+            &mut model,
+            &mut load_model,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn refresh_publications_bound(

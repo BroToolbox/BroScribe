@@ -331,6 +331,7 @@ fn plan_meeting(
     base: &Meeting,
     model: &str,
     thresholds: Option<&Thresholds>,
+    invitees: bool,
     live: &broscribe_core::config::LiveConfig,
     activity_mode: UiSpeakerNaming,
     caption_people: Option<&mut Vec<Person>>,
@@ -339,13 +340,7 @@ fn plan_meeting(
     let mut meeting = base.clone();
     crate::live_identity::recheck_meeting(lib, &mut meeting)?;
     let states = caption_replay::speaker_states(&meeting);
-    crate::finish::resolve_identities(
-        &mut meeting,
-        model,
-        people,
-        thresholds,
-        lib.invitees_for_suggestions(),
-    )?;
+    crate::finish::resolve_identities(&mut meeting, model, people, thresholds, invitees)?;
     let mut captions = CaptionWrites::default();
     if broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl")) {
         let mut stored;
@@ -473,6 +468,31 @@ pub(crate) fn visit(
     activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Visit> {
+    visit_with_active_jobs(
+        lib,
+        meetings,
+        id,
+        evidence,
+        thresholds,
+        live,
+        activity_mode,
+        kept_captions,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_with_active_jobs(
+    lib: &Library,
+    meetings: &Meetings<'_>,
+    id: &MeetingId,
+    evidence: &mut Evidence,
+    thresholds: Option<&Thresholds>,
+    live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
+    kept_captions: &mut Option<PathBuf>,
+    active_jobs: Option<&broscribe_core::queue::ActiveJobSnapshot>,
+) -> Result<Visit> {
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
         Ok(found) => found,
         Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
@@ -482,12 +502,17 @@ pub(crate) fn visit(
     if meeting.processing.status != ProcessingStatus::Done {
         return Ok(Visit::Skipped);
     }
-    match Queue::open(lib.root())?.check_meeting_idle_except(&meeting, IGNORED_BUSY) {
+    let idle = match active_jobs {
+        Some(snapshot) => snapshot.check_meeting_idle_except(&meeting, IGNORED_BUSY),
+        None => Queue::open(lib.root())?.check_meeting_idle_except(&meeting, IGNORED_BUSY),
+    };
+    match idle {
         Ok(()) => {}
         Err(Error::LibraryBusy(_)) => return Ok(Visit::Busy),
         Err(e) => return Err(e),
     }
     evidence.check(lib)?;
+    let invitees = lib.invitees_for_suggestions();
     match plan_meeting(
         lib,
         &dir,
@@ -495,6 +520,7 @@ pub(crate) fn visit(
         &meeting,
         &evidence.model,
         thresholds,
+        invitees,
         live,
         activity_mode,
         None,
@@ -521,6 +547,7 @@ pub(crate) fn visit(
                 &full,
                 &evidence.model,
                 thresholds,
+                invitees,
                 live,
                 activity_mode,
                 None,
@@ -772,6 +799,8 @@ fn plan_meetings(
 ) -> Result<Vec<MeetingPlan>> {
     let people = ops::load_person_samples(lib, model)?;
     let mut caption_people = lib.list_people()?;
+    let active_jobs = Queue::active_jobs_readonly(lib.root())?;
+    let invitees = lib.invitees_for_suggestions();
     let mut bindings = CaptionBindings::new();
     let mut out = Vec::new();
     let mut dirs = lib.list_meeting_dirs()?;
@@ -783,36 +812,68 @@ fn plan_meetings(
             .map(|(_, suffix)| suffix.to_owned())
     });
     for dir in dirs {
-        let base = lib.load_meeting_at(&dir)?;
-        if base.processing.status != ProcessingStatus::Done {
+        let probe = lib.load_meeting_without_words_at(&dir)?;
+        if probe.processing.status != ProcessingStatus::Done {
             continue;
         }
-        match Queue::check_meeting_idle_readonly(lib.root(), &base, IGNORED_BUSY) {
+        match active_jobs.check_meeting_idle_except(&probe, IGNORED_BUSY) {
             Ok(()) => {}
             Err(Error::LibraryBusy(_)) => {
-                out.push(MeetingPlan::busy(base.id.clone()));
+                out.push(MeetingPlan::busy(probe.id.clone()));
                 continue;
             }
             Err(e) => return Err(e),
         }
         let mut kept = None;
-        if let Some(p) = plan_meeting(
+        let has_captions = broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl"));
+        let mut probe_people;
+        let probe_caption_people = if has_captions {
+            probe_people = caption_people.clone();
+            Some(&mut probe_people)
+        } else {
+            None
+        };
+        let planned = match plan_meeting(
             lib,
             &dir,
             &people,
-            &base,
+            &probe,
             model,
             thresholds,
+            invitees,
             live,
             activity_mode,
-            Some(&mut caption_people),
+            probe_caption_people,
             &mut kept,
         )? {
+            None => None,
+            Some(_) => {
+                // Reload the complete meeting (including `words`) so
+                // `Planned::approval` hashes the exact canonical record that
+                // confirmed execution writes.
+                let full = lib.load_meeting_at(&dir)?;
+                kept = None;
+                plan_meeting(
+                    lib,
+                    &dir,
+                    &people,
+                    &full,
+                    model,
+                    thresholds,
+                    invitees,
+                    live,
+                    activity_mode,
+                    Some(&mut caption_people),
+                    &mut kept,
+                )?
+            }
+        };
+        if let Some(p) = planned {
             let mut shown = p.summary();
             shown.approval = Some(p.approval(&bindings)?);
             bind_created_people(
                 &mut bindings,
-                &base.id,
+                &p.base.id,
                 p.captions.created.into_iter().map(Ok),
             )?;
             out.push(shown);

@@ -13,6 +13,7 @@
 //! people, a person another member rejected, or a `not_same` pair.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +23,8 @@ use crate::identity::{self, MergeInput};
 use crate::index::Index;
 use crate::publication::TranscriptRevision;
 use crate::schema::{
-    Assignment, GroupOrigin, Meeting, ReviewSource, Speaker, SpeakerGroup, Strength,
-    VoiceprintKind, Voiceprints,
+    Assignment, GroupOrigin, Meeting, ProcessingStatus, ReviewSource, Speaker, SpeakerGroup,
+    Strength, VoiceprintKind, Voiceprints,
 };
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 
@@ -921,6 +922,32 @@ pub fn auto_group_meeting(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<AutoGroupOutcome> {
+    let (out, _) = auto_group_meeting_inner(tx, Some(index), None, meeting_id, model, thresholds)?;
+    Ok(out)
+}
+
+/// [`auto_group_meeting`] for batch callers (`speakers merge --auto --all`):
+/// probes the lightweight meeting metadata first, opens the SQLite index and
+/// reloads full word timings only when grouping actually changes, and returns
+/// the captured [`TranscriptRevision`] whenever a write occurred.
+pub fn auto_group_meeting_if_changed(
+    tx: &mut WriteTx<'_>,
+    dir_hint: Option<&Path>,
+    meeting_id: &MeetingId,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
+    auto_group_meeting_inner(tx, None, dir_hint, meeting_id, model, thresholds)
+}
+
+fn auto_group_meeting_inner(
+    tx: &mut WriteTx<'_>,
+    index: Option<&mut Index>,
+    dir_hint: Option<&Path>,
+    meeting_id: &MeetingId,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
     let lib = tx.library().clone();
     let mut out = AutoGroupOutcome {
         meeting_id: meeting_id.clone(),
@@ -929,18 +956,54 @@ pub fn auto_group_meeting(
         speakers_after: 0,
         skipped: None,
     };
-    let mut meeting = match writable_meeting(tx, meeting_id) {
-        Ok(m) => m,
-        Err(e @ (Error::LibraryBusy(_) | Error::InvalidInput(_))) => {
-            let m = lib.load_meeting(meeting_id)?;
-            out.speakers_before = count_shown(&m);
-            out.speakers_after = out.speakers_before;
-            out.skipped = Some(e.to_string());
-            return Ok(out);
+    let (dir, mut meeting) = match dir_hint {
+        Some(dir) => match lib.load_meeting_without_segments_at(dir) {
+            Ok(m) if m.id == *meeting_id => (dir.to_path_buf(), m),
+            _ => {
+                let dir = lib.meeting_dir(meeting_id)?;
+                let m = lib.load_meeting_without_segments_at(&dir)?;
+                (dir, m)
+            }
+        },
+        None => {
+            let dir = lib.meeting_dir(meeting_id)?;
+            let m = lib.load_meeting_without_segments_at(&dir)?;
+            (dir, m)
         }
-        Err(e) => return Err(e),
     };
     out.speakers_before = count_shown(&meeting);
+    out.speakers_after = out.speakers_before;
+    let editable_err = match meeting.processing.status {
+        ProcessingStatus::Done => crate::queue::Queue::open(tx.root())?
+            .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
+            .err(),
+        ProcessingStatus::Failed => Some(Error::InvalidInput(format!(
+            "{meeting_id} failed processing; reprocess it before changing its speakers"
+        ))),
+        _ => Some(Error::LibraryBusy(format!(
+            "{meeting_id} (it is still being processed; try again when it is done)"
+        ))),
+    };
+    if let Some(err) = editable_err {
+        return match err {
+            e @ (Error::LibraryBusy(_) | Error::InvalidInput(_)) => {
+                out.skipped = Some(e.to_string());
+                Ok((out, None))
+            }
+            e => Err(e),
+        };
+    }
+    // `UserSpeakerEvidence` (when `utterance_people` is non-empty) and
+    // legacy `caption_proven` ranges (when an `Auto` speaker is present) read
+    // `meeting.segments` (never `words`).
+    let needs_segments = !meeting.utterance_people.is_empty()
+        || meeting
+            .speakers
+            .iter()
+            .any(|s| s.assignment == Assignment::Auto && s.person_id.is_some());
+    if needs_segments {
+        meeting = lib.load_meeting_without_words_at(&dir)?;
+    }
     let before = (
         meeting.speaker_groups.clone(),
         meeting.speakers.clone(),
@@ -951,17 +1014,46 @@ pub fn auto_group_meeting(
     out.groups_added = change.groups_added;
     out.speakers_after = count_shown(&meeting);
     let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
-    if meeting.speaker_groups != before.0
+    let changed = meeting.speaker_groups != before.0
         || meeting.speakers != before.1
         || meeting.review_notes != before.2
-        || !renamed.is_empty()
-    {
-        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
-        mark_grouping_stale(&mut meeting);
-        save_and_index(tx, index, &mut meeting)?;
-        super::sync_weak_samples(tx, &meeting, &renamed)?;
+        || !renamed.is_empty();
+    if !changed {
+        return Ok((out, None));
     }
-    Ok(out)
+    // Reload the complete meeting (including per-word timings) before saving so
+    // the persisted file keeps all word timestamps intact.
+    let mut full = lib.load_meeting_at(&dir)?;
+    let _ = apply_auto_groups(&mut full, model, thresholds, &proven)?;
+    let renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
+    let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
+    mark_grouping_stale(&mut full);
+    match index {
+        Some(index) => save_and_index(tx, index, &mut full)?,
+        None => {
+            let mut opened = Index::open(tx.root())?;
+            save_and_index(tx, &mut opened, &mut full)?;
+        }
+    }
+    super::sync_weak_samples(tx, &full, &renamed)?;
+    let revision = TranscriptRevision::capture(&full)?;
+    Ok((out, Some(revision)))
+}
+
+fn has_rejected_kept(meeting: &Meeting) -> bool {
+    meeting.speaker_groups.iter().any(|g| {
+        let Some(s) = meeting.speaker(g.kept) else {
+            return false;
+        };
+        if s.assignment == Assignment::Confirmed {
+            return false;
+        }
+        let rejected = effective_rejections(meeting, g.kept);
+        super::SpeakerState::of(s)
+            .person_id
+            .as_ref()
+            .is_some_and(|p| rejected.contains(p))
+    })
 }
 
 /// [`super::resolve_rejected_kept`] with the meeting's roster and the
@@ -972,6 +1064,9 @@ fn resolve_kept_against_members(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<Vec<super::SpeakerChange>> {
+    if !has_rejected_kept(meeting) {
+        return Ok(Vec::new());
+    }
     let people = super::load_person_samples(lib, model)?;
     let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     super::resolve_rejected_kept(meeting, model, &people, thresholds, Some(&roster))

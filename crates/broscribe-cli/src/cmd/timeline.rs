@@ -1,9 +1,12 @@
 //! Saved recording availability, playback clips and timeline annotations.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use broscribe_core::ops::{Clip, ClipFiles, ClipSource, enqueue_playback_cache, locate_clip};
+use broscribe_core::library::MeetingLookup;
+use broscribe_core::ops::{
+    Clip, ClipFiles, ClipSource, enqueue_playback_cache, locate_clip, locate_meeting_clip_at,
+};
 use broscribe_core::render::format_hms;
 use broscribe_core::schema::{Meeting, Recording, RecordingState, Voiceprint};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
@@ -172,29 +175,53 @@ struct Sample<'a> {
 }
 
 /// Meetings read for sample rows, by ID (`None`: unreadable).
-type Meetings = HashMap<MeetingId, Option<Meeting>>;
+type Meetings = HashMap<MeetingId, Option<(PathBuf, Meeting)>>;
+type ClipAvailability = HashMap<(MeetingId, Option<String>), bool>;
 
 fn sample_row<'a>(
     lib: &Library,
     cache: &Path,
+    lookup: &MeetingLookup<'_>,
     person: &PersonId,
     vp: &'a Voiceprint,
     meetings: &mut Meetings,
+    availability: &mut ClipAvailability,
 ) -> Result<Sample<'a>> {
     let source = &vp.source;
-    let meeting = source.meeting_id.as_ref().and_then(|id| {
+    let found = source.meeting_id.as_ref().and_then(|id| {
         meetings
             .entry(id.clone())
-            .or_insert_with(|| lib.load_meeting_without_words(id).ok())
+            .or_insert_with(|| lookup.find_without_words(id).ok())
             .as_ref()
     });
+    let meeting = found.map(|(_, m)| m);
     // The stretch `people clip` exports ([`ops::clip_of_sample`]).
     let clip = ops::clip_of_sample_in_meeting(meeting, person, source);
     let audio_available = match &clip {
-        Some(clip) => matches!(
-            locate_clip(lib, cache, &clip.source)?,
-            ClipFiles::Found { .. }
-        ),
+        Some(clip) => match &clip.source {
+            ClipSource::Meeting { meeting_id, sha256 } => {
+                let key = (meeting_id.clone(), sha256.clone());
+                if let Some(&cached) = availability.get(&key) {
+                    cached
+                } else {
+                    let files = match found {
+                        Some((dir, m)) if &m.id == meeting_id => {
+                            locate_meeting_clip_at(lib, cache, dir, m, sha256.as_deref())?
+                        }
+                        _ => locate_clip(lib, cache, &clip.source)?,
+                    };
+                    let ok = matches!(files, ClipFiles::Found { .. });
+                    availability.insert(key, ok);
+                    ok
+                }
+            }
+            ClipSource::Enrollment { .. } => {
+                matches!(
+                    locate_clip(lib, cache, &clip.source)?,
+                    ClipFiles::Found { .. }
+                )
+            }
+        },
         None => false,
     };
     // The stretch `people clip` exports, not the stored span across turns.
@@ -220,11 +247,23 @@ pub(super) fn samples(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = person(&lib, reference)?;
     let prints = lib.load_voiceprints(&id)?;
+    let lookup = lib.meeting_lookup()?;
     let mut meetings = Meetings::new();
+    let mut availability = ClipAvailability::new();
     let rows = prints
         .embeddings
         .iter()
-        .map(|vp| sample_row(&lib, &ctx.paths.cache_dir, &id, vp, &mut meetings))
+        .map(|vp| {
+            sample_row(
+                &lib,
+                &ctx.paths.cache_dir,
+                &lookup,
+                &id,
+                vp,
+                &mut meetings,
+                &mut availability,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     ctx.emit_lazy(
         || json!({"person_id": id, "samples": rows}),
@@ -380,7 +419,17 @@ mod tests {
             strength: Strength::Confirmed,
             created_at: broscribe_core::schema::now(),
         };
-        let row = sample_row(&lib, dir.path(), &person, &vp, &mut Meetings::new()).unwrap();
+        let lookup = lib.meeting_lookup().unwrap();
+        let row = sample_row(
+            &lib,
+            dir.path(),
+            &lookup,
+            &person,
+            &vp,
+            &mut Meetings::new(),
+            &mut ClipAvailability::new(),
+        )
+        .unwrap();
         // `people clip` exports `clip_of_sample` of the sample with this ID.
         let clip = ops::clip_of_sample(&lib, &person, &vp.source).unwrap();
         assert_eq!((row.from_s, row.to_s), (clip.start_s, clip.end_s));

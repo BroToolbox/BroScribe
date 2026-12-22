@@ -294,33 +294,114 @@ enum Outcome {
     Busy,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CachedTextKey {
+    model_id: String,
+    model_dir: PathBuf,
+    models_bytes: Option<Vec<u8>>,
+    verified_bytes: Vec<u8>,
+}
+
 #[derive(Default)]
-struct WorkerModels {
-    meeting: Option<ModelSet>,
-    speech: Option<SpeechModels>,
+pub(crate) struct WorkerModels {
+    meeting: Option<(broscribe_core::config::Profile, ModelSet)>,
+    speech: Option<(broscribe_core::config::Profile, SpeechModels)>,
     embedder: Option<(String, Box<dyn broscribe_models::SpeakerEmbedder + Send>)>,
+    text: Option<(CachedTextKey, std::sync::Arc<crate::vectors::TextModel>)>,
 }
 
 impl WorkerModels {
-    /// Release all cached model sets before jobs that load their own models
-    /// (`reprocess`, `vectors`, `playback`) or run heavy non-ML stages, so two
+    /// Release all cached model sets before heavy non-ML stages so two
     /// multi-GB runtimes never coexist in RAM.
     fn drop_all(&mut self) {
         self.meeting = None;
         self.speech = None;
         self.embedder = None;
+        self.text = None;
     }
 
-    fn meeting_slot(&mut self) -> &mut Option<ModelSet> {
-        self.speech = None;
-        self.embedder = None;
-        &mut self.meeting
+    pub(crate) fn meeting_for(
+        &mut self,
+        provider: &dyn ModelProvider,
+        profile: &broscribe_core::config::Profile,
+    ) -> Result<&mut ModelSet> {
+        let reuse = self.meeting.as_ref().is_some_and(|(p, _)| p == profile);
+        if !reuse {
+            self.drop_all();
+            let loaded = provider.load(profile)?;
+            self.meeting = Some((profile.clone(), loaded));
+        }
+        Ok(&mut self.meeting.as_mut().expect("meeting models loaded").1)
     }
 
-    fn speech_slot(&mut self) -> &mut Option<SpeechModels> {
-        self.meeting = None;
-        self.embedder = None;
-        &mut self.speech
+    pub(crate) fn speech_for(
+        &mut self,
+        provider: &dyn ModelProvider,
+        profile: &broscribe_core::config::Profile,
+    ) -> Result<&mut SpeechModels> {
+        let reuse = self.speech.as_ref().is_some_and(|(p, _)| p == profile);
+        if !reuse {
+            self.drop_all();
+            let loaded = provider.load_speech(profile)?;
+            self.speech = Some((profile.clone(), loaded));
+        }
+        Ok(&mut self.speech.as_mut().expect("speech models loaded").1)
+    }
+
+    /// Returns a text embedding model for `config`, reusing the cached local
+    /// runtime across consecutive `refresh-vectors` jobs when the model ID,
+    /// `models.toml` bytes and `.verified` marker are unchanged. Releases any
+    /// other heavy runtimes before loading.
+    fn text_for(
+        &mut self,
+        config: &broscribe_core::config::Config,
+        data_dir: &Path,
+        secrets: &dyn broscribe_platform::SecretStore,
+        execution: &broscribe_models::ExecutionContext,
+    ) -> Result<std::sync::Arc<crate::vectors::TextModel>> {
+        let model_id = config.profile.text_embedding.trim();
+        if !model_id.is_empty()
+            && !broscribe_core::config::is_text_embedding_off(model_id)
+            && !model_id.contains(':')
+        {
+            let models_path = data_dir.join("models.toml");
+            if let Ok(models_bytes) =
+                broscribe_core::config::Config::read_optional_bytes(&models_path)
+                && let Ok(registry) = broscribe_models::Registry::load_from_bytes(
+                    &models_path,
+                    models_bytes.as_deref(),
+                )
+                && let Some(entry) = registry.get(model_id)
+                && let Ok(model_dir) =
+                    broscribe_models::ModelStore::new(data_dir).model_dir(model_id)
+                && let Ok(verified_bytes) =
+                    std::fs::read(model_dir.join(broscribe_models::store::VERIFIED_MARKER))
+            {
+                let key = CachedTextKey {
+                    model_id: model_id.to_owned(),
+                    model_dir,
+                    models_bytes,
+                    verified_bytes,
+                };
+                if let Some((cached_key, cached_model)) = &self.text
+                    && *cached_key == key
+                {
+                    return Ok(std::sync::Arc::clone(cached_model));
+                }
+                self.drop_all();
+                let loaded = std::sync::Arc::new(crate::vectors::local_text_model_from_entry(
+                    entry, data_dir,
+                )?);
+                if loaded.embedder().is_some() {
+                    self.text = Some((key, std::sync::Arc::clone(&loaded)));
+                }
+                return Ok(loaded);
+            }
+        }
+        self.drop_all();
+        Ok(std::sync::Arc::new(crate::vectors::text_model(
+            config, data_dir, secrets, execution,
+        )?))
     }
 
     /// Returns a speaker embedder for `model_id`, reusing the loaded
@@ -336,9 +417,9 @@ impl WorkerModels {
         if self
             .meeting
             .as_ref()
-            .is_some_and(|set| set.embedder.model_id() == model_id)
+            .is_some_and(|(_, set)| set.embedder.model_id() == model_id)
         {
-            return Ok(self.meeting.as_ref().expect("checked").embedder.as_ref());
+            return Ok(self.meeting.as_ref().expect("checked").1.embedder.as_ref());
         }
         let reuse_cached = self.embedder.as_ref().is_some_and(|(id, _)| id == model_id);
         if !reuse_cached {
@@ -588,15 +669,7 @@ fn dispatch(
     let emit: EventSink<'_> = &mut observe;
     if job.kind == MANIFEST_KIND {
         manifest_jobs(
-            env,
-            provider,
-            opts,
-            models.meeting_slot(),
-            queue,
-            job,
-            tried,
-            emit,
-            summary,
+            env, provider, opts, models, queue, job, tried, emit, summary,
         );
         return;
     }
@@ -618,26 +691,21 @@ fn dispatch(
             models.drop_all();
             leased_job(env, provider, opts, models, queue, job, emit, summary)
         }
-        VECTORS_KIND => {
-            models.drop_all();
-            vectors_job(env, opts, queue, job, &mut meeting)
+        VECTORS_KIND => vectors_job(env, opts, models, queue, job, &mut meeting),
+        FINALIZE_KIND | PROVISIONAL_KIND => {
+            record_job(env, provider, opts, models, queue, job, summary)
         }
-        FINALIZE_KIND | PROVISIONAL_KIND => record_job(
+        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | REPROCESS_KIND => processing_job(
             env,
             provider,
             opts,
-            models.meeting_slot(),
+            models,
             queue,
             job,
+            emit,
+            &mut meeting,
             summary,
         ),
-        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND => {
-            processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
-        }
-        REPROCESS_KIND => {
-            models.drop_all();
-            processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
-        }
         REIDENTIFY_KIND => reidentify_job(env, opts, queue, job, emit, tried, summary),
         other => Err(Error::Internal(format!("no runner for job kind {other}"))),
     };
@@ -743,18 +811,6 @@ fn fail_job(env: &Env<'_>, queue: &Queue, id: &JobId, message: &str) -> Result<(
     Ok(())
 }
 
-fn model_set<'m>(
-    slot: &'m mut Option<ModelSet>,
-    provider: &dyn ModelProvider,
-    env: &Env<'_>,
-) -> Result<&'m mut ModelSet> {
-    if slot.is_none() {
-        *slot = Some(provider.load(&env.config.profile)?);
-    }
-    slot.as_mut()
-        .ok_or_else(|| Error::Internal("model set not loaded".into()))
-}
-
 fn input<T: for<'de> Deserialize<'de>>(job: &Job) -> Result<T> {
     serde_json::from_value(job.input.clone())
         .map_err(|e| Error::InvalidInput(format!("job {} has an invalid input: {e}", job.id)))
@@ -775,7 +831,7 @@ fn record_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
     opts: &WorkerOptions,
-    models: &mut Option<ModelSet>,
+    models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
     summary: &mut WorkerSummary,
@@ -799,7 +855,7 @@ fn record_job(
             .ok_or_else(|| Error::InvalidInput("recording job has no local journal path".into()))?;
         record::run_with_publication(
             env,
-            model_set(models, provider, env)?,
+            models.meeting_for(provider, &env.config.profile)?,
             &lease,
             &parsed,
             provisional,
@@ -872,6 +928,7 @@ fn processing_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
     opts: &WorkerOptions,
+    models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
     emit: EventSink<'_>,
@@ -921,22 +978,27 @@ fn processing_job(
             Some(&lease),
         )
         .map(|_| QueuedRun::Ran(Vec::new())),
-        _ => crate::reprocess::run_reprocess_job_leased(env, &claimed_input, provider, &lease).map(
-            |out| {
-                if let Some(publication) = out.publication {
-                    reprocessed = Some(DeferredSearch {
-                        publication,
-                        confirmation: claimed_input["search_confirmation"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        model: None,
-                    });
-                }
-                out.skipped
-                    .map_or_else(|| QueuedRun::Ran(out.needs_review), QueuedRun::Skipped)
-            },
-        ),
+        _ => crate::reprocess::run_reprocess_job_leased(
+            env,
+            &claimed_input,
+            provider,
+            Some(models),
+            &lease,
+        )
+        .map(|out| {
+            if let Some(publication) = out.publication {
+                reprocessed = Some(DeferredSearch {
+                    publication,
+                    confirmation: claimed_input["search_confirmation"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    model: None,
+                });
+            }
+            out.skipped
+                .map_or_else(|| QueuedRun::Ran(out.needs_review), QueuedRun::Skipped)
+        }),
     };
     match result {
         Ok(run) => {
@@ -1093,17 +1155,13 @@ fn import_job(
     // interrupted `move` import of that file.
     let mut completed = Vec::new();
     let result = if job.kind == IMPORT_OTHER_AUDIO_KIND {
-        let speech_slot = models.speech_slot();
-        let speech = match speech_slot {
-            Some(speech) => speech,
-            None => match provider.load_speech(&env.config.profile) {
-                Ok(speech) => speech_slot.insert(speech),
-                Err(e) => return import_without_models(env, opts, queue, job, e, summary),
-            },
+        let speech = match models.speech_for(provider, &env.config.profile) {
+            Ok(speech) => speech,
+            Err(e) => return import_without_models(env, opts, queue, job, e, summary),
         };
         resume_import_job(env, speech, job, &mut completed)
     } else {
-        let set = match model_set(models.meeting_slot(), provider, env) {
+        let set = match models.meeting_for(provider, &env.config.profile) {
             Ok(set) => set,
             Err(e) => return import_without_models(env, opts, queue, job, e, summary),
         };
@@ -1330,7 +1388,7 @@ fn manifest_jobs(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
     opts: &WorkerOptions,
-    models: &mut Option<ModelSet>,
+    models: &mut WorkerModels,
     queue: &Queue,
     first: &Job,
     tried: &mut HashSet<JobId>,
@@ -1386,7 +1444,9 @@ fn manifest_jobs(
         return;
     }
     // Enrolment and resolve of every pending batch, each on its own jobs.
-    let ran = model_set(models, provider, env).and_then(|set| resume_batches(env, set));
+    let ran = models
+        .meeting_for(provider, &env.config.profile)
+        .and_then(|set| resume_batches(env, set));
     if let Ok(batch) = &ran {
         summary.batches_resolved = true;
         summary.retention.extend(batch.retention.iter().cloned());
@@ -1557,11 +1617,12 @@ const VECTOR_ROUNDS: usize = 3;
 fn vectors_job(
     env: &Env<'_>,
     opts: &WorkerOptions,
+    models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
     meeting: &mut Option<MeetingId>,
 ) -> Result<Outcome> {
-    use crate::vectors::{TextModel, check_search_confirmation, search_confirmation, text_model};
+    use crate::vectors::{TextModel, check_search_confirmation, search_confirmation};
 
     let (config, _) = broscribe_core::config::Config::load_effective(&opts.data_dir)?;
     let confirmation = search_confirmation(&config, &opts.data_dir)?;
@@ -1575,21 +1636,21 @@ fn vectors_job(
         |expected, requested_model| {
             let (config, _) = broscribe_core::config::Config::load_effective(&opts.data_dir)?;
             if requested_model.is_some_and(|model| model != config.profile.text_embedding.trim()) {
-                return Ok(TextModel::Unavailable {
+                return Ok(std::sync::Arc::new(TextModel::Unavailable {
                     id: config.profile.text_embedding,
                     reason: "the requested Search model is no longer selected".into(),
-                });
+                }));
             }
             if let Err(error) = check_search_confirmation(&config, &opts.data_dir, expected) {
                 if matches!(expected, Some("")) || expected == Some(local.as_str()) {
-                    return Ok(TextModel::Unavailable {
+                    return Ok(std::sync::Arc::new(TextModel::Unavailable {
                         id: config.profile.text_embedding,
                         reason: "this refresh is approved only for local Search".into(),
-                    });
+                    }));
                 }
                 return Err(error);
             }
-            text_model(
+            models.text_for(
                 &config,
                 &opts.data_dir,
                 opts.secrets.as_ref(),
@@ -1618,13 +1679,13 @@ struct VectorRevision {
     input: serde_json::Value,
 }
 
-fn run_vectors_job(
+fn run_vectors_job<M: std::borrow::Borrow<crate::vectors::TextModel>>(
     env: &Env<'_>,
     queue: &Queue,
     job: &Job,
     claimed: &mut Option<MeetingId>,
     confirmation: Option<&str>,
-    model: impl Fn(Option<&str>, Option<&str>) -> Result<crate::vectors::TextModel>,
+    mut model: impl FnMut(Option<&str>, Option<&str>) -> Result<M>,
 ) -> Result<Outcome> {
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
@@ -1680,6 +1741,7 @@ fn run_vectors_job(
             let pass =
                 model(current.approval.as_deref(), current.model.as_deref()).and_then(|model| {
                     model
+                        .borrow()
                         .embedder()
                         .map(|embedder| {
                             let approval = crate::vectors::EmbeddingApproval {

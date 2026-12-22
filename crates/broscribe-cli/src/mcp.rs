@@ -2905,7 +2905,9 @@ impl Server {
     }
 
     /// Embeds the published windows with the configured text model
-    /// (a follow-up of a committed write); the error code when that failed.
+    /// (a follow-up of a committed write), reusing the server's warm local
+    /// text-model cache instead of reloading the ONNX model and 17 MB
+    /// tokenizer on every write; returns the error code when that failed.
     async fn refresh_vectors(
         &self,
         publications: Vec<SearchPublication>,
@@ -2915,15 +2917,11 @@ impl Server {
         let data_dir = self.data_dir.clone();
         let secrets = Arc::clone(&self.secrets);
         let execution = self.execution.clone();
+        let text_models = Arc::clone(&self.text_models);
         let result = blocking(move || {
-            crate::cmd::refresh_vectors(
-                &lib,
-                &config,
-                &data_dir,
-                secrets.as_ref(),
-                &execution,
-                &publications,
-            )
+            vectors::refresh_publications_with(&lib, &publications, &config, &data_dir, || {
+                text_models.get_or_load(&config, &data_dir, secrets.as_ref(), &execution)
+            })
         })
         .await;
         result.err().map(|e| e.code())

@@ -132,9 +132,9 @@ pub use crate::library::SkippedFile;
 
 /// Pending canonical writes that the search index has not yet absorbed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PendingReviewState {
-    pub(crate) rebuild: bool,
-    pub(crate) meetings: BTreeSet<MeetingId>,
+pub struct PendingReviewState {
+    pub rebuild: bool,
+    pub meetings: BTreeSet<MeetingId>,
 }
 
 /// `.index/pending.json`: the meetings and people whose files changed
@@ -1085,7 +1085,7 @@ impl Index {
     /// Pending repair state for review queries, including whether a full
     /// rebuild is required (in which case every meeting must be treated as
     /// potentially stale in SQLite).
-    pub(crate) fn pending_review_state(lib_root: &Path) -> Result<PendingReviewState> {
+    pub fn pending_review_state(lib_root: &Path) -> Result<PendingReviewState> {
         let pending = read_pending(lib_root)?;
         Ok(PendingReviewState {
             rebuild: pending.rebuild,

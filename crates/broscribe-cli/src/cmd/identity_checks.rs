@@ -16,7 +16,7 @@ pub(crate) fn snapshot(
                 .ok_or_else(|| Error::NotFound(format!("person {name}")))
         })
         .transpose()?;
-    ops::identity_checks(lib, id.as_ref(), config)
+    ops::identity_checks_indexed(lib, id.as_ref(), config)
 }
 
 fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {

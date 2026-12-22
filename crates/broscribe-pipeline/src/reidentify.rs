@@ -310,158 +310,200 @@ impl Run<'_> {
             return Ok(Step::Continue(None));
         }
 
-        // 3. The meeting to visit, or the end of the pass or job.
-        let first_source = input.source_meetings.first().cloned();
-        let next_deferred = input
-            .deferred
-            .iter()
-            .find(|m| !self.tried_deferred.contains(*m))
-            .cloned();
-        let (meeting, origin) = match (&mut input.pass, first_source) {
-            (Some(_), Some(m)) => (m, Origin::Source),
-            (Some(pass), None) if !pass.swept => {
-                let next = match &pass.cursor {
-                    Some(c) => {
-                        let idx = self.ids.partition_point(|id| id <= c);
-                        self.ids.get(idx)
-                    }
-                    None => self.ids.first(),
-                }
+        // 3. Visit one meeting that needs a write, or batch up to
+        // `MAX_FAST_VISITS_PER_WRITE` unchanged/skipped/busy visits inside
+        // this single write so unchanged sweeps avoid per-meeting lock and
+        // fsync overhead while keeping library lock hold time bounded.
+        const MAX_FAST_VISITS_PER_WRITE: usize = 40;
+        const MAX_FAST_BATCH_TIME: Duration = Duration::from_millis(80);
+        let batch_start = std::time::Instant::now();
+        let mut batch_visits = 0usize;
+        let mut active_jobs: Option<broscribe_core::queue::ActiveJobSnapshot> = None;
+        loop {
+            let first_source = input.source_meetings.first().cloned();
+            let next_deferred = input
+                .deferred
+                .iter()
+                .find(|m| !self.tried_deferred.contains(*m))
                 .cloned();
-                match next {
-                    Some(id) => (id, Origin::Sweep),
-                    None => {
-                        pass.swept = true;
+            let (meeting, origin) = match (&mut input.pass, first_source) {
+                (Some(_), Some(m)) => (m, Origin::Source),
+                (Some(pass), None) if !pass.swept => {
+                    let next = match &pass.cursor {
+                        Some(c) => {
+                            let idx = self.ids.partition_point(|id| id <= c);
+                            self.ids.get(idx)
+                        }
+                        None => self.ids.first(),
+                    }
+                    .cloned();
+                    match next {
+                        Some(id) => (id, Origin::Sweep),
+                        None => {
+                            pass.swept = true;
+                            save(tx, lease, None, &input)?;
+                            return Ok(Step::Continue(None));
+                        }
+                    }
+                }
+                (Some(pass), None) => {
+                    if batch_visits > 0 {
                         save(tx, lease, None, &input)?;
                         return Ok(Step::Continue(None));
                     }
+                    let generation = pass.generation;
+                    input.pass = None;
+                    input.processed = generation;
+                    report(&mut input).generation = generation;
+                    // Deferred during this pass: retried after a wait.
+                    self.tried_deferred.extend(input.deferred.iter().cloned());
+                    if input.requested > input.processed {
+                        save(tx, lease, None, &input)?;
+                        return Ok(Step::Continue(None));
+                    }
+                    return self.finish(tx, lease, &mut input);
                 }
-            }
-            (Some(pass), None) => {
-                let generation = pass.generation;
-                input.pass = None;
-                input.processed = generation;
-                report(&mut input).generation = generation;
-                // Deferred during this pass: retried after a wait.
-                self.tried_deferred.extend(input.deferred.iter().cloned());
-                if input.requested > input.processed {
+                (None, _) => match next_deferred {
+                    Some(m) => (m, Origin::Deferred),
+                    None => {
+                        if batch_visits > 0 {
+                            save(tx, lease, None, &input)?;
+                            return Ok(Step::Continue(None));
+                        }
+                        return self.finish(tx, lease, &mut input);
+                    }
+                },
+            };
+            if self.visited >= self.budget {
+                if batch_visits > 0 {
                     save(tx, lease, None, &input)?;
                     return Ok(Step::Continue(None));
                 }
-                return self.finish(tx, lease, &mut input);
-            }
-            (None, _) => match next_deferred {
-                Some(m) => (m, Origin::Deferred),
-                None => return self.finish(tx, lease, &mut input),
-            },
-        };
-        if self.visited >= self.budget {
-            save(tx, lease, Some(Next::Requeue { not_before: None }), &input)?;
-            return Ok(Step::Stop {
-                message: format!(
-                    "{} meeting(s) checked; continuing after other jobs",
-                    self.visited
-                ),
-                continues: true,
-            });
-        }
-        self.visited += 1;
-
-        // 4. Visit it.
-        let loaded = match self.evidence.take() {
-            Some(e) => e,
-            None => Evidence::load(&lib, &input.model)?,
-        };
-        let evidence = self.evidence.insert(loaded);
-        if self.meetings.is_none() {
-            self.meetings = Some(reresolve::Meetings::list(self.lib)?);
-        }
-        let mut line = None;
-        let mut busy = false;
-        let mut kept_captions = None;
-        let visit = if let Some(revision) = input.source_publications.get(&meeting) {
-            match revision.require_current(tx) {
-                Ok(_) => None,
-                Err(Error::ConsentRequired(_) | Error::NotFound(_)) => Some(Visit::Skipped),
-                Err(e) if reresolve::meeting_error(&e) => Some(Visit::Unreadable(e)),
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
-        let visit = match visit {
-            Some(visit) => visit,
-            None => reresolve::visit(
-                &lib,
-                self.meetings.as_ref().expect("loaded above"),
-                &meeting,
-                evidence,
-                thresholds.as_ref(),
-                &config.live,
-                config.readers.speaker_activity_mode(),
-                &mut kept_captions,
-            )?,
-        };
-        match visit {
-            Visit::Skipped | Visit::Unchanged => report(&mut input).mark_readable(&meeting),
-            Visit::Busy => {
-                report(&mut input).mark_readable(&meeting);
-                busy = true;
-            }
-            // Reported and skipped: one damaged meeting never stops the
-            // meetings after it.
-            Visit::Unreadable(e) => unreadable(&mut input, &meeting, &e),
-            Visit::Planned(plan) => {
-                let source = origin == Origin::Source;
-                let changes = plan.changes.clone();
-                // Recorded before any file is written (see `recover`).
-                input.in_flight = Some(InFlight {
-                    meeting_id: meeting.clone(),
-                    source,
-                    changes: changes.clone(),
-                    search_confirmation: Some(search_confirmation.clone()),
-                    search_revision: Some(plan.window_revision()),
-                    publication: Some(plan.publication()?),
+                save(tx, lease, Some(Next::Requeue { not_before: None }), &input)?;
+                return Ok(Step::Stop {
+                    message: format!(
+                        "{} meeting(s) checked; continuing after other jobs",
+                        self.visited
+                    ),
+                    continues: true,
                 });
-                save(tx, lease, None, &input)?;
-                let mut index = Index::open(tx.root())?;
-                reresolve::publish(tx, &mut index, *plan, Some(&search_confirmation))?;
-                evidence.own_write(&lib)?;
-                input.in_flight = None;
-                commit(&mut input, generation, &meeting, source, &changes);
-                line = Some(report(&mut input).summary());
-                self.changed.push(meeting.clone());
-                self.publications
-                    .push(TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?);
             }
-        }
-        match origin {
-            Origin::Source => input.source_meetings.retain(|m| *m != meeting),
-            Origin::Sweep => {
-                if let Some(pass) = &mut input.pass {
-                    pass.cursor = Some(meeting.clone());
+            self.visited += 1;
+            batch_visits += 1;
+
+            // 4. Visit it.
+            let loaded = match self.evidence.take() {
+                Some(e) => e,
+                None => Evidence::load(&lib, &input.model)?,
+            };
+            let evidence = self.evidence.insert(loaded);
+            if self.meetings.is_none() {
+                self.meetings = Some(reresolve::Meetings::list(self.lib)?);
+            }
+            if active_jobs.is_none() {
+                active_jobs = Some(Queue::open(tx.root())?.active_jobs()?);
+            }
+            let mut line = None;
+            let mut busy = false;
+            let mut kept_captions = None;
+            let visit = if let Some(revision) = input.source_publications.get(&meeting) {
+                match revision.require_current(tx) {
+                    Ok(_) => None,
+                    Err(Error::ConsentRequired(_) | Error::NotFound(_)) => Some(Visit::Skipped),
+                    Err(e) if reresolve::meeting_error(&e) => Some(Visit::Unreadable(e)),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let visit = match visit {
+                Some(visit) => visit,
+                None => reresolve::visit_with_active_jobs(
+                    &lib,
+                    self.meetings.as_ref().expect("loaded above"),
+                    &meeting,
+                    evidence,
+                    thresholds.as_ref(),
+                    &config.live,
+                    config.readers.speaker_activity_mode(),
+                    &mut kept_captions,
+                    active_jobs.as_ref(),
+                )?,
+            };
+            let flush_now = match visit {
+                Visit::Skipped | Visit::Unchanged => {
+                    report(&mut input).mark_readable(&meeting);
+                    false
+                }
+                Visit::Busy => {
+                    report(&mut input).mark_readable(&meeting);
+                    busy = true;
+                    false
+                }
+                // Reported and skipped: one damaged meeting never stops the
+                // meetings after it.
+                Visit::Unreadable(e) => {
+                    unreadable(&mut input, &meeting, &e);
+                    true
+                }
+                Visit::Planned(plan) => {
+                    let source = origin == Origin::Source;
+                    let changes = plan.changes.clone();
+                    // Recorded before any file is written (see `recover`).
+                    input.in_flight = Some(InFlight {
+                        meeting_id: meeting.clone(),
+                        source,
+                        changes: changes.clone(),
+                        search_confirmation: Some(search_confirmation.clone()),
+                        search_revision: Some(plan.window_revision()),
+                        publication: Some(plan.publication()?),
+                    });
+                    save(tx, lease, None, &input)?;
+                    let mut index = Index::open(tx.root())?;
+                    reresolve::publish(tx, &mut index, *plan, Some(&search_confirmation))?;
+                    evidence.own_write(&lib)?;
+                    input.in_flight = None;
+                    commit(&mut input, generation, &meeting, source, &changes);
+                    line = Some(report(&mut input).summary());
+                    self.changed.push(meeting.clone());
+                    self.publications
+                        .push(TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?);
+                    true
+                }
+            };
+            match origin {
+                Origin::Source => input.source_meetings.retain(|m| *m != meeting),
+                Origin::Sweep => {
+                    if let Some(pass) = &mut input.pass {
+                        pass.cursor = Some(meeting.clone());
+                    }
+                }
+                Origin::Deferred => {
+                    self.tried_deferred.insert(meeting.clone());
                 }
             }
-            Origin::Deferred => {
-                self.tried_deferred.insert(meeting.clone());
+            // Whichever way it was reached, a meeting no longer busy waits no
+            // more.
+            if busy {
+                if !input.deferred.contains(&meeting) {
+                    input.deferred.push(meeting);
+                }
+            } else {
+                input.deferred.retain(|m| *m != meeting);
+            }
+            let waiting = input.deferred.len();
+            report(&mut input).deferred = waiting;
+            input
+                .kept_captions
+                .extend(kept_captions.map(|path| path.display().to_string()));
+            if flush_now
+                || batch_visits >= MAX_FAST_VISITS_PER_WRITE
+                || batch_start.elapsed() >= MAX_FAST_BATCH_TIME
+            {
+                save(tx, lease, None, &input)?;
+                return Ok(Step::Continue(line));
             }
         }
-        // Whichever way it was reached, a meeting no longer busy waits no
-        // more.
-        if busy {
-            if !input.deferred.contains(&meeting) {
-                input.deferred.push(meeting);
-            }
-        } else {
-            input.deferred.retain(|m| *m != meeting);
-        }
-        let waiting = input.deferred.len();
-        report(&mut input).deferred = waiting;
-        input
-            .kept_captions
-            .extend(kept_captions.map(|path| path.display().to_string()));
-        save(tx, lease, None, &input)?;
-        Ok(Step::Continue(line))
     }
 
     /// Nothing left this run: done, or back in the queue after

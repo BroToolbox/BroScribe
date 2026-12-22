@@ -8,7 +8,8 @@ use crate::Ctx;
 pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Value> {
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let groups = match ops::configured_review_queue(lib, config) {
+    let mut files = ops::ReviewFiles::new(lib);
+    let groups = match ops::configured_review_queue_using(lib, config, &mut files) {
         Ok(queue) => queue.groups?,
         Err(Error::NotFound(_)) if !broscribe_core::index::Index::path(lib.root()).exists() => {
             Vec::new()
@@ -17,7 +18,7 @@ pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Val
     };
     Ok(json!({
         "identification": groups,
-        "duplicates": ops::person_duplicates(lib, model, thresholds.as_ref())?,
+        "duplicates": ops::review_person_duplicates(lib, model, thresholds.as_ref(), &mut files)?,
         "pending_merge": ops::pending_person_merge(lib)?,
     }))
 }

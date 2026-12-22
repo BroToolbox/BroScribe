@@ -45,6 +45,13 @@ pub trait Asr {
 
     fn accepts_hotwords(&self) -> bool;
 
+    /// Whether the runtime pads every input to a fixed encoder window (e.g.
+    /// Whisper's 30 s mel window), so coalescing adjacent short speech regions
+    /// avoids redundant padded encoder passes.
+    fn pads_to_window(&self) -> bool {
+        false
+    }
+
     /// Biases recognition towards `terms` (attendee names, known people,
     /// configured terms; earlier terms take priority when the runtime's prompt
     /// limit is reached). Ignored unless `accepts_hotwords()`; replaces any

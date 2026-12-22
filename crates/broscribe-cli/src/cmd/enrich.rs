@@ -121,24 +121,73 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
         // Scan the authoritative files for both preview and execution. A
         // preview must not use Index::open_readonly, which can migrate.
         for dir in lib.list_meeting_dirs()? {
-            let meeting = lib.load_meeting_at(&dir)?;
-            if meeting.import_kind == ImportKind::Meeting
-                && meeting.enrichment.is_none()
-                && has_input(&meeting)
+            let probe = lib.load_meeting_without_words_at(&dir)?;
+            if probe.import_kind == ImportKind::Meeting
+                && probe.enrichment.is_none()
+                && has_input(&probe)
             {
+                let meeting = lib.load_meeting_at(&dir)?;
                 revisions.push(TranscriptRevision::capture(&meeting)?);
             }
         }
         revisions.sort_by(|a, b| a.meeting().cmp(b.meeting()));
         revisions.dedup_by(|a, b| a.meeting() == b.meeting());
     } else {
-        for id in Index::open_readonly(lib.root())?.meeting_ids()? {
-            let meeting = lib.load_meeting(&id)?;
-            if meeting.import_kind == ImportKind::Meeting
-                && (meeting.enrichment.is_none() || ops::enrichment_is_stale(&meeting))
-                && has_input(&meeting)
-            {
-                revisions.push(TranscriptRevision::capture(&meeting)?);
+        let index = Index::open_readonly(lib.root())?;
+        let pending = Index::pending_review_state(lib.root())?;
+        if !pending.rebuild {
+            let mut seen = std::collections::HashSet::new();
+            for (id, rel_dir) in index.unenriched_meeting_dirs()? {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let dir = lib.root().join(&rel_dir);
+                let probe = match lib.load_meeting_without_words_at(&dir) {
+                    Ok(m) if m.id == id => Some((dir, m)),
+                    _ => match lib.meeting_dir(&id) {
+                        Ok(d) => Some((d.clone(), lib.load_meeting_without_words_at(&d)?)),
+                        Err(Error::NotFound(_)) => None,
+                        Err(e) => return Err(e),
+                    },
+                };
+                if let Some((dir, probe)) = probe
+                    && probe.import_kind == ImportKind::Meeting
+                    && (probe.enrichment.is_none() || ops::enrichment_is_stale(&probe))
+                    && has_input(&probe)
+                {
+                    let meeting = lib.load_meeting_at(&dir)?;
+                    revisions.push(TranscriptRevision::capture(&meeting)?);
+                }
+            }
+            for id in pending.meetings {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let dir = match lib.meeting_dir(&id) {
+                    Ok(d) => d,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let probe = lib.load_meeting_without_words_at(&dir)?;
+                if probe.import_kind == ImportKind::Meeting
+                    && (probe.enrichment.is_none() || ops::enrichment_is_stale(&probe))
+                    && has_input(&probe)
+                {
+                    let meeting = lib.load_meeting_at(&dir)?;
+                    revisions.push(TranscriptRevision::capture(&meeting)?);
+                }
+            }
+        } else {
+            for id in index.meeting_ids()? {
+                let dir = lib.meeting_dir(&id)?;
+                let probe = lib.load_meeting_without_words_at(&dir)?;
+                if probe.import_kind == ImportKind::Meeting
+                    && (probe.enrichment.is_none() || ops::enrichment_is_stale(&probe))
+                    && has_input(&probe)
+                {
+                    let meeting = lib.load_meeting_at(&dir)?;
+                    revisions.push(TranscriptRevision::capture(&meeting)?);
+                }
             }
         }
     }
@@ -154,13 +203,18 @@ pub(super) fn unenriched_manifest_meetings(
 ) -> Result<Vec<TranscriptRevision>> {
     let mut meetings = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_at(&dir)?;
+        let m = lib.load_meeting_without_words_at(&dir)?;
         if m.import_kind == ImportKind::Meeting
             && m.processing.status == broscribe_core::schema::ProcessingStatus::Done
             && (m.enrichment.is_none() || ops::enrichment_is_stale(&m))
             && has_input(&m)
         {
-            meetings.push(m);
+            let canonical_original = m
+                .recording
+                .as_ref()
+                .and_then(|r| r.original_path.as_ref())
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+            meetings.push((dir, m, canonical_original));
         }
     }
     let mut revisions: Vec<TranscriptRevision> = Vec::new();
@@ -177,7 +231,7 @@ pub(super) fn unenriched_manifest_meetings(
         let hash = sources_exist
             .then(|| broscribe_pipeline::batch::entry_hash(entry))
             .transpose()?;
-        for m in &meetings {
+        for (dir, m, canonical_original) in &meetings {
             let Some(recording) = &m.recording else {
                 continue;
             };
@@ -198,13 +252,11 @@ pub(super) fn unenriched_manifest_meetings(
                     .source_id
                     .as_ref()
                     .is_some_and(|id| m.source_id.as_ref() == Some(id))
-                    || recording
-                        .original_path
-                        .as_ref()
-                        .is_some_and(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == path)
+                    || canonical_original.as_ref().is_some_and(|p| p == &path)
             };
             if matches && !revisions.iter().any(|rev| rev.meeting() == &m.id) {
-                revisions.push(TranscriptRevision::capture(m)?);
+                let full = lib.load_meeting_at(dir)?;
+                revisions.push(TranscriptRevision::capture(&full)?);
             }
         }
     }

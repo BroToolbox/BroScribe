@@ -160,7 +160,7 @@ pub(crate) fn people_rows(
     people
         .iter()
         .map(|p| {
-            let count = lib.load_voiceprints(&p.id).map(|v| v.embeddings.len());
+            let count = lib.voiceprint_count(&p.id);
             if let Err(e) = &count {
                 tracing::warn!(code = e.code(), "reading voiceprints");
             }

@@ -78,11 +78,12 @@ pub use attribution::{
 };
 pub use grouping::{
     AutoGroupOutcome, DuplicateSuggestion, GroupOutcome, GroupingChange, NotSameOutcome,
-    SpeakerFence, UngroupOutcome, apply_auto_groups, auto_group_meeting, caption_proven,
-    check_overlay, check_speaker_fence, check_speaker_fence_at, check_speaker_revision,
-    drop_member_auto_samples, duplicate_suggestions, effective_rejections, effective_speaker,
-    effective_speakers, effective_talk_s, group_of, group_speakers, is_grouped_member,
-    mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
+    SpeakerFence, UngroupOutcome, apply_auto_groups, auto_group_meeting,
+    auto_group_meeting_if_changed, caption_proven, check_overlay, check_speaker_fence,
+    check_speaker_fence_at, check_speaker_revision, drop_member_auto_samples,
+    duplicate_suggestions, effective_rejections, effective_speaker, effective_speakers,
+    effective_talk_s, group_of, group_speakers, is_grouped_member, mark_not_same,
+    reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
     ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, conflict_names,
@@ -3458,9 +3459,17 @@ pub fn configured_review_queue(lib: &Library, config: &Config) -> Result<ReviewQ
 /// through short-voice promotion, so when no entry is initially `too_short`,
 /// skip complete-link vector clustering entirely.
 pub fn configured_review_entries(lib: &Library, config: &Config) -> Result<Vec<ReviewEntry>> {
-    let mut files = ReviewFiles::new(lib);
+    configured_review_entries_using(lib, config, &mut ReviewFiles::new(lib))
+}
+
+/// [`configured_review_entries`] sharing `files` with sibling review queries.
+pub fn configured_review_entries_using(
+    lib: &Library,
+    config: &Config,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<ReviewEntry>> {
     let min = config.review_min_speech_s();
-    let entries = read_review_entries(lib, min, &mut files)?;
+    let entries = read_review_entries(lib, min, files)?;
     if !entries.iter().any(|entry| entry.too_short) {
         return Ok(entries);
     }
@@ -3470,7 +3479,7 @@ pub fn configured_review_entries(lib: &Library, config: &Config) -> Result<Vec<R
         &entries,
         model,
         config.thresholds(model).as_ref(),
-        &mut files,
+        files,
     );
     Ok(finish_review_queue(entries, groups, min).entries)
 }

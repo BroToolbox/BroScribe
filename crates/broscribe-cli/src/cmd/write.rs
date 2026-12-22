@@ -3,7 +3,7 @@
 //! embeddings are computed before the lock.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
@@ -1117,7 +1117,7 @@ pub(crate) fn review_listing(
         too_short: Vec::new(),
         dismissed: ops::dismissed_speakers_count_using(lib, &mut files)?,
     };
-    for entry in ops::configured_review_queue_using(lib, config, &mut files)?.entries {
+    for entry in ops::configured_review_entries_using(lib, config, &mut files)? {
         if entry.too_short {
             if !short_only || listing.too_short.len() < limit.unwrap_or(usize::MAX) {
                 listing.too_short.push(entry);
@@ -1770,7 +1770,7 @@ fn live_review(
     meeting: Option<&str>,
 ) -> Result<()> {
     let (meetings, promotions) = match meeting {
-        None => live_identity::live_reviews_and_namings(lib)?,
+        None => ops::live_reviews_and_namings_indexed(lib)?,
         Some(meeting) => {
             let m = lib.load_meeting_without_words(&meeting_id(meeting)?)?;
             let items = live_identity::live_review_items(&m);
@@ -1799,10 +1799,15 @@ fn live_review(
             (meetings, promotions)
         }
     };
-    let people = lib.people_lookup()?;
-    ctx.emit(
-        json!({ "meetings": to_value(&meetings)?, "speaker_promotions": promotions }),
+    let people = if ctx.json {
+        None
+    } else {
+        Some(lib.people_lookup()?)
+    };
+    ctx.emit_try_lazy(
+        || Ok(json!({ "meetings": to_value(&meetings)?, "speaker_promotions": promotions })),
         |out| {
+            let people = people.as_ref().expect("loaded for human output");
             if meetings.is_empty() {
                 writeln!(out, "No live decisions await review.")?;
             }
@@ -1828,7 +1833,7 @@ fn live_review(
                         out,
                         "  decision {}  {outcome}  {}  {}–{}{time}  {} line(s)  key {}",
                         i.decision,
-                        NameStyle::Plain.apply(&name_of(&people, i.person_id.as_ref())),
+                        NameStyle::Plain.apply(&name_of(people, i.person_id.as_ref())),
                         format_hms(i.from_s),
                         format_hms(i.to_s),
                         i.lines.len(),
@@ -1843,7 +1848,7 @@ fn live_review(
                     "{} {} was named {} from {} lines named while recording.",
                     entry.meeting_id,
                     naming.speaker_id,
-                    NameStyle::Plain.apply(&name_of(&people, Some(&naming.promotion.person_id))),
+                    NameStyle::Plain.apply(&name_of(people, Some(&naming.promotion.person_id))),
                     naming.promotion.line_count
                 )?;
             }
@@ -2127,22 +2132,23 @@ fn merge_auto(
     targets: &[String],
     all: bool,
 ) -> Result<()> {
-    let ids: Vec<std::result::Result<MeetingId, String>> = match (all, targets.is_empty()) {
-        (true, true) => lib
-            .list_meeting_dirs()?
-            .iter()
-            .map(|dir| {
-                lib.load_meeting_at(dir)
-                    .map(|m| m.id)
-                    .map_err(|e| format!("{}: {e}", dir.display()))
-            })
-            .collect(),
-        (false, false) => targets
-            .iter()
-            .map(|t| meeting_id(t).map(Ok))
-            .collect::<Result<_>>()?,
-        _ => return Err(merge_usage()),
-    };
+    let ids: Vec<std::result::Result<(Option<PathBuf>, MeetingId), String>> =
+        match (all, targets.is_empty()) {
+            (true, true) => lib
+                .list_meeting_dirs()?
+                .into_iter()
+                .map(|dir| {
+                    lib.load_meeting_without_segments_at(&dir)
+                        .map(|m| (Some(dir.clone()), m.id))
+                        .map_err(|e| format!("{}: {e}", dir.display()))
+                })
+                .collect(),
+            (false, false) => targets
+                .iter()
+                .map(|t| meeting_id(t).map(|id| Ok((None, id))))
+                .collect::<Result<_>>()?,
+            _ => return Err(merge_usage()),
+        };
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
     if thresholds.and_then(|t| t.auto_merge).is_none() {
@@ -2152,21 +2158,17 @@ fn merge_auto(
     }
     let mut outcomes: Vec<Value> = Vec::new();
     let mut publications = Vec::new();
-    for id in ids {
-        let id = match id {
-            Ok(id) => id,
+    for entry in ids {
+        let (dir, id) = match entry {
+            Ok(pair) => pair,
             // Only with --all: an unreadable meeting folder is reported, not fatal.
             Err(e) => {
                 outcomes.push(json!({ "path_error": e }));
                 continue;
             }
         };
-        let outcome = ops::with_index(lib, |tx, index| {
-            let outcome = ops::auto_group_meeting(tx, index, &id, &model, thresholds.as_ref())?;
-            Ok((
-                outcome,
-                TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
-            ))
+        let outcome = lib.write(|tx| {
+            ops::auto_group_meeting_if_changed(tx, dir.as_deref(), &id, &model, thresholds.as_ref())
         });
         let (outcome, publication) = match outcome {
             Ok(o) => o,
@@ -2176,7 +2178,9 @@ fn merge_auto(
             }
             Err(e) => return Err(e),
         };
-        if outcome.groups_added > 0 || outcome.speakers_after != outcome.speakers_before {
+        if (outcome.groups_added > 0 || outcome.speakers_after != outcome.speakers_before)
+            && let Some(publication) = publication
+        {
             publications.push(publication);
         }
         outcomes.push(to_value(&outcome)?);
