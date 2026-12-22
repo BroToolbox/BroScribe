@@ -119,12 +119,23 @@ pub fn enrich_job_id(meeting: &MeetingId) -> JobId {
 
 /// State and error of job `id` in the queue; `None` when there is no such
 /// job. Reads `job.json`: background executor only.
-pub fn job_state(lib_root: &Path, id: &JobId) -> Result<Option<(JobState, Option<String>)>> {
-    match Queue::open(lib_root)?.get(id) {
+pub fn job_state_in(
+    queue: Option<&Queue>,
+    id: &JobId,
+) -> Result<Option<(JobState, Option<String>)>> {
+    let Some(queue) = queue else {
+        return Ok(None);
+    };
+    match queue.get(id) {
         Ok(job) => Ok(Some((job.state, job.error))),
         Err(Error::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+pub fn job_state(lib_root: &Path, id: &JobId) -> Result<Option<(JobState, Option<String>)>> {
+    let queue = Queue::open_existing(lib_root)?;
+    job_state_in(queue.as_ref(), id)
 }
 
 /// `enrich <meeting> --queue --provider <id> [--model <m>]
@@ -1851,7 +1862,7 @@ impl GeneratePanel {
             let found = read_job(&lib, &read, &meeting, &target, expected.as_deref())?;
             let current = match &found {
                 JobRead::Finished(created) => *created,
-                _ => target.result_created(&lib.load_meeting(&meeting)?),
+                _ => target.result_created(&lib.load_meeting_without_words(&meeting)?),
             };
             Ok::<_, Error>((found, current))
         });

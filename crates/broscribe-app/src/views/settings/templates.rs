@@ -410,9 +410,9 @@ impl TemplatesSettings {
         };
         let mut changes = [&name, &description]
             .into_iter()
-            .map(|field| cx.observe(field, |_, _, cx| cx.refresh_windows()))
+            .map(|field| cx.observe(field, |_, _, cx| cx.notify()))
             .collect::<Vec<_>>();
-        changes.push(cx.observe(&body, |_, _, cx| cx.refresh_windows()));
+        changes.push(cx.observe(&body, |_, _, cx| cx.notify()));
         changes.push(
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
                 if let Some(editor) = &this.editor {

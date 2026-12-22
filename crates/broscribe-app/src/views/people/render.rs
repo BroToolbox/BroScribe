@@ -166,7 +166,9 @@ impl PeopleView {
                 kit::virtual_list(
                     "people-rows",
                     &self.list_scroll,
-                    cx.processor(move |this, ix, window, cx| {
+                    cx.processor(move |this, ix: usize, window, cx| {
+                        let id = this.people[this.visible_rows[ix]].summary.id.clone();
+                        this.ensure_photo_loaded(&id, cx);
                         this.person_row(
                             ix,
                             &this.people[this.visible_rows[ix]],
@@ -1185,6 +1187,9 @@ impl Render for PeopleView {
                 );
         }
         if self.detail_is_visible() {
+            if let Some(selected) = self.selected.clone() {
+                self.ensure_photo_loaded(&selected, cx);
+            }
             page.p(kit::SPACE_2).child(self.render_detail(window, cx))
         } else {
             page.p(kit::SPACE_2).child(self.render_list(window, cx))

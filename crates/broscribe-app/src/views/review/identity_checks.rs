@@ -137,7 +137,7 @@ impl ReviewView {
         let target_meeting = decision.meeting_id.clone();
         let target_speaker = decision.speaker_id;
         let voice_task = cx.background_executor().spawn(async move {
-            lib.load_meeting(&target_meeting)
+            lib.load_meeting_without_words(&target_meeting)
                 .ok()
                 .and_then(|meeting| VoiceTarget::of(&meeting, target_speaker))
                 .map(Arc::new)

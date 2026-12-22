@@ -206,43 +206,12 @@ struct PublishedReadiness {
     queue_snapshot_state: QueueSnapshotState,
     daemon_activity: Option<DaemonActivitySnapshot>,
     suppressed_failures: HashMap<String, Option<String>>,
+    daemon_retained_suppressions: HashSet<String>,
     session_meetings: HashMap<String, MeetingId>,
 }
 
 const OPEN_CANONICAL_RETRY_INITIAL: Duration = Duration::from_millis(250);
 const OPEN_CANONICAL_RETRY_MAX: Duration = Duration::from_secs(10);
-
-fn open_canonical_retry_delay(attempts: u32) -> Duration {
-    let shift = attempts.saturating_sub(1).min(6);
-    OPEN_CANONICAL_RETRY_INITIAL
-        .saturating_mul(1u32 << shift)
-        .min(OPEN_CANONICAL_RETRY_MAX)
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum OpenCanonical {
-    #[default]
-    Pending,
-    /// Open-library root could not be canonicalized on the last attempt;
-    /// keep daemon authority unresolved (no grants) and retry off-UI with
-    /// capped exponential backoff.
-    Retry {
-        attempts: u32,
-        next_retry_at: Option<std::time::Instant>,
-    },
-    Resolved(PathBuf),
-}
-
-/// Off-UI canonical library comparison cached across daemon state events.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum CachedLibraryAuthority {
-    #[default]
-    Unresolved,
-    Resolved {
-        reported: String,
-        matches_open: bool,
-    },
-}
 
 struct PendingDaemonState {
     library: String,
@@ -250,70 +219,6 @@ struct PendingDaemonState {
     discard_left_in_place: BTreeMap<String, Vec<LeftItem>>,
     daemon_snapshot: DaemonActivitySnapshot,
     recording_sessions: Option<DaemonRecordingSessions>,
-}
-
-/// Compact iterative range-max segment tree over `started_at` for O(log K)
-/// first-index lookup of `rows` sharing an `import_path`.
-struct PathRowIndex {
-    row_indices: Vec<usize>,
-    size: usize,
-    tree: Vec<Option<DateTime<FixedOffset>>>,
-}
-
-impl PathRowIndex {
-    fn new() -> Self {
-        Self {
-            row_indices: Vec::new(),
-            size: 1,
-            tree: vec![None; 2],
-        }
-    }
-
-    fn push(&mut self, row_idx: usize, started_at: DateTime<FixedOffset>) {
-        let k = self.row_indices.len();
-        self.row_indices.push(row_idx);
-        if k >= self.size {
-            let new_size = (k + 1).next_power_of_two();
-            let mut new_tree = vec![None; new_size * 2];
-            for i in 0..k {
-                new_tree[new_size + i] = self.tree[self.size + i];
-            }
-            new_tree[new_size + k] = Some(started_at);
-            for i in (1..new_size).rev() {
-                new_tree[i] = new_tree[i * 2].max(new_tree[i * 2 + 1]);
-            }
-            self.size = new_size;
-            self.tree = new_tree;
-        } else {
-            self.update(k, started_at);
-        }
-    }
-
-    fn update(&mut self, k: usize, started_at: DateTime<FixedOffset>) {
-        let mut pos = self.size + k;
-        self.tree[pos] = Some(started_at);
-        pos >>= 1;
-        while pos > 0 {
-            self.tree[pos] = self.tree[pos * 2].max(self.tree[pos * 2 + 1]);
-            pos >>= 1;
-        }
-    }
-
-    fn first_at_least(&self, threshold: DateTime<FixedOffset>) -> Option<(usize, usize)> {
-        if self.row_indices.is_empty() || self.tree[1].is_none_or(|max| max < threshold) {
-            return None;
-        }
-        let mut node = 1;
-        while node < self.size {
-            if self.tree[node * 2].is_some_and(|max| max >= threshold) {
-                node *= 2;
-            } else {
-                node = node * 2 + 1;
-            }
-        }
-        let k = node - self.size;
-        self.row_indices.get(k).copied().map(|idx| (k, idx))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,6 +301,32 @@ struct RemovalResult {
     text: ActivityText,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshMode {
+    QueueRecordsOnly,
+    Full,
+}
+
+fn preserve_older_storage_row(
+    prior_queue: &[ActivityItem],
+    prior_cleanup_details: &mut HashMap<String, CleanupDetails>,
+    snapshot: &mut ActivitySnapshot,
+) {
+    let older_id = broscribe_core::ledger::older::ROW;
+    if snapshot.items.iter().any(|item| item.id == older_id) {
+        return;
+    }
+    if let Some(older_row) = prior_queue.iter().find(|item| item.id == older_id).cloned() {
+        snapshot.items.push(older_row);
+        activity::sort(&mut snapshot.items);
+        if let Some(details) = prior_cleanup_details.remove(older_id) {
+            snapshot
+                .cleanup_details
+                .insert(older_id.to_string(), details);
+        }
+    }
+}
+
 pub struct ActivityFeed {
     queue: Vec<ActivityItem>,
     queue_ids: HashSet<String>,
@@ -407,6 +338,17 @@ pub struct ActivityFeed {
     // cause for live relabeling independently of the English diagnostic.
     generation_failures: HashMap<String, String>,
     suppressed_failures: HashMap<String, Option<String>>,
+    /// Dismissed `RECORD_FINAL_KIND` job IDs whose `.queue` file was pruned
+    /// while the daemon still reports that stopped session as `Failed`. Kept
+    /// separate from `suppressed_failures` so Branch 3 reconciliation doesn't
+    /// churn on every 5 s refresh, and cleared immediately on accepted retry,
+    /// replacement job, session removal, or daemon disconnect/library mismatch.
+    daemon_retained_suppressions: HashSet<String>,
+    /// Last verified `Failed` daemon stopped-session job IDs preserved across
+    /// provisional authority gaps (`Event::Lagged`, `startup_pending`,
+    /// unresolved canonicalization) so dismissed `.queue` prunes during a gap
+    /// still carry over, while disconnected/foreign states stay isolated.
+    provisional_failed_daemon_jobs: HashSet<String>,
     suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>>,
     session_meetings: HashMap<String, MeetingId>,
     removal_results: Vec<RemovalResult>,
@@ -422,20 +364,19 @@ pub struct ActivityFeed {
     download_actions: BTreeMap<String, (DownloadAction, Option<DownloadAction>)>,
     recording_sessions: Option<DaemonRecordingSessions>,
     queue_recording_sessions: Option<DaemonRecordingSessions>,
-    open_canonical: OpenCanonical,
-    open_canonical_gen: u64,
-    authority: CachedLibraryAuthority,
-    reported_authority_gen: u64,
+    open_canonical: Option<PathBuf>,
+    verified_library: Option<(String, bool)>,
     pending_daemon_state: Option<PendingDaemonState>,
-    open_canonical_task: Option<Task<()>>,
-    authority_task: Option<Task<()>>,
+    /// In-flight off-UI canonicalization (`None` = initial open-library lookup,
+    /// `Some(reported)` = verifying a daemon-reported path); drop cancels it.
+    authority_task: Option<(Option<String>, Task<()>)>,
     daemon_subscription: Option<Subscription>,
     state: Option<WeakEntity<AppState>>,
     failure_seq: Arc<AtomicU64>,
     refresh_generation: u64,
     next_id: u64,
     loading: bool,
-    refresh_again: bool,
+    pending_refresh: Option<RefreshMode>,
     expiry: Option<(DateTime<FixedOffset>, Task<()>)>,
     lease_check: Option<Task<()>>,
 }
@@ -463,6 +404,8 @@ impl ActivityFeed {
             job_details: HashMap::new(),
             generation_failures: HashMap::new(),
             suppressed_failures: HashMap::new(),
+            daemon_retained_suppressions: HashSet::new(),
+            provisional_failed_daemon_jobs: HashSet::new(),
             suppressed_import_paths: HashMap::new(),
             session_meetings: HashMap::new(),
             removal_results: Vec::new(),
@@ -478,12 +421,9 @@ impl ActivityFeed {
             download_actions: BTreeMap::new(),
             recording_sessions: None,
             queue_recording_sessions: None,
-            open_canonical: OpenCanonical::Pending,
-            open_canonical_gen: 0,
-            authority: CachedLibraryAuthority::Unresolved,
-            reported_authority_gen: 0,
+            open_canonical: None,
+            verified_library: None,
             pending_daemon_state: None,
-            open_canonical_task: None,
             authority_task: None,
             daemon_subscription: None,
             state: None,
@@ -491,7 +431,7 @@ impl ActivityFeed {
             refresh_generation: 0,
             next_id: 0,
             loading: false,
-            refresh_again: false,
+            pending_refresh: None,
             expiry: None,
             lease_check: None,
         }
@@ -552,12 +492,19 @@ impl ActivityFeed {
             .flatten()
     }
 
+    fn schedule_pending_refresh(&mut self, mode: RefreshMode) {
+        self.pending_refresh = Some(match (self.pending_refresh, mode) {
+            (Some(RefreshMode::Full), _) | (_, RefreshMode::Full) => RefreshMode::Full,
+            _ => RefreshMode::QueueRecordsOnly,
+        });
+    }
+
     /// Discards any in-flight queue snapshot and schedules a follow-up read
     /// once it finishes; does nothing when idle.
     pub(crate) fn invalidate_in_flight(&mut self) {
         if self.loading {
             self.refresh_generation = self.refresh_generation.wrapping_add(1);
-            self.refresh_again = true;
+            self.schedule_pending_refresh(RefreshMode::Full);
         }
     }
 
@@ -616,17 +563,52 @@ impl ActivityFeed {
 
     /// Whether the latest queue snapshot intentionally hid `job_id` (durably
     /// dismissed or a superseded mid-recording draft) so transient worker
-    /// events must not resurrect it.
+    /// events or stale daemon-only stopped fallbacks must not resurrect it.
     pub(crate) fn is_suppressed_failure(&self, job_id: &str, attempt: Option<&str>) -> bool {
-        let Some(suppressed_attempt) = self.suppressed_failures.get(job_id) else {
-            return false;
-        };
-        match (attempt, suppressed_attempt.as_deref()) {
-            (Some(attempt), Some(suppressed)) if attempt.starts_with("queue:") => {
-                attempt == suppressed
-            }
-            _ => true,
+        if let Some(suppressed_attempt) = self.suppressed_failures.get(job_id) {
+            return match (attempt, suppressed_attempt.as_deref()) {
+                (Some(attempt), Some(suppressed)) if attempt.starts_with("queue:") => {
+                    attempt == suppressed
+                }
+                _ => true,
+            };
         }
+        attempt.is_none() && self.daemon_retained_suppressions.contains(job_id)
+    }
+
+    fn active_failed_daemon_jobs(&self) -> HashSet<String> {
+        self.daemon_activity
+            .as_ref()
+            .into_iter()
+            .flat_map(|daemon| &daemon.stopped)
+            .filter(|stopped| matches!(stopped.phase, StoppedSessionPhase::Failed { .. }))
+            .map(|stopped| {
+                broscribe_core::queue::JobId::for_key(
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    &stopped.session_id,
+                )
+                .to_string()
+            })
+            .collect()
+    }
+
+    fn failed_daemon_jobs_for_carryover(&self) -> HashSet<String> {
+        if self.daemon_activity.is_some() {
+            self.active_failed_daemon_jobs()
+        } else {
+            self.provisional_failed_daemon_jobs.clone()
+        }
+    }
+
+    fn prune_resolved_daemon_suppressions(&mut self) -> bool {
+        if self.daemon_retained_suppressions.is_empty() {
+            return false;
+        }
+        let active = self.active_failed_daemon_jobs();
+        let before = self.daemon_retained_suppressions.len();
+        self.daemon_retained_suppressions
+            .retain(|id| active.contains(id));
+        self.daemon_retained_suppressions.len() != before
     }
 
     /// The items behind a pending removal's row, with their paths: what
@@ -908,22 +890,39 @@ impl ActivityFeed {
         library: Library,
         cx: &mut Context<Self>,
     ) {
-        self.open_canonical_gen = self.open_canonical_gen.wrapping_add(1);
-        self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
-        self.open_canonical = OpenCanonical::Pending;
-        self.authority = CachedLibraryAuthority::Unresolved;
+        self.open_canonical = None;
+        self.verified_library = None;
         self.pending_daemon_state = None;
         self.authority_task = None;
         self.daemon_activity = None;
+        self.daemon_retained_suppressions.clear();
+        self.provisional_failed_daemon_jobs.clear();
         self.set_recording_sessions(None, &library, cx);
 
-        self.start_open_canonical_lookup(library.clone(), 0, None, cx);
+        let root = library.root().to_path_buf();
+        let lib_init = library.clone();
+        self.authority_task = Some((
+            None,
+            cx.spawn(async move |this, cx| {
+                let canonical = cx
+                    .background_executor()
+                    .spawn(async move { root.canonicalize().ok() })
+                    .await;
+                let _ = this.update(cx, |feed, cx| {
+                    feed.authority_task = None;
+                    feed.open_canonical = canonical;
+                    if let Some(pending) = feed.pending_daemon_state.take() {
+                        feed.resolve_daemon_authority(pending, &lib_init, cx);
+                    }
+                });
+            }),
+        ));
 
         self.daemon_subscription =
             Some(cx.subscribe(daemon, move |feed, _, event, cx| match event {
                 DaemonEvent::Received(Event::State(state)) => {
                     if state.startup_pending {
-                        feed.invalidate_reported_authority(&library, cx);
+                        feed.invalidate_reported_authority(false, &library, cx);
                         return;
                     }
                     let recording_sessions =
@@ -942,110 +941,55 @@ impl ActivityFeed {
                     };
                     feed.resolve_daemon_authority(pending, &library, cx);
                 }
-                DaemonEvent::Disconnected | DaemonEvent::Received(Event::Lagged { .. }) => {
-                    feed.invalidate_reported_authority(&library, cx);
+                DaemonEvent::Disconnected => {
+                    feed.invalidate_reported_authority(true, &library, cx);
+                }
+                DaemonEvent::Received(Event::Lagged { .. }) => {
+                    // Keep daemon-retained suppressions provisionally across the
+                    // immediate lagged resync; `apply_authorized_daemon_state`
+                    // reconciles them against the verified library and fresh
+                    // stopped-session inventory.
+                    feed.invalidate_reported_authority(false, &library, cx);
                 }
                 _ => {}
             }));
     }
 
-    fn start_open_canonical_lookup(
+    fn clear_daemon_authority_state(
         &mut self,
-        library: Library,
-        attempts: u32,
-        delay: Option<Duration>,
+        clear_retained_suppressions: bool,
+        library: &Library,
         cx: &mut Context<Self>,
     ) {
-        self.open_canonical_gen = self.open_canonical_gen.wrapping_add(1);
-        let open_gen = self.open_canonical_gen;
-        let root = library.root().to_path_buf();
-        self.open_canonical_task = Some(cx.spawn(async move |this, cx| {
-            if let Some(delay) = delay
-                && !delay.is_zero()
-            {
-                cx.background_executor().timer(delay).await;
-            }
-            let canonical = cx
-                .background_executor()
-                .spawn(async move { root.canonicalize().ok() })
-                .await;
-            let _ = this.update(cx, |feed, cx| {
-                if feed.open_canonical_gen != open_gen {
-                    return;
-                }
-                feed.open_canonical_task = None;
-                match canonical {
-                    Some(path) => {
-                        feed.open_canonical = OpenCanonical::Resolved(path);
-                        if let Some(pending) = feed.pending_daemon_state.take() {
-                            feed.resolve_daemon_authority(pending, &library, cx);
-                        }
-                    }
-                    None => {
-                        let next_attempts = attempts.saturating_add(1);
-                        let backoff = open_canonical_retry_delay(next_attempts);
-                        feed.open_canonical = OpenCanonical::Retry {
-                            attempts: next_attempts,
-                            next_retry_at: Some(std::time::Instant::now() + backoff),
-                        };
-                        feed.authority = CachedLibraryAuthority::Unresolved;
-                        let had_daemon = feed.daemon_activity.take().is_some();
-                        if feed.recording_sessions.is_some() {
-                            feed.set_recording_sessions(None, &library, cx);
-                        } else if had_daemon {
-                            feed.publish(cx);
-                        }
-                        if feed.pending_daemon_state.is_some() {
-                            feed.start_open_canonical_lookup(
-                                library,
-                                next_attempts,
-                                Some(backoff),
-                                cx,
-                            );
-                        }
-                    }
-                }
-            });
-        }));
-    }
-
-    fn invalidate_reported_authority(&mut self, library: &Library, cx: &mut Context<Self>) {
-        self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
-        self.authority = CachedLibraryAuthority::Unresolved;
-        self.pending_daemon_state = None;
-        self.authority_task = None;
-        if matches!(self.open_canonical, OpenCanonical::Retry { .. }) {
-            self.open_canonical_gen = self.open_canonical_gen.wrapping_add(1);
-            self.open_canonical_task = None;
-            self.open_canonical = OpenCanonical::Retry {
-                attempts: 0,
-                next_retry_at: None,
-            };
+        if clear_retained_suppressions {
+            self.provisional_failed_daemon_jobs.clear();
+        } else if self.daemon_activity.is_some() {
+            let failed = self.active_failed_daemon_jobs();
+            self.provisional_failed_daemon_jobs.extend(failed);
         }
         let had_daemon = self.daemon_activity.take().is_some();
-        let had_sessions = self.recording_sessions.is_some();
-        if had_sessions {
+        let had_retained =
+            clear_retained_suppressions && !self.daemon_retained_suppressions.is_empty();
+        if clear_retained_suppressions {
+            self.daemon_retained_suppressions.clear();
+        }
+        if self.recording_sessions.is_some() {
             self.set_recording_sessions(None, library, cx);
-        } else if had_daemon {
+        } else if had_daemon || had_retained {
             self.publish(cx);
         }
     }
 
-    fn resolve_authority_sync(
+    fn invalidate_reported_authority(
         &mut self,
-        pending: PendingDaemonState,
-        matches_open: bool,
+        clear_retained_suppressions: bool,
         library: &Library,
         cx: &mut Context<Self>,
     ) {
-        self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
-        self.authority_task = None;
+        self.verified_library = None;
         self.pending_daemon_state = None;
-        self.authority = CachedLibraryAuthority::Resolved {
-            reported: pending.library.clone(),
-            matches_open,
-        };
-        self.apply_authorized_daemon_state(pending, matches_open, library, cx);
+        self.authority_task = None;
+        self.clear_daemon_authority_state(clear_retained_suppressions, library, cx);
     }
 
     fn resolve_daemon_authority(
@@ -1054,124 +998,82 @@ impl ActivityFeed {
         library: &Library,
         cx: &mut Context<Self>,
     ) {
-        if let CachedLibraryAuthority::Resolved {
-            reported,
-            matches_open,
-        } = &self.authority
+        let sync_match = if let Some((reported, matches)) = &self.verified_library
             && reported == &pending.library
         {
-            let matches_open = *matches_open;
-            if self.authority_task.is_some() || self.pending_daemon_state.is_some() {
-                self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
-                self.authority_task = None;
-                self.pending_daemon_state = None;
-            }
-            self.apply_authorized_daemon_state(pending, matches_open, library, cx);
+            Some(*matches)
+        } else if !Path::new(&pending.library).is_absolute()
+            || pending.library.contains(char::REPLACEMENT_CHARACTER)
+        {
+            Some(false)
+        } else if self.open_canonical.as_deref() == Some(Path::new(&pending.library)) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(matches) = sync_match {
+            self.authority_task = None;
+            self.pending_daemon_state = None;
+            self.verified_library = Some((pending.library.clone(), matches));
+            self.apply_authorized_daemon_state(pending, matches, library, cx);
             return;
         }
-        match &self.open_canonical {
-            OpenCanonical::Pending => {
-                self.pending_daemon_state = Some(pending);
-            }
-            OpenCanonical::Retry {
-                attempts,
-                next_retry_at,
-            } => {
-                let attempts = *attempts;
-                let delay = next_retry_at
-                    .and_then(|at| at.checked_duration_since(std::time::Instant::now()));
-                self.pending_daemon_state = Some(pending);
-                if self.open_canonical_task.is_none() {
-                    self.start_open_canonical_lookup(library.clone(), attempts, delay, cx);
-                }
-            }
-            OpenCanonical::Resolved(open_canon) => {
-                let open_canon = open_canon.clone();
-                let reported_path = Path::new(&pending.library);
-                if !reported_path.is_absolute()
-                    || pending.library.contains(char::REPLACEMENT_CHARACTER)
-                {
-                    self.resolve_authority_sync(pending, false, library, cx);
-                    return;
-                }
-                if reported_path == open_canon.as_path() {
-                    // Fast path: zero async hop, zero UI-thread filesystem I/O (K36).
-                    self.resolve_authority_sync(pending, true, library, cx);
-                    return;
-                }
-                if self.authority_task.is_some()
-                    && self
-                        .pending_daemon_state
-                        .as_ref()
-                        .is_some_and(|p| p.library == pending.library)
-                {
-                    // Reuse the in-flight canonicalization for the same path
-                    // while refreshing the buffered snapshot so rapid daemon
-                    // updates cannot starve resolution.
-                    self.pending_daemon_state = Some(pending);
-                    return;
-                }
-                self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
-                let auth_gen = self.reported_authority_gen;
-                self.authority = CachedLibraryAuthority::Unresolved;
-                let had_daemon = self.daemon_activity.take().is_some();
-                if self.recording_sessions.is_some() {
-                    self.set_recording_sessions(None, library, cx);
-                } else if had_daemon {
-                    self.publish(cx);
-                }
-                let reported_str = pending.library.clone();
-                let lib_clone = library.clone();
-                self.pending_daemon_state = Some(pending);
-                self.authority_task = Some(cx.spawn(async move |this, cx| {
-                    let reported_for_bg = reported_str.clone();
-                    let resolved = cx
+        if self.authority_task.as_ref().is_some_and(|(key, _)| {
+            key.is_none() || key.as_deref() == Some(pending.library.as_str())
+        }) {
+            // Reuse the in-flight lookup for the same path while refreshing the
+            // buffered snapshot so rapid daemon updates cannot starve resolution.
+            self.pending_daemon_state = Some(pending);
+            return;
+        }
+        self.verified_library = None;
+        self.clear_daemon_authority_state(false, library, cx);
+        let reported_str = pending.library.clone();
+        let open_root = library.root().to_path_buf();
+        let open_canon = self.open_canonical.clone();
+        let lib_clone = library.clone();
+        self.pending_daemon_state = Some(pending);
+        self.authority_task = Some((
+            Some(reported_str.clone()),
+            cx.spawn(async move |this, cx| {
+                let mut delay = OPEN_CANONICAL_RETRY_INITIAL;
+                let (open, matches) = loop {
+                    let cached_open = open_canon.clone();
+                    let root = open_root.clone();
+                    let rep = reported_str.clone();
+                    let step = cx
                         .background_executor()
                         .spawn(async move {
-                            Path::new(&reported_for_bg)
-                                .canonicalize()
-                                .ok()
-                                .map(|agent| agent == open_canon)
+                            let open = cached_open.or_else(|| root.canonicalize().ok())?;
+                            let matches = Path::new(&rep).canonicalize().ok().map(|a| a == open);
+                            Some((open, matches))
                         })
                         .await;
-                    let _ = this.update(cx, |feed, cx| {
-                        if feed.reported_authority_gen != auth_gen {
-                            return;
+                    if let Some(resolved) = step {
+                        break resolved;
+                    }
+                    cx.background_executor().timer(delay).await;
+                    delay = delay.saturating_mul(2).min(OPEN_CANONICAL_RETRY_MAX);
+                };
+                let _ = this.update(cx, |feed, cx| {
+                    feed.authority_task = None;
+                    feed.open_canonical = Some(open);
+                    let Some(pending) = feed.pending_daemon_state.take() else {
+                        return;
+                    };
+                    match matches {
+                        Some(matches) => {
+                            feed.verified_library = Some((pending.library.clone(), matches));
+                            feed.apply_authorized_daemon_state(pending, matches, &lib_clone, cx);
                         }
-                        feed.authority_task = None;
-                        if feed
-                            .pending_daemon_state
-                            .as_ref()
-                            .is_some_and(|p| p.library == reported_str)
-                        {
-                            let pending = feed.pending_daemon_state.take().unwrap();
-                            let matches_open = match resolved {
-                                Some(matches) => {
-                                    feed.authority = CachedLibraryAuthority::Resolved {
-                                        reported: pending.library.clone(),
-                                        matches_open: matches,
-                                    };
-                                    matches
-                                }
-                                None => {
-                                    // Keep authority unresolved on transient I/O errors so a later
-                                    // State event retries canonicalization rather than caching a
-                                    // permanent mismatch.
-                                    feed.authority = CachedLibraryAuthority::Unresolved;
-                                    false
-                                }
-                            };
-                            feed.apply_authorized_daemon_state(
-                                pending,
-                                matches_open,
-                                &lib_clone,
-                                cx,
-                            );
+                        None => {
+                            feed.verified_library = None;
+                            feed.clear_daemon_authority_state(false, &lib_clone, cx);
                         }
-                    });
-                }));
-            }
-        }
+                    }
+                });
+            }),
+        ));
     }
 
     /// Applies an authority-checked daemon snapshot. Runs ONLY from the daemon
@@ -1185,12 +1087,7 @@ impl ActivityFeed {
         cx: &mut Context<Self>,
     ) {
         if !matches_open {
-            let had_daemon = self.daemon_activity.take().is_some();
-            if self.recording_sessions.is_some() {
-                self.set_recording_sessions(None, library, cx);
-            } else if had_daemon {
-                self.publish(cx);
-            }
+            self.clear_daemon_authority_state(true, library, cx);
             return;
         }
         for (id, receipt) in &pending.discard_receipts {
@@ -1215,11 +1112,13 @@ impl ActivityFeed {
                 });
         let daemon_changed = self.daemon_activity.as_ref() != Some(&next_daemon);
         self.daemon_activity = Some(next_daemon);
+        self.provisional_failed_daemon_jobs.clear();
+        let retained_changed = self.prune_resolved_daemon_suppressions();
         let sessions_changed = pending.recording_sessions != self.recording_sessions;
         if sessions_changed {
             self.recording_sessions = pending.recording_sessions;
         }
-        if daemon_changed || sessions_changed {
+        if daemon_changed || retained_changed || sessions_changed {
             self.publish(cx);
         }
         if !accepted_retry_jobs.is_empty() {
@@ -1338,8 +1237,20 @@ impl ActivityFeed {
     }
 
     pub(crate) fn refresh(&mut self, lib: &Library, cx: &mut Context<Self>) {
+        self.refresh_with_mode(lib, RefreshMode::Full, cx);
+    }
+
+    /// Lighter refresh for `.queue/<id>/job.json`-only watcher batches (such as
+    /// 5-second worker lease heartbeats): skips `older_storage` (`Config::load`
+    /// and meeting folder inventory scan) and retains any previously discovered
+    /// older-storage notice row and its cleanup details.
+    pub(crate) fn refresh_queue_records(&mut self, lib: &Library, cx: &mut Context<Self>) {
+        self.refresh_with_mode(lib, RefreshMode::QueueRecordsOnly, cx);
+    }
+
+    fn refresh_with_mode(&mut self, lib: &Library, mode: RefreshMode, cx: &mut Context<Self>) {
         if self.loading {
-            self.refresh_again = true;
+            self.schedule_pending_refresh(mode);
             return;
         }
         self.loading = true;
@@ -1347,14 +1258,18 @@ impl ActivityFeed {
         // Lock-free capture: NEVER read AppState inside refresh().
         let read_start_seq = self.failure_seq.load(Ordering::Acquire);
         let library = lib.clone();
-        // `self.recording_sessions` is populated ONLY when `CachedLibraryAuthority`
+        // `self.recording_sessions` is populated ONLY when `resolve_daemon_authority`
         // confirmed the daemon runs on the open library.
         let sessions = self.recording_sessions.clone();
+        let options = activity::SnapshotOptions {
+            skip_older_storage: mode == RefreshMode::QueueRecordsOnly,
+        };
         let read = cx.background_executor().spawn(async move {
-            let snapshot = activity::snapshot_with_recording_sessions(
+            let snapshot = activity::snapshot_with_options(
                 &library,
                 &*NativePlatform::process_probe(),
                 now(),
+                options,
                 |session| {
                     let Some(daemon) = sessions.as_ref() else {
                         return RecordingSessionLookup::Unavailable;
@@ -1406,27 +1321,35 @@ impl ActivityFeed {
                         })
                         .collect();
                     let prior_suppressed = feed.suppressed_failures.clone();
+                    let active_failed = feed.failed_daemon_jobs_for_carryover();
                     Some((
                         state,
                         prior_queue_failed,
                         pending_dismiss_attempts,
                         prior_suppressed,
+                        active_failed,
                     ))
                 })
                 .ok()
                 .flatten();
 
+            let mut prior_dismissed_daemon_jobs = HashSet::new();
             let state_notify = if let Some((
                 state,
                 prior_queue_failed,
                 pending_dismiss_attempts,
                 prior_suppressed,
+                active_failed,
             )) = step1
             {
                 let Ok(snapshot) = result.as_ref() else {
                     unreachable!("checked in Step 1");
                 };
                 let changed = state.update(cx, |state, _| {
+                    prior_dismissed_daemon_jobs = active_failed
+                        .into_iter()
+                        .filter(|id| state.has_dismissed_job_failure(id))
+                        .collect();
                     state.reconcile_queue_snapshot(
                         snapshot,
                         &prior_queue_failed,
@@ -1444,7 +1367,14 @@ impl ActivityFeed {
                 feed.loading = false;
                 if refresh_gen == feed.refresh_generation {
                     match result {
-                        Ok(snapshot) => {
+                        Ok(mut snapshot) => {
+                            if mode == RefreshMode::QueueRecordsOnly {
+                                preserve_older_storage_row(
+                                    &feed.queue,
+                                    &mut feed.cleanup_details,
+                                    &mut snapshot,
+                                );
+                            }
                             let queue_unreadable = snapshot.queue_unreadable;
                             let unreadable_job_ids = snapshot.unreadable_job_ids;
                             feed.queue_snapshot_state = QueueSnapshotState::Loaded {
@@ -1457,14 +1387,52 @@ impl ActivityFeed {
                                 .map(|item| (item.id.as_str(), item))
                                 .collect();
                             if !queue_unreadable {
-                                feed.suppressed_failures.retain(|id, _| {
-                                    !queue_by_id.contains_key(id.as_str())
-                                        || unreadable_job_ids.contains(id)
+                                // Carry over suppression for any failed stopped daemon
+                                // session whose dismissed `.queue` record just disappeared,
+                                // until an accepted retry, replacement job, or session
+                                // removal resolves it.
+                                let active_failed_daemon = feed.failed_daemon_jobs_for_carryover();
+                                for id in &active_failed_daemon {
+                                    if !queue_by_id.contains_key(id.as_str())
+                                        && !snapshot.suppressed_failures.contains_key(id)
+                                        && !unreadable_job_ids.contains(id)
+                                        && (feed.suppressed_failures.contains_key(id)
+                                            || prior_dismissed_daemon_jobs.contains(id))
+                                    {
+                                        feed.daemon_retained_suppressions.insert(id.clone());
+                                    }
+                                }
+                                feed.daemon_retained_suppressions.retain(|id| {
+                                    (feed.daemon_activity.is_none()
+                                        || active_failed_daemon.contains(id))
+                                        && !queue_by_id.contains_key(id.as_str())
+                                        && !snapshot.suppressed_failures.contains_key(id)
                                 });
+                                // `reconcile_queue_snapshot` (Step 2 above) already retired
+                                // failure history for any previously suppressed job that
+                                // disappeared cleanly from a readable queue. Retain only
+                                // unreadable entries here and replace with the snapshot's
+                                // live suppressed set so pruned jobs neither leak memory
+                                // nor re-trigger Branch 3 on every 5 s refresh.
+                                feed.suppressed_failures
+                                    .retain(|id, _| unreadable_job_ids.contains(id));
                                 feed.suppressed_failures
                                     .extend(snapshot.suppressed_failures);
                                 if unreadable_job_ids.is_empty() {
                                     feed.session_meetings = snapshot.session_meetings;
+                                    // Keep suppression only for paths still present in
+                                    // the queue snapshot or in-memory failed local rows.
+                                    let active_failed_import_paths: HashSet<&Path> = feed
+                                        .local
+                                        .values()
+                                        .flat_map(|local| &local.items)
+                                        .filter(|item| item.state == ActivityState::Failed)
+                                        .filter_map(|item| item.import_path.as_deref())
+                                        .collect();
+                                    feed.suppressed_import_paths.retain(|path, _| {
+                                        snapshot.suppressed_import_paths.contains_key(path)
+                                            || active_failed_import_paths.contains(path.as_path())
+                                    });
                                 } else {
                                     feed.session_meetings.extend(snapshot.session_meetings);
                                 }
@@ -1509,8 +1477,8 @@ impl ActivityFeed {
                         }
                     }
                 }
-                if std::mem::take(&mut feed.refresh_again) {
-                    feed.refresh(&lib, cx);
+                if let Some(next_mode) = feed.pending_refresh.take() {
+                    feed.refresh_with_mode(&lib, next_mode, cx);
                 }
             });
 
@@ -1623,13 +1591,10 @@ impl ActivityFeed {
             .filter(|item| visible(item, at))
             .cloned()
             .collect();
-        let mut by_path: HashMap<PathBuf, PathRowIndex> = HashMap::new();
+        let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
         for (idx, row) in rows.iter().enumerate() {
             if let Some(path) = &row.import_path {
-                by_path
-                    .entry(path.clone())
-                    .or_insert_with(PathRowIndex::new)
-                    .push(idx, row.started_at);
+                by_path.entry(path.clone()).or_default().push(idx);
             }
         }
         for item in self
@@ -1655,9 +1620,11 @@ impl ActivityFeed {
                 {
                     continue;
                 }
-                if let Some(index) = by_path.get_mut(path)
-                    && let Some((leaf, row_idx)) = index.first_at_least(item.started_at)
-                {
+                if let Some(row_idx) = by_path.get(path).and_then(|idxs| {
+                    idxs.iter()
+                        .copied()
+                        .find(|&idx| rows[idx].started_at >= item.started_at)
+                }) {
                     let row = &mut rows[row_idx];
                     if item.state != ActivityState::Running
                         && !matches!(row.state, ActivityState::Running | ActivityState::Queued)
@@ -1677,7 +1644,6 @@ impl ActivityFeed {
                             }
                         } else {
                             *row = item.clone();
-                            index.update(leaf, row.started_at);
                         }
                     }
                     continue;
@@ -1685,10 +1651,7 @@ impl ActivityFeed {
             }
             let new_idx = rows.len();
             if let Some(path) = &item.import_path {
-                by_path
-                    .entry(path.clone())
-                    .or_insert_with(PathRowIndex::new)
-                    .push(new_idx, item.started_at);
+                by_path.entry(path.clone()).or_default().push(new_idx);
             }
             rows.push(item.clone());
         }
@@ -1739,6 +1702,7 @@ impl ActivityFeed {
             queue_snapshot_state: self.queue_snapshot_state.clone(),
             daemon_activity: self.daemon_activity.clone(),
             suppressed_failures: self.suppressed_failures.clone(),
+            daemon_retained_suppressions: self.daemon_retained_suppressions.clone(),
             session_meetings: self.session_meetings.clone(),
         };
         let rows_changed = rows != self.shown;
@@ -2400,33 +2364,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn p3a_path_row_index_three_ordering_and_update_cases() {
-        let base = DateTime::parse_from_rfc3339("2026-11-10T10:00:00+00:00").unwrap();
-        let t = |secs: i64| base + chrono::Duration::seconds(secs);
-
-        // (a1) queue rows at t=10, t=20; query t=5 finds first (idx 0, t=10).
-        let mut idx = PathRowIndex::new();
-        idx.push(0, t(10));
-        idx.push(1, t(20));
-        assert_eq!(idx.first_at_least(t(5)), Some((0, 0)));
-
-        // (a2) query t=8 also finds idx 0 (t=10); after replacing idx 0 with t=5,
-        // query t=8 skips idx 0 and finds idx 1 (t=20).
-        assert_eq!(idx.first_at_least(t(8)), Some((0, 0)));
-        idx.update(0, t(5));
-        assert_eq!(idx.first_at_least(t(8)), Some((1, 1)));
-        assert_eq!(idx.first_at_least(t(25)), None);
-
-        // (b) two local rows t=5, t=8 pushed after initial entries.
-        let mut local = PathRowIndex::new();
-        local.push(10, t(5));
-        local.push(11, t(8));
-        assert_eq!(local.first_at_least(t(5)), Some((0, 10)));
-        assert_eq!(local.first_at_least(t(6)), Some((1, 11)));
-        assert_eq!(local.first_at_least(t(9)), None);
-    }
-
     #[gpui::test]
     fn p3a_suppression_case_a_case_b_and_queue_first_reverse_ordering_20c(
         cx: &mut gpui::TestAppContext,
@@ -2694,19 +2631,19 @@ mod tests {
 
         // First: trigger async canonicalization path with a non-matching foreign path.
         // Deliver a second snapshot for the SAME unresolved path before background
-        // canonicalize completes: must reuse the in-flight lookup without bumping gen!
+        // canonicalize completes: must reuse the in-flight lookup without replacing it.
         daemon.update(cx, |d, cx| {
             d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
         });
-        let gen_after_first = feed.read_with(cx, |feed, _| feed.reported_authority_gen);
+        assert!(feed.read_with(cx, |feed, _| feed.authority_task.is_some()));
         daemon.update(cx, |d, cx| {
             d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
         });
-        let gen_after_repeat = feed.read_with(cx, |feed, _| feed.reported_authority_gen);
-        assert_eq!(
-            gen_after_first, gen_after_repeat,
-            "repeated snapshots for the same unresolved path must reuse the in-flight lookup"
-        );
+        assert!(feed.read_with(cx, |feed, _| {
+            feed.authority_task
+                .as_ref()
+                .is_some_and(|(k, _)| k.as_deref() == Some(foreign_dir.to_str().unwrap()))
+        }));
         // Immediately before background canonicalize completes, deliver a newer snapshot
         // matching open_canon synchronously via the fast path.
         daemon.update(cx, |d, cx| {
@@ -2796,10 +2733,19 @@ mod tests {
             );
         });
 
-        // Restore access and advance past backoff -> retry succeeds and authorizes the buffered state.
+        // Advance halfway while still inaccessible and send a duplicate State
+        // for the same unresolved path; pump so a broken respawn would fail
+        // attempt 1 and reset backoff, then restore access and advance only the
+        // remaining half.
+        let half = OPEN_CANONICAL_RETRY_INITIAL / 2;
+        cx.background_executor.advance_clock(half);
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+        });
+        cx.run_until_parked();
         std::fs::create_dir_all(&lib_dir).unwrap();
         cx.background_executor
-            .advance_clock(OPEN_CANONICAL_RETRY_INITIAL);
+            .advance_clock(OPEN_CANONICAL_RETRY_INITIAL - half);
         cx.run_until_parked();
         feed.read_with(cx, |feed, _| {
             assert!(
@@ -3117,6 +3063,265 @@ mod tests {
         assert_eq!(
             foreign.progress.words,
             format!("The transcript changed. Translate again. {profile_explanation}")
+        );
+    }
+
+    #[test]
+    fn queue_only_refresh_preserves_older_storage_row_and_cleanup_details() {
+        let older_id = broscribe_core::ledger::older::ROW;
+        let older_row = ActivityItem {
+            id: older_id.into(),
+            kind: ActivityKind::Other,
+            label: "Older recordings".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::DoneWithProblems,
+            confirmation: None,
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            started_at: now(),
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Waiting".into(),
+            },
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        };
+        let folder = PathBuf::from("/tmp/broscribe-older-test");
+        let mut prior_cleanup = HashMap::from([(
+            older_id.to_string(),
+            CleanupDetails {
+                text: "Older recordings details".into(),
+                target_name: None,
+                target: None,
+                interruption_warning: None,
+                folder: Some(folder.clone()),
+            },
+        )]);
+        let mut snapshot = ActivitySnapshot::default();
+        preserve_older_storage_row(&[older_row], &mut prior_cleanup, &mut snapshot);
+        assert!(snapshot.items.iter().any(|item| item.id == older_id));
+        assert_eq!(
+            snapshot
+                .cleanup_details
+                .get(older_id)
+                .and_then(|d| d.folder.as_ref()),
+            Some(&folder)
+        );
+    }
+
+    #[gpui::test]
+    fn readable_queue_refresh_prunes_disappeared_suppressed_failures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let feed = cx.new(|_| ActivityFeed::new(Arc::new(AtomicU64::new(0))));
+        feed.update(cx, |feed, _| {
+            feed.suppressed_failures
+                .insert("j-pruned".into(), Some("attempt-1".into()));
+            feed.suppressed_import_paths
+                .insert(PathBuf::from("/tmp/pruned-import.wav"), now());
+        });
+        feed.update(cx, |feed, cx| feed.refresh(&lib, cx));
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                feed.suppressed_failures.is_empty(),
+                "pruned dismissed jobs must not remain in suppressed_failures forever"
+            );
+            assert!(
+                feed.daemon_retained_suppressions.is_empty(),
+                "disconnected queue pruning must not populate daemon_retained_suppressions"
+            );
+            assert!(
+                feed.suppressed_import_paths.is_empty(),
+                "pruned import paths with no active provider failure must not leak"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dismissed_recording_failure_stays_suppressed_after_queue_prune_until_retry_or_removal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::queue::{JobId, RECORD_FINAL_KIND};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, lib, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+        let session_id = "sess-stale-fail";
+        let final_job_id = JobId::for_key(RECORD_FINAL_KIND, session_id).to_string();
+
+        // Daemon still reports the stopped session as Failed after its dismissed
+        // queue job is pruned from disk.
+        let failed_daemon = DaemonActivitySnapshot {
+            stopped: vec![StoppedSessionSnapshot {
+                session_id: session_id.into(),
+                title: Some("Stale failed call".into()),
+                phase: StoppedSessionPhase::Failed {
+                    error: Some("transcribe failed".into()),
+                },
+                stopped_at: Utc::now(),
+                stop_reason: None,
+                conflict_paths: None,
+                frozen_journal_folder: None,
+            }],
+            ..Default::default()
+        };
+        feed.update(cx, |feed, cx| {
+            feed.suppressed_failures
+                .insert(final_job_id.clone(), Some("queue:3".into()));
+            feed.authorize_daemon_for_tests(failed_daemon.clone(), cx);
+        });
+
+        // Readable queue refresh where `.queue` no longer has the pruned job:
+        // Branch 3 retires disk suppression, while `daemon_retained_suppressions`
+        // keeps the stale daemon fallback hidden without resurrecting it.
+        feed.update(cx, |feed, cx| feed.refresh(&lib, cx));
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                feed.suppressed_failures.is_empty(),
+                "disk-backed suppressed_failures must not retain pruned queue records"
+            );
+            assert!(
+                feed.is_suppressed_failure(&final_job_id, None),
+                "stale daemon-only failed session must remain suppressed after queue prune"
+            );
+            assert!(
+                !feed.is_suppressed_failure(&final_job_id, Some("queue:4")),
+                "a newer queue attempt must not be suppressed by daemon-only carryover"
+            );
+        });
+        let summary_after_prune = state.read_with(cx, crate::views::activity::summary);
+        assert_eq!(
+            summary_after_prune.failure_count, 0,
+            "dismissed failed recording must not resurrect from daemon fallback after queue prune"
+        );
+
+        // Lagged stream resync must preserve carryover suppression provisionally
+        // even when a readable queue refresh completes while daemon_activity is
+        // None, and reconcile it against the resynced daemon snapshot without
+        // resurrecting the dismissed failure.
+        feed.update(cx, |feed, cx| {
+            feed.invalidate_reported_authority(false, &lib, cx);
+            feed.refresh(&lib, cx);
+        });
+        cx.run_until_parked();
+        feed.update(cx, |feed, cx| {
+            feed.apply_authorized_daemon_state(
+                PendingDaemonState {
+                    library: lib.root().display().to_string(),
+                    discard_receipts: BTreeMap::new(),
+                    discard_left_in_place: BTreeMap::new(),
+                    daemon_snapshot: failed_daemon.clone(),
+                    recording_sessions: None,
+                },
+                true,
+                &lib,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, crate::views::activity::summary)
+                .failure_count,
+            0,
+            "lagged resync with an intervening queue refresh must not resurrect the stale failure"
+        );
+
+        // Accepted retry transitions the stopped session out of Failed:
+        // carryover suppression clears immediately so a later failure surfaces.
+        let retrying_daemon = DaemonActivitySnapshot {
+            stopped: vec![StoppedSessionSnapshot {
+                session_id: session_id.into(),
+                title: Some("Stale failed call".into()),
+                phase: StoppedSessionPhase::Queued { ahead: 0 },
+                stopped_at: Utc::now(),
+                stop_reason: None,
+                conflict_paths: None,
+                frozen_journal_folder: None,
+            }],
+            ..Default::default()
+        };
+        feed.update(cx, |feed, cx| {
+            feed.apply_authorized_daemon_state(
+                PendingDaemonState {
+                    library: lib.root().display().to_string(),
+                    discard_receipts: BTreeMap::new(),
+                    discard_left_in_place: BTreeMap::new(),
+                    daemon_snapshot: retrying_daemon,
+                    recording_sessions: None,
+                },
+                true,
+                &lib,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                !feed.is_suppressed_failure(&final_job_id, None),
+                "accepted retry must clear daemon-retained suppression"
+            );
+        });
+
+        // Ordering case: Event::Lagged clears daemon_activity BEFORE the first
+        // queue refresh observing that the dismissed job was pruned from disk.
+        let lag_session = "sess-pruned-during-lag";
+        let lag_job_id = JobId::for_key(RECORD_FINAL_KIND, lag_session).to_string();
+        let lag_failed_daemon = DaemonActivitySnapshot {
+            stopped: vec![StoppedSessionSnapshot {
+                session_id: lag_session.into(),
+                title: Some("Lag pruned failure".into()),
+                phase: StoppedSessionPhase::Failed {
+                    error: Some("transcribe failed".into()),
+                },
+                stopped_at: Utc::now(),
+                stop_reason: None,
+                conflict_paths: None,
+                frozen_journal_folder: None,
+            }],
+            ..Default::default()
+        };
+        feed.update(cx, |feed, cx| {
+            feed.suppressed_failures
+                .insert(lag_job_id.clone(), Some("queue:2".into()));
+            feed.authorize_daemon_for_tests(lag_failed_daemon.clone(), cx);
+            // Lagged arrives BEFORE any refresh observes the pruned queue.
+            feed.invalidate_reported_authority(false, &lib, cx);
+            feed.refresh(&lib, cx);
+        });
+        cx.run_until_parked();
+        feed.update(cx, |feed, cx| {
+            feed.apply_authorized_daemon_state(
+                PendingDaemonState {
+                    library: lib.root().display().to_string(),
+                    discard_receipts: BTreeMap::new(),
+                    discard_left_in_place: BTreeMap::new(),
+                    daemon_snapshot: lag_failed_daemon,
+                    recording_sessions: None,
+                },
+                true,
+                &lib,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, crate::views::activity::summary)
+                .failure_count,
+            0,
+            "dismissed failure pruned while Lagged must not resurrect on resync"
         );
     }
 }

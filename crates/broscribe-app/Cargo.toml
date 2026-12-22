@@ -52,6 +52,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+broscribe-platform = { workspace = true, features = ["test-support"] }
+broscribe-platform-native = { workspace = true, features = ["test-support"] }
 # Inject index failures after a meeting write in isolated GPUI tests.
 rusqlite.workspace = true
 proptest = "=1.12.0"
@@ -63,10 +65,10 @@ gpui = { workspace = true, features = ["test-support"] }
 # Regenerates assets/brand from its sources (examples/render_brand.rs).
 resvg.workspace = true
 # The queue worker runs the speaker recheck in GPUI tests (never in the app).
-broscribe-models.workspace = true
+broscribe-models = { workspace = true, features = ["test-support"] }
 broscribe-pipeline.workspace = true
 # Real CLI JSON replies for desktop recovery and refusal tests.
-broscribe-cli = { path = "../broscribe-cli" }
+broscribe-cli = { path = "../broscribe-cli", features = ["test-support"] }
 
 # The motion source test (ui.rs) parses the app's sources to leave out
 # test-only code and match on the rest's syntax tree; the versions GPUI's proc

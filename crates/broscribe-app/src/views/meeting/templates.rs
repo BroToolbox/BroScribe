@@ -43,7 +43,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, text_line};
 use crate::views::export::{ExportError, run_export};
 use crate::views::generate::{
-    GenerateEvent, GeneratePanel, Phase, ProviderLookup, is_usable_provider, job_state,
+    GenerateEvent, GeneratePanel, Phase, ProviderLookup, is_usable_provider, job_state_in,
     providers_fingerprint,
 };
 use crate::views::template_catalog::{display_description_in, list_failure_in, list_templates};
@@ -227,6 +227,9 @@ impl TemplatesTab {
                 .map(|d| d.iter().map(|t| t.id.clone()).collect())
                 .unwrap_or_default();
             ids.extend(stored);
+            let queue = broscribe_core::queue::Queue::open_existing(lib.root())
+                .ok()
+                .flatten();
             let jobs = ids
                 .into_iter()
                 .map(|id| {
@@ -235,7 +238,10 @@ impl TemplatesTab {
                         name: "".into(),
                     }
                     .job_id(&meeting_id);
-                    let state = job_state(lib.root(), &job).ok().flatten().map(|(s, _)| s);
+                    let state = job_state_in(queue.as_ref(), &job)
+                        .ok()
+                        .flatten()
+                        .map(|(s, _)| s);
                     (id, state)
                 })
                 .collect();

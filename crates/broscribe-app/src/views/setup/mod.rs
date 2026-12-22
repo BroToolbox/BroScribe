@@ -659,7 +659,7 @@ impl ModelDownloads {
             .flatten()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn done_for_speech_profile(
         &self,
         profile: &broscribe_core::config::Profile,

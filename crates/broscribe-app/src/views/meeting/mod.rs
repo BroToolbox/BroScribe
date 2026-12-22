@@ -124,14 +124,14 @@ use serde_json::json;
 use crate::generation::GenerationTarget;
 use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text, meeting_user_text_in};
 use crate::state::{AppState, Route};
-use crate::ui::format::{length_in, spoken_length_in, spoken_position_in};
+use crate::ui::format::spoken_position_in;
 #[cfg(test)]
 use crate::ui::format::{local_date_time_in, spoken_date_time_in};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{Spoken as _, format_clock, text_line};
 use crate::views::delete_meeting::{DeleteEvent, DeleteMeetingPrompt};
 use crate::views::export::{ExportEvent, ExportForm};
-use crate::views::generate::{GenerateEvent, GeneratePanel, enrich_job_id, job_state};
+use crate::views::generate::{GenerateEvent, GeneratePanel, enrich_job_id};
 use crate::views::people::{Clip, ClipSource, SamplePlayback};
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent, VoiceTarget};
 use crate::views::speaker_review::{SampleCursor, clip_of, set_review_dismissed};
@@ -451,6 +451,7 @@ fn voice_review_rows(
 }
 
 pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow> {
+    let clips = ops::MeetingSampleClips::new(meeting);
     let mut rows: Vec<SpeakerRow> = ops::effective_speakers(meeting)
         .map(|s| {
             let state = SpeakerState::of(s);
@@ -489,8 +490,8 @@ pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow>
                     .or_else(|| s.live_promotion.as_ref().map(|p| p.line_count)),
                 merged,
                 review_dismissed: ops::review_dismissed(meeting, s.id),
-                samples: ops::sample_clips(meeting, s.id),
-                transcript_segment: ops::first_speaker_segment(meeting, s.id).map(|seg| seg.id),
+                samples: clips.sample_clips(s.id),
+                transcript_segment: clips.first_segment(s.id).map(|seg| seg.id),
             }
         })
         .collect();
@@ -1249,14 +1250,10 @@ fn reference_voices(
         }
     }
     let exclude = std::slice::from_ref(&meeting.id);
+    let mut resolver = ops::ReferenceClipResolver::new(lib, cache_dir);
     people
         .into_iter()
-        .filter_map(|person| {
-            Some((
-                person.clone(),
-                ops::reference_clip(lib, cache_dir, person, exclude)?,
-            ))
-        })
+        .filter_map(|person| Some((person.clone(), resolver.clip(person, exclude)?)))
         .collect()
 }
 
@@ -1307,6 +1304,15 @@ fn retention_plan(
 /// (referenced, copied or moved) whose files are back at their expected
 /// paths with matching hashes is restored under the same snapshot check.
 pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Result<MeetingData> {
+    load_meeting_data_inner(lib, id, cache_dir, true)
+}
+
+fn load_meeting_data_inner(
+    lib: &Library,
+    id: &MeetingId,
+    cache_dir: &Path,
+    compute_recording_in_use: bool,
+) -> Result<MeetingData> {
     let meeting = ops::reconcile_recording(lib, id)?;
     let audio = match meeting.recording.as_ref().map(|r| r.state) {
         None => AudioSource::NoRecording,
@@ -1320,7 +1326,6 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
         },
     };
     let people = lib.people_lookup()?;
-    let enrich_job = job_state(lib.root(), &enrich_job_id(id))?.map(|(state, _)| state);
     let missing_folder = if let AudioSource::Missing { path: Some(path) } = &audio {
         path.parent()
             .filter(|folder| folder.is_dir())
@@ -1329,12 +1334,15 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
         None
     };
     let queue = Queue::open_existing(lib.root())?;
+    let enrich_job = crate::views::generate::job_state_in(queue.as_ref(), &enrich_job_id(id))?
+        .map(|(state, _)| state);
     let snapshot = queue.as_ref().and_then(|queue| queue.snapshot().ok());
     let failed_missing_recording = matches!(audio, AudioSource::Missing { .. })
         && lib.meeting_dir(id).is_ok_and(|dir| {
             broscribe_core::lifecycle::failed_missing_recording(lib, queue.as_ref(), &dir, &meeting)
         });
-    let recording_in_use = matches!(audio, AudioSource::Available { .. })
+    let recording_in_use = compute_recording_in_use
+        && matches!(audio, AudioSource::Available { .. })
         && ops::recording_in_use(
             lib,
             &*NativePlatform::process_probe(),
@@ -1364,17 +1372,10 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
             .filter(|entry| lib.can_run_job(entry) && queue.is_waiting(entry))
             .position(|entry| entry.id == job)
     });
-    let index = Index::open(lib.root()).ok();
+    let index = Index::open_readonly(lib.root()).ok();
     let neighbours = index
         .as_ref()
-        .and_then(|index| index.meeting_ids().ok())
-        .and_then(|ids| {
-            let ix = ids.iter().position(|meeting| meeting == id)?;
-            Some([
-                ids.get(ix + 1).cloned(),
-                ix.checked_sub(1).and_then(|ix| ids.get(ix).cloned()),
-            ])
-        })
+        .and_then(|index| index.meeting_neighbours(id).ok())
         .unwrap_or_default();
     let library_tags = index
         .and_then(|index| index.meeting_tags().ok())
@@ -3601,7 +3602,9 @@ impl MeetingView {
         let (model, thresholds) = self.model_and_thresholds(cx);
         let id = self.meeting_id.clone();
         let task = cx.background_executor().spawn(async move {
-            let mut data = load_meeting_data(&lib, &id, &cache_dir)?;
+            // `retention_plan` computes `recording_in_use` immediately below;
+            // skip the duplicate queue scan in `load_meeting_data_inner`.
+            let mut data = load_meeting_data_inner(&lib, &id, &cache_dir, false)?;
             retention_plan(&lib, &config, &cache_dir, &data_dir, &mut data);
             data.voice_review =
                 ops::meeting_voice_review(&lib, &config, &data.meeting).map_err(|error| {
@@ -3882,27 +3885,71 @@ impl MeetingView {
             window,
             cx,
         );
-        self.live_review_segments = data
-            .live_review
-            .iter()
-            .map(|item| {
-                let segments = data
-                    .meeting
-                    .segments
-                    .iter()
-                    .filter(|segment| {
-                        item.lines.iter().any(|line| {
-                            line.track == segment.track
-                                && line.start == segment.start
-                                && line.end == segment.end
-                                && *line == ops::segment_fingerprint(segment)
-                        })
+        // Index complete segment fingerprints once (normalizing `-0.0 == 0.0`)
+        // and deduplicate review-line fingerprints per item so lookup stays
+        // O(S + R) and total work stays O(S + R + M log M) without quadratic
+        // blowup on duplicate spans, preserving canonical segment order.
+        self.live_review_segments = if data.live_review.is_empty() {
+            BTreeMap::new()
+        } else {
+            #[derive(Hash, PartialEq, Eq)]
+            struct FingerprintKey {
+                track: String,
+                start_bits: u64,
+                end_bits: u64,
+                text_sha256: String,
+            }
+            fn f64_key(v: f64) -> u64 {
+                if v == 0.0 { 0 } else { v.to_bits() }
+            }
+            let mut by_fingerprint: HashMap<FingerprintKey, Vec<usize>> =
+                HashMap::with_capacity(data.meeting.segments.len());
+            for (idx, segment) in data.meeting.segments.iter().enumerate() {
+                if !segment.start.is_finite() || !segment.end.is_finite() {
+                    continue;
+                }
+                let fp = ops::segment_fingerprint(segment);
+                by_fingerprint
+                    .entry(FingerprintKey {
+                        track: fp.track,
+                        start_bits: f64_key(fp.start),
+                        end_bits: f64_key(fp.end),
+                        text_sha256: fp.text_sha256,
                     })
-                    .map(|segment| segment.id)
-                    .collect();
-                (item.decision, segments)
-            })
-            .collect();
+                    .or_default()
+                    .push(idx);
+            }
+            data.live_review
+                .iter()
+                .map(|item| {
+                    let mut seen_keys: std::collections::HashSet<FingerprintKey> =
+                        std::collections::HashSet::with_capacity(item.lines.len());
+                    let mut matched: Vec<usize> = Vec::new();
+                    for line in &item.lines {
+                        if !line.start.is_finite() || !line.end.is_finite() {
+                            continue;
+                        }
+                        let key = FingerprintKey {
+                            track: line.track.clone(),
+                            start_bits: f64_key(line.start),
+                            end_bits: f64_key(line.end),
+                            text_sha256: line.text_sha256.clone(),
+                        };
+                        if let Some(indices) = by_fingerprint.get(&key)
+                            && seen_keys.insert(key)
+                        {
+                            matched.extend_from_slice(indices);
+                        }
+                    }
+                    matched.sort_unstable();
+                    let segments = matched
+                        .into_iter()
+                        .map(|idx| data.meeting.segments[idx].id)
+                        .collect();
+                    (item.decision, segments)
+                })
+                .collect()
+        };
         if let Some(place) = self.restore_place.take() {
             if let Some(draft) = place.notes_draft {
                 self.notes.restore(
@@ -3928,9 +3975,9 @@ impl MeetingView {
         }
         self.ensure_slider(data.meeting.duration_s, window, cx);
         self.playback.current_line = line_at(&data.lines, self.playback.position_s);
-        self.tag_focus
-            .retain(|tag, _| data.meeting.effective_tags().contains(tag));
-        for tag in data.meeting.effective_tags() {
+        let effective_tags = data.meeting.effective_tags();
+        self.tag_focus.retain(|tag, _| effective_tags.contains(tag));
+        for tag in effective_tags {
             self.tag_focus
                 .entry(tag)
                 .or_insert_with(|| cx.focus_handle());

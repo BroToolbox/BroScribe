@@ -1393,6 +1393,7 @@ struct ModelsModel {
 #[derive(Default)]
 struct EnrollmentModel {
     loaded: bool,
+    generation: u64,
     files: Vec<(PathBuf, u64)>,
     saved: bool,
     details: bool,
@@ -1780,13 +1781,14 @@ impl SettingsView {
                         s.config().profile.text_embedding.clone(),
                     )
                 };
-                if revision != this.people_revision {
+                if this.active && revision != this.people_revision {
                     this.people_revision = revision;
                     this.load_enrollment(cx);
                 }
                 if text_embedding != this.models.seen_text_embedding {
                     this.models.seen_text_embedding = text_embedding.clone();
-                    if this.window_page == Some(SettingsPage::SpeechModels)
+                    if this.active
+                        && this.window_page == Some(SettingsPage::SpeechModels)
                         && !broscribe_core::config::is_text_embedding_off(&text_embedding)
                     {
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
@@ -1811,20 +1813,26 @@ impl SettingsView {
                         this.clear_batch(cx);
                     }
                 }
-                cx.notify();
+                if this.active && this.window_page.is_some() {
+                    cx.notify();
+                }
             }),
             cx.observe(&activity, |this, _, cx| {
-                if matches!(
-                    this.window_page,
-                    Some(SettingsPage::About | SettingsPage::Storage)
-                ) {
+                if this.active
+                    && matches!(
+                        this.window_page,
+                        Some(SettingsPage::About | SettingsPage::Storage)
+                    )
+                {
                     cx.notify();
                 }
             }),
             // A deferred library switch also waits for the sheet's imports.
             cx.observe(&imports, |this, _, cx| {
                 this.maybe_switch_library(cx);
-                cx.notify();
+                if this.active && this.window_page.is_some() {
+                    cx.notify();
+                }
             }),
             // Saved values changed (here, from a meeting's "Save as default"
             // or a terminal): an untouched field follows them, a draft stays.
@@ -2340,8 +2348,19 @@ impl SettingsView {
         &self.pane_focus
     }
 
-    pub(crate) fn set_embedded_active(&mut self, active: bool) {
+    fn sync_people_revision(&mut self, cx: &mut Context<Self>) {
+        let people_rev = self.state.read(cx).people_revision();
+        if people_rev != self.people_revision {
+            self.people_revision = people_rev;
+            self.load_enrollment(cx);
+        }
+    }
+
+    pub(crate) fn set_embedded_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
+        if active {
+            self.sync_people_revision(cx);
+        }
     }
 
     #[cfg(test)]
@@ -2414,6 +2433,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.active = true;
+        self.sync_people_revision(cx);
         let target = page.unwrap_or_else(|| self.current_page());
         self.providers.update(cx, |p, cx| {
             p.set_default_models_enabled(target == SettingsPage::SummariesAndAi, cx);
@@ -3011,7 +3031,7 @@ impl SettingsView {
         if let Some(daemon) = daemon {
             self.daemon_subscriptions
                 .push(cx.observe(&daemon, |this, _, cx| {
-                    if this.window_page == Some(SettingsPage::About) {
+                    if this.active && this.window_page == Some(SettingsPage::About) {
                         cx.notify();
                     }
                 }));
@@ -4388,6 +4408,8 @@ impl SettingsView {
     // ---- Privacy ----
 
     fn load_enrollment(&mut self, cx: &mut Context<Self>) {
+        self.enrollment.generation = self.enrollment.generation.wrapping_add(1);
+        let generation = self.enrollment.generation;
         let library = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
             let saved = match library.self_person()? {
@@ -4399,6 +4421,9 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.enrollment.generation != generation {
+                    return;
+                }
                 this.enrollment.loaded = true;
                 match result {
                     Ok((saved, files)) => {

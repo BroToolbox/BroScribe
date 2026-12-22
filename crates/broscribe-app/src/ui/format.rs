@@ -389,7 +389,6 @@ pub fn local_date_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
 }
 
 /// Localized spoken date in the local timezone.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_local_date_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
     spoken_day_in(
         locale,
@@ -436,7 +435,6 @@ pub(crate) fn spoken_date_time_in(locale: Locale, at: &DateTime<FixedOffset>) ->
     spoken_date_time_on_in(locale, &local, Local::now().date_naive())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn recording_from_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
     recording_from_local_in(locale, at.with_timezone(&Local).naive_local())
 }
@@ -461,7 +459,6 @@ pub(crate) fn recording_from_local_in(locale: Locale, local: chrono::NaiveDateTi
     i18n::fmt_in(locale, Key::FormatRecordingFrom, &[("date", &stamp)])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn date_heading_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {
     if day == today || today.pred_opt() == Some(day) {
         date_for_in(locale, day, today)
@@ -587,7 +584,6 @@ pub(crate) fn spoken_duration_in(locale: Locale, seconds: u64) -> String {
     parts.join(" ")
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_length_in(locale: Locale, seconds: f64) -> String {
     spoken_duration_in(
         locale,
@@ -595,7 +591,6 @@ pub(crate) fn spoken_length_in(locale: Locale, seconds: f64) -> String {
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_estimate_in(locale: Locale, seconds: f64) -> String {
     match broscribe_core::display_units::estimated_seconds(seconds) {
         0 => i18n::t_in(locale, Key::FormatUnderOneMinute).to_owned(),
@@ -603,6 +598,22 @@ pub(crate) fn spoken_estimate_in(locale: Locale, seconds: f64) -> String {
             let duration = spoken_duration_in(locale, secs);
             i18n::fmt_in(locale, Key::FormatAboutDuration, &[("duration", &duration)])
         }
+    }
+}
+
+/// Review/speaker duration string, clamping sub-second non-zero speech to
+/// `<1s` (visual) or the localized subsecond phrase (spoken).
+pub(crate) fn review_duration_in(locale: Locale, seconds: f64, spoken: bool) -> String {
+    if seconds > 0.0 && seconds < 1.0 {
+        if spoken {
+            i18n::t_in(locale, Key::ReviewSubsecond).to_owned()
+        } else {
+            format!("<{}", length_in(locale, 1.))
+        }
+    } else if spoken {
+        spoken_length_in(locale, seconds)
+    } else {
+        length_in(locale, seconds)
     }
 }
 

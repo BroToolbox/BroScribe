@@ -964,13 +964,21 @@ fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
         .into_iter()
         .map(|summary| {
             let (voice_samples, enrolled) = match lib.load_voiceprints(&summary.id) {
-                Ok(v) => (
+                Ok(v) if v.person_id == summary.id => (
                     v.embeddings.len(),
                     summary.is_self
                         && v.embeddings
                             .iter()
-                            .any(|vp| vp.source.kind == VoiceprintKind::Enrollment),
+                            .any(|e| e.source.kind == VoiceprintKind::Enrollment),
                 ),
+                Ok(v) => {
+                    tracing::warn!(
+                        person = %summary.id,
+                        owner = %v.person_id,
+                        "ignoring voiceprints belonging to a different profile"
+                    );
+                    (0, false)
+                }
                 Err(e) => {
                     tracing::warn!(code = e.code(), "reading voiceprints");
                     (0, false)
@@ -993,7 +1001,17 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
         notes,
         revision,
     } = ops::person_state(lib, id)?;
-    let prints = lib.load_voiceprints(id)?;
+    let prints = match lib.load_voiceprints(id)? {
+        prints if prints.person_id == *id => prints,
+        prints => {
+            tracing::warn!(
+                person = %id,
+                owner = %prints.person_id,
+                "ignoring voiceprints belonging to a different profile"
+            );
+            broscribe_core::schema::Voiceprints::empty(id.clone())
+        }
+    };
     let (index, meetings) = match Index::open_readonly(lib.root()) {
         Ok(index) => {
             let meetings = index.search_meetings(&SearchQuery {
@@ -1023,7 +1041,7 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
         lookup
             .get_or_init(|| lib.meeting_lookup_tolerant().ok())
             .as_ref()
-            .and_then(|lookup| lookup.load(id).ok())
+            .and_then(|lookup| lookup.load_without_words(id).ok())
     };
     let mut samples = Vec::with_capacity(prints.embeddings.len());
     for vp in &prints.embeddings {
@@ -1671,6 +1689,13 @@ fn link_directory_match(
     request_photo(cli, lib, person, &source)
 }
 
+/// Number of directory avatars loaded eagerly with the initial People list.
+const EAGER_PHOTO_LIMIT: usize = 64;
+
+/// Maximum resident directory avatars kept in GPUI's image cache for the People
+/// view (older off-screen avatars are evicted and reloaded on scroll).
+const MAX_CACHED_PHOTOS: usize = 256;
+
 /// Cached photos of the given people (display only; no network), read into
 /// memory and keyed by their bytes ([`Image::id`]). GPUI caches images by
 /// source, and a refreshed photo replaces the same file, so a path source
@@ -1727,6 +1752,14 @@ pub fn dropped_photos(
         .filter(|image| !kept.contains(&image.id()))
         .cloned()
         .collect()
+}
+
+/// Whether another resident photo entry still references the same GPUI image
+/// asset (`Image::id()`, keyed by bytes), so evicting or replacing one person's
+/// entry never drops the decoded texture shared by another person.
+fn photo_asset_still_referenced(photos: &HashMap<PersonId, Arc<Image>>, removed: &Image) -> bool {
+    let removed_id = removed.id();
+    photos.values().any(|image| image.id() == removed_id)
 }
 
 // ---- people: view ----
@@ -2014,8 +2047,14 @@ pub struct PeopleView {
     /// Undo of the last saved edit, while offered.
     undo: Option<PersonUndo>,
     playback: SamplePlayback,
-    /// Cached directory photos by person (display only).
+    /// Cached directory photos by person (display only, bounded by
+    /// `MAX_CACHED_PHOTOS` with lazy viewport loading past `EAGER_PHOTO_LIMIT`).
     photos: HashMap<PersonId, Arc<Image>>,
+    photos_order: std::collections::VecDeque<PersonId>,
+    photos_checked: HashSet<PersonId>,
+    photos_pending: Vec<PersonId>,
+    photos_loading: bool,
+    photos_generation: u64,
     directory_input: Entity<InputState>,
     directory_focus: FocusHandle,
     directory: DirectoryPane,
@@ -2419,6 +2458,11 @@ impl PeopleView {
             undo: None,
             playback: SamplePlayback::default(),
             photos: HashMap::new(),
+            photos_order: std::collections::VecDeque::new(),
+            photos_checked: HashSet::new(),
+            photos_pending: Vec::new(),
+            photos_loading: false,
+            photos_generation: 0,
             directory_input,
             directory_focus: cx.focus_handle(),
             directory: DirectoryPane::default(),
@@ -2446,16 +2490,65 @@ impl PeopleView {
         self.list_generation += 1;
         let generation = self.list_generation;
         self.list_loading = true;
+        self.photos_generation += 1;
+        self.photos_loading = false;
+        self.photos_pending.clear();
         let lib = self.state.read(cx).library().clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
+        let selected = self.selected.clone();
+        // Keep resident avatars across reloads (capped at `MAX_CACHED_PHOTOS`)
+        // so edits past row 64 don't flash visible rows back to initials even
+        // when the cache is saturated; `cached_photos` still re-checks account
+        // authority. Preserves oldest-to-newest eviction order.
+        let resident_oldest_first: Vec<PersonId> = self.photos_order.iter().cloned().collect();
         let task = cx.background_executor().spawn(async move {
             people_rows(&lib).map(|(people, incomplete)| {
-                let photos = cached_photos(&data_dir, people.iter().map(|row| &row.summary.id));
+                let known: HashSet<&PersonId> = people.iter().map(|row| &row.summary.id).collect();
+                let mut seen = HashSet::new();
+                let mut initial_ids: Vec<PersonId> = Vec::new();
+                let push_id =
+                    |ids: &mut Vec<PersonId>, seen: &mut HashSet<PersonId>, id: &PersonId| {
+                        if ids.len() < MAX_CACHED_PHOTOS
+                            && known.contains(id)
+                            && seen.insert(id.clone())
+                        {
+                            ids.push(id.clone());
+                        }
+                    };
+                // Selection priority under the cache cap: selected person first,
+                // then already-resident avatars (newest first so recent rows
+                // win at capacity), then the first EAGER_PHOTO_LIMIT rows.
+                if let Some(sel) = selected.as_ref() {
+                    push_id(&mut initial_ids, &mut seen, sel);
+                }
+                for id in resident_oldest_first.iter().rev() {
+                    push_id(&mut initial_ids, &mut seen, id);
+                }
+                let eager_start = initial_ids.len();
+                for row in people.iter().take(EAGER_PHOTO_LIMIT) {
+                    push_id(&mut initial_ids, &mut seen, &row.summary.id);
+                }
+                let photos = cached_photos(&data_dir, initial_ids.iter());
+                // Eviction order oldest-first: newly loaded eager rows, then
+                // surviving residents oldest-to-newest, with `selected` last.
+                let photos_order: std::collections::VecDeque<PersonId> = initial_ids[eager_start..]
+                    .iter()
+                    .chain(initial_ids[..eager_start].iter().rev())
+                    .filter(|id| photos.contains_key(*id))
+                    .cloned()
+                    .collect();
                 let pending = ops::pending_person_merge(&lib).unwrap_or_else(|error| {
                     tracing::warn!(code = error.code(), "reading pending People merge");
                     None
                 });
-                (people, photos, pending, incomplete)
+                (
+                    people,
+                    initial_ids,
+                    photos,
+                    photos_order,
+                    pending,
+                    incomplete,
+                )
             })
         });
         cx.spawn(async move |this, cx| {
@@ -2466,7 +2559,7 @@ impl PeopleView {
                 }
                 view.list_loading = false;
                 match result {
-                    Ok((people, photos, pending, incomplete)) => {
+                    Ok((people, initial_ids, photos, photos_order, pending, incomplete)) => {
                         view.incomplete = incomplete;
                         view.pending_profile_merge = pending;
                         for image in dropped_photos(&view.photos, &photos) {
@@ -2474,8 +2567,18 @@ impl PeopleView {
                         }
                         view.people = people;
                         view.index_contacts(cx);
+                        // Invalidate any lazy photo batch spawned while the
+                        // previous list was still visible during reload.
+                        view.photos_generation += 1;
+                        view.photos_order = photos_order;
                         view.photos = photos;
+                        view.photos_checked = initial_ids.into_iter().collect();
+                        view.photos_pending.clear();
+                        view.photos_loading = false;
                         view.list_error = None;
+                        if let Some(sel) = view.selected.clone() {
+                            view.ensure_photo_loaded(&sel, cx);
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(code = e.code(), "reading people");
@@ -2506,6 +2609,90 @@ impl PeopleView {
         cx.notify();
     }
 
+    /// Lazily loads a cached directory photo for a visible or selected person
+    /// beyond [`EAGER_PHOTO_LIMIT`], coalescing all rows rendered in one frame
+    /// into a single background batch and bounding resident GPUI textures to
+    /// [`MAX_CACHED_PHOTOS`].
+    pub(super) fn ensure_photo_loaded(&mut self, id: &PersonId, cx: &mut Context<Self>) {
+        if self.photos_checked.contains(id) {
+            return;
+        }
+        self.photos_checked.insert(id.clone());
+        self.photos_pending.push(id.clone());
+        if !self.photos_loading {
+            self.photos_loading = true;
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| this.start_photo_batch(cx));
+            });
+        }
+    }
+
+    fn start_photo_batch(&mut self, cx: &mut Context<Self>) {
+        if self.photos_pending.is_empty() {
+            self.photos_loading = false;
+            return;
+        }
+        let generation = self.photos_generation;
+        let batch = std::mem::take(&mut self.photos_pending);
+        let data_dir = self.state.read(cx).paths().data_dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { cached_photos(&data_dir, batch.iter()) });
+        cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            this.update(cx, |view, cx| {
+                if view.photos_generation != generation {
+                    return;
+                }
+                let mut changed = false;
+                for (id, image) in loaded {
+                    if view.people_index.position(&id).is_none()
+                        && view.selected.as_ref() != Some(&id)
+                    {
+                        continue;
+                    }
+                    changed = true;
+                    let prev = view.photos.insert(id.clone(), image);
+                    if let Some(prev) = prev {
+                        if !photo_asset_still_referenced(&view.photos, &prev) {
+                            ImageSource::Image(prev).remove_asset(cx);
+                        }
+                    } else {
+                        view.photos_order.push_back(id);
+                    }
+                }
+                let mut spins = view.photos_order.len();
+                while view.photos.len() > MAX_CACHED_PHOTOS && spins > 0 {
+                    spins -= 1;
+                    let Some(oldest) = view.photos_order.pop_front() else {
+                        break;
+                    };
+                    if view.selected.as_ref() == Some(&oldest) {
+                        view.photos_order.push_back(oldest);
+                        continue;
+                    }
+                    if let Some(evicted) = view.photos.remove(&oldest) {
+                        if !photo_asset_still_referenced(&view.photos, &evicted) {
+                            ImageSource::Image(evicted).remove_asset(cx);
+                        }
+                        view.photos_checked.remove(&oldest);
+                    }
+                }
+                if !view.photos_pending.is_empty() {
+                    view.start_photo_batch(cx);
+                } else {
+                    view.photos_loading = false;
+                }
+                if changed {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Shows `id` in the detail pane.
     pub fn select(&mut self, id: PersonId, cx: &mut Context<Self>) {
         self.single_detail = true;
@@ -2523,6 +2710,7 @@ impl PeopleView {
     // Moving the list selection should not scan a person's recordings,
     // voice samples and action index until their profile is requested.
     fn highlight(&mut self, id: PersonId, cx: &mut Context<Self>) {
+        self.ensure_photo_loaded(&id, cx);
         if self.selected.as_ref() == Some(&id) {
             return;
         }
@@ -5393,6 +5581,183 @@ mod tests {
         let signed_out = cached_photos(dir.path(), [&p.id]);
         assert!(signed_out.is_empty());
         assert_eq!(dropped_photos(&refreshed, &signed_out).len(), 1);
+    }
+
+    #[gpui::test]
+    fn direct_navigation_past_eager_limit_loads_cached_avatar_and_survives_reload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+            dir.path(),
+        ))
+        .unwrap();
+        let mut ids = Vec::new();
+        lib.write(|tx| {
+            for i in 1..=70u32 {
+                let p = Person::new(
+                    PersonId::parse(&format!("p-{i:06}")).unwrap(),
+                    format!("Person {i:03} Example"),
+                );
+                tx.save_person(&p)?;
+                ids.push(p.id);
+            }
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let p65 = ids[64].clone();
+        let p66 = ids[65].clone();
+        // Stage identical photo bytes for p65 and p66 to cover both direct
+        // navigation beyond EAGER_PHOTO_LIMIT and shared-asset eviction safety.
+        let shared_png = b"\x89PNG\r\n\x1a\nshared-avatar";
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        stage_google_photo(&paths.data_dir, &p65, shared_png);
+        stage_google_photo(&paths.data_dir, &p66, shared_png);
+
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    paths,
+                    Default::default(),
+                    lib,
+                    dir.path().join("unused-cli"),
+                ),
+                cx,
+            )
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|window, cx| PeopleView::new(state, window, cx));
+        // Navigate directly to person 65 BEFORE the initial async reload finishes.
+        window
+            .update(cx, |view, window, cx| {
+                view.request_selection(p65.clone(), true, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.people.len(), 70);
+                assert!(
+                    view.photos.contains_key(&p65),
+                    "person 65 photo must load after direct navigation during initial reload"
+                );
+                assert!(
+                    !view.photos.contains_key(&p66),
+                    "person 66 must stay lazy until requested"
+                );
+                // Lazily load person 66 too, then reload and verify neither blinks away.
+                view.ensure_photo_loaded(&p66, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.photos.contains_key(&p66));
+                let shared = view.photos[&p65].clone();
+                let mut remaining = view.photos.clone();
+                remaining.remove(&p65);
+                assert!(
+                    photo_asset_still_referenced(&remaining, &shared),
+                    "evicting one person must keep shared GPUI image asset alive for p66"
+                );
+                remaining.remove(&p66);
+                assert!(!photo_asset_still_referenced(&remaining, &shared));
+                view.reload(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.photos.contains_key(&p65));
+                assert!(view.photos.contains_key(&p66));
+                // Eviction order after reload keeps selected at the back
+                // (most recent), after older resident entries.
+                assert_eq!(view.photos_order.back(), Some(&p65));
+                assert_eq!(view.photos_order.front(), Some(&p66));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn saturated_avatar_cache_preserves_resident_avatars_across_reload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+            dir.path(),
+        ))
+        .unwrap();
+        let total = EAGER_PHOTO_LIMIT + MAX_CACHED_PHOTOS;
+        let mut ids = Vec::with_capacity(total);
+        lib.write(|tx| {
+            for i in 1..=(total as u32) {
+                let p = Person::new(
+                    PersonId::parse(&format!("p-{i:06}")).unwrap(),
+                    format!("Person {i:04} Example"),
+                );
+                tx.save_person(&p)?;
+                ids.push(p.id);
+            }
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nsaturated-avatar";
+        // Stage photos ONLY for the 256 people past EAGER_PHOTO_LIMIT (rows 0..63 have none).
+        let resident = &ids[EAGER_PHOTO_LIMIT..];
+        assert_eq!(resident.len(), MAX_CACHED_PHOTOS);
+        for id in resident {
+            stage_google_photo(&paths.data_dir, id, png);
+        }
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    paths,
+                    Default::default(),
+                    lib,
+                    dir.path().join("unused-cli"),
+                ),
+                cx,
+            )
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|window, cx| PeopleView::new(state, window, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.photos.is_empty());
+                for id in resident {
+                    view.ensure_photo_loaded(id, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let order_before = window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.photos.len(), MAX_CACHED_PHOTOS);
+                let order = view.photos_order.clone();
+                view.reload(cx);
+                order
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(
+                    view.photos.len(),
+                    MAX_CACHED_PHOTOS,
+                    "saturated resident avatars must not be displaced by photo-less eager rows on reload"
+                );
+                assert_eq!(
+                    view.photos_order, order_before,
+                    "reload must preserve oldest-to-newest eviction order"
+                );
+            })
+            .unwrap();
     }
 
     #[test]

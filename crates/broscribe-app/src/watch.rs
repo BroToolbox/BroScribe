@@ -10,14 +10,11 @@
 //! folders, beyond which everything is reloaded) and nothing is lost.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use broscribe_core::cleanup::PENDING_FILE;
-use broscribe_core::config::CONFIG_FILE;
-use broscribe_core::paths::{INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
-use broscribe_core::queue::JOB_JSON;
-use broscribe_core::{Result, activity::CleanupReceipt};
+use broscribe_core::Result;
+use broscribe_platform::watch::{LibraryChange, LibraryChangeFilter};
 use broscribe_platform::{LibraryWatcher, WatchHandle};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -38,7 +35,7 @@ pub struct Changes {
     pub index: bool,
     pub queue: bool,
     pub queue_records: bool,
-    /// The pending removals ([`PENDING_FILE`]): Activity's rows.
+    /// The pending removals ([`broscribe_core::cleanup::PENDING_FILE`]): Activity's rows.
     pub pending: bool,
     /// `config.toml` or `models.toml` in the active profile's `data_dir`.
     pub config: bool,
@@ -50,38 +47,26 @@ pub struct Changes {
 
 impl Changes {
     fn add(&mut self, rel: &Path) {
-        let parts: Vec<&str> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => s.to_str(),
-                _ => None,
-            })
-            .collect();
-        match parts.as_slice() {
-            [] => self.reload_all(),
-            [first, ..] if *first == PEOPLE_DIR => self.people = true,
-            [file] if *file == PENDING_FILE => self.pending = true,
-            [INDEX_DIR | CleanupReceipt::DIR, file]
-                if CleanupReceipt::file_profile(file).is_some() =>
-            {
-                self.pending = true;
-            }
-            [first, file] if *first == INDEX_DIR && file.ends_with("-shm") => {
-                // SQLite's shared-memory index of the WAL: readers write it
-                // too, and it never holds data of its own. A commit always
-                // changes the database or its `-wal` as well.
-            }
-            [first, ..] if *first == INDEX_DIR => self.index = true,
-            [QUEUE_DIR, _, JOB_JSON] => self.queue_records = true,
-            [first, ..] if *first == QUEUE_DIR => self.queue = true,
-            [year, month, name, ..] if (is_digits(year, 4) && is_digits(month, 2)) && !self.all => {
-                self.meetings
-                    .insert([*year, *month, *name].iter().collect());
+        let Some(change) = LibraryChangeFilter::classify_reported(rel) else {
+            return;
+        };
+        match change {
+            LibraryChange::Root => self.reload_all(),
+            LibraryChange::People => self.people = true,
+            LibraryChange::Pending(_) => self.pending = true,
+            LibraryChange::Index => self.index = true,
+            LibraryChange::QueueJob(_) => self.queue_records = true,
+            LibraryChange::Queue => self.queue = true,
+            LibraryChange::Meeting(rel) if !self.all => {
+                self.meetings.insert(rel);
                 if self.meetings.len() > MAX_TRACKED_MEETINGS {
                     self.reload_all();
                 }
             }
-            _ => {}
+            LibraryChange::Meeting(_)
+            | LibraryChange::Config
+            | LibraryChange::ModelsConfig
+            | LibraryChange::ModelsDir => {}
         }
     }
 
@@ -103,6 +88,18 @@ impl Changes {
             && self.meetings.is_empty()
     }
 
+    /// Whether this batch contains only `.queue/<id>/job.json` updates (such as
+    /// 5-second worker lease heartbeats) and no structural/config/library edits.
+    pub fn is_queue_records_only(&self) -> bool {
+        self.queue_records
+            && !self.queue
+            && !self.pending
+            && !self.config
+            && !self.models
+            && !self.affects_meetings()
+            && !self.affects_people()
+    }
+
     /// Whether meeting lists (library, search, review queue) may be stale.
     pub fn affects_meetings(&self) -> bool {
         !self.meetings.is_empty() || self.index || self.all
@@ -112,10 +109,6 @@ impl Changes {
     pub fn affects_people(&self) -> bool {
         self.people || self.all
     }
-}
-
-fn is_digits(s: &str, n: usize) -> bool {
-    s.len() == n && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Resolve symlinks once per watch, including profiles outside the library.
@@ -192,26 +185,18 @@ impl DataDirPaths {
             }
             // Native watchers coalesce model changes to "models". Apply the
             // same platform rules to raw paths from other watcher implementations.
-            let Some(reported) = filter.classify(&filter.root().join(rel)) else {
+            let Some(change) = filter.classify_change(&filter.root().join(rel)) else {
                 continue;
             };
-            let Ok(path) = reported.strip_prefix(filter.root()) else {
-                continue;
-            };
-            if matches!(
-                path.parent().and_then(Path::to_str),
-                Some(INDEX_DIR | CleanupReceipt::DIR)
-            ) && path
-                .file_name()
-                .and_then(|f| f.to_str())
-                .and_then(CleanupReceipt::file_profile)
-                .is_some()
-            {
-                changes.pending = true;
-            } else if !self.cleanup_only {
-                changes.config |=
-                    path == Path::new(CONFIG_FILE) || path == Path::new("models.toml");
-                changes.models |= path == Path::new("models") || path == Path::new("models.toml");
+            match change {
+                LibraryChange::Pending(_) => changes.pending = true,
+                LibraryChange::Config if !self.cleanup_only => changes.config = true,
+                LibraryChange::ModelsConfig if !self.cleanup_only => {
+                    changes.config = true;
+                    changes.models = true;
+                }
+                LibraryChange::ModelsDir if !self.cleanup_only => changes.models = true,
+                _ => {}
             }
         }
     }
@@ -358,7 +343,9 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use broscribe_core::Library;
+    use broscribe_core::cleanup::PENDING_FILE;
     use broscribe_core::index::{CursorRequest, Index, SearchQuery};
+    use broscribe_core::paths::INDEX_DIR;
     use broscribe_core::schema::{Meeting, Source};
     use broscribe_platform::watch::LibraryChangeFilter;
 

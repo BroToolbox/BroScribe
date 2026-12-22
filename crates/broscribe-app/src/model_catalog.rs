@@ -4,7 +4,7 @@
 //! Activity share one source of truth that survives closing any view and stays
 //! synchronized with external CLI changes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::process::ChildStdin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -106,16 +106,23 @@ impl ModelRow {
     pub(crate) fn state_label(&self, locale: crate::i18n::Locale) -> &'static str {
         model_state_label(&self.state, locale)
     }
+}
 
-    /// Whether `lang` (BCP 47 tag, region-stripped) is supported by this entry.
-    /// Matches `broscribe_models::ModelEntry::supports_language`.
-    pub(crate) fn supports_language(&self, lang: &str) -> bool {
-        let norm = normalize_lang_tag(lang);
-        !norm.is_empty()
-            && self
-                .languages
-                .iter()
-                .any(|l| l == "*" || normalize_lang_tag(l) == norm)
+impl broscribe_core::model_languages::LanguageProfile for ModelRow {
+    fn model_id(&self) -> &str {
+        &self.id
+    }
+
+    fn download_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn languages(&self) -> &[String] {
+        &self.languages
+    }
+
+    fn language_scores(&self) -> &BTreeMap<String, u8> {
+        &self.language_scores
     }
 }
 
@@ -542,127 +549,36 @@ pub(crate) fn hotword_note(
 }
 
 // ---------------------------------------------------------------------------
-// Language-fit & speech-model ranking (parity with `broscribe-models`)
+// Language-fit & speech-model ranking (shared with `broscribe-models` via `broscribe-core`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LanguageSupport {
-    Unsupported,
-    Unmeasured,
-    Score(u8),
-}
-
-/// Normalises a BCP 47 tag to its lowercase primary subtag and maps legacy aliases.
-/// Matches `broscribe_models::normalize_lang_tag`.
-pub(crate) fn normalize_lang_tag(tag: &str) -> String {
-    let base = tag
-        .trim()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "nb" | "nn" => "no".into(),
-        "fil" => "tl".into(),
-        "iw" => "he".into(),
-        "in" => "id".into(),
-        "ji" => "yi".into(),
-        "jw" => "jv".into(),
-        _ => base,
-    }
-}
+pub(crate) use broscribe_core::model_languages::{
+    LanguageSupport, dedup_normalized_langs, normalize_lang_tag,
+};
 
 /// Published FLEURS language score (`1..=5`), `Unsupported`, or `Unmeasured`.
-/// Matches `broscribe_models::language_score`.
 pub(crate) fn language_score(row: &ModelRow, lang: &str) -> LanguageSupport {
-    let norm = normalize_lang_tag(lang);
-    if norm.is_empty() {
-        return LanguageSupport::Unmeasured;
-    }
-    if !row.supports_language(&norm) {
-        return LanguageSupport::Unsupported;
-    }
-    match row.language_scores.get(&norm).copied() {
-        Some(0) => LanguageSupport::Unsupported,
-        Some(n) => LanguageSupport::Score(n),
-        None => LanguageSupport::Unmeasured,
-    }
-}
-
-pub(crate) fn dedup_normalized_langs(langs: &[String]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for raw in langs {
-        let norm = normalize_lang_tag(raw);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            out.push(norm);
-        }
-    }
-    out
+    broscribe_core::model_languages::language_score(row, lang)
 }
 
 /// Average fit score (`0.0..=5.0`) over deduplicated user languages.
-/// Matches `broscribe_models::fit_score`.
 pub(crate) fn fit_score(row: &ModelRow, langs: &[String]) -> Option<f32> {
-    let mut sum = 0.0f32;
-    let mut count = 0usize;
-    for lang in dedup_normalized_langs(langs) {
-        match language_score(row, &lang) {
-            LanguageSupport::Score(n) => {
-                sum += f32::from(n);
-                count += 1;
-            }
-            LanguageSupport::Unsupported => {
-                count += 1;
-            }
-            LanguageSupport::Unmeasured => {}
-        }
-    }
-    (count > 0).then(|| sum / count as f32)
+    broscribe_core::model_languages::fit_score(row, langs)
 }
 
 /// Whether `row` qualifies for the Recommended badge/filter.
-/// Matches `broscribe_models::is_recommended`.
 pub(crate) fn is_recommended(row: &ModelRow, langs: &[String]) -> bool {
-    let norm_langs = dedup_normalized_langs(langs);
-    !norm_langs
-        .iter()
-        .any(|l| language_score(row, l) == LanguageSupport::Unsupported)
-        && fit_score(row, &norm_langs).is_some_and(|score| score >= 4.0)
+    broscribe_core::model_languages::is_recommended(row, langs)
 }
 
 /// Ranks speech models for `langs`.
 /// When `langs` is empty (e.g., "Detect automatically"), preserves registry order.
-/// When non-empty, matches `broscribe_models::rank_speech_models` identically.
+/// When non-empty, delegates to `broscribe_core::model_languages::rank_speech_models`.
 pub(crate) fn rank_speech_models<'a>(rows: &[&'a ModelRow], langs: &[String]) -> Vec<&'a ModelRow> {
-    let norm_langs = dedup_normalized_langs(langs);
-    if norm_langs.is_empty() {
+    if dedup_normalized_langs(langs).is_empty() {
         return rows.to_vec();
     }
-    let unsupported_count = |r: &ModelRow| {
-        norm_langs
-            .iter()
-            .filter(|l| language_score(r, l) == LanguageSupport::Unsupported)
-            .count()
-    };
-    let mut ranked: Vec<(&'a ModelRow, usize, Option<f32>)> = rows
-        .iter()
-        .copied()
-        .map(|r| (r, unsupported_count(r), fit_score(r, &norm_langs)))
-        .collect();
-    ranked.sort_by(|(ra, ua, sa), (rb, ub, sb)| {
-        ua.cmp(ub)
-            .then_with(|| match (sa, sb) {
-                (Some(a), Some(b)) => b.total_cmp(a),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| ra.bytes.cmp(&rb.bytes))
-            .then_with(|| ra.id.cmp(&rb.id))
-    });
-    ranked.into_iter().map(|(r, _, _)| r).collect()
+    broscribe_core::model_languages::rank_speech_models(rows, langs)
 }
 
 /// Returns the single top-ranked platform-supported recommended speech model
@@ -840,7 +756,6 @@ impl PullProgressSlot {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn close(&self) {
         self.wake().take();
     }

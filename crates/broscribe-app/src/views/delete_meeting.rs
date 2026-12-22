@@ -493,6 +493,7 @@ pub enum DeleteFailure {
     Interrupted(CliError),
     Dismiss(CliError),
     Unconfirmed,
+    OtherLibrary,
 }
 
 impl DeleteFailure {
@@ -506,6 +507,7 @@ impl DeleteFailure {
                 "",
             ),
             Self::Unconfirmed => i18n::t_in(locale, Key::DeleteDismissUnconfirmed).to_owned(),
+            Self::OtherLibrary => i18n::t_in(locale, Key::FeedbackAgentOtherLibrary).to_owned(),
         }
     }
 }
@@ -553,6 +555,12 @@ pub struct DeleteMeetingPrompt {
     state: gpui::Entity<AppState>,
     meeting_id: MeetingId,
     title: Option<String>,
+    /// Verified canonical library directory this prompt is bound to (when
+    /// opened from an agent-linked recording panel action). Every preview,
+    /// recovery recheck, and confirmation revalidates against this directory
+    /// and passes `--expect-library` to the CLI so symlink retargeting can
+    /// never cross library boundaries.
+    expected_library: Option<std::path::PathBuf>,
     phase: DeletePhase,
     /// Bumped by every request; only the current one's answer applies.
     generation: u64,
@@ -583,10 +591,23 @@ impl DeleteMeetingPrompt {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_title_for_library(state, meeting_id, title, None, cx)
+    }
+
+    /// Same as [`Self::with_title`], additionally binding every preview,
+    /// recovery recheck, and confirmation to `expected_library` (canonical path).
+    pub(super) fn with_title_for_library(
+        state: gpui::Entity<AppState>,
+        meeting_id: MeetingId,
+        title: Option<String>,
+        expected_library: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             state,
             meeting_id,
             title,
+            expected_library,
             phase: DeletePhase::Planning,
             generation: 0,
             can_recheck: false,
@@ -599,6 +620,17 @@ impl DeleteMeetingPrompt {
         this
     }
 
+    fn library_matches_expected(state: &AppState, expected: &std::path::Path) -> bool {
+        state.library().root().canonicalize().ok().as_deref() == Some(expected)
+    }
+
+    fn fail_other_library(&mut self) {
+        self.can_recheck = false;
+        self.waiting_session = None;
+        self.duplicate_folder = None;
+        self.phase = DeletePhase::Failed(DeleteFailure::OtherLibrary);
+    }
+
     pub fn meeting_id(&self) -> &MeetingId {
         &self.meeting_id
     }
@@ -608,9 +640,17 @@ impl DeleteMeetingPrompt {
     }
 
     fn run(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        if let Some(expected) = self.expected_library.as_ref()
+            && !Self::library_matches_expected(self.state.read(cx), expected)
+        {
+            self.generation += 1;
+            self.fail_other_library();
+            cx.notify();
+            return;
+        }
         let dismissing = confirmed && matches!(self.phase, DeletePhase::DismissForeign { .. });
         let mut linked = None;
-        let args = match &self.phase {
+        let mut args = match &self.phase {
             DeletePhase::DismissForeign { args, .. } if confirmed => args.clone(),
             DeletePhase::Planned(plan) if confirmed => {
                 let Some(token) = &plan.token else { return };
@@ -628,6 +668,15 @@ impl DeleteMeetingPrompt {
             }
             _ => delete_args(&self.meeting_id, confirmed),
         };
+        if let Some(expected) = self.expected_library.as_ref() {
+            let mut flag_args = super::settings::args(["--expect-library"]);
+            if let Some(flag) = flag_args.pop()
+                && !args.iter().any(|arg| arg == &flag)
+            {
+                args.push(flag);
+                args.push(broscribe_platform::library_fingerprint(expected).into());
+            }
+        }
         self.can_recheck = false;
         self.waiting_session = None;
         self.duplicate_folder = None;
@@ -644,13 +693,26 @@ impl DeleteMeetingPrompt {
         let app_state = self.state.clone();
         let state = self.state.read(cx);
         let cli = state.cli().clone();
-        let title_source = self
-            .title
-            .is_none()
-            .then(|| (state.library().clone(), self.meeting_id.clone()));
+        let title_source = self.title.is_none().then(|| {
+            (
+                state.library().clone(),
+                self.meeting_id.clone(),
+                self.expected_library.clone(),
+            )
+        });
         let task = cx.background_executor().spawn(async move {
             let title = title_source
-                .and_then(|(library, id)| library.load_meeting(&id).ok())
+                .and_then(|(library, id, expected)| {
+                    if let Some(expected_root) = expected {
+                        // Open the verified canonical directory directly instead of
+                        // re-following a mutable symlink on the app's open handle.
+                        broscribe_core::Library::open_existing(expected_root)
+                            .ok()
+                            .and_then(|bound| bound.load_meeting_without_words(&id).ok())
+                    } else {
+                        library.load_meeting_without_words(&id).ok()
+                    }
+                })
                 .map(|meeting| meeting.title);
             (title, cli.run_blocking(&args, ChildKind::Command))
         });
@@ -675,11 +737,24 @@ impl DeleteMeetingPrompt {
                 if this.generation != generation {
                     return;
                 }
+                if let Ok(report) = &result
+                    && let Some(expected) = this.expected_library.as_ref()
+                    && !Self::library_matches_expected(this.state.read(cx), expected)
+                    && (!confirmed
+                        || report["preview_changed"] == true
+                        || (!dismissing && pending_phase(report).is_some()))
+                {
+                    this.fail_other_library();
+                    cx.notify();
+                    return;
+                }
                 if !confirmed && result.is_ok() {
                     this.state
                         .update(cx, |state, cx| state.refresh_activity(cx));
                 }
-                if let Some(title) = title {
+                if result.is_ok()
+                    && let Some(title) = title
+                {
                     this.title = Some(title.unwrap_or_default());
                 }
                 this.interrupted |= result.as_ref().is_ok_and(deletion_started);
@@ -755,7 +830,13 @@ impl DeleteMeetingPrompt {
                         });
                     }
                     Ok(report) => {
-                        this.phase = DeletePhase::Planned(DeletePlan::read(&report));
+                        if let Some(expected) = this.expected_library.as_ref()
+                            && !Self::library_matches_expected(this.state.read(cx), expected)
+                        {
+                            this.fail_other_library();
+                        } else {
+                            this.phase = DeletePhase::Planned(DeletePlan::read(&report));
+                        }
                     }
                     Err(e) => {
                         let step = if confirmed {
@@ -1570,6 +1651,7 @@ mod tests {
             state,
             meeting_id: MeetingId::random(),
             title: Some("Synthetic sync".into()),
+            expected_library: None,
             phase: DeletePhase::Planned(DeletePlan::read(&json!({
                 "owned_audio": ["synthetic.wav"], "jobs_cancelled": 2, "people_affected": 1,
                 "moved_original": true, "preview_confirmation": "synthetic"

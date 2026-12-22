@@ -137,17 +137,24 @@ impl DictationView {
                 this.arrived(cx);
             }
             let on_tab = route == Route::Dictation;
-            if this.on_tab && !on_tab {
+            let was_on_tab = this.on_tab;
+            if was_on_tab && !on_tab {
                 // Leaving the tab stops a Recent clip it started.
                 if let Some(controller) = this.controller(cx) {
                     controller.update(cx, |ctl, cx| ctl.stop_recent(cx));
                 }
             }
             this.on_tab = on_tab;
-            cx.notify();
+            if on_tab || was_on_tab {
+                cx.notify();
+            }
         })];
         if let Some(controller) = state.read(cx).dictation().cloned() {
-            subscriptions.push(cx.observe(&controller, |_, _, cx| cx.notify()));
+            subscriptions.push(cx.observe(&controller, |this, _, cx| {
+                if this.on_tab {
+                    cx.notify();
+                }
+            }));
         }
         Self {
             state,

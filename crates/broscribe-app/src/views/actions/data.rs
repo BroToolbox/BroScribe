@@ -426,7 +426,7 @@ impl StatusVersion {
         meeting: &MeetingId,
         id: &str,
     ) -> Result<()> {
-        let meeting = lib.load_meeting(meeting)?;
+        let meeting = lib.load_meeting_without_words(meeting)?;
         let current = meeting.enrichment.as_ref().and_then(|e| {
             e.actions
                 .iter()
@@ -563,7 +563,7 @@ impl Source {
         if self.stale || !self.at.is_finite() || self.at < 0. {
             return None;
         }
-        let meeting = lib.load_meeting(&self.meeting).ok()?;
+        let meeting = lib.load_meeting_without_words(&self.meeting).ok()?;
         let enrichment = meeting.enrichment.as_ref().filter(|e| !e.stale)?;
         let current = if self.action {
             enrichment

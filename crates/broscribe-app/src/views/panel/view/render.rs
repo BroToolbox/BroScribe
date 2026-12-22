@@ -2255,7 +2255,7 @@ impl RecordingPanel {
                         .text_role(TextRole::Caption),
                 )
                 .when_some(
-                    meeting.clone().filter(|_| self.library_match.is_some()),
+                    meeting.clone().filter(|_| self.is_library_matched()),
                     |el, link| {
                         el.child(self.meeting_actions(
                             &link.meeting_id,
@@ -2304,10 +2304,8 @@ impl RecordingPanel {
                     ))
                     .small()
                     .when(offer_delete, |button| kit::primary(button, false, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.library_link_is_current(revision, cx) {
-                            this.open_meeting(&open, cx);
-                        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_meeting_checked(&open, revision, window, cx);
                     })),
             )
             .when(offer_delete, |el| {
@@ -2331,9 +2329,7 @@ impl RecordingPanel {
                             )
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.library_link_is_current(revision, cx) {
-                                this.open_delete(&delete, title.clone(), window, cx);
-                            }
+                            this.open_delete_checked(&delete, title.clone(), revision, window, cx);
                         })),
                 )
             })
@@ -3446,7 +3442,7 @@ impl RecordingPanel {
             } else if let Some(saved) = saved {
                 let target = saved.meeting_id.clone();
                 let revision = self.library_match_revision;
-                let action = self.library_match.as_ref().map(|_| {
+                let action = self.is_library_matched().then(|| {
                     let button = kit::design_button(
                         "visor-open",
                         i18n::t_in(locale, Key::ActivityActionOpen),
@@ -3456,10 +3452,8 @@ impl RecordingPanel {
                             ..Default::default()
                         },
                         cx,
-                        move |this, _, cx| {
-                            if this.library_link_is_current(Some(revision), cx) {
-                                this.open_meeting(&target, cx);
-                            }
+                        move |this, window, cx| {
+                            this.open_meeting_checked(&target, Some(revision), window, cx);
                         },
                     )
                     .accessibility_label(i18n::fmt_in(
@@ -3730,7 +3724,7 @@ impl RecordingPanel {
             let count = self.live_reviews(&saved.meeting_id).unwrap_or(0);
             let state = saved_words(locale, count);
             let target = saved.meeting_id.clone();
-            let mut meta = if self.library_match.is_some() {
+            let mut meta = if self.is_library_matched() {
                 meeting_title_in(locale, saved.title.as_deref())
             } else {
                 i18n::t_in(locale, Key::PanelControlsUnavailable)
@@ -3770,14 +3764,12 @@ impl RecordingPanel {
                 ))
                 .small()
                 .map(|button| kit::primary(button, false, cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.library_link_is_current(Some(revision), cx) {
-                        this.open_meeting(&target, cx);
-                    }
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_meeting_checked(&target, Some(revision), window, cx);
                 }));
             return (
                 visor(kit::Face::Saved, state, false, None, Some(meta), cx)
-                    .when(self.library_match.is_some(), |el| {
+                    .when(self.is_library_matched(), |el| {
                         el.child(div().id(open_scope).flex_none().child(open))
                     })
                     .into_any_element(),
@@ -4459,7 +4451,7 @@ impl RecordingPanel {
             rows.push(row.into_any_element());
         }
         for saved in &model.saved {
-            let title = saved.title.clone().filter(|_| self.library_match.is_some());
+            let title = saved.title.clone().filter(|_| self.is_library_matched());
             let session = saved.session_id.as_str();
             let mut row = kit::card(SharedString::from(format!("saved-{session}")), cx)
                 .role(Role::Group)
@@ -4467,7 +4459,7 @@ impl RecordingPanel {
                 .child(text_line(
                     SharedString::from(format!("saved-recording-label-{session}")),
                     Role::Label,
-                    if self.library_match.is_some() {
+                    if self.is_library_matched() {
                         meeting_title_in(locale, title.as_deref())
                     } else {
                         i18n::t_in(locale, Key::PanelControlsUnavailable)
@@ -4499,7 +4491,7 @@ impl RecordingPanel {
                             ))
                         }),
                 )
-                .when(self.library_match.is_some(), |el| {
+                .when(self.is_library_matched(), |el| {
                     el.child(self.meeting_actions(&saved.meeting_id, title, true, cx))
                 });
             for control in [
@@ -4584,7 +4576,7 @@ impl RecordingPanel {
             .as_ref()
             .filter(|_| !id.starts_with(crate::notify::GENERATION_PREFIX));
         let final_transcript = id.starts_with(crate::notify::FINAL_PREFIX);
-        let unavailable = agent_meeting.is_some() && self.library_match.is_none();
+        let unavailable = agent_meeting.is_some() && !self.is_library_matched();
         let (title, body) = if unavailable {
             (
                 i18n::t_in(locale, Key::NotifySaveSaved).to_owned(),
@@ -4646,7 +4638,7 @@ impl RecordingPanel {
             let agent_meeting = agent_meeting
                 .filter(|_| opens_meeting && !final_transcript)
                 .cloned();
-            if agent_meeting.is_some() && self.library_match.is_none() {
+            if agent_meeting.is_some() && !self.is_library_matched() {
                 continue;
             }
             let label = if opens_meeting {
@@ -4698,11 +4690,11 @@ impl RecordingPanel {
                     .when(record && first_ask, |button| {
                         button.track_focus(&self.urgent_control)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(meeting) = &agent_meeting {
-                            if this.library_link_is_current(revision, cx) {
-                                this.open_notification_meeting(&id, meeting, cx);
-                            }
+                            this.open_notification_meeting_checked(
+                                &id, meeting, revision, window, cx,
+                            );
                         } else {
                             this.notifications
                                 .update(cx, |host, cx| host.act(&id, &action_id, cx));

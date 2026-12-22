@@ -819,6 +819,10 @@ pub struct LibraryView {
     import_focus: FocusHandle,
     missing_models: Option<(usize, u64)>,
     model_check_generation: u64,
+    models_check_pending: bool,
+    waiting_dirty: bool,
+    sync_dirty: bool,
+    covered_by_settings: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1006,7 +1010,12 @@ impl LibraryView {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.check_transcription_models(cx);
+                    if this.is_visible(cx) {
+                        this.models_check_pending = false;
+                        this.check_transcription_models(cx);
+                    } else {
+                        this.models_check_pending = true;
+                    }
                 }
             }),
         ];
@@ -1015,7 +1024,12 @@ impl LibraryView {
             subscriptions.push(
                 cx.observe_in(&daemon, window, move |this, daemon, window, cx| {
                     if updates.changed(daemon.read(cx)) {
-                        this.sync_with_window(Some(window), None, cx);
+                        if this.is_visible(cx) {
+                            this.sync_with_window(Some(window), None, cx);
+                        } else {
+                            this.sync_dirty = true;
+                            this.waiting_dirty = true;
+                        }
                     }
                 }),
             );
@@ -1070,6 +1084,10 @@ impl LibraryView {
             import_focus: cx.focus_handle(),
             missing_models: None,
             model_check_generation: 0,
+            models_check_pending: false,
+            waiting_dirty: false,
+            sync_dirty: false,
+            covered_by_settings: false,
             _subscriptions: subscriptions,
         };
         // The list box that takes focus by keyboard shows its selected
@@ -1093,6 +1111,48 @@ impl LibraryView {
         view
     }
 
+    fn is_visible(&self, cx: &App) -> bool {
+        !self.covered_by_settings
+            && (!self.embedded
+                || matches!(
+                    self.state.read(cx).route(),
+                    Route::Meetings | Route::LibraryPerson { .. }
+                ))
+    }
+
+    pub(crate) fn set_covered_by_settings(
+        &mut self,
+        covered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.covered_by_settings == covered {
+            return;
+        }
+        self.covered_by_settings = covered;
+        if !covered && self.is_visible(cx) {
+            self.on_enter_route(window, cx);
+        }
+    }
+
+    pub(crate) fn on_enter_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_visible(cx) {
+            return;
+        }
+        if self.sync_dirty {
+            self.sync_dirty = false;
+            self.waiting_dirty = false;
+            self.sync_with_window(Some(window), None, cx);
+        } else if self.waiting_dirty {
+            self.waiting_dirty = false;
+            self.sync_waiting(Some(window), cx);
+        }
+        if self.models_check_pending {
+            self.models_check_pending = false;
+            self.check_transcription_models(cx);
+        }
+    }
+
     fn check_transcription_models(&mut self, cx: &mut Context<Self>) {
         use super::settings::parse_models_list;
         self.model_check_generation += 1;
@@ -1106,13 +1166,16 @@ impl LibraryView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.model_check_generation == generation {
-                    this.missing_models = result.ok().and_then(|v| {
+                    let next = result.ok().and_then(|v| {
                         let models = parse_models_list(&v);
                         let missing = models.missing_profile_models();
                         (!missing.is_empty())
                             .then(|| (missing.len(), missing.iter().map(|row| row.bytes).sum()))
                     });
-                    cx.notify();
+                    if next != this.missing_models {
+                        this.missing_models = next;
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1499,9 +1562,15 @@ impl LibraryView {
 
     /// Value-comparing observer for the Activity feed (K42): ignores progress
     /// ticks and repaints Meetings only when the progress-free `WaitingSnapshot`
-    /// actually changes. Passes the already-computed snapshot into
+    /// actually changes. Defers projection while `LibraryView` is off-screen
+    /// (flushed on `on_enter_route`) and passes the computed snapshot into
     /// `sync_with_window` so it is never computed twice.
     fn sync_waiting(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.is_visible(cx) {
+            self.waiting_dirty = true;
+            return;
+        }
+        self.waiting_dirty = false;
         let next = WaitingSnapshot::from_state(self.state.read(cx), cx);
         if next == self.waiting {
             return;
@@ -1518,6 +1587,7 @@ impl LibraryView {
         precomputed_waiting: Option<WaitingSnapshot>,
         cx: &mut Context<Self>,
     ) {
+        let visible = self.is_visible(cx);
         let state = self.state.read(cx);
         let revisions = (
             state.meetings_revision(),
@@ -1530,8 +1600,22 @@ impl LibraryView {
         let now = daemon
             .filter(|daemon| daemon.connected && !daemon.agent_library().elsewhere())
             .and_then(|daemon| NowRow::from_panel(&daemon.panel));
-        let waiting = precomputed_waiting.unwrap_or_else(|| WaitingSnapshot::from_state(state, cx));
-        let waiting_changed = waiting != self.waiting;
+        let (waiting, waiting_changed) = match precomputed_waiting {
+            Some(next) => {
+                let changed = next != self.waiting;
+                (next, changed)
+            }
+            None if visible => {
+                self.waiting_dirty = false;
+                let next = WaitingSnapshot::from_state(state, cx);
+                let changed = next != self.waiting;
+                (next, changed)
+            }
+            None => {
+                self.waiting_dirty = true;
+                (self.waiting.clone(), false)
+            }
+        };
         let now_changed = now != self.now || connected != self.daemon_connected;
         let (revision, loading, error, transcript_error, more) = (
             search.revision(),
@@ -1860,7 +1944,7 @@ impl LibraryView {
         let meeting = id.clone();
         let lookup = cx.background_executor().spawn(async move {
             library
-                .load_meeting(&meeting)
+                .load_meeting_without_words(&meeting)
                 .is_ok_and(|meeting| broscribe_core::ops::recording_available(&library, &meeting))
         });
         self.row_menu_lookup = Some(cx.spawn_in(window, async move |view, cx| {

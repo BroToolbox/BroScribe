@@ -231,7 +231,7 @@ fn fmt_template(
     template: &str,
     args: &[(&str, &str)],
     auto_n: Option<&str>,
-    allow_unused_args: bool,
+    #[allow(unused_variables)] allow_unused_args: bool,
 ) -> String {
     #[cfg(debug_assertions)]
     {
@@ -241,6 +241,7 @@ fn fmt_template(
         }
     }
 
+    #[cfg(debug_assertions)]
     let mut used = vec![false; args.len()];
     let mut out = String::with_capacity(template.len());
     let mut chars = template.char_indices().peekable();
@@ -272,7 +273,10 @@ fn fmt_template(
                 };
                 let name = &template[start..end];
                 if let Some(pos) = args.iter().position(|(k, _)| *k == name) {
-                    used[pos] = true;
+                    #[cfg(debug_assertions)]
+                    {
+                        used[pos] = true;
+                    }
                     out.push_str(args[pos].1);
                 } else if name == "n"
                     && let Some(n_text) = auto_n
@@ -301,6 +305,7 @@ fn fmt_template(
         }
     }
 
+    #[cfg(debug_assertions)]
     if !allow_unused_args {
         for (idx, (k, _)) in args.iter().enumerate() {
             debug_assert!(
