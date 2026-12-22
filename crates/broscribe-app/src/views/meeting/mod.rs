@@ -4003,6 +4003,11 @@ impl MeetingView {
         if self.choose_initial_tab {
             self.set_tab(initial_tab(&data), cx);
         }
+        // Snapshot playback visibility before `sync_transcript_rows` remaps
+        // with the pre-reload `current_line` (which can drop to `None` when a
+        // line merge shrinks `data.lines.len()` while playing the last line).
+        self.snapshot_playback_away();
+        let had_playback_away = self.playback_away_row.is_some();
         self.sync_transcript_rows(
             Some(&data.lines),
             saved_transcript::markers(&data.meeting),
@@ -4035,7 +4040,7 @@ impl MeetingView {
         }
         self.ensure_slider(data.meeting.duration_s, window, cx);
         self.playback.current_line = line_at(&data.lines, self.playback.position_s);
-        if self.transcript_invalidated && self.playback_away_row.is_some() {
+        if self.transcript_invalidated && had_playback_away {
             self.playback_away_row = self
                 .playback
                 .current_line
@@ -13198,6 +13203,121 @@ mod tests {
                 && split_confirm_bounds.bottom() <= viewport.bottom(),
             "split editor Split button on bottom-clipped row {clipped_row} overflowed viewport: {split_confirm_bounds:?} vs {viewport:?}"
         );
+
+        // 5) Opening Text Edit or Split on the LAST fully visible row near the
+        // bottom must keep the full expanded editor card (Save / Split buttons)
+        // inside the viewport via `kit::focus_context`.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_split_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let last_fully_visible = handle
+            .update(&mut visual, |view, _, _| {
+                let viewport = view.transcript_list.viewport_bounds();
+                let row = (0..30usize)
+                    .filter(|&row| {
+                        view.transcript_list
+                            .bounds_for_item(view.transcript_item(row))
+                            .is_some_and(|b| {
+                                b.top() >= viewport.top()
+                                    && b.bottom() + kit::RING_OUTSET * 2. <= viewport.bottom()
+                            })
+                    })
+                    .last()
+                    .expect("a last fully visible row");
+                assert!(
+                    row + 1 < 30 && !view.transcript_row_fully_visible(row + 1),
+                    "row {row} must sit at the bottom edge of the viewport"
+                );
+                row
+            })
+            .unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_text_edit(last_fully_visible, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let bottom_text_save = painted_bounds(&mut visual, "line-text-save");
+        assert!(
+            bottom_text_save.top() >= viewport.top()
+                && bottom_text_save.bottom() <= viewport.bottom(),
+            "text editor Save button on last fully visible row {last_fully_visible} overflowed viewport: {bottom_text_save:?} vs {viewport:?}"
+        );
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_text_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_split_edit(last_fully_visible, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let bottom_split_confirm = painted_bounds(&mut visual, "split-confirm");
+        assert!(
+            bottom_split_confirm.top() >= viewport.top()
+                && bottom_split_confirm.bottom() <= viewport.bottom(),
+            "split editor Split button on last fully visible row {last_fully_visible} overflowed viewport: {bottom_split_confirm:?} vs {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn saved_transcript_shrink_reload_while_playing_last_line_never_flashes_back_to_current(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _, _, _, _dir) = open_edited(cx, |m, _| {
+            m.duration_s = 30.0;
+            m.segments = vec![
+                seg(0, 1, 0.0, "First turn."),
+                seg(1, 2, 5.0, "Second turn."),
+                seg(2, 1, 10.0, "Third turn."),
+                seg(3, 2, 15.0, "Final turn."),
+            ];
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // Start playback on the last line (index 3), which is visible on screen.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = true;
+                view.playback.loaded = true;
+                view.set_position(15.5, true, window, cx);
+                assert_eq!(view.playback.current_line, Some(3));
+                cx.notify();
+            })
+            .unwrap();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("transcript-back-current").is_empty());
+
+        // Simulate a reload that contracts the transcript from 4 lines to 3
+        // (e.g. merging the last two turns) while playback stays at 15.5 s.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let mut next = view.data.clone().unwrap();
+                let merged_end = next.lines[3].end;
+                next.lines[2].end = merged_end;
+                next.lines[2].text.push_str(" Final turn.");
+                next.lines.pop();
+                let generation = view.load_generation;
+                view.apply_load(generation, Ok(next), window, cx);
+                assert_eq!(view.transcript_entries.len(), 3);
+                assert_eq!(view.playback.current_line, Some(2));
+            })
+            .unwrap();
+        let tree_after_shrink = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_shrink.all("transcript-back-current").is_empty(),
+            "Back to current flashed after transcript contraction while playing last line"
+        );
     }
 
     #[gpui::test]
@@ -13249,8 +13369,8 @@ mod tests {
                     .size
                     .height;
                 assert!(
-                    new_height < large_height * 0.75,
-                    "expected wrapped lines to collapse: {new_height:?} vs {large_height:?}"
+                    new_height < large_height * 0.45,
+                    "expected wrapped lines to collapse below scaled offset (0.45x): {new_height:?} vs {large_height:?}"
                 );
                 assert!(
                     top.offset_in_item <= new_height,

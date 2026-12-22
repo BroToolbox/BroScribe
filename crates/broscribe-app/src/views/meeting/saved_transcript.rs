@@ -1408,101 +1408,103 @@ impl MeetingView {
         } else {
             i18n::t(Key::MeetingLineOriginalNote, cx)
         };
-        div()
-            .id(("line-text-editor", ix))
-            .debug_selector(move || format!("line-text-editor-{ix}"))
-            .track_focus(&edit.form_focus)
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_2)
-            .p(kit::SPACE_2)
-            .mt(kit::SPACE_1)
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                Textarea::new(&edit.textarea)
-                    .h(rems(4.5))
-                    .aria_label(i18n::t(Key::MeetingLineEditText, cx))
-                    .disabled(saving),
-            )
-            .child(
-                text_line(("line-text-edit-note", ix), Role::Note, note)
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        button(
-                            ("line-text-save", ix),
-                            i18n::t(Key::ActionsSave, cx),
-                            can_save,
-                            cx,
-                            |this, window, cx| this.submit_transcript_text_edit(window, cx),
-                        )
-                        .map(|button| kit::primary(button, !can_save, cx))
-                        .small(),
-                    )
-                    .child(
-                        button(
-                            ("line-text-cancel", ix),
-                            i18n::t(Key::CommonCancel, cx),
-                            true,
-                            cx,
-                            |this, window, cx| this.cancel_transcript_text_edit(window, cx),
-                        )
-                        .ghost()
-                        .small(),
-                    )
-                    .when(can_play && edit.line_end > edit.line_start, |bar| {
-                        bar.child(
+        kit::focus_context(
+            div()
+                .id(("line-text-editor", ix))
+                .debug_selector(move || format!("line-text-editor-{ix}"))
+                .track_focus(&edit.form_focus)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .p(kit::SPACE_2)
+                .mt(kit::SPACE_1)
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    Textarea::new(&edit.textarea)
+                        .h(rems(4.5))
+                        .aria_label(i18n::t(Key::MeetingLineEditText, cx))
+                        .disabled(saving),
+                )
+                .child(
+                    text_line(("line-text-edit-note", ix), Role::Note, note)
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(
                             button(
-                                ("line-text-play", ix),
-                                if playing {
-                                    i18n::t(Key::ReviewStop, cx)
-                                } else {
-                                    i18n::t(Key::MeetingLinePlay, cx)
-                                },
+                                ("line-text-save", ix),
+                                i18n::t(Key::ActionsSave, cx),
+                                can_save,
+                                cx,
+                                |this, window, cx| this.submit_transcript_text_edit(window, cx),
+                            )
+                            .map(|button| kit::primary(button, !can_save, cx))
+                            .small(),
+                        )
+                        .child(
+                            button(
+                                ("line-text-cancel", ix),
+                                i18n::t(Key::CommonCancel, cx),
                                 true,
                                 cx,
-                                |this, _, cx| this.toggle_edit_preview(cx),
+                                |this, window, cx| this.cancel_transcript_text_edit(window, cx),
                             )
-                            .icon(if playing {
-                                crate::ui::icons::STOP
-                            } else {
-                                crate::ui::icons::PLAY
-                            })
                             .ghost()
                             .small(),
                         )
-                    })
-                    .when(edit.was_edited, |bar| {
-                        bar.child(
-                            button(
-                                ("line-text-restore", ix),
-                                i18n::t(Key::MeetingLineRestore, cx),
-                                self.busy.is_none(),
-                                cx,
-                                move |this, window, cx| {
-                                    this.restore_transcript_line_text(ix, window, cx)
-                                },
+                        .when(can_play && edit.line_end > edit.line_start, |bar| {
+                            bar.child(
+                                button(
+                                    ("line-text-play", ix),
+                                    if playing {
+                                        i18n::t(Key::ReviewStop, cx)
+                                    } else {
+                                        i18n::t(Key::MeetingLinePlay, cx)
+                                    },
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.toggle_edit_preview(cx),
+                                )
+                                .icon(if playing {
+                                    crate::ui::icons::STOP
+                                } else {
+                                    crate::ui::icons::PLAY
+                                })
+                                .ghost()
+                                .small(),
                             )
-                            .icon(IconName::Undo)
-                            .outline()
-                            .small(),
-                        )
-                    }),
-            )
-            .children(self.line_refusal(ix, line, cx))
-            .into_any_element()
+                        })
+                        .when(edit.was_edited, |bar| {
+                            bar.child(
+                                button(
+                                    ("line-text-restore", ix),
+                                    i18n::t(Key::MeetingLineRestore, cx),
+                                    self.busy.is_none(),
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.restore_transcript_line_text(ix, window, cx)
+                                    },
+                                )
+                                .icon(IconName::Undo)
+                                .outline()
+                                .small(),
+                            )
+                        }),
+                )
+                .children(self.line_refusal(ix, line, cx)),
+        )
+        .into_any_element()
     }
 
     fn render_transcript_split_editor(
@@ -1629,61 +1631,139 @@ impl MeetingView {
             }
         }
 
-        div()
-            .id(("line-split-editor", ix))
-            .debug_selector(move || format!("line-split-editor-{ix}"))
-            .track_focus(&edit.form_focus)
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_2)
-            .p(kit::SPACE_2)
-            .mt(kit::SPACE_1)
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let Some(current) = this.transcript_split_edit.as_ref().map(|e| e.split_index)
-                else {
-                    return;
-                };
-                match event.keystroke.key.as_str() {
-                    "left" => {
-                        this.set_split_index(current.saturating_sub(1), cx);
-                        cx.stop_propagation();
+        kit::focus_context(
+            div()
+                .id(("line-split-editor", ix))
+                .debug_selector(move || format!("line-split-editor-{ix}"))
+                .track_focus(&edit.form_focus)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .p(kit::SPACE_2)
+                .mt(kit::SPACE_1)
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
                     }
-                    "right" => {
-                        this.set_split_index(current + 1, cx);
-                        cx.stop_propagation();
+                    let Some(current) = this.transcript_split_edit.as_ref().map(|e| e.split_index)
+                    else {
+                        return;
+                    };
+                    match event.keystroke.key.as_str() {
+                        "left" => {
+                            this.set_split_index(current.saturating_sub(1), cx);
+                            cx.stop_propagation();
+                        }
+                        "right" => {
+                            this.set_split_index(current + 1, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }))
-            .child(crate::ui::heading(
-                ("line-split-heading", ix),
-                i18n::fmt(
-                    Key::MeetingLineSplitAt,
-                    &[("time", &format_clock(split_at))],
-                    cx,
-                ),
-            ))
-            .child(
-                text_line(
-                    ("line-split-caption", ix),
-                    Role::Note,
-                    i18n::t(Key::MeetingLineSplitHelp, cx),
+                }))
+                .child(crate::ui::heading(
+                    ("line-split-heading", ix),
+                    i18n::fmt(
+                        Key::MeetingLineSplitAt,
+                        &[("time", &format_clock(split_at))],
+                        cx,
+                    ),
+                ))
+                .child(
+                    text_line(
+                        ("line-split-caption", ix),
+                        Role::Note,
+                        i18n::t(Key::MeetingLineSplitHelp, cx),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
                 )
-                .text_role(TextRole::Caption)
-                .text_color(cx.theme().muted_foreground),
-            )
-            .child(words_row)
-            .when(can_play, |panel| {
-                panel.child(
+                .child(words_row)
+                .when(can_play, |panel| {
+                    panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .child(
+                                button(
+                                    ("split-play-first", ix),
+                                    if playing_first {
+                                        i18n::t(Key::MeetingLineStopFirst, cx)
+                                    } else {
+                                        i18n::t(Key::MeetingLinePlayFirst, cx)
+                                    },
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.toggle_split_preview(true, cx),
+                                )
+                                .icon(if playing_first {
+                                    crate::ui::icons::STOP
+                                } else {
+                                    crate::ui::icons::PLAY
+                                })
+                                .ghost()
+                                .small(),
+                            )
+                            .child(
+                                button(
+                                    ("split-play-second", ix),
+                                    if playing_second {
+                                        i18n::t(Key::MeetingLineStopSecond, cx)
+                                    } else {
+                                        i18n::t(Key::MeetingLinePlaySecond, cx)
+                                    },
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.toggle_split_preview(false, cx),
+                                )
+                                .icon(if playing_second {
+                                    crate::ui::icons::STOP
+                                } else {
+                                    crate::ui::icons::PLAY
+                                })
+                                .ghost()
+                                .small(),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(
+                            text_line(
+                                ("split-target-label", ix),
+                                Role::Label,
+                                i18n::t(Key::MeetingVoiceSecond, cx),
+                            )
+                            .text_role(TextRole::Caption)
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div().w(rems(13.)).min_w_0().child(
+                                Picker::new(
+                                    ("split-target-picker", ix),
+                                    i18n::t(Key::MeetingVoiceSecond, cx),
+                                    speaker_options,
+                                    &selected_target,
+                                    cx,
+                                    Self::set_split_target_speaker,
+                                )
+                                .compact(),
+                            ),
+                        ),
+                )
+                .child(
                     div()
                         .flex()
                         .flex_wrap()
@@ -1691,106 +1771,30 @@ impl MeetingView {
                         .gap(kit::SPACE_2)
                         .child(
                             button(
-                                ("split-play-first", ix),
-                                if playing_first {
-                                    i18n::t(Key::MeetingLineStopFirst, cx)
-                                } else {
-                                    i18n::t(Key::MeetingLinePlayFirst, cx)
-                                },
-                                true,
+                                ("split-confirm", ix),
+                                i18n::t(Key::MeetingLineSplitLine, cx),
+                                self.busy.is_none(),
                                 cx,
-                                |this, _, cx| this.toggle_split_preview(true, cx),
+                                |this, window, cx| this.submit_transcript_split_edit(window, cx),
                             )
-                            .icon(if playing_first {
-                                crate::ui::icons::STOP
-                            } else {
-                                crate::ui::icons::PLAY
-                            })
-                            .ghost()
+                            .map(|button| kit::primary(button, self.busy.is_some(), cx))
                             .small(),
                         )
                         .child(
                             button(
-                                ("split-play-second", ix),
-                                if playing_second {
-                                    i18n::t(Key::MeetingLineStopSecond, cx)
-                                } else {
-                                    i18n::t(Key::MeetingLinePlaySecond, cx)
-                                },
+                                ("split-cancel", ix),
+                                i18n::t(Key::CommonCancel, cx),
                                 true,
                                 cx,
-                                |this, _, cx| this.toggle_split_preview(false, cx),
+                                |this, window, cx| this.cancel_transcript_split_edit(window, cx),
                             )
-                            .icon(if playing_second {
-                                crate::ui::icons::STOP
-                            } else {
-                                crate::ui::icons::PLAY
-                            })
                             .ghost()
                             .small(),
                         ),
                 )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        text_line(
-                            ("split-target-label", ix),
-                            Role::Label,
-                            i18n::t(Key::MeetingVoiceSecond, cx),
-                        )
-                        .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div().w(rems(13.)).min_w_0().child(
-                            Picker::new(
-                                ("split-target-picker", ix),
-                                i18n::t(Key::MeetingVoiceSecond, cx),
-                                speaker_options,
-                                &selected_target,
-                                cx,
-                                Self::set_split_target_speaker,
-                            )
-                            .compact(),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        button(
-                            ("split-confirm", ix),
-                            i18n::t(Key::MeetingLineSplitLine, cx),
-                            self.busy.is_none(),
-                            cx,
-                            |this, window, cx| this.submit_transcript_split_edit(window, cx),
-                        )
-                        .map(|button| kit::primary(button, self.busy.is_some(), cx))
-                        .small(),
-                    )
-                    .child(
-                        button(
-                            ("split-cancel", ix),
-                            i18n::t(Key::CommonCancel, cx),
-                            true,
-                            cx,
-                            |this, window, cx| this.cancel_transcript_split_edit(window, cx),
-                        )
-                        .ghost()
-                        .small(),
-                    ),
-            )
-            .children(self.line_refusal(ix, line, cx))
-            .into_any_element()
+                .children(self.line_refusal(ix, line, cx)),
+        )
+        .into_any_element()
     }
 
     pub(super) fn transcript_row(&self, line: usize) -> Option<usize> {
@@ -1800,7 +1804,7 @@ impl MeetingView {
     /// Whether `row`'s actual painted bounds (accounting for GPUI's list
     /// vertical padding `kit::RING_OUTSET`, which `bounds_for_item` omits) lie
     /// completely within the transcript list viewport.
-    fn transcript_row_fully_visible(&self, row: usize) -> bool {
+    pub(super) fn transcript_row_fully_visible(&self, row: usize) -> bool {
         let list = &self.transcript_list;
         let viewport = list.viewport_bounds();
         if viewport.size.height <= gpui::Pixels::ZERO {
@@ -1819,9 +1823,10 @@ impl MeetingView {
     /// Completes opening an inline editor (text edit, split, or merge preview):
     /// always remeasures the row for its expanded height; if the row was
     /// already fully visible, leaves `transcript_placed` unset so the row stays
-    /// in place and the kit's focus reveal scrolls just enough if the editor
-    /// expands below the viewport; if it was clipped or off-screen, reveals
-    /// after remeasuring so the expanded editor anchors cleanly at the top.
+    /// in place and `kit::focus_context` / kit focus reveal scrolls just enough
+    /// to keep the whole editor card (including Save/Cancel) inside the
+    /// viewport; if it was clipped or off-screen, reveals after remeasuring so
+    /// the expanded editor anchors cleanly at the top.
     fn finish_opening_inline_editor(&mut self, ix: usize, segs: &[u32], already_visible: bool) {
         self.remeasure_transcript_line(segs);
         if !already_visible {
@@ -3650,7 +3655,7 @@ impl MeetingView {
                         .as_ref()
                         .is_some_and(|(ids, _)| *ids == line.segment_ids),
                     |row| {
-                        row.child(
+                        row.child(kit::focus_context(
                             div()
                                 .track_focus(&self.merge_group_focus)
                                 .flex()
@@ -3704,7 +3709,7 @@ impl MeetingView {
                                     .small()
                                     .ghost(),
                                 ),
-                        )
+                        ))
                     },
                 )
                 .children(self.line_live_names(ix, line, cx))

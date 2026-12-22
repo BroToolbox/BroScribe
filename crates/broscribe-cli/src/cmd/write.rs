@@ -2675,8 +2675,10 @@ mod tests {
         );
 
         // 3) Under `--all`, a post-save follow-up failure (e.g. voiceprints
-        // dir sync error) must report the committed outcome with
-        // `follow_up_error` (never `skipped`) and still trigger `after_identity`.
+        // dir sync error) after auto-grouping adds a group (`groups_added == 1`)
+        // and repairs a rejected assignment must report the committed outcome
+        // with `follow_up_error` (never `skipped`), preserve `groups_added` in
+        // both the row and aggregate total, and still trigger `after_identity`.
         let late_id = MeetingId::parse("m-00a103").unwrap();
         let mut m_late = Meeting::new(
             late_id.clone(),
@@ -2694,13 +2696,6 @@ mod tests {
         ls2.rejected_person_ids.push(ana.id.clone());
         ls2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
         m_late.speakers = vec![ls1, ls2];
-        m_late.speaker_groups.push(SpeakerGroup {
-            id: "G1".into(),
-            kept: s1,
-            members: vec![s2],
-            origin: GroupOrigin::Auto { score: 0.95 },
-            at: m_late.created_at,
-        });
         m_late.segments.push(Segment {
             id: 0,
             track: "t0".into(),
@@ -2755,12 +2750,17 @@ mod tests {
         ));
         let (code, value) = run(tmp.path(), &["speakers", "merge", "--auto", "--all"]);
         assert_eq!(code, 0, "{value}");
+        assert_eq!(
+            value["groups_added"], 1,
+            "aggregate groups_added must include CommittedWithError: {value}"
+        );
         let late_row = value["meetings"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["meeting_id"] == late_id.as_str())
             .expect("late meeting row");
+        assert_eq!(late_row["groups_added"], 1, "{late_row}");
         assert!(
             late_row["follow_up_error"].is_string(),
             "committed late failure must report follow_up_error: {late_row}"

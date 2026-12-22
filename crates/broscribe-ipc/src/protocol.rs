@@ -813,9 +813,11 @@ pub struct ParseError {
 /// Returns `true` when `trimmed` is a JSON object free of constructs where
 /// `serde_json::de::IgnoredAny` diverges from canonical `serde_json::Value`
 /// parsing: `\u` escapes (potential unpaired UTF-16 surrogates in ignored
-/// fields), unquoted scientific exponents (e.g. `1e999`), or unquoted numbers
-/// exceeding 300 digits. Lines containing any of those fall back cleanly to
-/// `serde_json::from_str::<Value>`.
+/// fields), unquoted scientific exponents (e.g. `1e999`), unquoted numbers
+/// exceeding 300 digits, or nesting deeper than 120 levels (below
+/// `serde_json::Value`'s 128-level recursion limit, which iterative
+/// `IgnoredAny` does not enforce). Lines containing any of those fall back
+/// cleanly to `serde_json::from_str::<Value>`.
 fn fast_path_safe(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
     let Some(first) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
@@ -828,6 +830,7 @@ fn fast_path_safe(trimmed: &str) -> bool {
     let mut escaped = false;
     let mut digits = 0usize;
     let mut prev_digit = false;
+    let mut depth = 0usize;
     for &b in &bytes[first..] {
         if in_string {
             if escaped {
@@ -855,6 +858,14 @@ fn fast_path_safe(trimmed: &str) -> bool {
         } else {
             if (b == b'e' || b == b'E') && prev_digit {
                 return false;
+            }
+            if b == b'{' || b == b'[' {
+                depth += 1;
+                if depth > 120 {
+                    return false;
+                }
+            } else if b == b'}' || b == b']' {
+                depth = depth.saturating_sub(1);
             }
             digits = 0;
             prev_digit = false;
@@ -3089,6 +3100,31 @@ mod extension_tests {
         );
         assert_eq!(
             ServerMessage::parse(&bad_num_resp).unwrap_err().code,
+            IpcError::PROTOCOL
+        );
+
+        // Deeply nested (>128) ignored unknown fields must hit `Value`'s
+        // recursion limit identically across requests, events, and responses.
+        let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
+        let deep_req = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","extra":{deep}}}"#
+        );
+        assert_eq!(
+            Request::parse(&deep_req).unwrap_err().error.code,
+            IpcError::PROTOCOL
+        );
+        let deep_ev = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"extra":{deep}}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&deep_ev).unwrap_err().code,
+            IpcError::PROTOCOL
+        );
+        let deep_resp = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","ok":true,"result":{{}},"extra":{deep}}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&deep_resp).unwrap_err().code,
             IpcError::PROTOCOL
         );
     }

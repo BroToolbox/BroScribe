@@ -1017,7 +1017,7 @@ const AUTO_GROUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_mi
 /// (`<= entries.len()`) so callers can release the library lock and resume
 /// remaining entries on the next turn once the write or wall-clock budget is
 /// reached, and can still run post-commit follow-up for every persisted meeting
-/// (including late failures after canonical `save_and_index`).
+/// (including late failures after canonical `publish_meeting_edit`).
 pub fn auto_group_meetings_batch(
     tx: &mut WriteTx<'_>,
     entries: &[(Option<std::path::PathBuf>, MeetingId)],
@@ -1212,9 +1212,10 @@ fn auto_group_meeting_inner(
     }
     // Fence against concurrent job claims between the preliminary check and
     // mutation by re-checking live idleness under the queue claim fence.
-    // Record any canonical `TranscriptRevision` written by `save_and_index`
-    // into `committed_out` so a late failure in `sync_weak_samples` never
-    // loses search-vector / retention follow-up or bypasses the batch budget.
+    // Record any canonical `TranscriptRevision` written by `publish_meeting_edit`
+    // into `committed_out` so a late render, SQLite index, or `sync_weak_samples`
+    // failure never loses search-vector / retention follow-up or bypasses the
+    // batch budget.
     crate::cleanup::fenced(lib.root(), || {
         if let Err(err) = crate::queue::Queue::open(lib.root())?
             .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
@@ -1237,13 +1238,14 @@ fn auto_group_meeting_inner(
         let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
         mark_grouping_stale(&mut full);
         full.updated_at = crate::schema::now();
+        // Capture the canonical transcript revision before `publish_meeting_edit`
+        // so even an unreachable capture error cannot occur after rename;
         // `publish_meeting_edit` treats the atomic `meeting.json` rename as the
-        // canonical publication boundary: an error returned as `Ok(Some(err))`
-        // (rendered-output or dir-sync failure), a SQLite index failure, or a
-        // weak-sample sync failure still leaves a durably committed meeting on
-        // disk that must receive follow-up and count toward the write budget.
-        let mut follow_up_err = tx.publish_meeting_edit(&full)?;
+        // canonical publication boundary, so any subsequent render, SQLite
+        // index, or weak-sample sync failure still leaves a durably committed
+        // meeting that receives follow-up and counts toward the write budget.
         let revision = TranscriptRevision::capture(&full)?;
+        let mut follow_up_err = tx.publish_meeting_edit(&full)?;
         if let Some(slot) = committed_out {
             *slot = Some((out.clone(), revision.clone()));
         }
