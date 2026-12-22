@@ -8026,7 +8026,12 @@ fn every_speaker_count_surface_agrees() {
 #[test]
 fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
     let m1 = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
-    let m2 = meeting(MB, 2, vec![spk(2, Some(basis(1))), spk(10, Some(basis(2)))]);
+    // Equal talk_s (20.0 s) on S2 and S10 forces the speaker_id tie-breaker,
+    // matching SQLite's textual `ORDER BY s.speaker_id` ("S10" before "S2").
+    let s2 = spk(2, Some(basis(1)));
+    let mut s10 = spk(10, Some(basis(2)));
+    s10.talk_s = s2.talk_s;
+    let m2 = meeting(MB, 2, vec![s2, s10]);
     let (_tmp, lib) = setup(Vec::new(), vec![m1, m2]);
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
@@ -8068,13 +8073,10 @@ fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
         .collect();
     let fallback_count = review_count(&lib, &config).unwrap();
     let fallback_voices = voices_needing_names(&lib, &config).unwrap();
-    assert!(
-        fallback_keys.contains(&(mid(MB), sid(2))) && fallback_keys.contains(&(mid(MB), sid(10))),
-        "restored meeting absent from SQLite must appear in Review while rebuild is pending"
-    );
-    assert!(
-        !fallback_keys.contains(&(mid(MB), sid(9))),
-        "non-canonical backup folder must not shadow the authoritative meeting"
+    assert_eq!(
+        fallback_keys,
+        vec![(mid(MB), sid(10)), (mid(MB), sid(2)), (mid(MA), sid(1))],
+        "restored meeting must appear without backup S9 and sort S10 before S2 on tied talk_s"
     );
     assert!(
         fallback_work

@@ -3558,6 +3558,12 @@ fn canonical_review_items(
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for dir in lib.list_meeting_dirs()? {
+        // Ignore non-canonical copies (e.g. a restored `backup/` folder that
+        // sorts before the authoritative `<date>-<slug>-<id>` folder) before
+        // reading `meeting.json`.
+        let Some(folder_id) = crate::lifecycle::meeting_id_of_folder(&dir) else {
+            continue;
+        };
         let meeting = match lib.load_meeting_without_words_at(&dir) {
             Ok(meeting) => meeting,
             Err(error) => {
@@ -3568,9 +3574,7 @@ fn canonical_review_items(
                 continue;
             }
         };
-        // Ignore non-canonical copies (e.g. a restored `backup/` folder that
-        // sorts before the authoritative `<date>-<slug>-<id>` folder).
-        if crate::lifecycle::meeting_id_of_folder(&dir).as_ref() != Some(&meeting.id) {
+        if meeting.id != folder_id {
             continue;
         }
         if !seen.insert(meeting.id.clone()) {

@@ -1446,8 +1446,9 @@ fn reidentify_publication_is_fenced_against_retryable_failed_job_claims() {
     );
     let active_lease = claim_thread.join().unwrap().unwrap();
 
-    // 2. While that claimed retry job is active, a subsequent reidentify pass
-    // must defer `b` rather than publishing over it, then resume once done.
+    // 2. While the claimed retry job on `b` (`active_lease`) and a claimed job
+    // on `c` (`lease_c`) are active, a subsequent reidentify pass must defer
+    // both meetings rather than publishing over `c`, then resume once done.
     let c = lab.meeting(&[e(0)]);
     let job_c = reprocessing(&lab, &c);
     let lease_c = queue.claim(lib, &job_c, &probe).unwrap().unwrap();
@@ -1455,7 +1456,11 @@ fn reidentify_publication_is_fenced_against_retryable_failed_job_claims() {
     let out = lab.run(10);
     assert!(!out.continues);
     assert_eq!(lab.state(&c, 1), (Assignment::None, None));
-    assert!(lab.status().deferred.contains(&c));
+    let deferred = lab.status().deferred;
+    assert!(
+        deferred.contains(&b) && deferred.contains(&c),
+        "{deferred:?}"
+    );
 
     active_lease
         .commit(lib, JobState::Done, |_, _| Ok(()))
