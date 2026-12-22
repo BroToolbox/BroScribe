@@ -421,12 +421,12 @@ fn build_cached_profile(
                 || (print.source.kind == VoiceprintKind::Enrollment
                     && print.source.sha256.is_some()))
             && let Some(vector) = identity::usable_vector(&print.vector_b64, print.dim)?
-            && vector.iter().any(|x| *x != 0.0)
+            && let Some((vector, norm)) = identity::vector_with_norm(vector)
         {
-            samples.push((print.clone(), vector));
+            samples.push((print.clone(), vector, norm));
         }
     }
-    samples.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+    samples.sort_by(|(a, _, _), (b, _, _)| a.id.cmp(&b.id));
     let low_self_samples = match below {
         Some(below) => compute_low_self_samples(&samples, below),
         None => Vec::new(),
@@ -437,9 +437,9 @@ fn build_cached_profile(
     })
 }
 
-fn compute_low_self_samples(samples: &[(Voiceprint, Vec<f32>)], below: f32) -> Vec<usize> {
+fn compute_low_self_samples(samples: &[(Voiceprint, Vec<f32>, f64)], below: f32) -> Vec<usize> {
     let mut low = Vec::new();
-    for (index, (print, vector)) in samples.iter().enumerate() {
+    for (index, (print, vector, norm)) in samples.iter().enumerate() {
         let sample_id = print.id.as_str();
         let sample_meeting = print.source.meeting_id.as_ref();
         let sample_sha = print.source.sha256.as_deref();
@@ -448,7 +448,7 @@ fn compute_low_self_samples(samples: &[(Voiceprint, Vec<f32>)], below: f32) -> V
                 && !(sample_meeting.is_some() && other.source.meeting_id.as_ref() == sample_meeting)
                 && !(sample_sha.is_some() && other.source.sha256.as_deref() == sample_sha)
         };
-        if let Some(self_stats) = score_against_samples(vector, samples, below, &independent)
+        if let Some(self_stats) = score_against_samples(vector, *norm, samples, below, &independent)
             && self_stats.score < below
         {
             low.push(index);
@@ -635,14 +635,20 @@ struct MatchStats<'a> {
 
 fn score_against_samples<'a>(
     vector: &[f32],
-    samples: &'a [(Voiceprint, Vec<f32>)],
+    query_norm: f64,
+    samples: &'a [(Voiceprint, Vec<f32>, f64)],
     below: f32,
     independent: &impl Fn(&Voiceprint) -> bool,
 ) -> Option<MatchStats<'a>> {
     let comparisons: Vec<_> = samples
         .iter()
-        .filter(|(print, sample)| sample.len() == vector.len() && independent(print))
-        .map(|(print, sample)| (print, identity::cosine(vector, sample)))
+        .filter(|(print, sample, _)| sample.len() == vector.len() && independent(print))
+        .map(|(print, sample, sample_norm)| {
+            (
+                print,
+                identity::cosine_with_norms(vector, query_norm, sample, *sample_norm),
+            )
+        })
         .collect();
     // One vote per recording, regardless of how many clips it provided.
     // A strict majority must disagree, so one good match cannot hide a
@@ -692,11 +698,44 @@ fn score_against_samples<'a>(
 
 fn score_against_profile<'a>(
     vector: &[f32],
+    query_norm: f64,
     profile: &'a Profile,
     below: f32,
     independent: &impl Fn(&Voiceprint) -> bool,
 ) -> Option<MatchStats<'a>> {
-    score_against_samples(vector, &profile.data.samples, below, independent)
+    score_against_samples(
+        vector,
+        query_norm,
+        &profile.data.samples,
+        below,
+        independent,
+    )
+}
+
+/// Exact zero-allocation upper-bound check for [`find_closer_person`]: the
+/// recording-level upper median equals some eligible sample's score, so if no
+/// eligible sample reaches both `min_score` and `self_score + margin`, the
+/// profile cannot qualify and we skip building `Vec`/`BTreeMap` structures.
+fn profile_can_beat(
+    vector: &[f32],
+    query_norm: f64,
+    profile: &Profile,
+    min_score: f32,
+    self_score: f32,
+    margin: f32,
+    independent: &impl Fn(&Voiceprint) -> bool,
+) -> bool {
+    profile
+        .data
+        .samples
+        .iter()
+        .any(|(print, sample, sample_norm)| {
+            if sample.len() != vector.len() || !independent(print) {
+                return false;
+            }
+            let score = identity::cosine_with_norms(vector, query_norm, sample, *sample_norm);
+            score >= min_score && score - self_score >= margin
+        })
 }
 
 fn closer_thresholds(config: &Config) -> (f32, f32, f32) {
@@ -724,6 +763,7 @@ fn closer_thresholds(config: &Config) -> (f32, f32, f32) {
 fn find_closer_person(
     lib: &Library,
     vector: &[f32],
+    query_norm: f64,
     subject: (&PersonId, f32),
     rejected: &[PersonId],
     all_profiles: &BTreeMap<PersonId, Profile>,
@@ -742,7 +782,20 @@ fn find_closer_person(
         if other_id == self_id || rejected.contains(other_id) {
             continue;
         }
-        let Some(stats) = score_against_profile(vector, other_profile, below, independent) else {
+        if !profile_can_beat(
+            vector,
+            query_norm,
+            other_profile,
+            min_score,
+            self_score,
+            margin,
+            independent,
+        ) {
+            continue;
+        }
+        let Some(stats) =
+            score_against_profile(vector, query_norm, other_profile, below, independent)
+        else {
             continue;
         };
         if stats.reference_recordings < min_recordings
@@ -780,6 +833,7 @@ fn find_closer_person(
 fn find_qualifying_closer(
     lib: &Library,
     vector: &[f32],
+    query_norm: f64,
     subject: (&PersonId, f32),
     self_recordings: usize,
     rejected: &[PersonId],
@@ -794,6 +848,7 @@ fn find_qualifying_closer(
         let closer = find_closer_person(
             lib,
             vector,
+            query_norm,
             subject,
             rejected,
             all_profiles,
@@ -811,6 +866,7 @@ fn find_qualifying_closer(
         let closer = find_closer_person(
             lib,
             vector,
+            query_norm,
             subject,
             rejected,
             all_profiles,
@@ -917,8 +973,9 @@ fn evaluate_alert(
     if !input.matches(config) {
         return Ok(None);
     }
-    let Some(vector) = identity::usable_vector(&input.centroid.vector_b64, input.centroid.dim)?
-        .filter(|v| v.iter().any(|x| *x != 0.0))
+    let Some((vector, query_norm)) =
+        identity::usable_vector(&input.centroid.vector_b64, input.centroid.dim)?
+            .and_then(identity::vector_with_norm)
     else {
         return Ok(None);
     };
@@ -930,7 +987,8 @@ fn evaluate_alert(
                     || digest == input.source_sha256.as_deref()))
     };
     let below = config.identity_checks.similarity_floor;
-    let Some(self_stats) = score_against_profile(&vector, profile, below, &independent) else {
+    let Some(self_stats) = score_against_profile(&vector, query_norm, profile, below, &independent)
+    else {
         return Ok(None);
     };
     if self_stats.score >= below {
@@ -966,6 +1024,7 @@ fn evaluate_alert(
     let (triggered, closer_person) = find_qualifying_closer(
         lib,
         &vector,
+        query_norm,
         (&input.person, self_stats.score),
         self_stats.reference_recordings,
         &input.rejected,
@@ -1070,6 +1129,7 @@ fn evaluate_sample_outlier(
     person_id: &PersonId,
     print: &Voiceprint,
     vector: &[f32],
+    query_norm: f64,
     profile: &Profile,
     all_profiles: &BTreeMap<PersonId, Profile>,
     rejected: &[PersonId],
@@ -1088,7 +1148,8 @@ fn evaluate_sample_outlier(
             && !(sample_meeting.is_some() && other.source.meeting_id.as_ref() == sample_meeting)
             && !(sample_sha.is_some() && other.source.sha256.as_deref() == sample_sha)
     };
-    let Some(self_stats) = score_against_profile(vector, profile, below, &independent) else {
+    let Some(self_stats) = score_against_profile(vector, query_norm, profile, below, &independent)
+    else {
         return Ok(None);
     };
     if self_stats.score >= below {
@@ -1097,6 +1158,7 @@ fn evaluate_sample_outlier(
     let (triggered, closer_person) = find_qualifying_closer(
         lib,
         vector,
+        query_norm,
         (person_id, self_stats.score),
         self_stats.reference_recordings,
         rejected,
@@ -1194,7 +1256,7 @@ fn collect_sample_outliers(
             continue;
         }
         for &index in &profile.data.low_self_samples {
-            let (print, vector) = &profile.data.samples[index];
+            let (print, vector, query_norm) = &profile.data.samples[index];
             let owned_rejected;
             let rejected: &[PersonId] = if let Some((mid, sid)) = print
                 .source
@@ -1222,6 +1284,7 @@ fn collect_sample_outliers(
                 person_id,
                 print,
                 vector,
+                *query_norm,
                 profile,
                 all_profiles,
                 rejected,
@@ -1581,27 +1644,34 @@ fn run_indexed_checks(
                 &mut unreadable_meeting_ids,
                 &mut checks,
             )?;
-            if include_clips {
-                let target = if checks.alerts.len() > before_alerts {
-                    checks.alerts.get_mut(before_alerts)
-                } else if checks.kept.len() > before_kept {
-                    checks.kept.get_mut(before_kept)
-                } else {
-                    None
-                };
-                if let Some(alert) = target
-                    && let Ok((_, meeting)) = files.find(&evidence.meeting)
-                    && let Some(speaker) = meeting.speaker(evidence.speaker)
-                    && let Some(current) = CheckEvidence::of(meeting, speaker)
-                    && current.person == evidence.person
-                    && current.namespace == evidence.namespace
-                    && current.centroid == evidence.centroid
-                {
-                    record_speaker_rejections(
-                        &mut speaker_rejections,
-                        &mut fresh_rejections,
-                        &current,
-                    );
+            let target = if checks.alerts.len() > before_alerts {
+                checks.alerts.get_mut(before_alerts)
+            } else if checks.kept.len() > before_kept {
+                checks.kept.get_mut(before_kept)
+            } else {
+                None
+            };
+            // Always refresh rejections from canonical `meeting.json` for
+            // legacy rows (`grouping_revision.is_none()`) so plain-text and
+            // `--json` runs never disagree on sample outliers; skip clip
+            // hydration on modern rows when clips are omitted or no recording
+            // exists (`occurrence_sample` is always `None` without a recording).
+            let needs_hydration = if include_clips {
+                evidence.recording_sha256.is_some() || evidence.grouping_revision.is_none()
+            } else {
+                evidence.grouping_revision.is_none()
+            };
+            if let Some(alert) = target
+                && needs_hydration
+                && let Ok((_, meeting)) = files.find(&evidence.meeting)
+                && let Some(speaker) = meeting.speaker(evidence.speaker)
+                && let Some(current) = CheckEvidence::of(meeting, speaker)
+                && current.person == evidence.person
+                && current.namespace == evidence.namespace
+                && current.centroid == evidence.centroid
+            {
+                record_speaker_rejections(&mut speaker_rejections, &mut fresh_rejections, &current);
+                if include_clips {
                     alert.occurrence_sample = occurrence_sample(meeting, speaker);
                 }
             }
@@ -1675,6 +1745,60 @@ pub(super) fn indexed_checks(
     run_indexed_checks(lib, index, config, None, pending, files, include_clips)
 }
 
+/// Fast indexed identity check: uses the SQLite index plus stamp-validated
+/// voiceprint cache when the index is ready, falling back to
+/// [`identity_checks`] otherwise.
+pub fn identity_checks_indexed(
+    lib: &Library,
+    person: Option<&PersonId>,
+    config: &Config,
+) -> Result<IdentityChecks> {
+    identity_checks_indexed_with_clips(lib, person, config, true)
+}
+
+/// Like [`identity_checks_indexed`], allowing callers that do not display or
+/// serialize sample clips, occurrence samples, or outlier meeting titles (such
+/// as plain-text CLI output) to skip hydrating those fields.
+pub fn identity_checks_indexed_with_clips(
+    lib: &Library,
+    person: Option<&PersonId>,
+    config: &Config,
+    include_clips: bool,
+) -> Result<IdentityChecks> {
+    if let Some(person) = person {
+        let model = &config.profile.speaker_embedding;
+        let below = config.identity_checks.similarity_floor;
+        let _ = super::review_voice_files::read_person_name(lib, person)?;
+        let profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
+        if profile.data.samples.is_empty() {
+            return Ok(IdentityChecks::default());
+        }
+    }
+    let pending = Index::pending_review_state(lib.root())?;
+    let index = if pending.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
+    };
+    if let Some(index) = index {
+        let mut files = ReviewFiles::new(lib);
+        run_indexed_checks(
+            lib,
+            &index,
+            config,
+            person,
+            &pending.meetings,
+            &mut files,
+            include_clips,
+        )
+    } else {
+        identity_checks(lib, person, config)
+    }
+}
+
 /// Fast person-scoped check for People navigation: returns immediately when the
 /// person has no usable confirmed voice samples, and uses the SQLite index plus
 /// stamp-validated voiceprint cache when the index is ready, falling back to
@@ -1684,32 +1808,7 @@ pub fn identity_checks_for_person_indexed(
     person: &PersonId,
     config: &Config,
 ) -> Result<IdentityChecks> {
-    let model = &config.profile.speaker_embedding;
-    let below = config.identity_checks.similarity_floor;
-    let _ = super::review_voice_files::read_person_name(lib, person)?;
-    let profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
-    if profile.data.samples.is_empty() {
-        return Ok(IdentityChecks::default());
-    }
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => Some(index),
-        _ => None,
-    };
-    if let Some(index) = index {
-        let pending = Index::pending_review_meetings(lib.root())?;
-        let mut files = ReviewFiles::new(lib);
-        run_indexed_checks(
-            lib,
-            &index,
-            config,
-            Some(person),
-            &pending,
-            &mut files,
-            true,
-        )
-    } else {
-        identity_checks(lib, Some(person), config)
-    }
+    identity_checks_indexed(lib, Some(person), config)
 }
 
 fn finish_checks(checks: &mut IdentityChecks) {
@@ -1784,7 +1883,7 @@ pub fn identity_checks(
     let mut speaker_rejections = BTreeMap::new();
     let mut unreadable_meeting_ids = BTreeSet::new();
     for dir in lib.list_meeting_dirs()? {
-        let Ok(meeting) = lib.load_meeting_at(&dir) else {
+        let Ok(meeting) = lib.load_meeting_without_words_at(&dir) else {
             checks.unreadable_meetings += 1;
             continue;
         };
@@ -1948,11 +2047,11 @@ pub fn keep_sample_outlier(
         true,
         false,
     )?;
-    let Some((print, vector)) = profile
+    let Some((print, vector, query_norm)) = profile
         .data
         .samples
         .iter()
-        .find(|(print, _)| print.id == decision.sample_id)
+        .find(|(print, _, _)| print.id == decision.sample_id)
     else {
         return Err(Error::InvalidInput(
             "The voice sample or its evidence changed. Check it again.".into(),
@@ -1996,6 +2095,7 @@ pub fn keep_sample_outlier(
         &decision.person_id,
         print,
         vector,
+        *query_norm,
         &profile_without_key,
         &all_profiles,
         &rejected,

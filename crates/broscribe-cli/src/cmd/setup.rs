@@ -415,26 +415,75 @@ fn seed_people(
     index: &mut Index,
     contacts: &[Contact],
 ) -> Result<(usize, usize)> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
     let lib = tx.library().clone();
+    let mut people = lib.list_people()?;
+    let existing_count = people.len();
+    let mut used_ids: HashSet<broscribe_core::PersonId> =
+        people.iter().map(|p| p.id.clone()).collect();
+    let mut by_email: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let insert_min =
+        |map: &mut HashMap<String, usize>, key: String, idx: usize, people: &[Person]| {
+            if key.is_empty() {
+                return;
+            }
+            map.entry(key)
+                .and_modify(|cur| {
+                    if people[idx].id < people[*cur].id {
+                        *cur = idx;
+                    }
+                })
+                .or_insert(idx);
+        };
+    let register = |idx: usize,
+                    people: &[Person],
+                    by_email: &mut HashMap<String, usize>,
+                    by_name: &mut HashMap<String, usize>| {
+        let p = &people[idx];
+        for e in &p.emails {
+            insert_min(by_email, fold(e), idx, people);
+        }
+        insert_min(by_name, fold(&p.name), idx, people);
+        for a in &p.aliases {
+            insert_min(by_name, fold(a), idx, people);
+        }
+    };
+    for idx in 0..people.len() {
+        register(idx, &people, &mut by_email, &mut by_name);
+    }
+
     let (mut created, mut updated) = (0, 0);
+    let mut dirty = BTreeSet::new();
     for c in contacts {
         let mut found = None;
         for e in &c.emails {
-            if let Some(p) = lib.find_person_by_email(e)? {
-                found = Some(p);
+            let k = fold(e);
+            if !k.is_empty()
+                && let Some(&idx) = by_email.get(&k)
+            {
+                found = Some(idx);
                 break;
             }
         }
         if found.is_none()
             && let Some(n) = &c.name
         {
-            found = lib.find_person_by_name(n)?;
+            let k = fold(n);
+            if !k.is_empty() {
+                found = by_name.get(&k).copied();
+            }
         }
         match found {
-            Some(mut p) => {
-                if add_emails(&mut p, &c.emails) {
-                    tx.save_person(&p)?;
-                    index.upsert_person(tx, &p)?;
+            Some(idx) => {
+                if add_emails(&mut people[idx], &c.emails) {
+                    let added_keys: Vec<String> =
+                        people[idx].emails.iter().map(|e| fold(e)).collect();
+                    for k in added_keys {
+                        insert_min(&mut by_email, k, idx, &people);
+                    }
+                    dirty.insert(idx);
                     updated += 1;
                 }
             }
@@ -444,13 +493,46 @@ fn seed_people(
                     .clone()
                     .or_else(|| c.emails.first().cloned())
                     .unwrap_or_default();
-                let mut p = Person::new(lib.new_person_id(), name);
+                let mut id = lib.new_person_id();
+                while !used_ids.insert(id.clone()) {
+                    id = lib.new_person_id();
+                }
+                let mut p = Person::new(id, name);
                 add_emails(&mut p, &c.emails);
-                tx.save_person(&p)?;
-                index.upsert_person(tx, &p)?;
+                let idx = people.len();
+                people.push(p);
+                register(idx, &people, &mut by_email, &mut by_name);
+                dirty.insert(idx);
                 created += 1;
             }
         }
+    }
+    if !dirty.is_empty() {
+        let dirty_indices: Vec<usize> = dirty.into_iter().collect();
+        let mut notes: Vec<String> = Vec::with_capacity(dirty_indices.len());
+        for &idx in &dirty_indices {
+            if idx < existing_count {
+                let (_, existing_notes) = match lib.load_person_with_notes(&people[idx].id) {
+                    Ok(pair) => pair,
+                    Err(Error::NotFound(_)) => (people[idx].clone(), String::new()),
+                    Err(e) => return Err(e),
+                };
+                notes.push(existing_notes);
+            } else {
+                notes.push(String::new());
+            }
+        }
+        let batch: Vec<(&Person, &str)> = dirty_indices
+            .iter()
+            .zip(notes.iter())
+            .map(|(&idx, note)| (&people[idx], note.as_str()))
+            .collect();
+        tx.save_people_batch(&batch)?;
+        let changed: Vec<Person> = dirty_indices
+            .into_iter()
+            .map(|idx| people[idx].clone())
+            .collect();
+        index.upsert_people(tx, &changed)?;
     }
     Ok((created, updated))
 }
@@ -468,9 +550,10 @@ fn read_word_list(path: &Path) -> Result<Vec<String>> {
 
 /// Adds the `words` not already in `into` (case-insensitive); returns how many.
 fn merge_words(into: &mut Vec<String>, words: &[String]) -> usize {
+    let mut seen: std::collections::HashSet<String> = into.iter().map(|x| fold(x)).collect();
     let mut added = 0;
     for w in words {
-        if !into.iter().any(|x| fold(x) == fold(w)) {
+        if seen.insert(fold(w)) {
             into.push(w.clone());
             added += 1;
         }
@@ -1212,4 +1295,48 @@ pub(super) fn model_check(ctx: &mut Ctx<'_>) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+    use broscribe_core::PersonId;
+
+    #[test]
+    fn seed_people_keeps_lowest_person_id_precedence_on_shared_email() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let id_a = PersonId::parse("p-000001").unwrap();
+        let id_b = PersonId::parse("p-000002").unwrap();
+        let mut a = Person::new(id_a.clone(), "Alpha Example");
+        a.emails.push("a@example.test".into());
+        let mut b = Person::new(id_b.clone(), "Beta Example");
+        b.emails.push("b@example.test".into());
+        lib.write(|tx| {
+            tx.save_person_with_notes(&a, "keep alpha notes")?;
+            tx.save_person(&b)
+        })
+        .unwrap();
+
+        let contacts = vec![
+            Contact {
+                name: Some("Alpha".into()),
+                emails: vec!["a@example.test".into(), "b@example.test".into()],
+            },
+            Contact {
+                name: Some("Followup".into()),
+                emails: vec!["b@example.test".into(), "c@example.test".into()],
+            },
+        ];
+        let (created, updated) =
+            ops::with_index(&lib, |tx, index| seed_people(tx, index, &contacts)).unwrap();
+        assert_eq!((created, updated), (0, 2));
+
+        let (loaded_a, notes_a) = lib.load_person_with_notes(&id_a).unwrap();
+        let loaded_b = lib.load_person(&id_b).unwrap();
+        assert_eq!(notes_a, "keep alpha notes");
+        assert!(loaded_a.emails.contains(&"b@example.test".to_owned()));
+        assert!(loaded_a.emails.contains(&"c@example.test".to_owned()));
+        assert!(!loaded_b.emails.contains(&"c@example.test".to_owned()));
+    }
 }

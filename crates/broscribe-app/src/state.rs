@@ -2145,6 +2145,9 @@ impl AppState {
                 self.check_generations(cx);
                 cx.notify();
             }
+            ApplyOutcome::ProgressOnly => {
+                cx.notify();
+            }
             ApplyOutcome::ReconcileOnly => {
                 self.refresh_activity(cx);
             }
@@ -3212,6 +3215,7 @@ impl AppState {
         let mut finished = false;
         let mut recheck_progress = false;
         let mut changed = false;
+        let mut progress_only = false;
         let mut failed_changed = false;
         let mut reconcile_only = false;
         for msg in batch.into_msgs() {
@@ -3231,6 +3235,9 @@ impl AppState {
                         ApplyOutcome::Changed => {
                             changed = true;
                             failed_changed |= is_failed;
+                        }
+                        ApplyOutcome::ProgressOnly => {
+                            progress_only = true;
                         }
                         ApplyOutcome::ReconcileOnly => {
                             reconcile_only = true;
@@ -3314,6 +3321,11 @@ impl AppState {
             cx.notify();
         } else if reconcile_only {
             self.refresh_activity(cx);
+            if progress_only {
+                cx.notify();
+            }
+        } else if progress_only {
+            cx.notify();
         }
     }
 

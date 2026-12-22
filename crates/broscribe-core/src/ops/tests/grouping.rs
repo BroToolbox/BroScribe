@@ -1196,3 +1196,518 @@ fn the_roster_floor_counts_groups_already_shown_on_other_tracks() {
             .any(|g| g.contains(sid(1)) && g.contains(sid(2)))
     );
 }
+
+#[test]
+fn auto_group_meeting_if_changed_rejects_noncanonical_backup_copy() {
+    let mut canonical = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
+    canonical.title = Some("Canonical edited meeting".into());
+    let (_tmp, lib) = setup(people(), vec![canonical.clone()]);
+
+    // Place a differently named restored backup copy in the real `<root>/YYYY/MM/<name>`
+    // layout so `list_meeting_dirs()` actually enumerates it alongside the canonical folder.
+    let mut backup = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    backup.title = Some("Stale backup copy".into());
+    let backup_dir = lib.root().join("2026/01/backup");
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::write(
+        backup_dir.join(paths::MEETING_JSON),
+        serde_json::to_vec(&backup).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        lib.list_meeting_dirs().unwrap().contains(&backup_dir),
+        "backup folder must be enumerated as a realistic restored copy"
+    );
+
+    let err = lib
+        .write(|tx| {
+            auto_group_meeting_if_changed(
+                tx,
+                Some(&backup_dir),
+                &mid(MA),
+                MODEL,
+                Some(&auto_thresholds()),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+
+    // Canonical meeting must remain completely untouched.
+    let after = lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(after.title.as_deref(), Some("Canonical edited meeting"));
+    assert!(after.speaker_groups.is_empty());
+}
+
+#[test]
+fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
+    let ma = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let mb = meeting(MB, 20, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let (_tmp, lib) = setup(people(), vec![ma, mb]);
+
+    // Mark MB busy with a queued reprocess job so the batch skips it while still
+    // grouping MA.
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    lib.write(|tx| {
+        queue.enqueue(
+            tx,
+            crate::queue::REPROCESS_KIND,
+            MB,
+            serde_json::json!({ "meeting_id": MB }),
+        )
+    })
+    .unwrap();
+
+    let ma_dir = lib.meeting_dir(&mid(MA)).unwrap();
+    let mb_dir = lib.meeting_dir(&mid(MB)).unwrap();
+    let bogus_dir = lib.root().join("2026/01/backup");
+
+    let turn = lib
+        .write(|tx| {
+            auto_group_meetings_batch(
+                tx,
+                &[
+                    (Some(ma_dir.clone()), mid(MA)),
+                    (Some(mb_dir.clone()), mid(MB)),
+                    (Some(bogus_dir.clone()), mid(MA)),
+                ],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+            )
+        })
+        .unwrap();
+
+    assert!(turn.fatal.is_none());
+    assert!(turn.fatal_committed.is_none());
+    let items = turn.items;
+    assert_eq!(items.len(), 3);
+    match &items[0] {
+        AutoGroupBatchItem::Ok(outcome, revision) => {
+            assert_eq!(outcome.groups_added, 1);
+            assert!(outcome.skipped.is_none());
+            assert!(revision.is_some());
+        }
+        AutoGroupBatchItem::SkippedError { error, .. }
+        | AutoGroupBatchItem::CommittedWithError { error, .. } => {
+            panic!("MA should group: {error}")
+        }
+    }
+    match &items[1] {
+        AutoGroupBatchItem::Ok(outcome, revision) => {
+            assert_eq!(outcome.groups_added, 0);
+            assert!(outcome.skipped.is_some(), "busy MB must be skipped");
+            assert!(revision.is_none());
+        }
+        AutoGroupBatchItem::SkippedError { error, .. }
+        | AutoGroupBatchItem::CommittedWithError { error, .. } => {
+            panic!("MB should skip cleanly: {error}")
+        }
+    }
+    match &items[2] {
+        AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+            assert_eq!(*meeting_id, mid(MA));
+            assert_eq!(error.code(), "invalid_input");
+        }
+        AutoGroupBatchItem::Ok(outcome, _)
+        | AutoGroupBatchItem::CommittedWithError { outcome, .. } => {
+            panic!("bogus dir hint must be rejected, got {outcome:?}")
+        }
+    }
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap().speaker_groups.len(), 1);
+    assert!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker_groups
+            .is_empty()
+    );
+}
+
+#[test]
+fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_on_fatal() {
+    use std::time::Duration;
+
+    let ids = [
+        "m-100001", "m-100002", "m-100003", "m-100004", "m-100005", "m-100006",
+    ];
+    let meetings: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            meeting(
+                id,
+                i as u32 + 1,
+                vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))],
+            )
+        })
+        .collect();
+    let (_tmp, lib) = setup(people(), meetings);
+    let entries: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let m = mid(id);
+            (Some(lib.meeting_dir(&m).unwrap()), m)
+        })
+        .collect();
+
+    // First turn uses an explicit long wall-clock deadline so the 4-write cap
+    // is tested deterministically regardless of host speed.
+    let first_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                4,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(first_turn.fatal.is_none());
+    assert_eq!(first_turn.items.len(), 4);
+
+    // Zero wall-clock budget yields after exactly 1 entry even when read-only
+    // (already-grouped entries make forward progress without starving writers).
+    let readonly_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[..4],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                4,
+                Duration::ZERO,
+            )
+        })
+        .unwrap();
+    assert!(readonly_turn.fatal.is_none());
+    assert_eq!(readonly_turn.items.len(), 1);
+
+    // Second turn with `continue_on_error = false` commits entry 4 then hits a
+    // bogus hint on entry 5: it must return the committed entry's publication
+    // alongside the fatal error so callers still run follow-up.
+    let mut rest = vec![
+        entries[4].clone(),
+        (
+            Some(lib.root().join("2026/01/backup")),
+            entries[5].1.clone(),
+        ),
+    ];
+    let second_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &rest,
+                MODEL,
+                Some(&auto_thresholds()),
+                false,
+                4,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert_eq!(second_turn.items.len(), 1);
+    match &second_turn.items[0] {
+        AutoGroupBatchItem::Ok(outcome, revision) => {
+            assert_eq!(outcome.meeting_id, entries[4].1);
+            assert_eq!(outcome.groups_added, 1);
+            assert!(revision.is_some());
+        }
+        AutoGroupBatchItem::SkippedError { error, .. }
+        | AutoGroupBatchItem::CommittedWithError { error, .. } => {
+            panic!("entry 4 should commit before entry 5 fails: {error}")
+        }
+    }
+    assert_eq!(
+        second_turn.fatal.expect("fatal error").code(),
+        "invalid_input"
+    );
+    assert!(second_turn.fatal_committed.is_none());
+
+    // Draining the last valid entry completes cleanly.
+    rest[1].0 = Some(lib.meeting_dir(&entries[5].1).unwrap());
+    let last_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &rest[1..],
+                MODEL,
+                Some(&auto_thresholds()),
+                false,
+                4,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(last_turn.fatal.is_none());
+    assert_eq!(last_turn.items.len(), 1);
+}
+
+#[test]
+fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_charges_budget() {
+    use std::time::Duration;
+
+    // Two existing groups whose kept speaker has an Auto assignment to Ana
+    // that a member speaker rejected: re-resolving drops Ana's assignment
+    // without adding any new group or changing the displayed speaker count,
+    // and triggers `sync_weak_samples` for Ana.
+    let make_repair_meeting = |id: &str, day: u32| {
+        let mut s1 = spk(1, Some(basis(0)));
+        s1.person_id = Some(pid(ANA));
+        s1.assignment = Assignment::Auto;
+        let mut s2 = spk(2, Some(basis(0)));
+        s2.rejected_person_ids.push(pid(ANA));
+        let mut m = meeting(id, day, vec![s1, s2]);
+        m.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: sid(1),
+            members: vec![sid(2)],
+            origin: GroupOrigin::Auto { score: 0.95 },
+            at: m.created_at,
+        });
+        m
+    };
+
+    let ma = make_repair_meeting(MA, 10);
+    let mb = make_repair_meeting(MB, 11);
+    let (_tmp, lib) = setup(people(), vec![ma, mb]);
+
+    // Seed weak voiceprints for Ana from both meetings so `sync_weak_samples`
+    // writes `voiceprints.json` AFTER canonical `save_and_index` succeeds.
+    lib.write(|tx| {
+        for mid_str in [MA, MB] {
+            let weak = crate::schema::Voiceprint {
+                id: format!("vp-weak-{mid_str}"),
+                model: MODEL.into(),
+                dim: basis(0).len(),
+                vector_b64: crate::schema::encode_vector(&basis(0)),
+                source: crate::schema::VoiceprintSource {
+                    kind: crate::schema::VoiceprintKind::Auto,
+                    meeting_id: Some(mid(mid_str)),
+                    sha256: None,
+                    start: 0.0,
+                    end: 5.0,
+                    ranges: Vec::new(),
+                    speaker_id: Some(sid(1)),
+                    speaker_track: Some("t0".into()),
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: crate::schema::Strength::Weak,
+                created_at: crate::schema::now(),
+            };
+            tx.upsert_voiceprints(&pid(ANA), vec![weak])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let entries = vec![
+        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
+        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
+    ];
+
+    // Inject a directory sync failure on `voiceprints.json` so MA persists its
+    // canonical `meeting.json` + SQLite index, then fails late in
+    // `sync_weak_samples`. With `max_writes = 1`, MA must preserve its
+    // committed `TranscriptRevision` AND charge the write budget so MB yields
+    // to the next turn.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    let turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn.fatal.is_none());
+    assert_eq!(
+        turn.items.len(),
+        1,
+        "late failure after canonical save must charge write budget and stop before MB"
+    );
+    match &turn.items[0] {
+        AutoGroupBatchItem::CommittedWithError {
+            outcome,
+            revision,
+            error,
+        } => {
+            assert_eq!(outcome.meeting_id, mid(MA));
+            assert_eq!(error.code(), "io");
+            assert_eq!(revision.meeting(), &mid(MA));
+        }
+        other => panic!(
+            "expected CommittedWithError for voiceprints dir sync failure, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    // MA's canonical meeting on disk cleared Ana's rejected Auto assignment; MB
+    // was not yet mutated in turn 1.
+    assert_eq!(
+        lib.load_meeting(&mid(MA))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id,
+        None
+    );
+    assert_eq!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id,
+        Some(pid(ANA))
+    );
+
+    // Next, test `continue_on_error = false` on MB with a late weak-sample
+    // failure: `fatal` AND `fatal_committed` must both be populated.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    let fatal_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[1..],
+                MODEL,
+                Some(&auto_thresholds()),
+                false,
+                4,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(fatal_turn.items.is_empty());
+    assert_eq!(fatal_turn.fatal.expect("fatal error").code(), "io");
+    assert_eq!(
+        fatal_turn
+            .fatal_committed
+            .expect("fatal_committed revision")
+            .meeting(),
+        &mid(MB)
+    );
+}
+
+#[test]
+fn auto_group_meetings_batch_tracks_publication_across_render_and_index_failures() {
+    use std::time::Duration;
+
+    let ma = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let mb = meeting(MB, 11, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let mc = meeting(MC, 12, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let (_tmp, lib) = setup(people(), vec![ma, mb, mc]);
+    let entries = vec![
+        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
+        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
+        (Some(lib.meeting_dir(&mid(MC)).unwrap()), mid(MC)),
+    ];
+
+    // 1) Failure right after atomic `meeting.json` rename (`FAIL_AFTER_MEETING_JSON`):
+    // MA is already published on disk, so it must return `CommittedWithError`
+    // and consume the 1-write budget (yielding before MB).
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    let turn1 = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn1.fatal.is_none());
+    assert_eq!(
+        turn1.items.len(),
+        1,
+        "post-rename failure must charge write budget and yield before MB"
+    );
+    match &turn1.items[0] {
+        AutoGroupBatchItem::CommittedWithError {
+            outcome,
+            revision,
+            error,
+        } => {
+            assert_eq!(outcome.meeting_id, mid(MA));
+            assert_eq!(outcome.groups_added, 1);
+            assert_eq!(revision.meeting(), &mid(MA));
+            assert_eq!(error.code(), "internal");
+        }
+        other => panic!(
+            "expected CommittedWithError after FAIL_AFTER_MEETING_JSON, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap().speaker_groups.len(), 1);
+    assert!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker_groups
+            .is_empty()
+    );
+
+    // 2) SQLite index failure after canonical `meeting.json` save (install a
+    // SQLite trigger so `lib.write` bootstrap and `Index::open` succeed, then
+    // `upsert_meeting` fails AFTER `publish_meeting_edit` persists MB): MB must
+    // still return `CommittedWithError` and charge the 1-write budget (yielding
+    // before MC).
+    let index_path = Index::path(lib.root());
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
+             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
+        )
+        .unwrap();
+    }
+    let turn2 = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[1..],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn2.fatal.is_none());
+    assert_eq!(
+        turn2.items.len(),
+        1,
+        "index failure after canonical save must charge write budget and yield before MC"
+    );
+    match &turn2.items[0] {
+        AutoGroupBatchItem::CommittedWithError {
+            outcome, revision, ..
+        } => {
+            assert_eq!(outcome.meeting_id, mid(MB));
+            assert_eq!(outcome.groups_added, 1);
+            assert_eq!(revision.meeting(), &mid(MB));
+        }
+        other => panic!(
+            "expected CommittedWithError on SQLite index failure, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    assert_eq!(lib.load_meeting(&mid(MB)).unwrap().speaker_groups.len(), 1);
+    assert!(
+        lib.load_meeting(&mid(MC))
+            .unwrap()
+            .speaker_groups
+            .is_empty()
+    );
+}

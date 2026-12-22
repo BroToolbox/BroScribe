@@ -448,7 +448,8 @@ impl MeetingCounts {
     }
 }
 
-/// Every meeting folder's `meeting.json`, read one at a time.
+/// Every meeting folder's `meeting.json`, read in bounded parallel chunks
+/// and folded deterministically in directory order.
 fn meetings(lib: &Library, profile: Option<&Profile>) -> Result<MeetingCounts> {
     let dirs = lib.list_meeting_dirs()?;
     let mut counts = MeetingCounts {
@@ -456,10 +457,52 @@ fn meetings(lib: &Library, profile: Option<&Profile>) -> Result<MeetingCounts> {
         ..MeetingCounts::default()
     };
     let mut tallies: [ModelTally; 4] = Default::default();
-    for dir in &dirs {
-        match lib.load_meeting_without_segments_at(dir) {
-            Ok(meeting) => counts.add(&meeting, &mut tallies, profile),
-            Err(e) => *counts.unreadable.entry(e.code()).or_insert(0) += 1,
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8);
+    if workers <= 1 || dirs.len() < 8 {
+        for dir in &dirs {
+            match lib.load_meeting_without_segments_at(dir) {
+                Ok(meeting) => counts.add(&meeting, &mut tallies, profile),
+                Err(e) => *counts.unreadable.entry(e.code()).or_insert(0) += 1,
+            }
+        }
+    } else {
+        // Bound in-flight deserialized meetings per wave while keeping every
+        // worker fed across large libraries.
+        const WAVE_SIZE: usize = 256;
+        for wave in dirs.chunks(WAVE_SIZE) {
+            let chunk = wave.len().div_ceil(workers);
+            let loaded: Vec<Vec<std::result::Result<Meeting, &'static str>>> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = wave
+                        .chunks(chunk)
+                        .map(|slice| {
+                            s.spawn(move || {
+                                slice
+                                    .iter()
+                                    .map(|dir| {
+                                        lib.load_meeting_without_segments_at(dir)
+                                            .map_err(|e| e.code())
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("diagnostics worker thread panicked"))
+                        .collect()
+                });
+            for part in loaded {
+                for entry in part {
+                    match entry {
+                        Ok(meeting) => counts.add(&meeting, &mut tallies, profile),
+                        Err(code) => *counts.unreadable.entry(code).or_insert(0) += 1,
+                    }
+                }
+            }
         }
     }
     let known = profile.is_some();

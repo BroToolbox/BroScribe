@@ -139,7 +139,7 @@ enum ResultFeedback {
 pub struct TemplatesTab {
     state: Entity<AppState>,
     meeting_id: MeetingId,
-    meeting: Option<(Meeting, PeopleLookup)>,
+    meeting: Option<(std::sync::Arc<Meeting>, PeopleLookup)>,
     definitions: Option<broscribe_core::Result<Vec<Template>>>,
     jobs: HashMap<String, Option<JobState>>,
     load_generation: u64,
@@ -199,8 +199,13 @@ impl TemplatesTab {
 
     /// The meeting as the view loaded it; reads the definitions and the
     /// template jobs again.
-    pub fn set_meeting(&mut self, meeting: Meeting, people: PeopleLookup, cx: &mut Context<Self>) {
-        self.meeting = Some((meeting, people));
+    pub fn set_meeting(
+        &mut self,
+        meeting: impl Into<std::sync::Arc<Meeting>>,
+        people: PeopleLookup,
+        cx: &mut Context<Self>,
+    ) {
+        self.meeting = Some((meeting.into(), people));
         self.reload(cx);
     }
 

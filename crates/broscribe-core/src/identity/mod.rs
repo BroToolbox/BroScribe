@@ -52,6 +52,27 @@ pub(crate) fn norm_sq_f64(v: &[f32]) -> f64 {
     dot_f64(v, v)
 }
 
+/// Pairs a non-empty, non-zero embedding with its precomputed `f64` L2 norm
+/// using [`norm_sq_f64`]'s exact accumulation order so [`cosine_with_norms`]
+/// stays bit-for-bit identical to [`cosine`] (including threshold boundaries
+/// and subnormals).
+pub(crate) fn vector_with_norm(v: Vec<f32>) -> Option<(Vec<f32>, f64)> {
+    if v.is_empty() {
+        return None;
+    }
+    let na_sum = norm_sq_f64(&v);
+    (na_sum != 0.0).then(|| (v, na_sum.sqrt()))
+}
+
+/// Cosine similarity using precomputed `f64` L2 norms from [`vector_with_norm`].
+#[inline]
+pub(crate) fn cosine_with_norms(a: &[f32], na: f64, b: &[f32], nb: f64) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    (dot_f64(a, b) / (na * nb)) as f32
+}
+
 /// Cosine similarity. Returns 0 for vectors of different lengths, empty
 /// vectors or a zero vector.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {

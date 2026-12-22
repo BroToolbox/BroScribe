@@ -963,18 +963,14 @@ fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
     let rows = summaries
         .into_iter()
         .map(|summary| {
-            let (voice_samples, enrolled) = match lib.load_voiceprints(&summary.id) {
-                Ok(v) if v.person_id == summary.id => (
-                    v.embeddings.len(),
-                    summary.is_self
-                        && v.embeddings
-                            .iter()
-                            .any(|e| e.source.kind == VoiceprintKind::Enrollment),
-                ),
-                Ok(v) => {
+            let (voice_samples, enrolled) = match lib.voiceprint_summary(&summary.id) {
+                Ok((owner, count, has_enrollment)) if owner == summary.id => {
+                    (count, summary.is_self && has_enrollment)
+                }
+                Ok((owner, ..)) => {
                     tracing::warn!(
                         person = %summary.id,
-                        owner = %v.person_id,
+                        owner = %owner,
                         "ignoring voiceprints belonging to a different profile"
                     );
                     (0, false)

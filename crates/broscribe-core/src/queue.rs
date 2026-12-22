@@ -606,6 +606,36 @@ pub struct InvalidJob {
     pub error: String,
 }
 
+/// Snapshot of currently active, edit-blocking jobs (`kind != TRANSLATE_KIND`)
+/// captured once under the queue lock so multi-meeting checks avoid re-locking
+/// and re-listing `.queue/` for every meeting.
+#[derive(Clone, Debug, Default)]
+pub struct ActiveJobSnapshot {
+    jobs: Vec<Job>,
+}
+
+impl ActiveJobSnapshot {
+    /// Returns `Error::LibraryBusy` when any active job in this snapshot
+    /// (excluding `ignored` kinds) refers to `meeting`.
+    pub fn check_meeting_idle_except(
+        &self,
+        meeting: &crate::schema::Meeting,
+        ignored: &[&str],
+    ) -> Result<()> {
+        match self
+            .jobs
+            .iter()
+            .find(|job| !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting))
+        {
+            Some(job) => Err(Error::LibraryBusy(format!(
+                "{} (a {} job is working on this meeting; try again when it ends)",
+                meeting.id, job.kind
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Every job record read in one pass of the queue folder, at one time:
 /// listings, scheduling order and diagnostics computed from it agree.
 #[derive(Clone, Debug)]
@@ -1378,18 +1408,43 @@ impl Queue {
         meeting: &crate::schema::Meeting,
         ignored: &[&str],
     ) -> Result<()> {
+        Self::active_jobs_readonly(lib_root)?.check_meeting_idle_except(meeting, ignored)
+    }
+
+    /// Snapshot of currently active, edit-blocking jobs without creating
+    /// `.queue/` or lock files. Used by multi-meeting read-only passes
+    /// (`identity re-resolve --dry-run`) so the queue is locked and listed
+    /// once instead of once per meeting.
+    pub fn active_jobs_readonly(lib_root: impl AsRef<Path>) -> Result<ActiveJobSnapshot> {
         let root = lib_root.as_ref();
         let Some(_q) = QueueLock::acquire_existing(root, QueueLock::DEFAULT_WAIT)? else {
-            return Ok(());
+            return Ok(ActiveJobSnapshot { jobs: Vec::new() });
         };
-        Self {
+        let queue = Self {
             root: root.to_path_buf(),
             dir: root.join(paths::QUEUE_DIR),
             heartbeat: Self::DEFAULT_HEARTBEAT,
             #[cfg(test)]
             lease_clock: None,
-        }
-        .meeting_idle_locked(meeting, ignored)
+        };
+        queue.active_jobs_locked()
+    }
+
+    /// Snapshot of currently active, edit-blocking jobs under the queue lock.
+    pub fn active_jobs(&self) -> Result<ActiveJobSnapshot> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        self.active_jobs_locked()
+    }
+
+    fn active_jobs_locked(&self) -> Result<ActiveJobSnapshot> {
+        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
+        let at = now();
+        let jobs = self
+            .all_jobs()?
+            .into_iter()
+            .filter(|job| job.kind != TRANSLATE_KIND && job.is_active(at, stale_after))
+            .collect();
+        Ok(ActiveJobSnapshot { jobs })
     }
 
     /// The check of [`Queue::check_meeting_idle_except`], under the queue
@@ -1399,23 +1454,8 @@ impl Queue {
         meeting: &crate::schema::Meeting,
         ignored: &[&str],
     ) -> Result<()> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
-        let at = now();
-        match self.all_jobs()?.into_iter().find(|job| {
-            !ignored.contains(&job.kind.as_str())
-                // A translation only reads the transcript and publishes
-                // against its enqueue-time fingerprint: an edit makes it
-                // fail as stale, so it never blocks one.
-                && job.kind != TRANSLATE_KIND
-                && job.is_active(at, stale_after)
-                && job_refers_to(job, meeting)
-        }) {
-            Some(job) => Err(Error::LibraryBusy(format!(
-                "{} (a {} job is working on this meeting; try again when it ends)",
-                meeting.id, job.kind
-            ))),
-            None => Ok(()),
-        }
+        self.active_jobs_locked()?
+            .check_meeting_idle_except(meeting, ignored)
     }
 
     /// Job `id` when it exists, checked to hold `(kind, key)` and not to keep
@@ -4057,6 +4097,30 @@ pub fn matches_naming_revision(
     }
 }
 
+/// Operation-scoped snapshot of claimable confirmation jobs runnable by `lib`,
+/// grouped by `meeting_id` so multi-meeting history captures scan `.queue` once
+/// instead of O(M * J).
+pub(crate) struct ConfirmationSnapshot {
+    by_meeting: HashMap<String, Vec<Job>>,
+}
+
+impl ConfirmationSnapshot {
+    pub(crate) fn load(lib: &Library) -> Result<Self> {
+        let mut by_meeting: HashMap<String, Vec<Job>> = HashMap::new();
+        if let Some(queue) = Queue::open_existing(lib.root())? {
+            for job in queue.list(CONFIRM_KIND)? {
+                if !job.claimable_state() || !lib.can_run_job(&job) {
+                    continue;
+                }
+                if let Some(mid) = job.input["meeting_id"].as_str() {
+                    by_meeting.entry(mid.to_owned()).or_default().push(job);
+                }
+            }
+        }
+        Ok(Self { by_meeting })
+    }
+}
+
 /// A pending refresh can carry a renewed confirmation through consecutive
 /// edits only while its original speaker, audio and forget checks still hold.
 pub(crate) fn pending_reconfirmation(
@@ -4066,6 +4130,18 @@ pub(crate) fn pending_reconfirmation(
     person: &crate::PersonId,
     forget: &str,
     model: &str,
+) -> Result<bool> {
+    pending_reconfirmation_in(lib, meeting, speaker, person, forget, model, None)
+}
+
+pub(crate) fn pending_reconfirmation_in(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    person: &crate::PersonId,
+    forget: &str,
+    model: &str,
+    snapshot: Option<&ConfirmationSnapshot>,
 ) -> Result<bool> {
     let matches = |input: &serde_json::Value| -> Result<bool> {
         if input["meeting_id"] != meeting.id.as_str() || input["model"] != model {
@@ -4147,19 +4223,20 @@ pub(crate) fn pending_reconfirmation(
         };
         fence.matches(meeting, speaker)
     };
-    visit_pending_confirmations(lib, meeting, |_, input| matches(input))
+    visit_pending_confirmations(lib, meeting, snapshot, |_, input| matches(input))
 }
 
 /// Keep the original key, publication and removal stamps for Undo. Changing
 /// the speaker's turns alone can invalidate a pending explicit name.
-pub(crate) fn displaced_manual_names(
+pub(crate) fn displaced_manual_names_in(
     lib: &Library,
     before: &crate::schema::Meeting,
     after: &crate::schema::Meeting,
     model: &str,
+    snapshot: Option<&ConfirmationSnapshot>,
 ) -> Result<Vec<ConfirmationRequest>> {
     let mut pending = Vec::new();
-    visit_pending_confirmations(lib, before, |key, input| {
+    visit_pending_confirmations(lib, before, snapshot, |key, input| {
         if input["meeting_id"] == before.id.as_str()
             && input["model"] == model
             && input["naming_revision"].is_string()
@@ -4225,6 +4302,7 @@ pub(crate) fn pending_line_request(
 fn visit_pending_confirmations(
     lib: &Library,
     meeting: &crate::schema::Meeting,
+    snapshot: Option<&ConfirmationSnapshot>,
     mut matches: impl FnMut(&str, &serde_json::Value) -> Result<bool>,
 ) -> Result<bool> {
     for request in &meeting.pending_confirmations {
@@ -4232,6 +4310,16 @@ fn visit_pending_confirmations(
         {
             return Ok(true);
         }
+    }
+    if let Some(snapshot) = snapshot {
+        if let Some(jobs) = snapshot.by_meeting.get(meeting.id.as_str()) {
+            for job in jobs {
+                if matches(&job.key, &job.input)? {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
     }
     if let Some(queue) = Queue::open_existing(lib.root())? {
         for job in queue.list(CONFIRM_KIND)? {
@@ -4255,17 +4343,20 @@ pub(crate) fn pending_line_confirmations(
     model: &str,
 ) -> Result<Vec<crate::schema::UtterancePerson>> {
     let mut pending = Vec::new();
-    visit_pending_lines(lib, meeting, model, |line, _, _| pending.push(line.clone()))?;
+    visit_pending_lines_in(lib, meeting, model, None, |line, _, _| {
+        pending.push(line.clone())
+    })?;
     Ok(pending)
 }
 
-pub(crate) fn visit_pending_lines(
+pub(crate) fn visit_pending_lines_in(
     lib: &Library,
     meeting: &crate::schema::Meeting,
     model: &str,
+    snapshot: Option<&ConfirmationSnapshot>,
     mut visit: impl FnMut(&crate::schema::UtterancePerson, &str, &serde_json::Value),
 ) -> Result<()> {
-    visit_pending_confirmations(lib, meeting, |key, input| {
+    visit_pending_confirmations(lib, meeting, snapshot, |key, input| {
         if input.get("lines").is_none() {
             return Ok(false);
         }

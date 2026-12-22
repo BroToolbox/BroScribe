@@ -320,6 +320,9 @@ pub struct PanelModel {
     revision: u64,
     /// Bumped whenever the transcript's rows (turns or lines) change.
     rows_revision: u64,
+    /// Bumped whenever any Speaking-now dock input from the daemon changes
+    /// (session, turns, status, observed/expected rosters).
+    dock_revision: u64,
 }
 impl PanelModel {
     /// Whole-dB display values suppress subpixel jitter; accepted changes ≤10 Hz.
@@ -433,12 +436,21 @@ impl PanelModel {
                     self.meters = [-120; 2];
                     self.pending_meters = None;
                     self.rows_revision += 1;
+                    self.dock_revision += 1;
                 } else if let Some((previous, incoming)) =
                     self.recording.as_ref().zip(recording.as_ref())
-                    && (previous.health.track_pauses != incoming.health.track_pauses
-                        || previous.marks != incoming.marks)
                 {
-                    self.rows_revision += 1;
+                    if previous.health.track_pauses != incoming.health.track_pauses
+                        || previous.marks != incoming.marks
+                    {
+                        self.rows_revision += 1;
+                    }
+                    if previous.status != incoming.status
+                        || previous.observed_roster != incoming.observed_roster
+                        || previous.expected_roster != incoming.expected_roster
+                    {
+                        self.dock_revision += 1;
+                    }
                 }
                 // The authoritative state: whatever was missed is in it,
                 // except live rows (the snapshot request brings those).
@@ -621,6 +633,11 @@ impl PanelModel {
     /// Bumped whenever the transcript's rows change.
     pub fn rows_revision(&self) -> u64 {
         self.rows_revision
+    }
+
+    /// Bumped whenever any Speaking-now dock input from the daemon changes.
+    pub fn dock_revision(&self) -> u64 {
+        self.dock_revision
     }
 
     /// The latest capture warnings of the active session.
@@ -871,6 +888,7 @@ impl PanelModel {
         self.turns.insert(at, turn);
         self.evict_turns();
         self.rows_revision += 1;
+        self.dock_revision += 1;
         self.revision += 1;
         true
     }
@@ -889,6 +907,7 @@ impl PanelModel {
         }
         *held = turn;
         self.rows_revision += 1;
+        self.dock_revision += 1;
         self.revision += 1;
         true
     }
@@ -971,6 +990,7 @@ impl PanelModel {
             self.identity = snapshot.identity;
         }
         self.rows_revision += 1;
+        self.dock_revision += 1;
         self.revision += 1;
         true
     }
@@ -2241,7 +2261,9 @@ pub struct RecordingPanel {
     /// Registered people for the dock, and the people revision they were
     /// read at (or are being read at).
     dock_known: Rc<Vec<dock::KnownPerson>>,
+    dock_known_generation: u64,
     dock_known_revision: Option<u64>,
+    dock_view_cache: Option<(dock_view::DockViewKey, Rc<dock_view::DockView>)>,
     dock_focus: gpui::FocusHandle,
     /// The live row of the latest live decision or picker outcome.
     live_status_turn: Option<String>,
@@ -6252,7 +6274,7 @@ mod tests {
                 .update(cx, |view, _, cx| {
                     let view = view.dock_view(cx).unwrap();
                     (
-                        view.target.map(|t| t.turn_id),
+                        view.target.as_ref().map(|t| t.turn_id.clone()),
                         view.retargeted,
                         view.chips
                             .iter()

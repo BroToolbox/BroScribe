@@ -89,13 +89,24 @@ fn one_voice_turns(
 /// The transcript of a track known to hold one voice, every segment speaker
 /// 1, with no speaker record and no embedding: for a caller that builds the
 /// track's speakers itself from its own embeddings (the non-room mic of
-/// [`crate::record::analyze_tracks`]).
-pub(crate) fn one_voice_transcript(
+/// [`crate::record::analyze_tracks`]). Takes only `vad` and `asr` so callers
+/// can run `models.diarizer` concurrently on another track.
+pub(crate) fn one_voice_transcript_with(
     samples: &[f32],
-    models: &mut ModelSet,
+    vad: &mut dyn broscribe_models::Vad,
+    asr: &dyn broscribe_models::Asr,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let (regions, turns) = one_voice_turns(samples, models, languages)?;
+    let regions = analyze::transcribe_regions(samples, vad, asr, languages)?;
+    let id = SpeakerId::new(1)?;
+    let turns: Vec<Turn> = regions
+        .iter()
+        .map(|((a, b), _, _)| Turn {
+            start: *a,
+            end: *b,
+            speaker: id,
+        })
+        .collect();
     Ok(Analysis {
         segments: analyze::segments_from(regions, &turns),
         speakers: Vec::new(),

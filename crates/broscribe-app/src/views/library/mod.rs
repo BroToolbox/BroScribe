@@ -818,7 +818,6 @@ pub struct LibraryView {
     import_details: bool,
     import_focus: FocusHandle,
     missing_models: Option<(usize, u64)>,
-    model_check_generation: u64,
     models_check_pending: bool,
     waiting_dirty: bool,
     sync_dirty: bool,
@@ -941,6 +940,7 @@ impl LibraryView {
         });
         let runs = ImportRuns::global(cx);
         let activity = state.read(cx).activity().clone();
+        let model_catalog = state.read(cx).model_catalog().clone();
         let mut subscriptions = vec![
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
                 let locale = i18n::locale(cx);
@@ -966,6 +966,7 @@ impl LibraryView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 let waiting_for_list = !this.has_meetings() && this.view_focus.is_focused(window);
                 this.sync_with_window(Some(window), None, cx);
+                this.sync_missing_models(cx);
                 if waiting_for_list && this.has_meetings() && this.view_focus.is_focused(window) {
                     this.focus_list(window, cx);
                 }
@@ -978,6 +979,9 @@ impl LibraryView {
             }),
             cx.observe_in(&activity, window, |this, _, window, cx| {
                 this.sync_waiting(Some(window), cx);
+            }),
+            cx.observe(&model_catalog, |this, _, cx| {
+                this.sync_missing_models(cx);
             }),
             cx.subscribe_in(&state, window, |_, _, event: &crate::state::AppEvent, window, cx| {
                 if matches!(event, crate::state::AppEvent::FocusImports(target) if *target == window.window_handle().window_id()) {
@@ -1012,7 +1016,7 @@ impl LibraryView {
                 if window.is_window_active() {
                     if this.is_visible(cx) {
                         this.models_check_pending = false;
-                        this.check_transcription_models(cx);
+                        this.check_transcription_models(true, cx);
                     } else {
                         this.models_check_pending = true;
                     }
@@ -1083,7 +1087,6 @@ impl LibraryView {
             import_details: true,
             import_focus: cx.focus_handle(),
             missing_models: None,
-            model_check_generation: 0,
             models_check_pending: false,
             waiting_dirty: false,
             sync_dirty: false,
@@ -1107,7 +1110,7 @@ impl LibraryView {
             view.search_now(cx);
         }
         view.sync_with_window(Some(window), None, cx);
-        view.check_transcription_models(cx);
+        view.check_transcription_models(false, cx);
         view
     }
 
@@ -1149,37 +1152,40 @@ impl LibraryView {
         }
         if self.models_check_pending {
             self.models_check_pending = false;
-            self.check_transcription_models(cx);
+            self.check_transcription_models(true, cx);
         }
     }
 
-    fn check_transcription_models(&mut self, cx: &mut Context<Self>) {
-        use super::settings::parse_models_list;
-        self.model_check_generation += 1;
-        let generation = self.model_check_generation;
-        let task = self.state.read(cx).run_cli(
-            crate::views::settings::args(["models", "list"]),
-            ChildKind::Command,
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.model_check_generation == generation {
-                    let next = result.ok().and_then(|v| {
-                        let models = parse_models_list(&v);
-                        let missing = models.missing_profile_models();
-                        (!missing.is_empty())
-                            .then(|| (missing.len(), missing.iter().map(|row| row.bytes).sum()))
-                    });
-                    if next != this.missing_models {
-                        this.missing_models = next;
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
+    fn sync_missing_models(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let profile = &state.config().profile;
+        let catalog = state.model_catalog().read(cx);
+        if !catalog.loaded() {
+            return;
+        }
+        let next = if catalog.error().is_some() || !catalog.list_matches_profile(profile) {
+            None
+        } else {
+            let missing = catalog.list().missing_profile_models();
+            (!missing.is_empty())
+                .then(|| (missing.len(), missing.iter().map(|row| row.bytes).sum()))
+        };
+        if next != self.missing_models {
+            self.missing_models = next;
+            cx.notify();
+        }
+    }
+
+    fn check_transcription_models(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        self.sync_missing_models(cx);
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |catalog, cx| {
+            if refresh {
+                catalog.schedule_refresh(cx);
+            } else {
+                catalog.ensure_loaded(cx);
+            }
+        });
     }
 
     /// The filters as currently entered.
@@ -5633,5 +5639,57 @@ mod tests {
             "library-waiting-list",
             &["Recording controls"],
         );
+    }
+
+    #[gpui::test]
+    fn missing_models_banner_clears_when_profile_changes_before_catalog_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic call"]);
+        let (view, visual) = crate::ui::kit::root_window(cx, 900., 560., |window, cx| {
+            cx.new(|cx| LibraryView::new(state.clone(), window, cx))
+        });
+        visual.run_until_parked();
+        let (asr, fp) = state.read_with(visual, |s, _| {
+            (
+                s.config().profile.asr.clone(),
+                s.config().profile.speech_profile_fingerprint(),
+            )
+        });
+        let list = crate::model_catalog::parse_models_list(&serde_json::json!({
+            "profile_models": [asr],
+            "speech_profile_fingerprint": fp,
+            "models": [{
+                "id": asr,
+                "roles": ["asr"],
+                "runtime": "sherpa-onnx",
+                "license": "Apache-2.0",
+                "bytes": 123_456,
+                "state": "missing",
+                "active_for": ["asr"],
+            }]
+        }));
+        state.update(visual, |state, cx| {
+            state.model_catalog().update(cx, |catalog, cx| {
+                catalog.set_list_for_tests(list, cx);
+            });
+        });
+        view.read_with(visual, |v, _| {
+            assert_eq!(v.missing_models, Some((1, 123_456)));
+        });
+
+        // Switching the active profile before the refreshed catalog returns
+        // must clear the stale missing-models banner immediately.
+        state.update(visual, |state, cx| {
+            let mut next = state.config().clone();
+            next.profile.asr = "whisper-base".into();
+            state.set_config(next, cx);
+        });
+        view.read_with(visual, |v, _| {
+            assert_eq!(
+                v.missing_models, None,
+                "stale profile banner must clear until catalog matches active profile"
+            );
+        });
     }
 }

@@ -43,6 +43,20 @@ pub trait Asr {
         self.transcribe(samples_16k)
     }
 
+    /// Transcribes a batch of `(samples_16k, language)` segments in input
+    /// order. Runtimes that support native multi-stream batching (such as
+    /// sherpa-onnx transducers) override this to amortise encoder work across
+    /// segments; the default delegates to [`Self::transcribe_with`]/[`Self::transcribe`].
+    fn transcribe_batch(&self, items: &[(&[f32], Option<&str>)]) -> Result<Vec<AsrOutput>> {
+        items
+            .iter()
+            .map(|&(samples, lang)| match lang {
+                Some(l) => self.transcribe_with(samples, Some(l)),
+                None => self.transcribe(samples),
+            })
+            .collect()
+    }
+
     fn accepts_hotwords(&self) -> bool;
 
     /// Biases recognition towards `terms` (attendee names, known people,

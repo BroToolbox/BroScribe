@@ -446,7 +446,9 @@ impl RecordingPanel {
             dock_target: dock::DockTarget::SpeakingNow,
             dock_order: (None, Vec::new()),
             dock_known: Rc::default(),
+            dock_known_generation: 0,
             dock_known_revision: None,
+            dock_view_cache: None,
             dock_focus: cx.focus_handle(),
             live_status_turn: None,
             live_name_undo: None,
@@ -2409,7 +2411,9 @@ impl RecordingPanel {
         self.roster_key = (None, Vec::new());
         self.dock_order.1.clear();
         self.dock_known = Rc::default();
+        self.dock_known_generation = self.dock_known_generation.wrapping_add(1);
         self.dock_known_revision = None;
+        self.dock_view_cache = None;
         self.sync_roster(cx);
         self.sync_dock_people(cx);
         self.live_reviews.clear();

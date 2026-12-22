@@ -5744,10 +5744,37 @@ fn sample_outlier_rejections_match_across_indexed_direct_legacy_and_keep_for_sho
     }
     drop(conn);
 
-    // Even on legacy index rows, indexed checks (and review_count with include_clips=false)
-    // must match direct checks and allow keep_sample_outlier to succeed!
+    // Even on legacy index rows, indexed checks (with and without clips, and
+    // review_count with include_clips=false) must match direct checks and allow
+    // keep_sample_outlier to succeed!
     let legacy_indexed = identity_checks_for_person_indexed(&lib, &ana, &config).unwrap();
     assert_eq!(legacy_indexed.sample_outliers, direct.sample_outliers);
+    let legacy_with_clips = identity_checks_indexed_with_clips(&lib, None, &config, true).unwrap();
+    let legacy_without_clips =
+        identity_checks_indexed_with_clips(&lib, None, &config, false).unwrap();
+    let outlier_summary = |checks: &IdentityChecks| {
+        checks
+            .sample_outliers
+            .iter()
+            .map(|o| {
+                (
+                    o.sample_id.clone(),
+                    o.revision.clone(),
+                    o.closer_person.as_ref().map(|c| c.person_id.clone()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outlier_summary(&legacy_without_clips),
+        outlier_summary(&legacy_with_clips)
+    );
+    assert!(
+        legacy_without_clips
+            .sample_outliers
+            .iter()
+            .all(|o| o.source_clip.is_none() && o.reference_clip.is_none())
+    );
     let legacy_out_s1 = find(&legacy_indexed, "vp-short-s1");
     lib.write(|tx| keep_sample_outlier(tx, &legacy_out_s1.decision(), &config))
         .unwrap();
@@ -8021,4 +8048,102 @@ fn every_speaker_count_surface_agrees() {
     // After rebuilding the index, every surface still reports the exact same counts.
     lib.write(|tx| Index::rebuild(tx)).unwrap();
     assert_counts_agree(&lib, &config, &expected_with_recurring);
+}
+
+#[test]
+fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
+    let m1 = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+    // Equal talk_s (20.0 s) on S2 and S10 forces the speaker_id tie-breaker,
+    // matching SQLite's textual `ORDER BY s.speaker_id` ("S10" before "S2").
+    let s2 = spk(2, Some(basis(1)));
+    let mut s10 = spk(10, Some(basis(2)));
+    s10.talk_s = s2.talk_s;
+    let m2 = meeting(MB, 2, vec![s2, s10]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m1, m2]);
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+
+    // Corrupt MB's meeting.json and rebuild so SQLite omits MB while setting
+    // `pending.rebuild = true`.
+    let mb_json = lib.meeting_dir(&mid(MB)).unwrap().join(paths::MEETING_JSON);
+    let saved_mb = fs::read(&mb_json).unwrap();
+    fs::write(&mb_json, b"{").unwrap();
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert!(
+        Index::pending_review_state(lib.root()).unwrap().rebuild,
+        "skipped unreadable meeting must leave pending.rebuild set"
+    );
+
+    // Restore MB on disk while `pending.rebuild` remains set, and also drop a
+    // stale non-canonical `2026/01/backup` copy that sorts ahead of MB's real
+    // folder with an extra unnamed speaker S9 and a different title.
+    fs::write(&mb_json, &saved_mb).unwrap();
+    let mut backup_mb: Meeting = serde_json::from_slice(&saved_mb).unwrap();
+    backup_mb.title = Some("Stale backup copy".into());
+    backup_mb.speakers.push(spk(9, Some(basis(3))));
+    let backup_dir = lib.root().join("2026/01/backup");
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::write(
+        backup_dir.join(paths::MEETING_JSON),
+        serde_json::to_vec(&backup_mb).unwrap(),
+    )
+    .unwrap();
+    assert!(lib.list_meeting_dirs().unwrap().contains(&backup_dir));
+    assert!(Index::pending_review_state(lib.root()).unwrap().rebuild);
+
+    let fallback_work = review_work(&lib, &config).unwrap();
+    let fallback_keys: Vec<_> = fallback_work
+        .queue
+        .entries
+        .iter()
+        .map(|e| (e.item.meeting_id.clone(), e.item.speaker_id))
+        .collect();
+    let fallback_count = review_count(&lib, &config).unwrap();
+    let fallback_voices = voices_needing_names(&lib, &config).unwrap();
+    let pending_state = Index::pending_review_state(lib.root()).unwrap();
+    let index = Index::open(lib.root()).unwrap();
+    let indexed_fallback =
+        indexed_meeting_voice_reviews(&lib, &index, &config, &pending_state).unwrap();
+    assert!(
+        indexed_fallback.contains_key(&mid(MB)),
+        "indexed_meeting_voice_reviews must fall back to disk while pending.rebuild is set"
+    );
+    assert_eq!(
+        indexed_fallback[&mid(MB)].needs_names,
+        vec![sid(10), sid(2)],
+        "fallback per-meeting speakers must exclude backup S9 and sort S10 before S2"
+    );
+    drop(index);
+    assert_eq!(
+        fallback_keys,
+        vec![(mid(MB), sid(10)), (mid(MB), sid(2)), (mid(MA), sid(1))],
+        "restored meeting must appear without backup S9 and sort S10 before S2 on tied talk_s"
+    );
+    assert!(
+        fallback_work
+            .queue
+            .entries
+            .iter()
+            .all(|e| e.item.meeting_title.as_deref() != Some("Stale backup copy"))
+    );
+
+    // Remove the stray non-canonical backup copy before rebuilding, then verify
+    // the clean rebuild yields the exact same queue membership, order (including
+    // SQLite's textual tie-breaker `S10` before `S2`) and counts.
+    fs::remove_dir_all(&backup_dir).unwrap();
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert!(!Index::pending_review_state(lib.root()).unwrap().rebuild);
+    let rebuilt_work = review_work(&lib, &config).unwrap();
+    let rebuilt_keys: Vec<_> = rebuilt_work
+        .queue
+        .entries
+        .iter()
+        .map(|e| (e.item.meeting_id.clone(), e.item.speaker_id))
+        .collect();
+    assert_eq!(fallback_keys, rebuilt_keys);
+    assert_eq!(fallback_count, review_count(&lib, &config).unwrap());
+    assert_eq!(
+        fallback_voices,
+        voices_needing_names(&lib, &config).unwrap()
+    );
 }

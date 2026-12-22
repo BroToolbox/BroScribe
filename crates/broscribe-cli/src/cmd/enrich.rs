@@ -114,35 +114,127 @@ fn has_input(meeting: &Meeting) -> bool {
         || !meeting.bookmarks.is_empty()
 }
 
+fn eligible_for_enrichment(meeting: &Meeting, missing_only: bool) -> bool {
+    meeting.import_kind == ImportKind::Meeting
+        && if missing_only {
+            meeting.enrichment.is_none()
+        } else {
+            meeting.enrichment.is_none() || ops::enrichment_is_stale(meeting)
+        }
+        && has_input(meeting)
+}
+
 /// Meetings with transcript or user context and no current enrichment.
 fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<TranscriptRevision>> {
     let mut revisions = Vec::new();
+    let mut capture_verified =
+        |dir: &std::path::Path, expected_id: &broscribe_core::MeetingId| -> Result<()> {
+            let meeting = lib.load_meeting_at(dir)?;
+            if meeting.id == *expected_id && eligible_for_enrichment(&meeting, missing_only) {
+                revisions.push(TranscriptRevision::capture(&meeting)?);
+            }
+            Ok(())
+        };
     if missing_only {
         // Scan the authoritative files for both preview and execution. A
         // preview must not use Index::open_readonly, which can migrate.
         for dir in lib.list_meeting_dirs()? {
-            let meeting = lib.load_meeting_at(&dir)?;
-            if meeting.import_kind == ImportKind::Meeting
-                && meeting.enrichment.is_none()
-                && has_input(&meeting)
-            {
-                revisions.push(TranscriptRevision::capture(&meeting)?);
+            let probe = lib.load_meeting_without_words_at(&dir)?;
+            if eligible_for_enrichment(&probe, true) {
+                capture_verified(&dir, &probe.id)?;
             }
         }
         revisions.sort_by(|a, b| a.meeting().cmp(b.meeting()));
         revisions.dedup_by(|a, b| a.meeting() == b.meeting());
     } else {
-        for id in Index::open_readonly(lib.root())?.meeting_ids()? {
-            let meeting = lib.load_meeting(&id)?;
-            if meeting.import_kind == ImportKind::Meeting
-                && (meeting.enrichment.is_none() || ops::enrichment_is_stale(&meeting))
-                && has_input(&meeting)
-            {
-                revisions.push(TranscriptRevision::capture(&meeting)?);
+        let index = Index::open_readonly(lib.root())?;
+        let pending = Index::pending_review_state(lib.root())?;
+        if !pending.rebuild {
+            let mut seen = std::collections::HashSet::new();
+            let mut lookup = None;
+            let mut find_dir = |id: &MeetingId| -> Result<Option<std::path::PathBuf>> {
+                if lookup.is_none() {
+                    lookup = Some(lib.meeting_lookup_tolerant()?);
+                }
+                match lookup.as_ref().expect("initialized").dir(id) {
+                    Ok(dir) => Ok(Some(dir.to_path_buf())),
+                    Err(Error::NotFound(_)) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            };
+            for (id, rel_dir) in index.unenriched_meeting_dirs()? {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let dir = lib.root().join(&rel_dir);
+                let probe = match lib.load_meeting_without_words_at(&dir) {
+                    Ok(m) if m.id == id => Some((dir, m)),
+                    _ => match find_dir(&id)? {
+                        Some(d) => Some((d.clone(), lib.load_meeting_without_words_at(&d)?)),
+                        None => None,
+                    },
+                };
+                if let Some((dir, probe)) = probe
+                    && eligible_for_enrichment(&probe, false)
+                {
+                    capture_verified(&dir, &id)?;
+                }
+            }
+            for id in pending.meetings {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Some(dir) = find_dir(&id)? else {
+                    continue;
+                };
+                let probe = lib.load_meeting_without_words_at(&dir)?;
+                if eligible_for_enrichment(&probe, false) {
+                    capture_verified(&dir, &id)?;
+                }
+            }
+        } else {
+            let lookup = lib.meeting_lookup_tolerant()?;
+            for id in index.meeting_ids()? {
+                let dir = lookup.dir(&id)?.to_path_buf();
+                let probe = lib.load_meeting_without_words_at(&dir)?;
+                if eligible_for_enrichment(&probe, false) {
+                    capture_verified(&dir, &id)?;
+                }
             }
         }
     }
     Ok(revisions)
+}
+
+fn manifest_entry_matches(
+    entry: &broscribe_pipeline::manifest::ManifestMeeting,
+    hash: Option<&broscribe_pipeline::batch::EntryHash>,
+    path: &std::path::Path,
+    meeting: &Meeting,
+    canonical_original: Option<&std::path::Path>,
+) -> bool {
+    let Some(recording) = &meeting.recording else {
+        return false;
+    };
+    if entry
+        .source_id
+        .as_ref()
+        .zip(meeting.source_id.as_ref())
+        .is_some_and(|(a, b)| a != b)
+    {
+        return false;
+    }
+    if let Some(hash) = hash {
+        hash.matches(recording)
+    } else {
+        // The import may have consumed its source; use its durable
+        // source ID or original path in that case.
+        entry
+            .source_id
+            .as_ref()
+            .is_some_and(|id| meeting.source_id.as_ref() == Some(id))
+            || canonical_original.is_some_and(|p| p == path)
+    }
 }
 
 /// Selects completed entries of this manifest only, including resumed
@@ -152,18 +244,62 @@ pub(super) fn unenriched_manifest_meetings(
     lib: &Library,
     manifest: &broscribe_pipeline::manifest::Manifest,
 ) -> Result<Vec<TranscriptRevision>> {
-    let mut meetings = Vec::new();
+    struct Candidate {
+        dir: std::path::PathBuf,
+        id: MeetingId,
+        source_id: Option<String>,
+        recording: broscribe_core::schema::Recording,
+        canonical_original: Option<std::path::PathBuf>,
+    }
+
+    let mut candidates = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_at(&dir)?;
-        if m.import_kind == ImportKind::Meeting
-            && m.processing.status == broscribe_core::schema::ProcessingStatus::Done
-            && (m.enrichment.is_none() || ops::enrichment_is_stale(&m))
-            && has_input(&m)
+        let m = lib.load_meeting_without_words_at(&dir)?;
+        if m.processing.status == broscribe_core::schema::ProcessingStatus::Done
+            && eligible_for_enrichment(&m, false)
+            && let Some(recording) = m.recording
         {
-            meetings.push(m);
+            let canonical_original = recording
+                .original_path
+                .as_ref()
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+            candidates.push(Candidate {
+                dir,
+                id: m.id,
+                source_id: m.source_id,
+                recording,
+                canonical_original,
+            });
         }
     }
+    // Index lightweight candidates by digest, source_id and original path so
+    // matching stays O(E + M) instead of O(E × M) while preserving exact
+    // directory scan order and full-record verification on hits.
+    let mut by_sha: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut by_source_id: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut by_original: std::collections::HashMap<&std::path::Path, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        by_sha
+            .entry(c.recording.sha256.as_str())
+            .or_default()
+            .push(idx);
+        if let Some(src_sha) = c.recording.source_sha256.as_deref()
+            && src_sha != c.recording.sha256.as_str()
+        {
+            by_sha.entry(src_sha).or_default().push(idx);
+        }
+        if let Some(sid) = c.source_id.as_deref() {
+            by_source_id.entry(sid).or_default().push(idx);
+        }
+        if let Some(orig) = c.canonical_original.as_deref() {
+            by_original.entry(orig).or_default().push(idx);
+        }
+    }
+
     let mut revisions: Vec<TranscriptRevision> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<MeetingId> = std::collections::HashSet::new();
     for entry in &manifest.meetings {
         let path = entry
             .audio_path
@@ -177,34 +313,57 @@ pub(super) fn unenriched_manifest_meetings(
         let hash = sources_exist
             .then(|| broscribe_pipeline::batch::entry_hash(entry))
             .transpose()?;
-        for m in &meetings {
-            let Some(recording) = &m.recording else {
-                continue;
-            };
+        let mut matched_indices: Vec<usize> = Vec::new();
+        if let Some(hash) = &hash {
+            for h in hash.hashes() {
+                if let Some(list) = by_sha.get(h) {
+                    matched_indices.extend_from_slice(list);
+                }
+            }
+        } else {
+            if let Some(sid) = entry.source_id.as_deref()
+                && let Some(list) = by_source_id.get(sid)
+            {
+                matched_indices.extend_from_slice(list);
+            }
+            if let Some(list) = by_original.get(path.as_path()) {
+                matched_indices.extend_from_slice(list);
+            }
+        }
+        matched_indices.sort_unstable();
+        matched_indices.dedup();
+        for idx in matched_indices {
+            let c = &candidates[idx];
             if entry
                 .source_id
                 .as_ref()
-                .zip(m.source_id.as_ref())
+                .zip(c.source_id.as_ref())
                 .is_some_and(|(a, b)| a != b)
             {
                 continue;
             }
-            let matches = if let Some(hash) = &hash {
-                hash.matches(recording)
-            } else {
-                // The import may have consumed its source; use its durable
-                // source ID or original path in that case.
-                entry
-                    .source_id
-                    .as_ref()
-                    .is_some_and(|id| m.source_id.as_ref() == Some(id))
-                    || recording
-                        .original_path
-                        .as_ref()
-                        .is_some_and(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == path)
-            };
-            if matches && !revisions.iter().any(|rev| rev.meeting() == &m.id) {
-                revisions.push(TranscriptRevision::capture(m)?);
+            if seen_ids.contains(&c.id) {
+                continue;
+            }
+            let full = lib.load_meeting_at(&c.dir)?;
+            let full_original = full
+                .recording
+                .as_ref()
+                .and_then(|r| r.original_path.as_ref())
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+            if full.id == c.id
+                && full.processing.status == broscribe_core::schema::ProcessingStatus::Done
+                && eligible_for_enrichment(&full, false)
+                && manifest_entry_matches(
+                    entry,
+                    hash.as_ref(),
+                    &path,
+                    &full,
+                    full_original.as_deref(),
+                )
+            {
+                seen_ids.insert(c.id.clone());
+                revisions.push(TranscriptRevision::capture(&full)?);
             }
         }
     }

@@ -243,12 +243,24 @@ pub struct UserSpeakerEvidence {
 
 impl UserSpeakerEvidence {
     pub fn of(meeting: &Meeting) -> Self {
+        if meeting.utterance_people.is_empty() {
+            return Self {
+                raw: BTreeMap::new(),
+                shown: BTreeMap::new(),
+            };
+        }
+        let attribution = effective_attribution(meeting);
+        Self::of_with_attribution(meeting, &attribution)
+    }
+
+    pub fn of_with_attribution(
+        meeting: &Meeting,
+        attribution: &[super::SegmentAttribution],
+    ) -> Self {
         let mut raw = BTreeMap::<_, Vec<_>>::new();
         let mut shown = BTreeMap::<_, Vec<_>>::new();
         if !meeting.utterance_people.is_empty() {
-            for (segment, attribution) in
-                meeting.segments.iter().zip(effective_attribution(meeting))
-            {
+            for (segment, attribution) in meeting.segments.iter().zip(attribution) {
                 let (Some(speaker), Some(person)) = (segment.speaker, attribution.line_person())
                 else {
                     continue;

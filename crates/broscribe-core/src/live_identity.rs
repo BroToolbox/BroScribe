@@ -936,8 +936,17 @@ pub fn live_reviews_and_namings(
 ) -> Result<(Vec<LiveReviewMeeting>, Vec<RecordedSpeakerNaming>)> {
     let mut snapshot = LiveReviewSnapshot::default();
     for dir in lib.list_meeting_dirs()? {
-        if let Ok(meeting) = lib.load_meeting_at(&dir) {
-            snapshot.add(&meeting);
+        let Ok(probe) = lib.load_meeting_without_segments_at(&dir) else {
+            continue;
+        };
+        // `live_review_items` needs segment fingerprints only when open live
+        // decisions exist; skip word/segment allocations for all other meetings.
+        if has_live_review(&probe) {
+            if let Ok(meeting) = lib.load_meeting_without_words_at(&dir) {
+                snapshot.add(&meeting);
+            }
+        } else {
+            snapshot.add(&probe);
         }
     }
     Ok(snapshot.finish())

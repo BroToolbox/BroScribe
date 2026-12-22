@@ -153,15 +153,23 @@ impl ReprocessJobInput {
 
 /// Executes the claimed reprocessing job of `lease` (the queue worker)
 /// outside the library lock, publishing inside the lease's checked commit.
-/// Models are loaded for this run only; missing or deleted audio is skipped
-/// before loading.
+/// Reuses `cache` when the requested profile matches an already-loaded model
+/// set; missing or deleted audio is skipped before loading.
 pub(crate) fn run_reprocess_job_leased(
     env: &Env<'_>,
     input: &serde_json::Value,
     models: &dyn ModelProvider,
+    cache: Option<&mut crate::worker::WorkerModels>,
     lease: &LeaseHandle,
 ) -> Result<ReprocessOutcome> {
-    run_input(env, &ReprocessJobInput::parse(input)?, models, lease, None)
+    run_input(
+        env,
+        &ReprocessJobInput::parse(input)?,
+        models,
+        cache,
+        lease,
+        None,
+    )
 }
 
 /// What [`run_reprocess_interactive`] did.
@@ -211,7 +219,7 @@ pub fn run_reprocess_interactive(
             // The input as claimed: the reservation's, unless another request
             // replaced it before the claim.
             let claimed = ReprocessJobInput::parse(&lease.claimed_job().input)?;
-            run_input(env, &claimed, models, lease, Some(cancelled))
+            run_input(env, &claimed, models, None, lease, Some(cancelled))
         })?;
     Ok(match ran {
         Some(out) => InteractiveReprocess::Ran(Box::new(out)),
@@ -307,6 +315,7 @@ fn run_input(
     env: &Env<'_>,
     input: &ReprocessJobInput,
     models: &dyn ModelProvider,
+    cache: Option<&mut crate::worker::WorkerModels>,
     lease: &LeaseHandle,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ReprocessOutcome> {
@@ -351,13 +360,19 @@ fn run_input(
             cancelled,
         )
     };
-    match (meeting.import_kind, input.asr_only) {
-        (ImportKind::Meeting, false) => {
+    match (meeting.import_kind, input.asr_only, cache) {
+        (ImportKind::Meeting, false, Some(cache)) => run(ImportModels::Meeting(
+            cache.meeting_for(models, &config.profile)?,
+        )),
+        (ImportKind::Meeting, false, None) => {
             run(ImportModels::Meeting(&mut models.load(&config.profile)?))
         }
-        (ImportKind::Meeting, true) | (ImportKind::OtherAudio, _) => run(ImportModels::Speech(
-            &mut models.load_speech(&config.profile)?,
-        )),
+        (ImportKind::Meeting, true, Some(cache)) | (ImportKind::OtherAudio, _, Some(cache)) => run(
+            ImportModels::Speech(cache.speech_for(models, &config.profile)?),
+        ),
+        (ImportKind::Meeting, true, None) | (ImportKind::OtherAudio, _, None) => run(
+            ImportModels::Speech(&mut models.load_speech(&config.profile)?),
+        ),
     }
 }
 
@@ -3751,6 +3766,7 @@ mod tests {
             &fx.env(),
             &lease.claimed_job().input,
             &broscribe_models::fakes::FakeModelProvider::default(),
+            None,
             &lease,
         )
         .unwrap();

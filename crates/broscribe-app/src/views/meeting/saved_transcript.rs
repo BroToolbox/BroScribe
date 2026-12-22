@@ -225,7 +225,7 @@ fn line_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> S
     line.speaker_display_name(NameStyle::Plain)
 }
 
-fn line_speaker_key(line: &TranscriptLine) -> String {
+pub(super) fn line_speaker_key(line: &TranscriptLine) -> String {
     if let Some(person) = &line.person_id {
         person.to_string()
     } else if let Some(speaker) = line.speaker {
@@ -273,6 +273,16 @@ impl MeetingView {
         scroll
     }
 
+    /// Gives unmeasured transcript rows a rough height estimate scaled to the
+    /// active reading text size so scrolling upward from deep in a long
+    /// transcript stays proportional without measuring all rows up front.
+    pub(super) fn hint_transcript_row_heights(&self) {
+        let _ = self
+            .transcript_list
+            .clone()
+            .with_uniform_item_height((self.transcript_rem * 4.5).max(px(48.)));
+    }
+
     pub(super) fn set_stacked(&mut self, stacked: bool) {
         if stacked == self.stacked {
             return;
@@ -281,6 +291,7 @@ impl MeetingView {
         if stacked {
             self.transcript_list
                 .splice_focusable(0..0, [Some(self.page_start_focus.clone())]);
+            self.hint_transcript_row_heights();
         } else {
             self.transcript_list.splice(0..1, 0);
         }
@@ -292,7 +303,7 @@ impl MeetingView {
     }
 
     pub(super) fn new_transcript_list(cx: &Context<Self>) -> ListState {
-        let list = kit::list_state(ListAlignment::Top, px(400.)).measure_all();
+        let list = kit::list_state(ListAlignment::Top, px(600.));
         let view = cx.weak_entity();
         list.set_scroll_handler(move |_, window, cx| {
             let view = view.clone();
@@ -338,6 +349,8 @@ impl MeetingView {
         if lines.is_some_and(|lines| old == lines) && self.timeline == markers {
             return;
         }
+        self.snapshot_playback_away();
+        let old = self.data.as_ref().map_or(&[][..], |data| &data.lines);
         let lines = lines.unwrap_or(old);
         if !self.transcript_speaker.is_empty()
             && !lines
@@ -422,6 +435,7 @@ impl MeetingView {
                 .iter()
                 .zip(&self.transcript_entries)
                 .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == key(new_entry, lines));
+        let mut invalidated = false;
         if same_shape {
             // Only remeasure rows whose content or marker actually changed
             // instead of splicing and re-measuring the entire transcript.
@@ -438,6 +452,7 @@ impl MeetingView {
                 if changed {
                     let item_ix = start + row_ix;
                     self.transcript_list.remeasure_items(item_ix..item_ix + 1);
+                    invalidated = true;
                 }
             }
         } else {
@@ -445,6 +460,17 @@ impl MeetingView {
                 start..start + old_len,
                 self.transcript_rows.iter().cloned().map(Some),
             );
+            self.hint_transcript_row_heights();
+            invalidated = true;
+        }
+        if invalidated {
+            self.transcript_invalidated = true;
+            if self.playback_away_row.is_some() {
+                self.playback_away_row = self
+                    .playback
+                    .current_line
+                    .and_then(|ix| self.transcript_row(ix));
+            }
         }
         self.transcript_cursor = cursor.and_then(index_of);
         if let Some(ix) = top.and_then(index_of) {
@@ -473,11 +499,35 @@ impl MeetingView {
         let Some(row) = self.transcript_row(ix) else {
             return;
         };
+        self.snapshot_playback_away();
+        self.transcript_invalidated = true;
         let item = self.transcript_item(row);
-        if let Some(handle) = self.transcript_rows.get(row).cloned() {
-            self.transcript_list
-                .splice_focusable(item..item + 1, [Some(handle)]);
-        }
+        self.transcript_list.remeasure_items(item..item + 1);
+    }
+
+    pub(super) fn snapshot_playback_away(&mut self) {
+        let row = self
+            .playback
+            .playing
+            .then_some(self.playback.current_line)
+            .flatten()
+            .and_then(|ix| self.transcript_row(ix));
+        let away = match row {
+            Some(row) => {
+                let item = self.transcript_item(row);
+                if self.transcript_invalidated
+                    && self.playback_away_row == Some(row)
+                    && self.transcript_list.item_is_above_viewport(item).is_none()
+                {
+                    self.playback_away
+                } else {
+                    self.transcript_row_outside(row)
+                }
+            }
+            None => false,
+        };
+        self.playback_away = away;
+        self.playback_away_row = row;
     }
 
     pub(super) fn stop_transcript_edit_previews(&mut self, cx: &mut Context<Self>) {
@@ -532,11 +582,12 @@ impl MeetingView {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
-        self.select_transcript_row(ix, window, cx);
-        self.following_transcript = false;
         let Some(row) = self.transcript_row(ix) else {
             return;
         };
+        let already_visible = self.transcript_row_fully_visible(row);
+        self.transcript_cursor = Some(row);
+        self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
         let initial = line.text.clone();
@@ -578,8 +629,7 @@ impl MeetingView {
             opener,
             _subscription: subscription,
         });
-        self.remeasure_transcript_line(&segs);
-        self.reveal_transcript_line(ix);
+        self.finish_opening_inline_editor(ix, &segs, already_visible);
         cx.notify();
     }
 
@@ -942,12 +992,15 @@ impl MeetingView {
             return;
         };
         self.set_tab(MeetingTab::Transcript, cx);
+        let already_visible = self
+            .transcript_row(ix)
+            .is_some_and(|row| self.transcript_row_fully_visible(row));
         self.pending_merge = Some((ids.clone(), spec));
-        self.remeasure_transcript_line(&ids);
         if let Some(row) = self.transcript_row(ix) {
-            self.select_entry(row, window, cx);
+            self.transcript_cursor = Some(row);
             self.merge_focus.focus(window, cx);
         }
+        self.finish_opening_inline_editor(ix, &ids, already_visible);
         cx.notify();
     }
 
@@ -1060,11 +1113,12 @@ impl MeetingView {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
-        self.select_transcript_row(ix, window, cx);
-        self.following_transcript = false;
         let Some(row) = self.transcript_row(ix) else {
             return;
         };
+        let already_visible = self.transcript_row_fully_visible(row);
+        self.transcript_cursor = Some(row);
+        self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
         form_focus.focus(window, cx);
@@ -1085,8 +1139,7 @@ impl MeetingView {
             form_focus,
             opener,
         });
-        self.remeasure_transcript_line(&segs);
-        self.reveal_transcript_line(ix);
+        self.finish_opening_inline_editor(ix, &segs, already_visible);
         cx.notify();
     }
 
@@ -1355,101 +1408,103 @@ impl MeetingView {
         } else {
             i18n::t(Key::MeetingLineOriginalNote, cx)
         };
-        div()
-            .id(("line-text-editor", ix))
-            .debug_selector(move || format!("line-text-editor-{ix}"))
-            .track_focus(&edit.form_focus)
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_2)
-            .p(kit::SPACE_2)
-            .mt(kit::SPACE_1)
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                Textarea::new(&edit.textarea)
-                    .h(rems(4.5))
-                    .aria_label(i18n::t(Key::MeetingLineEditText, cx))
-                    .disabled(saving),
-            )
-            .child(
-                text_line(("line-text-edit-note", ix), Role::Note, note)
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        button(
-                            ("line-text-save", ix),
-                            i18n::t(Key::ActionsSave, cx),
-                            can_save,
-                            cx,
-                            |this, window, cx| this.submit_transcript_text_edit(window, cx),
-                        )
-                        .map(|button| kit::primary(button, !can_save, cx))
-                        .small(),
-                    )
-                    .child(
-                        button(
-                            ("line-text-cancel", ix),
-                            i18n::t(Key::CommonCancel, cx),
-                            true,
-                            cx,
-                            |this, window, cx| this.cancel_transcript_text_edit(window, cx),
-                        )
-                        .ghost()
-                        .small(),
-                    )
-                    .when(can_play && edit.line_end > edit.line_start, |bar| {
-                        bar.child(
+        kit::focus_context(
+            div()
+                .id(("line-text-editor", ix))
+                .debug_selector(move || format!("line-text-editor-{ix}"))
+                .track_focus(&edit.form_focus)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .p(kit::SPACE_2)
+                .mt(kit::SPACE_1)
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    Textarea::new(&edit.textarea)
+                        .h(rems(4.5))
+                        .aria_label(i18n::t(Key::MeetingLineEditText, cx))
+                        .disabled(saving),
+                )
+                .child(
+                    text_line(("line-text-edit-note", ix), Role::Note, note)
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(
                             button(
-                                ("line-text-play", ix),
-                                if playing {
-                                    i18n::t(Key::ReviewStop, cx)
-                                } else {
-                                    i18n::t(Key::MeetingLinePlay, cx)
-                                },
+                                ("line-text-save", ix),
+                                i18n::t(Key::ActionsSave, cx),
+                                can_save,
+                                cx,
+                                |this, window, cx| this.submit_transcript_text_edit(window, cx),
+                            )
+                            .map(|button| kit::primary(button, !can_save, cx))
+                            .small(),
+                        )
+                        .child(
+                            button(
+                                ("line-text-cancel", ix),
+                                i18n::t(Key::CommonCancel, cx),
                                 true,
                                 cx,
-                                |this, _, cx| this.toggle_edit_preview(cx),
+                                |this, window, cx| this.cancel_transcript_text_edit(window, cx),
                             )
-                            .icon(if playing {
-                                crate::ui::icons::STOP
-                            } else {
-                                crate::ui::icons::PLAY
-                            })
                             .ghost()
                             .small(),
                         )
-                    })
-                    .when(edit.was_edited, |bar| {
-                        bar.child(
-                            button(
-                                ("line-text-restore", ix),
-                                i18n::t(Key::MeetingLineRestore, cx),
-                                self.busy.is_none(),
-                                cx,
-                                move |this, window, cx| {
-                                    this.restore_transcript_line_text(ix, window, cx)
-                                },
+                        .when(can_play && edit.line_end > edit.line_start, |bar| {
+                            bar.child(
+                                button(
+                                    ("line-text-play", ix),
+                                    if playing {
+                                        i18n::t(Key::ReviewStop, cx)
+                                    } else {
+                                        i18n::t(Key::MeetingLinePlay, cx)
+                                    },
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.toggle_edit_preview(cx),
+                                )
+                                .icon(if playing {
+                                    crate::ui::icons::STOP
+                                } else {
+                                    crate::ui::icons::PLAY
+                                })
+                                .ghost()
+                                .small(),
                             )
-                            .icon(IconName::Undo)
-                            .outline()
-                            .small(),
-                        )
-                    }),
-            )
-            .children(self.line_refusal(ix, line, cx))
-            .into_any_element()
+                        })
+                        .when(edit.was_edited, |bar| {
+                            bar.child(
+                                button(
+                                    ("line-text-restore", ix),
+                                    i18n::t(Key::MeetingLineRestore, cx),
+                                    self.busy.is_none(),
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.restore_transcript_line_text(ix, window, cx)
+                                    },
+                                )
+                                .icon(IconName::Undo)
+                                .outline()
+                                .small(),
+                            )
+                        }),
+                )
+                .children(self.line_refusal(ix, line, cx)),
+        )
+        .into_any_element()
     }
 
     fn render_transcript_split_editor(
@@ -1576,61 +1631,139 @@ impl MeetingView {
             }
         }
 
-        div()
-            .id(("line-split-editor", ix))
-            .debug_selector(move || format!("line-split-editor-{ix}"))
-            .track_focus(&edit.form_focus)
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_2)
-            .p(kit::SPACE_2)
-            .mt(kit::SPACE_1)
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let Some(current) = this.transcript_split_edit.as_ref().map(|e| e.split_index)
-                else {
-                    return;
-                };
-                match event.keystroke.key.as_str() {
-                    "left" => {
-                        this.set_split_index(current.saturating_sub(1), cx);
-                        cx.stop_propagation();
+        kit::focus_context(
+            div()
+                .id(("line-split-editor", ix))
+                .debug_selector(move || format!("line-split-editor-{ix}"))
+                .track_focus(&edit.form_focus)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .p(kit::SPACE_2)
+                .mt(kit::SPACE_1)
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
                     }
-                    "right" => {
-                        this.set_split_index(current + 1, cx);
-                        cx.stop_propagation();
+                    let Some(current) = this.transcript_split_edit.as_ref().map(|e| e.split_index)
+                    else {
+                        return;
+                    };
+                    match event.keystroke.key.as_str() {
+                        "left" => {
+                            this.set_split_index(current.saturating_sub(1), cx);
+                            cx.stop_propagation();
+                        }
+                        "right" => {
+                            this.set_split_index(current + 1, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }))
-            .child(crate::ui::heading(
-                ("line-split-heading", ix),
-                i18n::fmt(
-                    Key::MeetingLineSplitAt,
-                    &[("time", &format_clock(split_at))],
-                    cx,
-                ),
-            ))
-            .child(
-                text_line(
-                    ("line-split-caption", ix),
-                    Role::Note,
-                    i18n::t(Key::MeetingLineSplitHelp, cx),
+                }))
+                .child(crate::ui::heading(
+                    ("line-split-heading", ix),
+                    i18n::fmt(
+                        Key::MeetingLineSplitAt,
+                        &[("time", &format_clock(split_at))],
+                        cx,
+                    ),
+                ))
+                .child(
+                    text_line(
+                        ("line-split-caption", ix),
+                        Role::Note,
+                        i18n::t(Key::MeetingLineSplitHelp, cx),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
                 )
-                .text_role(TextRole::Caption)
-                .text_color(cx.theme().muted_foreground),
-            )
-            .child(words_row)
-            .when(can_play, |panel| {
-                panel.child(
+                .child(words_row)
+                .when(can_play, |panel| {
+                    panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .child(
+                                button(
+                                    ("split-play-first", ix),
+                                    if playing_first {
+                                        i18n::t(Key::MeetingLineStopFirst, cx)
+                                    } else {
+                                        i18n::t(Key::MeetingLinePlayFirst, cx)
+                                    },
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.toggle_split_preview(true, cx),
+                                )
+                                .icon(if playing_first {
+                                    crate::ui::icons::STOP
+                                } else {
+                                    crate::ui::icons::PLAY
+                                })
+                                .ghost()
+                                .small(),
+                            )
+                            .child(
+                                button(
+                                    ("split-play-second", ix),
+                                    if playing_second {
+                                        i18n::t(Key::MeetingLineStopSecond, cx)
+                                    } else {
+                                        i18n::t(Key::MeetingLinePlaySecond, cx)
+                                    },
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.toggle_split_preview(false, cx),
+                                )
+                                .icon(if playing_second {
+                                    crate::ui::icons::STOP
+                                } else {
+                                    crate::ui::icons::PLAY
+                                })
+                                .ghost()
+                                .small(),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(
+                            text_line(
+                                ("split-target-label", ix),
+                                Role::Label,
+                                i18n::t(Key::MeetingVoiceSecond, cx),
+                            )
+                            .text_role(TextRole::Caption)
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div().w(rems(13.)).min_w_0().child(
+                                Picker::new(
+                                    ("split-target-picker", ix),
+                                    i18n::t(Key::MeetingVoiceSecond, cx),
+                                    speaker_options,
+                                    &selected_target,
+                                    cx,
+                                    Self::set_split_target_speaker,
+                                )
+                                .compact(),
+                            ),
+                        ),
+                )
+                .child(
                     div()
                         .flex()
                         .flex_wrap()
@@ -1638,116 +1771,153 @@ impl MeetingView {
                         .gap(kit::SPACE_2)
                         .child(
                             button(
-                                ("split-play-first", ix),
-                                if playing_first {
-                                    i18n::t(Key::MeetingLineStopFirst, cx)
-                                } else {
-                                    i18n::t(Key::MeetingLinePlayFirst, cx)
-                                },
-                                true,
+                                ("split-confirm", ix),
+                                i18n::t(Key::MeetingLineSplitLine, cx),
+                                self.busy.is_none(),
                                 cx,
-                                |this, _, cx| this.toggle_split_preview(true, cx),
+                                |this, window, cx| this.submit_transcript_split_edit(window, cx),
                             )
-                            .icon(if playing_first {
-                                crate::ui::icons::STOP
-                            } else {
-                                crate::ui::icons::PLAY
-                            })
-                            .ghost()
+                            .map(|button| kit::primary(button, self.busy.is_some(), cx))
                             .small(),
                         )
                         .child(
                             button(
-                                ("split-play-second", ix),
-                                if playing_second {
-                                    i18n::t(Key::MeetingLineStopSecond, cx)
-                                } else {
-                                    i18n::t(Key::MeetingLinePlaySecond, cx)
-                                },
+                                ("split-cancel", ix),
+                                i18n::t(Key::CommonCancel, cx),
                                 true,
                                 cx,
-                                |this, _, cx| this.toggle_split_preview(false, cx),
+                                |this, window, cx| this.cancel_transcript_split_edit(window, cx),
                             )
-                            .icon(if playing_second {
-                                crate::ui::icons::STOP
-                            } else {
-                                crate::ui::icons::PLAY
-                            })
                             .ghost()
                             .small(),
                         ),
                 )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        text_line(
-                            ("split-target-label", ix),
-                            Role::Label,
-                            i18n::t(Key::MeetingVoiceSecond, cx),
-                        )
-                        .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div().w(rems(13.)).min_w_0().child(
-                            Picker::new(
-                                ("split-target-picker", ix),
-                                i18n::t(Key::MeetingVoiceSecond, cx),
-                                speaker_options,
-                                &selected_target,
-                                cx,
-                                Self::set_split_target_speaker,
-                            )
-                            .compact(),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        button(
-                            ("split-confirm", ix),
-                            i18n::t(Key::MeetingLineSplitLine, cx),
-                            self.busy.is_none(),
-                            cx,
-                            |this, window, cx| this.submit_transcript_split_edit(window, cx),
-                        )
-                        .map(|button| kit::primary(button, self.busy.is_some(), cx))
-                        .small(),
-                    )
-                    .child(
-                        button(
-                            ("split-cancel", ix),
-                            i18n::t(Key::CommonCancel, cx),
-                            true,
-                            cx,
-                            |this, window, cx| this.cancel_transcript_split_edit(window, cx),
-                        )
-                        .ghost()
-                        .small(),
-                    ),
-            )
-            .children(self.line_refusal(ix, line, cx))
-            .into_any_element()
+                .children(self.line_refusal(ix, line, cx)),
+        )
+        .into_any_element()
     }
 
     pub(super) fn transcript_row(&self, line: usize) -> Option<usize> {
         self.transcript_line_rows.get(line).copied().flatten()
     }
 
+    /// Whether `row`'s actual painted bounds (accounting for GPUI's list
+    /// vertical padding `kit::RING_OUTSET`, which `bounds_for_item` omits) lie
+    /// completely within the transcript list viewport.
+    pub(super) fn transcript_row_fully_visible(&self, row: usize) -> bool {
+        let list = &self.transcript_list;
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= gpui::Pixels::ZERO {
+            return false;
+        }
+        let Some(bounds) = list.bounds_for_item(self.transcript_item(row)) else {
+            return false;
+        };
+        // GPUI paints each item shifted down by `padding.top` (`kit::RING_OUTSET`)
+        // while `bounds_for_item` omits vertical padding; the usable vertical
+        // span inside the padded list is `[viewport.top, viewport.bottom - 2*pad]`.
+        let pad = kit::RING_OUTSET;
+        bounds.top() >= viewport.top() && bounds.bottom() + pad * 2. <= viewport.bottom()
+    }
+
+    /// Completes opening an inline editor (text edit, split, or merge preview):
+    /// always remeasures the row for its expanded height; if the row was
+    /// already fully visible, leaves `transcript_placed` unset so the row stays
+    /// in place and `kit::focus_context` / kit focus reveal scrolls just enough
+    /// to keep the whole editor card (including Save/Cancel) inside the
+    /// viewport; if it was clipped or off-screen, reveals after remeasuring so
+    /// the expanded editor anchors cleanly at the top.
+    fn finish_opening_inline_editor(&mut self, ix: usize, segs: &[u32], already_visible: bool) {
+        self.remeasure_transcript_line(segs);
+        if !already_visible {
+            self.reveal_transcript_line(ix);
+        }
+    }
+
+    fn reveal_item(&self, item: usize) {
+        let list = &self.transcript_list;
+        if item >= list.item_count() {
+            return;
+        }
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= gpui::Pixels::ZERO {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        }
+        let top = list.logical_scroll_top();
+        if item < top.item_ix {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        }
+        if item == top.item_ix {
+            if top.offset_in_item > gpui::Pixels::ZERO {
+                self.place_transcript().scroll_to(gpui::ListOffset {
+                    item_ix: item,
+                    offset_in_item: gpui::Pixels::ZERO,
+                });
+            }
+            return;
+        }
+        let Some(bounds) = list.bounds_for_item(item) else {
+            // Unmeasured row below the current scroll top: top-anchor directly
+            // rather than trusting estimated heights across intervening rows.
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        };
+        let pad = kit::RING_OUTSET;
+        let usable_height = (viewport.size.height - pad * 2.).max(gpui::Pixels::ZERO);
+        if bounds.top() >= viewport.top() && bounds.bottom() + pad * 2. <= viewport.bottom() {
+            // Already fully inside the padded viewport: leave scroll position
+            // and kit focus-reveal state untouched.
+            return;
+        }
+        if bounds.size.height >= usable_height || bounds.top() < viewport.top() {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        }
+        // `scroll_to_reveal_item` walks backward by `viewport.size.height` from
+        // `item`'s bottom to pick the scroll anchor. Only trust it when every
+        // row spanning that trailing viewport window is already measured; if an
+        // earlier jump left `item` measured while preceding rows stayed
+        // unmeasured, estimated heights could push `item` below the viewport.
+        let mut covered = bounds.size.height;
+        let mut cursor = item;
+        let mut window_measured = true;
+        while covered < viewport.size.height && cursor > top.item_ix {
+            cursor -= 1;
+            match list.bounds_for_item(cursor) {
+                Some(prev) => covered += prev.size.height,
+                None => {
+                    window_measured = false;
+                    break;
+                }
+            }
+        }
+        if window_measured {
+            self.place_transcript().scroll_to_reveal_item(item);
+        } else {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+        }
+    }
+
     pub(super) fn reveal_transcript_line(&self, ix: usize) {
         if let Some(row) = self.transcript_row(ix) {
-            self.place_transcript()
-                .scroll_to_reveal_item(self.transcript_item(row));
+            self.reveal_item(self.transcript_item(row));
         }
     }
 
@@ -1770,14 +1940,20 @@ impl MeetingView {
         cx.notify();
     }
 
-    fn transcript_row_outside(&self, ix: usize) -> bool {
-        self.transcript_list
-            .item_is_above_viewport(self.transcript_item(ix))
-            == Some(true)
-            || self
-                .transcript_list
-                .item_is_below_viewport(self.transcript_item(ix))
-                == Some(true)
+    pub(super) fn transcript_row_outside(&self, ix: usize) -> bool {
+        if self.transcript_list.viewport_bounds().size.height <= gpui::Pixels::ZERO {
+            return false;
+        }
+        let item = self.transcript_item(ix);
+        let top = self.transcript_list.logical_scroll_top();
+        if top.item_ix == item
+            && top.offset_in_item <= gpui::Pixels::ZERO
+            && self.transcript_list.item_is_above_viewport(item).is_none()
+        {
+            return false;
+        }
+        self.transcript_list.item_is_above_viewport(item) != Some(false)
+            || self.transcript_list.item_is_below_viewport(item) != Some(false)
     }
 
     pub(super) fn active_transcript_row(&self) -> Option<usize> {
@@ -1806,8 +1982,7 @@ impl MeetingView {
 
     pub(super) fn select_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.transcript_cursor = Some(ix);
-        self.place_transcript()
-            .scroll_to_reveal_item(self.transcript_item(ix));
+        self.reveal_item(self.transcript_item(ix));
         self.transcript_rows[ix].focus(window, cx);
         cx.notify();
     }
@@ -1865,18 +2040,51 @@ impl MeetingView {
         if !self.find_query.is_empty()
             && let Some(data) = &self.data
         {
+            #[derive(Hash, PartialEq, Eq)]
+            struct LabelKey<'a> {
+                speaker: Option<broscribe_core::SpeakerId>,
+                person_id: Option<&'a broscribe_core::PersonId>,
+                line_person: Option<&'a broscribe_core::PersonId>,
+                overlapping_speech: bool,
+                label: &'a str,
+            }
+            let locale = i18n::locale(cx);
+            let translated = self.translation.active();
+            // Memoize folded speaker labels per distinct label key so Meeting
+            // Find folds each unique speaker once instead of once per line.
+            let mut label_matches: HashMap<LabelKey<'_>, bool> = HashMap::new();
             self.find_hits.extend(
                 data.lines
                     .iter()
                     .zip(&self.transcript_line_rows)
                     .enumerate()
                     .filter_map(|(ix, (line, row))| {
-                        (row.is_some()
-                            && (fold_search_text(self.translation.text(ix, &line.text))
+                        if row.is_none() {
+                            return None;
+                        }
+                        let text_hit = if translated {
+                            fold_search_text(self.translation.text(ix, &line.text))
                                 .contains(&self.find_query)
-                                || fold_search_text(&line_label_in(i18n::locale(cx), data, line))
-                                    .contains(&self.find_query)))
-                        .then_some(ix)
+                        } else {
+                            data.folded_line_texts
+                                .get(ix)
+                                .is_some_and(|folded| folded.contains(&self.find_query))
+                        };
+                        if text_hit {
+                            return Some(ix);
+                        }
+                        let key = LabelKey {
+                            speaker: line.speaker,
+                            person_id: line.person_id.as_ref(),
+                            line_person: line.line_person.as_ref(),
+                            overlapping_speech: line.overlapping_speech,
+                            label: &line.label,
+                        };
+                        let label_hit = *label_matches.entry(key).or_insert_with(|| {
+                            fold_search_text(&line_label_in(locale, data, line))
+                                .contains(&self.find_query)
+                        });
+                        label_hit.then_some(ix)
                     }),
             );
         }
@@ -2042,22 +2250,23 @@ impl MeetingView {
         let lines = meeting.map_or(&[][..], |data| data.lines.as_slice());
         let locale = i18n::locale(cx);
         let speaker = i18n::t_in(locale, Key::MeetingTranscriptSpeaker);
-        let mut options = vec![OptionItem::new(
+        let mut options =
+            Vec::with_capacity(1 + meeting.map_or(0, |data| data.transcript_speaker_keys.len()));
+        options.push(OptionItem::new(
             "",
             i18n::t_in(locale, Key::ActionsEveryone),
-        )];
-        let mut seen = std::collections::HashSet::new();
+        ));
         let mut selected_label = None;
         if let Some(data) = meeting {
-            for line in lines {
-                let key = line_speaker_key(line);
-                if seen.insert(key.clone()) {
-                    let label = line_label_in(locale, data, line);
-                    if key == self.transcript_speaker {
-                        selected_label = Some(label.clone());
-                    }
-                    options.push(OptionItem::new(key, label));
+            for (key, line_ix) in &data.transcript_speaker_keys {
+                let Some(line) = data.lines.get(*line_ix) else {
+                    continue;
+                };
+                let label = line_label_in(locale, data, line);
+                if key == &self.transcript_speaker {
+                    selected_label = Some(label.clone());
                 }
+                options.push(OptionItem::new(key.clone(), label));
             }
         }
         div()
@@ -3446,7 +3655,7 @@ impl MeetingView {
                         .as_ref()
                         .is_some_and(|(ids, _)| *ids == line.segment_ids),
                     |row| {
-                        row.child(
+                        row.child(kit::focus_context(
                             div()
                                 .track_focus(&self.merge_group_focus)
                                 .flex()
@@ -3500,7 +3709,7 @@ impl MeetingView {
                                     .small()
                                     .ghost(),
                                 ),
-                        )
+                        ))
                     },
                 )
                 .children(self.line_live_names(ix, line, cx))
@@ -3545,12 +3754,7 @@ impl MeetingView {
 
     pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
         let menu = self.transcript_menu.as_ref().map(|open| open.render());
-        let away = self.playback.playing
-            && self
-                .playback
-                .current_line
-                .and_then(|ix| self.transcript_row(ix))
-                .is_some_and(|row| self.transcript_row_outside(row));
+        let away = self.playback_away;
         let stacked = self.stacked;
         let selected_item = self
             .active_transcript_row()

@@ -823,54 +823,57 @@ impl ActivityAligner {
         //    never naming anonymous occupants, and requiring exclusivity (at
         //    most one undecided cluster may match a given participant so a
         //    spotlight/single-tile multi-speaker call never collapses all
-        //    remote voices onto one person).
-        let mut presence_by_key: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
-        for iv in self.presence.values() {
-            if !self_keys.contains(&iv.participant_key) {
-                presence_by_key
-                    .entry(iv.participant_key.as_str())
-                    .or_default()
-                    .push((iv.start_s, iv.end_s));
-            }
-        }
-        let sole_visible = sole_visible_intervals(&presence_by_key, &raw_activity_by_key);
-        if !sole_visible.is_empty() {
-            let mut candidates_by_key: BTreeMap<&str, Vec<ActivityNaming>> = BTreeMap::new();
-            for (&speaker_id, remote) in &cluster_remote {
-                if decided_speakers.contains(&speaker_id) {
-                    continue;
-                }
-                let mut scores: Vec<(&str, f64)> = sole_visible
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with(ANONYMOUS_OCCUPANT_PREFIX))
-                    .filter_map(|(k, ivs)| {
-                        let ov = overlap_duration(remote, ivs);
-                        (ov > 0.0).then_some((*k, ov))
-                    })
-                    .collect();
-                if let Some((winner_key, winner_s, dominance)) = select_winner(&mut scores)
-                    && let Some(display_name) = self
-                        .display_names
-                        .get(winner_key)
-                        .and_then(|n| clean_ui_speaker_name(n))
-                {
-                    let agreed = intersect_intervals(remote, &sole_visible[winner_key]);
-                    candidates_by_key
-                        .entry(winner_key)
+        //    remote voices onto one person). Skip entirely when every remote
+        //    cluster was already decided by speaking/active intervals.
+        if decided_speakers.len() < cluster_remote.len() {
+            let mut presence_by_key: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+            for iv in self.presence.values() {
+                if !self_keys.contains(&iv.participant_key) {
+                    presence_by_key
+                        .entry(iv.participant_key.as_str())
                         .or_default()
-                        .push(ActivityNaming {
-                            speaker_id,
-                            name: display_name,
-                            source: ActivitySource::SoleVisiblePresence,
-                            overlap_s: winner_s,
-                            dominance,
-                            ranges: to_f32_ranges(&agreed),
-                        });
+                        .push((iv.start_s, iv.end_s));
                 }
             }
-            for (_, mut list) in candidates_by_key {
-                if list.len() == 1 {
-                    namings.push(list.remove(0));
+            let sole_visible = sole_visible_intervals(&presence_by_key, &raw_activity_by_key);
+            if !sole_visible.is_empty() {
+                let mut candidates_by_key: BTreeMap<&str, Vec<ActivityNaming>> = BTreeMap::new();
+                for (&speaker_id, remote) in &cluster_remote {
+                    if decided_speakers.contains(&speaker_id) {
+                        continue;
+                    }
+                    let mut scores: Vec<(&str, f64)> = sole_visible
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with(ANONYMOUS_OCCUPANT_PREFIX))
+                        .filter_map(|(k, ivs)| {
+                            let ov = overlap_duration(remote, ivs);
+                            (ov > 0.0).then_some((*k, ov))
+                        })
+                        .collect();
+                    if let Some((winner_key, winner_s, dominance)) = select_winner(&mut scores)
+                        && let Some(display_name) = self
+                            .display_names
+                            .get(winner_key)
+                            .and_then(|n| clean_ui_speaker_name(n))
+                    {
+                        let agreed = intersect_intervals(remote, &sole_visible[winner_key]);
+                        candidates_by_key
+                            .entry(winner_key)
+                            .or_default()
+                            .push(ActivityNaming {
+                                speaker_id,
+                                name: display_name,
+                                source: ActivitySource::SoleVisiblePresence,
+                                overlap_s: winner_s,
+                                dominance,
+                                ranges: to_f32_ranges(&agreed),
+                            });
+                    }
+                }
+                for (_, mut list) in candidates_by_key {
+                    if list.len() == 1 {
+                        namings.push(list.remove(0));
+                    }
                 }
             }
         }

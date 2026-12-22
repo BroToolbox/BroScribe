@@ -2728,26 +2728,22 @@ fn remove_inner<T>(
         previous.check_profile(tx.library())?;
     }
     let mut newly_marked = Vec::new();
-    if removal.is_proven() {
-        for id in &removal.meeting_index {
-            let item = crate::index::IndexItem::Meeting(id.clone());
-            match tx.index_changed(item.clone()) {
-                Ok(added) => {
-                    if added {
-                        newly_marked.push(item);
-                    }
-                }
-                Err(error) => {
-                    removal.failed(&error, &tx.root().join(crate::paths::INDEX_DIR));
-                    break;
-                }
+    if removal.is_proven() && !removal.meeting_index.is_empty() {
+        let items: Vec<_> = removal
+            .meeting_index
+            .iter()
+            .cloned()
+            .map(crate::index::IndexItem::Meeting)
+            .collect();
+        match tx.index_changed_batch(&items) {
+            Ok(added) => newly_marked = added,
+            Err(error) => {
+                removal.failed(&error, &tx.root().join(crate::paths::INDEX_DIR));
             }
         }
     }
     if let Some(entry) = removal.pending() {
-        for item in &newly_marked {
-            tx.index_unmark(item);
-        }
+        tx.index_unmark_batch(&newly_marked);
         let entry = put_pending(tx, &entry).map_err(pending_write_error)?;
         return Ok(Removed::Pending { entry, files: 0 });
     }
@@ -2767,9 +2763,7 @@ fn remove_inner<T>(
     let started = match store_pending(tx, &removal.entry_of(paths), true, false) {
         Ok(entry) => entry,
         Err(error) => {
-            for item in &newly_marked {
-                tx.index_unmark(item);
-            }
+            tx.index_unmark_batch(&newly_marked);
             return Err(pending_write_error(error));
         }
     };

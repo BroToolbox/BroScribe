@@ -62,9 +62,10 @@ pub(crate) use identity_review::GroupEvidence;
 pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
     RemoveSampleOutcome, RemoveSamplePreview, SampleOutlier, SampleOutlierDecision,
-    identity_checks, identity_checks_for_person_indexed, is_live_auto_sample,
-    is_live_auto_sample_in_meeting, keep_identification, keep_sample_outlier, remove_voice_sample,
-    remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
+    identity_checks, identity_checks_for_person_indexed, identity_checks_indexed,
+    identity_checks_indexed_with_clips, is_live_auto_sample, is_live_auto_sample_in_meeting,
+    keep_identification, keep_sample_outlier, remove_voice_sample, remove_voice_sample_preview,
+    reopen_identification, reopen_sample_outlier,
 };
 
 pub(crate) use attribution::generated_is_stale_with;
@@ -77,12 +78,14 @@ pub use attribution::{
     set_utterance_people, template_is_stale, withdraw_line_samples,
 };
 pub use grouping::{
-    AutoGroupOutcome, DuplicateSuggestion, GroupOutcome, GroupingChange, NotSameOutcome,
-    SpeakerFence, UngroupOutcome, apply_auto_groups, auto_group_meeting, caption_proven,
-    check_overlay, check_speaker_fence, check_speaker_fence_at, check_speaker_revision,
-    drop_member_auto_samples, duplicate_suggestions, effective_rejections, effective_speaker,
-    effective_speakers, effective_talk_s, group_of, group_speakers, is_grouped_member,
-    mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
+    AutoGroupBatchItem, AutoGroupBatchTurn, AutoGroupOutcome, DuplicateSuggestion, GroupOutcome,
+    GroupingChange, NotSameOutcome, SpeakerFence, UngroupOutcome, apply_auto_groups,
+    auto_group_meeting, auto_group_meeting_if_changed, auto_group_meetings_batch, caption_proven,
+    caption_proven_with, check_overlay, check_speaker_fence, check_speaker_fence_at,
+    check_speaker_revision, drop_member_auto_samples, duplicate_suggestions, effective_rejections,
+    effective_speaker, effective_speakers, effective_talk_s, group_of, group_speakers,
+    is_grouped_member, mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision,
+    ungroup_speakers,
 };
 pub use identity_conflict::{
     ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, conflict_names,
@@ -109,10 +112,11 @@ pub use person_merge::{
     MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,
     dismiss_person_duplicate, merge_people, pending_person_merge, person_duplicates,
     preview_person_merge, resolve_merged_person, resolve_merged_person_id,
+    review_person_duplicates,
 };
 pub(crate) use person_merge::{
-    check_meeting_write, check_meeting_write_against, check_profile_write, merge_redirect_path,
-    pending_meeting_write_source,
+    check_meeting_write, check_meeting_write_against, check_profile_write, check_profile_writes,
+    merge_redirect_path, pending_meeting_write_source,
 };
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
@@ -121,10 +125,11 @@ pub use recording::{
     RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver, StopKeepingEffect, clip_of,
     clip_of_sample, clip_of_sample_in_meeting, confirmations_hold_recording,
     enqueue_playback_cache, is_readable_playback_cache_name, legacy_playback_cache_sha,
-    listed_jobs, locate_clip, open_ready_playback_cache, playback_cache_candidate,
-    playback_cache_job_id, playback_cache_key, playback_cache_path, ready_playback_cache,
-    recording_available_for_keep, recording_in_use, recording_job_in_use, recording_retention,
-    reference_clip, sample_reads_meeting, set_recording_keep, set_recording_keep_checked,
+    listed_jobs, locate_clip, locate_meeting_clip_at, open_ready_playback_cache,
+    playback_cache_candidate, playback_cache_job_id, playback_cache_key, playback_cache_path,
+    ready_playback_cache, recording_available_for_keep, recording_in_use, recording_job_in_use,
+    recording_retention, reference_clip, sample_reads_meeting, set_recording_keep,
+    set_recording_keep_checked,
 };
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, MeetingSampleClips, SampleClip,
@@ -1665,9 +1670,30 @@ pub fn name_speaker(
     samples: Vec<ConfirmationSample>,
     embedder_model: &str,
 ) -> Result<NameOutcome> {
+    name_speaker_with_revision(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        samples,
+        embedder_model,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+pub(super) fn name_speaker_with_revision(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_ref: &str,
+    samples: Vec<ConfirmationSample>,
+    embedder_model: &str,
+) -> Result<(NameOutcome, TranscriptRevision)> {
     let lib = tx.library().clone();
     finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
-    let mut meeting = lib.load_meeting(meeting_id)?;
+    let mut meeting = tx.load_meeting(meeting_id)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));
     }
@@ -1955,6 +1981,7 @@ pub fn name_speaker(
     meeting.updated_at = schema::now();
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
+    let saved_revision = TranscriptRevision::capture(&meeting)?;
     let changed = created
         || review_cleared
         || renewed
@@ -1962,19 +1989,22 @@ pub fn name_speaker(
         || meeting.speakers != before_speakers
         || !regroup.separated.is_empty();
 
-    Ok(NameOutcome {
-        retention: changed.then(|| revision.retention_target()).flatten(),
-        person_id: pid,
-        speaker_id,
-        redirected_from,
-        created,
-        previous_person_id: previous,
-        voiceprint_added,
-        promoted,
-        members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
-        separated: regroup.separated,
-        learning,
-    })
+    Ok((
+        NameOutcome {
+            retention: changed.then(|| revision.retention_target()).flatten(),
+            person_id: pid,
+            speaker_id,
+            redirected_from,
+            created,
+            previous_person_id: previous,
+            voiceprint_added,
+            promoted,
+            members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
+            separated: regroup.separated,
+            learning,
+        },
+        saved_revision,
+    ))
 }
 
 /// What naming a group's kept speaker does to its members
@@ -3409,6 +3439,9 @@ impl<'a> ReviewFiles<'a> {
     }
 
     pub fn find(&mut self, id: &MeetingId) -> Result<&(PathBuf, Arc<Meeting>), &Error> {
+        if self.meetings.contains_key(id) {
+            return self.meetings[id].as_ref();
+        }
         let lookup = self
             .lookup
             .get_or_insert_with(|| self.lib.meeting_lookup())
@@ -3449,6 +3482,36 @@ pub struct ReviewQueue {
 
 pub fn configured_review_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
     configured_review_queue_using(lib, config, &mut ReviewFiles::new(lib))
+}
+
+/// Entry-only review queue for callers that never inspect identity groups
+/// (e.g. `speakers review`). Grouping affects entry classification exclusively
+/// through short-voice promotion, so when no entry is initially `too_short`,
+/// skip complete-link vector clustering entirely.
+pub fn configured_review_entries(lib: &Library, config: &Config) -> Result<Vec<ReviewEntry>> {
+    configured_review_entries_using(lib, config, &mut ReviewFiles::new(lib))
+}
+
+/// [`configured_review_entries`] sharing `files` with sibling review queries.
+pub fn configured_review_entries_using(
+    lib: &Library,
+    config: &Config,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<ReviewEntry>> {
+    let min = config.review_min_speech_s();
+    let entries = read_review_entries(lib, min, files)?;
+    if !entries.iter().any(|entry| entry.too_short) {
+        return Ok(entries);
+    }
+    let model = &config.profile.speaker_embedding;
+    let groups = identity_review::identity_groups_using(
+        lib,
+        &entries,
+        model,
+        config.thresholds(model).as_ref(),
+        files,
+    );
+    Ok(finish_review_queue(entries, groups, min).entries)
 }
 
 pub fn configured_review_queue_using(
@@ -3510,12 +3573,92 @@ fn finish_review_queue(
     ReviewQueue { entries, groups }
 }
 
+fn canonical_review_items(
+    lib: &Library,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<crate::index::ReviewItem>> {
+    let people: HashMap<PersonId, Person> = lib
+        .list_people()?
+        .into_iter()
+        .map(|person| (person.id.clone(), person))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for dir in lib.list_meeting_dirs()? {
+        // Ignore non-canonical copies (e.g. a restored `backup/` folder that
+        // sorts before the authoritative `<date>-<slug>-<id>` folder) before
+        // reading `meeting.json`.
+        let Some(folder_id) = crate::lifecycle::meeting_id_of_folder(&dir) else {
+            continue;
+        };
+        let meeting = match lib.load_meeting_without_words_at(&dir) {
+            Ok(meeting) => meeting,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "skipping an unreadable meeting in speaker review"
+                );
+                continue;
+            }
+        };
+        if meeting.id != folder_id {
+            continue;
+        }
+        if !seen.insert(meeting.id.clone()) {
+            continue;
+        }
+        for speaker in effective_speakers(&meeting) {
+            let person = speaker.person_id.as_ref().and_then(|id| people.get(id));
+            let is_candidate =
+                !matches!(speaker.assignment, Assignment::Confirmed | Assignment::Auto)
+                    || person.is_some_and(|p| p.needs_review)
+                    || (speaker.assignment == Assignment::Auto && person.is_none());
+            if !is_candidate {
+                continue;
+            }
+            let suggested_person_id = speaker.suggestion.as_ref().map(|s| s.person_id.clone());
+            items.push(crate::index::ReviewItem {
+                meeting_id: meeting.id.clone(),
+                meeting_title: meeting.title.clone(),
+                started_at: meeting.started_at,
+                speaker_id: speaker.id,
+                talk_s: effective_talk_s(&meeting, speaker.id),
+                assignment: speaker.assignment,
+                person_id: speaker.person_id.clone(),
+                person_name: person.and_then(display_name_for),
+                score: speaker.score,
+                suggested_name: suggested_person_id
+                    .as_ref()
+                    .and_then(|id| people.get(id))
+                    .and_then(display_name_for),
+                suggested_person_id,
+                suggested_score: speaker.suggestion.as_ref().map(|s| s.score),
+            });
+        }
+        files
+            .meetings
+            .insert(meeting.id.clone(), Ok((dir, Arc::new(meeting))));
+    }
+    items.sort_by(|a, b| {
+        b.talk_s
+            .total_cmp(&a.talk_s)
+            .then_with(|| b.started_at.cmp(&a.started_at))
+            .then_with(|| a.meeting_id.cmp(&b.meeting_id))
+            .then_with(|| a.speaker_id.to_string().cmp(&b.speaker_id.to_string()))
+    });
+    Ok(items)
+}
+
 fn read_review_entries(
     lib: &Library,
     min_speech_s: f64,
     files: &mut ReviewFiles<'_>,
 ) -> Result<Vec<ReviewEntry>> {
-    let items = Index::open_unmigrated(lib.root())?.review_queue(None)?;
+    let items = if Index::pending_review_state(lib.root())?.rebuild {
+        canonical_review_items(lib, files)?
+    } else {
+        Index::open_unmigrated(lib.root())?.review_queue(None)?
+    };
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -3524,13 +3667,14 @@ fn read_review_entries(
     let mut evidence_by_meeting: HashMap<MeetingId, UserSpeakerEvidence> = HashMap::new();
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
-        let placement = review_placement(
+        let placement = review_placement_with_evidence(
             meeting
                 .as_ref()
                 .ok()
                 .map(|(dir, m)| (dir.as_path(), m.as_ref())),
             item.speaker_id,
             min_speech_s,
+            &mut evidence_by_meeting,
         );
         if placement == ReviewPlacement::Hidden {
             continue;
@@ -3637,6 +3781,32 @@ fn review_placement(
     })
 }
 
+fn review_placement_with_evidence(
+    meeting: Option<(&Path, &Meeting)>,
+    id: SpeakerId,
+    min_speech_s: f64,
+    evidence_by_meeting: &mut HashMap<MeetingId, UserSpeakerEvidence>,
+) -> ReviewPlacement {
+    let Some((dir, meeting)) = meeting else {
+        return ReviewPlacement::Primary;
+    };
+    let user_evidence = (!meeting.utterance_people.is_empty()).then(|| {
+        evidence_by_meeting
+            .entry(meeting.id.clone())
+            .or_insert_with(|| UserSpeakerEvidence::of(meeting)) as &UserSpeakerEvidence
+    });
+    let has_segment = first_speaker_segment(meeting, id).is_some();
+    let evidence = match user_evidence {
+        Some(user_evidence) => {
+            ReviewEvidence::of_with_evidence(meeting, id, has_segment, user_evidence)
+        }
+        None => ReviewEvidence::of_with_segment(meeting, id, has_segment),
+    };
+    evidence.placement(effective_talk_s(meeting, id), min_speech_s, || {
+        ReviewAudio::of(meeting).map_or(Some(false), |audio| audio.presence(dir))
+    })
+}
+
 /// Meeting-side inputs to the same placement rule used by the full queue
 /// and the index-only count. The threshold and audio presence are live.
 #[derive(Serialize, Deserialize)]
@@ -3655,6 +3825,24 @@ impl ReviewEvidence {
     }
 
     pub(crate) fn of_with_segment(meeting: &Meeting, id: SpeakerId, has_segment: bool) -> Self {
+        Self::build(meeting, id, has_segment, None)
+    }
+
+    pub(crate) fn of_with_evidence(
+        meeting: &Meeting,
+        id: SpeakerId,
+        has_segment: bool,
+        user_evidence: &UserSpeakerEvidence,
+    ) -> Self {
+        Self::build(meeting, id, has_segment, Some(user_evidence))
+    }
+
+    fn build(
+        meeting: &Meeting,
+        id: SpeakerId,
+        has_segment: bool,
+        user_evidence: Option<&UserSpeakerEvidence>,
+    ) -> Self {
         Self {
             dismissed: is_grouped_member(meeting, id) || review_dismissed(meeting, id),
             has_segment,
@@ -3666,7 +3854,7 @@ impl ReviewEvidence {
                         && visible_identity_conflict(meeting, speaker).is_none()
                 })
                 && !has_segment,
-            short_eligible: review_short_eligible(meeting, id),
+            short_eligible: review_short_eligible_with_evidence(meeting, id, user_evidence),
         }
     }
 
@@ -3703,7 +3891,11 @@ impl ReviewEvidence {
 
 /// Only completed, unnamed canonical voices with no suggestion or conflict
 /// qualify. The shown speaker's effective talk time is evaluated separately.
-fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
+fn review_short_eligible_with_evidence(
+    meeting: &Meeting,
+    id: SpeakerId,
+    user_evidence: Option<&UserSpeakerEvidence>,
+) -> bool {
     let unnamed = |speaker: &Speaker| {
         speaker.assignment == Assignment::None
             && speaker.person_id.is_none()
@@ -3721,9 +3913,12 @@ fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
                 .all(|member| meeting.speaker(*member).is_some_and(unnamed))
         })
         && (meeting.utterance_people.is_empty()
-            || UserSpeakerEvidence::of(meeting)
-                .conflict(meeting, id, None)
-                .is_none())
+            || match user_evidence {
+                Some(ev) => ev.conflict(meeting, id, None).is_none(),
+                None => UserSpeakerEvidence::of(meeting)
+                    .conflict(meeting, id, None)
+                    .is_none(),
+            })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3951,12 +4146,17 @@ pub fn review_work_using(
     };
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => Some(index),
-        _ => None,
+    let pending_state = Index::pending_review_state(lib.root())?;
+    let index = if pending_state.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
     };
     let pending = if index.is_some() {
-        Index::pending_review_meetings(lib.root())?
+        pending_state.meetings
     } else {
         BTreeSet::new()
     };
@@ -3971,18 +4171,9 @@ pub fn review_work_using(
         ),
         Err(error) => (None, Err(error)),
     };
-    let (live, namings) = if let Some(index) = index {
-        let mut snapshot = crate::live_identity::LiveReviewSnapshot::default();
-        let mut candidates = pending;
-        candidates.extend(index.live_review_or_naming_ids()?);
-        for id in candidates {
-            if let Ok((_, meeting)) = files.find(&id) {
-                snapshot.add(meeting);
-            }
-        }
-        snapshot.finish()
-    } else {
-        crate::live_identity::live_reviews_and_namings(lib)?
+    let (live, namings) = match &index {
+        Some(index) => live_reviews_and_namings_from_index(index, &pending, files)?,
+        None => crate::live_identity::live_reviews_and_namings(lib)?,
     };
     Ok(ReviewWork {
         queue,
@@ -3994,6 +4185,51 @@ pub fn review_work_using(
     })
 }
 
+fn live_reviews_and_namings_from_index(
+    index: &Index,
+    pending: &BTreeSet<MeetingId>,
+    files: &mut ReviewFiles<'_>,
+) -> Result<(
+    Vec<crate::live_identity::LiveReviewMeeting>,
+    Vec<crate::live_identity::RecordedSpeakerNaming>,
+)> {
+    let mut snapshot = crate::live_identity::LiveReviewSnapshot::default();
+    let mut candidates = pending.clone();
+    candidates.extend(index.live_review_or_naming_ids()?);
+    for id in candidates {
+        if let Ok((_, meeting)) = files.find(&id) {
+            snapshot.add(meeting);
+        }
+    }
+    Ok(snapshot.finish())
+}
+
+/// Fast indexed live-review & live-naming reader shared by CLI, MCP, and app:
+/// uses the SQLite index (`has_live_review`/`has_live_naming`) plus pending
+/// repair IDs when ready, falling back to the full canonical scan otherwise.
+pub fn live_reviews_and_namings_indexed(
+    lib: &Library,
+) -> Result<(
+    Vec<crate::live_identity::LiveReviewMeeting>,
+    Vec<crate::live_identity::RecordedSpeakerNaming>,
+)> {
+    let pending = Index::pending_review_state(lib.root())?;
+    let index = if pending.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
+    };
+    if let Some(index) = index {
+        let mut files = ReviewFiles::new(lib);
+        live_reviews_and_namings_from_index(&index, &pending.meetings, &mut files)
+    } else {
+        crate::live_identity::live_reviews_and_namings(lib)
+    }
+}
+
 pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
     let index = match Index::open_readonly(lib.root()) {
         Ok(index) => index,
@@ -4003,10 +4239,11 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
         Err(error) => return Err(error),
     };
     index.read_snapshot(|| {
-        if !index.review_evidence_ready()? {
+        let pending_state = Index::pending_review_state(lib.root())?;
+        if pending_state.rebuild || !index.review_evidence_ready()? {
             return Ok(review_work(lib, config)?.decision_count());
         }
-        let pending = Index::pending_review_meetings(lib.root())?;
+        let pending = pending_state.meetings;
         let mut files = ReviewFiles::new(lib);
         let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
         let checks =
@@ -4059,10 +4296,11 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         Err(error) => return Err(error),
     };
     index.read_snapshot(|| {
-        if !index.review_evidence_ready()? {
+        let pending_state = Index::pending_review_state(lib.root())?;
+        if pending_state.rebuild || !index.review_evidence_ready()? {
             return unindexed();
         }
-        let pending = Index::pending_review_meetings(lib.root())?;
+        let pending = pending_state.meetings;
         let mut files = ReviewFiles::new(lib);
         let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
         Ok(naming_count(&queue, true))
@@ -4070,17 +4308,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
 }
 
 /// Placement for meeting surfaces, using the same evidence and recurring
-/// voice promotion as the Review queue.
-pub(crate) fn indexed_meeting_naming_queue(
-    lib: &Library,
-    index: &Index,
-    config: &Config,
-) -> Result<ReviewQueue> {
-    let pending = Index::pending_review_meetings(lib.root())?;
-    Ok(indexed_meeting_naming_queue_tracked(lib, index, config, &pending)?.0)
-}
-
-/// Same as [`indexed_meeting_naming_queue`], also reporting whether any
+/// voice promotion as the Review queue, while also reporting whether any
 /// on-disk probe (pending meeting or audio-file presence check) ran so callers
 /// can safely cache index-pure snapshots by [`crate::index::IndexRevision`].
 pub(crate) fn indexed_meeting_naming_queue_tracked(
@@ -4109,9 +4337,116 @@ pub struct MeetingVoiceReview {
     pub too_short: Vec<SpeakerId>,
 }
 
-/// The naming queue the index counts per meeting (`unnamed_voice_count`):
-/// recurring-voice promotion included. `None` when the library has no index.
-fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQueue>> {
+#[derive(PartialEq, Eq)]
+struct MeetingVoiceReviewsCacheKey {
+    lib_root: std::path::PathBuf,
+    revision: crate::index::IndexRevision,
+    min_speech_bits: u64,
+    speaker_model: String,
+    auto_name_bits: Option<u32>,
+}
+
+struct CachedMeetingVoiceReviews {
+    key: MeetingVoiceReviewsCacheKey,
+    reviews: std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>,
+}
+
+static MEETING_VOICE_REVIEWS_CACHE: std::sync::Mutex<
+    std::collections::VecDeque<CachedMeetingVoiceReviews>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn voice_reviews_from_queue(queue: ReviewQueue) -> BTreeMap<MeetingId, MeetingVoiceReview> {
+    let mut map = BTreeMap::<MeetingId, MeetingVoiceReview>::new();
+    for entry in queue.entries {
+        if entry.too_short {
+            map.entry(entry.item.meeting_id)
+                .or_default()
+                .too_short
+                .push(entry.item.speaker_id);
+        } else if entry.needs_name() {
+            map.entry(entry.item.meeting_id)
+                .or_default()
+                .needs_names
+                .push(entry.item.speaker_id);
+        }
+    }
+    map
+}
+
+/// Per-meeting Review placements from an already-open index snapshot, reusing
+/// an 8-entry LRU cache keyed on `(lib_root, IndexRevision, review config)`
+/// whenever no full rebuild is pending, `pending` is empty and no disk probe
+/// ran. Shared across library search (`MeetingVoices`), meeting views
+/// (`meeting_voice_review`) and library-wide badge counts
+/// (`library_review_speaker_counts`).
+pub(crate) fn indexed_meeting_voice_reviews(
+    lib: &Library,
+    index: &Index,
+    config: &Config,
+    pending_state: &crate::index::PendingReviewState,
+) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
+    if pending_state.rebuild {
+        return Ok(std::sync::Arc::new(voice_reviews_from_queue(
+            configured_review_queue(lib, config)?,
+        )));
+    }
+    let pending = &pending_state.meetings;
+    let cache_key = if pending.is_empty() {
+        let model = &config.profile.speaker_embedding;
+        Some(MeetingVoiceReviewsCacheKey {
+            lib_root: lib.root().to_path_buf(),
+            revision: index.read_revision()?,
+            min_speech_bits: config.review_min_speech_s().to_bits(),
+            speaker_model: model.clone(),
+            auto_name_bits: config
+                .thresholds(model)
+                .and_then(|t| t.auto_name)
+                .map(f32::to_bits),
+        })
+    } else {
+        None
+    };
+    if let Some(key) = &cache_key {
+        let mut cache = MEETING_VOICE_REVIEWS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|entry| entry.key == *key) {
+            let entry = cache.remove(pos).expect("position came from cache");
+            let hit = std::sync::Arc::clone(&entry.reviews);
+            cache.push_back(entry);
+            return Ok(hit);
+        }
+    }
+    let (queue, used_disk_probe) =
+        indexed_meeting_naming_queue_tracked(lib, index, config, pending)?;
+    let reviews = std::sync::Arc::new(voice_reviews_from_queue(queue));
+    if let Some(key) = cache_key
+        && !used_disk_probe
+    {
+        let mut cache = MEETING_VOICE_REVIEWS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+            cache.remove(pos);
+        }
+        if cache.len() == 8 {
+            cache.pop_front();
+        }
+        cache.push_back(CachedMeetingVoiceReviews {
+            key,
+            reviews: std::sync::Arc::clone(&reviews),
+        });
+    }
+    Ok(reviews)
+}
+
+/// The naming-queue placements the index counts per meeting
+/// (`unnamed_voice_count`): recurring-voice promotion included. `None` when
+/// the library has no index.
+fn indexed_voice_reviews(
+    lib: &Library,
+    config: &Config,
+) -> Result<Option<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>>> {
     let index = match Index::open_unmigrated(lib.root()) {
         Ok(index) => index,
         Err(Error::NotFound(_)) => return Ok(None),
@@ -4119,10 +4454,13 @@ fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQ
     };
     index
         .read_snapshot(|| {
-            if index.review_evidence_ready()? {
-                indexed_meeting_naming_queue(lib, &index, config)
+            let pending_state = Index::pending_review_state(lib.root())?;
+            if !pending_state.rebuild && index.review_evidence_ready()? {
+                indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
             } else {
-                configured_review_queue(lib, config)
+                Ok(std::sync::Arc::new(voice_reviews_from_queue(
+                    configured_review_queue(lib, config)?,
+                )))
             }
         })
         .map(Some)
@@ -4140,7 +4478,7 @@ fn display_name_for(person: &Person) -> Option<String> {
 
 /// File-backed fallback naming queue when no SQLite index exists yet, applying
 /// the same candidate, placement, and recurring-voice promotion rules as
-/// [`indexed_naming_queue`].
+/// [`indexed_voice_reviews`].
 fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
     let min = config.review_min_speech_s();
     let people: HashMap<PersonId, Person> = lib
@@ -4241,27 +4579,16 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
     Ok(finish_review_queue(entries, groups, min))
 }
 
-fn naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
-    match indexed_naming_queue(lib, config)? {
-        Some(queue) => Ok(queue),
-        None => file_naming_queue(lib, config),
+fn meeting_voice_reviews(
+    lib: &Library,
+    config: &Config,
+) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
+    match indexed_voice_reviews(lib, config)? {
+        Some(reviews) => Ok(reviews),
+        None => Ok(std::sync::Arc::new(voice_reviews_from_queue(
+            file_naming_queue(lib, config)?,
+        ))),
     }
-}
-
-fn voice_review_of(queue: &ReviewQueue, meeting: &MeetingId) -> MeetingVoiceReview {
-    let mut review = MeetingVoiceReview::default();
-    for entry in queue
-        .entries
-        .iter()
-        .filter(|entry| &entry.item.meeting_id == meeting)
-    {
-        if entry.too_short {
-            review.too_short.push(entry.item.speaker_id);
-        } else if entry.needs_name() {
-            review.needs_names.push(entry.item.speaker_id);
-        }
-    }
-    review
 }
 
 /// Actionable unnamed voices and voices set aside as too short, read together.
@@ -4272,8 +4599,8 @@ pub fn meeting_voice_review(
     config: &Config,
     meeting: &Meeting,
 ) -> Result<MeetingVoiceReview> {
-    let queue = naming_queue(lib, config)?;
-    Ok(voice_review_of(&queue, &meeting.id))
+    let reviews = meeting_voice_reviews(lib, config)?;
+    Ok(reviews.get(&meeting.id).cloned().unwrap_or_default())
 }
 
 /// How many voices of `meeting` are still to be named in Review: the
@@ -4306,14 +4633,16 @@ pub fn library_review_speaker_counts(
     lib: &Library,
     config: &Config,
 ) -> Result<LibrarySpeakerCounts> {
+    let reviews = meeting_voice_reviews(lib, config)?;
     let mut per_meeting = BTreeMap::new();
-    let queue = naming_queue(lib, config)?;
-    for entry in queue.entries.iter().filter(|entry| entry.needs_name()) {
-        *per_meeting
-            .entry(entry.item.meeting_id.clone())
-            .or_default() += 1;
+    let mut total = 0usize;
+    for (id, review) in reviews.iter() {
+        let count = review.needs_names.len();
+        if count > 0 {
+            per_meeting.insert(id.clone(), count);
+            total += count;
+        }
     }
-    let total = per_meeting.values().sum();
     Ok(LibrarySpeakerCounts { per_meeting, total })
 }
 

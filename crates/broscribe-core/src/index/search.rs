@@ -2,9 +2,8 @@
 //! people, and the windows still missing a vector.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
 use rusqlite::functions::FunctionFlags;
@@ -425,15 +424,37 @@ fn hit_columns(labels: bool) -> String {
 }
 
 /// The joins [`hit_columns`] needs after `utterances u`.
-fn hit_joins(labels: bool, meetings: &str) -> String {
+/// When `force_utterance_first` is true, uses `CROSS JOIN` into `meetings` so
+/// SQLite drives from a selective `utterances` index (such as `utterances_person`)
+/// rather than scanning `meetings_started` across the whole library.
+fn hit_joins_ordered(labels: bool, meetings: &str, force_utterance_first: bool) -> String {
+    let join = if force_utterance_first {
+        "CROSS JOIN"
+    } else {
+        "JOIN"
+    };
     let labels = if labels {
         " LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id"
     } else {
         ""
     };
     format!(
-        " JOIN {meetings} m ON m.id = u.meeting_id LEFT JOIN people p ON p.id = u.person_id{labels}"
+        " {join} {meetings} m ON m.id = u.meeting_id LEFT JOIN people p ON p.id = u.person_id{labels}"
     )
+}
+
+/// The joins [`hit_columns`] needs after `utterances u`.
+fn hit_joins(labels: bool, meetings: &str) -> String {
+    hit_joins_ordered(labels, meetings, false)
+}
+
+/// The joins [`hit_columns`] needs after `meetings m CROSS JOIN utterances u`.
+fn hit_joins_from_meetings(labels: bool) -> &'static str {
+    if labels {
+        " LEFT JOIN people p ON p.id = u.person_id LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id"
+    } else {
+        " LEFT JOIN people p ON p.id = u.person_id"
+    }
 }
 
 /// One row of [`hit_columns`] plus the snippet.
@@ -550,26 +571,10 @@ struct VoiceCounts {
     short: u32,
 }
 
-#[derive(PartialEq, Eq)]
-struct MeetingVoicesCacheKey {
-    lib_root: PathBuf,
-    revision: IndexRevision,
-    min_speech_bits: u64,
-    speaker_model: String,
-    auto_name_bits: Option<u32>,
-}
-
-struct CachedMeetingVoices {
-    key: MeetingVoicesCacheKey,
-    counts: Arc<BTreeMap<String, VoiceCounts>>,
-}
-
-static MEETING_VOICES_CACHE: Mutex<VecDeque<CachedMeetingVoices>> = Mutex::new(VecDeque::new());
-
 #[derive(Default)]
 struct MeetingVoices {
     /// Absent when a legacy snapshot still needs Review evidence backfilled.
-    counts: Option<Arc<BTreeMap<String, VoiceCounts>>>,
+    reviews: Option<Arc<BTreeMap<MeetingId, crate::ops::MeetingVoiceReview>>>,
     /// JSON array so any number of IDs fits in one bound SQL parameter.
     actionable_ids: Option<String>,
 }
@@ -585,101 +590,37 @@ impl MeetingVoices {
                 Ok(Self::default())
             };
         }
-        let pending = Index::pending_review_meetings(&index.lib_root)?;
-        let cache_key = if pending.is_empty() {
-            let model = &index.review_config.profile.speaker_embedding;
-            Some(MeetingVoicesCacheKey {
-                lib_root: index.lib_root.clone(),
-                revision: index.read_revision()?,
-                min_speech_bits: index.review_config.review_min_speech_s().to_bits(),
-                speaker_model: model.clone(),
-                auto_name_bits: index
-                    .review_config
-                    .thresholds(model)
-                    .and_then(|t| t.auto_name)
-                    .map(f32::to_bits),
-            })
-        } else {
-            None
-        };
-        let counts = if let Some(key) = &cache_key {
-            let mut cache = MEETING_VOICES_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = cache.iter().position(|entry| entry.key == *key) {
-                let entry = cache.remove(pos).expect("position came from cache");
-                let hit = Arc::clone(&entry.counts);
-                cache.push_back(entry);
-                Some(hit)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let counts = match counts {
-            Some(counts) => counts,
-            None => {
-                let lib = Library::open_existing(&index.lib_root)?;
-                let (queue, used_disk_probe) = crate::ops::indexed_meeting_naming_queue_tracked(
-                    &lib,
-                    index,
-                    &index.review_config,
-                    &pending,
-                )?;
-                let mut map = BTreeMap::<_, VoiceCounts>::new();
-                for entry in queue.entries {
-                    if entry.needs_name() {
-                        map.entry(entry.item.meeting_id.to_string())
-                            .or_default()
-                            .actionable += 1;
-                    } else if entry.too_short {
-                        map.entry(entry.item.meeting_id.to_string())
-                            .or_default()
-                            .short += 1;
-                    }
-                }
-                let counts = Arc::new(map);
-                if let Some(key) = cache_key
-                    && !used_disk_probe
-                {
-                    let mut cache = MEETING_VOICES_CACHE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
-                        cache.remove(pos);
-                    }
-                    if cache.len() == 8 {
-                        cache.pop_front();
-                    }
-                    cache.push_back(CachedMeetingVoices {
-                        key,
-                        counts: Arc::clone(&counts),
-                    });
-                }
-                counts
-            }
-        };
+        let pending_state = Index::pending_review_state(&index.lib_root)?;
+        let lib = Library::open_existing(&index.lib_root)?;
+        let reviews = crate::ops::indexed_meeting_voice_reviews(
+            &lib,
+            index,
+            &index.review_config,
+            &pending_state,
+        )?;
         let actionable_ids = if q.needs_names.is_some() {
-            let ids: Vec<_> = counts
+            let ids: Vec<_> = reviews
                 .iter()
-                .filter(|(_, counts)| counts.actionable > 0)
-                .map(|(id, _)| id)
+                .filter(|(_, review)| !review.needs_names.is_empty())
+                .map(|(id, _)| id.as_str())
                 .collect();
             Some(projection_json(&ids)?)
         } else {
             None
         };
         Ok(Self {
-            counts: Some(counts),
+            reviews: Some(reviews),
             actionable_ids,
         })
     }
 
     fn count(&self, id: &str) -> Option<VoiceCounts> {
-        self.counts
-            .as_ref()
-            .map(|counts| counts.get(id).copied().unwrap_or_default())
+        self.reviews.as_ref().map(|reviews| {
+            reviews.get(id).map_or_default(|review| VoiceCounts {
+                actionable: review.needs_names.len() as u32,
+                short: review.too_short.len() as u32,
+            })
+        })
     }
 }
 
@@ -801,7 +742,9 @@ impl Sql {
         }
         if let Some(summary) = q.has_summary {
             let n = self.bind(i64::from(summary));
-            self.push(&format!(" AND {HAS_SUMMARY} = ?{n}"));
+            self.push(&format!(
+                " AND (m.id IN (SELECT meeting_id FROM enrichments WHERE length(trim(summary)) > 0)) = ?{n}"
+            ));
         }
         Ok(())
     }
@@ -1240,8 +1183,23 @@ impl Index {
         let labels = self.version >= LABELS_VERSION;
         let Some(text) = text else {
             let mut sql = Sql::new(hit_columns(labels));
-            sql.push("u.text, m.started_unix, u.id FROM utterances u");
-            sql.push(&hit_joins(labels, self.dated_meetings()));
+            if q.person.is_none() {
+                // Drive unfiltered transcript listings from `meetings_started`
+                // (`started_unix DESC, id`) so SQLite stops after the requested
+                // page instead of sorting every utterance in the library.
+                sql.push(&format!(
+                    "u.text, m.started_unix, u.id FROM {} m CROSS JOIN utterances u ON u.meeting_id = m.id{}",
+                    self.dated_meetings(),
+                    hit_joins_from_meetings(labels),
+                ));
+            } else {
+                sql.push("u.text, m.started_unix, u.id FROM utterances u");
+                sql.push(&hit_joins_ordered(
+                    labels,
+                    self.dated_meetings(),
+                    q.meeting.is_none(),
+                ));
+            }
             sql.push(" WHERE 1 = 1");
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
@@ -1580,10 +1538,21 @@ impl Index {
                 "snippet(utterances_fts, 0, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
                  FROM utterances_fts JOIN utterances u ON u.id = utterances_fts.rowid"
             ));
+            sql.push(&hit_joins(labels, self.dated_meetings()));
+        } else if q.person.is_none() {
+            sql.push(&format!(
+                "u.text FROM {} m CROSS JOIN utterances u ON u.meeting_id = m.id{}",
+                self.dated_meetings(),
+                hit_joins_from_meetings(labels),
+            ));
         } else {
             sql.push("u.text FROM utterances u");
+            sql.push(&hit_joins_ordered(
+                labels,
+                self.dated_meetings(),
+                q.meeting.is_none(),
+            ));
         }
-        sql.push(&hit_joins(labels, self.dated_meetings()));
         sql.push(" WHERE 1 = 1");
         if let Some(text) = text {
             let n = sql.bind(text.to_owned());
@@ -1754,7 +1723,12 @@ impl Index {
                 }
             }
         } else {
-            let from = if has_meeting_filter {
+            let from = if q.person.is_some() && q.meeting.is_none() {
+                // Drive from `windows_person` when filtering by person without
+                // a specific meeting ID so broad meeting filters (e.g. `source`)
+                // do not force a scan over every meeting in the library.
+                format!("windows w CROSS JOIN {meetings} m ON m.id = w.meeting_id")
+            } else if has_meeting_filter {
                 // Prune meetings/windows first and sort candidates by text_sha256
                 // so probes into the large `vec.vectors(model, text_sha256)` B-tree
                 // sweep monotonically instead of seeking randomly across pages.
@@ -1898,7 +1872,7 @@ impl Index {
     ) -> Result<Vec<PendingWindow>> {
         let mut sql = Sql::new(
             "SELECT w.meeting_id, w.id, w.text_sha256, u.text FROM windows w
-             JOIN utterances u ON u.window_id = w.id",
+             CROSS JOIN utterances u ON u.window_id = w.id",
         );
         let empty = sql.bind(sha256_hex(b""));
         sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));
@@ -2452,7 +2426,7 @@ impl Index {
         voices: &MeetingVoices,
         include_provisional: bool,
     ) -> Result<HashMap<String, MeetingDetails>> {
-        let provisional = if include_provisional && voices.counts.is_some() {
+        let provisional = if include_provisional && voices.reviews.is_some() {
             "m.provisional_session_id"
         } else {
             "NULL"
@@ -3117,6 +3091,38 @@ impl Index {
         ids.iter().map(|s| meeting_id(s)).collect()
     }
 
+    /// Indexed meetings (newest first) whose `import_kind` is `'meeting'` and
+    /// that currently have no enrichment row or a stale enrichment row, along
+    /// with their relative folder `dir`.
+    pub fn unenriched_meeting_dirs(&self) -> Result<Vec<(MeetingId, String)>> {
+        self.read_snapshot_without_vectors(|| {
+            let meetings = self.dated_meetings();
+            let kind_filter = if self.version >= super::schema::IMPORT_KIND_VERSION {
+                "m.import_kind = 'meeting' AND "
+            } else {
+                ""
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT m.id, m.dir
+                     FROM {meetings} m
+                     LEFT JOIN enrichments e ON e.meeting_id = m.id
+                     WHERE {kind_filter}(e.meeting_id IS NULL OR e.stale = 1)
+                     ORDER BY m.started_unix DESC, m.id"
+                ))
+                .map_err(db)?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db)?;
+            rows.into_iter()
+                .map(|(id, dir)| Ok((meeting_id(&id)?, dir)))
+                .collect()
+        })
+    }
+
     /// The meetings person `id` is related to, newest first (then by ID),
     /// each with how: a candidate list for reading the meetings' files,
     /// which decide (an index row never names anyone by itself).
@@ -3130,6 +3136,20 @@ impl Index {
     /// [`super::IndexDatabase::Outdated`] and asks for the rebuild). An empty
     /// answer is then never passed off as current.
     pub fn person_meeting_candidates(&self, id: &PersonId) -> Result<Vec<PersonMeetingCandidate>> {
+        Ok(self
+            .person_meeting_candidates_with_dirs(id)?
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect())
+    }
+
+    /// Like [`Self::person_meeting_candidates`], also returning each
+    /// meeting's indexed relative `dir` so canonical readers can open
+    /// candidates directly without walking the whole library tree.
+    pub(crate) fn person_meeting_candidates_with_dirs(
+        &self,
+        id: &PersonId,
+    ) -> Result<Vec<(PersonMeetingCandidate, String)>> {
         self.read_snapshot_without_vectors(|| {
             if self.version < RELATIONS_VERSION
                 || super::schema::relations_rebuild_required(&self.conn)?
@@ -3139,36 +3159,41 @@ impl Index {
                 ));
             }
             let meetings = self.dated_meetings();
-            let rows: Vec<(String, String, String)> = {
+            let rows: Vec<(String, String, String, String)> = {
                 let mut stmt = self
                     .conn
                     .prepare(&format!(
-                        "SELECT r.meeting_id, m.started_at, r.relation
+                        "SELECT r.meeting_id, m.started_at, r.relation, m.dir
                          FROM person_meetings r JOIN {meetings} m ON m.id = r.meeting_id
                          WHERE r.person_id = ?1
                          ORDER BY m.started_unix DESC, r.meeting_id",
                     ))
                     .map_err(db)?;
-                stmt.query_map([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .map_err(db)?
-                    .collect::<rusqlite::Result<_>>()
-                    .map_err(db)?
+                stmt.query_map([id.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(db)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db)?
             };
-            let mut out: Vec<PersonMeetingCandidate> = Vec::new();
-            for (meeting, started, relation) in rows {
+            let mut out: Vec<(PersonMeetingCandidate, String)> = Vec::new();
+            for (meeting, started, relation, dir) in rows {
                 let relation: PersonRelation = parse_enum(relation)?;
                 match out.last_mut() {
-                    Some(last) if last.meeting_id.as_str() == meeting => {
+                    Some((last, _)) if last.meeting_id.as_str() == meeting => {
                         last.relations.push(relation);
                     }
-                    _ => out.push(PersonMeetingCandidate {
-                        meeting_id: meeting_id(&meeting)?,
-                        started_at: timestamp(&started)?,
-                        relations: vec![relation],
-                    }),
+                    _ => out.push((
+                        PersonMeetingCandidate {
+                            meeting_id: meeting_id(&meeting)?,
+                            started_at: timestamp(&started)?,
+                            relations: vec![relation],
+                        },
+                        dir,
+                    )),
                 }
             }
-            for candidate in &mut out {
+            for (candidate, _) in &mut out {
                 candidate.relations.sort();
             }
             Ok(out)

@@ -3,7 +3,7 @@
 //! embeddings are computed before the lock.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
@@ -1117,7 +1117,7 @@ pub(crate) fn review_listing(
         too_short: Vec::new(),
         dismissed: ops::dismissed_speakers_count_using(lib, &mut files)?,
     };
-    for entry in ops::configured_review_queue_using(lib, config, &mut files)?.entries {
+    for entry in ops::configured_review_entries_using(lib, config, &mut files)? {
         if entry.too_short {
             if !short_only || listing.too_short.len() < limit.unwrap_or(usize::MAX) {
                 listing.too_short.push(entry);
@@ -1770,7 +1770,7 @@ fn live_review(
     meeting: Option<&str>,
 ) -> Result<()> {
     let (meetings, promotions) = match meeting {
-        None => live_identity::live_reviews_and_namings(lib)?,
+        None => ops::live_reviews_and_namings_indexed(lib)?,
         Some(meeting) => {
             let m = lib.load_meeting_without_words(&meeting_id(meeting)?)?;
             let items = live_identity::live_review_items(&m);
@@ -1799,10 +1799,15 @@ fn live_review(
             (meetings, promotions)
         }
     };
-    let people = lib.people_lookup()?;
-    ctx.emit(
-        json!({ "meetings": to_value(&meetings)?, "speaker_promotions": promotions }),
+    let people = if ctx.json {
+        None
+    } else {
+        Some(lib.people_lookup()?)
+    };
+    ctx.emit_try_lazy(
+        || Ok(json!({ "meetings": to_value(&meetings)?, "speaker_promotions": promotions })),
         |out| {
+            let people = people.as_ref().expect("loaded for human output");
             if meetings.is_empty() {
                 writeln!(out, "No live decisions await review.")?;
             }
@@ -1828,7 +1833,7 @@ fn live_review(
                         out,
                         "  decision {}  {outcome}  {}  {}–{}{time}  {} line(s)  key {}",
                         i.decision,
-                        NameStyle::Plain.apply(&name_of(&people, i.person_id.as_ref())),
+                        NameStyle::Plain.apply(&name_of(people, i.person_id.as_ref())),
                         format_hms(i.from_s),
                         format_hms(i.to_s),
                         i.lines.len(),
@@ -1843,7 +1848,7 @@ fn live_review(
                     "{} {} was named {} from {} lines named while recording.",
                     entry.meeting_id,
                     naming.speaker_id,
-                    NameStyle::Plain.apply(&name_of(&people, Some(&naming.promotion.person_id))),
+                    NameStyle::Plain.apply(&name_of(people, Some(&naming.promotion.person_id))),
                     naming.promotion.line_count
                 )?;
             }
@@ -2118,8 +2123,9 @@ fn write_separations(out: &mut dyn Write, separated: &[ops::Separation]) -> std:
 }
 
 /// `speakers merge --auto (--all | <meeting>…)`: automatic grouping of
-/// existing meetings, each in its own write (design §6.4). Meetings not done
-/// or busy are skipped; a second run adds nothing.
+/// existing meetings in bounded batch write turns (design §6.4), yielding the
+/// library lock between turns so waiting writers are never starved. Meetings
+/// not done or busy are skipped; a second run adds nothing.
 fn merge_auto(
     ctx: &mut Ctx<'_>,
     lib: &broscribe_core::Library,
@@ -2127,22 +2133,23 @@ fn merge_auto(
     targets: &[String],
     all: bool,
 ) -> Result<()> {
-    let ids: Vec<std::result::Result<MeetingId, String>> = match (all, targets.is_empty()) {
-        (true, true) => lib
-            .list_meeting_dirs()?
-            .iter()
-            .map(|dir| {
-                lib.load_meeting_at(dir)
-                    .map(|m| m.id)
-                    .map_err(|e| format!("{}: {e}", dir.display()))
-            })
-            .collect(),
-        (false, false) => targets
-            .iter()
-            .map(|t| meeting_id(t).map(Ok))
-            .collect::<Result<_>>()?,
-        _ => return Err(merge_usage()),
-    };
+    let ids: Vec<std::result::Result<(Option<PathBuf>, MeetingId), String>> =
+        match (all, targets.is_empty()) {
+            (true, true) => lib
+                .list_meeting_dirs()?
+                .into_iter()
+                .map(|dir| {
+                    lib.load_meeting_without_segments_at(&dir)
+                        .map(|m| (Some(dir.clone()), m.id))
+                        .map_err(|e| format!("{}: {e}", dir.display()))
+                })
+                .collect(),
+            (false, false) => targets
+                .iter()
+                .map(|t| meeting_id(t).map(|id| Ok((None, id))))
+                .collect::<Result<_>>()?,
+            _ => return Err(merge_usage()),
+        };
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
     if thresholds.and_then(|t| t.auto_merge).is_none() {
@@ -2152,37 +2159,111 @@ fn merge_auto(
     }
     let mut outcomes: Vec<Value> = Vec::new();
     let mut publications = Vec::new();
-    for id in ids {
-        let id = match id {
-            Ok(id) => id,
+    const AUTO_GROUP_BATCH: usize = 32;
+    let mut pending_batch: Vec<(Option<PathBuf>, MeetingId)> = Vec::new();
+    let flush_batch = |batch: &mut Vec<(Option<PathBuf>, MeetingId)>,
+                       outcomes: &mut Vec<Value>,
+                       publications: &mut Vec<broscribe_core::publication::TranscriptRevision>|
+     -> Result<()> {
+        while !batch.is_empty() {
+            let turn = if all {
+                lib.write_batch_turn(|tx| {
+                    ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), true)
+                })
+            } else {
+                lib.write(|tx| {
+                    ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), false)
+                })
+            };
+            let batch_turn = match turn {
+                Ok(batch_turn) => batch_turn,
+                Err(error) if all => {
+                    // Preserve `--all` continuation semantics when batch lock
+                    // admission or queue snapshot fails so subsequent batches
+                    // still run and earlier committed publications get follow-up.
+                    let msg = error.to_string();
+                    for (_, meeting_id) in batch.drain(..) {
+                        outcomes.push(json!({ "meeting_id": meeting_id, "skipped": msg }));
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let processed = batch_turn.items.len();
+            batch.drain(..processed);
+            for item in batch_turn.items {
+                match item {
+                    ops::AutoGroupBatchItem::Ok(outcome, publication) => {
+                        if let Some(publication) = publication {
+                            publications.push(publication);
+                        }
+                        outcomes.push(to_value(&outcome)?);
+                    }
+                    ops::AutoGroupBatchItem::CommittedWithError {
+                        outcome,
+                        revision,
+                        error,
+                    } => {
+                        publications.push(revision);
+                        let mut entry = to_value(&outcome)?;
+                        entry["follow_up_error"] = json!(error.to_string());
+                        outcomes.push(entry);
+                    }
+                    ops::AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+                        outcomes.push(
+                            json!({ "meeting_id": meeting_id, "skipped": error.to_string() }),
+                        );
+                    }
+                }
+            }
+            if let Some(publication) = batch_turn.fatal_committed {
+                publications.push(publication);
+            }
+            if let Some(error) = batch_turn.fatal {
+                return Err(error);
+            }
+            if processed == 0 {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let mut run_error = None;
+    for entry in ids {
+        match entry {
+            Ok(pair) => {
+                pending_batch.push(pair);
+                if pending_batch.len() >= AUTO_GROUP_BATCH
+                    && let Err(e) =
+                        flush_batch(&mut pending_batch, &mut outcomes, &mut publications)
+                {
+                    run_error = Some(e);
+                    break;
+                }
+            }
             // Only with --all: an unreadable meeting folder is reported, not fatal.
             Err(e) => {
+                if let Err(err) = flush_batch(&mut pending_batch, &mut outcomes, &mut publications)
+                {
+                    run_error = Some(err);
+                    break;
+                }
                 outcomes.push(json!({ "path_error": e }));
-                continue;
             }
-        };
-        let outcome = ops::with_index(lib, |tx, index| {
-            let outcome = ops::auto_group_meeting(tx, index, &id, &model, thresholds.as_ref())?;
-            Ok((
-                outcome,
-                TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
-            ))
-        });
-        let (outcome, publication) = match outcome {
-            Ok(o) => o,
-            Err(e) if all => {
-                outcomes.push(json!({ "meeting_id": id, "skipped": e.to_string() }));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        if outcome.groups_added > 0 || outcome.speakers_after != outcome.speakers_before {
-            publications.push(publication);
         }
-        outcomes.push(to_value(&outcome)?);
     }
+    if run_error.is_none()
+        && let Err(e) = flush_batch(&mut pending_batch, &mut outcomes, &mut publications)
+    {
+        run_error = Some(e);
+    }
+    // Always run search-vector & retention follow-up for any meetings already
+    // committed before an error stopped a later batch.
     if !publications.is_empty() {
         super::after_identity(ctx, lib, config, &publications);
+    }
+    if let Some(e) = run_error {
+        return Err(e);
     }
     let groups_added: u64 = outcomes
         .iter()
@@ -2199,6 +2280,15 @@ fn merge_auto(
                         out,
                         "{}  skipped: {why}",
                         o["meeting_id"].as_str().unwrap_or("?")
+                    )?;
+                } else if let Some(why) = o["follow_up_error"].as_str() {
+                    writeln!(
+                        out,
+                        "{}  {} group(s) added; speakers {} -> {} (follow-up error: {why})",
+                        o["meeting_id"].as_str().unwrap_or("?"),
+                        o["groups_added"],
+                        o["speakers_before"],
+                        o["speakers_after"]
                     )?;
                 } else {
                     writeln!(
@@ -2290,5 +2380,398 @@ mod tests {
         );
         assert_ne!(code, 0);
         assert_eq!(again["error"]["code"], "undo_unavailable");
+    }
+
+    #[test]
+    fn speakers_merge_auto_all_batches_continue_past_errors_and_preserve_follow_up() {
+        use broscribe_core::config::Config;
+        use broscribe_core::index::Index;
+        use broscribe_core::schema::{
+            Centroid, Meeting, ProcessingStatus, Segment, Source, Speaker,
+        };
+        use broscribe_core::{MeetingId, SpeakerId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        config.identity.entry(model.clone()).or_default().auto_merge = Some(0.8);
+        config.save(&tmp.path().join("data")).unwrap();
+
+        let make_meeting = |idx: u32, groupable: bool| {
+            let id = MeetingId::parse(&format!("m-{idx:06x}")).unwrap();
+            let mut m = Meeting::new(id, Source::Import, broscribe_core::schema::now());
+            m.processing.status = ProcessingStatus::Done;
+            m.title = Some(format!("Batch meeting {idx}"));
+            let s1 = SpeakerId::new(1).unwrap();
+            let s2 = SpeakerId::new(2).unwrap();
+            let mut spk1 = Speaker::new(s1, "t0");
+            spk1.talk_s = 10.0;
+            spk1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+            m.speakers.push(spk1);
+            if groupable {
+                let mut spk2 = Speaker::new(s2, "t0");
+                spk2.talk_s = 10.0;
+                spk2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+                m.speakers.push(spk2);
+            }
+            m.segments.push(Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 0.0,
+                end: 2.0,
+                text: "hello".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            m
+        };
+
+        // 35 meetings span two 32-meeting batches: m-000001..m-000005 are
+        // groupable (exercising the 4-write turn budget in batch 1) and
+        // m-000023 is groupable in batch 2 after a corrupt folder in between.
+        let mut all_meetings = Vec::new();
+        for idx in 1..=35u32 {
+            let groupable = idx <= 5 || idx == 35;
+            all_meetings.push(make_meeting(idx, groupable));
+        }
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            for m in &all_meetings {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Corrupt one meeting in batch 1's directory enumeration so `--all`
+        // emits a path_error and still flushes both surrounding batches.
+        let corrupt_dir = lib.meeting_dir(&all_meetings[32].id).unwrap();
+        std::fs::write(corrupt_dir.join("meeting.json"), b"{not json").unwrap();
+
+        let (code, value) = run(tmp.path(), &["speakers", "merge", "--auto", "--all"]);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["groups_added"], 6, "{value}");
+        let rows = value["meetings"].as_array().unwrap();
+        assert_eq!(rows.len(), 35, "{value}");
+        assert!(rows.iter().any(|row| row["path_error"].is_string()));
+        for idx in [0usize, 1, 2, 3, 4, 34] {
+            let loaded = lib.load_meeting(&all_meetings[idx].id).unwrap();
+            assert_eq!(loaded.speaker_groups.len(), 1, "idx {idx}");
+        }
+
+        // Targeted mode without `--all` stops on an error after committing an
+        // earlier meeting, returning non-zero while keeping the committed merge.
+        let m_extra = make_meeting(99, true);
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            tx.create_meeting_dir(&m_extra)?;
+            tx.save_meeting(&m_extra)?;
+            index.upsert_meeting(tx, &m_extra)
+        })
+        .unwrap();
+        let (code, err) = run(
+            tmp.path(),
+            &[
+                "speakers",
+                "merge",
+                "--auto",
+                m_extra.id.as_str(),
+                "m-ffffff",
+            ],
+        );
+        assert_ne!(code, 0, "{err}");
+        assert_eq!(err["error"]["code"], "not_found", "{err}");
+        assert_eq!(
+            lib.load_meeting(&m_extra.id).unwrap().speaker_groups.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn speakers_merge_auto_runs_after_identity_on_assignment_only_repair_and_partial_fatal() {
+        use broscribe_core::config::{Config, Retention};
+        use broscribe_core::index::Index;
+        use broscribe_core::schema::{
+            Assignment, Centroid, GroupOrigin, Handling, Meeting, ProcessingStatus, Recording,
+            RecordingState, Segment, Source, Speaker, SpeakerGroup, sha256_hex,
+        };
+        use broscribe_core::{MeetingId, PersonId, SpeakerId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        config.identity.entry(model.clone()).or_default().auto_merge = Some(0.8);
+        // Immediate retention deletes owned recordings ONLY for meetings whose
+        // `TranscriptRevision` reaches `after_identity` -> `retain_publications`.
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        config.save(&tmp.path().join("data")).unwrap();
+
+        let ana = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "Ana Example");
+        let audio_bytes = b"synthetic owned recording payload";
+        let audio_sha = sha256_hex(audio_bytes);
+
+        let attach_recording = |dir: &Path, m: &mut Meeting| {
+            m.recording = Some(Recording {
+                state: RecordingState::Available,
+                handling: Handling::Copy,
+                path: std::path::PathBuf::from("audio.wav"),
+                original_path: None,
+                sha256: audio_sha.clone(),
+                bytes: audio_bytes.len() as u64,
+                source_sha256: None,
+                sources: Vec::new(),
+                retention_override: None,
+                delete_after: None,
+            });
+            let file = dir.join("audio.wav");
+            std::fs::write(&file, audio_bytes).unwrap();
+            broscribe_core::ledger::Store::library(lib.root())
+                .record(
+                    &broscribe_core::ledger::Owner::Meeting(m.id.clone()),
+                    &file,
+                    broscribe_core::ledger::Kind::Recording,
+                )
+                .unwrap();
+        };
+
+        // 1) Assignment-only repair: existing group `(S1, S2)` where S1 has an
+        // Auto assignment to Ana that member S2 rejected. Neither `groups_added`
+        // nor `speakers_after` changes, yet `after_identity` must still run!
+        let repair_id = MeetingId::parse("m-00a101").unwrap();
+        let mut m_repair = Meeting::new(
+            repair_id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m_repair.processing.status = ProcessingStatus::Done;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let mut spk1 = Speaker::new(s1, "t0");
+        spk1.talk_s = 10.0;
+        spk1.person_id = Some(ana.id.clone());
+        spk1.assignment = Assignment::Auto;
+        spk1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        let mut spk2 = Speaker::new(s2, "t0");
+        spk2.talk_s = 10.0;
+        spk2.rejected_person_ids.push(ana.id.clone());
+        spk2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        m_repair.speakers = vec![spk1, spk2];
+        m_repair.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: s1,
+            members: vec![s2],
+            origin: GroupOrigin::Auto { score: 0.95 },
+            at: m_repair.created_at,
+        });
+        m_repair.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 2.0,
+            text: "hello".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+
+        // 2) Targeted partial fatal: m_partial groups cleanly before `m-ffffff`
+        // fails with `not_found`; `after_identity` must still run for m_partial.
+        let partial_id = MeetingId::parse("m-00a102").unwrap();
+        let mut m_partial = Meeting::new(
+            partial_id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m_partial.processing.status = ProcessingStatus::Done;
+        let mut ps1 = Speaker::new(s1, "t0");
+        ps1.talk_s = 10.0;
+        ps1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        let mut ps2 = Speaker::new(s2, "t0");
+        ps2.talk_s = 10.0;
+        ps2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        m_partial.speakers = vec![ps1, ps2];
+        m_partial.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 2.0,
+            text: "world".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+
+        let (repair_dir, partial_dir) = lib
+            .write(|tx| {
+                tx.save_person(&ana)?;
+                let d1 = tx.create_meeting_dir(&m_repair)?;
+                let d2 = tx.create_meeting_dir(&m_partial)?;
+                Ok((d1, d2))
+            })
+            .unwrap();
+        attach_recording(&repair_dir, &mut m_repair);
+        attach_recording(&partial_dir, &mut m_partial);
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            tx.save_meeting(&m_repair)?;
+            index.upsert_meeting(tx, &m_repair)?;
+            tx.save_meeting(&m_partial)?;
+            index.upsert_meeting(tx, &m_partial)
+        })
+        .unwrap();
+
+        let repair_audio = lib.meeting_dir(&repair_id).unwrap().join("audio.wav");
+        let partial_audio = lib.meeting_dir(&partial_id).unwrap().join("audio.wav");
+        assert!(repair_audio.exists());
+        assert!(partial_audio.exists());
+
+        // Run assignment-only repair via `--auto --all`? Run targeted on m_repair
+        // first so m_partial stays untouched for step 2.
+        let (code, value) = run(
+            tmp.path(),
+            &["speakers", "merge", "--auto", repair_id.as_str()],
+        );
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["groups_added"], 0, "{value}");
+        assert_eq!(
+            lib.load_meeting(&repair_id)
+                .unwrap()
+                .speaker(s1)
+                .unwrap()
+                .person_id,
+            None
+        );
+        assert!(
+            !repair_audio.exists(),
+            "assignment-only repair publication must trigger after_identity retention"
+        );
+
+        // Run targeted batch where m_partial commits before m-ffffff fails.
+        let (code, err) = run(
+            tmp.path(),
+            &[
+                "speakers",
+                "merge",
+                "--auto",
+                partial_id.as_str(),
+                "m-ffffff",
+            ],
+        );
+        assert_ne!(code, 0, "{err}");
+        assert_eq!(err["error"]["code"], "not_found", "{err}");
+        assert!(
+            !partial_audio.exists(),
+            "committed meeting before targeted fatal error must still receive after_identity follow-up"
+        );
+
+        // 3) Under `--all`, a post-save follow-up failure (e.g. voiceprints
+        // dir sync error) after auto-grouping adds a group (`groups_added == 1`)
+        // and repairs a rejected assignment must report the committed outcome
+        // with `follow_up_error` (never `skipped`), preserve `groups_added` in
+        // both the row and aggregate total, and still trigger `after_identity`.
+        let late_id = MeetingId::parse("m-00a103").unwrap();
+        let mut m_late = Meeting::new(
+            late_id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m_late.processing.status = ProcessingStatus::Done;
+        let mut ls1 = Speaker::new(s1, "t0");
+        ls1.talk_s = 10.0;
+        ls1.person_id = Some(ana.id.clone());
+        ls1.assignment = Assignment::Auto;
+        ls1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        let mut ls2 = Speaker::new(s2, "t0");
+        ls2.talk_s = 10.0;
+        ls2.rejected_person_ids.push(ana.id.clone());
+        ls2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        m_late.speakers = vec![ls1, ls2];
+        m_late.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 2.0,
+            text: "late".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        let late_dir = lib
+            .write(|tx| {
+                let d = tx.create_meeting_dir(&m_late)?;
+                let weak = broscribe_core::schema::Voiceprint {
+                    id: "vp-weak-late".into(),
+                    model: model.clone(),
+                    dim: 4,
+                    vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+                    source: broscribe_core::schema::VoiceprintSource {
+                        kind: broscribe_core::schema::VoiceprintKind::Auto,
+                        meeting_id: Some(late_id.clone()),
+                        sha256: None,
+                        start: 0.0,
+                        end: 2.0,
+                        ranges: Vec::new(),
+                        speaker_id: Some(s1),
+                        speaker_track: Some("t0".into()),
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: broscribe_core::schema::Strength::Weak,
+                    created_at: broscribe_core::schema::now(),
+                };
+                tx.upsert_voiceprints(&ana.id, vec![weak])?;
+                Ok(d)
+            })
+            .unwrap();
+        attach_recording(&late_dir, &mut m_late);
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            tx.save_meeting(&m_late)?;
+            index.upsert_meeting(tx, &m_late)
+        })
+        .unwrap();
+        let late_audio = late_dir.join("audio.wav");
+        assert!(late_audio.exists());
+
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(
+            broscribe_core::paths::VOICEPRINTS_JSON,
+        ));
+        let (code, value) = run(tmp.path(), &["speakers", "merge", "--auto", "--all"]);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(
+            value["groups_added"], 1,
+            "aggregate groups_added must include CommittedWithError: {value}"
+        );
+        let late_row = value["meetings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["meeting_id"] == late_id.as_str())
+            .expect("late meeting row");
+        assert_eq!(late_row["groups_added"], 1, "{late_row}");
+        assert!(
+            late_row["follow_up_error"].is_string(),
+            "committed late failure must report follow_up_error: {late_row}"
+        );
+        assert!(
+            late_row.get("skipped").is_none() || late_row["skipped"].is_null(),
+            "committed meeting must not be reported as skipped: {late_row}"
+        );
+        assert!(
+            !late_audio.exists(),
+            "committed late failure under --all must still receive after_identity retention"
+        );
     }
 }

@@ -16,6 +16,18 @@ pub(super) struct DockView {
     pub chips: Vec<Chip>,
 }
 
+/// Cache key covering every input to [`RecordingPanel::dock_view`] so 1 Hz
+/// elapsed ticks and note/tag keystrokes skip rebuilding dock people & chips.
+#[derive(Clone, PartialEq)]
+pub(super) struct DockViewKey {
+    session_id: String,
+    dock_revision: u64,
+    matched: bool,
+    dock_known_generation: u64,
+    confirmed: Vec<(String, String)>,
+    dock_target: DockTarget,
+}
+
 pub(super) struct SpeakingDock {
     pub now: AnyElement,
     pub people: AnyElement,
@@ -89,6 +101,8 @@ impl RecordingPanel {
                     && *this.dock_known != known
                 {
                     this.dock_known = Rc::new(known);
+                    this.dock_known_generation = this.dock_known_generation.wrapping_add(1);
+                    this.dock_view_cache = None;
                     cx.notify();
                 }
             })
@@ -98,12 +112,13 @@ impl RecordingPanel {
     }
 
     /// The dock's target and chips now; `None` without an active recording.
-    pub(super) fn dock_view(&mut self, cx: &App) -> Option<DockView> {
+    pub(super) fn dock_view(&mut self, cx: &App) -> Option<Rc<DockView>> {
         let model = self.model(cx);
         let recording = model.recording.as_ref()?;
         let session = &recording.session_id;
         if self.dock_order.0.as_ref() != Some(session) {
             self.dock_order = (Some(session.clone()), Vec::new());
+            self.dock_view_cache = None;
         }
         let matched = self.library_link_revision(cx).is_some();
         let confirmed: Vec<(String, String)> = self
@@ -112,10 +127,23 @@ impl RecordingPanel {
             .filter(|_| matched)
             .map(|(id, person)| (id.clone(), person.name.clone()))
             .collect();
+        let key = DockViewKey {
+            session_id: session.clone(),
+            dock_revision: model.dock_revision(),
+            matched,
+            dock_known_generation: self.dock_known_generation,
+            confirmed,
+            dock_target: self.dock_target.clone(),
+        };
+        if let Some((cached_key, cached)) = &self.dock_view_cache
+            && *cached_key == key
+        {
+            return Some(Rc::clone(cached));
+        }
         let people = dock::people(DockInputs {
             observed: &recording.observed_roster,
             expected: &recording.expected_roster,
-            confirmed: &confirmed,
+            confirmed: &key.confirmed,
             turns: &model.turns,
             known: if matched { &self.dock_known } else { &[] },
         });
@@ -126,11 +154,13 @@ impl RecordingPanel {
             target = None;
         }
         let chips = dock::chips(people, &model.turns, target);
-        Some(DockView {
+        let view = Rc::new(DockView {
             target: target.cloned(),
             retargeted,
             chips,
-        })
+        });
+        self.dock_view_cache = Some((key, Rc::clone(&view)));
+        Some(view)
     }
 
     fn dock_paused(&self, cx: &App) -> bool {
@@ -228,8 +258,8 @@ impl RecordingPanel {
             if self.library_link_is_current(Some(*revision), cx)
                 && self
                     .dock_view(cx)
-                    .and_then(|view| view.target)
-                    .is_some_and(|turn| ShownTurn::of(&turn) == *shown)
+                    .and_then(|view| view.target.as_ref().map(ShownTurn::of))
+                    .is_some_and(|turn| turn == *shown)
             {
                 self.run_shown_live_action(shown, Some(*revision), LiveAction::Confirm, window, cx);
             }
@@ -398,8 +428,9 @@ impl RecordingPanel {
                             }
                             let Some(current) = this.dock_view(cx).and_then(|view| {
                                 view.chips
-                                    .into_iter()
+                                    .iter()
                                     .find(|chip| chip.person.identity() == person.identity())
+                                    .cloned()
                             }) else {
                                 return;
                             };

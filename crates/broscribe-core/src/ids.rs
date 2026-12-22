@@ -71,6 +71,12 @@ macro_rules! hex_id {
                 id.0
             }
         }
+
+        impl std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
     };
 }
 

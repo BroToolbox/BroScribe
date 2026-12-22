@@ -2885,3 +2885,267 @@ fn bulk_rebuild_preserves_every_schema_index_and_matches_incremental_meetings_ft
     let incremental_fts = read_fts();
     assert_eq!(bulk_fts, incremental_fts);
 }
+
+#[test]
+fn attribution_only_upsert_updates_in_place_without_rewriting_utterance_rowids() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+
+    let read_rowids = || -> Vec<(i64, Option<String>)> {
+        let conn = Connection::open(Index::path(lib.root())).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, person_id FROM utterances WHERE meeting_id = ?1 ORDER BY id")
+            .unwrap();
+        stmt.query_map([M1], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let before = read_rowids();
+    assert!(!before.is_empty());
+
+    // Reassign speaker S1 to BRUNO without changing text or segment boundaries.
+    let s1 = SpeakerId::new(1).unwrap();
+    let mut m = lib.load_meeting(&mid(M1)).unwrap();
+    let sp = m.speakers.iter_mut().find(|s| s.id == s1).unwrap();
+    sp.person_id = Some(pid(BRUNO));
+    sp.assignment = Assignment::Confirmed;
+    lib.write(|tx| {
+        tx.save_meeting(&m)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+
+    let after = read_rowids();
+    assert_eq!(
+        before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "attribution-only upsert must update rows in place and keep utterance rowids"
+    );
+    assert!(
+        after.iter().any(|(_, p)| p.as_deref() == Some(BRUNO)),
+        "utterances.person_id should reflect the reassigned speaker"
+    );
+
+    // Both person-filtered search and FTS text search stay consistent.
+    let idx = reader(&lib);
+    let hits = idx
+        .search(&SearchQuery {
+            person: Some(BRUNO.to_owned()),
+            meeting: Some(mid(M1)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(!idx.search(&text("começa")).unwrap().is_empty());
+
+    // A structural text change still rewrites utterances_fts.
+    m.segments[0].text = "unique_structural_token_xyz".into();
+    lib.write(|tx| {
+        tx.save_meeting(&m)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    assert_eq!(
+        idx.search(&text("unique_structural_token_xyz"))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn upsert_people_skips_fts_on_metadata_edit_and_refreshes_name_and_self_changes() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+
+    let fts_rowid = || -> i64 {
+        let conn = Connection::open(Index::path(lib.root())).unwrap();
+        conn.query_row(
+            "SELECT rowid FROM meetings_fts WHERE meeting_id = ?1",
+            [M1],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // Editing non-display fields (company/role) must skip rewriting meetings_fts.
+    let rowid_before = fts_rowid();
+    let mut ana = lib.load_person(&pid(ANA)).unwrap();
+    ana.company = Some("Updated Corp".into());
+    lib.write(|tx| {
+        tx.save_person(&ana)?;
+        Index::open(tx.root())?.upsert_person(tx, &ana)
+    })
+    .unwrap();
+    assert_eq!(fts_rowid(), rowid_before);
+
+    // Renaming refreshes both meetings_fts and enrichment_fts.
+    ana.name = "Anastasia Renamed".into();
+    lib.write(|tx| {
+        tx.save_person(&ana)?;
+        Index::open(tx.root())?.upsert_person(tx, &ana)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    assert!(
+        idx.search_meetings(&text("Anastasia"))
+            .unwrap()
+            .iter()
+            .any(|m| m.meeting_id == mid(M1))
+    );
+
+    // Toggling `is_self` on a blank-named profile changes rendered enrichment
+    // text ("Me" vs "Voice 1"), so `upsert_person` must refresh `enrichment_fts`.
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    m1.enrichment = Some(crate::schema::Enrichment {
+        provider: "fake".into(),
+        model: Some("fake".into()),
+        requested_model: None,
+        model_reported: true,
+        created_at: ts("2026-11-10T12:00:00Z"),
+        stale: false,
+        revision: "rev-self".into(),
+        attribution_revision: String::new(),
+        line_people: Default::default(),
+        summary: "{{S1}} led the review".into(),
+        topics: Vec::new(),
+        keywords: Vec::new(),
+        tags: Vec::new(),
+        decisions: vec![crate::schema::Decision {
+            id: "d-self".into(),
+            text: "{{S1}} approved".into(),
+            at_s: 1.0,
+            by_speaker: Some(SpeakerId::new(1).unwrap()),
+            by_name: None,
+        }],
+        actions: Vec::new(),
+        instructions: None,
+        template_id: None,
+        template_name: None,
+    });
+    ana.name.clear();
+    ana.is_self = false;
+    lib.write(|tx| {
+        tx.save_person(&ana)?;
+        tx.save_meeting(&m1)?;
+        let mut idx = Index::open(tx.root())?;
+        idx.upsert_person(tx, &ana)?;
+        idx.upsert_meeting(tx, &m1)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    assert!(
+        idx.list_decisions(&DecisionQuery {
+            text: Some("Me approved".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+    drop(idx);
+
+    ana.is_self = true;
+    lib.write(|tx| {
+        tx.save_person(&ana)?;
+        Index::open(tx.root())?.upsert_person(tx, &ana)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    assert_eq!(
+        idx.list_decisions(&DecisionQuery {
+            text: Some("Me approved".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn numbered_mic_fts_matches_literal_and_legacy_alias_and_excludes_named() {
+    let (_tmp, lib) = setup();
+    let mut m_unnamed = lib.load_meeting(&mid(M1)).unwrap();
+    // Leave S1 unnamed on mic so enrichment renders `Voice 1 (mic)`.
+    let s1_id = SpeakerId::new(1).unwrap();
+    let s1 = m_unnamed
+        .speakers
+        .iter_mut()
+        .find(|s| s.id == s1_id)
+        .unwrap();
+    s1.track = "mic".into();
+    s1.person_id = None;
+    s1.assignment = Assignment::None;
+    m_unnamed.enrichment = Some(crate::schema::Enrichment {
+        provider: "fake".into(),
+        model: Some("fake".into()),
+        requested_model: None,
+        model_reported: true,
+        created_at: ts("2026-11-10T12:00:00Z"),
+        stale: false,
+        revision: "rev-1".into(),
+        attribution_revision: String::new(),
+        line_people: Default::default(),
+        summary: "{{S1}} summarized".into(),
+        topics: vec!["mic".into()],
+        keywords: Vec::new(),
+        tags: Vec::new(),
+        decisions: vec![crate::schema::Decision {
+            id: "d-mic".into(),
+            text: "{{S1}} approved rollout".into(),
+            at_s: 1.0,
+            by_speaker: Some(s1_id),
+            by_name: None,
+        }],
+        actions: vec![crate::schema::Action {
+            id: "a-mic".into(),
+            text: "{{S1}} ship patch".into(),
+            owner_speaker: Some(s1_id),
+            owner_name: None,
+            original_owner: None,
+            due_user_set: false,
+            due: None,
+            at_s: 2.0,
+            status: crate::schema::ActionStatus::Open,
+            status_source: Default::default(),
+            status_updated_at: None,
+            stale: false,
+        }],
+        instructions: None,
+        template_id: None,
+        template_name: None,
+    });
+    lib.write(|tx| tx.save_meeting(&m_unnamed)).unwrap();
+    rebuild(&lib);
+
+    let idx = reader(&lib);
+    let decs = idx
+        .list_decisions(&DecisionQuery {
+            text: Some("Voice 1 (mic) rollout".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(decs.len(), 1);
+    assert_eq!(decs[0].decision_id, "d-mic");
+
+    let acts = idx
+        .list_actions(&ActionQuery {
+            text: Some("Voice 1 (mic) patch".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].action_id, "a-mic");
+
+    // Different speaker number must not match S1.
+    assert!(
+        idx.list_decisions(&DecisionQuery {
+            text: Some("Voice 2 (mic) rollout".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+}

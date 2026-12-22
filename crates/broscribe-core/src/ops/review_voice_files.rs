@@ -53,7 +53,9 @@ impl Stamp {
 }
 
 pub(super) struct CachedIdentityProfile {
-    pub samples: Vec<(Voiceprint, Vec<f32>)>,
+    /// Confirmed samples with their decoded embedding vector and precomputed
+    /// `f64` L2 norm (for bit-exact `identity::cosine_with_norms`).
+    pub samples: Vec<(Voiceprint, Vec<f32>, f64)>,
     /// Indices into `samples` whose own independent-recording median scored
     /// strictly below the cached `similarity_floor` (empty when loaded without
     /// a floor for cross-person comparison only).

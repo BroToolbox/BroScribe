@@ -436,13 +436,16 @@ pub enum ApplyOutcome {
     /// Untokened replay matched a retired failure; active jobs stay untouched
     /// and the caller should reconcile against the queue/daemon.
     ReconcileOnly,
+    /// Only an already-active job's `fraction` moved: repaint progress bars
+    /// without rescanning `.queue/` or rebuilding activity announcements.
+    ProgressOnly,
     /// Visible job status changed.
     Changed,
 }
 
 impl ApplyOutcome {
     pub fn changed(self) -> bool {
-        self == Self::Changed
+        matches!(self, Self::Changed | Self::ProgressOnly)
     }
 }
 
@@ -685,7 +688,15 @@ impl JobsStatus {
                             job.message = ev.message;
                         }
                         if *job != before {
-                            ApplyOutcome::Changed
+                            if ev.event == ProgressEventKind::Progress
+                                && job.kind == before.kind
+                                && job.meeting_id == before.meeting_id
+                                && job.message == before.message
+                            {
+                                ApplyOutcome::ProgressOnly
+                            } else {
+                                ApplyOutcome::Changed
+                            }
                         } else {
                             ApplyOutcome::Ignored
                         }
@@ -3951,7 +3962,7 @@ mod tests {
                 ev(r#"{"event":"progress","job_id":"j-1","fraction":0.5}"#),
                 JobSource::LocalWorker
             ),
-            ApplyOutcome::Changed
+            ApplyOutcome::ProgressOnly
         );
         assert_eq!(
             s.apply(

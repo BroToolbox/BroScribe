@@ -461,21 +461,77 @@ fn merge_roster(
     union: &mut Vec<broscribe_readers::RosterMember>,
     snapshot: &[broscribe_readers::RosterMember],
 ) {
+    use std::collections::HashMap;
+
     use broscribe_readers::captions::folded_name;
+
+    if snapshot.is_empty() {
+        return;
+    }
+    let mut by_email: HashMap<String, usize> = HashMap::with_capacity(union.len());
+    let mut by_name_any: HashMap<String, usize> = HashMap::with_capacity(union.len());
+    let mut by_name_no_email: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut union_folded: Vec<String> = Vec::with_capacity(union.len() + snapshot.len());
+
+    for (idx, old) in union.iter().enumerate() {
+        if let Some(email) = old.email.as_deref() {
+            by_email.entry(email.to_ascii_lowercase()).or_insert(idx);
+        }
+        let folded = folded_name(&old.name);
+        by_name_any.entry(folded.clone()).or_insert(idx);
+        if old.email.is_none() {
+            by_name_no_email
+                .entry(folded.clone())
+                .or_default()
+                .push(idx);
+        }
+        union_folded.push(folded);
+    }
+
     for member in snapshot {
-        if let Some(existing) = union.iter_mut().find(|old| {
-            old.email
-                .as_deref()
-                .zip(member.email.as_deref())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                || (folded_name(&old.name) == folded_name(&member.name)
-                    && (old.email.is_none() || member.email.is_none()))
-        }) {
-            if existing.email.is_none() {
+        let email_key = member.email.as_deref().map(str::to_ascii_lowercase);
+        let folded = folded_name(&member.name);
+        let email_match = email_key
+            .as_deref()
+            .and_then(|key| by_email.get(key).copied());
+        let name_match = if email_key.is_none() {
+            by_name_any.get(&folded).copied()
+        } else {
+            by_name_no_email
+                .get(&folded)
+                .and_then(|indices| indices.first().copied())
+        };
+        let found = match (email_match, name_match) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(idx) = found {
+            let existing = &mut union[idx];
+            if existing.email.is_none()
+                && let Some(key) = email_key
+            {
                 existing.email = member.email.clone();
+                by_email
+                    .entry(key)
+                    .and_modify(|cur| *cur = (*cur).min(idx))
+                    .or_insert(idx);
+                if let Some(indices) = by_name_no_email.get_mut(&union_folded[idx]) {
+                    indices.retain(|&i| i != idx);
+                }
             }
             existing.is_self |= member.is_self;
         } else {
+            let idx = union.len();
+            if let Some(key) = email_key {
+                by_email.entry(key).or_insert(idx);
+            } else {
+                by_name_no_email
+                    .entry(folded.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            by_name_any.entry(folded.clone()).or_insert(idx);
+            union_folded.push(folded);
             union.push(member.clone());
         }
     }
@@ -595,5 +651,41 @@ mod tests {
                 "{helper}"
             );
         }
+    }
+
+    #[test]
+    fn merge_roster_email_upgrade_keeps_earliest_member_precedence() {
+        let mut union = vec![
+            broscribe_readers::RosterMember {
+                name: "Alice Example".into(),
+                email: None,
+                is_self: false,
+            },
+            broscribe_readers::RosterMember {
+                name: "Other Example".into(),
+                email: Some("a@example.test".into()),
+                is_self: false,
+            },
+        ];
+        let snapshot = vec![
+            broscribe_readers::RosterMember {
+                name: "Alice Example".into(),
+                email: Some("a@example.test".into()),
+                is_self: false,
+            },
+            broscribe_readers::RosterMember {
+                name: "Bob Example".into(),
+                email: Some("a@example.test".into()),
+                is_self: true,
+            },
+        ];
+        merge_roster(&mut union, &snapshot);
+        assert_eq!(union.len(), 2);
+        assert_eq!(union[0].email.as_deref(), Some("a@example.test"));
+        assert!(
+            union[0].is_self,
+            "earliest upgraded member must win is_self"
+        );
+        assert!(!union[1].is_self);
     }
 }

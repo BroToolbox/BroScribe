@@ -678,10 +678,16 @@ impl Library {
     /// segment, word, and overlap entry while discarding allocations). Never
     /// save the returned [`Meeting`] back to disk.
     pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_without_segments(id).map(|(_, m)| m)
+    }
+
+    /// Like [`Self::load_meeting_without_segments`], also returning the
+    /// meeting's folder from the same single read.
+    pub fn find_meeting_without_segments(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.find_meeting_with(
             id,
             |d| self.load_meeting_candidate_without_segments(d),
-            |_, m| m,
+            |d, m| (d, m),
         )
     }
 
@@ -716,7 +722,7 @@ impl Library {
     /// Reads a canonical meeting when present, validating and discarding
     /// `segments` (including `words` and `speech_overlap`) to avoid allocating
     /// transcript text when only metadata or identity references are inspected.
-    fn load_meeting_candidate_without_segments(&self, dir: &Path) -> Result<Option<Meeting>> {
+    pub fn load_meeting_candidate_without_segments(&self, dir: &Path) -> Result<Option<Meeting>> {
         Self::load_meeting_candidate_with(dir, |d| self.load_meeting_without_segments_at(d))
     }
 
@@ -994,6 +1000,105 @@ impl Library {
         }
     }
 
+    /// Counts a person's stored voiceprints without allocating base64 vectors,
+    /// using the same schema-version default and field validation as
+    /// [`Self::voiceprint_summary`].
+    pub fn voiceprint_count(&self, id: &PersonId) -> Result<usize> {
+        self.voiceprint_summary(id).map(|(_, count, _)| count)
+    }
+
+    /// Lightweight voiceprint metadata summary `(owner_id, count, has_enrollment)`
+    /// without allocating base64 embedding vectors, while preserving the
+    /// canonical `Voiceprints` v1 schema default and required-field validation.
+    pub fn voiceprint_summary(&self, id: &PersonId) -> Result<(PersonId, usize, bool)> {
+        #[derive(Default)]
+        struct IgnoredStr;
+        impl<'de> serde::Deserialize<'de> for IgnoredStr {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct StrVisitor;
+                impl serde::de::Visitor<'_> for StrVisitor {
+                    type Value = IgnoredStr;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a string")
+                    }
+                    fn visit_str<E: serde::de::Error>(
+                        self,
+                        _v: &str,
+                    ) -> std::result::Result<IgnoredStr, E> {
+                        Ok(IgnoredStr)
+                    }
+                }
+                deserializer.deserialize_str(StrVisitor)
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct SourceSummary {
+            kind: schema::VoiceprintKind,
+            #[serde(default, rename = "meeting_id")]
+            _meeting_id: Option<MeetingId>,
+            #[serde(default, rename = "sha256")]
+            _sha256: Option<IgnoredStr>,
+            #[serde(rename = "start")]
+            _start: f64,
+            #[serde(rename = "end")]
+            _end: f64,
+            #[serde(default, rename = "ranges")]
+            _ranges: Vec<[f32; 2]>,
+            #[serde(default, rename = "speaker_id")]
+            _speaker_id: Option<crate::SpeakerId>,
+            #[serde(default, rename = "speaker_track")]
+            _speaker_track: Option<IgnoredStr>,
+            #[serde(default, rename = "speaker_namespace")]
+            _speaker_namespace: IgnoredStr,
+            #[serde(default, rename = "line")]
+            _line: Option<schema::SegmentFingerprint>,
+        }
+        #[derive(serde::Deserialize)]
+        struct VoiceprintEntrySummary {
+            #[serde(rename = "id")]
+            _id: IgnoredStr,
+            #[serde(rename = "model")]
+            _model: IgnoredStr,
+            #[serde(rename = "dim")]
+            _dim: usize,
+            #[serde(rename = "vector_b64")]
+            _vector_b64: IgnoredStr,
+            source: SourceSummary,
+            #[serde(default, rename = "device")]
+            _device: Option<IgnoredStr>,
+            #[serde(rename = "strength")]
+            _strength: schema::Strength,
+            #[serde(rename = "created_at")]
+            _created_at: chrono::DateTime<chrono::FixedOffset>,
+        }
+        #[derive(serde::Deserialize)]
+        struct VoiceprintsSummary {
+            #[serde(default = "schema::v1")]
+            schema_version: u32,
+            person_id: PersonId,
+            #[serde(default)]
+            embeddings: Vec<VoiceprintEntrySummary>,
+            #[serde(default, rename = "removed_confirmations")]
+            _removed_confirmations: BTreeMap<String, schema::ConfirmationRemoval>,
+        }
+        let path = self.person_dir(id).join(paths::VOICEPRINTS_JSON);
+        match fsutil::read_json::<VoiceprintsSummary>(&path) {
+            Ok(v) => {
+                schema::check_voiceprints_schema_version(v.schema_version)?;
+                let count = v.embeddings.len();
+                let enrolled = v
+                    .embeddings
+                    .iter()
+                    .any(|e| e.source.kind == schema::VoiceprintKind::Enrollment);
+                Ok((v.person_id, count, enrolled))
+            }
+            Err(Error::NotFound(_)) => Ok((id.clone(), 0, false)),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Case-insensitive e-mail match.
     pub fn find_person_by_email(&self, email: &str) -> Result<Option<Person>> {
         let email = fold(email);
@@ -1027,10 +1132,56 @@ impl Library {
         Ok(PeopleLookup::new(self.list_people()?))
     }
 
+    /// Loads only the person profiles referenced by `meeting` (speakers,
+    /// suggestions, line attributions, participants and live attributions),
+    /// avoiding reading every `people/*/person.md` in large libraries when no
+    /// name-based cross-library filter is active. Matches [`Self::list_people`]
+    /// semantics: checks that `person.md` is a regular file and logs/skips
+    /// unreadable or malformed profiles so one broken profile never blocks a
+    /// readable transcript.
+    pub fn people_lookup_for_meeting(&self, meeting: &Meeting) -> Result<PeopleLookup> {
+        let mut ids: BTreeSet<&PersonId> = BTreeSet::new();
+        for s in &meeting.speakers {
+            if let Some(pid) = &s.person_id {
+                ids.insert(pid);
+            }
+            if let Some(sug) = &s.suggestion {
+                ids.insert(&sug.person_id);
+            }
+        }
+        for u in &meeting.utterance_people {
+            ids.insert(&u.person_id);
+        }
+        for p in &meeting.participants {
+            if let Some(pid) = &p.person_id {
+                ids.insert(pid);
+            }
+        }
+        for r in &meeting.live_attributions {
+            if let Some(pid) = &r.person_id {
+                ids.insert(pid);
+            }
+        }
+        let mut people = Vec::with_capacity(ids.len());
+        for pid in ids {
+            let path = self.person_dir(pid).join(paths::PERSON_MD);
+            let person = canonical_file_present(&path)
+                .and_then(|present| present.then(|| self.load_person(pid)).transpose());
+            match person {
+                Ok(Some(person)) => people.push(person),
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::warn!(person = pid.as_str(), "skipping unreadable person file");
+                }
+            }
+        }
+        Ok(PeopleLookup::new(people))
+    }
+
     /// Prepares library-wide checks once for batch [`Self::preflight_meeting_record_update_with`]
     /// calls so planning across many meetings avoids reloading every `person.md`,
     /// reading the pending merge file, and canonicalizing the store root per meeting.
-    pub(crate) fn prepare_meeting_update_preflight(&self) -> MeetingUpdatePreflight {
+    pub fn prepare_meeting_update_preflight(&self) -> MeetingUpdatePreflight {
         let pending_source =
             crate::ops::pending_meeting_write_source(self).map_err(|e| StoredError::from_error(&e));
         let people_ok = self
@@ -1058,7 +1209,7 @@ impl Library {
     }
 
     /// [`Self::preflight_meeting_record_update`] reusing hoisted library-wide checks.
-    pub(crate) fn preflight_meeting_record_update_with(
+    pub fn preflight_meeting_record_update_with(
         &self,
         dir: &Path,
         meeting: &Meeting,
@@ -1254,8 +1405,12 @@ impl TolerantMeetingLookup<'_> {
     /// Loads `id` without deserializing `segments[*].words`, for read-only
     /// views (Today, People) that never inspect word-level timestamps.
     pub fn load_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_without_words(id).map(|(_, meeting)| meeting)
+    }
+
+    /// Like [`Self::load_without_words`], also returning the verified folder path.
+    pub fn find_without_words(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.or_skipped(self.lookup.find_without_words(id))
-            .map(|(_, meeting)| meeting)
     }
 
     /// Returns the verified folder path for `id`.
@@ -1416,7 +1571,25 @@ impl WriteTx<'_> {
         Ok(self.find_meeting(id)?.1)
     }
 
+    /// Authoritative folder and metadata-only record for `id` (skipping
+    /// `segments`/`words`), with the same conflicting-folder checks as
+    /// [`Self::meeting_dir`].
+    pub(crate) fn find_meeting_without_segments(
+        &self,
+        id: &MeetingId,
+    ) -> Result<(PathBuf, Meeting)> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_segments(d))
+    }
+
     fn find_meeting(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate(d))
+    }
+
+    fn find_meeting_with(
+        &self,
+        id: &MeetingId,
+        load: impl Fn(&Path) -> Result<Option<Meeting>>,
+    ) -> Result<(PathBuf, Meeting)> {
         let hex = id.short_hex();
         let mut fresh = false;
         let mut skipped = Vec::new();
@@ -1437,7 +1610,7 @@ impl WriteTx<'_> {
             };
             let mut selected: Option<(PathBuf, Option<Meeting>)> = None;
             for dir in candidates {
-                let meeting = self.lib.load_meeting_candidate(&dir)?;
+                let meeting = load(&dir)?;
                 if meeting.as_ref().is_some_and(|meeting| meeting.id != *id)
                     || (meeting.is_none() && !crate::cleanup::present_or_unknown(&dir))
                 {
@@ -1485,26 +1658,55 @@ impl WriteTx<'_> {
     /// change (once per transaction). Returns `true` when this call newly
     /// added `item` to `.index/pending.json`.
     pub(crate) fn index_changed(&self, item: IndexItem) -> Result<bool> {
-        let mut st = self.state();
-        st.index_synced.remove(&item);
-        if !st.index_marked.contains(&item) {
-            let added = crate::index::mark_pending(self.root(), &item)?;
-            st.index_marked.insert(item);
-            return Ok(added);
+        Ok(!self.index_changed_batch(&[item])?.is_empty())
+    }
+
+    /// Batch variant of [`Self::index_changed`] that records all newly marked
+    /// items in `.index/pending.json` with a single atomic write.
+    pub(crate) fn index_changed_batch(&self, items: &[IndexItem]) -> Result<Vec<IndexItem>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(false)
+        let mut st = self.state();
+        let mut seen = BTreeSet::new();
+        let mut to_mark = Vec::new();
+        for item in items {
+            st.index_synced.remove(item);
+            if !st.index_marked.contains(item) && seen.insert(item.clone()) {
+                to_mark.push(item.clone());
+            }
+        }
+        if to_mark.is_empty() {
+            return Ok(Vec::new());
+        }
+        let added = crate::index::mark_pending_batch(self.root(), &to_mark)?;
+        for item in to_mark {
+            st.index_marked.insert(item);
+        }
+        Ok(added)
     }
 
     /// Rolls back a pending-repair mark that this transaction newly added when
     /// the write failed before changing any canonical file.
     pub(crate) fn index_unmark(&self, item: &IndexItem) {
+        self.index_unmark_batch(std::slice::from_ref(item));
+    }
+
+    /// Batch variant of [`Self::index_unmark`] removing all listed items in a
+    /// single `.index/pending.json` update.
+    pub(crate) fn index_unmark_batch(&self, items: &[IndexItem]) {
+        if items.is_empty() {
+            return;
+        }
         {
             let mut st = self.state();
-            st.index_marked.remove(item);
-            st.index_synced.remove(item);
+            for item in items {
+                st.index_marked.remove(item);
+                st.index_synced.remove(item);
+            }
         }
-        let one = BTreeSet::from([item.clone()]);
-        if let Err(e) = crate::index::clear_pending(self.root(), &one) {
+        let batch: BTreeSet<IndexItem> = items.iter().cloned().collect();
+        if let Err(e) = crate::index::clear_pending(self.root(), &batch) {
             tracing::warn!(
                 code = e.code(),
                 "could not roll back the index's pending-repair list"
@@ -1944,6 +2146,126 @@ impl WriteTx<'_> {
         saved
     }
 
+    /// Writes a batch of `person.md` profiles with one pending-merge check,
+    /// one O(1)-tracked hue pass, one `.index/pending.json` batch mark, and
+    /// one `people/` directory sync for newly created person folders.
+    ///
+    /// As in [`Self::save_person_with_notes`], if writing `.index/pending.json`
+    /// renames the file into place before its directory sync fails, the newly
+    /// marked IDs stay conservatively listed for the next index repair with no
+    /// canonical data loss. Once `.index/pending.json` is recorded, any failure
+    /// mid-batch rolls back newly added marks for unwritten profiles while
+    /// preserving marks for published profiles and pre-existing pending items.
+    pub fn save_people_batch(&mut self, batch: &[(&Person, &str)]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&PersonId> = batch.iter().map(|(person, _)| &person.id).collect();
+        crate::ops::check_profile_writes(self.lib, &ids)?;
+
+        let mut hue_counts: Option<[usize; schema::PERSON_HUES as usize]> = None;
+        let mut planned_hues: HashMap<PersonId, u8> = HashMap::with_capacity(batch.len());
+        let mut prepared: Vec<(PersonId, PathBuf, String)> = Vec::with_capacity(batch.len());
+        let mut index_items: Vec<IndexItem> = Vec::with_capacity(batch.len());
+
+        for &(person, notes) in batch {
+            self.capture_review_person(&person.id)?;
+            let mut copy = person.clone();
+            let hue = if let Some(&h) = planned_hues.get(&copy.id) {
+                h
+            } else {
+                match self.lib.load_person(&copy.id) {
+                    Ok(stored) => stored.hue(),
+                    Err(Error::NotFound(_)) => {
+                        let counts = match hue_counts.as_mut() {
+                            Some(counts) => counts,
+                            None => {
+                                let mut c = [0usize; schema::PERSON_HUES as usize];
+                                for existing in self.lib.list_people()? {
+                                    c[usize::from(existing.hue() - 1)] += 1;
+                                }
+                                hue_counts.insert(c)
+                            }
+                        };
+                        let h = match copy.hue {
+                            Some(hue @ 1..=schema::PERSON_HUES) => hue,
+                            _ => {
+                                let (index, _) = counts
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(index, count)| (**count, *index))
+                                    .expect("there are hues");
+                                index as u8 + 1
+                            }
+                        };
+                        counts[usize::from(h - 1)] += 1;
+                        h
+                    }
+                    Err(_) => copy.hue(),
+                }
+            };
+            planned_hues.insert(copy.id.clone(), hue);
+            copy.hue = Some(hue);
+            let text = render_person_md(&copy, notes)?;
+            self.before_merge_write(&copy.id, paths::PERSON_MD, Some(text.as_bytes()))?;
+            let dir = self.lib.person_dir(&copy.id);
+            index_items.push(IndexItem::Person(copy.id.clone()));
+            prepared.push((copy.id, dir, text));
+        }
+
+        let newly_marked = self.index_changed_batch(&index_items)?;
+        let people_root = self.lib.people_dir();
+        if let Err(err) = fsutil::create_dir_durable(&people_root) {
+            self.index_unmark_batch(&newly_marked);
+            return Err(err);
+        }
+
+        let mut created_any_dir = false;
+        for (_, dir, _) in &prepared {
+            if !dir.exists() {
+                if let Err(err) = fs::create_dir_all(dir).map_err(|e| Error::io_at(dir, e)) {
+                    self.index_unmark_batch(&newly_marked);
+                    return Err(err);
+                }
+                created_any_dir = true;
+            }
+        }
+        if created_any_dir && let Err(err) = fsutil::sync_dir(&people_root) {
+            self.index_unmark_batch(&newly_marked);
+            return Err(err);
+        }
+
+        let mut published: BTreeSet<PersonId> = BTreeSet::new();
+        let mut result = Ok(());
+        for (id, dir, text) in prepared {
+            let mut wrote_record = false;
+            let saved = fsutil::write_atomic_tracked(
+                &dir.join(paths::PERSON_MD),
+                text.as_bytes(),
+                &mut wrote_record,
+            );
+            if wrote_record {
+                published.insert(id);
+            }
+            if let Err(err) = saved {
+                result = Err(err);
+                break;
+            }
+        }
+        if result.is_err() && !newly_marked.is_empty() {
+            let to_unmark: Vec<IndexItem> = newly_marked
+                .into_iter()
+                .filter(|item| match item {
+                    IndexItem::Person(id) => !published.contains(id),
+                    _ => true,
+                })
+                .collect();
+            self.index_unmark_batch(&to_unmark);
+        }
+        self.state().people = None;
+        result
+    }
+
     /// The hue `person`'s file keeps: the one already stored (a hue never
     /// changes, whatever the caller passes), the derived one for a file
     /// written before hues existed, or the least-used hue for a new person.
@@ -2129,7 +2451,7 @@ impl WriteTx<'_> {
 }
 
 /// Hoisted library-wide checks shared across a batch of meeting record preflights.
-pub(crate) struct MeetingUpdatePreflight {
+pub struct MeetingUpdatePreflight {
     pending_source: std::result::Result<Option<PersonId>, StoredError>,
     people_ok: std::result::Result<(), StoredError>,
     store: std::result::Result<Option<crate::cleanup::StoreRoot>, StoredError>,
@@ -3699,5 +4021,176 @@ mod tests {
         value["segments"][0]["words"] = serde_json::json!([{}]);
         fs::write(&json_path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(lib.load_meeting_without_words_at(&dir).is_err());
+    }
+
+    #[test]
+    fn voiceprint_summary_matches_canonical_schema_and_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let pid = lib.new_person_id();
+        let person = Person::new(pid.clone(), "Legacy Voice");
+        lib.write(|tx| tx.save_person(&person)).unwrap();
+        let vp_path = lib.person_dir(&pid).join(paths::VOICEPRINTS_JSON);
+
+        // Legacy v1 file without `schema_version` must be accepted just like `load_voiceprints`.
+        let legacy = serde_json::json!({
+            "person_id": pid.as_str(),
+            "embeddings": [{
+                "id": "vp-1",
+                "model": "test-model",
+                "dim": 4,
+                "vector_b64": "AAAAAAAAAAAAAAAAAAAAAA==",
+                "source": {
+                    "kind": "enrollment",
+                    "start": 0.0,
+                    "end": 1.5
+                },
+                "strength": "confirmed",
+                "created_at": "2026-01-01T00:00:00+00:00"
+            }]
+        });
+        fs::write(&vp_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = lib.load_voiceprints(&pid).unwrap();
+        assert_eq!(loaded.embeddings.len(), 1);
+        assert_eq!(
+            lib.voiceprint_summary(&pid).unwrap(),
+            (pid.clone(), 1, true)
+        );
+        assert_eq!(lib.voiceprint_count(&pid).unwrap(), 1);
+
+        // Malformed embedding entry (missing required fields / wrong types) must fail.
+        let malformed = serde_json::json!({
+            "schema_version": 1,
+            "person_id": pid.as_str(),
+            "embeddings": [{ "source": { "kind": "enrollment" } }]
+        });
+        fs::write(&vp_path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(lib.load_voiceprints(&pid).is_err());
+        assert!(lib.voiceprint_summary(&pid).is_err());
+        assert!(lib.voiceprint_count(&pid).is_err());
+
+        // Non-string vector_b64 must fail without allocating.
+        let bad_vec = serde_json::json!({
+            "schema_version": 1,
+            "person_id": pid.as_str(),
+            "embeddings": [{
+                "id": "vp-1",
+                "model": "test-model",
+                "dim": 4,
+                "vector_b64": 12345,
+                "source": { "kind": "enrollment", "start": 0.0, "end": 1.5 },
+                "strength": "confirmed",
+                "created_at": "2026-01-01T00:00:00+00:00"
+            }]
+        });
+        fs::write(&vp_path, serde_json::to_vec(&bad_vec).unwrap()).unwrap();
+        assert!(lib.voiceprint_summary(&pid).is_err());
+
+        // Future schema_version must return Schema error.
+        let future = serde_json::json!({
+            "schema_version": schema::VOICEPRINTS_SCHEMA_VERSION + 1,
+            "person_id": pid.as_str(),
+            "embeddings": []
+        });
+        fs::write(&vp_path, serde_json::to_vec(&future).unwrap()).unwrap();
+        assert_eq!(lib.voiceprint_summary(&pid).unwrap_err().code(), "schema");
+        assert_eq!(lib.voiceprint_count(&pid).unwrap_err().code(), "schema");
+    }
+
+    #[test]
+    fn save_people_batch_balances_hues_and_rolls_back_only_unwritten_marks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let id0 = PersonId::parse("p-000001").unwrap();
+        let id1 = PersonId::parse("p-000002").unwrap();
+        let id2 = PersonId::parse("p-000003").unwrap();
+
+        // Save p0 first so it has a stored hue (1) and a pre-existing pending mark.
+        let mut p0 = Person::new(id0.clone(), "Zero Existing");
+        p0.hue = Some(1);
+        lib.write(|tx| tx.save_person_with_notes(&p0, "keep zero notes"))
+            .unwrap();
+
+        // Inject a post-rename dir sync failure on the first `person.md` written
+        // by the batch (p1): p1 is published on disk before the error, while p2
+        // is never written and p0 was already pending.
+        let p1 = Person::new(id1.clone(), "One Published");
+        let p2 = Person::new(id2.clone(), "Two Unwritten");
+        fsutil::fail_next_dir_sync_for(Some(paths::PERSON_MD));
+        let err = lib
+            .write(|tx| tx.save_people_batch(&[(&p1, "notes one"), (&p2, "notes two")]))
+            .unwrap_err();
+        assert_eq!(err.code(), "io");
+
+        // p1 was published and received the next least-used hue (2); p2 was never written.
+        let (loaded1, notes1) = lib.load_person_with_notes(&id1).unwrap();
+        assert_eq!(loaded1.hue, Some(2));
+        assert_eq!(notes1, "notes one");
+        assert!(lib.load_person(&id2).is_err());
+
+        // Pending repair must retain pre-existing p0 and published p1, and roll back unwritten p2.
+        let pending_path = lib
+            .root()
+            .join(paths::INDEX_DIR)
+            .join(crate::index::PENDING_REPAIR);
+        let pending: serde_json::Value = fsutil::read_json(&pending_path).unwrap();
+        let pending_people: Vec<&str> = pending["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(pending_people.contains(&id0.as_str()));
+        assert!(pending_people.contains(&id1.as_str()));
+        assert!(!pending_people.contains(&id2.as_str()));
+
+        // A clean retry saves p0 (preserving its hue & notes) and p2 (getting hue 3).
+        lib.write(|tx| tx.save_people_batch(&[(&p0, "keep zero notes"), (&p2, "notes two")]))
+            .unwrap();
+        let (loaded0, notes0) = lib.load_person_with_notes(&id0).unwrap();
+        let (loaded2, notes2) = lib.load_person_with_notes(&id2).unwrap();
+        assert_eq!(loaded0.hue, Some(1));
+        assert_eq!(notes0, "keep zero notes");
+        assert_eq!(loaded2.hue, Some(3));
+        assert_eq!(notes2, "notes two");
+    }
+
+    #[test]
+    fn people_lookup_for_meeting_skips_malformed_and_non_regular_person_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let good = ana();
+        let bad_id = PersonId::parse("p-b2b2b2").unwrap();
+        let dir_id = PersonId::parse("p-c3c3c3").unwrap();
+        let mut meeting = sample_meeting();
+        meeting.speakers[0].person_id = Some(good.id.clone());
+        meeting.speakers[1].person_id = Some(bad_id.clone());
+        meeting.participants.push(schema::Participant {
+            name: None,
+            email: None,
+            is_self: false,
+            person_id: Some(dir_id.clone()),
+            evidence: Vec::new(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&good)?;
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+
+        // Malformed frontmatter for `bad_id`, directory in place of `person.md`
+        // for `dir_id`: neither may fail a readable transcript lookup.
+        let bad_dir = lib.person_dir(&bad_id);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(paths::PERSON_MD), b"---\nnot valid: [yaml").unwrap();
+        fs::create_dir_all(lib.person_dir(&dir_id).join(paths::PERSON_MD)).unwrap();
+
+        let targeted = lib.people_lookup_for_meeting(&meeting).unwrap();
+        let full = lib.people_lookup().unwrap();
+        assert_eq!(targeted.display_name(&good.id), full.display_name(&good.id));
+        assert_eq!(targeted.display_name(&good.id), Some("Ana Example"));
+        assert_eq!(targeted.display_name(&bad_id), None);
+        assert_eq!(targeted.display_name(&dir_id), None);
     }
 }

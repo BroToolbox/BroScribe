@@ -4,7 +4,7 @@ use sonora::config::{EchoCanceller, EchoCanceller3Config};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::DspError;
-use crate::activity::{db, frame_energies, frame_len, mean_square};
+use crate::activity::{frame_energies, frame_len, mean_square};
 use crate::align::{AlignedReference, Alignment};
 
 /// Acceptance bar for full AEC (plan §12.9): echo return loss enhancement on
@@ -45,6 +45,14 @@ fn build_apm(rate: u32, stream_delay_ms: i32, aligned_known: bool) -> (AudioProc
     if aligned_known && (0..=500).contains(&stream_delay_ms) {
         aec3.delay.use_external_delay_estimator = true;
         aec3.delay.down_sampling_factor = 8;
+        // With `num_filters = 0` and default `refined.length_blocks = 13`,
+        // sonora-aec3's RenderDelayBuffer allocates 47 blocks (188 ms; 33-block
+        // max delay, with residual echo reading offset `delay + 14`). Keeping
+        // `stream_delay_ms <= 112` (28 blocks + up to 2 render-ahead blocks =
+        // 30; `30 + 14 = 44 < 47`) leaves 3+ blocks (12 ms) of ring margin.
+        if (0..=112).contains(&stream_delay_ms) {
+            aec3.delay.num_filters = 0;
+        }
     }
     let mut apm = AudioProcessing::builder()
         .config(config)
@@ -531,17 +539,24 @@ pub(crate) fn measured_erle_from_energies(
                 && eb[i].max(crate::activity::SILENCE_ENERGY) >= min_mic_e
         })
         .collect();
-    let reductions: Vec<f32> = eb
+    let mut ratios: Vec<f64> = eb
         .iter()
         .zip(ea)
         .zip(&measured)
         .filter(|(_, m)| **m)
-        .map(|((b, a), _)| db(*b) - db(*a))
+        .map(|((&b, &a), _)| {
+            f64::from(b.max(crate::activity::SILENCE_ENERGY))
+                / f64::from(a.max(crate::activity::SILENCE_ENERGY))
+        })
         .collect();
-    ErleMeasurement {
-        erle_db: crate::activity::quantile(&reductions, 0.5),
-        measured,
-    }
+    let erle_db = if ratios.is_empty() {
+        None
+    } else {
+        let idx = ((ratios.len() - 1) as f32 * 0.5).round() as usize;
+        let (_, &mut median_ratio, _) = ratios.select_nth_unstable_by(idx, f64::total_cmp);
+        Some((10.0 * median_ratio.log10()) as f32)
+    };
+    ErleMeasurement { erle_db, measured }
 }
 
 #[cfg(test)]

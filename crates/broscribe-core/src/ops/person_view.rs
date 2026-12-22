@@ -94,28 +94,9 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
         })
         .collect();
 
-    let candidates = index.person_meeting_candidates(id)?;
-    let wanted: HashSet<&MeetingId> = candidates.iter().map(|c| &c.meeting_id).collect();
-    let hexes: HashSet<&str> = candidates
-        .iter()
-        .map(|c| c.meeting_id.short_hex())
-        .collect();
-    let mut meetings = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        let candidate = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.rsplit_once('-'))
-            .is_some_and(|(_, hex)| hexes.contains(hex));
-        if !candidate {
-            continue;
-        }
-        let Ok(m) = lib.load_meeting_at(&dir) else {
-            continue;
-        };
-        if !wanted.contains(&m.id) {
-            continue;
-        }
+    let candidates = index.person_meeting_candidates_with_dirs(id)?;
+    let mut meetings = Vec::with_capacity(candidates.len());
+    let mut collect_meeting = |m: crate::schema::Meeting| {
         let speakers: Vec<SpeakerId> = effective_speakers(&m)
             .filter(|s| s.named_person() == Some(id))
             .map(|s| s.id)
@@ -129,7 +110,7 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
             .filter(|i| i.person_id.as_ref() == Some(id))
             .collect();
         if speakers.is_empty() && lines == 0 && live_review.is_empty() {
-            continue;
+            return;
         }
         meetings.push(PersonMeeting {
             // `fold` from +0.0: an empty float `sum` is -0.0, which would
@@ -144,6 +125,38 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
             lines,
             live_review,
         });
+    };
+    let mut missing: HashSet<&MeetingId> = HashSet::new();
+    for (candidate, rel_dir) in &candidates {
+        let dir = lib.root().join(rel_dir);
+        match lib.load_meeting_without_words_at(&dir) {
+            Ok(m) if m.id == candidate.meeting_id => collect_meeting(m),
+            _ => {
+                missing.insert(&candidate.meeting_id);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let hexes: HashSet<&str> = missing.iter().map(|mid| mid.short_hex()).collect();
+        for dir in lib.list_meeting_dirs()? {
+            let candidate = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.rsplit_once('-'))
+                .is_some_and(|(_, hex)| hexes.contains(hex));
+            if !candidate {
+                continue;
+            }
+            let Ok(m) = lib.load_meeting_without_words_at(&dir) else {
+                continue;
+            };
+            if missing.remove(&m.id) {
+                collect_meeting(m);
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
     }
     meetings.sort_by(|a, b| {
         b.started_at

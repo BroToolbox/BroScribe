@@ -1195,8 +1195,15 @@ pub(crate) fn command_menu(
 /// Everything the view shows, read off the main thread.
 #[derive(Clone, Debug)]
 pub struct MeetingData {
-    pub meeting: Meeting,
+    pub meeting: std::sync::Arc<Meeting>,
     pub lines: Vec<TranscriptLine>,
+    /// Pre-folded line texts computed once off the UI thread so Meeting Find
+    /// avoids Unicode normalization over the full transcript on every keystroke.
+    folded_line_texts: Vec<String>,
+    /// Unique `(speaker_key, first_line_index)` entries in appearance order,
+    /// precomputed off the UI thread so transcript filter controls avoid
+    /// scanning every line and allocating a `HashSet` on each paint.
+    transcript_speaker_keys: Vec<(String, usize)>,
     segment_indices: HashMap<u32, usize>,
     pub speakers: Vec<SpeakerRow>,
     speakers_without_evidence: Vec<SpeakerRow>,
@@ -1226,10 +1233,79 @@ pub struct MeetingData {
     /// The names given during the recording that were not applied and wait
     /// for the user's review ([`live_review_items`]), in decision order.
     pub live_review: Vec<LiveReviewItem>,
+    /// Segment IDs matching each pending live-review decision, computed off the
+    /// UI thread so opening a meeting never runs SHA-256 hashing on paint.
+    live_review_segments: BTreeMap<u64, Vec<u32>>,
     /// The known voice ([`ops::reference_clip`]) of each person a shown
     /// speaker's proposal or identity conflict names, so the meeting's voice
     /// can be compared with theirs. A person without one has no entry.
     pub reference_voices: BTreeMap<PersonId, ops::Clip>,
+}
+
+fn index_live_review_segments(
+    meeting: &Meeting,
+    live_review: &[LiveReviewItem],
+) -> BTreeMap<u64, Vec<u32>> {
+    if live_review.is_empty() {
+        return BTreeMap::new();
+    }
+    #[derive(Hash, PartialEq, Eq)]
+    struct FingerprintKey {
+        track: String,
+        start_bits: u64,
+        end_bits: u64,
+        text_sha256: String,
+    }
+    fn f64_key(v: f64) -> u64 {
+        if v == 0.0 { 0 } else { v.to_bits() }
+    }
+    let mut by_fingerprint: HashMap<FingerprintKey, Vec<usize>> =
+        HashMap::with_capacity(meeting.segments.len());
+    for (idx, segment) in meeting.segments.iter().enumerate() {
+        if !segment.start.is_finite() || !segment.end.is_finite() {
+            continue;
+        }
+        let fp = ops::segment_fingerprint(segment);
+        by_fingerprint
+            .entry(FingerprintKey {
+                track: fp.track,
+                start_bits: f64_key(fp.start),
+                end_bits: f64_key(fp.end),
+                text_sha256: fp.text_sha256,
+            })
+            .or_default()
+            .push(idx);
+    }
+    live_review
+        .iter()
+        .map(|item| {
+            let mut seen_keys: std::collections::HashSet<FingerprintKey> =
+                std::collections::HashSet::with_capacity(item.lines.len());
+            let mut matched: Vec<usize> = Vec::new();
+            for line in &item.lines {
+                if !line.start.is_finite() || !line.end.is_finite() {
+                    continue;
+                }
+                let key = FingerprintKey {
+                    track: line.track.clone(),
+                    start_bits: f64_key(line.start),
+                    end_bits: f64_key(line.end),
+                    text_sha256: line.text_sha256.clone(),
+                };
+                if let Some(indices) = by_fingerprint.get(&key)
+                    && seen_keys.insert(key)
+                {
+                    matched.extend_from_slice(indices);
+                }
+            }
+            matched.sort_unstable();
+            let segments = matched
+                .into_iter()
+                .map(|idx| meeting.segments[idx].id)
+                .collect();
+            (item.decision, segments)
+        })
+        .collect()
 }
 
 /// [`MeetingData::reference_voices`] of each person named by a shown
@@ -1396,10 +1472,34 @@ fn load_meeting_data_inner(
                 && (!playable || row.samples.is_empty())
         });
     let reference_voices = reference_voices(lib, cache_dir, &meeting, &speakers);
+    let lines = shown_lines(&meeting, &people);
+    let folded_line_texts = lines
+        .iter()
+        .map(|line| broscribe_core::names::fold_search_text(&line.text))
+        .collect();
+    let mut seen_speakers = std::collections::HashSet::new();
+    let mut transcript_speaker_keys = Vec::new();
+    for (ix, line) in lines.iter().enumerate() {
+        let key = saved_transcript::line_speaker_key(line);
+        if seen_speakers.insert(key.clone()) {
+            transcript_speaker_keys.push((key, ix));
+        }
+    }
+    let live_review = live_review_items(&meeting);
+    let live_review_segments = index_live_review_segments(&meeting, &live_review);
+    let segment_indices = meeting
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+    let participants = participant_chips(&meeting, &people);
+    let enrichment_stale = ops::enrichment_is_stale(&meeting);
+    let app_name = meeting.app.clone();
     Ok(MeetingData {
         reference_voices,
         library_tags,
-        app_name: meeting.app.clone(),
+        app_name,
         missing_folder,
         processing_job,
         cache_ahead,
@@ -1409,23 +1509,21 @@ fn load_meeting_data_inner(
         retention_pending: None,
         retention_pending_saved: false,
         neighbours,
-        lines: shown_lines(&meeting, &people),
-        segment_indices: meeting
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.id, i))
-            .collect(),
+        lines,
+        folded_line_texts,
+        transcript_speaker_keys,
+        segment_indices,
         speakers,
         speakers_without_evidence,
         voice_review: Ok(ops::MeetingVoiceReview::default()),
-        participants: participant_chips(&meeting, &people),
-        enrichment_stale: ops::enrichment_is_stale(&meeting),
+        participants,
+        enrichment_stale,
         enrich_job,
         grouping: GroupingView::default(),
-        live_review: live_review_items(&meeting),
+        live_review,
+        live_review_segments,
         people,
-        meeting,
+        meeting: std::sync::Arc::new(meeting),
         audio,
     })
 }
@@ -2745,8 +2843,12 @@ pub struct MeetingView {
     timeline: Vec<saved_transcript::Marker>,
     live_review_segments: BTreeMap<u64, Vec<u32>>,
     transcript_rem: gpui::Pixels,
+    transcript_hinted_width: Option<gpui::Pixels>,
     transcript_row_builds: saved_transcript::RowBuildCount,
     following_transcript: bool,
+    playback_away: bool,
+    playback_away_row: Option<usize>,
+    transcript_invalidated: bool,
     detail_focus: gpui::FocusHandle,
     transcript_cursor: Option<usize>,
     transcript_menu: Option<kit::RowPopup>,
@@ -2940,6 +3042,24 @@ impl MeetingView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
             }),
+            cx.observe(
+                &state.read(cx).model_catalog().clone(),
+                |this, catalog, cx| {
+                    let catalog = catalog.read(cx);
+                    if !catalog.loaded() || catalog.error().is_some() {
+                        return;
+                    }
+                    if let Some((model, result @ None)) = &mut this.word_tip_model {
+                        let accepts_words = catalog
+                            .list()
+                            .rows
+                            .iter()
+                            .any(|row| row.id == *model && row.accepts_hotwords == Some(true));
+                        *result = Some(accepts_words);
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(&state, window, |this, _, event, window, cx| {
                 if matches!(event, crate::state::AppEvent::LibraryChanged(changes)
                     if changes.pending && !changes.affects_meetings())
@@ -3066,8 +3186,12 @@ impl MeetingView {
             timeline: Vec::new(),
             live_review_segments: BTreeMap::new(),
             transcript_rem: window.rem_size(),
+            transcript_hinted_width: None,
             transcript_row_builds: saved_transcript::RowBuildCount::default(),
             following_transcript: true,
+            playback_away: false,
+            playback_away_row: None,
+            transcript_invalidated: false,
             transcript_menu: None,
             transcript_copy_status: None,
             transcript_text_edit: None,
@@ -3879,77 +4003,18 @@ impl MeetingView {
         if self.choose_initial_tab {
             self.set_tab(initial_tab(&data), cx);
         }
+        // Snapshot playback visibility before `sync_transcript_rows` remaps
+        // with the pre-reload `current_line` (which can drop to `None` when a
+        // line merge shrinks `data.lines.len()` while playing the last line).
+        self.snapshot_playback_away();
+        let had_playback_away = self.playback_away_row.is_some();
         self.sync_transcript_rows(
             Some(&data.lines),
             saved_transcript::markers(&data.meeting),
             window,
             cx,
         );
-        // Index complete segment fingerprints once (normalizing `-0.0 == 0.0`)
-        // and deduplicate review-line fingerprints per item so lookup stays
-        // O(S + R) and total work stays O(S + R + M log M) without quadratic
-        // blowup on duplicate spans, preserving canonical segment order.
-        self.live_review_segments = if data.live_review.is_empty() {
-            BTreeMap::new()
-        } else {
-            #[derive(Hash, PartialEq, Eq)]
-            struct FingerprintKey {
-                track: String,
-                start_bits: u64,
-                end_bits: u64,
-                text_sha256: String,
-            }
-            fn f64_key(v: f64) -> u64 {
-                if v == 0.0 { 0 } else { v.to_bits() }
-            }
-            let mut by_fingerprint: HashMap<FingerprintKey, Vec<usize>> =
-                HashMap::with_capacity(data.meeting.segments.len());
-            for (idx, segment) in data.meeting.segments.iter().enumerate() {
-                if !segment.start.is_finite() || !segment.end.is_finite() {
-                    continue;
-                }
-                let fp = ops::segment_fingerprint(segment);
-                by_fingerprint
-                    .entry(FingerprintKey {
-                        track: fp.track,
-                        start_bits: f64_key(fp.start),
-                        end_bits: f64_key(fp.end),
-                        text_sha256: fp.text_sha256,
-                    })
-                    .or_default()
-                    .push(idx);
-            }
-            data.live_review
-                .iter()
-                .map(|item| {
-                    let mut seen_keys: std::collections::HashSet<FingerprintKey> =
-                        std::collections::HashSet::with_capacity(item.lines.len());
-                    let mut matched: Vec<usize> = Vec::new();
-                    for line in &item.lines {
-                        if !line.start.is_finite() || !line.end.is_finite() {
-                            continue;
-                        }
-                        let key = FingerprintKey {
-                            track: line.track.clone(),
-                            start_bits: f64_key(line.start),
-                            end_bits: f64_key(line.end),
-                            text_sha256: line.text_sha256.clone(),
-                        };
-                        if let Some(indices) = by_fingerprint.get(&key)
-                            && seen_keys.insert(key)
-                        {
-                            matched.extend_from_slice(indices);
-                        }
-                    }
-                    matched.sort_unstable();
-                    let segments = matched
-                        .into_iter()
-                        .map(|idx| data.meeting.segments[idx].id)
-                        .collect();
-                    (item.decision, segments)
-                })
-                .collect()
-        };
+        self.live_review_segments = data.live_review_segments.clone();
         if let Some(place) = self.restore_place.take() {
             if let Some(draft) = place.notes_draft {
                 self.notes.restore(
@@ -3975,6 +4040,12 @@ impl MeetingView {
         }
         self.ensure_slider(data.meeting.duration_s, window, cx);
         self.playback.current_line = line_at(&data.lines, self.playback.position_s);
+        if self.transcript_invalidated && had_playback_away {
+            self.playback_away_row = self
+                .playback
+                .current_line
+                .and_then(|ix| self.transcript_row(ix));
+        }
         let effective_tags = data.meeting.effective_tags();
         self.tag_focus.retain(|tag, _| effective_tags.contains(tag));
         for tag in effective_tags {
@@ -4968,9 +5039,18 @@ impl MeetingView {
             }
         }
         if self.scrub.is_none()
-            && let Some((slider, ..)) = &self.slider
+            && let Some((slider, max, _)) = &self.slider
         {
-            slider.update(cx, |s, cx| s.set_value(position_s as f32, window, cx));
+            let target = (position_s as f32).clamp(0.0, *max);
+            slider.update(cx, |s, cx| {
+                let current = s.value().start();
+                let threshold = (*max / 200.0).min(1.0);
+                let moved = *max > 0.0 && (current - target).abs() >= threshold;
+                let endpoint_changed = (target == 0.0 || target == *max) && current != target;
+                if moved || endpoint_changed {
+                    s.set_value(target, window, cx);
+                }
+            });
         }
     }
 
@@ -6998,6 +7078,12 @@ impl MeetingView {
     }
 
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Snapshot whether the currently playing line is outside the viewport
+        // before any `set_stacked`, `rem` resplice, or uniform height re-hint
+        // demotes measured rows back to unmeasured for this frame (preserving
+        // the prior snapshot if a row was just invalidated before render).
+        self.snapshot_playback_away();
+        self.transcript_invalidated = false;
         let rem = window.rem_size();
         let size = self.content_size.unwrap_or_else(|| window.viewport_size());
         let width = size.width;
@@ -7010,10 +7096,42 @@ impl MeetingView {
         let Some(data) = self.data.as_ref() else {
             return;
         };
-        if self.transcript_rem != window.rem_size() {
-            self.transcript_rem = window.rem_size();
-            self.transcript_list
-                .remeasure_items(0..self.transcript_list.item_count());
+        if self.transcript_rem != rem {
+            let old_rem = self.transcript_rem;
+            self.transcript_rem = rem;
+            let mut scroll = self.transcript_list.logical_scroll_top();
+            if old_rem > gpui::Pixels::ZERO && scroll.offset_in_item > gpui::Pixels::ZERO {
+                scroll.offset_in_item *= rem / old_rem;
+            }
+            let count = self.transcript_list.item_count();
+            let handles = self
+                .stacked
+                .then(|| Some(self.page_start_focus.clone()))
+                .into_iter()
+                .chain(self.transcript_rows.iter().cloned().map(Some));
+            self.transcript_list.splice_focusable(0..count, handles);
+            self.hint_transcript_row_heights();
+            self.place_transcript().scroll_to(scroll);
+            if scroll.offset_in_item > gpui::Pixels::ZERO && scroll.item_ix < count {
+                // Re-arm GPUI's `PendingScroll::Absolute` clamp so reducing
+                // text size (collapsing wrapped lines) never overshoots the
+                // row's new measured height.
+                self.transcript_list
+                    .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
+            }
+            self.transcript_hinted_width = None;
+        } else {
+            // GPUI clears `size_hint` on first layout and width changes; re-seed
+            // uniform row-height estimates once the viewport width settles so
+            // scrolling upward from deep in a long transcript stays proportional
+            // without measuring all rows up front.
+            let viewport_width = self.transcript_list.viewport_bounds().size.width;
+            if viewport_width > gpui::Pixels::ZERO
+                && self.transcript_hinted_width != Some(viewport_width)
+            {
+                self.transcript_hinted_width = Some(viewport_width);
+                self.hint_transcript_row_heights();
+            }
         }
         let state = self.state.read(cx);
         let data_dir = &state.paths().data_dir;
@@ -7038,34 +7156,36 @@ impl MeetingView {
                 }
                 _ => {
                     let asr = asr.clone();
-                    self.word_tip_model = Some((asr.clone(), None));
-                    let task = state.run_cli(
-                        super::settings::args(["models", "list"]),
-                        ChildKind::Command,
-                        cx,
-                    );
-                    cx.spawn(async move |this, cx| {
-                        let accepts_words = task
-                            .await
-                            .ok()
-                            .map(|reply| super::settings::parse_models_list(&reply))
-                            .is_some_and(|list| {
-                                list.rows
-                                    .iter()
-                                    .any(|row| row.id == asr && row.accepts_hotwords == Some(true))
+                    let catalog = state.model_catalog().clone();
+                    let (loaded, has_error) = {
+                        let catalog = catalog.read(cx);
+                        (catalog.loaded(), catalog.error().is_some())
+                    };
+                    if loaded && !has_error {
+                        let accepts_words = catalog
+                            .read(cx)
+                            .list()
+                            .rows
+                            .iter()
+                            .any(|row| row.id == asr && row.accepts_hotwords == Some(true));
+                        self.word_tip_model = Some((asr, Some(accepts_words)));
+                        if accepts_words {
+                            self.setup_tips[0] =
+                                Some(crate::ui::once::claim(data_dir, "setup-words-tip"));
+                        }
+                    } else {
+                        self.word_tip_model = Some((asr, None));
+                        cx.spawn(async move |_, cx| {
+                            catalog.update(cx, |catalog, cx| {
+                                if has_error {
+                                    catalog.schedule_refresh(cx);
+                                } else {
+                                    catalog.ensure_loaded(cx);
+                                }
                             });
-                        let _ = this.update(cx, |this, cx| {
-                            if this
-                                .word_tip_model
-                                .as_ref()
-                                .is_some_and(|(model, _)| model == &asr)
-                            {
-                                this.word_tip_model = Some((asr, Some(accepts_words)));
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+                        })
+                        .detach();
+                    }
                 }
             }
         }
@@ -7645,7 +7765,7 @@ mod tests {
             ["Done", "Action", "Owner", "Due", "Said at"]
         );
         assert_eq!(
-            data.meeting.enrichment.unwrap().actions[0].status,
+            data.meeting.enrichment.as_ref().unwrap().actions[0].status,
             ActionStatus::Done
         );
     }
@@ -12666,6 +12786,12 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
         handle
             .update(&mut visual, |view, window, cx| {
+                // Virtualized list must not measure all 1,500 rows on open.
+                assert!(
+                    view.transcript_row_builds.get() < 150,
+                    "initial open built {} rows (expected virtualized viewport only)",
+                    view.transcript_row_builds.get()
+                );
                 view.select_transcript_row(0, window, cx);
                 view.transcript_row_builds.reset();
             })
@@ -12699,7 +12825,7 @@ mod tests {
         handle
             .update(&mut visual, |view, window, cx| {
                 assert_eq!(view.transcript_cursor, Some(0));
-                view.transcript_list.scroll_to_reveal_item(1000);
+                kit::show_list_item(&view.transcript_list, 1000);
                 cx.notify();
                 assert!(view.transcript_rows[0].is_focused(window));
             })
@@ -12713,6 +12839,544 @@ mod tests {
                     view.transcript_row_builds.get() < 250,
                     "{} row builds",
                     view.transcript_row_builds.get()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn saved_transcript_virtualized_reveal_tall_rows_and_resize_no_away_flash(
+        cx: &mut TestAppContext,
+    ) {
+        let long_turn = "A deliberately long synthetic paragraph that wraps across many lines \
+            in a narrow or medium viewport so that each transcript row measures substantially \
+            taller than the uniform 4.5-rem height estimate used for unmeasured rows. "
+            .repeat(3);
+        let (handle, _, _, _, _dir) = open_edited(cx, move |m, _| {
+            m.duration_s = 3600.;
+            m.segments = (0..400)
+                .map(|ix| {
+                    let text = if ix == 260 {
+                        format!("{long_turn} UNIQUE_DEEP_NEEDLE")
+                    } else {
+                        long_turn.clone()
+                    };
+                    seg(ix, ix % 3 + 1, f64::from(ix) * 9.0, &text)
+                })
+                .collect();
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(640.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // 1) Jumping from the top to a deep unmeasured row with tall wrapping
+        // preceding rows must land the target inside the viewport on layout.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(260, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert!(
+                    !view.transcript_row_outside(260),
+                    "deep tall row 260 landed outside viewport"
+                );
+                let bounds = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(260))
+                    .expect("row 260 measured");
+                assert!(
+                    bounds.size.height > px(120.),
+                    "expected multi-line tall row, got {:?}",
+                    bounds.size.height
+                );
+            })
+            .unwrap();
+
+        // 2) While playing on the visible line 260, resizing the viewport width
+        // and rem size must NOT flash "Back to current" (`transcript-back-current`)
+        // on the frame that re-seeds uniform row height hints, and a jump right
+        // after resize must still land inside the viewport.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = true;
+                view.playback.loaded = true;
+                view.set_position(260.0 * 9.0 + 1.0, true, window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        visual.simulate_resize(gpui::size(px(720.), px(640.)));
+        let tree_after_resize_1 = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_resize_1
+                .all("transcript-back-current")
+                .is_empty(),
+            "Back to current flashed on resize frame 1"
+        );
+        // Trigger the follow-up frame where `prepare_render` sees the settled
+        // new viewport width and re-seeds `hint_transcript_row_heights()`.
+        handle.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        let tree_after_resize_2 = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_resize_2
+                .all("transcript-back-current")
+                .is_empty(),
+            "Back to current flashed on re-hint frame after width resize"
+        );
+
+        // Changing rem size must also keep Back to current hidden and update
+        // the list cleanly.
+        visual.update(|window, _| window.set_rem_size(px(18.)));
+        let tree_after_rem = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_rem.all("transcript-back-current").is_empty(),
+            "Back to current flashed on rem size change"
+        );
+
+        // Jumping immediately after width/rem changes to an unmeasured row both
+        // downward (340) and upward (80) must land inside the viewport.
+        for target in [340usize, 80usize] {
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.select_transcript_row(target, window, cx);
+                })
+                .unwrap();
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            handle
+                .update(&mut visual, |view, _, _| {
+                    assert!(
+                        !view.transcript_row_outside(target),
+                        "row {target} landed outside viewport after resize/rem change"
+                    );
+                })
+                .unwrap();
+        }
+
+        // 3) Re-jumping to a previously measured leading-overdraw row after
+        // returning to row 0 (while intervening rows stay unmeasured) must keep
+        // the target fully inside the viewport rather than relying on estimates.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(260, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let earliest_measured_near_260 = handle
+            .update(&mut visual, |view, _, _| {
+                let first = (200..=260)
+                    .find(|&row| {
+                        view.transcript_list
+                            .bounds_for_item(view.transcript_item(row))
+                            .is_some()
+                    })
+                    .expect("previous jump must have measured leading-overdraw rows");
+                assert!(
+                    first < 260,
+                    "expected leading-overdraw row before 260, got {first}"
+                );
+                assert!(
+                    view.transcript_list
+                        .bounds_for_item(view.transcript_item(first - 1))
+                        .is_none(),
+                    "predecessor {} of earliest measured row {first} must be unmeasured",
+                    first - 1
+                );
+                first
+            })
+            .unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(earliest_measured_near_260, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, _, _| {
+                let viewport = view.transcript_list.viewport_bounds();
+                let bounds = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(earliest_measured_near_260))
+                    .expect("previously measured overdraw target must be rendered");
+                assert!(
+                    bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                    "target {earliest_measured_near_260} clipped: {bounds:?} vs {viewport:?}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn saved_transcript_step_reveal_fully_shows_clipped_rows_and_invalidation_keeps_position(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _, _, _, _dir) = open_edited(cx, two_hour_transcript);
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(520.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // 1) Stepping line-by-line with ArrowDown past the bottom edge must
+        // reveal EVERY row completely (never stopping on a partly visible sliver).
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        for step in 1..=35usize {
+            visual.simulate_keystrokes("down");
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            handle
+                .update(&mut visual, |view, _, _| {
+                    let viewport = view.transcript_list.viewport_bounds();
+                    let bounds = view
+                        .transcript_list
+                        .bounds_for_item(view.transcript_item(step))
+                        .unwrap_or_else(|| panic!("row {step} not rendered after ArrowDown"));
+                    assert!(
+                        bounds.top() >= viewport.top()
+                            && bounds.bottom() + kit::RING_OUTSET * 2. <= viewport.bottom(),
+                        "ArrowDown step {step} left row partly clipped: {bounds:?} vs {viewport:?}"
+                    );
+                })
+                .unwrap();
+        }
+
+        // 2) Playback follow stepping line-by-line must likewise keep every
+        // followed row completely inside the viewport.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = true;
+                view.playback.loaded = true;
+                view.following_transcript = true;
+                view.set_position(35.0 * 4.8 + 0.5, true, window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        for line in 36..=55usize {
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.set_position(line as f64 * 4.8 + 0.5, true, window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(
+                tree.all("transcript-back-current").is_empty(),
+                "Back to current flashed while following line {line}"
+            );
+            handle
+                .update(&mut visual, |view, _, _| {
+                    let viewport = view.transcript_list.viewport_bounds();
+                    let bounds = view
+                        .transcript_list
+                        .bounds_for_item(view.transcript_item(line))
+                        .unwrap_or_else(|| panic!("followed line {line} not rendered"));
+                    assert!(
+                        bounds.top() >= viewport.top()
+                            && bounds.bottom() + kit::RING_OUTSET * 2. <= viewport.bottom(),
+                        "followed line {line} partly clipped: {bounds:?} vs {viewport:?}"
+                    );
+                })
+                .unwrap();
+        }
+
+        // 3) Invalidating the playing row before render (e.g. speaker name
+        // update) must NOT flash "Back to current", and opening inline text
+        // edit on an already-visible mid-viewport row must NOT jump it to top.
+        let before_edit_top = handle
+            .update(&mut visual, |view, _, cx| {
+                let seg_ids = view.data.as_ref().unwrap().lines[55].segment_ids.clone();
+                view.remeasure_transcript_line(&seg_ids);
+                cx.notify();
+                view.transcript_list.logical_scroll_top().item_ix
+            })
+            .unwrap();
+        let tree_after_invalidate = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_invalidate
+                .all("transcript-back-current")
+                .is_empty(),
+            "Back to current flashed when playing row was invalidated before render"
+        );
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = false;
+                let mid = (before_edit_top + 2).min(55);
+                view.open_transcript_text_edit(mid, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(
+                    view.transcript_list.logical_scroll_top().item_ix,
+                    before_edit_top,
+                    "opening text edit on an already-visible row must not jump it to the viewport top"
+                );
+            })
+            .unwrap();
+
+        // 4) Opening Text Edit or Split Edit on a row clipped at the bottom of
+        // the viewport must top-anchor and bring the full expanded editor inside
+        // the viewport (rather than leaving Save/Cancel off-screen).
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_text_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let clipped_row = handle
+            .update(&mut visual, |view, _, _| {
+                let viewport = view.transcript_list.viewport_bounds();
+                (0..30usize)
+                    .find(|&row| {
+                        view.transcript_list
+                            .bounds_for_item(view.transcript_item(row))
+                            .is_some_and(|b| {
+                                b.top() < viewport.bottom()
+                                    && b.bottom() + kit::RING_OUTSET * 2. > viewport.bottom()
+                            })
+                    })
+                    .expect("a row clipped at the bottom edge of the viewport")
+            })
+            .unwrap();
+        let painted_bounds = |visual: &mut gpui::VisualTestContext, needle: &str| {
+            visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string().contains(needle))
+                    })
+                    .unwrap_or_else(|| panic!("missing painted bounds containing {needle}"))
+                    .bounds()
+            })
+        };
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_text_edit(clipped_row, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let text_save_bounds = painted_bounds(&mut visual, "line-text-save");
+        let viewport = handle
+            .update(&mut visual, |view, _, _| {
+                view.transcript_list.viewport_bounds()
+            })
+            .unwrap();
+        assert!(
+            text_save_bounds.top() >= viewport.top()
+                && text_save_bounds.bottom() <= viewport.bottom(),
+            "text editor Save button on bottom-clipped row {clipped_row} overflowed viewport: {text_save_bounds:?} vs {viewport:?}"
+        );
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_text_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_split_edit(clipped_row, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let split_confirm_bounds = painted_bounds(&mut visual, "split-confirm");
+        assert!(
+            split_confirm_bounds.top() >= viewport.top()
+                && split_confirm_bounds.bottom() <= viewport.bottom(),
+            "split editor Split button on bottom-clipped row {clipped_row} overflowed viewport: {split_confirm_bounds:?} vs {viewport:?}"
+        );
+
+        // 5) Opening Text Edit or Split on the LAST fully visible row near the
+        // bottom must keep the full expanded editor card (Save / Split buttons)
+        // inside the viewport via `kit::focus_context`.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_split_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let last_fully_visible = handle
+            .update(&mut visual, |view, _, _| {
+                let viewport = view.transcript_list.viewport_bounds();
+                let row = (0..30usize)
+                    .filter(|&row| {
+                        view.transcript_list
+                            .bounds_for_item(view.transcript_item(row))
+                            .is_some_and(|b| {
+                                b.top() >= viewport.top()
+                                    && b.bottom() + kit::RING_OUTSET * 2. <= viewport.bottom()
+                            })
+                    })
+                    .last()
+                    .expect("a last fully visible row");
+                assert!(
+                    row + 1 < 30 && !view.transcript_row_fully_visible(row + 1),
+                    "row {row} must sit at the bottom edge of the viewport"
+                );
+                row
+            })
+            .unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_text_edit(last_fully_visible, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let bottom_text_save = painted_bounds(&mut visual, "line-text-save");
+        assert!(
+            bottom_text_save.top() >= viewport.top()
+                && bottom_text_save.bottom() <= viewport.bottom(),
+            "text editor Save button on last fully visible row {last_fully_visible} overflowed viewport: {bottom_text_save:?} vs {viewport:?}"
+        );
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_text_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_split_edit(last_fully_visible, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let bottom_split_confirm = painted_bounds(&mut visual, "split-confirm");
+        assert!(
+            bottom_split_confirm.top() >= viewport.top()
+                && bottom_split_confirm.bottom() <= viewport.bottom(),
+            "split editor Split button on last fully visible row {last_fully_visible} overflowed viewport: {bottom_split_confirm:?} vs {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn saved_transcript_shrink_reload_while_playing_last_line_never_flashes_back_to_current(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _, _, _, _dir) = open_edited(cx, |m, _| {
+            m.duration_s = 30.0;
+            m.segments = vec![
+                seg(0, 1, 0.0, "First turn."),
+                seg(1, 2, 5.0, "Second turn."),
+                seg(2, 1, 10.0, "Third turn."),
+                seg(3, 2, 15.0, "Final turn."),
+            ];
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // Start playback on the last line (index 3), which is visible on screen.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = true;
+                view.playback.loaded = true;
+                view.set_position(15.5, true, window, cx);
+                assert_eq!(view.playback.current_line, Some(3));
+                cx.notify();
+            })
+            .unwrap();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("transcript-back-current").is_empty());
+
+        // Simulate a reload that contracts the transcript from 4 lines to 3
+        // (e.g. merging the last two turns) while playback stays at 15.5 s.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let mut next = view.data.clone().unwrap();
+                let merged_end = next.lines[3].end;
+                next.lines[2].end = merged_end;
+                next.lines[2].text.push_str(" Final turn.");
+                next.lines.pop();
+                let generation = view.load_generation;
+                view.apply_load(generation, Ok(next), window, cx);
+                assert_eq!(view.transcript_entries.len(), 3);
+                assert_eq!(view.playback.current_line, Some(2));
+            })
+            .unwrap();
+        let tree_after_shrink = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_shrink.all("transcript-back-current").is_empty(),
+            "Back to current flashed after transcript contraction while playing last line"
+        );
+    }
+
+    #[gpui::test]
+    fn saved_transcript_rem_shrink_clamps_offset_inside_tall_row(cx: &mut TestAppContext) {
+        let tall = "A wrapped paragraph long enough to span multiple lines at large text size \
+            and collapse to fewer lines when the user decreases reading size. "
+            .repeat(4);
+        let (handle, _, _, _, _dir) = open_edited(cx, move |m, _| {
+            m.duration_s = 600.;
+            m.segments = (0..40)
+                .map(|ix| seg(ix, ix % 2 + 1, f64::from(ix) * 10.0, &tall))
+                .collect();
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(820.), px(640.)));
+        visual.update(|window, _| window.set_rem_size(px(24.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // Scroll deep into row 0 near its bottom at rem = 24 px, then shrink
+        // reading text size to 12 px so wrapped lines collapse.
+        let large_height = handle
+            .update(&mut visual, |view, _, cx| {
+                let h = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(0))
+                    .expect("row 0 measured at 24px rem")
+                    .size
+                    .height;
+                view.place_transcript().scroll_to(gpui::ListOffset {
+                    item_ix: view.transcript_item(0),
+                    offset_in_item: h * 0.9,
+                });
+                cx.notify();
+                h
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        visual.update(|window, _| window.set_rem_size(px(12.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        handle
+            .update(&mut visual, |view, _, _| {
+                let top = view.transcript_list.logical_scroll_top();
+                let new_height = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(0))
+                    .expect("row 0 measured at 12px rem")
+                    .size
+                    .height;
+                assert!(
+                    new_height < large_height * 0.45,
+                    "expected wrapped lines to collapse below scaled offset (0.45x): {new_height:?} vs {large_height:?}"
+                );
+                assert!(
+                    top.offset_in_item <= new_height,
+                    "rem shrink left scroll offset {:?} past collapsed row height {:?}",
+                    top.offset_in_item,
+                    new_height
                 );
             })
             .unwrap();
@@ -12738,9 +13402,10 @@ mod tests {
             .update(&mut visual, |view, _, _| view.transcript_list.clone())
             .unwrap();
         visual.update(crate::ui::a11y_tree::draw_and_read);
+        let away_delta = list.viewport_bounds().size.height + px(200.);
         visual.simulate_event(ScrollEvent {
             position: list.viewport_bounds().center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(500.))),
+            delta: ScrollDelta::Pixels(point(px(0.), away_delta)),
             ..Default::default()
         });
         let reading = list.logical_scroll_top().item_ix;
@@ -14523,7 +15188,9 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.word_tip_model.as_mut().unwrap().1 = Some(true);
-                view.data.as_mut().unwrap().meeting.processing.status = ProcessingStatus::Queued;
+                std::sync::Arc::make_mut(&mut view.data.as_mut().unwrap().meeting)
+                    .processing
+                    .status = ProcessingStatus::Queued;
                 cx.notify();
             })
             .unwrap();
@@ -14537,7 +15204,9 @@ mod tests {
 
         window
             .update(cx, |view, _, cx| {
-                view.data.as_mut().unwrap().meeting.processing.status = ProcessingStatus::Done;
+                std::sync::Arc::make_mut(&mut view.data.as_mut().unwrap().meeting)
+                    .processing
+                    .status = ProcessingStatus::Done;
                 cx.notify();
             })
             .unwrap();
@@ -14566,6 +15235,70 @@ mod tests {
             })
             .unwrap();
         assert!(tree.all("setup-words-tip").is_empty());
+    }
+
+    #[gpui::test]
+    fn setup_word_tip_recovers_after_transient_catalog_error(cx: &mut TestAppContext) {
+        let (window, app, _, _, _dir) = open_edited(cx, |meeting, _| {
+            meeting.processing.status = ProcessingStatus::Done;
+        });
+        let asr = app.read_with(cx, |state, _| state.config().profile.asr.clone());
+        app.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config
+                .setup
+                .completed_steps
+                .push(super::super::setup::ASSISTANT_DONE.into());
+            state.set_config(config, cx);
+            state.model_catalog().update(cx, |catalog, cx| {
+                catalog.set_error_for_tests("transient failure".into(), cx);
+            });
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.set_tab(MeetingTab::Transcript, cx);
+                cx.notify();
+            })
+            .unwrap();
+        let tree = cx
+            .update_window(window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap();
+        assert!(tree.all("setup-words-tip").is_empty());
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(
+                    view.word_tip_model,
+                    Some((asr.clone(), None)),
+                    "transient catalog error must not latch word_tip_model to Some(false)"
+                );
+            })
+            .unwrap();
+
+        let list = crate::model_catalog::parse_models_list(&serde_json::json!({
+            "models": [{
+                "id": asr,
+                "roles": ["asr"],
+                "runtime": "sherpa-onnx",
+                "license": "Apache-2.0",
+                "bytes": 1000,
+                "state": "installed",
+                "active_for": ["asr"],
+                "accepts_hotwords": true,
+            }]
+        }));
+        app.update(cx, |state, cx| {
+            state.model_catalog().update(cx, |catalog, cx| {
+                catalog.set_list_for_tests(list, cx);
+            });
+        });
+        let tree = cx
+            .update_window(window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap();
+        assert_eq!(tree.read(tree.find("setup-words-tip")).0, "Note");
     }
 
     /// MTG-53 and INS-01 in the accessibility tree GPUI builds (every node,

@@ -79,7 +79,6 @@ encoder = "encoder.int8.onnx"
 decoder = "decoder.int8.onnx"
 joiner = "joiner.int8.onnx"
 tokens = "tokens.txt"
-num_threads = 6
 
 [[model.files]]
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2"
@@ -109,7 +108,6 @@ accepts_hotwords = false
 # `bench` re-checks it on the user's own meetings.
 [model.params]
 threshold = 1.0
-num_threads = 6
 min_duration_on = 0.3
 min_duration_off = 0.5
 segmentation = "model.onnx"
@@ -134,7 +132,6 @@ license_verified = true
 accepts_hotwords = false
 
 [model.params]
-num_threads = 6
 # The exported convolution mask has 12288 frames; longer input throws across
 # the native C API. A signed-worker synthetic probe passes at 120 s and aborts
 # at 180 s. Callers subdivide ranges; this is not an identity threshold.
@@ -163,9 +160,6 @@ license = "CC-BY-4.0"
 license_verified = true
 accepts_hotwords = false
 
-[model.params]
-num_threads = 6
-
 [[model.files]]
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
 sha256 = "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
@@ -188,7 +182,6 @@ license_verified = true
 accepts_hotwords = false
 
 [model.params]
-num_threads = 6
 # Cosine distance threshold for pyannote + CAM++ FastClustering (*verify*).
 clustering_threshold = 0.7
 
@@ -218,7 +211,6 @@ language_scores = { af = 1, ar = 3, az = 2, be = 1, bg = 2, bn = 1, bs = 2, ca =
 [model.params]
 model = "ggml-large-v3-q5_0.bin"
 beam_size = 5
-num_threads = 6
 
 [[model.files]]
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-q5_0.bin"
@@ -259,7 +251,6 @@ language_scores = { af = 1, am = 1, ar = 2, as = 1, az = 1, be = 1, bg = 2, bn =
 [model.params]
 model = "ggml-large-v3-turbo-q5_0.bin"
 beam_size = 5
-num_threads = 6
 
 [[model.files]]
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin"
@@ -299,7 +290,6 @@ language_scores = { af = 1, am = 1, ar = 1, as = 1, az = 1, be = 1, bg = 1, bn =
 [model.params]
 model = "ggml-small-q5_1.bin"
 beam_size = 5
-num_threads = 6
 
 [[model.files]]
 url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin"
@@ -338,7 +328,6 @@ encoder = "encode.int8.onnx"
 uncached_decoder = "uncached_decode.int8.onnx"
 cached_decoder = "cached_decode.int8.onnx"
 tokens = "tokens.txt"
-num_threads = 6
 
 [[model.files]]
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-int8.tar.bz2"

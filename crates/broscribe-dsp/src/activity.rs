@@ -12,31 +12,64 @@ pub fn frame_len(rate: u32) -> usize {
     (rate as usize / 100).max(1)
 }
 
-/// Mean-square energy of `samples` using 8 independent accumulators so LLVM
-/// auto-vectorizes the dot product on NEON and AVX2/SSE.
+use crate::fmadd;
+
+/// Mean-square energy of `samples` using 16 independent accumulators so LLVM
+/// vectorizes cleanly on NEON, SSE2 and AVX2/FMA targets.
 #[inline]
 pub(crate) fn mean_square(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let mut acc = [0.0f32; 8];
-    let (chunks, rem) = samples.as_chunks::<8>();
+    let mut acc = [0.0f32; 16];
+    let (chunks, rem) = samples.as_chunks::<16>();
     for c in chunks {
-        for lane in 0..8 {
-            acc[lane] += c[lane] * c[lane];
+        for lane in 0..16 {
+            acc[lane] = fmadd(c[lane], c[lane], acc[lane]);
         }
     }
-    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    let mut sum = s0 + s1;
     for &v in rem {
-        sum += v * v;
+        sum = fmadd(v, v, sum);
     }
     sum / samples.len() as f32
 }
 
 /// Mean-square energy of each `frame`-sample frame; the last partial frame
-/// counts as one frame.
+/// counts as one frame. Parallelizes across whole-frame slices on long tracks.
 pub fn frame_energies(x: &[f32], frame: usize) -> Vec<f32> {
-    x.chunks(frame.max(1)).map(mean_square).collect()
+    let frame = frame.max(1);
+    let n_frames = x.len().div_ceil(frame);
+    let workers = if x.len() >= 1_000_000 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+            .min(n_frames.max(1))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return x.chunks(frame).map(mean_square).collect();
+    }
+    let frames_per_worker = n_frames.div_ceil(workers);
+    let samples_per_worker = frames_per_worker * frame;
+    let mut out = vec![0.0f32; n_frames];
+    std::thread::scope(|s| {
+        for (in_chunk, out_chunk) in x
+            .chunks(samples_per_worker)
+            .zip(out.chunks_mut(frames_per_worker))
+        {
+            s.spawn(move || {
+                for (dst, f) in out_chunk.iter_mut().zip(in_chunk.chunks(frame)) {
+                    *dst = mean_square(f);
+                }
+            });
+        }
+    });
+    out
 }
 
 /// Energy VAD settings.
@@ -109,8 +142,16 @@ pub(crate) fn quantile(values: &[f32], p: f32) -> Option<f32> {
         return None;
     }
     let mut v = values.to_vec();
-    let idx = ((v.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
-    let (_, &mut value, _) = v.select_nth_unstable_by(idx, f32::total_cmp);
+    quantile_mut(&mut v, p)
+}
+
+/// In-place `p`-quantile (0..=1) of `values` without cloning (`None` when empty).
+fn quantile_mut(values: &mut [f32], p: f32) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    let idx = ((values.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
+    let (_, &mut value, _) = values.select_nth_unstable_by(idx, f32::total_cmp);
     Some(value)
 }
 

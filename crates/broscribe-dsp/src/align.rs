@@ -163,7 +163,7 @@ impl Alignment {
 }
 
 /// Measures the system → mic lag per window and fits offset + drift,
-/// parallelizing across up to 4 workers when there are enough windows.
+/// parallelizing across up to 12 workers when there are enough windows.
 ///
 /// `None` when no window has system sound that correlates with the mic.
 pub fn estimate_alignment(
@@ -198,7 +198,7 @@ pub fn estimate_alignment(
         let sys = &system[start..end];
         let rms_db = db(mean_square(sys));
         if rms_db >= cfg.min_system_dbfs
-            && let Some(c) = corr.correlate(sys, &mic[start..end], max_lag)
+            && let Some(c) = corr.correlate_welch(sys, &mic[start..end], max_lag)
             && c.peak >= cfg.min_peak
         {
             return Some(WindowLag {
@@ -210,10 +210,11 @@ pub fn estimate_alignment(
         }
         None
     };
-    let workers = if spans.len() >= 16 {
+    let workers = if spans.len() >= 4 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 4)
+            .clamp(1, 12)
+            .min(spans.len())
     } else {
         1
     };
@@ -224,22 +225,34 @@ pub fn estimate_alignment(
             .filter_map(|span| eval_span(&mut correlator, span))
             .collect()
     } else {
-        let chunk_size = spans.len().div_ceil(workers);
-        let chunks: Vec<&[(usize, usize)]> = spans.chunks(chunk_size).collect();
-        let mut results: Vec<Vec<WindowLag>> = vec![Vec::new(); chunks.len()];
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let next_ref = &next;
+        let spans_ref = &spans;
+        let slots: Vec<Mutex<Option<WindowLag>>> =
+            (0..spans.len()).map(|_| Mutex::new(None)).collect();
+        let slots_ref = &slots;
         std::thread::scope(|s| {
-            for (chunk, slot) in chunks.into_iter().zip(&mut results) {
+            for _ in 0..workers {
                 s.spawn(move || {
                     let mut local = Correlator::new();
-                    for &span in chunk {
-                        if let Some(w) = eval_span(&mut local, span) {
-                            slot.push(w);
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= spans_ref.len() {
+                            break;
+                        }
+                        if let Some(w) = eval_span(&mut local, spans_ref[idx]) {
+                            *slots_ref[idx].lock().expect("window lag slot") = Some(w);
                         }
                     }
                 });
             }
         });
-        results.into_iter().flatten().collect()
+        slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().expect("window lag slot"))
+            .collect()
     };
     if windows.is_empty() {
         return None;
@@ -383,22 +396,108 @@ impl<'a> AlignedReference<'a> {
         out[valid..].fill(0.0);
     }
 
-    /// Mean-square energy per `frame`-sample block without materialising the track.
+    /// Mean-square energy per `frame`-sample block without materialising the full
+    /// track. Uses a zero-copy slice fast path when alignment is a constant
+    /// integer shift, and exact bounded-scratch sinc interpolation (parallelised
+    /// on long drifting tracks) when fractional drift is active.
     pub(crate) fn frame_energies(&self, frame: usize) -> Vec<f32> {
         let frame = frame.max(1);
         let n_frames = self.len.div_ceil(frame);
-        let mut out = Vec::with_capacity(n_frames);
-        let mut buf = vec![0.0f32; frame];
-        let mut start = 0usize;
-        while start < self.len {
-            let count = (self.len - start).min(frame);
-            if let Some(src) = self.borrow_range(start, count) {
-                out.push(mean_square(src));
+        if let Some(shift) = self.constant_shift {
+            let sys_len = self.system.len() as i64;
+            let eval_const = |start_frame: usize, out_slice: &mut [f32]| {
+                for (offset, dst) in out_slice.iter_mut().enumerate() {
+                    let start = (start_frame + offset) * frame;
+                    let count = (self.len - start).min(frame);
+                    let src_start = start as i64 - shift;
+                    let src_end = src_start + count as i64;
+                    *dst = if src_end <= 0 || src_start >= sys_len || count == 0 {
+                        0.0
+                    } else {
+                        let copy_src = src_start.max(0) as usize;
+                        let copy_end = src_end.min(sys_len) as usize;
+                        let copy_len = copy_end - copy_src;
+                        let ms = mean_square(&self.system[copy_src..copy_end]);
+                        if copy_len == count {
+                            ms
+                        } else {
+                            ms * (copy_len as f32 / count as f32)
+                        }
+                    };
+                }
+            };
+            let mut out = vec![0.0f32; n_frames];
+            let workers = if self.len >= 1_000_000 {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .clamp(1, 8)
+                    .min(n_frames.max(1))
             } else {
-                self.fill_range(start, &mut buf[..count]);
-                out.push(mean_square(&buf[..count]));
+                1
+            };
+            if workers <= 1 {
+                eval_const(0, &mut out);
+            } else {
+                let per_worker = n_frames.div_ceil(workers);
+                std::thread::scope(|s| {
+                    for (idx, chunk) in out.chunks_mut(per_worker).enumerate() {
+                        let start_frame = idx * per_worker;
+                        s.spawn(move || eval_const(start_frame, chunk));
+                    }
+                });
             }
-            start += count;
+            return out;
+        }
+
+        let block_frames = (65_536 / frame).max(1);
+        let eval_range = |start_frame: usize, end_frame: usize| -> Vec<f32> {
+            let mut buf = vec![0.0f32; block_frames * frame];
+            let mut energies = Vec::with_capacity(end_frame - start_frame);
+            let mut f = start_frame;
+            while f < end_frame {
+                let take_frames = (end_frame - f).min(block_frames);
+                let start = f * frame;
+                let count = (self.len - start).min(take_frames * frame);
+                let slice = &mut buf[..count];
+                self.fill_range(start, slice);
+                for chunk in slice.chunks(frame) {
+                    energies.push(mean_square(chunk));
+                }
+                f += take_frames;
+            }
+            energies
+        };
+
+        let total_blocks = n_frames.div_ceil(block_frames);
+        let workers = if self.len >= 500_000 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 8)
+                .min(total_blocks.max(1))
+        } else {
+            1
+        };
+        if workers <= 1 {
+            return eval_range(0, n_frames);
+        }
+        // Partition on whole `block_frames` multiples so every `fill_range` call
+        // starts at the exact same sample offset regardless of CPU core count.
+        let blocks_per_worker = total_blocks.div_ceil(workers);
+        let mut parts: Vec<Vec<f32>> = vec![Vec::new(); workers];
+        std::thread::scope(|s| {
+            for (w, slot) in parts.iter_mut().enumerate() {
+                let f0 = (w * blocks_per_worker * block_frames).min(n_frames);
+                let f1 = ((w + 1) * blocks_per_worker * block_frames).min(n_frames);
+                if f0 < f1 {
+                    s.spawn(move || {
+                        *slot = eval_range(f0, f1);
+                    });
+                }
+            }
+        });
+        let mut out = Vec::with_capacity(n_frames);
+        for part in parts {
+            out.extend(part);
         }
         out
     }
@@ -418,10 +517,10 @@ pub fn align_reference(
 ) -> Vec<f32> {
     let view = AlignedReference::new(system, len, rate, alignment, lead_s);
     let mut out = vec![0.0f32; len];
-    let workers = if view.constant_shift.is_none() && len >= 1_000_000 {
+    let workers = if view.constant_shift.is_none() && len >= 500_000 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .clamp(1, 4)
+            .clamp(1, 8)
     } else {
         1
     };
@@ -652,5 +751,37 @@ mod tests {
         steep_drift.drift_ppm = 600.0;
         assert!(!steep_drift.is_consistent_linear_fit(90.0, 30.0));
         assert!(!good.is_consistent_linear_fit(300.0, 30.0));
+    }
+
+    #[test]
+    fn aligned_reference_frame_energies_match_materialized_reference() {
+        let rate = 16_000u32;
+        let frame = 160usize;
+        // Include sharp frame-boundary impulses so fractional interpolation matters.
+        let mut system = vec![0.0f32; 20_000];
+        for i in (0..system.len()).step_by(frame) {
+            system[i] = 0.9;
+            if i + 1 < system.len() {
+                system[i + 1] = -0.6;
+            }
+        }
+        for drift_ppm in [0.0, 125.0] {
+            let alignment = Alignment {
+                offset_s: 0.015_3,
+                drift_ppm,
+                windows: Vec::new(),
+            };
+            let materialized = align_reference(&system, system.len(), rate, &alignment, 0.005);
+            let expected = crate::activity::frame_energies(&materialized, frame);
+            let view = AlignedReference::new(&system, system.len(), rate, &alignment, 0.005);
+            let actual = view.frame_energies(frame);
+            assert_eq!(actual.len(), expected.len());
+            for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-6,
+                    "drift {drift_ppm} ppm frame {idx}: actual {a} != expected {e}"
+                );
+            }
+        }
     }
 }

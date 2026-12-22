@@ -17,13 +17,19 @@ pub struct Resampler {
     passthrough: bool,
     /// Exact integer decimation factor (`>= 2`, e.g. 3 for 48 kHz -> 16 kHz):
     /// every output falls on an integer input sample (`q == PHASES`), so `poly`
-    /// stores only a single 1D row of `taps` weights (~408 B vs ~105 KiB).
+    /// stores only a single 1D row of `stride` weights (~416 B vs ~105 KiB).
     int_step: Option<u64>,
+    /// Exact rational ratio `num / den` with `2 <= den <= PHASES` (e.g.
+    /// `441 / 160` for 44.1 kHz -> 16 kHz): `poly` stores `den` pre-interpolated
+    /// rows of length `stride`, halving FMAs and eliminating per-sample lerp.
+    rational: Option<(u64, u64)>,
     /// Kernel half-width in input samples (`taps = 2 * half`).
     half: usize,
-    /// Polyphase kernel rows of length `2 * half`: for integer decimation, a
-    /// single row of length `taps` (for `q = PHASES`); otherwise `PHASES + 1`
-    /// rows where row `q` holds weights for fractional offset `1 - q / PHASES`.
+    /// Row stride in `poly`: `(2 * half).next_multiple_of(16)` with trailing
+    /// zero weights so interior dot products run in pure 16-lane FMA chunks
+    /// with no scalar remainder loop.
+    stride: usize,
+    /// Polyphase kernel rows of length `stride`.
     poly: Vec<f32>,
     buf: Vec<f32>,
     /// Index of the first live sample in `buf`.
@@ -35,6 +41,22 @@ pub struct Resampler {
     /// Output samples produced.
     produced: u64,
     ended: bool,
+}
+
+/// Finds an exact rational `num / den` matching `step` with `2 <= den <= PHASES`
+/// (e.g. `441 / 160` for 44.1 kHz -> 16 kHz, `1 / 3` for 16 kHz -> 48 kHz).
+fn exact_rational(step: f64) -> Option<(u64, u64)> {
+    if !step.is_finite() || step <= 0.0 || step > 1e6 {
+        return None;
+    }
+    for den in 2..=(PHASES as u64) {
+        let scaled = step * den as f64;
+        let num = scaled.round();
+        if num >= 1.0 && (scaled - num).abs() < 1e-11 {
+            return Some((num as u64, den));
+        }
+    }
+    None
 }
 
 #[inline]
@@ -59,8 +81,12 @@ impl Resampler {
         let step = in_rate / out_rate;
         let passthrough = (step - 1.0).abs() < 1e-12;
         let rounded = step.round();
-        let int_step = (!passthrough && rounded >= 2.0 && (step - rounded).abs() < 1e-12)
-            .then_some(rounded as u64);
+        let int_step =
+            (!passthrough && (2.0..=1e6).contains(&rounded) && (step - rounded).abs() < 1e-12)
+                .then_some(rounded as u64);
+        let rational = (!passthrough && int_step.is_none())
+            .then(|| exact_rational(step))
+            .flatten();
         // Cut-off as a fraction of the input Nyquist frequency.
         let fc = 0.95 * (1.0 / step).min(1.0);
         let half = if passthrough {
@@ -69,13 +95,14 @@ impl Resampler {
             (ZERO_CROSSINGS as f64 / fc).ceil() as usize
         };
         let taps = 2 * half;
+        let stride = taps.next_multiple_of(16);
         let poly = if passthrough {
             Vec::new()
         } else if int_step.is_some() {
             // Exact integer step lands on `frac == 0` (`q == PHASES`) for every
             // output sample: `idx = (k + 1) * PHASES`, `t = (k + 1) - half`.
             let half_f = half as f64;
-            let mut row = vec![0.0f32; taps];
+            let mut row = vec![0.0f32; stride];
             for (k, slot) in row.iter_mut().take(taps.saturating_sub(1)).enumerate() {
                 let t = (k + 1) as f64 - half_f;
                 *slot = blackman_sinc_weight(t, fc, half_f);
@@ -93,24 +120,57 @@ impl Resampler {
                 let t = idx as f64 * inv_phases - half_f;
                 half_weights.push(blackman_sinc_weight(t, fc, half_f));
             }
-            let mut poly = vec![0.0f32; (PHASES + 1) * taps];
-            for q in 0..=PHASES {
-                let row = &mut poly[q * taps..(q + 1) * taps];
-                for (k, slot) in row.iter_mut().enumerate() {
-                    let idx = k * PHASES + q;
-                    if idx < max_idx {
-                        let sym = idx.min(max_idx - idx);
-                        *slot = half_weights[sym];
+            let sample_weight = |idx: usize| -> f32 {
+                if idx < max_idx {
+                    half_weights[idx.min(max_idx - idx)]
+                } else {
+                    0.0
+                }
+            };
+            if let Some((num, den)) = rational {
+                // Pre-interpolate each exact rational phase `m = 0..den` from
+                // the 256-phase table so outputs match the general table within
+                // floating-point rounding while cutting runtime FMAs in half.
+                let den_usize = den as usize;
+                let mut poly = vec![0.0f32; den_usize * stride];
+                for m in 0..den_usize {
+                    let frac = ((m as u64 * num) % den) as f64 / den as f64;
+                    let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
+                    let q = u.floor() as usize;
+                    let row = &mut poly[m * stride..m * stride + taps];
+                    if q >= PHASES {
+                        for (k, slot) in row.iter_mut().enumerate() {
+                            *slot = sample_weight(k * PHASES + PHASES);
+                        }
+                    } else {
+                        let f = (u - q as f64) as f32;
+                        let one_minus_f = 1.0 - f;
+                        for (k, slot) in row.iter_mut().enumerate() {
+                            let w0 = sample_weight(k * PHASES + q);
+                            let w1 = sample_weight(k * PHASES + q + 1);
+                            *slot = w0 * one_minus_f + w1 * f;
+                        }
                     }
                 }
+                poly
+            } else {
+                let mut poly = vec![0.0f32; (PHASES + 1) * stride];
+                for q in 0..=PHASES {
+                    let row = &mut poly[q * stride..q * stride + taps];
+                    for (k, slot) in row.iter_mut().enumerate() {
+                        *slot = sample_weight(k * PHASES + q);
+                    }
+                }
+                poly
             }
-            poly
         };
         Self {
             step,
             passthrough,
             int_step,
+            rational,
             half,
+            stride,
             poly,
             buf: Vec::new(),
             head: 0,
@@ -185,28 +245,32 @@ impl Resampler {
     ) -> usize {
         let half = self.half as i64;
         let taps = 2 * self.half;
+        let stride = self.stride;
         let buf_end = buf_start + slice.len() as i64;
 
-        if let Some(int_step) = self.int_step {
-            let weights = &self.poly;
-            #[inline(always)]
-            fn edge_dot(
-                slice: &[f32],
-                buf_start: i64,
-                buf_end: i64,
-                first: i64,
-                weights: &[f32],
-            ) -> f32 {
-                let taps = weights.len() as i64;
-                let lo = (buf_start - first).clamp(0, taps) as usize;
-                let hi = (buf_end - first).clamp(0, taps) as usize;
-                if lo < hi {
-                    let off = (first + lo as i64 - buf_start) as usize;
-                    dot(&slice[off..off + (hi - lo)], &weights[lo..hi])
-                } else {
-                    0.0
-                }
+        #[inline(always)]
+        fn edge_dot(
+            slice: &[f32],
+            buf_start: i64,
+            buf_end: i64,
+            first: i64,
+            weights: &[f32],
+        ) -> f32 {
+            let taps = weights.len() as i64;
+            let lo = (buf_start - first).clamp(0, taps) as usize;
+            let hi = (buf_end - first).clamp(0, taps) as usize;
+            if lo < hi {
+                let off = (first + lo as i64 - buf_start) as usize;
+                dot(&slice[off..off + (hi - lo)], &weights[lo..hi])
+            } else {
+                0.0
             }
+        }
+
+        if let Some(int_step) = self.int_step {
+            let weights_padded = &self.poly[..stride];
+            let weights_exact = &self.poly[..taps];
+            let pad = (stride - taps) as i64;
             let mut n = 0;
             let mut prod = *produced;
             // Leading edge where `first < buf_start` (zero-padded left side).
@@ -220,15 +284,15 @@ impl Resampler {
                 if first >= buf_start {
                     break;
                 }
-                out[n] = edge_dot(slice, buf_start, buf_end, first, weights);
+                out[n] = edge_dot(slice, buf_start, buf_end, first, weights_exact);
                 n += 1;
                 prod += 1;
             }
-            // Branchless interior: full `taps` window fits inside `slice`.
+            // Branchless padded interior: full `stride` window fits inside `slice`.
             let max_interior_base = if ended {
-                buf_end - half - 1
+                buf_end - half - 1 - pad
             } else {
-                (buf_end - half - 1).min(fed - half - 1)
+                (buf_end - half - 1 - pad).min(fed - half - 1)
             };
             while n < out.len() {
                 let base = (prod * int_step) as i64;
@@ -236,7 +300,7 @@ impl Resampler {
                     break;
                 }
                 let off = (base + 1 - half - buf_start) as usize;
-                out[n] = dot(&slice[off..off + taps], weights);
+                out[n] = dot_padded(&slice[off..off + stride], weights_padded);
                 n += 1;
                 prod += 1;
             }
@@ -246,7 +310,7 @@ impl Resampler {
                 if !ended && base + half >= fed {
                     break;
                 }
-                out[n] = edge_dot(slice, buf_start, buf_end, base + 1 - half, weights);
+                out[n] = edge_dot(slice, buf_start, buf_end, base + 1 - half, weights_exact);
                 n += 1;
                 prod += 1;
             }
@@ -254,8 +318,172 @@ impl Resampler {
             return n;
         }
 
+        if let Some((num, den)) = self.rational {
+            let pad = (stride - taps) as i64;
+            let max_interior_base = if ended {
+                buf_end - half - 1 - pad
+            } else {
+                (buf_end - half - 1 - pad).min(fed - half - 1)
+            };
+            let mut n = 0;
+            let mut prod = *produced;
+            let mut phase = (prod % den) as usize;
+            let den_usize = den as usize;
+            // Incremental integer step replaces per-sample `u128` division
+            // (`___udivti3`) while remaining bit-for-bit identical for all
+            // `prod >= 0` (`rem < den <= 256` never overflows).
+            let q_step = (num / den) as i64;
+            let r_step = num % den;
+            let prod_num = prod as u128 * num as u128;
+            let mut base = (prod_num / den as u128) as i64;
+            let mut rem = (prod_num % den as u128) as u64;
+            // Leading edge
+            while n < out.len() {
+                if !ended && base + half >= fed {
+                    *produced = prod;
+                    return n;
+                }
+                let first = base + 1 - half;
+                if first >= buf_start {
+                    break;
+                }
+                let row = &self.poly[phase * stride..phase * stride + taps];
+                out[n] = edge_dot(slice, buf_start, buf_end, first, row);
+                n += 1;
+                prod += 1;
+                phase += 1;
+                if phase == den_usize {
+                    phase = 0;
+                }
+                base += q_step;
+                rem += r_step;
+                if rem >= den {
+                    rem -= den;
+                    base += 1;
+                }
+            }
+            // Branchless padded interior: single `dot_padded` per output sample.
+            assert!(self.poly.len() >= den_usize * stride);
+            while n < out.len() {
+                if base > max_interior_base {
+                    break;
+                }
+                let off = (base + 1 - half - buf_start) as usize;
+                let row = &self.poly[phase * stride..(phase + 1) * stride];
+                out[n] = dot_padded(&slice[off..off + stride], row);
+                n += 1;
+                prod += 1;
+                phase += 1;
+                if phase == den_usize {
+                    phase = 0;
+                }
+                base += q_step;
+                rem += r_step;
+                if rem >= den {
+                    rem -= den;
+                    base += 1;
+                }
+            }
+            // Trailing edge
+            while n < out.len() {
+                if !ended && base + half >= fed {
+                    break;
+                }
+                let row = &self.poly[phase * stride..phase * stride + taps];
+                out[n] = edge_dot(slice, buf_start, buf_end, base + 1 - half, row);
+                n += 1;
+                prod += 1;
+                phase += 1;
+                if phase == den_usize {
+                    phase = 0;
+                }
+                base += q_step;
+                rem += r_step;
+                if rem >= den {
+                    rem -= den;
+                    base += 1;
+                }
+            }
+            *produced = prod;
+            return n;
+        }
+
+        let pad = (stride - taps) as i64;
+        let max_interior_base = if ended {
+            buf_end - half - 1 - pad
+        } else {
+            (buf_end - half - 1 - pad).min(fed - half - 1)
+        };
         let mut n = 0;
         let mut prod = *produced;
+        // Leading edge
+        while n < out.len() {
+            let p = prod as f64 * self.step;
+            let base = p.floor() as i64;
+            if !ended && base + half >= fed {
+                *produced = prod;
+                return n;
+            }
+            let first = base + 1 - half;
+            if first >= buf_start {
+                break;
+            }
+            let frac = p - base as f64;
+            let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
+            let q = u.floor() as usize;
+            let lo = (buf_start - first).clamp(0, taps as i64) as usize;
+            let hi = (buf_end - first).clamp(0, taps as i64) as usize;
+            out[n] = if lo < hi {
+                let off = (first + lo as i64 - buf_start) as usize;
+                let window = &slice[off..off + (hi - lo)];
+                if q >= PHASES {
+                    dot(
+                        window,
+                        &self.poly[PHASES * stride + lo..PHASES * stride + hi],
+                    )
+                } else {
+                    let f = (u - q as f64) as f32;
+                    dot_lerp(
+                        window,
+                        &self.poly[q * stride + lo..q * stride + hi],
+                        &self.poly[(q + 1) * stride + lo..(q + 1) * stride + hi],
+                        f,
+                    )
+                }
+            } else {
+                0.0
+            };
+            n += 1;
+            prod += 1;
+        }
+        // Branchless padded interior (pure 16-lane FMA SIMD, zero remainder).
+        assert!(self.poly.len() >= (PHASES + 1) * stride);
+        while n < out.len() {
+            let p = prod as f64 * self.step;
+            let base = p.floor() as i64;
+            if base > max_interior_base {
+                break;
+            }
+            let frac = p - base as f64;
+            let u = ((1.0 - frac) * PHASES as f64).max(0.0);
+            let q = (u as usize).min(PHASES);
+            let off = (base + 1 - half - buf_start) as usize;
+            let window = &slice[off..off + stride];
+            out[n] = if q >= PHASES {
+                dot_padded(window, &self.poly[PHASES * stride..(PHASES + 1) * stride])
+            } else {
+                let f = (u - q as f64) as f32;
+                dot_lerp_padded(
+                    window,
+                    &self.poly[q * stride..(q + 1) * stride],
+                    &self.poly[(q + 1) * stride..(q + 2) * stride],
+                    f,
+                )
+            };
+            n += 1;
+            prod += 1;
+        }
+        // Trailing edge
         while n < out.len() {
             let p = prod as f64 * self.step;
             let base = p.floor() as i64;
@@ -266,32 +494,28 @@ impl Resampler {
             let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
             let q = u.floor() as usize;
             let first = base + 1 - half;
-            let (lo, hi) = if first >= buf_start && first + taps as i64 <= buf_end {
-                (0, taps)
-            } else {
-                (
-                    (buf_start - first).clamp(0, taps as i64) as usize,
-                    (buf_end - first).clamp(0, taps as i64) as usize,
-                )
-            };
-            let acc = if lo < hi {
+            let lo = (buf_start - first).clamp(0, taps as i64) as usize;
+            let hi = (buf_end - first).clamp(0, taps as i64) as usize;
+            out[n] = if lo < hi {
                 let off = (first + lo as i64 - buf_start) as usize;
                 let window = &slice[off..off + (hi - lo)];
                 if q >= PHASES {
-                    dot(window, &self.poly[PHASES * taps + lo..PHASES * taps + hi])
+                    dot(
+                        window,
+                        &self.poly[PHASES * stride + lo..PHASES * stride + hi],
+                    )
                 } else {
                     let f = (u - q as f64) as f32;
                     dot_lerp(
                         window,
-                        &self.poly[q * taps + lo..q * taps + hi],
-                        &self.poly[(q + 1) * taps + lo..(q + 1) * taps + hi],
+                        &self.poly[q * stride + lo..q * stride + hi],
+                        &self.poly[(q + 1) * stride + lo..(q + 1) * stride + hi],
                         f,
                     )
                 }
             } else {
                 0.0
             };
-            out[n] = acc;
             n += 1;
             prod += 1;
         }
@@ -353,45 +577,69 @@ impl Resampler {
     }
 }
 
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    // Only emit hardware FMA when supported; baseline x86_64 builds without
+    // `+fma` otherwise lower `mul_add` to scalar `fmaf` calls.
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+#[inline]
+fn dot_padded(samples: &[f32], weights: &[f32]) -> f32 {
+    let (s_chunks, _) = samples.as_chunks::<16>();
+    let (w_chunks, _) = weights.as_chunks::<16>();
+    let mut acc = [0.0f32; 16];
+    for (sc, wc) in s_chunks.iter().zip(w_chunks) {
+        for lane in 0..16 {
+            acc[lane] = fmadd(sc[lane], wc[lane], acc[lane]);
+        }
+    }
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    s0 + s1
+}
+
+/// Expressed as two independent [`dot_padded`] passes so LLVM vectorizes
+/// cleanly instead of degrading to 2-lane SLP on dual-accumulator loops.
+#[inline]
+fn dot_lerp_padded(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
+    let s0 = dot_padded(samples, w0);
+    let s1 = dot_padded(samples, w1);
+    s0 * (1.0 - f) + s1 * f
+}
+
 #[inline]
 fn dot(samples: &[f32], weights: &[f32]) -> f32 {
     let n = samples.len().min(weights.len());
-    let (s_chunks, s_rem) = samples[..n].as_chunks::<8>();
-    let (w_chunks, w_rem) = weights[..n].as_chunks::<8>();
-    let mut acc = [0.0f32; 8];
+    let (s_chunks, s_rem) = samples[..n].as_chunks::<16>();
+    let (w_chunks, w_rem) = weights[..n].as_chunks::<16>();
+    let mut acc = [0.0f32; 16];
     for (sc, wc) in s_chunks.iter().zip(w_chunks) {
-        for lane in 0..8 {
-            acc[lane] += sc[lane] * wc[lane];
+        for lane in 0..16 {
+            acc[lane] = fmadd(sc[lane], wc[lane], acc[lane]);
         }
     }
-    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    for (&s, &w) in s_rem.iter().zip(w_rem) {
-        sum += s * w;
+    for (lane, (&s, &w)) in s_rem.iter().zip(w_rem).enumerate() {
+        acc[lane] = fmadd(s, w, acc[lane]);
     }
-    sum
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    s0 + s1
 }
 
 #[inline]
 fn dot_lerp(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
-    let n = samples.len().min(w0.len()).min(w1.len());
-    let (s_chunks, s_rem) = samples[..n].as_chunks::<8>();
-    let (c0_chunks, c0_rem) = w0[..n].as_chunks::<8>();
-    let (c1_chunks, c1_rem) = w1[..n].as_chunks::<8>();
-    let mut a0 = [0.0f32; 8];
-    let mut a1 = [0.0f32; 8];
-    for ((sc, c0), c1) in s_chunks.iter().zip(c0_chunks).zip(c1_chunks) {
-        for lane in 0..8 {
-            let s = sc[lane];
-            a0[lane] += s * c0[lane];
-            a1[lane] += s * c1[lane];
-        }
-    }
-    let mut s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
-    let mut s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
-    for ((&s, &c0), &c1) in s_rem.iter().zip(c0_rem).zip(c1_rem) {
-        s0 += s * c0;
-        s1 += s * c1;
-    }
+    let s0 = dot(samples, w0);
+    let s1 = dot(samples, w1);
     s0 * (1.0 - f) + s1 * f
 }
 
@@ -850,7 +1098,7 @@ mod tests {
     fn process_is_zero_copy_and_integer_step_table_is_compact() {
         let mut r = Resampler::new(48_000.0, 16_000.0);
         assert_eq!(r.int_step, Some(3));
-        assert_eq!(r.poly.len(), 2 * r.half);
+        assert_eq!(r.poly.len(), r.stride);
         let input = sine(48_000.0, 440.0, 48_000);
         let mut out = Vec::new();
         r.process(&input, &mut out);

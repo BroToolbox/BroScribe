@@ -2356,7 +2356,7 @@ mod tests {
         handle
             .update(&mut visual, |view, _, cx| {
                 let mut data = view.data.take().unwrap();
-                data.meeting.enrichment = Some(result());
+                std::sync::Arc::make_mut(&mut data.meeting).enrichment = Some(result());
                 view.overview.update(&data, i18n::locale(cx));
                 view.data = Some(data);
                 cx.notify();

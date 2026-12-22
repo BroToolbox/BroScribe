@@ -1422,7 +1422,7 @@ pub(crate) fn stage_audio(
 #[derive(Debug)]
 pub(crate) struct StagedAudio {
     pub(crate) path: PathBuf,
-    sealed: std::cell::OnceCell<Sealed>,
+    sealed: std::sync::OnceLock<Sealed>,
 }
 
 #[derive(Debug)]
@@ -1439,7 +1439,7 @@ impl StagedAudio {
         lease.reserve_stage(lib, &path)?;
         Ok(Self {
             path,
-            sealed: std::cell::OnceCell::new(),
+            sealed: std::sync::OnceLock::new(),
         })
     }
 

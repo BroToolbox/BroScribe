@@ -385,7 +385,8 @@ fn attendees(
     organizer: Option<&RawParticipant>,
     attendees: &[RawParticipant],
 ) -> Vec<SystemCalendarAttendee> {
-    let mut people: Vec<(String, SystemCalendarAttendee)> = Vec::new();
+    let mut people: Vec<SystemCalendarAttendee> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for participant in organizer.into_iter().chain(attendees) {
         if matches!(
             participant.kind,
@@ -406,23 +407,22 @@ fn attendees(
             (None, Some(name)) => format!("name:{}", name.to_lowercase()),
             (None, None) => continue,
         };
-        if let Some((_, known)) = people.iter_mut().find(|(known, _)| *known == key) {
+        if let Some(&idx) = seen.get(&key) {
+            let known = &mut people[idx];
             known.is_self |= participant.is_current_user;
             if known.name.is_none() {
                 known.name = name;
             }
             continue;
         }
-        people.push((
-            key,
-            SystemCalendarAttendee {
-                name,
-                email,
-                is_self: participant.is_current_user,
-            },
-        ));
+        seen.insert(key, people.len());
+        people.push(SystemCalendarAttendee {
+            name,
+            email,
+            is_self: participant.is_current_user,
+        });
     }
-    people.into_iter().map(|(_, person)| person).collect()
+    people
 }
 
 /// The single address of a `mailto:` URL, percent-decoded, without headers.

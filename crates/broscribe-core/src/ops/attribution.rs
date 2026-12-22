@@ -24,7 +24,7 @@ use crate::schema::{
     self, Action, GeneratedContent, Meeting, Segment, Speaker, TemplateResult, UtterancePerson,
     Voiceprint, hex, sha256_hex,
 };
-use crate::{Error, MeetingId, PersonId, Result, WriteTx, learning};
+use crate::{Error, MeetingId, PersonId, Result, SpeakerId, WriteTx, learning};
 
 pub use crate::schema::SegmentFingerprint;
 
@@ -538,6 +538,121 @@ pub(super) fn queue_line_confirmations<'a>(
     Ok(true)
 }
 
+type SpeakerSpan = (f64, f64, Option<SpeakerId>);
+
+struct TrackSpeakerIntervals {
+    entries: Vec<SpeakerSpan>,
+    prefix_max_end: Vec<f64>,
+    has_nan_start: bool,
+}
+
+/// Per-meeting segment lookup for batch line-confirmation checks: indexes
+/// segments by `(track, start_bits, end_bits)` and per-track sorted intervals
+/// with prefix-max-end bounds so each line resolves in O(log S + k) instead of
+/// O(S) full-transcript scans.
+struct SegmentLookup<'a> {
+    meeting: &'a Meeting,
+    by_span: HashMap<(&'a str, u64, u64), Vec<usize>>,
+    by_track: HashMap<&'a str, TrackSpeakerIntervals>,
+}
+
+impl<'a> SegmentLookup<'a> {
+    fn new(meeting: &'a Meeting) -> Self {
+        let mut by_span: HashMap<(&'a str, u64, u64), Vec<usize>> =
+            HashMap::with_capacity(meeting.segments.len());
+        let mut raw_track: HashMap<&'a str, Vec<SpeakerSpan>> = HashMap::new();
+        for (i, seg) in meeting.segments.iter().enumerate() {
+            by_span
+                .entry((seg.track.as_str(), seg.start.to_bits(), seg.end.to_bits()))
+                .or_default()
+                .push(i);
+            raw_track.entry(seg.track.as_str()).or_default().push((
+                seg.start,
+                seg.end,
+                seg.speaker,
+            ));
+        }
+        let mut by_track = HashMap::with_capacity(raw_track.len());
+        for (track, mut entries) in raw_track {
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut prefix_max_end = Vec::with_capacity(entries.len());
+            let mut max_end = f64::NEG_INFINITY;
+            let mut has_nan_start = false;
+            for &(start, end, _) in &entries {
+                if start.is_nan() {
+                    has_nan_start = true;
+                }
+                if end.is_nan() {
+                    max_end = f64::INFINITY;
+                } else if end > max_end {
+                    max_end = end;
+                }
+                prefix_max_end.push(max_end);
+            }
+            by_track.insert(
+                track,
+                TrackSpeakerIntervals {
+                    entries,
+                    prefix_max_end,
+                    has_nan_start,
+                },
+            );
+        }
+        Self {
+            meeting,
+            by_span,
+            by_track,
+        }
+    }
+
+    fn clean_line_speaker(&self, line: &UtterancePerson) -> Option<&'a Speaker> {
+        let candidates = self.by_span.get(&(
+            line.track.as_str(),
+            line.start.to_bits(),
+            line.end.to_bits(),
+        ))?;
+        let target = candidates
+            .iter()
+            .map(|&i| &self.meeting.segments[i])
+            .find(|segment| sha256_hex(segment.text.as_bytes()) == line.text_sha256)?;
+        let speaker = self.meeting.speaker(target.speaker?)?;
+        if speaker.track != target.track || !target.speech_overlap.is_empty() {
+            return None;
+        }
+        let Some(TrackSpeakerIntervals {
+            entries,
+            prefix_max_end,
+            has_nan_start,
+        }) = self.by_track.get(target.track.as_str())
+        else {
+            return Some(speaker);
+        };
+        let clean = if !*has_nan_start && target.start.is_finite() && target.end.is_finite() {
+            let hi = entries.partition_point(|&(start, _, _)| start < target.end);
+            let lo = prefix_max_end[..hi].partition_point(|&m| m <= target.start);
+            entries[lo..hi].iter().all(|&(start, end, other_speaker)| {
+                other_speaker == target.speaker
+                    || end.min(target.end) - start.max(target.start) <= live_identity::ROUNDING_S
+            })
+        } else {
+            entries.iter().all(|&(start, end, other_speaker)| {
+                other_speaker == target.speaker
+                    || end.min(target.end) - start.max(target.start) <= live_identity::ROUNDING_S
+            })
+        };
+        clean.then_some(speaker)
+    }
+
+    fn has_clean_range(&self, line: &UtterancePerson) -> bool {
+        self.clean_line_speaker(line).is_some_and(|speaker| {
+            speaker
+                .clean_speech
+                .iter()
+                .any(|&[from, to]| line.end.min(to) - line.start.max(from) >= MIN_CLEAN_S)
+        })
+    }
+}
+
 pub(super) fn line_confirmation_requests<'a>(
     tx: &WriteTx<'_>,
     meeting: &Meeting,
@@ -552,14 +667,18 @@ pub(super) fn line_confirmation_requests<'a>(
     {
         return Ok(Vec::new());
     }
+    let eligible: Vec<&'a UtterancePerson> = lines
+        .filter(|line| line.end - line.start >= MIN_CLEAN_S && line.live_decision.is_none())
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lookup = SegmentLookup::new(meeting);
     let mut by_owner = BTreeMap::<_, Vec<_>>::new();
-    for line in lines.filter(|line| {
-        line.end - line.start >= MIN_CLEAN_S
-            && line.live_decision.is_none()
-            && clean_line_ranges(meeting, &SegmentFingerprint::from(*line))
-                .next()
-                .is_some()
-    }) {
+    for line in eligible
+        .into_iter()
+        .filter(|line| lookup.has_clean_range(line))
+    {
         by_owner
             .entry((line.person_id.clone(), line.track.clone()))
             .or_default()
@@ -799,6 +918,20 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
         .iter()
         .map(|s| sha256_hex(s.text.as_bytes()))
         .collect();
+    // Exact position index preserves first-match semantics of `iter().position()`.
+    let mut exact_pos: HashMap<(&str, u64, u64), usize> =
+        HashMap::with_capacity(meeting.segments.len());
+    let mut by_text: HashMap<(&str, &str), Vec<usize>> =
+        HashMap::with_capacity(meeting.segments.len());
+    for (i, s) in meeting.segments.iter().enumerate() {
+        exact_pos
+            .entry((s.track.as_str(), s.start.to_bits(), s.end.to_bits()))
+            .or_insert(i);
+        by_text
+            .entry((s.track.as_str(), hashes[i].as_str()))
+            .or_default()
+            .push(i);
+    }
     let mut taken = vec![false; meeting.segments.len()];
     let mut notes = Vec::new();
     let mut kept = Vec::with_capacity(meeting.utterance_people.len());
@@ -806,11 +939,9 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
     // Exact matches first, so a moved entry never takes an unchanged one's line.
     let mut pending = Vec::new();
     for e in entries {
-        let exact = meeting.segments.iter().position(|s| {
-            s.track == e.track
-                && s.start.to_bits() == e.start.to_bits()
-                && s.end.to_bits() == e.end.to_bits()
-        });
+        let exact = exact_pos
+            .get(&(e.track.as_str(), e.start.to_bits(), e.end.to_bits()))
+            .copied();
         match exact.filter(|&i| !taken[i] && hashes[i] == e.text_sha256) {
             Some(i) => {
                 taken[i] = true;
@@ -820,12 +951,13 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
         }
     }
     for mut e in pending {
-        let best = meeting
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| !taken[*i] && s.track == e.track && hashes[*i] == e.text_sha256)
-            .filter_map(|(i, s)| {
+        let best = by_text
+            .get(&(e.track.as_str(), e.text_sha256.as_str()))
+            .into_iter()
+            .flat_map(|indices| indices.iter().copied())
+            .filter(|&i| !taken[i])
+            .filter_map(|i| {
+                let s = &meeting.segments[i];
                 let overlap = s.end.min(e.end) - s.start.max(e.start);
                 let enough = overlap > 0.0
                     && (overlap >= REAPPLY_MIN_SHARE * (e.end - e.start)
@@ -987,4 +1119,72 @@ pub(super) fn person_label(labels: &mut BTreeMap<String, PersonId>, person: &Per
     let label = format!("P{next}");
     labels.insert(label.clone(), person.clone());
     label
+}
+
+#[cfg(test)]
+mod nan_interval_tests {
+    use super::*;
+    use crate::schema::{Segment, Source, Speaker};
+    use crate::{MeetingId, PersonId, SpeakerId};
+
+    #[test]
+    fn segment_lookup_handles_negative_nan_segment_start() {
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-a00002").unwrap(),
+            Source::Recording,
+            crate::schema::now(),
+        );
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        meeting.speakers = vec![Speaker::new(s1, "t0"), Speaker::new(s2, "t0")];
+        meeting.segments = vec![
+            Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(s2),
+                start: -f64::NAN,
+                end: 1.0,
+                text: "malformed".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 2.0,
+                end: 4.0,
+                text: "target".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 2,
+                track: "t0".into(),
+                speaker: Some(s2),
+                start: 2.5,
+                end: 3.5,
+                text: "overlapping".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        let lookup = SegmentLookup::new(&meeting);
+        let line = UtterancePerson {
+            track: "t0".into(),
+            start: 2.0,
+            end: 4.0,
+            text_sha256: sha256_hex(b"target"),
+            person_id: PersonId::parse("p-a1a1a1").unwrap(),
+            live_decision: None,
+            at: meeting.created_at,
+        };
+        // Segment 2 overlaps segment 1 with a different speaker, so even with
+        // `-f64::NAN` present in the track index, `clean_line_speaker` must
+        // fall back to linear scan and detect the overlap (returning `None`).
+        assert!(lookup.clean_line_speaker(&line).is_none());
+    }
 }

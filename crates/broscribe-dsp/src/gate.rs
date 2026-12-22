@@ -93,8 +93,7 @@ pub fn residue_gate(
     let mic_e = frame_energies(mic, frame);
     let sys_e = frame_energies(aligned_system, frame);
     let decisions = gate_decisions_with_energies(&mic_e, None, sys_e, None, vad, cfg);
-    let mut output = mic.to_vec();
-    apply_gate(&mut output, &decisions.gated, rate, cfg);
+    let output = apply_gate_copy(mic, &decisions.gated, rate, cfg);
     GateOutput {
         output,
         gated: decisions.gated,
@@ -173,6 +172,80 @@ pub(crate) fn gate_decisions_with_energies(
         system_active,
         erl_db: erl.map(db),
     }
+}
+
+/// Applies the gate gains from `src` into a fresh output buffer in a single
+/// read+write pass (halving memory traffic compared to `to_vec` + `apply_gate`
+/// and parallelizing across whole-frame slices on long tracks, bit-for-bit
+/// identical to [`apply_gate`]).
+pub(crate) fn apply_gate_copy(
+    src: &[f32],
+    gated: &[bool],
+    rate: u32,
+    cfg: &GateConfig,
+) -> Vec<f32> {
+    let frame = frame_len(rate);
+    let floor = 10f32.powf(-cfg.attenuation_db / 20.0);
+    let n_frames = src.len().div_ceil(frame);
+    let apply_slice = |src_slice: &[f32], dst_slice: &mut [f32], start_frame: usize| {
+        let mut prev = if start_frame > 0 && gated[start_frame - 1] {
+            floor
+        } else {
+            1.0f32
+        };
+        for (offset, (s_chunk, d_chunk)) in src_slice
+            .chunks(frame)
+            .zip(dst_slice.chunks_mut(frame))
+            .enumerate()
+        {
+            let target = if gated[start_frame + offset] {
+                floor
+            } else {
+                1.0
+            };
+            if prev == target {
+                if target == 1.0 {
+                    d_chunk.copy_from_slice(s_chunk);
+                } else {
+                    for (d, &s) in d_chunk.iter_mut().zip(s_chunk) {
+                        *d = s * target;
+                    }
+                }
+            } else {
+                let step = (target - prev) / s_chunk.len() as f32;
+                for (i, (d, &s)) in d_chunk.iter_mut().zip(s_chunk).enumerate() {
+                    *d = s * (prev + step * (i + 1) as f32);
+                }
+                prev = target;
+            }
+        }
+    };
+    let mut out = vec![0.0f32; src.len()];
+    let workers = if src.len() >= 1_000_000 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+            .min(n_frames.max(1))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        apply_slice(src, &mut out, 0);
+        return out;
+    }
+    let frames_per_worker = n_frames.div_ceil(workers);
+    let samples_per_worker = frames_per_worker * frame;
+    std::thread::scope(|s| {
+        for (idx, (s_chunk, d_chunk)) in src
+            .chunks(samples_per_worker)
+            .zip(out.chunks_mut(samples_per_worker))
+            .enumerate()
+        {
+            let start_frame = idx * frames_per_worker;
+            s.spawn(move || apply_slice(s_chunk, d_chunk, start_frame));
+        }
+    });
+    out
 }
 
 /// Applies the gate gains to `samples` in place: per-frame gain with a linear
@@ -268,5 +341,29 @@ mod tests {
         let out = gate(&mic, &system);
         assert_eq!(out.erl_db, None);
         assert_eq!(out.output, mic);
+    }
+
+    #[test]
+    fn parallel_apply_gate_copy_is_bit_identical_to_in_place_apply_gate() {
+        let len = 1_120_000usize; // > 1M threshold to exercise parallel slices
+        let frame = frame_len(RATE);
+        let n_frames = len.div_ceil(frame);
+        let src: Vec<f32> = (0..len)
+            .map(|i| ((i % 997) as f32 - 498.0) * 1e-3)
+            .collect();
+        let gated: Vec<bool> = (0..n_frames).map(|k| (k / 7) % 3 == 1).collect();
+        let cfg = GateConfig::default();
+
+        let copied = apply_gate_copy(&src, &gated, RATE, &cfg);
+        let mut in_place = src.clone();
+        apply_gate(&mut in_place, &gated, RATE, &cfg);
+        assert_eq!(copied.len(), in_place.len());
+        assert!(
+            copied
+                .iter()
+                .zip(&in_place)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "parallel apply_gate_copy must be bit-for-bit identical to apply_gate"
+        );
     }
 }

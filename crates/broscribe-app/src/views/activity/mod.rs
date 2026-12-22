@@ -45,21 +45,32 @@ pub struct Surface {
 }
 
 struct ActivityAnnouncements {
+    seen_revision: u64,
     last: Vec<(String, render::AnnouncementKind, render::AnnouncementKey)>,
     _watch: Subscription,
 }
 
 impl ActivityAnnouncements {
     fn new(controller: &Entity<ActivityController>, cx: &mut Context<Self>) -> Self {
+        let seen_revision = controller.read(cx).announcement_revision;
         let last = render::announcement_keys(&model::rows(controller.read(cx), cx));
         let _watch = cx.observe(controller, |this, controller, cx| {
+            let rev = controller.read(cx).announcement_revision;
+            if rev == this.seen_revision {
+                return;
+            }
+            this.seen_revision = rev;
             let next = render::announcement_keys(&model::rows(controller.read(cx), cx));
             if next != this.last {
                 this.last = next;
                 cx.notify();
             }
         });
-        Self { last, _watch }
+        Self {
+            seen_revision,
+            last,
+            _watch,
+        }
     }
 }
 
@@ -276,6 +287,9 @@ struct ActivityController {
     route: Route,
     events: model::JobEvents,
     model_names_revision: u64,
+    /// Bumped whenever anything that could change accessible Activity
+    /// announcements changes (skips pure running-job percentage ticks).
+    announcement_revision: u64,
     page_focus: FocusHandle,
     page_scroll: gpui::ScrollHandle,
     dismissal_focus: BTreeMap<String, FocusHandle>,
@@ -305,6 +319,12 @@ impl ActivityController {
                     let next = model::JobEvents::of(app, include_daemon);
                     let next_rev = app.model_display_names_revision();
                     if next != controller.events || next_rev != controller.model_names_revision {
+                        if !next.same_announcements(&controller.events)
+                            || next_rev != controller.model_names_revision
+                        {
+                            controller.announcement_revision =
+                                controller.announcement_revision.wrapping_add(1);
+                        }
                         controller.events = next;
                         controller.model_names_revision = next_rev;
                         cx.notify();
@@ -317,16 +337,23 @@ impl ActivityController {
                     let next = model::JobEvents::of(app, include_daemon);
                     controller.events = next;
                     controller.model_names_revision = app.model_display_names_revision();
+                    controller.announcement_revision =
+                        controller.announcement_revision.wrapping_add(1);
                     controller.prefetch_missing_model_names(cx);
                     cx.notify();
                 }),
-                cx.observe(&imports, |_, _, cx| cx.notify()),
+                cx.observe(&imports, |controller, _, cx| {
+                    controller.announcement_revision =
+                        controller.announcement_revision.wrapping_add(1);
+                    cx.notify();
+                }),
             ],
             state,
             imports,
             route,
             events,
             model_names_revision,
+            announcement_revision: 0,
             page_focus: cx.focus_handle(),
             page_scroll: gpui::ScrollHandle::new(),
             dismissal_focus: BTreeMap::new(),

@@ -266,6 +266,8 @@ impl CalendarEvent {
     /// Applies an additive prior to a meeting already locked by the caller. No network or I/O.
     /// Existing participants, assignments, person IDs and user titles are never removed.
     pub fn apply_to(&self, meeting: &mut broscribe_core::schema::Meeting) {
+        use std::collections::{HashMap, HashSet};
+
         use broscribe_core::schema::Participant;
         let prior = self.prior(
             meeting.title.as_deref(),
@@ -273,19 +275,26 @@ impl CalendarEvent {
         );
         meeting.title = prior.title;
         meeting.title_source = Some(prior.title_source);
+        let mut by_email: HashMap<String, usize> =
+            HashMap::with_capacity(meeting.participants.len());
+        let mut by_name_no_email: HashMap<String, usize> = HashMap::new();
+        for (idx, p) in meeting.participants.iter().enumerate() {
+            if let Some(email) = p.email.as_deref() {
+                by_email.entry(email.to_ascii_lowercase()).or_insert(idx);
+            } else if let Some(name) = p.name.as_deref() {
+                by_name_no_email
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert(idx);
+            }
+        }
         for attendee in prior.participants {
-            let existing = meeting.participants.iter_mut().find(|p| {
-                match (p.email.as_deref(), attendee.email.as_deref()) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                    (None, None) => p
-                        .name
-                        .as_deref()
-                        .zip(attendee.name.as_deref())
-                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
-                    _ => false,
-                }
-            });
-            if let Some(p) = existing {
+            let existing = match (attendee.email.as_deref(), attendee.name.as_deref()) {
+                (Some(email), _) => by_email.get(&email.to_ascii_lowercase()).copied(),
+                (None, Some(name)) => by_name_no_email.get(&name.to_ascii_lowercase()).copied(),
+                (None, None) => None,
+            };
+            if let Some(idx) = existing {
+                let p = &mut meeting.participants[idx];
                 if !p.evidence.iter().any(|e| e == "calendar") {
                     p.evidence.push("calendar".into());
                 }
@@ -293,6 +302,14 @@ impl CalendarEvent {
                     p.name = attendee.name;
                 }
             } else {
+                let idx = meeting.participants.len();
+                if let Some(email) = attendee.email.as_deref() {
+                    by_email.entry(email.to_ascii_lowercase()).or_insert(idx);
+                } else if let Some(name) = attendee.name.as_deref() {
+                    by_name_no_email
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert(idx);
+                }
                 meeting.participants.push(Participant {
                     name: attendee.name,
                     email: attendee.email,
@@ -302,12 +319,13 @@ impl CalendarEvent {
                 });
             }
         }
+        let mut hotwords_seen: HashSet<String> = meeting
+            .hotwords
+            .iter()
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
         for name in prior.hotwords {
-            if !meeting
-                .hotwords
-                .iter()
-                .any(|w| w.eq_ignore_ascii_case(&name))
-            {
+            if hotwords_seen.insert(name.to_ascii_lowercase()) {
                 meeting.hotwords.push(name);
             }
         }

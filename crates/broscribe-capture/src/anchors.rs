@@ -85,9 +85,14 @@ pub fn placements(manifest: &SessionManifest, track: Track) -> Vec<Placement> {
 /// holds it (host-time jitter can make neighbours overlap by a sample), or
 /// whose end it is.
 pub fn journal_point(placements: &[Placement], sample: u64) -> Option<JournalPoint> {
+    // Placements from [`placements`] are ordered by monotonic recording start
+    // time, so only entries with `start <= sample` can contain or end at
+    // `sample`.
+    debug_assert!(placements.windows(2).all(|w| w[0].start <= w[1].start));
+    let hi = placements.partition_point(|p| p.start <= sample);
     let mut end_match: Option<&Placement> = None;
     let mut found: Option<&Placement> = None;
-    for p in placements.iter().rev() {
+    for p in placements[..hi].iter().rev() {
         if p.start <= sample && sample < p.end() {
             found = Some(p);
             break;

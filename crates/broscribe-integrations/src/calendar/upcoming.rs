@@ -174,6 +174,22 @@ impl CalendarCache {
             )
         });
         let mut seen = BTreeSet::new();
+        if !include_today {
+            if limit == 0 {
+                return Vec::new();
+            }
+            // Stop deduplicating once the page is full so off-page future
+            // events do not compute SHA-256 policy IDs unnecessarily.
+            return upcoming
+                .into_iter()
+                .filter(|event| {
+                    event
+                        .recording_policy_id()
+                        .is_none_or(|id| seen.insert((id, event.start)))
+                })
+                .take(limit)
+                .collect();
+        }
         upcoming.retain(|event| {
             event
                 .recording_policy_id()
@@ -181,7 +197,7 @@ impl CalendarCache {
         });
         // Earlier meetings may fill a busy day. Make room for the next start
         // without changing the order, dropping the oldest past rows first.
-        if include_today && limit > 0 && upcoming.len() > limit {
+        if limit > 0 && upcoming.len() > limit {
             let past = upcoming.partition_point(|event| event.start < now);
             let keep_past = limit.saturating_sub(upcoming.len() - past);
             // Reserve at least one slot for today's history when possible.

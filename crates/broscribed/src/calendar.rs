@@ -48,14 +48,32 @@ pub(crate) fn upcoming(
     } else {
         cache.agenda(now, limit, include_today)
     };
-    // Inspect even copies outside the returned page. A sync after recording can
-    // bring in a rescheduled copy sharing the same stable occurrence ID.
+    // Inspect even copies outside the returned page, but only for UIDs that
+    // actually appear in the returned page (two events can only share a
+    // `recording_policy_id` when their `ical_uid` matches).
+    let needed_uids: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|event| {
+            event
+                .ical_uid
+                .as_deref()
+                .filter(|uid| !uid.trim().is_empty())
+        })
+        .collect();
     let mut starts = BTreeMap::new();
-    for event in &cache.events {
-        if let Some(id) = event.recording_policy_id() {
-            let start = starts.entry(id).or_insert(Some(event.start));
-            if *start != Some(event.start) {
-                *start = None;
+    if !needed_uids.is_empty() {
+        for event in &cache.events {
+            let Some(uid) = event.ical_uid.as_deref() else {
+                continue;
+            };
+            if !needed_uids.contains(uid) {
+                continue;
+            }
+            if let Some(id) = event.recording_policy_id() {
+                let start = starts.entry(id).or_insert(Some(event.start));
+                if *start != Some(event.start) {
+                    *start = None;
+                }
             }
         }
     }

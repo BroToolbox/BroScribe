@@ -132,9 +132,9 @@ pub use crate::library::SkippedFile;
 
 /// Pending canonical writes that the search index has not yet absorbed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PendingReviewState {
-    pub(crate) rebuild: bool,
-    pub(crate) meetings: BTreeSet<MeetingId>,
+pub struct PendingReviewState {
+    pub rebuild: bool,
+    pub meetings: BTreeSet<MeetingId>,
 }
 
 /// `.index/pending.json`: the meetings and people whose files changed
@@ -1085,7 +1085,7 @@ impl Index {
     /// Pending repair state for review queries, including whether a full
     /// rebuild is required (in which case every meeting must be treated as
     /// potentially stale in SQLite).
-    pub(crate) fn pending_review_state(lib_root: &Path) -> Result<PendingReviewState> {
+    pub fn pending_review_state(lib_root: &Path) -> Result<PendingReviewState> {
         let pending = read_pending(lib_root)?;
         Ok(PendingReviewState {
             rebuild: pending.rebuild,
@@ -1133,25 +1133,31 @@ impl Index {
         let mut index = Self::open(root)?;
         let mut repaired = BTreeSet::new();
         let mut retired = BTreeSet::new();
+        let mut loaded_people = Vec::new();
         for id in &health.people {
             match lib.load_person(id) {
                 Ok(person) => {
-                    index.upsert_person(tx, &person)?;
-                    report.people += 1;
+                    loaded_people.push(person);
                 }
                 Err(Error::NotFound(_)) => {
                     index.remove_person(tx, id)?;
                     report.removed += 1;
+                    repaired.insert(IndexItem::Person(id.clone()));
                 }
                 Err(e) => {
                     report.skipped.push(SkippedFile {
                         path: lib.person_dir(id).join(paths::PERSON_MD),
                         error: e.to_string(),
                     });
-                    continue;
                 }
             }
-            repaired.insert(IndexItem::Person(id.clone()));
+        }
+        if !loaded_people.is_empty() {
+            index.upsert_people(tx, &loaded_people)?;
+            report.people += loaded_people.len();
+            for person in &loaded_people {
+                repaired.insert(IndexItem::Person(person.id.clone()));
+            }
         }
         if health.backfill.import_kind {
             // Only a new column needs filling. Ordinary pending entries go
@@ -1303,19 +1309,58 @@ impl Index {
 
     /// Replaces the person's rows and refreshes the meetings that mention them.
     pub fn upsert_person(&mut self, tx: &WriteTx<'_>, person: &Person) -> Result<()> {
+        self.upsert_people(tx, std::slice::from_ref(person))
+    }
+
+    /// Replaces every person's rows and refreshes affected meetings in a single
+    /// write transaction (avoids N separate SQLite commits during bulk imports).
+    pub fn upsert_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+        if people.is_empty() {
+            return Ok(());
+        }
         // The hue is the one the person's file keeps (it never changes), so
         // an incremental update indexes what a rebuild would.
-        let mut person = person.clone();
-        if let Ok(stored) = tx.library().load_person(&person.id) {
-            person.hue = Some(stored.hue());
-        }
-        let person = &person;
+        let normalized: Vec<Person> = people
+            .iter()
+            .map(|person| {
+                let mut person = person.clone();
+                if let Ok(stored) = tx.library().load_person(&person.id) {
+                    person.hue = Some(stored.hue());
+                }
+                person
+            })
+            .collect();
         let t = self.write_tx()?;
-        write_person(&t, person)?;
-        refresh_person_meetings(&t, person.id.as_str())?;
+        let mut fts_changed = Vec::new();
+        {
+            let mut existing_stmt = t
+                .prepare_cached("SELECT name, is_self FROM people WHERE id = ?1")
+                .map_err(db)?;
+            for person in &normalized {
+                let prev: Option<(String, bool)> = existing_stmt
+                    .query_row([person.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .map_err(db)?;
+                let display_changed = match prev {
+                    Some((old_name, old_self)) => {
+                        old_name != person.name || old_self != person.is_self
+                    }
+                    // A person not yet in `people` may already be referenced by
+                    // meetings (e.g. during repair or restore): refresh their FTS.
+                    None => true,
+                };
+                write_person(&t, person)?;
+                if display_changed {
+                    fts_changed.push(person.id.as_str());
+                }
+            }
+        }
+        refresh_people_meetings(&t, &fts_changed)?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)?;
-        tx.index_synced(&IndexItem::Person(person.id.clone()));
+        for person in &normalized {
+            tx.index_synced(&IndexItem::Person(person.id.clone()));
+        }
         Ok(())
     }
 
@@ -1938,17 +1983,25 @@ fn write_pending(lib_root: &Path, pending: &PendingRepair) -> Result<()> {
     fsutil::write_json_atomic(&path, pending)
 }
 
-/// Lists `item` in `.index/pending.json` before its files change (no write
-/// when it is listed already). Returns `true` when this call newly added it.
-/// Under the library lock.
-pub(crate) fn mark_pending(lib_root: &Path, item: &IndexItem) -> Result<bool> {
-    let mut pending = read_pending(lib_root)?;
-    if pending.contains(item) {
-        return Ok(false);
+/// Lists every missing item from `items` in `.index/pending.json` in a single
+/// read-union-write pass. Returns the items newly added so callers can roll
+/// back only what this call added. Under the library lock.
+pub(crate) fn mark_pending_batch(lib_root: &Path, items: &[IndexItem]) -> Result<Vec<IndexItem>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
     }
-    pending.insert(item);
-    write_pending(lib_root, &pending)?;
-    Ok(true)
+    let mut pending = read_pending(lib_root)?;
+    let mut added = Vec::new();
+    for item in items {
+        if !pending.contains(item) {
+            pending.insert(item);
+            added.push(item.clone());
+        }
+    }
+    if !added.is_empty() {
+        write_pending(lib_root, &pending)?;
+    }
+    Ok(added)
 }
 
 /// Takes `items`, whose rows now match their files, off
@@ -2079,17 +2132,33 @@ struct UtteranceRow {
     window: String,
 }
 
-/// Whether meeting `id`'s stored windows (by ID) and utterances (in the
-/// order they were written) are exactly `windows` and `utterances`: then
-/// their full-text rows are current too.
-fn transcript_rows_match(
+/// Result of comparing a meeting's new transcript rows against what is stored.
+enum TranscriptDiff {
+    /// Windows, utterances and FTS rows are already exact.
+    Identical,
+    /// Only `speaker_id` and/or `person_id` changed while window boundaries,
+    /// text hashes and utterance text/order are identical; update attribution
+    /// columns in place without touching `utterances_fts`.
+    AttributionOnly {
+        windows: Vec<(String, Option<String>, Option<String>)>,
+        utterances: Vec<(i64, Option<String>, Option<String>)>,
+    },
+    /// Structural change (added/removed/split windows or utterances, or edited
+    /// text/timestamps); delete and rewrite transcript + FTS rows.
+    Structural,
+}
+
+/// Classifies how meeting `id`'s stored windows (by ID) and utterances (in the
+/// order they were written) differ from `windows` and `utterances`.
+fn diff_transcript_rows(
     conn: &Connection,
     id: &str,
     windows: &BTreeMap<String, WindowRow>,
     utterances: &[UtteranceRow],
-) -> Result<bool> {
+) -> Result<TranscriptDiff> {
+    let mut changed_windows = Vec::new();
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, speaker_id, person_id, first_segment, last_segment, start_s, end_s,
                     text_sha256
              FROM windows WHERE meeting_id = ?1 ORDER BY id",
@@ -2114,40 +2183,78 @@ fn transcript_rows_match(
     let mut expected = windows.iter();
     for row in stored {
         let (wid, w) = row.map_err(db)?;
-        match expected.next() {
-            Some((e_id, e)) if *e_id == wid && *e == w => {}
-            _ => return Ok(false),
+        let Some((e_id, e)) = expected.next() else {
+            return Ok(TranscriptDiff::Structural);
+        };
+        if *e_id != wid
+            || e.first != w.first
+            || e.last != w.last
+            || e.start != w.start
+            || e.end != w.end
+            || e.text_sha256 != w.text_sha256
+        {
+            return Ok(TranscriptDiff::Structural);
+        }
+        if e.speaker != w.speaker || e.person != w.person {
+            changed_windows.push((wid, e.speaker.clone(), e.person.clone()));
         }
     }
     if expected.next().is_some() {
-        return Ok(false);
+        return Ok(TranscriptDiff::Structural);
     }
+
+    let mut changed_utterances = Vec::new();
     let mut stmt = conn
-        .prepare(
-            "SELECT segment_id, speaker_id, person_id, start_s, end_s, text, window_id
+        .prepare_cached(
+            "SELECT id, segment_id, speaker_id, person_id, start_s, end_s, text, window_id
              FROM utterances WHERE meeting_id = ?1 ORDER BY id",
         )
         .map_err(db)?;
     let stored = stmt
         .query_map([id], |r| {
-            Ok(UtteranceRow {
-                segment: r.get(0)?,
-                speaker: r.get(1)?,
-                person: r.get(2)?,
-                start: r.get(3)?,
-                end: r.get(4)?,
-                text: r.get(5)?,
-                window: r.get(6)?,
-            })
+            Ok((
+                r.get::<_, i64>(0)?,
+                UtteranceRow {
+                    segment: r.get(1)?,
+                    speaker: r.get(2)?,
+                    person: r.get(3)?,
+                    start: r.get(4)?,
+                    end: r.get(5)?,
+                    text: r.get(6)?,
+                    window: r.get(7)?,
+                },
+            ))
         })
         .map_err(db)?;
     let mut expected = utterances.iter();
     for row in stored {
-        if expected.next() != Some(&row.map_err(db)?) {
-            return Ok(false);
+        let (uid, u) = row.map_err(db)?;
+        let Some(e) = expected.next() else {
+            return Ok(TranscriptDiff::Structural);
+        };
+        if e.segment != u.segment
+            || e.start != u.start
+            || e.end != u.end
+            || e.text != u.text
+            || e.window != u.window
+        {
+            return Ok(TranscriptDiff::Structural);
+        }
+        if e.speaker != u.speaker || e.person != u.person {
+            changed_utterances.push((uid, e.speaker.clone(), e.person.clone()));
         }
     }
-    Ok(expected.next().is_none())
+    if expected.next().is_some() {
+        return Ok(TranscriptDiff::Structural);
+    }
+    if changed_windows.is_empty() && changed_utterances.is_empty() {
+        Ok(TranscriptDiff::Identical)
+    } else {
+        Ok(TranscriptDiff::AttributionOnly {
+            windows: changed_windows,
+            utterances: changed_utterances,
+        })
+    }
 }
 
 /// Pre-computed per-meeting derived rows built once for both parallel bulk
@@ -2211,11 +2318,16 @@ fn prepare_meeting_data(
     let attr_rev = (with_attr_rev && (!m.template_results.is_empty() || m.enrichment.is_some()))
         .then(|| crate::ops::attribution_revision(m));
     let has_seg = shown_speakers_with_segments(m);
-    let user_evidence = crate::ops::UserSpeakerEvidence::of(m);
+    let user_evidence = crate::ops::UserSpeakerEvidence::of_with_attribution(m, &attribution);
     let mut needs_audio_presence = false;
     let mut speakers = Vec::new();
     for s in crate::ops::effective_speakers(m) {
-        let review = crate::ops::ReviewEvidence::of_with_segment(m, s.id, has_seg.contains(&s.id));
+        let review = crate::ops::ReviewEvidence::of_with_evidence(
+            m,
+            s.id,
+            has_seg.contains(&s.id),
+            &user_evidence,
+        );
         needs_audio_presence |= review.needs_audio_presence();
         let group = crate::ops::GroupEvidence::for_index_with_evidence(m, s.id, &user_evidence)?;
         let check = crate::ops::CheckEvidence::of(m, s);
@@ -2332,12 +2444,41 @@ fn write_meeting_rows(
                     .to_owned(),
             })
             .collect();
-        let matches = transcript_rows_match(conn, id, &window_rows, &utterance_rows)?;
-        if !matches {
-            delete_transcript_rows(conn, id)?;
-        }
+        let keep = match diff_transcript_rows(conn, id, &window_rows, &utterance_rows)? {
+            TranscriptDiff::Identical => true,
+            TranscriptDiff::AttributionOnly {
+                windows,
+                utterances,
+            } => {
+                if !windows.is_empty() {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "UPDATE windows SET speaker_id = ?1, person_id = ?2 WHERE id = ?3",
+                        )
+                        .map_err(db)?;
+                    for (wid, speaker, person) in windows {
+                        stmt.execute(params![speaker, person, wid]).map_err(db)?;
+                    }
+                }
+                if !utterances.is_empty() {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "UPDATE utterances SET speaker_id = ?1, person_id = ?2 WHERE id = ?3",
+                        )
+                        .map_err(db)?;
+                    for (uid, speaker, person) in utterances {
+                        stmt.execute(params![speaker, person, uid]).map_err(db)?;
+                    }
+                }
+                true
+            }
+            TranscriptDiff::Structural => {
+                delete_transcript_rows(conn, id)?;
+                false
+            }
+        };
         delete_meeting_level_rows(conn, id)?;
-        matches
+        keep
     } else {
         false
     };
@@ -2703,32 +2844,71 @@ fn collect_strings(conn: &Connection, sql: &str, id: &str) -> Result<Vec<String>
 }
 
 /// Refreshes `meetings_fts` and `enrichment_fts` for every meeting that
-/// names or lists the person, attributes a line to them, or refers to them
+/// names or lists `person`, attributes a line to them, or refers to them
 /// in its enrichment or template-result rows (`{{<person ID>}}`, see
 /// `enrichment::write_rows`). Writers only (current layout).
 fn refresh_person_meetings(conn: &Connection, person: &str) -> Result<()> {
-    let ids = collect_strings(
-        conn,
-        "SELECT meeting_id FROM speakers WHERE person_id = ?1
-         UNION
-         SELECT meeting_id FROM participants WHERE person_id = ?1
-         UNION
-         SELECT meeting_id FROM utterances WHERE person_id = ?1
-         UNION
-         SELECT meeting_id FROM enrichments WHERE instr(summary, '{{' || ?1 || '}}') > 0
-         UNION
-         SELECT meeting_id FROM decisions
-         WHERE instr(text, '{{' || ?1 || '}}') > 0 OR by_name = '{{' || ?1 || '}}'
-         UNION
-         SELECT meeting_id FROM actions
-         WHERE instr(text, '{{' || ?1 || '}}') > 0 OR owner_name = '{{' || ?1 || '}}'
-         UNION
-         SELECT meeting_id FROM template_results WHERE instr(markdown, '{{' || ?1 || '}}') > 0",
-        person,
-    )?;
-    for id in ids {
-        refresh_meeting_fts(conn, &id)?;
-        enrichment::refresh_fts(conn, &id)?;
+    refresh_people_meetings(conn, &[person])
+}
+
+/// Union-batched counterpart of [`refresh_person_meetings`] across multiple
+/// changed people: deletes and re-inserts each affected meeting's FTS rows at
+/// most once.
+fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
+    if people.is_empty() {
+        return Ok(());
+    }
+    let mut unique = BTreeSet::new();
+    for &person in people {
+        for id in collect_strings(
+            conn,
+            "SELECT meeting_id FROM speakers WHERE person_id = ?1
+             UNION
+             SELECT meeting_id FROM participants WHERE person_id = ?1
+             UNION
+             SELECT meeting_id FROM utterances WHERE person_id = ?1
+             UNION
+             SELECT meeting_id FROM enrichments WHERE instr(summary, '{{' || ?1 || '}}') > 0
+             UNION
+             SELECT meeting_id FROM decisions
+             WHERE instr(text, '{{' || ?1 || '}}') > 0 OR by_name = '{{' || ?1 || '}}'
+             UNION
+             SELECT meeting_id FROM actions
+             WHERE instr(text, '{{' || ?1 || '}}') > 0 OR owner_name = '{{' || ?1 || '}}'
+             UNION
+             SELECT meeting_id FROM template_results WHERE instr(markdown, '{{' || ?1 || '}}') > 0",
+            person,
+        )? {
+            unique.insert(id);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = unique.into_iter().collect();
+    if ids.len() == 1 {
+        refresh_meeting_fts(conn, &ids[0])?;
+        enrichment::refresh_fts(conn, &ids[0])?;
+        return Ok(());
+    }
+    // `meetings_fts.meeting_id` and `enrichment_fts.meeting_id` are UNINDEXED,
+    // so deleting N meetings one by one scans both FTS tables N times. Batch
+    // each delete once via `json_each` and re-insert without per-meeting deletes.
+    let ids_json = serde_json::to_string(&ids)
+        .map_err(|e| Error::Internal(format!("encoding affected meeting IDs: {e}")))?;
+    conn.execute(
+        "DELETE FROM meetings_fts WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        [&ids_json],
+    )
+    .map_err(db)?;
+    conn.execute(
+        "DELETE FROM enrichment_fts WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        [&ids_json],
+    )
+    .map_err(db)?;
+    for id in &ids {
+        refresh_meeting_fts_inner(conn, id, false)?;
+        enrichment::refresh_fts_inner(conn, id, false)?;
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! FFT convolution, GCC-PHAT cross-correlation and fractional interpolation.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -58,59 +59,132 @@ struct Plans {
     twiddles: Vec<Complex32>,
 }
 
+/// Bounded global cache of immutable FFT plans + half-angle twiddles so
+/// parallel workers and repeated `Correlator::new()` calls never re-plan or
+/// recompute trigonometric twiddle tables for standard window lengths.
+const MAX_CACHED_PLANS: usize = 16;
+
+static PLAN_CACHE: LazyLock<Mutex<HashMap<usize, Arc<Plans>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_plans(n: usize) -> Arc<Plans> {
+    {
+        let cache = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plans) = cache.get(&n) {
+            return Arc::clone(plans);
+        }
+    }
+    let half = n / 2;
+    let mut planner = FftPlanner::<f32>::new();
+    let forward = planner.plan_fft_forward(n);
+    let inverse_half = planner.plan_fft_inverse(half);
+    let quarter = half / 2;
+    let mut twiddles = Vec::with_capacity(quarter + 1);
+    let step = 2.0 * std::f64::consts::PI / n as f64;
+    for k in 0..=quarter {
+        let (s, c) = (step * k as f64).sin_cos();
+        twiddles.push(Complex32::new(c as f32, s as f32));
+    }
+    let plans = Arc::new(Plans {
+        len: n,
+        forward,
+        inverse_half,
+        twiddles,
+    });
+    let mut cache = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_PLANS {
+        cache.clear();
+    }
+    Arc::clone(cache.entry(n).or_insert(plans))
+}
+
+/// Smallest 5-smooth length `>= min_n.max(4)` divisible by 4 (so `n/2` is even
+/// for the real half-length IFFT). Used for unwhitened linear correlation where
+/// any `n >= min_n` produces the exact same linear lags.
+fn next_smooth_len(min_n: usize) -> usize {
+    let target = min_n.max(4);
+    let mut best = target.next_power_of_two();
+    let mut p5 = 4usize;
+    while p5 < best {
+        let mut p3 = p5;
+        while p3 < best {
+            let mut n = p3;
+            while n < target {
+                match n.checked_mul(2) {
+                    Some(next) => n = next,
+                    None => break,
+                }
+            }
+            if n >= target && n < best {
+                best = n;
+            }
+            match p3.checked_mul(3) {
+                Some(next) => p3 = next,
+                None => break,
+            }
+        }
+        match p5.checked_mul(5) {
+            Some(next) => p5 = next,
+            None => break,
+        }
+    }
+    best
+}
+
 /// [`gcc_phat`] state kept across searches: a run of equal-length windows
-/// plans its FFTs once and reuses its buffers. Results equal [`gcc_phat`]'s.
+/// reuses its cached plans and scratch buffers. Results equal [`gcc_phat`]'s.
 ///
 /// Exploits real-valued inputs: packs both `reference` and `signal` into one
 /// complex forward FFT of length `n` (`z = ref + i * sig`), then computes the
 /// real inverse FFT in-place in `cross[..n/2]` using a single complex IFFT of
 /// length `n / 2`.
 pub(crate) struct Correlator {
-    planner: FftPlanner<f32>,
-    plans: Option<Plans>,
+    plans: Option<Arc<Plans>>,
     cross: Vec<Complex32>,
+    accum: Vec<Complex32>,
+    window: Vec<f32>,
     scratch: Vec<Complex32>,
-    mags: Vec<f64>,
 }
 
 impl Correlator {
     pub(crate) fn new() -> Self {
         Self {
-            planner: FftPlanner::new(),
             plans: None,
             cross: Vec::new(),
+            accum: Vec::new(),
+            window: Vec::new(),
             scratch: Vec::new(),
-            mags: Vec::new(),
         }
     }
 
-    /// Ensures plans, twiddles and scratch buffer exist for power-of-two `n >= 4`.
+    /// Ensures a periodic Hann window of length `len` is cached for Welch blocks.
+    fn ensure_hann_window(&mut self, len: usize) {
+        if self.window.len() == len {
+            return;
+        }
+        self.window.clear();
+        self.window.reserve(len);
+        let scale = std::f64::consts::TAU / len as f64;
+        for i in 0..len {
+            self.window
+                .push((0.5 * (1.0 - (scale * i as f64).cos())) as f32);
+        }
+    }
+
+    /// Ensures plans, twiddles and scratch buffer exist for `n >= 4` (`n % 4 == 0`).
     fn ensure_plans(&mut self, n: usize) {
         if self.plans.as_ref().is_some_and(|p| p.len == n) {
             return;
         }
-        let half = n / 2;
-        let forward = self.planner.plan_fft_forward(n);
-        let inverse_half = self.planner.plan_fft_inverse(half);
-        let scratch = forward
+        let plans = cached_plans(n);
+        let scratch = plans
+            .forward
             .get_inplace_scratch_len()
-            .max(inverse_half.get_inplace_scratch_len());
-        self.scratch.resize(scratch, Complex32::new(0.0, 0.0));
-        // Only compute `0..=half/2`: by half-angle symmetry,
-        // `twiddles[half - k] == -twiddles[k].conj()`.
-        let quarter = half / 2;
-        let mut twiddles = Vec::with_capacity(quarter + 1);
-        let step = 2.0 * std::f64::consts::PI / n as f64;
-        for k in 0..=quarter {
-            let (s, c) = (step * k as f64).sin_cos();
-            twiddles.push(Complex32::new(c as f32, s as f32));
+            .max(plans.inverse_half.get_inplace_scratch_len());
+        if self.scratch.len() < scratch {
+            self.scratch.resize(scratch, Complex32::new(0.0, 0.0));
         }
-        self.plans = Some(Plans {
-            len: n,
-            forward,
-            inverse_half,
-            twiddles,
-        });
+        self.plans = Some(plans);
     }
 
     /// [`gcc_phat`] with this correlator's plans and buffers.
@@ -120,33 +194,149 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
     ) -> Option<Correlation> {
-        let n = self.cross_spectrum(reference, signal, max_lag, true)?;
+        let n = self.cross_spectrum(reference, signal, max_lag, true, true)?;
+        self.whiten_and_find_peak(n, max_lag)
+    }
+
+    /// Block-averaged (Welch) GCC-PHAT for long alignment windows (`len > block_len`).
+    /// Accumulates Hann-windowed unwhitened cross-spectra over 50%-overlapping
+    /// fixed-size blocks (`N = 65,536` at 16 kHz / 0.5 s max lag, fitting inside
+    /// L2 cache) before applying one PHAT whitening pass and one inverse real
+    /// FFT. Tapering each block suppresses rectangular block-edge discontinuities
+    /// that otherwise create spurious lag-0 peaks on unrelated tonal signals.
+    /// Falls back directly to exact single-block [`Self::correlate`] when
+    /// `len <= block_len`.
+    pub(crate) fn correlate_welch(
+        &mut self,
+        reference: &[f32],
+        signal: &[f32],
+        max_lag: usize,
+    ) -> Option<Correlation> {
+        let len = reference.len().min(signal.len());
+        if len == 0 {
+            return None;
+        }
+        let block_len = max_lag.saturating_mul(4).next_power_of_two().max(32_768);
+        if len <= block_len {
+            return self.correlate(reference, signal, max_lag);
+        }
+        let n = block_len.saturating_mul(2).next_power_of_two().max(4);
         let half = n / 2;
-        self.mags.clear();
-        self.mags.reserve(half + 1);
-        let mut mag_sum = 0.0f64;
-        for (k, c) in self.cross[..=half].iter().enumerate() {
-            // `f64` norm_sqr never overflows or subnormals for any finite `f32`
-            // (max^2 ≈ 1.15e77, min_subnormal^2 ≈ 2e-90), compiling to hardware
-            // `fsqrt` with full precision and no branchy fallback.
-            let (re, im) = (f64::from(c.re), f64::from(c.im));
-            let mag = (re * re + im * im).sqrt();
-            let weight = if k == 0 || k == half { 1.0 } else { 2.0 };
-            mag_sum += mag * weight;
-            self.mags.push(mag);
+        self.ensure_plans(n);
+        self.ensure_hann_window(block_len);
+        let zero = Complex32::new(0.0, 0.0);
+        if self.cross.len() != n {
+            self.cross.resize(n, zero);
+        }
+        self.accum.clear();
+        self.accum.resize(half + 1, zero);
+        let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
+
+        // 50% overlap (`hop = block_len / 2`): windowing both inputs weights
+        // the cross-spectrum by Hann² (summing between 0.5 and 1.0 across
+        // adjacent blocks) while smoothly tapering every block edge to zero and
+        // ensuring any echo burst up to `max_lag` sits away from edges in at
+        // least one block.
+        let hop = block_len / 2;
+        let mut any_block = false;
+        let mut pos = 0usize;
+        loop {
+            let end = (pos + block_len).min(len);
+            let start = end.saturating_sub(block_len);
+            let r_blk = &reference[start..end];
+            let s_blk = &signal[start..end];
+            let mut r_nz = false;
+            let mut s_nz = false;
+            for (((dst, &r), &s), &w) in self.cross[..block_len]
+                .iter_mut()
+                .zip(r_blk)
+                .zip(s_blk)
+                .zip(&self.window)
+            {
+                let rw = r * w;
+                let sw = s * w;
+                r_nz |= rw != 0.0;
+                s_nz |= sw != 0.0;
+                *dst = Complex32::new(rw, sw);
+            }
+            if r_nz && s_nz {
+                any_block = true;
+                self.cross[block_len..n].fill(zero);
+                forward.process_with_scratch(&mut self.cross, &mut self.scratch);
+                let z0 = self.cross[0];
+                self.accum[0].re += z0.im * z0.re;
+                let zh = self.cross[half];
+                self.accum[half].re += zh.im * zh.re;
+                for k in 1..half {
+                    let zk = self.cross[k];
+                    let znk = self.cross[n - k].conj();
+                    let r_k = (zk + znk) * 0.5;
+                    let s_k = Complex32::new(0.5 * (zk.im - znk.im), -0.5 * (zk.re - znk.re));
+                    self.accum[k] += s_k * r_k.conj();
+                }
+            }
+            if end == len {
+                break;
+            }
+            pos += hop;
+        }
+        if !any_block {
+            return None;
+        }
+        self.cross[..=half].copy_from_slice(&self.accum[..=half]);
+        self.whiten_and_find_peak(n, max_lag)
+    }
+
+    /// Applies PHAT whitening (reusing magnitudes stored in the unused upper
+    /// half `self.cross[half + 1..n]` to avoid a second `sqrt` pass, with exact
+    /// `f64` fallback for subnormal spectra), computes the real inverse FFT,
+    /// and locates the sub-sample parabolic peak in `-max_lag..=max_lag`.
+    fn whiten_and_find_peak(&mut self, n: usize, max_lag: usize) -> Option<Correlation> {
+        let half = n / 2;
+        let c0_re = f64::from(self.cross[0].re);
+        let ch_re = f64::from(self.cross[half].re);
+        let mut mag_sum = c0_re.abs() + ch_re.abs();
+        let mut any_subnormal = false;
+        let (lo_half, hi_half) = self.cross.split_at_mut(half + 1);
+        for (c, mag_slot) in lo_half[1..half].iter().zip(hi_half.iter_mut()) {
+            let sq = c.re * c.re + c.im * c.im;
+            if sq >= f32::MIN_POSITIVE && sq.is_finite() {
+                let m = sq.sqrt();
+                mag_slot.re = m;
+                mag_sum += 2.0 * f64::from(m);
+            } else {
+                any_subnormal = true;
+                let (re, im) = (f64::from(c.re), f64::from(c.im));
+                mag_sum += 2.0 * (re * re + im * im).sqrt();
+            }
         }
         let mean_mag = mag_sum / n as f64;
         if !mean_mag.is_finite() || mean_mag <= 0.0 {
             return None;
         }
         // Magnitude floor: bins with almost no energy carry noise only, so
-        // they are not lifted to unit weight. Computing `1.0 / denom` in `f64`
-        // keeps even subnormal `f32` cross-spectra exact and finite.
+        // they are not lifted to unit weight.
         let floor = mean_mag * 1e-3;
-        for (c, &mag) in self.cross[..=half].iter_mut().zip(&self.mags) {
-            let inv = 1.0 / mag.max(floor);
-            c.re = (f64::from(c.re) * inv) as f32;
-            c.im = (f64::from(c.im) * inv) as f32;
+        if !any_subnormal && floor >= f64::from(f32::MIN_POSITIVE) {
+            let floor_f32 = floor as f32;
+            lo_half[0].re = (c0_re / c0_re.abs().max(floor)) as f32;
+            lo_half[0].im = 0.0;
+            lo_half[half].re = (ch_re / ch_re.abs().max(floor)) as f32;
+            lo_half[half].im = 0.0;
+            for (c, mag_slot) in lo_half[1..half].iter_mut().zip(hi_half.iter()) {
+                let inv = 1.0f32 / mag_slot.re.max(floor_f32);
+                c.re *= inv;
+                c.im *= inv;
+            }
+        } else {
+            // Exact `f64` whitening keeps subnormal cross-spectra finite and
+            // accurate without a separate `Vec<f64>` magnitude buffer.
+            for c in &mut lo_half[..=half] {
+                let (re, im) = (f64::from(c.re), f64::from(c.im));
+                let inv = 1.0 / (re * re + im * im).sqrt().max(floor);
+                c.re = (re * inv) as f32;
+                c.im = (im * inv) as f32;
+            }
         }
         self.inverse_real(n);
         let half_buf = &self.cross[..half];
@@ -183,22 +373,20 @@ impl Correlator {
         })
     }
 
-    /// Maximum absolute amplitude correlation over the allowed lags.
-    /// Callers centre the inputs before masking. The full-window energies
-    /// keep partial overlap from inflating the evidence at large lags.
-    pub(crate) fn amplitude_correlation(
+    /// Maximum absolute amplitude correlation over the allowed lags using a
+    /// caller-provided `scale = (energy(reference) * energy(signal)).sqrt()`.
+    pub(crate) fn amplitude_correlation_with_scale(
         &mut self,
         reference: &[f32],
         signal: &[f32],
         min_lag: isize,
         max_lag: usize,
+        scale: f64,
     ) -> Option<f64> {
-        let energy = |samples: &[f32]| samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
-        let scale = (energy(reference) * energy(signal)).sqrt();
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let n = self.cross_spectrum(reference, signal, max_lag, false)?;
+        let n = self.cross_spectrum(reference, signal, max_lag, false, false)?;
         let half = n / 2;
         self.inverse_real(n);
         let max_lag = max_lag.min(half - 1) as isize;
@@ -212,6 +400,22 @@ impl Correlator {
             best = best.max(f64::from(real_at(half_buf, n, lag)).abs());
         }
         Some(best / (half as f64 * scale))
+    }
+
+    /// Maximum absolute amplitude correlation over the allowed lags.
+    /// Callers centre the inputs before masking. The full-window energies
+    /// keep partial overlap from inflating the evidence at large lags.
+    #[cfg(test)]
+    pub(crate) fn amplitude_correlation(
+        &mut self,
+        reference: &[f32],
+        signal: &[f32],
+        min_lag: isize,
+        max_lag: usize,
+    ) -> Option<f64> {
+        let energy = |samples: &[f32]| samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        let scale = (energy(reference) * energy(signal)).sqrt();
+        self.amplitude_correlation_with_scale(reference, signal, min_lag, max_lag, scale)
     }
 
     /// Computes the Hermitian cross-spectrum `S[k] * conj(R[k])` for `k = 0..=n/2`
@@ -229,26 +433,27 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
         full_pad: bool,
+        check_nonzero: bool,
     ) -> Option<usize> {
         if reference.is_empty()
             || signal.is_empty()
-            || !reference.iter().any(|&x| x != 0.0)
-            || !signal.iter().any(|&x| x != 0.0)
+            || (check_nonzero
+                && (!reference.iter().any(|&x| x != 0.0) || !signal.iter().any(|&x| x != 0.0)))
         {
             return None;
         }
         let full_n = reference.len().saturating_add(signal.len());
-        let min_n = if full_pad {
-            full_n
+        let n = if full_pad {
+            full_n.next_power_of_two().max(4)
         } else {
-            reference
+            let min_n = reference
                 .len()
                 .max(signal.len())
                 .saturating_add(max_lag)
                 .saturating_add(1)
-                .min(full_n)
+                .min(full_n);
+            next_smooth_len(min_n)
         };
-        let n = min_n.next_power_of_two().max(4);
         self.ensure_plans(n);
         let zero = Complex32::new(0.0, 0.0);
         if self.cross.len() != n {
@@ -310,13 +515,21 @@ impl Correlator {
         // k = 0 pairs X[0] with conj(X[half]), twiddle = 1.
         self.cross[0] = unpack_pair(self.cross[0], self.cross[half], Complex32::new(1.0, 0.0));
 
-        // Pair k with half - k in-place using twiddles[half - k] = -twiddles[k].conj().
-        for k in 1..quarter {
-            let xk = self.cross[k];
-            let xmk = self.cross[half - k];
-            let tw = twiddles[k];
-            self.cross[k] = unpack_pair(xk, xmk, tw);
-            self.cross[half - k] = unpack_pair(xmk, xk, Complex32::new(-tw.re, tw.im));
+        // Pair k with half - k in-place using disjoint slices so LLVM removes
+        // bounds checks and vectorizes cleanly.
+        if quarter > 1 {
+            let (lo, rest) = self.cross[1..half].split_at_mut(quarter - 1);
+            let hi = &mut rest[1..];
+            for ((xk, xmk), &tw) in lo
+                .iter_mut()
+                .zip(hi.iter_mut().rev())
+                .zip(&twiddles[1..quarter])
+            {
+                let a = *xk;
+                let b = *xmk;
+                *xk = unpack_pair(a, b, tw);
+                *xmk = unpack_pair(b, a, Complex32::new(-tw.re, tw.im));
+            }
         }
 
         // Midpoint k = half / 2 pairs with itself (half >= 2 is always even).
@@ -399,8 +612,28 @@ pub(crate) fn sinc_table() -> &'static SincTable {
     &SINC_TABLE
 }
 
-/// 8-lane unrolled dual dot product over `SINC_TAPS = 32` (`4 × 8` lanes, no
-/// remainder) so LLVM auto-vectorizes to NEON/AVX2 FMA instructions.
+use crate::fmadd;
+
+/// 16-lane unrolled dot product over `SINC_TAPS = 32` (`2 × 16` lanes):
+/// keeps one weight row live in SIMD registers with zero spills and avoids
+/// LLVM's 2-lane SLP degradation on dual-accumulator loops.
+#[inline(always)]
+fn dot_32(src: &[f32; SINC_TAPS], w: &[f32; SINC_TAPS]) -> f32 {
+    let mut acc = [0.0f32; 16];
+    for lane in 0..16 {
+        acc[lane] = src[lane] * w[lane];
+    }
+    for lane in 0..16 {
+        acc[lane] = fmadd(src[16 + lane], w[16 + lane], acc[lane]);
+    }
+    let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let s1 =
+        ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
+    s0 + s1
+}
+
+/// Dual windowed-sinc dot product over `SINC_TAPS = 32` expressed as two
+/// independent [`dot_32`] calls so LLVM vectorizes cleanly across NEON/SSE2/AVX2.
 #[inline(always)]
 fn dot_lerp_32(
     src: &[f32; SINC_TAPS],
@@ -408,31 +641,78 @@ fn dot_lerp_32(
     w1: &[f32; SINC_TAPS],
     alpha: f32,
 ) -> f32 {
-    let mut acc0 = [0.0f32; 8];
-    let mut acc1 = [0.0f32; 8];
-    let mut i = 0usize;
-    while i < SINC_TAPS {
-        for lane in 0..8 {
-            let s = src[i + lane];
-            acc0[lane] += s * w0[i + lane];
-            acc1[lane] += s * w1[i + lane];
-        }
-        i += 8;
+    let a0 = dot_32(src, w0);
+    let a1 = dot_32(src, w1);
+    fmadd(a1 - a0, alpha, a0)
+}
+
+/// 8-output windowed-sinc interpolation over a contiguous interior window
+/// sharing phase index `q` (`x[start..start + SINC_TAPS + 7]`). Two separate
+/// passes keep one weight row hot in SIMD registers at a time with zero stack
+/// spills (`#[inline(never)]` prevents outer-loop unrolling from blowing
+/// register pressure).
+#[inline(never)]
+fn dot_lerp_32_x8(
+    x: &[f32; SINC_TAPS + 7],
+    w0: &[f32; SINC_TAPS],
+    w1: &[f32; SINC_TAPS],
+    alpha0: f32,
+    d_alpha: f32,
+    out: &mut [f32; 8],
+) {
+    let mut a0 = [0.0f32; 8];
+    for (k, slot) in a0.iter_mut().enumerate() {
+        let s: &[f32; SINC_TAPS] = x[k..k + SINC_TAPS].try_into().unwrap();
+        *slot = dot_32(s, w0);
     }
-    let a0 =
-        ((acc0[0] + acc0[1]) + (acc0[2] + acc0[3])) + ((acc0[4] + acc0[5]) + (acc0[6] + acc0[7]));
-    let a1 =
-        ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3])) + ((acc1[4] + acc1[5]) + (acc1[6] + acc1[7]));
-    a0 + alpha * (a1 - a0)
+    for (k, (slot, &v0)) in out.iter_mut().zip(&a0).enumerate() {
+        let s: &[f32; SINC_TAPS] = x[k..k + SINC_TAPS].try_into().unwrap();
+        let v1 = dot_32(s, w1);
+        let alpha = fmadd(k as f32, d_alpha, alpha0);
+        *slot = fmadd(v1 - v0, alpha, v0);
+    }
 }
 
 /// Fills `out` with Hann-windowed sinc interpolated values of `x` at
-/// `base + i * step` (`i = 0..out.len()`), hoisting the table lookup once.
+/// `base + i * step` (`i = 0..out.len()`), hoisting the table lookup once and
+/// vectorizing across 8 outputs whenever consecutive near-unit-step interior
+/// samples share a phase bucket.
 pub(crate) fn interpolate_linear_range(x: &[f32], base: f64, step: f64, out: &mut [f32]) {
     let table = sinc_table();
     let len = x.len() as i64;
-    for (i, dst) in out.iter_mut().enumerate() {
-        *dst = interpolate_with_table(x, len, base + i as f64 * step, table);
+    let near_unit = step > 0.0 && (step - 1.0).abs() < 0.05;
+    let d_alpha = ((step - 1.0) * INTERP_PHASES as f64) as f32;
+    let mut i = 0usize;
+    while i < out.len() {
+        if near_unit && i + 8 <= out.len() {
+            let pos0 = base + i as f64 * step;
+            let pos7 = base + (i + 7) as f64 * step;
+            let b0 = pos0.floor();
+            let b7 = pos7.floor();
+            let min_base = (SINC_HALF - 1) as f64;
+            if b0.is_finite() && b7.is_finite() && b0 >= min_base && b7 < x.len() as f64 {
+                let b0_u = b0 as usize;
+                let b7_u = b7 as usize;
+                let start0 = b0_u - (SINC_HALF - 1);
+                if b7_u == b0_u + 7 && start0.saturating_add(SINC_TAPS + 7) <= x.len() {
+                    let s0 = (pos0 - b0) * INTERP_PHASES as f64;
+                    let s7 = (pos7 - b7) * INTERP_PHASES as f64;
+                    let q0 = (s0 as usize).min(INTERP_PHASES - 1);
+                    let q7 = (s7 as usize).min(INTERP_PHASES - 1);
+                    if q0 == q7 {
+                        let alpha0 = (s0 - q0 as f64) as f32;
+                        let win: &[f32; SINC_TAPS + 7] =
+                            x[start0..start0 + SINC_TAPS + 7].try_into().unwrap();
+                        let dst: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
+                        dot_lerp_32_x8(win, &table[q0], &table[q0 + 1], alpha0, d_alpha, dst);
+                        i += 8;
+                        continue;
+                    }
+                }
+            }
+        }
+        out[i] = interpolate_with_table(x, len, base + i as f64 * step, table);
+        i += 1;
     }
 }
 
@@ -731,6 +1011,90 @@ mod tests {
         assert!(
             (fft_val - direct).abs() < 1e-5,
             "fft {fft_val} vs direct {direct}"
+        );
+    }
+
+    #[test]
+    fn welch_gcc_phat_matches_exact_delay_on_long_window() {
+        let len = 480_000usize; // 30 s @ 16 kHz (exceeds single Welch block)
+        let delay = 640usize;
+        let system = crate::synth::noise(len, -20.0, 77);
+        let mut mic = crate::synth::noise(len, -55.0, 78);
+        for (m, s) in mic[delay..].iter_mut().zip(&system) {
+            *m += 0.35 * s;
+        }
+        let mut corr = Correlator::new();
+        let w = corr
+            .correlate_welch(&system, &mic, 8_000)
+            .expect("welch peak");
+        assert!((w.lag - delay as f64).abs() < 0.05, "{w:?}");
+        assert!(w.peak > 0.3, "{w:?}");
+    }
+
+    #[test]
+    fn welch_gcc_phat_matches_exact_on_tone_echo_and_speakerphone_fixtures() {
+        let rate = 16_000usize;
+        let max_lag = rate / 2; // 500 ms -> block_len = 32_768 (2.048 s)
+        let tone = |hz: f32, n: usize| {
+            0.5 * (2.0 * std::f32::consts::PI * hz * n as f32 / rate as f32).sin()
+        };
+        let mut corr = Correlator::new();
+
+        // 1) Independent tones (220 Hz system, 330 Hz mic after 1 s offset):
+        // Welch must remain low-peak just like exact GCC-PHAT.
+        let len = 6 * rate;
+        let sys_tone: Vec<f32> = (0..len).map(|n| tone(220.0, n)).collect();
+        let mut mic_indep = vec![0.0f32; len];
+        for (n, m) in mic_indep.iter_mut().enumerate().skip(rate) {
+            *m = tone(330.0, n);
+        }
+        let exact_indep = corr.correlate(&sys_tone, &mic_indep, max_lag);
+        let welch_indep = corr.correlate_welch(&sys_tone, &mic_indep, max_lag);
+        if let Some(w) = welch_indep {
+            assert!(
+                w.peak < 0.05,
+                "spurious Welch peak on independent tones: {w:?} (exact: {exact_indep:?})"
+            );
+        }
+
+        // 2) Delayed 220 Hz pure tone at 36 ms: a single sinusoid occupies one
+        // narrow spectral bin, so neither exact GCC-PHAT nor Hann-windowed Welch
+        // claims a broadband alignment lock above `min_peak = 0.05` (real echo
+        // handling still cancels it via AEC render lead + amplitude correlation).
+        let delay = 36 * rate / 1_000;
+        let mut mic_echo = vec![0.0f32; len];
+        for (m, s) in mic_echo[delay..].iter_mut().zip(&sys_tone) {
+            *m = 0.5 * s;
+        }
+        let exact_echo = corr
+            .correlate(&sys_tone, &mic_echo, max_lag)
+            .expect("exact tone echo");
+        let welch_echo = corr
+            .correlate_welch(&sys_tone, &mic_echo, max_lag)
+            .expect("welch tone echo");
+        assert!(
+            exact_echo.peak < 0.05 && welch_echo.peak < 0.05,
+            "narrowband single tone should not exceed min_peak: exact={exact_echo:?} welch={welch_echo:?}"
+        );
+
+        // 3) 30 s realistic laptop speakerphone scene (far + near speech + room
+        // impulse response + drift): Welch lag must closely match exact GCC-PHAT
+        // and stay well above the `min_peak = 0.05` alignment threshold.
+        let spec = crate::synth::EchoSceneSpec::laptop(30.0);
+        let scene = crate::synth::echo_scene(&spec);
+        let exact_scene = corr
+            .correlate(&scene.system, &scene.mic, max_lag)
+            .expect("exact speakerphone peak");
+        let welch_scene = corr
+            .correlate_welch(&scene.system, &scene.mic, max_lag)
+            .expect("welch speakerphone peak");
+        assert!(
+            (welch_scene.lag - exact_scene.lag).abs() < 1.0,
+            "speakerphone lag drift: welch={welch_scene:?} vs exact={exact_scene:?}"
+        );
+        assert!(
+            welch_scene.peak > 0.05 && exact_scene.peak > 0.05,
+            "speakerphone peak too low: welch={welch_scene:?} vs exact={exact_scene:?}"
         );
     }
 

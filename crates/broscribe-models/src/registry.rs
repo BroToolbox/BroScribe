@@ -679,7 +679,7 @@ mod tests {
         );
         let pyannote = r.get("pyannote-segmentation-3.0").unwrap();
         assert_eq!(pyannote.params["threshold"].as_float(), Some(1.0));
-        assert_eq!(pyannote.params["num_threads"].as_integer(), Some(6));
+        assert!(!pyannote.params.contains_key("num_threads"));
         assert!(r.get("nemo-titanet-small").is_none());
         assert!(r.get("whisper-base").is_none());
         assert!(r.profile("whisper-base").is_err());
@@ -775,7 +775,8 @@ mod tests {
             Some("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8")
         );
         let diar = r.get("pyannote-segmentation-3.0").unwrap();
-        assert_eq!(diar.param_f64("num_threads").unwrap(), Some(6.0));
+        assert_eq!(diar.param_f64("num_threads").unwrap(), None);
+        assert_eq!(vad.param_f64("num_threads").unwrap(), Some(1.0));
         assert_eq!(diar.param_str("missing").unwrap(), None);
         assert_eq!(
             diar.param_i64("threshold").unwrap_err().code(),

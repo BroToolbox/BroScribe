@@ -65,24 +65,49 @@ pub fn analyze(samples: &[f32], models: &mut ModelSet, opts: AnalyzeOptions) -> 
     analyze_with_languages(samples, models, opts, &[])
 }
 
+fn run_asr_and_diarization(
+    samples: &[f32],
+    vad: &mut dyn Vad,
+    asr: &dyn Asr,
+    diarizer: &mut (dyn broscribe_models::Diarizer + Send),
+    languages: &[LanguageSpan],
+) -> (Result<Vec<AsrRegion>>, Result<Vec<DiarSegment>>) {
+    std::thread::scope(|s| {
+        let diar_handle = s.spawn(move || diarizer.diarize(samples));
+        let asr_res = transcribe_regions(samples, vad, asr, languages);
+        let diar_res = match diar_handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (asr_res, diar_res)
+    })
+}
+
 /// [`analyze`] with the meeting's language spans: speech is split at span
 /// boundaries and each piece is decoded in its span's language
-/// ([`transcribe_speech`]).
+/// ([`transcribe_speech`]). VAD+ASR and diarization operate on independent
+/// models over the same read-only PCM buffer, so they run concurrently.
 pub fn analyze_with_languages(
     samples: &[f32],
     models: &mut ModelSet,
     opts: AnalyzeOptions,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let asr_regions = if opts.run_asr {
-        transcribe_speech(samples, models, languages)?
+    let (asr_regions, diar) = if opts.run_asr {
+        run_asr_and_diarization(
+            samples,
+            models.vad.as_mut(),
+            models.asr.as_ref(),
+            models.diarizer.as_mut(),
+            languages,
+        )
     } else {
-        Vec::new()
+        (Ok(Vec::new()), models.diarizer.diarize(samples))
     };
     assemble(
         samples,
-        asr_regions,
-        label_turns(&models.diarizer.diarize(samples)?),
+        asr_regions?,
+        label_turns(&diar?),
         Some(models.embedder.as_ref()),
     )
 }
@@ -104,13 +129,14 @@ pub fn analyze_ephemeral(
     models: &mut ModelSet,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let regions = transcribe_speech(samples, models, languages)?;
-    assemble(
+    let (regions, diar) = run_asr_and_diarization(
         samples,
-        regions,
-        label_turns(&models.diarizer.diarize(samples)?),
-        None,
-    )
+        models.vad.as_mut(),
+        models.asr.as_ref(),
+        models.diarizer.as_mut(),
+        languages,
+    );
+    assemble(samples, regions?, label_turns(&diar?), None)
 }
 
 /// Same as [`analyze_ephemeral`], using [`broscribe_models::EphemeralModels`]
@@ -120,16 +146,17 @@ pub fn analyze_ephemeral_models(
     models: &mut broscribe_models::EphemeralModels,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let regions = transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)?;
-    assemble(
+    let (regions, diar) = run_asr_and_diarization(
         samples,
-        regions,
-        label_turns(&models.diarizer.diarize(samples)?),
-        None,
-    )
+        models.vad.as_mut(),
+        models.asr.as_ref(),
+        models.diarizer.as_mut(),
+        languages,
+    );
+    assemble(samples, regions?, label_turns(&diar?), None)
 }
 
-fn assemble(
+pub(crate) fn assemble(
     samples: &[f32],
     asr_regions: Vec<AsrRegion>,
     diar_segments: Vec<Turn>,
@@ -165,21 +192,37 @@ pub(crate) fn transcribe_regions(
     asr: &dyn Asr,
     languages: &[LanguageSpan],
 ) -> Result<Vec<AsrRegion>> {
-    let mut regions = Vec::new();
+    let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
     for seg in vad.segments(samples)? {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
-            for (start, end) in split_even(range, MAX_ASR_S) {
-                let audio = slice_s(samples, start, end);
-                let out = match lang {
-                    Some(l) => asr.transcribe_with(audio, Some(l))?,
-                    None => asr.transcribe(audio)?,
-                };
-                let words = tokens_to_words(&out.tokens, start);
-                regions.push(((start, end), words, out.text));
+            for piece in split_even(range, MAX_ASR_S) {
+                pieces.push((piece, lang));
             }
         }
     }
-    Ok(regions)
+    if pieces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inputs: Vec<(&[f32], Option<&str>)> = pieces
+        .iter()
+        .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
+        .collect();
+    let outputs = asr.transcribe_batch(&inputs)?;
+    if outputs.len() != pieces.len() {
+        return Err(Error::Inference(format!(
+            "ASR batch returned {} result(s) for {} input piece(s)",
+            outputs.len(),
+            pieces.len()
+        )));
+    }
+    Ok(pieces
+        .into_iter()
+        .zip(outputs)
+        .map(|(((start, end), _), out)| {
+            let words = tokens_to_words(&out.tokens, start);
+            ((start, end), words, out.text)
+        })
+        .collect())
 }
 
 /// Cuts `range` at language-span boundaries; pieces outside every span
@@ -1274,6 +1317,59 @@ mod multitrack_turn_tests {
             stored_clean_turns(&meeting, s1),
             vec![(0.0, 2.0), (4.0, 6.0)]
         );
+    }
+
+    #[test]
+    fn transcribe_regions_rejects_mismatched_batch_output_count() {
+        use broscribe_models::{Asr, AsrOutput, SpeechSegment, Vad};
+
+        struct TwoSegmentVad;
+        impl Vad for TwoSegmentVad {
+            fn segments(&mut self, _pcm_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+                Ok(vec![
+                    SpeechSegment {
+                        start_s: 0.0,
+                        end_s: 1.0,
+                    },
+                    SpeechSegment {
+                        start_s: 2.0,
+                        end_s: 3.0,
+                    },
+                ])
+            }
+        }
+
+        struct ShortBatchAsr;
+        impl Asr for ShortBatchAsr {
+            fn accepts_hotwords(&self) -> bool {
+                false
+            }
+
+            fn transcribe(&self, _pcm_16k: &[f32]) -> Result<AsrOutput> {
+                Ok(AsrOutput {
+                    text: "ok".into(),
+                    tokens: Vec::new(),
+                })
+            }
+
+            fn transcribe_batch(
+                &self,
+                inputs: &[(&[f32], Option<&str>)],
+            ) -> Result<Vec<AsrOutput>> {
+                assert_eq!(inputs.len(), 2);
+                Ok(vec![AsrOutput {
+                    text: "only one".into(),
+                    tokens: Vec::new(),
+                }])
+            }
+        }
+
+        let pcm = vec![0.0f32; 4 * TARGET_RATE as usize];
+        let mut vad = TwoSegmentVad;
+        let asr = ShortBatchAsr;
+        let err = transcribe_regions(&pcm, &mut vad, &asr, &[]).unwrap_err();
+        assert_eq!(err.code(), "inference");
+        assert!(err.to_string().contains("1 result(s) for 2 input piece(s)"));
     }
 }
 

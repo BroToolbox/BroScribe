@@ -34,18 +34,35 @@ impl WindowInspector for LinuxWindowInspector {
         }
         let (connection, screen) =
             x11rb::connect(None).map_err(|e| crate::platform_error("connecting to X11", e))?;
-        let atom = |name: &[u8]| -> Result<u32> {
-            Ok(connection
-                .intern_atom(false, name)
-                .map_err(|e| crate::platform_error("interning X11 atom", e))?
-                .reply()
-                .map_err(|e| crate::platform_error("reading X11 atom", e))?
-                .atom)
-        };
-        let clients = atom(b"_NET_CLIENT_LIST")?;
-        let pid_atom = atom(b"_NET_WM_PID")?;
-        let name_atom = atom(b"_NET_WM_NAME")?;
-        let utf8 = atom(b"UTF8_STRING")?;
+        // Pipeline all four atom-intern requests in one round trip.
+        let clients_c = connection
+            .intern_atom(false, b"_NET_CLIENT_LIST")
+            .map_err(|e| crate::platform_error("interning X11 atom", e))?;
+        let pid_c = connection
+            .intern_atom(false, b"_NET_WM_PID")
+            .map_err(|e| crate::platform_error("interning X11 atom", e))?;
+        let name_c = connection
+            .intern_atom(false, b"_NET_WM_NAME")
+            .map_err(|e| crate::platform_error("interning X11 atom", e))?;
+        let utf8_c = connection
+            .intern_atom(false, b"UTF8_STRING")
+            .map_err(|e| crate::platform_error("interning X11 atom", e))?;
+        let clients = clients_c
+            .reply()
+            .map_err(|e| crate::platform_error("reading X11 atom", e))?
+            .atom;
+        let pid_atom = pid_c
+            .reply()
+            .map_err(|e| crate::platform_error("reading X11 atom", e))?
+            .atom;
+        let name_atom = name_c
+            .reply()
+            .map_err(|e| crate::platform_error("reading X11 atom", e))?
+            .atom;
+        let utf8 = utf8_c
+            .reply()
+            .map_err(|e| crate::platform_error("reading X11 atom", e))?
+            .atom;
         let list = connection
             .get_property(
                 false,
@@ -58,50 +75,67 @@ impl WindowInspector for LinuxWindowInspector {
             .map_err(|e| crate::platform_error("listing X11 windows", e))?
             .reply()
             .map_err(|e| crate::platform_error("reading X11 windows", e))?;
-        let mut windows = Vec::new();
-        for window in list.value32().into_iter().flatten() {
-            // Windows may disappear between these requests. That window is
-            // skipped, while a connection/list failure above is reported.
-            let Ok(pid_cookie) =
-                connection.get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)
-            else {
+        // Pipeline all per-window property queries across windows (2 RTTs total
+        // instead of 4×N serial RTTs), preserving original client-list order.
+        let win_ids: Vec<u32> = list.value32().into_iter().flatten().collect();
+        let pid_cookies: Vec<_> = win_ids
+            .into_iter()
+            .filter_map(|window| {
+                connection
+                    .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .map(|cookie| (window, cookie))
+            })
+            .collect();
+        let mut with_pid = Vec::with_capacity(pid_cookies.len());
+        for (window, cookie) in pid_cookies {
+            let Ok(reply) = cookie.reply() else {
                 continue;
             };
-            let Ok(pid_reply) = pid_cookie.reply() else {
+            let Some(pid) = reply.value32().and_then(|mut v| v.next()) else {
                 continue;
             };
-            let Some(pid) = pid_reply.value32().and_then(|mut v| v.next()) else {
-                continue;
-            };
-            let title = connection
+            let utf8_name = connection
                 .get_property(false, window, name_atom, utf8, 0, 16384)
-                .ok()
+                .ok();
+            let wm_name = connection
+                .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 16384)
+                .ok();
+            let wm_class = connection
+                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
+                .ok();
+            with_pid.push((pid, utf8_name, wm_name, wm_class));
+        }
+        let mut windows = Vec::with_capacity(with_pid.len());
+        let mut comm_by_pid: std::collections::HashMap<u32, Option<String>> =
+            std::collections::HashMap::new();
+        for (pid, utf8_name, wm_name, wm_class) in with_pid {
+            let title = utf8_name
                 .and_then(|c| c.reply().ok())
                 .filter(|r| r.type_ == utf8)
                 .map(|r| String::from_utf8_lossy(&r.value).into_owned())
                 .or_else(|| {
-                    connection
-                        .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 16384)
-                        .ok()
+                    wm_name
                         .and_then(|c| c.reply().ok())
                         .map(|r| String::from_utf8_lossy(&r.value).into_owned())
                 });
-            let class = connection
-                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .and_then(|r| {
-                    r.value
-                        .split(|b| *b == 0)
-                        .rfind(|v| !v.is_empty())
-                        .map(|v| String::from_utf8_lossy(v).into_owned())
-                });
+            let class = wm_class.and_then(|c| c.reply().ok()).and_then(|r| {
+                r.value
+                    .split(|b| *b == 0)
+                    .rfind(|v| !v.is_empty())
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+            });
             let app = class
                 .clone()
                 .or_else(|| {
-                    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .ok()
-                        .map(|s| s.trim().to_owned())
+                    comm_by_pid
+                        .entry(pid)
+                        .or_insert_with(|| {
+                            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                                .ok()
+                                .map(|s| s.trim().to_owned())
+                        })
+                        .clone()
                 })
                 .unwrap_or_default();
             windows.push(WindowInfo {

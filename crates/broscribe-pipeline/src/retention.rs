@@ -751,8 +751,21 @@ fn apply_with(
         .collect();
     let strict = !matches!(config.retention, Retention::KeepForever);
     let mut first_error = None;
-    let mut candidates =
-        candidates(lib, opts.meetings.as_deref(), &mut report.unreadable)?.into_iter();
+    let with_segments = matches!(
+        source,
+        PolicySource::Published(..)
+            | PolicySource::Confirmed {
+                publications: Some(_),
+                ..
+            }
+    );
+    let mut candidates = candidates(
+        lib,
+        opts.meetings.as_deref(),
+        with_segments,
+        &mut report.unreadable,
+    )?
+    .into_iter();
     while let Some(candidate) = candidates.next() {
         let target = candidate.target();
         // Each meeting is planned, committed and reported on its own: one
@@ -1371,7 +1384,7 @@ pub fn explain(
 ) -> Result<RetentionExplanation> {
     let now = now.unwrap_or_else(schema::now);
     let mut out = RetentionExplanation::default();
-    let candidates = candidates(lib, meetings, &mut out.unreadable)?;
+    let candidates = candidates(lib, meetings, false, &mut out.unreadable)?;
     let queue = Queue::open_existing(lib.root())?;
     if let Some(queue) = &queue {
         out.unreadable_jobs = queue.snapshot()?.invalid.len();
@@ -1542,6 +1555,7 @@ impl Candidate {
 fn candidates(
     lib: &Library,
     only: Option<&[MeetingId]>,
+    with_segments: bool,
     unreadable: &mut usize,
 ) -> Result<Vec<Candidate>> {
     let mut skipped = Vec::new();
@@ -1557,7 +1571,12 @@ fn candidates(
         {
             continue;
         }
-        let (id, meeting) = match lib.load_meeting_candidate(&dir) {
+        let loaded = if with_segments {
+            lib.load_meeting_candidate(&dir)
+        } else {
+            lib.load_meeting_candidate_without_segments(&dir)
+        };
+        let (id, meeting) = match loaded {
             Ok(Some(m)) if scope.is_none() || id.as_ref() == Some(&m.id) => (m.id.clone(), Ok(m)),
             Ok(_) => continue,
             Err(error) => match id {
@@ -1629,6 +1648,7 @@ struct Planner<'a> {
     now: DateTime<FixedOffset>,
     stores: ledger::Stores,
     purpose: PlanPurpose,
+    preflight: std::cell::OnceCell<broscribe_core::library::MeetingUpdatePreflight>,
 }
 
 impl<'a> Planner<'a> {
@@ -1647,7 +1667,13 @@ impl<'a> Planner<'a> {
             now,
             stores: lifecycle::stores(lib, at.cache_dir, at.journal_root),
             purpose,
+            preflight: std::cell::OnceCell::new(),
         }
+    }
+
+    fn preflight(&self) -> &broscribe_core::library::MeetingUpdatePreflight {
+        self.preflight
+            .get_or_init(|| self.lib.prepare_meeting_update_preflight())
     }
 }
 
@@ -1852,8 +1878,14 @@ impl Planner<'_> {
         }
         let recorded_bytes = meeting.recording.as_ref().map_or(0, |r| r.bytes);
         let removal = || {
-            lifecycle::plan_recording_removal(self.probe, &self.stores, &meeting, (self.lib, &dir))
-                .0
+            lifecycle::plan_recording_removal_with_preflight(
+                self.probe,
+                &self.stores,
+                &meeting,
+                (self.lib, &dir),
+                dry_run.then(|| self.preflight()),
+            )
+            .0
         };
         let action = if let Some(reason) = delete_reason(status.verdict) {
             let mut removal = removal();

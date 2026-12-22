@@ -110,6 +110,57 @@ pub fn check_search_confirmation(
     Ok(())
 }
 
+/// Cache identity for a verified local registry text-embedding model: invalidates
+/// whenever the configured model ID, `models.toml` bytes or `.verified` marker changes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalTextModelKey {
+    pub model_id: String,
+    pub model_dir: std::path::PathBuf,
+    pub models_bytes: Option<Vec<u8>>,
+    pub verified_bytes: Vec<u8>,
+}
+
+/// Verified local text-embedding registry entry paired with its cache key so
+/// callers (`WorkerModels` and MCP `TextModelCache`) parse `models.toml` once
+/// and build the embedder from that exact snapshot.
+pub struct LocalTextModelSpec {
+    pub key: LocalTextModelKey,
+    entry: broscribe_models::ModelEntry,
+}
+
+impl LocalTextModelSpec {
+    pub fn load(&self, data_dir: &Path) -> Result<TextModel> {
+        local_text_model_from_entry(&self.entry, data_dir)
+    }
+}
+
+/// Resolves `config.profile.text_embedding` when it points to a verified local
+/// registry model, returning its cache key and registry entry from a single
+/// `models.toml` read. Returns `None` for off, remote, unknown or unverified
+/// models so callers fall back to [`text_model`].
+pub fn resolve_local_text_model(config: &Config, data_dir: &Path) -> Option<LocalTextModelSpec> {
+    let model_id = config.profile.text_embedding.trim();
+    if model_id.is_empty() || is_text_embedding_off(model_id) || model_id.contains(':') {
+        return None;
+    }
+    let models_path = data_dir.join("models.toml");
+    let models_bytes = Config::read_optional_bytes(&models_path).ok()?;
+    let registry = Registry::load_from_bytes(&models_path, models_bytes.as_deref()).ok()?;
+    let entry = registry.get(model_id)?.clone();
+    let model_dir = ModelStore::new(data_dir).model_dir(model_id).ok()?;
+    let verified_bytes =
+        std::fs::read(model_dir.join(broscribe_models::store::VERIFIED_MARKER)).ok()?;
+    Some(LocalTextModelSpec {
+        key: LocalTextModelKey {
+            model_id: model_id.to_owned(),
+            model_dir,
+            models_bytes,
+            verified_bytes,
+        },
+        entry,
+    })
+}
+
 /// Resolves a local registry text-embedding entry directly from an already-loaded
 /// [`broscribe_models::ModelEntry`] without re-reading `models.toml` or touching
 /// remote providers.
@@ -403,21 +454,21 @@ pub fn refresh_publication(
     })
 }
 
-fn refresh_publication_using(
+fn refresh_publication_using<M: std::borrow::Borrow<TextModel>>(
     lib: &Library,
     publication: &SearchPublication,
     config: &Config,
     confirmation: &str,
     data_dir: &Path,
-    model_slot: &mut Option<TextModel>,
-    load_model: impl FnOnce() -> Result<TextModel>,
+    model_slot: &mut Option<M>,
+    load_model: impl FnOnce() -> Result<M>,
 ) -> Result<()> {
     let run = || {
         check_search_confirmation(config, data_dir, Some(confirmation))?;
         if model_slot.is_none() {
             *model_slot = Some(load_model()?);
         }
-        if let Some(embedder) = model_slot.as_ref().and_then(TextModel::embedder) {
+        if let Some(embedder) = model_slot.as_ref().and_then(|m| m.borrow().embedder()) {
             embed_missing_bound(
                 lib,
                 embedder,
@@ -480,6 +531,35 @@ pub fn refresh_publications(
         secrets,
         execution,
     )
+}
+
+/// Refresh a set of exact revisions under the initiating configuration,
+/// loading the text model through `load_model` at most once (so long-lived
+/// servers like MCP can reuse their warm [`TextModel`] cache).
+pub fn refresh_publications_with<M: std::borrow::Borrow<TextModel>>(
+    lib: &Library,
+    publications: &[SearchPublication],
+    config: &Config,
+    data_dir: &Path,
+    mut load_model: impl FnMut() -> Result<M>,
+) -> Result<()> {
+    if publications.is_empty() {
+        return Ok(());
+    }
+    let confirmation = search_confirmation(config, data_dir)?;
+    let mut model = None;
+    for publication in publications {
+        refresh_publication_using(
+            lib,
+            publication,
+            config,
+            &confirmation,
+            data_dir,
+            &mut model,
+            &mut load_model,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn refresh_publications_bound(

@@ -876,11 +876,16 @@ pub struct EntryHash {
 }
 
 impl EntryHash {
+    /// All candidate digests (current plus legacy multitrack mappings) that
+    /// identify this manifest entry.
+    pub fn hashes(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.sha256.as_str()).chain(self.legacy.iter().map(String::as_str))
+    }
+
     /// Whether `recording` holds this entry's audio.
     pub fn matches(&self, recording: &schema::Recording) -> bool {
-        std::iter::once(&self.sha256)
-            .chain(&self.legacy)
-            .any(|h| recording.sha256 == *h || recording.source_sha256.as_ref() == Some(h))
+        self.hashes()
+            .any(|h| recording.sha256 == h || recording.source_sha256.as_deref() == Some(h))
     }
 }
 

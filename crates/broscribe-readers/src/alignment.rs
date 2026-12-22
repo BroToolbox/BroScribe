@@ -349,15 +349,29 @@ pub(crate) fn intersect_clean_ranges(
             Vec::new()
         };
     }
-    let mut out: Vec<[f32; 2]> = agreed
-        .iter()
-        .flat_map(|&[a, b]| {
-            clean.iter().filter_map(move |&[c, d]| {
-                let (start, end) = (a.max(c), b.min(d));
-                (end > start).then_some([start, end])
-            })
-        })
-        .collect();
+    let mut agreed_sorted: Vec<[f32; 2]> = agreed.iter().copied().filter(|&[a, b]| b > a).collect();
+    let mut clean_sorted: Vec<[f32; 2]> = clean.iter().copied().filter(|&[c, d]| d > c).collect();
+    if agreed_sorted.is_empty() || clean_sorted.is_empty() {
+        return Vec::new();
+    }
+    agreed_sorted.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    clean_sorted.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let mut out = Vec::new();
+    let mut j_start = 0usize;
+    for &[a, b] in &agreed_sorted {
+        while j_start < clean_sorted.len() && clean_sorted[j_start][1] <= a {
+            j_start += 1;
+        }
+        for &[c, d] in &clean_sorted[j_start..] {
+            if c >= b {
+                break;
+            }
+            let (start, end) = (a.max(c), b.min(d));
+            if end > start {
+                out.push([start, end]);
+            }
+        }
+    }
     out.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     out.dedup();
     out
@@ -371,20 +385,29 @@ pub fn agreed_clean_ranges(speaker: &Speaker, naming: &CaptionNaming) -> Vec<[f3
     intersect_clean_ranges(speaker, &naming.ranges, true)
 }
 
+#[inline]
+fn range_key(range: [f32; 2]) -> Option<[u32; 2]> {
+    if range[0].is_nan() || range[1].is_nan() {
+        return None;
+    }
+    let norm = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+    Some([norm(range[0]), norm(range[1])])
+}
+
 /// Speaker embeddings of single audio ranges of one meeting (one model),
 /// keyed by track and meeting-time range. Computed from the audio outside
 /// the library lock, then combined into caption samples under it.
 #[derive(Clone, Debug, Default)]
 pub struct RangeEmbeddings {
     model: String,
-    entries: Vec<(String, [f32; 2], Vec<f32>)>,
+    entries: std::collections::HashMap<String, std::collections::HashMap<[u32; 2], Vec<f32>>>,
 }
 
 impl RangeEmbeddings {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),
-            entries: Vec::new(),
+            entries: std::collections::HashMap::new(),
         }
     }
 
@@ -393,26 +416,31 @@ impl RangeEmbeddings {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries
+            .values()
+            .all(std::collections::HashMap::is_empty)
     }
 
     /// Records the embedding of `range` on `track` (replacing an earlier one).
     pub fn insert(&mut self, track: &str, range: [f32; 2], vector: Vec<f32>) {
-        match self
-            .entries
-            .iter_mut()
-            .find(|(t, r, _)| t == track && *r == range)
-        {
-            Some(entry) => entry.2 = vector,
-            None => self.entries.push((track.to_owned(), range, vector)),
+        let Some(key) = range_key(range) else {
+            return;
+        };
+        if let Some(by_range) = self.entries.get_mut(track) {
+            by_range.insert(key, vector);
+        } else {
+            let mut by_range = std::collections::HashMap::new();
+            by_range.insert(key, vector);
+            self.entries.insert(track.to_owned(), by_range);
         }
     }
 
     pub fn get(&self, track: &str, range: [f32; 2]) -> Option<&[f32]> {
+        let key = range_key(range)?;
         self.entries
-            .iter()
-            .find(|(t, r, _)| t == track && *r == range)
-            .map(|(_, _, v)| v.as_slice())
+            .get(track)
+            .and_then(|by_range| by_range.get(&key))
+            .map(Vec::as_slice)
     }
 }
 

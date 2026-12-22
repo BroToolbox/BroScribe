@@ -221,6 +221,11 @@ fn fit_auto(tops: &[Top]) -> Option<Candidate> {
                 }
                 i += 1;
             }
+            // `wrong_s` is monotonically non-decreasing as `auto_name` drops,
+            // and any `zero_wrong` candidate always beats `tolerated`.
+            if wrong_s > 0.0 && zero_wrong.is_some() {
+                break;
+            }
             if correct_s <= 0.0 {
                 continue;
             }
