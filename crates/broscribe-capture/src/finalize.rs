@@ -55,14 +55,33 @@ struct Measured<S> {
     sum_sq: f64,
 }
 
+#[inline]
+fn sum_squares(samples: &[f32]) -> f64 {
+    let (chunks, rem) = samples.as_chunks::<4>();
+    let mut acc = [0.0f64; 4];
+    for c in chunks {
+        let a = f64::from(c[0]);
+        let b = f64::from(c[1]);
+        let d = f64::from(c[2]);
+        let e = f64::from(c[3]);
+        acc[0] += a * a;
+        acc[1] += b * b;
+        acc[2] += d * d;
+        acc[3] += e * e;
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for &s in rem {
+        let v = f64::from(s);
+        sum += v * v;
+    }
+    sum
+}
+
 impl<S: PcmSource> PcmSource for Measured<S> {
     fn read(&mut self, out: &mut [f32]) -> Result<usize> {
         let n = self.inner.read(out)?;
         self.frames += n as u64;
-        self.sum_sq += out[..n]
-            .iter()
-            .map(|s| f64::from(*s) * f64::from(*s))
-            .sum::<f64>();
+        self.sum_sq += sum_squares(&out[..n]);
         Ok(n)
     }
 }
@@ -141,10 +160,7 @@ impl PcmSink for MeasureSink {
 
     fn samples(&mut self, mono: &[f32]) -> Result<()> {
         self.frames += mono.len() as u64;
-        self.sum_sq += mono
-            .iter()
-            .map(|s| f64::from(*s) * f64::from(*s))
-            .sum::<f64>();
+        self.sum_sq += sum_squares(mono);
         Ok(())
     }
 }
@@ -154,62 +170,87 @@ pub fn encoded_frame_tolerance(frames: u64) -> u64 {
     (frames / 500).max(4096)
 }
 
+fn verify_one_track(
+    decoders: &DecoderChain,
+    report: &EncodeReport,
+    index: usize,
+    expected: &TrackLevel,
+) -> Result<TrackVerification> {
+    let mut sink = MeasureSink::default();
+    let info = decoders.decode_track(&report.path, index, &mut sink)?;
+    let fail = |why: String| {
+        Err(Error::Decode(format!(
+            "{}: {} track does not verify: {why}",
+            report.path.display(),
+            expected.track.as_str()
+        )))
+    };
+    if info.audio_tracks as usize != report.tracks.len() {
+        return fail(format!(
+            "the file has {} audio tracks, expected {}",
+            info.audio_tracks,
+            report.tracks.len()
+        ));
+    }
+    let rate = sink.rate.unwrap_or(info.sample_rate);
+    if rate != report.sample_rate {
+        return fail(format!(
+            "decoded at {rate} Hz, encoded at {} Hz",
+            report.sample_rate
+        ));
+    }
+    let tolerance = encoded_frame_tolerance(expected.frames);
+    if sink.frames.abs_diff(expected.frames) > tolerance {
+        return fail(format!(
+            "decoded {} frames, encoded {}",
+            sink.frames, expected.frames
+        ));
+    }
+    let decoded_rms = rms(sink.sum_sq, sink.frames);
+    let level_ok = if expected.rms > 1e-3 {
+        (0.5..=2.0).contains(&(decoded_rms / expected.rms))
+    } else {
+        decoded_rms < 1e-2
+    };
+    if !level_ok {
+        return fail(format!(
+            "decoded level {decoded_rms:.5}, encoded {:.5}",
+            expected.rms
+        ));
+    }
+    Ok(TrackVerification {
+        track: expected.track,
+        sample_rate: rate,
+        frames: sink.frames,
+        rms: decoded_rms,
+    })
+}
+
 /// Decodes each track of the encoded file and checks rate, length (codec
 /// priming/padding allowed) and level against what was encoded, which also
 /// catches swapped or mixed tracks when their levels differ.
 pub fn verify(decoders: &DecoderChain, report: &EncodeReport) -> Result<Vec<TrackVerification>> {
-    let mut out = Vec::with_capacity(report.tracks.len());
-    for (index, expected) in report.tracks.iter().enumerate() {
-        let mut sink = MeasureSink::default();
-        let info = decoders.decode_track(&report.path, index, &mut sink)?;
-        let fail = |why: String| {
-            Err(Error::Decode(format!(
-                "{}: {} track does not verify: {why}",
-                report.path.display(),
-                expected.track.as_str()
-            )))
-        };
-        if info.audio_tracks as usize != report.tracks.len() {
-            return fail(format!(
-                "the file has {} audio tracks, expected {}",
-                info.audio_tracks,
-                report.tracks.len()
-            ));
-        }
-        let rate = sink.rate.unwrap_or(info.sample_rate);
-        if rate != report.sample_rate {
-            return fail(format!(
-                "decoded at {rate} Hz, encoded at {} Hz",
-                report.sample_rate
-            ));
-        }
-        let tolerance = encoded_frame_tolerance(expected.frames);
-        if sink.frames.abs_diff(expected.frames) > tolerance {
-            return fail(format!(
-                "decoded {} frames, encoded {}",
-                sink.frames, expected.frames
-            ));
-        }
-        let decoded_rms = rms(sink.sum_sq, sink.frames);
-        let level_ok = if expected.rms > 1e-3 {
-            (0.5..=2.0).contains(&(decoded_rms / expected.rms))
-        } else {
-            decoded_rms < 1e-2
-        };
-        if !level_ok {
-            return fail(format!(
-                "decoded level {decoded_rms:.5}, encoded {:.5}",
-                expected.rms
-            ));
-        }
-        out.push(TrackVerification {
-            track: expected.track,
-            sample_rate: rate,
-            frames: sink.frames,
-            rms: decoded_rms,
-        });
+    if report.tracks.len() <= 1 {
+        return report
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, expected)| verify_one_track(decoders, report, index, expected))
+            .collect();
     }
-    Ok(out)
+    let mut results: Vec<Option<Result<TrackVerification>>> =
+        (0..report.tracks.len()).map(|_| None).collect();
+    std::thread::scope(|s| {
+        for ((index, expected), slot) in report.tracks.iter().enumerate().zip(&mut results) {
+            s.spawn(move || {
+                *slot = Some(verify_one_track(decoders, report, index, expected));
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.expect("track verification thread finished"))
+        .collect()
 }
 
 /// Plans the timeline of the stopped journal in `dir`, encodes it to `out`

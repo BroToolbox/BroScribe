@@ -10,8 +10,8 @@ use broscribe_core::names::{
     clean_ui_speaker_name, fold_search_text, folded_name, has_self_tag, normalize_name,
 };
 use broscribe_core::schema::{
-    Assignment, AutoNameSource, Participant, Person, Speaker, Strength, Suggestion, Voiceprint,
-    VoiceprintKind, VoiceprintOrigin, VoiceprintSource, now, voiceprint_id,
+    Assignment, AutoNameSource, Participant, Person, Speaker, Suggestion, Voiceprint,
+    VoiceprintKind,
 };
 use broscribe_core::{MeetingId, PersonId, SpeakerId};
 
@@ -162,6 +162,13 @@ impl IntervalBuilder {
     /// Whether any interval is currently open in the builder.
     pub fn has_open(&self) -> bool {
         !self.open.is_empty()
+    }
+
+    /// Drops open intervals without emitting so an authority or self-alias
+    /// transition cannot carry a previous library's `is_self` flag forward via
+    /// `interval.is_self |= is_self` on continuous speech.
+    pub fn clear_open_intervals(&mut self) {
+        self.open.clear();
     }
 
     /// Processes one snapshot at `observed_s` (recording timeline seconds)
@@ -897,27 +904,20 @@ fn select_winner<'a>(scores: &mut [(&'a str, f64)]) -> Option<(&'a str, f64, f64
 }
 
 fn calibrate_lag(union_ui: &[(f64, f64)], all_remote: &[(f64, f64)]) -> f64 {
-    let score_for = |shift: f64| -> f64 {
-        let shifted = merge_intervals(
-            union_ui
-                .iter()
-                .filter_map(|&(a, b)| {
-                    let s = (a - shift).max(0.0);
-                    let e = (b - shift).max(0.0);
-                    (e > s).then_some((s, e))
-                })
-                .collect(),
-        );
-        overlap_duration(&shifted, all_remote)
-    };
-    let zero_score = score_for(0.0);
+    let zero_score = overlap_duration(union_ui, all_remote);
     let mut best_shift = 0.0;
     let mut best_score = zero_score;
     for shift in LAG_SHIFTS {
         if shift == 0.0 {
             continue;
         }
-        let s = score_for(shift);
+        let shifted = merge_intervals(
+            union_ui
+                .iter()
+                .map(|&(a, b)| ((a - shift).max(0.0), (b - shift).max(0.0)))
+                .collect(),
+        );
+        let s = overlap_duration(&shifted, all_remote);
         if s > best_score {
             best_score = s;
             best_shift = shift;
@@ -1015,7 +1015,21 @@ fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
 }
 
 fn overlap_duration(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
-    total_duration(&intersect_intervals(a, b))
+    let mut total = 0.0;
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let start = a[i].0.max(b[j].0);
+        let end = a[i].1.min(b[j].1);
+        if end > start {
+            total += end - start;
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    total
 }
 
 fn subtract_intervals(base: &[(f64, f64)], remove: &[(f64, f64)]) -> Vec<(f64, f64)> {
@@ -1224,27 +1238,7 @@ pub fn apply_activity_naming(
 
 /// Clean speech ranges of `speaker` that agreed with `naming`.
 pub fn agreed_clean_ranges(speaker: &Speaker, naming: &ActivityNaming) -> Vec<[f32; 2]> {
-    let clean = speaker
-        .centroid
-        .as_ref()
-        .map(|c| c.ranges.as_slice())
-        .unwrap_or_default();
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<[f32; 2]> = naming
-        .ranges
-        .iter()
-        .flat_map(|&[a, b]| {
-            clean.iter().filter_map(move |&[c, d]| {
-                let (start, end) = (a.max(c), b.min(d));
-                (end > start).then_some([start, end])
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    out.dedup();
-    out
+    crate::alignment::intersect_clean_ranges(speaker, &naming.ranges, false)
 }
 
 /// Enrolls a weak [`VoiceprintKind::UiActivity`] sample for an accepted
@@ -1257,44 +1251,15 @@ pub fn activity_voiceprint(
     naming: &ActivityNaming,
     embeddings: &RangeEmbeddings,
 ) -> Option<Voiceprint> {
-    if speaker.named_person() != Some(person) || speaker.rejected_person_ids.contains(person) {
-        return None;
-    }
-    let (ranges, vectors): (Vec<[f32; 2]>, Vec<&[f32]>) = agreed_clean_ranges(speaker, naming)
-        .into_iter()
-        .filter_map(|r| embeddings.get(&speaker.track, r).map(|v| (r, v)))
-        .unzip();
-    let vector = broscribe_core::identity::mean_normalized(&vectors)?;
-    let start = f64::from(ranges.first()?[0]);
-    let end = ranges.iter().map(|r| f64::from(r[1])).fold(start, f64::max);
-    Some(Voiceprint {
-        id: voiceprint_id(
-            person,
-            embeddings.model(),
-            VoiceprintOrigin::Meeting { id: meeting },
-            start,
-            end,
-            VoiceprintKind::UiActivity,
-        ),
-        model: embeddings.model().to_owned(),
-        dim: vector.len(),
-        vector_b64: broscribe_core::schema::encode_vector(&vector),
-        source: VoiceprintSource {
-            kind: VoiceprintKind::UiActivity,
-            meeting_id: Some(meeting.clone()),
-            sha256: None,
-            start,
-            end,
-            ranges,
-            speaker_id: Some(speaker.id),
-            speaker_track: None,
-            speaker_namespace: speaker_namespace.to_owned(),
-            line: None,
-        },
-        device: None,
-        strength: Strength::Weak,
-        created_at: now(),
-    })
+    crate::alignment::enroll_reader_voiceprint(
+        speaker,
+        person,
+        meeting,
+        speaker_namespace,
+        agreed_clean_ranges(speaker, naming),
+        VoiceprintKind::UiActivity,
+        embeddings,
+    )
 }
 
 /// Promotes weak [`VoiceprintKind::UiActivity`] samples under the same
@@ -1305,46 +1270,13 @@ pub fn promote_activity(
     between: &[Vec<f32>],
     user_confirmed: bool,
 ) -> broscribe_core::Result<usize> {
-    let indices: Vec<_> = prints
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.model == model && p.source.kind == VoiceprintKind::UiActivity)
-        .map(|(i, _)| i)
-        .collect();
-    let mut promote = indices.clone();
-    if !user_confirmed {
-        let meetings: HashSet<_> = indices
-            .iter()
-            .filter_map(|&i| prints[i].source.meeting_id.as_ref())
-            .collect();
-        if meetings.len() < 2 {
-            return Ok(0);
-        }
-        let vectors = indices
-            .iter()
-            .map(|&i| prints[i].vector())
-            .collect::<broscribe_core::Result<Vec<_>>>()?;
-        let agreement = broscribe_core::identity::hint_agreement(&vectors, between);
-        if !agreement.enrolled {
-            return Ok(0);
-        }
-        promote = agreement.kept.iter().map(|&i| indices[i]).collect();
-        let kept_meetings: HashSet<_> = promote
-            .iter()
-            .filter_map(|&i| prints[i].source.meeting_id.as_ref())
-            .collect();
-        if kept_meetings.len() < 2 {
-            return Ok(0);
-        }
-    }
-    let mut count = 0;
-    for i in promote {
-        if prints[i].strength == Strength::Weak {
-            prints[i].strength = Strength::Confirmed;
-            count += 1;
-        }
-    }
-    Ok(count)
+    crate::alignment::promote_reader_voiceprints(
+        prints,
+        model,
+        VoiceprintKind::UiActivity,
+        between,
+        user_confirmed,
+    )
 }
 
 #[cfg(test)]

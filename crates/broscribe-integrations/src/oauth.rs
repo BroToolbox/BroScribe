@@ -52,35 +52,97 @@ struct TokenReply {
 }
 
 /// An OAuth error reply (RFC 6749 §5.2).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 pub(crate) struct OAuthFailure {
-    #[serde(skip)]
     pub status: u16,
-    #[serde(default)]
     pub error: String,
-    #[serde(default)]
-    pub error_codes: Vec<u32>,
-    #[serde(skip)]
     pub conditional_access: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrIgnore {
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+fn deserialize_tolerant_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match StringOrIgnore::deserialize(deserializer)? {
+        StringOrIgnore::Str(s) => s,
+        StringOrIgnore::Other(_) => String::new(),
+    })
+}
+
+fn deserialize_tolerant_opt_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match StringOrIgnore::deserialize(deserializer)? {
+        StringOrIgnore::Str(s) => Some(s),
+        StringOrIgnore::Other(_) => None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum U32OrIgnore {
+    Num(u32),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ErrorCodesOrIgnore {
+    List(Vec<U32OrIgnore>),
+    Other(serde::de::IgnoredAny),
+}
+
+fn deserialize_tolerant_error_codes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match ErrorCodesOrIgnore::deserialize(deserializer)? {
+        ErrorCodesOrIgnore::List(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                U32OrIgnore::Num(code) => Some(code),
+                U32OrIgnore::Other(_) => None,
+            })
+            .collect(),
+        ErrorCodesOrIgnore::Other(_) => Vec::new(),
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct RawOAuthFailure {
+    #[serde(default, deserialize_with = "deserialize_tolerant_string")]
+    error: String,
+    #[serde(default, deserialize_with = "deserialize_tolerant_error_codes")]
+    error_codes: Vec<u32>,
+    #[serde(default, deserialize_with = "deserialize_tolerant_opt_string")]
+    error_description: Option<String>,
 }
 
 impl OAuthFailure {
     fn from_reply(reply: &Reply) -> Self {
-        let mut f: OAuthFailure = serde_json::from_slice(&reply.body).unwrap_or_default();
-        f.status = reply.status;
-        f.conditional_access = f.error_codes.contains(&53003)
-            || serde_json::from_slice::<serde_json::Value>(&reply.body)
-                .ok()
-                .and_then(|body| {
-                    body.get("error_description")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|s| {
-                            s.split(|c: char| !c.is_ascii_alphanumeric())
-                                .any(|code| code == "AADSTS53003")
-                        })
-                })
-                .unwrap_or(false);
-        f
+        let raw: RawOAuthFailure = serde_json::from_slice(&reply.body).unwrap_or_default();
+        let conditional_access = raw.error_codes.contains(&53003)
+            || raw.error_description.as_deref().is_some_and(|s| {
+                s.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|code| code == "AADSTS53003")
+            });
+        Self {
+            status: reply.status,
+            error: raw.error,
+            conditional_access,
+        }
     }
 
     /// `invalid_grant` and the OpenID interaction errors: only a new
@@ -266,5 +328,42 @@ pub(crate) fn revoke(
         429 => failed("rate_limited"),
         500.. => failed("provider_unavailable"),
         _ => failed("revocation_rejected"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            body: body.as_bytes().to_vec(),
+            etag: None,
+        }
+    }
+
+    #[test]
+    fn oauth_failure_parses_fields_independently_when_sibling_types_are_malformed() {
+        let null_codes = OAuthFailure::from_reply(&reply(
+            400,
+            r#"{"error":"invalid_grant","error_codes":null,"error_description":"AADSTS53003: blocked"}"#,
+        ));
+        assert!(null_codes.needs_interaction());
+        assert!(null_codes.conditional_access);
+
+        let obj_desc = OAuthFailure::from_reply(&reply(
+            400,
+            r#"{"error":"invalid_grant","error_codes":[53003],"error_description":{"nested":true}}"#,
+        ));
+        assert!(obj_desc.needs_interaction());
+        assert!(obj_desc.conditional_access);
+
+        let mixed_codes = OAuthFailure::from_reply(&reply(
+            400,
+            r#"{"error":null,"error_codes":["bad",null,53003]}"#,
+        ));
+        assert!(!mixed_codes.needs_interaction());
+        assert!(mixed_codes.conditional_access);
     }
 }

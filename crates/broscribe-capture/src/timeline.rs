@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use broscribe_platform::PcmSource;
 
-use crate::journal::{ChunkEntry, Cutoff, SessionManifest, TimeMap, Track, read_chunk};
+use crate::journal::{ChunkEntry, Cutoff, SessionManifest, TimeMap, Track, read_chunk_into};
 use crate::resample::Resampler;
 use crate::{Error, Result};
 
@@ -144,6 +144,8 @@ impl Timeline {
             run: 0,
             active: None,
             spare: None,
+            chunk_bytes: Vec::new(),
+            chunk_samples: Vec::new(),
         }
     }
 
@@ -373,6 +375,9 @@ pub struct TrackStream {
     /// The last finished run's resampler and input rate, reset for the next
     /// run at that rate instead of rebuilding its kernel.
     spare: Option<(f64, Resampler)>,
+    /// Reusable chunk read buffers avoiding per-chunk heap allocation churn.
+    chunk_bytes: Vec<u8>,
+    chunk_samples: Vec<f32>,
 }
 
 impl TrackStream {
@@ -450,11 +455,17 @@ impl PcmSource for TrackStream {
             if n == 0 {
                 match run.chunks.get(active.next_chunk) {
                     Some(chunk) => {
-                        let samples = read_chunk(&self.dir, self.track, chunk)?;
+                        read_chunk_into(
+                            &self.dir,
+                            self.track,
+                            chunk,
+                            &mut self.chunk_bytes,
+                            &mut self.chunk_samples,
+                        )?;
                         active.next_chunk += 1;
-                        let skip = (active.skip as usize).min(samples.len());
+                        let skip = (active.skip as usize).min(self.chunk_samples.len());
                         active.skip -= skip as u64;
-                        active.resampler.push(&samples[skip..]);
+                        active.resampler.push(&self.chunk_samples[skip..]);
                     }
                     None => {
                         active.resampler.finish();

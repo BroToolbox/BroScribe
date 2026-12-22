@@ -81,9 +81,36 @@ struct Test {
 
 impl Test {
     fn check(&self, text: &str) -> bool {
+        if self.op == Op::Present {
+            return !text.trim().is_empty();
+        }
+        if text.is_ascii() && self.value.is_ascii() {
+            let needle = self.value.as_bytes();
+            let hay = text.as_bytes();
+            return match self.op {
+                Op::Present => unreachable!(),
+                Op::Equals => hay.eq_ignore_ascii_case(needle),
+                Op::Prefix => {
+                    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+                }
+                Op::Suffix => {
+                    hay.len() >= needle.len()
+                        && hay[hay.len() - needle.len()..].eq_ignore_ascii_case(needle)
+                }
+                Op::Contains => {
+                    needle.is_empty()
+                        || hay
+                            .windows(needle.len())
+                            .any(|w| w.eq_ignore_ascii_case(needle))
+                }
+                Op::Word => text
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case(&self.value)),
+            };
+        }
         let text = text.to_lowercase();
         match self.op {
-            Op::Present => !text.trim().is_empty(),
+            Op::Present => unreachable!(),
             Op::Equals => text == self.value,
             Op::Prefix => text.starts_with(&self.value),
             Op::Suffix => text.ends_with(&self.value),
@@ -328,7 +355,10 @@ impl Selector {
     pub fn select<'a>(&self, root: &'a AxNode) -> Vec<&'a AxNode> {
         let mut out = Vec::new();
         let mut path = Vec::new();
-        self.walk(root, &mut path, &mut out);
+        let _ = self.visit(root, &mut path, &mut |node| {
+            out.push(node);
+            std::ops::ControlFlow::<()>::Continue(())
+        });
         out
     }
 
@@ -339,24 +369,39 @@ impl Selector {
         let mut out = Vec::new();
         let mut path = Vec::new();
         for child in &scope.children {
-            self.walk(child, &mut path, &mut out);
+            let _ = self.visit(child, &mut path, &mut |node| {
+                out.push(node);
+                std::ops::ControlFlow::<()>::Continue(())
+            });
         }
         out
+    }
+
+    /// Returns the `index`-th matching descendant of `scope` (0-based, depth-first)
+    /// without allocating a result vector, stopping as soon as it is reached.
+    pub fn select_nth_within<'a>(&self, scope: &'a AxNode, mut index: usize) -> Option<&'a AxNode> {
+        let mut path = Vec::new();
+        for child in &scope.children {
+            if let std::ops::ControlFlow::Break(node) = self.visit(child, &mut path, &mut |node| {
+                if index == 0 {
+                    std::ops::ControlFlow::Break(node)
+                } else {
+                    index -= 1;
+                    std::ops::ControlFlow::Continue(())
+                }
+            }) {
+                return Some(node);
+            }
+        }
+        None
     }
 
     /// Whether any node of the tree under `root` (itself included)
     /// matches; stops at the first match.
     pub fn any(&self, root: &AxNode) -> bool {
         let mut path = Vec::new();
-        self.find(root, &mut path)
-    }
-
-    fn find<'a>(&self, node: &'a AxNode, path: &mut Vec<&'a AxNode>) -> bool {
-        path.push(node);
-        let found =
-            self.matches_path(path) || node.children.iter().any(|child| self.find(child, path));
-        path.pop();
-        found
+        self.visit(root, &mut path, &mut |_| std::ops::ControlFlow::Break(()))
+            .is_break()
     }
 
     /// The roles this selector names (`*` steps name none).
@@ -388,15 +433,28 @@ impl Selector {
         })
     }
 
-    fn walk<'a>(&self, node: &'a AxNode, path: &mut Vec<&'a AxNode>, out: &mut Vec<&'a AxNode>) {
+    fn visit<'a, B>(
+        &self,
+        node: &'a AxNode,
+        path: &mut Vec<&'a AxNode>,
+        on_match: &mut impl FnMut(&'a AxNode) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
         path.push(node);
-        if self.matches_path(path) {
-            out.push(node);
-        }
-        for child in &node.children {
-            self.walk(child, path, out);
+        let mut result = if self.matches_path(path) {
+            on_match(node)
+        } else {
+            std::ops::ControlFlow::Continue(())
+        };
+        if result.is_continue() {
+            for child in &node.children {
+                result = self.visit(child, path, on_match);
+                if result.is_break() {
+                    break;
+                }
+            }
         }
         path.pop();
+        result
     }
 }
 
@@ -566,5 +624,44 @@ mod tests {
         let s: Selector = serde_json::from_str(r#""AXWindow > AXGroup[title^=\"a\"]""#).unwrap();
         assert_eq!(s.to_string(), r#"AXWindow > AXGroup[title^="a"]"#);
         assert!(serde_json::from_str::<Selector>(r#""AXGroup[""#).is_err());
+    }
+
+    #[test]
+    fn select_nth_within_matches_select_within_across_indices() {
+        let tree = AxNode {
+            role: "AXGroup".into(),
+            children: vec![
+                AxNode {
+                    role: "AXStaticText".into(),
+                    value: Some("first".into()),
+                    ..Default::default()
+                },
+                AxNode {
+                    role: "AXGroup".into(),
+                    children: vec![AxNode {
+                        role: "AXStaticText".into(),
+                        value: Some("second".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                AxNode {
+                    role: "AXStaticText".into(),
+                    value: Some("third".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let s = Selector::parse("AXStaticText").unwrap();
+        let all = s.select_within(&tree);
+        assert_eq!(all.len(), 3);
+        for idx in 0..=4 {
+            assert_eq!(
+                s.select_nth_within(&tree, idx).map(std::ptr::from_ref),
+                all.get(idx).copied().map(std::ptr::from_ref),
+                "index={idx}"
+            );
+        }
     }
 }

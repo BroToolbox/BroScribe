@@ -104,13 +104,20 @@ pub(crate) fn extract(
             use std::io::Seek as _;
             file.rewind().map_err(|e| Error::io_at(archive, e))?;
             let mut links = Links::new();
+            let mut copy_buf = vec![0u8; COPY_BUF_LEN];
             walk_tar(file, artifact, limits, cancel, |entry, plan, target| {
                 let path = dest.join(plan.parts.join("/"));
                 match plan.kind {
                     Kind::Dir => create_directory(&path),
-                    Kind::File { executable } => {
-                        write_file(&path, entry, plan.size, executable, platform, cancel)
-                    }
+                    Kind::File { executable } => write_file(
+                        &path,
+                        entry,
+                        plan.size,
+                        executable,
+                        platform,
+                        cancel,
+                        &mut copy_buf,
+                    ),
                     Kind::Link => {
                         links.push((path, target.expect("validated tar link")));
                         Ok(())
@@ -191,6 +198,7 @@ fn extract_zip(
     layout.finish()?;
     before_writing(layout.entries())?;
     let mut links = Links::new();
+    let mut copy_buf = vec![0u8; COPY_BUF_LEN];
     for (index, plan) in plans.iter().enumerate() {
         cancel.check()?;
         let path = dest.join(plan.parts.join("/"));
@@ -202,12 +210,18 @@ fn extract_zip(
             .by_index(index)
             .map_err(|e| unsafe_entry(format!("unreadable entry: {e}")))?;
         match plan.kind {
-            Kind::File { executable } => {
-                write_file(&path, entry, plan.size, executable, platform, cancel)?
-            }
+            Kind::File { executable } => write_file(
+                &path,
+                entry,
+                plan.size,
+                executable,
+                platform,
+                cancel,
+                &mut copy_buf,
+            )?,
             Kind::Link => {
                 let mut target = Vec::new();
-                copy_exact(entry, &mut target, plan.size, cancel)?;
+                copy_exact(entry, &mut target, plan.size, cancel, &mut copy_buf)?;
                 links.push((path, link_target(&target, &plan.parts)?));
             }
             Kind::Dir => unreachable!(),
@@ -227,7 +241,7 @@ fn walk_tar<'a, R: Read>(
         Option<PathBuf>,
     ) -> Result<()>,
 ) -> Result<Layout<'a>> {
-    let gzip = flate2::bufread::GzDecoder::new(BufReader::new(file));
+    let gzip = flate2::bufread::GzDecoder::new(BufReader::with_capacity(COPY_BUF_LEN, file));
     let mut tar = tar::Archive::new(gzip);
     let unreadable = |e| unsafe_entry(format!("unreadable tar.gz archive: {e}"));
     let mut layout = Layout::new(artifact, limits);
@@ -317,6 +331,8 @@ fn create_fresh_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const COPY_BUF_LEN: usize = 128 * 1024;
+
 fn write_file(
     path: &Path,
     data: impl Read,
@@ -324,6 +340,7 @@ fn write_file(
     executable: bool,
     platform: &dyn UpdatePlatform,
     cancel: &Cancel,
+    buf: &mut [u8],
 ) -> Result<()> {
     create_parent(path)?;
     let mut out = OpenOptions::new()
@@ -331,7 +348,7 @@ fn write_file(
         .create_new(true)
         .open(path)
         .map_err(|e| Error::io_at(path, e))?;
-    copy_exact(data, &mut out, size, cancel)?;
+    copy_exact(data, &mut out, size, cancel, buf)?;
     broscribe_core::fsutil::sync_file(&out).map_err(|e| Error::io_at(path, e))?;
     drop(out);
     platform.set_executable(path, executable)
@@ -537,13 +554,18 @@ fn link_target(raw: &[u8], link: &[String]) -> Result<PathBuf> {
 }
 
 /// Copies exactly `size` bytes of `reader`; more or fewer is unsafe.
-fn copy_exact(reader: impl Read, out: &mut dyn Write, size: u64, cancel: &Cancel) -> Result<u64> {
+fn copy_exact(
+    reader: impl Read,
+    out: &mut dyn Write,
+    size: u64,
+    cancel: &Cancel,
+    buf: &mut [u8],
+) -> Result<u64> {
     let mut reader = reader.take(size + 1);
-    let mut buf = vec![0; 1 << 20];
     let mut total = 0u64;
     loop {
         cancel.check()?;
-        let n = match reader.read(&mut buf) {
+        let n = match reader.read(buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

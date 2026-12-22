@@ -201,11 +201,21 @@ pub(crate) fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result
 /// [`write_json_private`], except that a file already holding exactly these bytes is left
 /// alone: an unchanged copy is not rewritten and synced again.
 pub(crate) fn write_json_private_if_changed<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_json_private_changed(path, value).map(|_| ())
+}
+
+pub(crate) fn write_json_private_changed<T: Serialize>(path: &Path, value: &T) -> Result<bool> {
     let bytes = json_bytes(path, value)?;
     match read_regular_bytes(path) {
-        Ok(existing) if existing == bytes => Ok(()),
-        Ok(_) => write_private(path, &bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_private(path, &bytes),
+        Ok(existing) if existing == bytes => Ok(false),
+        Ok(_) => {
+            write_private(path, &bytes)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_private(path, &bytes)?;
+            Ok(true)
+        }
         Err(e) => Err(IntegrationError::io(path, e)),
     }
 }

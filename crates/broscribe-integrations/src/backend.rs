@@ -279,15 +279,15 @@ impl Backend<'_> {
                     "provider pagination exceeded its bound",
                 ));
             }
-            let page = self.get_json_with_headers(&url, token, extra)?;
+            let mut page = self.get_json_with_headers(&url, token, extra)?;
             if self.id.is_graph() && !page.get(collection).is_some_and(Value::is_array) {
                 return Err(crate::service::service_error(
                     "invalid_provider_response",
                     "provider collection is missing or invalid",
                 ));
             }
-            if let Some(items) = page.get(collection).and_then(Value::as_array) {
-                out.extend(items.iter().cloned());
+            if let Some(Value::Array(items)) = page.get_mut(collection).map(Value::take) {
+                out.extend(items);
                 if out.len() > 10_000 {
                     return Err(crate::service::service_error(
                         "pagination_limit",
@@ -339,7 +339,7 @@ impl Backend<'_> {
             }
             let cond = if first_page { if_none_match } else { None };
             let (page, etag) = self.get_json_conditional(&url, token, cond)?;
-            let Some(page) = page else {
+            let Some(mut page) = page else {
                 return Ok(GoogleEventPages::NotModified {
                     etag: etag
                         .filter(|tag| crate::service::is_valid_http_etag(tag))
@@ -354,8 +354,8 @@ impl Backend<'_> {
                     });
                 first_page = false;
             }
-            if let Some(items) = page.get("items").and_then(Value::as_array) {
-                out.extend(items.iter().cloned());
+            if let Some(Value::Array(items)) = page.get_mut("items").map(Value::take) {
+                out.extend(items);
                 if out.len() > 10_000 {
                     return Err(crate::service::service_error(
                         "pagination_limit",

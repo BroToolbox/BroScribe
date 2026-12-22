@@ -3601,6 +3601,22 @@ fn an_unreadable_trust_store_stops_only_provider_traffic_never_native_calendars_
         Http::from_trust_store(&empty).ready().err().unwrap().code(),
         "trust_store_unavailable"
     );
+
+    // A shared trust store defers probing until the first remote HTTP request
+    // and still fails closed once resolved.
+    let lazy_unreadable = Arc::new(FakeTrustStore::default());
+    let lazy_http = Http::from_shared_trust_store(lazy_unreadable.clone());
+    assert_eq!(lazy_unreadable.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        lazy_http.ready().err().unwrap().code(),
+        "trust_store_unavailable"
+    );
+    assert_eq!(lazy_unreadable.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lazy_http.ready().err().unwrap().code(),
+        "trust_store_unavailable"
+    );
+    assert_eq!(lazy_unreadable.reads.load(Ordering::SeqCst), 1);
 }
 
 #[test]

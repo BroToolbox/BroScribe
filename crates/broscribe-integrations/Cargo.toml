@@ -23,6 +23,7 @@ ureq.workspace = true
 
 [dev-dependencies]
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+broscribe-platform = { workspace = true, features = ["test-support"] }
 proptest = "=1.12.0"
 tempfile.workspace = true
 

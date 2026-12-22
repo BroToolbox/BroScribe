@@ -847,6 +847,32 @@ fn transient_failures_back_off_honestly_and_keep_the_reader() {
 }
 
 #[test]
+fn slow_transient_failure_backs_off_from_completion_time_not_start_time() {
+    let reader = Arc::new(Scripted::default());
+    reader
+        .inner
+        .set_tree(PID, teams(vec![call_window("win-call", true)]));
+    let mut host = ReaderHost::new(reader.clone());
+    host.start(session("teams")).unwrap();
+    lock(&reader.errors).push_back(broscribe_platform::ax_transient("slow ax timeout"));
+    let job = host.begin_poll(SESSION, 10.0).unwrap().unwrap();
+    let tree = job.run();
+    // AX IPC stalled for 2.0 s before failing at t = 12.0 s.
+    let Polled::Batch(b) = host.finish_poll_at(job, tree, 12.0) else {
+        panic!("transient failure keeps the reader");
+    };
+    assert_eq!(b.health.retry_after_s, Some(12.0 + MIN_INTERVAL_S));
+    // Must not hammer immediately at t = 12.2 s (< 12.0 + MIN_INTERVAL_S).
+    assert!(host.begin_poll(SESSION, 12.2).unwrap().is_none());
+    // Retry becomes eligible once backoff from completion time elapses.
+    assert!(
+        host.begin_poll(SESSION, 12.0 + MIN_INTERVAL_S)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn polling_only_readers_keep_their_heartbeat_and_scope() {
     let reader = Arc::new(Scripted {
         observe_fails: true,
@@ -1293,4 +1319,122 @@ fn fast_quiet_heartbeat_due_at_start_emits_while_fast_early_dirty_tick_coalesces
         fast_host.finish_poll_at(dirty_job, dirty_tree, 1.0),
         Polled::Unchanged
     ));
+}
+
+#[test]
+fn discard_poll_releases_slot_without_mutating_dedup_history_and_reset_clears_self_intervals() {
+    use crate::ReaderEvent;
+    use broscribe_platform::fakes::FakeVisualTileReader;
+    use broscribe_platform::{AxRect, VisualTileResult};
+
+    let speaking_tree = |speaker: &str| AxTree {
+        incomplete: Default::default(),
+        root: AxNode {
+            children: vec![AxNode {
+                identifier: Some("captions".into()),
+                children: vec![AxNode {
+                    identifier: Some("caption-1".into()),
+                    children: vec![
+                        AxNode {
+                            identifier: Some("speaker".into()),
+                            value: Some(speaker.into()),
+                            ..AxNode::new("AXStaticText")
+                        },
+                        AxNode {
+                            identifier: Some("text".into()),
+                            value: Some("continuous speech words".into()),
+                            ..AxNode::new("AXStaticText")
+                        },
+                    ],
+                    ..AxNode::new("AXGroup")
+                }],
+                ..AxNode::new("AXGroup")
+            }],
+            ..AxNode::new("AXApplication")
+        },
+    };
+
+    let reader = Arc::new(FakeAppUiReader::default());
+    reader.set_tree(PID, speaking_tree("Bob Override"));
+    let mut host = ReaderHost::new(reader.clone());
+    host.start(session("teams")).unwrap();
+    host.set_self_aliases(SESSION, vec!["Bob Override".into()]);
+
+    // Begin a poll, then discard it (simulating an authority transition before
+    // the snapshot applies): dedup history must stay clean so the next poll
+    // still emits the caption rather than suppressing it as unchanged.
+    let job = host.begin_poll(SESSION, 1.0).unwrap().unwrap();
+    assert!(
+        host.begin_poll(SESSION, 2.0).unwrap().is_none(),
+        "in-flight slot must block overlapping polls"
+    );
+    host.discard_poll(job);
+    host.reset_self_classification(SESSION);
+
+    let next = batch(host.poll(SESSION, 3.0).unwrap());
+    assert!(
+        next.events.iter().any(|ev| matches!(
+            ev,
+            ReaderEvent::Caption(c) if c.speaker_name == "Bob Override" && !c.is_self
+        )),
+        "after discard_poll + reset_self_classification, unchanged caption must still emit as non-self"
+    );
+
+    // Also verify end-to-end through ReaderHost that continuous speaking
+    // activity drops a previous library's `is_self == true` flag when
+    // `reset_self_classification` runs mid-speech.
+    let meet_reader = Arc::new(FakeAppUiReader::default());
+    let tile = AxNode {
+        role: "AXGroup".into(),
+        identifier: Some("tile-1".into()),
+        frame: Some(AxRect {
+            x: 10.0,
+            y: 10.0,
+            width: 300.0,
+            height: 200.0,
+        }),
+        children: vec![text("Bob Override")],
+        ..node("AXGroup")
+    };
+    meet_reader.set_tree(PID, tabs(vec![tab("doc-1", CALL, vec![tile])]));
+    let visual = Arc::new(FakeVisualTileReader {
+        permitted: true,
+        ..Default::default()
+    });
+    visual.set_results(
+        PID,
+        vec![VisualTileResult {
+            tile_id: "tile-1".into(),
+            speaking: true,
+            ocr_name: None,
+        }],
+    );
+    let mut act_host = ReaderHost::new(meet_reader).with_visual_reader(visual);
+    assert!(act_host.start(session("meet-chrome")).unwrap());
+    act_host.set_self_aliases(SESSION, vec!["Bob Override".into()]);
+    let first_act = batch(act_host.poll(SESSION, 1.0).unwrap());
+    assert!(
+        first_act.events.iter().any(|ev| matches!(
+            ev,
+            ReaderEvent::SpeakerActivity(a)
+                if a.display_name == "Bob Override"
+                    && a.signal == crate::ActivitySignal::Speaking
+                    && a.is_self
+        )),
+        "initial poll with library alias should emit is_self == true speaking activity"
+    );
+    act_host.reset_self_classification(SESSION);
+    let after_reset = batch(act_host.poll(SESSION, 3.0).unwrap());
+    let reset_activities: Vec<_> = after_reset
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            ReaderEvent::SpeakerActivity(a) => Some(a),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !reset_activities.is_empty() && reset_activities.iter().all(|a| !a.is_self),
+        "after reset_self_classification, continuous speaking must emit is_self == false, got {reset_activities:?}"
+    );
 }

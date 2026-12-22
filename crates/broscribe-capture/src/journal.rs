@@ -948,11 +948,14 @@ pub struct JournalStats {
 }
 
 struct OpenChunk {
+    path: PathBuf,
     file: File,
     hasher: Sha256,
     seq: u64,
     frames: u64,
     max_frames: u64,
+    checkpoint_frames: u64,
+    checkpoint_interval_frames: u64,
 }
 
 /// Single-threaded journal writer; the recorder runs it on its own thread.
@@ -969,6 +972,7 @@ pub struct JournalWriter {
     expected_ns: [Option<u64>; 2],
     paused: bool,
     bytes: Vec<u8>,
+    manifest_buf: Vec<u8>,
     /// Since when `session.json` lacks a chunk close; `None` when it holds
     /// every close in [`Self::manifest`].
     unwritten_since: Option<Instant>,
@@ -990,6 +994,19 @@ impl JournalWriter {
         meta: SessionMeta,
         chunk_seconds: f64,
         owner_pid: u32,
+    ) -> Result<Self> {
+        Self::create_with_started_at(root, session_id, meta, chunk_seconds, owner_pid, Utc::now())
+    }
+
+    /// Creates `<root>/<session_id>` with an explicit `started_at` timestamp
+    /// in the initial manifest write (avoiding an immediate rewrite + fsync).
+    pub fn create_with_started_at(
+        root: &Path,
+        session_id: &str,
+        meta: SessionMeta,
+        chunk_seconds: f64,
+        owner_pid: u32,
+        started_at: DateTime<Utc>,
     ) -> Result<Self> {
         if !(chunk_seconds > 0.0 && chunk_seconds <= 60.0) {
             return Err(Error::InvalidInput(format!(
@@ -1017,7 +1034,7 @@ impl JournalWriter {
             session_id: session_id.to_string(),
             state: SessionState::Recording,
             owner_pid,
-            started_at: Utc::now(),
+            started_at,
             stopped_at: None,
             stopped_ns: None,
             stop_reason: None,
@@ -1043,6 +1060,7 @@ impl JournalWriter {
             expected_ns: [None, None],
             paused: false,
             bytes: Vec::new(),
+            manifest_buf: Vec::new(),
             unwritten_since: None,
             close_delay: Duration::ZERO,
             keep_audio: false,
@@ -1126,10 +1144,36 @@ impl JournalWriter {
     }
 
     fn save_tracked(&mut self, published: &mut bool) -> Result<()> {
-        let bytes = write_manifest_bytes(&self.dir, &self.manifest, published)?;
+        let path = self.dir.join(MANIFEST_FILE);
+        self.manifest_buf.clear();
+        serde_json::to_writer(&mut self.manifest_buf, &self.manifest)
+            .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
+        broscribe_core::fsutil::write_atomic_tracked(&path, &self.manifest_buf, published)?;
+        let bytes = self.manifest_buf.len() as u64;
         self.unwritten_since = None;
         self.stats.manifest_writes += 1;
         self.stats.manifest_bytes += bytes;
+        Ok(())
+    }
+
+    fn write_open_checkpoint(&mut self, track: Track) -> Result<()> {
+        let t = track.index();
+        let Some(open) = self.open[t].as_mut() else {
+            return Ok(());
+        };
+        let mut proof = [0u8; 48];
+        proof[..8].copy_from_slice(&open.seq.to_le_bytes());
+        proof[8..16].copy_from_slice(&(open.frames * 4).to_le_bytes());
+        proof[16..].copy_from_slice(&open.hasher.clone().finalize());
+        let checkpoint = self.proofs[t]
+            .as_mut()
+            .expect("open chunk has a checkpoint");
+        checkpoint
+            .rewind()
+            .and_then(|()| checkpoint.write_all(&proof))
+            .map_err(|e| Error::io_at(&open.path, e))?;
+        open.checkpoint_frames = open.frames;
+        self.manifest.track_mut(track).checkpoint_mark = Some(bytes_mark(&proof));
         Ok(())
     }
 
@@ -1152,6 +1196,20 @@ impl JournalWriter {
         sample_rate: u32,
         host_ns: u64,
     ) -> Result<()> {
+        self.begin_segment_with_device(track, generation, device, None, sample_rate, host_ns)
+    }
+
+    /// Starts a new segment with both device name and `device_id` in one
+    /// manifest write (avoiding a follow-up `set_device` rewrite + fsync).
+    pub fn begin_segment_with_device(
+        &mut self,
+        track: Track,
+        generation: u32,
+        device: Option<String>,
+        device_id: Option<String>,
+        sample_rate: u32,
+        host_ns: u64,
+    ) -> Result<()> {
         if sample_rate == 0 {
             return Err(Error::InvalidInput("segment sample rate is 0".into()));
         }
@@ -1162,7 +1220,7 @@ impl JournalWriter {
             index,
             generation,
             device,
-            device_id: None,
+            device_id,
             sample_rate,
             started_ns: host_ns,
         });
@@ -1221,6 +1279,9 @@ impl JournalWriter {
                 track.as_str()
             )));
         };
+        if samples.is_empty() {
+            return Ok(true);
+        }
         let t = track.index();
         if let Some(expected) = self.expected_ns[t]
             && host_start_ns > expected + GAP_NS
@@ -1239,31 +1300,26 @@ impl JournalWriter {
                 return Err(Error::Internal("journal chunk did not open".into()));
             };
             let n = ((open.max_frames - open.frames) as usize).min(rest.len());
-            self.bytes.clear();
-            self.bytes
-                .extend(rest[..n].iter().flat_map(|s| s.to_le_bytes()));
-            let path = chunk_path(&self.dir, track, open.seq);
+            let byte_len = n * 4;
+            self.bytes.resize(byte_len, 0);
+            for (dst, &sample) in self.bytes.as_chunks_mut::<4>().0.iter_mut().zip(&rest[..n]) {
+                *dst = sample.to_le_bytes();
+            }
             open.file
                 .write_all(&self.bytes)
-                .map_err(|e| Error::io_at(&path, e))?;
+                .map_err(|e| Error::io_at(&open.path, e))?;
             open.hasher.update(&self.bytes);
-            let mut proof = [0; 48];
-            proof[..8].copy_from_slice(&open.seq.to_le_bytes());
-            proof[8..16].copy_from_slice(&((open.frames + n as u64) * 4).to_le_bytes());
-            proof[16..].copy_from_slice(&open.hasher.clone().finalize());
-            let checkpoint = self.proofs[t]
-                .as_mut()
-                .expect("open chunk has a checkpoint");
-            checkpoint
-                .rewind()
-                .and_then(|()| checkpoint.write_all(&proof))
-                .map_err(|e| Error::io_at(&path, e))?;
-            self.manifest.track_mut(track).checkpoint_mark = Some(bytes_mark(&proof));
-            self.stats.audio_bytes += self.bytes.len() as u64;
+            self.stats.audio_bytes += byte_len as u64;
             open.frames += n as u64;
+            let need_checkpoint = open.checkpoint_frames == 0
+                || open.frames.saturating_sub(open.checkpoint_frames)
+                    >= open.checkpoint_interval_frames;
             let full = open.frames >= open.max_frames;
             if self.keep_audio {
                 self.open_audio[t].extend_from_slice(&rest[..n]);
+            }
+            if need_checkpoint {
+                self.write_open_checkpoint(track)?;
             }
             host += frames_to_ns(n as u64, rate);
             rest = &rest[n..];
@@ -1338,11 +1394,14 @@ impl JournalWriter {
             self.open_audio[t] = Vec::with_capacity(max_frames as usize);
         }
         self.open[t] = Some(OpenChunk {
+            path,
             file,
             hasher: Sha256::new(),
             seq,
             frames: 0,
             max_frames,
+            checkpoint_frames: 0,
+            checkpoint_interval_frames: u64::from(rate).max(1),
         });
         self.next_seq[t] = seq + 1;
         Ok(())
@@ -1356,13 +1415,12 @@ impl JournalWriter {
         let Some(open) = self.open[t].as_mut() else {
             return Ok(false);
         };
-        let path = chunk_path(&self.dir, track, open.seq);
         // A rejected pause can be retried. Keep the handle and preview until
-        // both fallible operations have completed.
-        broscribe_core::fsutil::sync_file(&open.file).map_err(|e| Error::io_at(&path, e))?;
+        // sync and mark verification have all completed.
+        broscribe_core::fsutil::sync_file(&open.file).map_err(|e| Error::io_at(&open.path, e))?;
         self.stats.chunk_fsyncs += 1;
         let mark = (open.frames != 0)
-            .then(|| full_handle_mark(&path, &mut open.file))
+            .then(|| full_handle_mark(&open.path, &mut open.file))
             .transpose()?;
         let open = self.open[t].take().expect("chunk still open");
         let audio = std::mem::take(&mut self.open_audio[t]);
@@ -1370,10 +1428,10 @@ impl JournalWriter {
         if open.frames == 0 {
             // Nothing was written: forget the chunk entirely.
             journal.chunks.retain(|c| c.seq != open.seq);
-            remove_created(&path, &open.file);
+            remove_created(&open.path, &open.file);
             self.next_seq[t] = open.seq;
         } else {
-            if let Some(entry) = journal.chunks.iter_mut().find(|c| c.seq == open.seq) {
+            if let Some(entry) = journal.chunks.iter_mut().rev().find(|c| c.seq == open.seq) {
                 // The bytes this writer wrote, never whatever the path names now.
                 entry.mark = mark;
                 entry.frames = Some(open.frames);
@@ -1632,6 +1690,22 @@ impl JournalWriter {
 /// Reads one chunk's samples (at most its listed frame count), verifying
 /// marked chunks by content so a genuine backup restore still reads.
 pub fn read_chunk(dir: &Path, track: Track, chunk: &ChunkEntry) -> Result<Vec<f32>> {
+    let mut bytes = Vec::new();
+    let mut samples = Vec::new();
+    read_chunk_into(dir, track, chunk, &mut bytes, &mut samples)?;
+    Ok(samples)
+}
+
+/// [`read_chunk`], reusing caller-supplied byte and sample buffers across
+/// consecutive chunks to avoid multi-gigabyte per-chunk allocation churn
+/// during timeline finalization.
+pub fn read_chunk_into(
+    dir: &Path,
+    track: Track,
+    chunk: &ChunkEntry,
+    bytes: &mut Vec<u8>,
+    samples: &mut Vec<f32>,
+) -> Result<()> {
     let path = chunk_path(dir, track, chunk.seq);
     if chunk.mark.is_some() && !broscribe_core::cleanup::regular_file(&path)? {
         return Err(Error::InvalidInput(format!(
@@ -1639,9 +1713,15 @@ pub fn read_chunk(dir: &Path, track: Track, chunk: &ChunkEntry) -> Result<Vec<f3
             path.display()
         )));
     }
-    let bytes = fs::read(&path).map_err(|e| Error::io_at(&path, e))?;
+    bytes.clear();
+    let mut file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+    if let Ok(meta) = file.metadata() {
+        bytes.reserve(meta.len() as usize);
+    }
+    file.read_to_end(bytes)
+        .map_err(|e| Error::io_at(&path, e))?;
     if let Some(mark) = &chunk.mark
-        && !mark.matches_bytes(&bytes)
+        && !mark.matches_bytes(bytes)
     {
         return Err(Error::InvalidInput(format!(
             "{} differs from the saved recording chunk",
@@ -1649,13 +1729,17 @@ pub fn read_chunk(dir: &Path, track: Track, chunk: &ChunkEntry) -> Result<Vec<f3
         )));
     }
     let frames = chunk.frames.unwrap_or((bytes.len() / 4) as u64) as usize;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .take(frames)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect())
+    samples.clear();
+    samples.reserve(frames.min(bytes.len() / 4));
+    samples.extend(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(frames)
+            .map(|b| f32::from_le_bytes(*b)),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2478,5 +2562,74 @@ mod tests {
             b"restored personal file"
         );
         assert!(path("title.json").is_file() && proof("title.json").is_file());
+    }
+
+    #[test]
+    fn empty_append_does_not_open_chunk_or_shift_expected_time() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 1_000, 0).unwrap();
+        assert!(w.append(Track::Mic, 50_000_000, &[]).unwrap());
+        assert!(w.manifest().mic.chunks.is_empty());
+        assert!(w.append(Track::Mic, 0, &[0.25; 100]).unwrap());
+        assert!(w.append(Track::Mic, 9_000_000_000, &[]).unwrap());
+        // Next contiguous block at 100 ms must not be flagged as after_gap.
+        assert!(w.append(Track::Mic, 100_000_000, &[0.5; 100]).unwrap());
+        assert_eq!(w.manifest().mic.chunks.len(), 1);
+        assert!(!w.manifest().mic.chunks[0].after_gap);
+    }
+
+    #[test]
+    fn acknowledged_sub_checkpoint_appends_survive_crash_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let started_at = DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .to_utc();
+        let mut w = JournalWriter::create_with_started_at(
+            root.path(),
+            "buf-crash",
+            SessionMeta::default(),
+            5.0,
+            42,
+            started_at,
+        )
+        .unwrap();
+        assert_eq!(w.stats().manifest_writes, 1);
+        assert_eq!(w.manifest().started_at, started_at);
+        w.begin_segment_with_device(
+            Track::Mic,
+            0,
+            Some("Built-in Mic".into()),
+            Some("mic-1".into()),
+            16_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(w.stats().manifest_writes, 2);
+        assert_eq!(
+            w.manifest().mic.segments[0].device_id.as_deref(),
+            Some("mic-1")
+        );
+        // First append triggers the initial checkpoint; subsequent sub-checkpoint
+        // appends must also reach the OS before returning so a daemon crash
+        // preserves every acknowledged frame.
+        w.append(Track::Mic, 0, &[0.25; 160]).unwrap();
+        w.append(Track::Mic, 10_000_000, &[0.5; 160]).unwrap();
+        w.append(Track::Mic, 20_000_000, &[0.75; 160]).unwrap();
+        let dir = w.dir().to_owned();
+        // Simulate crash without calling finish() or close().
+        std::mem::forget(w);
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(recovered.state, SessionState::Stopped);
+        assert_eq!(recovered.mic.chunks.len(), 1);
+        assert!(recovered.mic.chunks[0].owned);
+        assert!(recovered.mic.chunks[0].mark.is_some());
+        assert_eq!(recovered.mic.chunks[0].frames, Some(480));
+        let samples = read_chunk(&dir, Track::Mic, &recovered.mic.chunks[0]).unwrap();
+        let mut expected = Vec::with_capacity(480);
+        expected.extend_from_slice(&[0.25; 160]);
+        expected.extend_from_slice(&[0.5; 160]);
+        expected.extend_from_slice(&[0.75; 160]);
+        assert_eq!(samples, expected);
     }
 }

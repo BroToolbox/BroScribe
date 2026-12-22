@@ -54,15 +54,16 @@ pub fn live_len(frames: u64, rate: u32) -> u64 {
 pub fn placements(manifest: &SessionManifest, track: Track) -> Vec<Placement> {
     let journal = manifest.track(track);
     let time_map = manifest.time_map();
-    let mut out: Vec<Placement> = Vec::new();
+    let mut out: Vec<Placement> = Vec::with_capacity(journal.chunks.len());
     for chunk in &journal.chunks {
         let Some(frames) = chunk.frames else {
             break;
         };
         let Some(rate) = journal
             .segments
-            .iter()
-            .find(|s| s.index == chunk.segment)
+            .get(chunk.segment as usize)
+            .filter(|s| s.index == chunk.segment)
+            .or_else(|| journal.segments.iter().find(|s| s.index == chunk.segment))
             .map(|s| s.sample_rate)
             .filter(|r| *r > 0)
         else {
@@ -84,11 +85,18 @@ pub fn placements(manifest: &SessionManifest, track: Track) -> Vec<Placement> {
 /// holds it (host-time jitter can make neighbours overlap by a sample), or
 /// whose end it is.
 pub fn journal_point(placements: &[Placement], sample: u64) -> Option<JournalPoint> {
-    let p = placements
-        .iter()
-        .rev()
-        .find(|p| p.start <= sample && sample < p.end())
-        .or_else(|| placements.iter().rev().find(|p| p.end() == sample))?;
+    let mut end_match: Option<&Placement> = None;
+    let mut found: Option<&Placement> = None;
+    for p in placements.iter().rev() {
+        if p.start <= sample && sample < p.end() {
+            found = Some(p);
+            break;
+        }
+        if end_match.is_none() && p.end() == sample {
+            end_match = Some(p);
+        }
+    }
+    let p = found.or(end_match)?;
     let step = f64::from(p.rate) / f64::from(LIVE_SAMPLE_RATE);
     let frame = ((sample - p.start) as f64 * step).round() as u64;
     Some(JournalPoint {

@@ -66,43 +66,87 @@ impl CaptionAligner {
         // per ASR span. This also withdraws a contradictory earlier revision.
         let mut votes: BTreeMap<(u8, &str), (&AsrSpan, &CaptionEvent, usize)> = BTreeMap::new();
         let mut conflicts = HashSet::new();
+        // Lazily compute each ASR span's content word set at most once across
+        // all captions instead of re-tokenizing O(C × S) times.
+        let span_words: Vec<std::cell::OnceCell<HashSet<String>>> =
+            vec![std::cell::OnceCell::new(); spans.len()];
+        // Index finite spans by `start_s` with a prefix-max `end_s` so each
+        // caption only inspects time-overlapping spans in O(log S + matches)
+        // instead of scanning all S spans.
+        let mut by_start: Vec<(f64, f64, usize)> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.start_s.is_finite() && s.end_s.is_finite())
+            .map(|(idx, s)| (s.start_s, s.end_s, idx))
+            .collect();
+        by_start.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut prefix_max_end: Vec<f64> = Vec::with_capacity(by_start.len());
+        let mut running_max = f64::NEG_INFINITY;
+        for &(_, end_s, _) in &by_start {
+            running_max = running_max.max(end_s);
+            prefix_max_end.push(running_max);
+        }
+
         for caption in self.latest.values() {
             let words = content_words(&caption.text);
             if words.len() < 2 {
                 continue;
             }
-            let mut candidates: Vec<_> = spans
-                .iter()
-                .filter_map(|span| {
-                    if !eligible(caption.is_self, span.track, setup)
-                        || !span.start_s.is_finite()
-                        || !span.end_s.is_finite()
-                        || span.end_s < caption.start_s - 2.0
-                        || span.start_s > caption.end_s + 2.0
-                    {
-                        return None;
+            let min_end = caption.start_s - 2.0;
+            let max_start = caption.end_s + 2.0;
+            // All spans at index >= upper have start_s > max_start.
+            let upper = by_start.partition_point(|&(start_s, _, _)| start_s <= max_start);
+            // All spans at index < lower have end_s < min_end (since prefix_max_end is monotonic).
+            let lower = prefix_max_end[..upper].partition_point(|&max_end| max_end < min_end);
+
+            let mut best: Option<(&AsrSpan, f64, f64)> = None;
+            let mut tied_other_speaker = false;
+            for &(_, end_s, span_idx) in &by_start[lower..upper] {
+                if end_s < min_end {
+                    continue;
+                }
+                let span = &spans[span_idx];
+                if !eligible(caption.is_self, span.track, setup) {
+                    continue;
+                }
+                let asr = span_words[span_idx].get_or_init(|| content_words(&span.text));
+                let overlap = words.intersection(asr).count() as f64 / words.len() as f64;
+                if overlap < 0.6 {
+                    continue;
+                }
+                let time =
+                    (span.end_s.min(caption.end_s) - span.start_s.max(caption.start_s)).max(0.0);
+                match best {
+                    None => {
+                        best = Some((span, time, overlap));
+                        tied_other_speaker = false;
                     }
-                    let asr = content_words(&span.text);
-                    let overlap = words.intersection(&asr).count() as f64 / words.len() as f64;
-                    if overlap < 0.6 {
-                        return None;
+                    Some((cur, cur_t, cur_o)) => {
+                        let cmp = time
+                            .total_cmp(&cur_t)
+                            .then_with(|| overlap.total_cmp(&cur_o));
+                        match cmp {
+                            std::cmp::Ordering::Greater => {
+                                best = Some((span, time, overlap));
+                                tied_other_speaker = false;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                if span.speaker_id != cur.speaker_id {
+                                    tied_other_speaker = true;
+                                }
+                                if span.id < cur.id {
+                                    best = Some((span, time, overlap));
+                                }
+                            }
+                            std::cmp::Ordering::Less => {}
+                        }
                     }
-                    let time = (span.end_s.min(caption.end_s) - span.start_s.max(caption.start_s))
-                        .max(0.0);
-                    Some((span, time, overlap))
-                })
-                .collect();
-            candidates.sort_by(|a, b| {
-                b.1.total_cmp(&a.1)
-                    .then(b.2.total_cmp(&a.2))
-                    .then(a.0.id.cmp(&b.0.id))
-            });
-            let Some((span, time, overlap)) = candidates.first().copied() else {
+                }
+            }
+            let Some((span, _, _)) = best else {
                 continue;
             };
-            if candidates[1..].iter().any(|(other, t, o)| {
-                other.speaker_id != span.speaker_id && *t == time && *o == overlap
-            }) {
+            if tied_other_speaker {
                 continue;
             }
             let key = (
@@ -288,21 +332,24 @@ pub fn apply_naming(speaker: &mut Speaker, person: &Person, naming: &CaptionNami
     true
 }
 
-/// The speech a caption sample of `speaker` stands for: the caption-agreeing
-/// ASR spans of `naming` cut to the speaker's clean turns (its centroid
-/// ranges), time-ordered. A centroid without recorded ranges (older
-/// analyses) leaves the agreeing spans as they are.
-pub fn agreed_clean_ranges(speaker: &Speaker, naming: &CaptionNaming) -> Vec<[f32; 2]> {
+pub(crate) fn intersect_clean_ranges(
+    speaker: &Speaker,
+    agreed: &[[f32; 2]],
+    fallback_when_no_clean: bool,
+) -> Vec<[f32; 2]> {
     let clean = speaker
         .centroid
         .as_ref()
         .map(|c| c.ranges.as_slice())
         .unwrap_or_default();
     if clean.is_empty() {
-        return naming.ranges.clone();
+        return if fallback_when_no_clean {
+            agreed.to_vec()
+        } else {
+            Vec::new()
+        };
     }
-    let mut out: Vec<[f32; 2]> = naming
-        .ranges
+    let mut out: Vec<[f32; 2]> = agreed
         .iter()
         .flat_map(|&[a, b]| {
             clean.iter().filter_map(move |&[c, d]| {
@@ -314,6 +361,14 @@ pub fn agreed_clean_ranges(speaker: &Speaker, naming: &CaptionNaming) -> Vec<[f3
     out.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     out.dedup();
     out
+}
+
+/// The speech a caption sample of `speaker` stands for: the caption-agreeing
+/// ASR spans of `naming` cut to the speaker's clean turns (its centroid
+/// ranges), time-ordered. A centroid without recorded ranges (older
+/// analyses) leaves the agreeing spans as they are.
+pub fn agreed_clean_ranges(speaker: &Speaker, naming: &CaptionNaming) -> Vec<[f32; 2]> {
+    intersect_clean_ranges(speaker, &naming.ranges, true)
 }
 
 /// Speaker embeddings of single audio ranges of one meeting (one model),
@@ -361,26 +416,19 @@ impl RangeEmbeddings {
     }
 }
 
-/// Enroll only an already accepted naming; weak forever until explicit
-/// confirmation or the core's second-meeting relative hint-agreement gate.
-/// `speaker_namespace` is the meeting's current one (`Meeting::speaker_namespace`).
-///
-/// The sample is the normalized mean of the `embeddings` of the speaker's
-/// [`agreed_clean_ranges`], and records exactly the ranges it averaged, so
-/// re-embedding those ranges reconstructs it. `None` when none of them has
-/// an embedding (too short to embed, or no audio was available).
-pub fn caption_voiceprint(
+pub(crate) fn enroll_reader_voiceprint(
     speaker: &Speaker,
     person: &PersonId,
     meeting: &MeetingId,
     speaker_namespace: &str,
-    naming: &CaptionNaming,
+    agreed_ranges: Vec<[f32; 2]>,
+    kind: VoiceprintKind,
     embeddings: &RangeEmbeddings,
 ) -> Option<Voiceprint> {
     if speaker.named_person() != Some(person) || speaker.rejected_person_ids.contains(person) {
         return None;
     }
-    let (ranges, vectors): (Vec<[f32; 2]>, Vec<&[f32]>) = agreed_clean_ranges(speaker, naming)
+    let (ranges, vectors): (Vec<[f32; 2]>, Vec<&[f32]>) = agreed_ranges
         .into_iter()
         .filter_map(|r| embeddings.get(&speaker.track, r).map(|v| (r, v)))
         .unzip();
@@ -394,13 +442,13 @@ pub fn caption_voiceprint(
             VoiceprintOrigin::Meeting { id: meeting },
             start,
             end,
-            VoiceprintKind::Captions,
+            kind,
         ),
         model: embeddings.model().to_owned(),
         dim: vector.len(),
         vector_b64: broscribe_core::schema::encode_vector(&vector),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Captions,
+            kind,
             meeting_id: Some(meeting.clone()),
             sha256: None,
             start,
@@ -417,20 +465,44 @@ pub fn caption_voiceprint(
     })
 }
 
-/// Promote caption samples for one person/model. `between` contains only
-/// other known people's vectors from the same model. Without explicit user
-/// confirmation, at least two distinct meetings must survive the relative
-/// hint-agreement gate; never promote merely because two spans agree.
-pub fn promote_captions(
+/// Enroll only an already accepted naming; weak forever until explicit
+/// confirmation or the core's second-meeting relative hint-agreement gate.
+/// `speaker_namespace` is the meeting's current one (`Meeting::speaker_namespace`).
+///
+/// The sample is the normalized mean of the `embeddings` of the speaker's
+/// [`agreed_clean_ranges`], and records exactly the ranges it averaged, so
+/// re-embedding those ranges reconstructs it. `None` when none of them has
+/// an embedding (too short to embed, or no audio was available).
+pub fn caption_voiceprint(
+    speaker: &Speaker,
+    person: &PersonId,
+    meeting: &MeetingId,
+    speaker_namespace: &str,
+    naming: &CaptionNaming,
+    embeddings: &RangeEmbeddings,
+) -> Option<Voiceprint> {
+    enroll_reader_voiceprint(
+        speaker,
+        person,
+        meeting,
+        speaker_namespace,
+        agreed_clean_ranges(speaker, naming),
+        VoiceprintKind::Captions,
+        embeddings,
+    )
+}
+
+pub(crate) fn promote_reader_voiceprints(
     prints: &mut [Voiceprint],
     model: &str,
+    kind: VoiceprintKind,
     between: &[Vec<f32>],
     user_confirmed: bool,
 ) -> broscribe_core::Result<usize> {
     let indices: Vec<_> = prints
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.model == model && p.source.kind == VoiceprintKind::Captions)
+        .filter(|(_, p)| p.model == model && p.source.kind == kind)
         .map(|(i, _)| i)
         .collect();
     let mut promote = indices.clone();
@@ -467,6 +539,25 @@ pub fn promote_captions(
         }
     }
     Ok(count)
+}
+
+/// Promote caption samples for one person/model. `between` contains only
+/// other known people's vectors from the same model. Without explicit user
+/// confirmation, at least two distinct meetings must survive the relative
+/// hint-agreement gate; never promote merely because two spans agree.
+pub fn promote_captions(
+    prints: &mut [Voiceprint],
+    model: &str,
+    between: &[Vec<f32>],
+    user_confirmed: bool,
+) -> broscribe_core::Result<usize> {
+    promote_reader_voiceprints(
+        prints,
+        model,
+        VoiceprintKind::Captions,
+        between,
+        user_confirmed,
+    )
 }
 
 #[cfg(test)]

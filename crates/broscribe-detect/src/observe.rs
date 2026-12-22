@@ -80,7 +80,7 @@ pub fn observe(
     let mut out: BTreeMap<String, Sighting> = BTreeMap::new();
     // Pids (and responsible pids) of each app's mic users, so windows with
     // no bundle id still count for that app.
-    let mut pids: BTreeMap<String, HashSet<u32>> = BTreeMap::new();
+    let mut pids: BTreeMap<&str, HashSet<u32>> = BTreeMap::new();
     for user in users {
         let Some(bundle) = rules.resolve_app_bundle(user) else {
             continue;
@@ -88,24 +88,26 @@ pub fn observe(
         let Some(rule) = rules.app_for_bundle(&bundle) else {
             continue;
         };
-        let s = out
-            .entry(rule.id.clone())
-            .or_insert_with(|| Sighting::absent(rule));
+        let s = if let Some(existing) = out.get_mut(rule.id.as_str()) {
+            existing
+        } else {
+            out.entry(rule.id.clone())
+                .or_insert_with(|| Sighting::absent(rule))
+        };
         s.mic_held = true;
         s.bundle_id.get_or_insert(bundle);
-        let set = pids.entry(rule.id.clone()).or_default();
+        let set = pids.entry(rule.id.as_str()).or_default();
         set.insert(user.pid);
         set.extend(user.responsible_pid);
     }
 
     // Per app: any window, any readable title, the first matching title.
-    let mut seen_title: HashSet<String> = HashSet::new();
-    let mut matched: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_title: HashSet<&str> = HashSet::new();
+    let mut matched: BTreeMap<&str, String> = BTreeMap::new();
     for window in windows {
-        let rule = window
-            .bundle_id
-            .as_deref()
-            .and_then(|b| rules.app_for_bundle(&rules.map_helper(b)))
+        let mapped_bundle = window.bundle_id.as_deref().map(|b| rules.map_helper_ref(b));
+        let rule = mapped_bundle
+            .and_then(|b| rules.app_for_bundle(b))
             .or_else(|| {
                 pids.iter()
                     .find(|(_, set)| set.contains(&window.pid))
@@ -114,17 +116,21 @@ pub fn observe(
         let Some(rule) = rule else {
             continue;
         };
-        let s = out
-            .entry(rule.id.clone())
-            .or_insert_with(|| Sighting::absent(rule));
+        let id = rule.id.as_str();
+        let s = if let Some(existing) = out.get_mut(id) {
+            existing
+        } else {
+            out.entry(rule.id.clone())
+                .or_insert_with(|| Sighting::absent(rule))
+        };
         s.has_windows = true;
         if s.bundle_id.is_none() {
-            s.bundle_id = window.bundle_id.as_deref().map(|b| rules.map_helper(b));
+            s.bundle_id = mapped_bundle.map(str::to_owned);
         }
         if let Some(title) = &window.title {
-            seen_title.insert(rule.id.clone());
-            if rule.needs_title() && !matched.contains_key(&rule.id) && rule.title_matches(title) {
-                matched.insert(rule.id.clone(), title.clone());
+            seen_title.insert(id);
+            if rule.needs_title() && !matched.contains_key(id) && rule.title_matches(title) {
+                matched.insert(id, title.clone());
             }
         }
     }
@@ -135,9 +141,9 @@ pub fn observe(
         };
         s.title = if !rule.needs_title() {
             TitleState::NotRequired
-        } else if let Some(title) = matched.remove(id) {
+        } else if let Some(title) = matched.remove(id.as_str()) {
             TitleState::Matched(title)
-        } else if seen_title.contains(id) {
+        } else if seen_title.contains(id.as_str()) {
             TitleState::NotMatched
         } else if s.has_windows || s.mic_held {
             TitleState::Unknown

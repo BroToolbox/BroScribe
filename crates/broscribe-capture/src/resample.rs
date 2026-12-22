@@ -15,11 +15,15 @@ pub struct Resampler {
     /// Input samples per output sample.
     step: f64,
     passthrough: bool,
+    /// Exact integer decimation factor (`>= 2`, e.g. 3 for 48 kHz -> 16 kHz):
+    /// every output falls on an integer input sample (`q == PHASES`), so `poly`
+    /// stores only a single 1D row of `taps` weights (~408 B vs ~105 KiB).
+    int_step: Option<u64>,
     /// Kernel half-width in input samples (`taps = 2 * half`).
     half: usize,
-    /// Polyphase kernel rows of length `2 * half`: row `q` (`0..=PHASES`)
-    /// holds the weights for fractional sample offset `1 - q / PHASES`, so
-    /// every output sample runs a contiguous multiply-accumulate over slices.
+    /// Polyphase kernel rows of length `2 * half`: for integer decimation, a
+    /// single row of length `taps` (for `q = PHASES`); otherwise `PHASES + 1`
+    /// rows where row `q` holds weights for fractional offset `1 - q / PHASES`.
     poly: Vec<f32>,
     buf: Vec<f32>,
     /// Index of the first live sample in `buf`.
@@ -33,12 +37,30 @@ pub struct Resampler {
     ended: bool,
 }
 
+#[inline]
+fn blackman_sinc_weight(t: f64, fc: f64, half_f: f64) -> f32 {
+    let x = fc * t;
+    let sinc = if x.abs() < 1e-12 {
+        1.0
+    } else {
+        (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+    };
+    let u = t / half_f;
+    let window = 0.42
+        + 0.5 * (std::f64::consts::PI * u).cos()
+        + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
+    (fc * sinc * window) as f32
+}
+
 impl Resampler {
     /// Converts from `in_rate` to `out_rate` (both in Hz, may be fractional
     /// for skew-corrected rates).
     pub fn new(in_rate: f64, out_rate: f64) -> Self {
         let step = in_rate / out_rate;
         let passthrough = (step - 1.0).abs() < 1e-12;
+        let rounded = step.round();
+        let int_step = (!passthrough && rounded >= 2.0 && (step - rounded).abs() < 1e-12)
+            .then_some(rounded as u64);
         // Cut-off as a fraction of the input Nyquist frequency.
         let fc = 0.95 * (1.0 / step).min(1.0);
         let half = if passthrough {
@@ -49,27 +71,37 @@ impl Resampler {
         let taps = 2 * half;
         let poly = if passthrough {
             Vec::new()
+        } else if int_step.is_some() {
+            // Exact integer step lands on `frac == 0` (`q == PHASES`) for every
+            // output sample: `idx = (k + 1) * PHASES`, `t = (k + 1) - half`.
+            let half_f = half as f64;
+            let mut row = vec![0.0f32; taps];
+            for (k, slot) in row.iter_mut().take(taps.saturating_sub(1)).enumerate() {
+                let t = (k + 1) as f64 - half_f;
+                *slot = blackman_sinc_weight(t, fc, half_f);
+            }
+            row
         } else {
             let max_idx = taps * PHASES;
+            let mid_idx = half * PHASES;
+            let half_f = half as f64;
+            let inv_phases = 1.0 / PHASES as f64;
+            // Even symmetry around `t = 0`: `w(max_idx - idx) == w(idx)` halves
+            // trigonometric evaluations during construction.
+            let mut half_weights = Vec::with_capacity(mid_idx + 1);
+            for idx in 0..=mid_idx {
+                let t = idx as f64 * inv_phases - half_f;
+                half_weights.push(blackman_sinc_weight(t, fc, half_f));
+            }
             let mut poly = vec![0.0f32; (PHASES + 1) * taps];
-            for k in 0..taps {
-                for q in 0..=PHASES {
+            for q in 0..=PHASES {
+                let row = &mut poly[q * taps..(q + 1) * taps];
+                for (k, slot) in row.iter_mut().enumerate() {
                     let idx = k * PHASES + q;
-                    if idx >= max_idx {
-                        continue;
+                    if idx < max_idx {
+                        let sym = idx.min(max_idx - idx);
+                        *slot = half_weights[sym];
                     }
-                    let t = idx as f64 / PHASES as f64 - half as f64;
-                    let x = fc * t;
-                    let sinc = if x.abs() < 1e-12 {
-                        1.0
-                    } else {
-                        (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
-                    };
-                    let u = t / half as f64;
-                    let window = 0.42
-                        + 0.5 * (std::f64::consts::PI * u).cos()
-                        + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
-                    poly[q * taps + k] = (fc * sinc * window) as f32;
                 }
             }
             poly
@@ -77,6 +109,7 @@ impl Resampler {
         Self {
             step,
             passthrough,
+            int_step,
             half,
             poly,
             buf: Vec::new(),
@@ -102,23 +135,26 @@ impl Resampler {
 
     /// Resamples `input` as one whole signal into `out` (replacing its
     /// contents), exactly as [`resample`] does: [`Self::output_len`] samples
-    /// anchored at the first input sample. Reuses this resampler's kernel and
-    /// buffers, so callers converting many blocks at one rate build it once.
+    /// anchored at the first input sample. Reuses this resampler's kernel
+    /// directly over `input` without copying into the streaming ring buffer.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.reset();
-        let len = self.output_len(input.len() as u64) as usize;
         out.clear();
-        out.resize(len, 0.0);
-        self.push(input);
-        self.finish();
-        let mut filled = 0;
-        while filled < len {
-            let n = self.pull(&mut out[filled..]);
-            if n == 0 {
-                break;
-            }
-            filled += n;
+        if self.passthrough {
+            out.extend_from_slice(input);
+            self.fed = input.len() as u64;
+            self.produced = input.len() as u64;
+            self.ended = true;
+            return;
         }
+        let len = self.output_len(input.len() as u64) as usize;
+        out.resize(len, 0.0);
+        self.fed = input.len() as u64;
+        self.ended = true;
+        let mut produced = 0u64;
+        let filled = self.pull_from_slice(input, 0, input.len() as i64, true, &mut produced, out);
+        self.produced = produced;
+        out.truncate(filled);
     }
 
     /// Output length for `input_frames` input samples.
@@ -136,30 +172,94 @@ impl Resampler {
         self.ended = true;
     }
 
-    /// Fills `out` with as many output samples as the input allows; returns
-    /// the count.
-    pub fn pull(&mut self, out: &mut [f32]) -> usize {
-        if self.passthrough {
-            let avail = self.buf.len() - self.head;
-            let n = out.len().min(avail);
-            out[..n].copy_from_slice(&self.buf[self.head..self.head + n]);
-            self.head += n;
-            self.buf_start += n as u64;
-            self.produced += n as u64;
-            self.compact();
-            return n;
-        }
+    /// Core polyphase pull operating directly on any borrowed input slice
+    /// representing `[buf_start .. buf_start + slice.len())`.
+    fn pull_from_slice(
+        &self,
+        slice: &[f32],
+        buf_start: i64,
+        fed: i64,
+        ended: bool,
+        produced: &mut u64,
+        out: &mut [f32],
+    ) -> usize {
         let half = self.half as i64;
         let taps = 2 * self.half;
-        let slice = &self.buf[self.head..];
-        let buf_start = self.buf_start as i64;
         let buf_end = buf_start + slice.len() as i64;
-        let fed = self.fed as i64;
+
+        if let Some(int_step) = self.int_step {
+            let weights = &self.poly;
+            #[inline(always)]
+            fn edge_dot(
+                slice: &[f32],
+                buf_start: i64,
+                buf_end: i64,
+                first: i64,
+                weights: &[f32],
+            ) -> f32 {
+                let taps = weights.len() as i64;
+                let lo = (buf_start - first).clamp(0, taps) as usize;
+                let hi = (buf_end - first).clamp(0, taps) as usize;
+                if lo < hi {
+                    let off = (first + lo as i64 - buf_start) as usize;
+                    dot(&slice[off..off + (hi - lo)], &weights[lo..hi])
+                } else {
+                    0.0
+                }
+            }
+            let mut n = 0;
+            let mut prod = *produced;
+            // Leading edge where `first < buf_start` (zero-padded left side).
+            while n < out.len() {
+                let base = (prod * int_step) as i64;
+                if !ended && base + half >= fed {
+                    *produced = prod;
+                    return n;
+                }
+                let first = base + 1 - half;
+                if first >= buf_start {
+                    break;
+                }
+                out[n] = edge_dot(slice, buf_start, buf_end, first, weights);
+                n += 1;
+                prod += 1;
+            }
+            // Branchless interior: full `taps` window fits inside `slice`.
+            let max_interior_base = if ended {
+                buf_end - half - 1
+            } else {
+                (buf_end - half - 1).min(fed - half - 1)
+            };
+            while n < out.len() {
+                let base = (prod * int_step) as i64;
+                if base > max_interior_base {
+                    break;
+                }
+                let off = (base + 1 - half - buf_start) as usize;
+                out[n] = dot(&slice[off..off + taps], weights);
+                n += 1;
+                prod += 1;
+            }
+            // Trailing edge (only reached when `ended` or window hits `buf_end`).
+            while n < out.len() {
+                let base = (prod * int_step) as i64;
+                if !ended && base + half >= fed {
+                    break;
+                }
+                out[n] = edge_dot(slice, buf_start, buf_end, base + 1 - half, weights);
+                n += 1;
+                prod += 1;
+            }
+            *produced = prod;
+            return n;
+        }
+
         let mut n = 0;
+        let mut prod = *produced;
         while n < out.len() {
-            let p = self.produced as f64 * self.step;
+            let p = prod as f64 * self.step;
             let base = p.floor() as i64;
-            if !self.ended && base + half >= fed {
+            if !ended && base + half >= fed {
                 break;
             }
             let frac = p - base as f64;
@@ -193,10 +293,41 @@ impl Resampler {
             };
             out[n] = acc;
             n += 1;
-            self.produced += 1;
+            prod += 1;
         }
+        *produced = prod;
+        n
+    }
+
+    /// Fills `out` with as many output samples as the input allows; returns
+    /// the count.
+    pub fn pull(&mut self, out: &mut [f32]) -> usize {
+        if self.passthrough {
+            let avail = self.buf.len() - self.head;
+            let n = out.len().min(avail);
+            out[..n].copy_from_slice(&self.buf[self.head..self.head + n]);
+            self.head += n;
+            self.buf_start += n as u64;
+            self.produced += n as u64;
+            self.compact();
+            return n;
+        }
+        let buf_start = self.buf_start as i64;
+        let mut produced = self.produced;
+        let n = self.pull_from_slice(
+            &self.buf[self.head..],
+            buf_start,
+            self.fed as i64,
+            self.ended,
+            &mut produced,
+            out,
+        );
+        self.produced = produced;
         // Forget input no future output can reach.
-        let keep_from = (self.produced as f64 * self.step).floor() as i64 - half;
+        let keep_from = match self.int_step {
+            Some(int_step) => (self.produced * int_step) as i64 - self.half as i64,
+            None => (self.produced as f64 * self.step).floor() as i64 - self.half as i64,
+        };
         if keep_from > buf_start {
             let drop = ((keep_from - buf_start) as usize).min(self.buf.len() - self.head);
             self.head += drop;
@@ -224,22 +355,44 @@ impl Resampler {
 
 #[inline]
 fn dot(samples: &[f32], weights: &[f32]) -> f32 {
-    let mut acc = 0.0f32;
-    for (&s, &w) in samples.iter().zip(weights) {
-        acc += s * w;
+    let n = samples.len().min(weights.len());
+    let (s_chunks, s_rem) = samples[..n].as_chunks::<8>();
+    let (w_chunks, w_rem) = weights[..n].as_chunks::<8>();
+    let mut acc = [0.0f32; 8];
+    for (sc, wc) in s_chunks.iter().zip(w_chunks) {
+        for lane in 0..8 {
+            acc[lane] += sc[lane] * wc[lane];
+        }
     }
-    acc
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (&s, &w) in s_rem.iter().zip(w_rem) {
+        sum += s * w;
+    }
+    sum
 }
 
 #[inline]
 fn dot_lerp(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
-    let mut a0 = 0.0f32;
-    let mut a1 = 0.0f32;
-    for ((&s, &c0), &c1) in samples.iter().zip(w0).zip(w1) {
-        a0 += s * c0;
-        a1 += s * c1;
+    let n = samples.len().min(w0.len()).min(w1.len());
+    let (s_chunks, s_rem) = samples[..n].as_chunks::<8>();
+    let (c0_chunks, c0_rem) = w0[..n].as_chunks::<8>();
+    let (c1_chunks, c1_rem) = w1[..n].as_chunks::<8>();
+    let mut a0 = [0.0f32; 8];
+    let mut a1 = [0.0f32; 8];
+    for ((sc, c0), c1) in s_chunks.iter().zip(c0_chunks).zip(c1_chunks) {
+        for lane in 0..8 {
+            let s = sc[lane];
+            a0[lane] += s * c0[lane];
+            a1[lane] += s * c1[lane];
+        }
     }
-    a0 * (1.0 - f) + a1 * f
+    let mut s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
+    let mut s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+    for ((&s, &c0), &c1) in s_rem.iter().zip(c0_rem).zip(c1_rem) {
+        s0 += s * c0;
+        s1 += s * c1;
+    }
+    s0 * (1.0 - f) + s1 * f
 }
 
 /// Resamples a whole buffer. Converting many blocks at one rate, keep a
@@ -248,6 +401,235 @@ pub fn resample(input: &[f32], in_rate: f64, out_rate: f64) -> Vec<f32> {
     let mut out = Vec::new();
     Resampler::new(in_rate, out_rate).process(input, &mut out);
     out
+}
+
+/// Rate every speech model runs at (16 kHz mono).
+pub const TARGET_RATE: u32 = 16_000;
+
+/// Upper bound on input sample rates accepted by [`Resample16k`] so a malformed
+/// media header cannot force a multi-gigabyte polyphase table.
+const MAX_RESAMPLE_RATE: u32 = 768_000;
+
+/// Cap on upfront `reserve_hint` pre-allocation (2 hours @ 16 kHz ≈ 440 MiB)
+/// so a malformed duration header cannot trigger an OOM before decode starts,
+/// while still avoiding Vec doubling on normal long meetings.
+const MAX_RESERVE_16K_SAMPLES: usize = 2 * 3600 * TARGET_RATE as usize;
+
+/// Streams decoded or captured mono audio through [`Resampler`] to 16 kHz
+/// (pass-through when already 16 kHz). Shared by media decoding and live
+/// dictation capture.
+pub struct Resample16k {
+    rate: Option<u32>,
+    resampler: Option<Resampler>,
+    scratch: Vec<f32>,
+    /// Source-rate samples received in the current rate segment.
+    received: u64,
+    /// Duration of prior segments before a mid-stream sample-rate change.
+    prior_emitted_s: f64,
+    /// `self.out.len()` at the start of the current rate segment.
+    segment_out_base: usize,
+    max_out_samples: Option<usize>,
+    out: Vec<f32>,
+}
+
+impl Default for Resample16k {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Resample16k {
+    pub fn new() -> Self {
+        Self {
+            rate: None,
+            resampler: None,
+            scratch: Vec::new(),
+            received: 0,
+            prior_emitted_s: 0.0,
+            segment_out_base: 0,
+            max_out_samples: None,
+            out: Vec::new(),
+        }
+    }
+
+    /// Caps emitted 16 kHz output to at most `max` samples; samples beyond the
+    /// cap are discarded without growing the buffer or running further
+    /// resampling work.
+    pub fn set_max_out_samples(&mut self, max: usize) {
+        self.max_out_samples = Some(max);
+        if self.out.len() > max {
+            self.out.truncate(max);
+        }
+    }
+
+    /// Currently available 16 kHz mono samples.
+    pub fn output(&self) -> &[f32] {
+        &self.out
+    }
+
+    /// Takes the accumulated 16 kHz mono buffer without copying.
+    pub fn take_samples(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// Restores a previously taken sample buffer (for deferred retry paths).
+    pub fn set_samples(&mut self, samples: Vec<f32>) {
+        self.out = samples;
+    }
+
+    /// Duration of source-rate audio received so far.
+    pub fn emitted_s(&self) -> Option<f64> {
+        let rate = self.rate.filter(|r| *r > 0)?;
+        Some(self.prior_emitted_s + self.received as f64 / f64::from(rate))
+    }
+
+    fn drain_resampler(&mut self) {
+        let Some(resampler) = self.resampler.as_mut() else {
+            return;
+        };
+        if self.scratch.is_empty() {
+            self.scratch.resize(4096, 0.0);
+        }
+        let mut hit_cap = false;
+        loop {
+            let n = resampler.pull(&mut self.scratch);
+            if n == 0 {
+                break;
+            }
+            if let Some(max) = self.max_out_samples {
+                let room = max.saturating_sub(self.out.len());
+                if room == 0 {
+                    hit_cap = true;
+                    break;
+                }
+                self.out.extend_from_slice(&self.scratch[..n.min(room)]);
+                if self.out.len() >= max {
+                    hit_cap = true;
+                    break;
+                }
+            } else {
+                self.out.extend_from_slice(&self.scratch[..n]);
+            }
+        }
+        if hit_cap {
+            self.resampler = None;
+            self.scratch = Vec::new();
+        }
+    }
+
+    /// Flushes the resampler's remaining filter tail into the output buffer
+    /// (idempotent; safe to call once after capture ends).
+    pub fn flush(&mut self) {
+        if let Some(mut resampler) = self.resampler.take() {
+            resampler.finish();
+            let mut target = self
+                .segment_out_base
+                .saturating_add(resampler.output_len(self.received) as usize);
+            if let Some(max) = self.max_out_samples {
+                target = target.min(max);
+            }
+            if self.out.len() < target {
+                let mut filled = self.out.len();
+                self.out.resize(target, 0.0);
+                while filled < target {
+                    let n = resampler.pull(&mut self.out[filled..target]);
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                self.out.truncate(filled);
+            }
+        }
+    }
+
+    /// Flushes the resampler's tail up to the exact converted output length and
+    /// trims unused Vec growth capacity immediately.
+    pub fn finish(mut self) -> Vec<f32> {
+        self.flush();
+        self.out.shrink_to_fit();
+        self.out
+    }
+}
+
+impl broscribe_platform::PcmSink for Resample16k {
+    fn format(&mut self, sample_rate: u32) -> broscribe_core::Result<()> {
+        if sample_rate == 0 || sample_rate > MAX_RESAMPLE_RATE {
+            return Err(broscribe_core::Error::Decode(format!(
+                "decoder reported an unsupported sample rate of {sample_rate} Hz"
+            )));
+        }
+        if self.rate == Some(sample_rate) {
+            return Ok(());
+        }
+        if let Some(prev_rate) = self.rate.filter(|r| *r > 0) {
+            self.flush();
+            self.prior_emitted_s += self.received as f64 / f64::from(prev_rate);
+            self.received = 0;
+            self.segment_out_base = self.out.len();
+        }
+        self.rate = Some(sample_rate);
+        self.resampler = if sample_rate == TARGET_RATE {
+            None
+        } else {
+            Some(Resampler::new(
+                f64::from(sample_rate),
+                f64::from(TARGET_RATE),
+            ))
+        };
+        Ok(())
+    }
+
+    fn reserve_hint(&mut self, frames: usize) {
+        let Some(rate) = self.rate.filter(|r| *r > 0) else {
+            return;
+        };
+        let base = (frames as u128)
+            .saturating_mul(u128::from(TARGET_RATE))
+            .div_ceil(u128::from(rate));
+        if base == 0 {
+            return;
+        }
+        // Add 2% slack (at least 0.5 s) so container headers that slightly
+        // under-report decoded length never trigger a late 2× Vec doubling
+        // right before `finish()`.
+        let slack = (base / 50).max(u128::from(TARGET_RATE / 2));
+        let target = base
+            .saturating_add(slack)
+            .min(MAX_RESERVE_16K_SAMPLES as u128) as usize;
+        let target = self.max_out_samples.map_or(target, |max| target.min(max));
+        let additional = target.saturating_sub(self.out.len());
+        if additional > 0 {
+            let _ = self.out.try_reserve_exact(additional);
+        }
+    }
+
+    fn samples(&mut self, mono: &[f32]) -> broscribe_core::Result<()> {
+        if self.rate.is_none() {
+            return Err(broscribe_core::Error::Internal(
+                "samples before format".into(),
+            ));
+        }
+        if let Some(max) = self.max_out_samples
+            && self.out.len() >= max
+        {
+            return Ok(());
+        }
+        if let Some(resampler) = self.resampler.as_mut() {
+            self.received += mono.len() as u64;
+            resampler.push(mono);
+            self.drain_resampler();
+        } else if let Some(max) = self.max_out_samples {
+            let room = max.saturating_sub(self.out.len());
+            let take = mono.len().min(room);
+            self.received += take as u64;
+            self.out.extend_from_slice(&mono[..take]);
+        } else {
+            self.received += mono.len() as u64;
+            self.out.extend_from_slice(mono);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -436,5 +818,67 @@ mod tests {
             streamed.extend_from_slice(&scratch[..n]);
         }
         assert_eq!(streamed, one_shot);
+    }
+
+    #[test]
+    fn reserve_hint_slack_absorbs_slightly_underreported_decode_without_realloc() {
+        use broscribe_platform::PcmSink as _;
+
+        let mut sink = Resample16k::new();
+        sink.format(48_000).unwrap();
+        // Hint 30 seconds at 48 kHz (base = 480_000 @ 16 kHz, 2% slack = 9_600 > 8_000 floor),
+        // then feed 30.6 seconds (+2% under-report).
+        sink.reserve_hint(48_000 * 30);
+        let ptr_after_hint = sink.out.as_ptr();
+        let cap_after_hint = sink.out.capacity();
+        assert!(cap_after_hint >= 16_000 * 30 + 9_600);
+        let chunk = vec![0.1f32; 4_800];
+        for _ in 0..306 {
+            sink.samples(&chunk).unwrap();
+        }
+        sink.flush();
+        assert_eq!(sink.out.len(), 489_600);
+        assert_eq!(
+            sink.out.as_ptr(),
+            ptr_after_hint,
+            "2% slack should avoid late Vec reallocation"
+        );
+        assert_eq!(sink.out.capacity(), cap_after_hint);
+    }
+
+    #[test]
+    fn process_is_zero_copy_and_integer_step_table_is_compact() {
+        let mut r = Resampler::new(48_000.0, 16_000.0);
+        assert_eq!(r.int_step, Some(3));
+        assert_eq!(r.poly.len(), 2 * r.half);
+        let input = sine(48_000.0, 440.0, 48_000);
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        assert_eq!(r.buf.capacity(), 0, "process must not allocate ring buffer");
+        let want = direct_reference(&input, 48_000.0, 16_000.0);
+        assert_eq!(out.len(), want.len());
+        let max_diff = out
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "max_diff={max_diff}");
+    }
+
+    #[test]
+    fn resample16k_handles_midstream_rate_change_without_dropping_tail() {
+        use broscribe_platform::PcmSink as _;
+
+        let mut sink = Resample16k::new();
+        sink.format(48_000).unwrap();
+        sink.samples(&sine(48_000.0, 440.0, 48_000)).unwrap();
+        // Repeated same-rate call is a no-op; switching to 32 kHz flushes first.
+        sink.format(48_000).unwrap();
+        sink.format(32_000).unwrap();
+        sink.samples(&sine(32_000.0, 440.0, 32_000)).unwrap();
+        let emitted = sink.emitted_s().unwrap();
+        assert!((emitted - 2.0).abs() < 1e-6, "emitted_s={emitted}");
+        let out = sink.finish();
+        assert_eq!(out.len(), 32_000);
     }
 }

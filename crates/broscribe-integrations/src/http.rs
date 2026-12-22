@@ -1,7 +1,7 @@
 //! Blocking HTTP over `ureq`. Errors name the failure kind only: ureq
 //! messages can carry URLs, and bodies of token requests carry secrets.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::{IntegrationError, Result};
@@ -32,12 +32,21 @@ impl Reply {
     }
 }
 
+struct LazyTrust {
+    store: Arc<dyn broscribe_platform::TrustStore>,
+    agent: OnceLock<Option<ureq::Agent>>,
+}
+
 #[derive(Clone)]
 enum Transport {
     /// Lazily initializes `DEFAULT_AGENT` on first use so `.with_trust_store()`
     /// never constructs an unused WebPKI agent.
     Default,
     Custom(ureq::Agent),
+    /// Defers `TrustStore::tls_trust()` until the first remote HTTP request so
+    /// startup, local calendars, status reads, and plain sign-out never pay
+    /// for OS root-certificate loading. Still fails closed on first use.
+    LazyTrust(Arc<LazyTrust>),
     Unavailable,
 }
 
@@ -61,9 +70,7 @@ impl Http {
         }
     }
 
-    /// Use the platform-selected strategy, or an exact injected root snapshot.
-    /// An unreadable or empty strategy leaves the transport unavailable.
-    pub fn from_trust_store(store: &dyn broscribe_platform::TrustStore) -> Self {
+    fn resolve_trust_store(store: &dyn broscribe_platform::TrustStore) -> Option<ureq::Agent> {
         match store.tls_trust() {
             Ok(policy) if policy.root_count() != 0 => {
                 let roots = match policy {
@@ -78,23 +85,45 @@ impl Http {
                         )
                     }
                 };
-                Self::with_tls(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+                Some(Self::build_agent(
+                    ureq::tls::TlsConfig::builder().root_certs(roots).build(),
+                ))
             }
             Ok(_) => {
                 tracing::warn!("system trust store has no roots; provider connections are off");
-                Self {
-                    transport: Transport::Unavailable,
-                }
+                None
             }
             Err(error) => {
                 tracing::warn!(
                     code = error.code(),
                     "system trust store unreadable; provider connections are off"
                 );
-                Self {
-                    transport: Transport::Unavailable,
-                }
+                None
             }
+        }
+    }
+
+    /// Use the platform-selected strategy, or an exact injected root snapshot.
+    /// An unreadable or empty strategy leaves the transport unavailable.
+    pub fn from_trust_store(store: &dyn broscribe_platform::TrustStore) -> Self {
+        match Self::resolve_trust_store(store) {
+            Some(agent) => Self {
+                transport: Transport::Custom(agent),
+            },
+            None => Self {
+                transport: Transport::Unavailable,
+            },
+        }
+    }
+
+    /// Lazily resolves a shared [`TrustStore`] on first remote HTTP call.
+    /// Fails closed with `trust_store_unavailable` if unreadable or empty.
+    pub fn from_shared_trust_store(store: Arc<dyn broscribe_platform::TrustStore>) -> Self {
+        Self {
+            transport: Transport::LazyTrust(Arc::new(LazyTrust {
+                store,
+                agent: OnceLock::new(),
+            })),
         }
     }
 
@@ -109,10 +138,11 @@ impl Http {
             .into()
     }
 
-    fn with_tls(tls: ureq::tls::TlsConfig) -> Self {
-        Self {
-            transport: Transport::Custom(Self::build_agent(tls)),
-        }
+    fn unavailable_error() -> IntegrationError {
+        crate::service::service_error(
+            "trust_store_unavailable",
+            "the system trust store could not be read, so provider connections are off; local calendars and sign-out still work",
+        )
     }
 
     /// The transport, or `trust_store_unavailable` when no trust anchors could be read.
@@ -123,10 +153,12 @@ impl Http {
                 DEFAULT_AGENT.get_or_init(|| Self::build_agent(ureq::tls::TlsConfig::default()))
             ),
             Transport::Custom(agent) => Ok(agent),
-            Transport::Unavailable => Err(crate::service::service_error(
-                "trust_store_unavailable",
-                "the system trust store could not be read, so provider connections are off; local calendars and sign-out still work",
-            )),
+            Transport::LazyTrust(lazy) => lazy
+                .agent
+                .get_or_init(|| Self::resolve_trust_store(lazy.store.as_ref()))
+                .as_ref()
+                .ok_or_else(Self::unavailable_error),
+            Transport::Unavailable => Err(Self::unavailable_error()),
         }
     }
 
