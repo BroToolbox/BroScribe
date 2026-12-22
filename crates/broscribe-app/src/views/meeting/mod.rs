@@ -4035,6 +4035,12 @@ impl MeetingView {
         }
         self.ensure_slider(data.meeting.duration_s, window, cx);
         self.playback.current_line = line_at(&data.lines, self.playback.position_s);
+        if self.transcript_invalidated && self.playback_away_row.is_some() {
+            self.playback_away_row = self
+                .playback
+                .current_line
+                .and_then(|ix| self.transcript_row(ix));
+        }
         let effective_tags = data.meeting.effective_tags();
         self.tag_focus.retain(|tag, _| effective_tags.contains(tag));
         for tag in effective_tags {
@@ -7101,6 +7107,13 @@ impl MeetingView {
             self.transcript_list.splice_focusable(0..count, handles);
             self.hint_transcript_row_heights();
             self.place_transcript().scroll_to(scroll);
+            if scroll.offset_in_item > gpui::Pixels::ZERO && scroll.item_ix < count {
+                // Re-arm GPUI's `PendingScroll::Absolute` clamp so reducing
+                // text size (collapsing wrapped lines) never overshoots the
+                // row's new measured height.
+                self.transcript_list
+                    .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
+            }
             self.transcript_hinted_width = None;
         } else {
             // GPUI clears `size_hint` on first layout and width changes; re-seed
@@ -13025,7 +13038,8 @@ mod tests {
                         .bounds_for_item(view.transcript_item(step))
                         .unwrap_or_else(|| panic!("row {step} not rendered after ArrowDown"));
                     assert!(
-                        bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                        bounds.top() >= viewport.top()
+                            && bounds.bottom() + kit::RING_OUTSET * 2. <= viewport.bottom(),
                         "ArrowDown step {step} left row partly clipped: {bounds:?} vs {viewport:?}"
                     );
                 })
@@ -13064,7 +13078,8 @@ mod tests {
                         .bounds_for_item(view.transcript_item(line))
                         .unwrap_or_else(|| panic!("followed line {line} not rendered"));
                     assert!(
-                        bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                        bounds.top() >= viewport.top()
+                            && bounds.bottom() + kit::RING_OUTSET * 2. <= viewport.bottom(),
                         "followed line {line} partly clipped: {bounds:?} vs {viewport:?}"
                     );
                 })
@@ -13103,6 +13118,145 @@ mod tests {
                     view.transcript_list.logical_scroll_top().item_ix,
                     before_edit_top,
                     "opening text edit on an already-visible row must not jump it to the viewport top"
+                );
+            })
+            .unwrap();
+
+        // 4) Opening Text Edit or Split Edit on a row clipped at the bottom of
+        // the viewport must top-anchor and bring the full expanded editor inside
+        // the viewport (rather than leaving Save/Cancel off-screen).
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_text_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let clipped_row = handle
+            .update(&mut visual, |view, _, _| {
+                let viewport = view.transcript_list.viewport_bounds();
+                (0..30usize)
+                    .find(|&row| {
+                        view.transcript_list
+                            .bounds_for_item(view.transcript_item(row))
+                            .is_some_and(|b| {
+                                b.top() < viewport.bottom()
+                                    && b.bottom() + kit::RING_OUTSET * 2. > viewport.bottom()
+                            })
+                    })
+                    .expect("a row clipped at the bottom edge of the viewport")
+            })
+            .unwrap();
+        let painted_bounds = |visual: &mut gpui::VisualTestContext, needle: &str| {
+            visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string().contains(needle))
+                    })
+                    .unwrap_or_else(|| panic!("missing painted bounds containing {needle}"))
+                    .bounds()
+            })
+        };
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_text_edit(clipped_row, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let text_save_bounds = painted_bounds(&mut visual, "line-text-save");
+        let viewport = handle
+            .update(&mut visual, |view, _, _| {
+                view.transcript_list.viewport_bounds()
+            })
+            .unwrap();
+        assert!(
+            text_save_bounds.top() >= viewport.top()
+                && text_save_bounds.bottom() <= viewport.bottom(),
+            "text editor Save button on bottom-clipped row {clipped_row} overflowed viewport: {text_save_bounds:?} vs {viewport:?}"
+        );
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.cancel_transcript_text_edit(window, cx);
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_transcript_split_edit(clipped_row, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let split_confirm_bounds = painted_bounds(&mut visual, "split-confirm");
+        assert!(
+            split_confirm_bounds.top() >= viewport.top()
+                && split_confirm_bounds.bottom() <= viewport.bottom(),
+            "split editor Split button on bottom-clipped row {clipped_row} overflowed viewport: {split_confirm_bounds:?} vs {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn saved_transcript_rem_shrink_clamps_offset_inside_tall_row(cx: &mut TestAppContext) {
+        let tall = "A wrapped paragraph long enough to span multiple lines at large text size \
+            and collapse to fewer lines when the user decreases reading size. "
+            .repeat(4);
+        let (handle, _, _, _, _dir) = open_edited(cx, move |m, _| {
+            m.duration_s = 600.;
+            m.segments = (0..40)
+                .map(|ix| seg(ix, ix % 2 + 1, f64::from(ix) * 10.0, &tall))
+                .collect();
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(820.), px(640.)));
+        visual.update(|window, _| window.set_rem_size(px(24.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // Scroll deep into row 0 near its bottom at rem = 24 px, then shrink
+        // reading text size to 12 px so wrapped lines collapse.
+        let large_height = handle
+            .update(&mut visual, |view, _, cx| {
+                let h = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(0))
+                    .expect("row 0 measured at 24px rem")
+                    .size
+                    .height;
+                view.place_transcript().scroll_to(gpui::ListOffset {
+                    item_ix: view.transcript_item(0),
+                    offset_in_item: h * 0.9,
+                });
+                cx.notify();
+                h
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        visual.update(|window, _| window.set_rem_size(px(12.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        handle
+            .update(&mut visual, |view, _, _| {
+                let top = view.transcript_list.logical_scroll_top();
+                let new_height = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(0))
+                    .expect("row 0 measured at 12px rem")
+                    .size
+                    .height;
+                assert!(
+                    new_height < large_height * 0.75,
+                    "expected wrapped lines to collapse: {new_height:?} vs {large_height:?}"
+                );
+                assert!(
+                    top.offset_in_item <= new_height,
+                    "rem shrink left scroll offset {:?} past collapsed row height {:?}",
+                    top.offset_in_item,
+                    new_height
                 );
             })
             .unwrap();

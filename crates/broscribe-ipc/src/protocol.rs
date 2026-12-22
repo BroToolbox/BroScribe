@@ -810,6 +810,59 @@ pub struct ParseError {
     pub error: IpcError,
 }
 
+/// Returns `true` when `trimmed` is a JSON object free of constructs where
+/// `serde_json::de::IgnoredAny` diverges from canonical `serde_json::Value`
+/// parsing: `\u` escapes (potential unpaired UTF-16 surrogates in ignored
+/// fields), unquoted scientific exponents (e.g. `1e999`), or unquoted numbers
+/// exceeding 300 digits. Lines containing any of those fall back cleanly to
+/// `serde_json::from_str::<Value>`.
+fn fast_path_safe(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let Some(first) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    if bytes[first] != b'{' {
+        return false;
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut digits = 0usize;
+    let mut prev_digit = false;
+    for &b in &bytes[first..] {
+        if in_string {
+            if escaped {
+                if b == b'u' {
+                    return false;
+                }
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            digits = 0;
+            prev_digit = false;
+        } else if b.is_ascii_digit() {
+            digits += 1;
+            if digits > 300 {
+                return false;
+            }
+            prev_digit = true;
+        } else {
+            if (b == b'e' || b == b'E') && prev_digit {
+                return false;
+            }
+            digits = 0;
+            prev_digit = false;
+        }
+    }
+    true
+}
+
 impl Request {
     /// A fresh ID, or the explicit reconciliation ID of the call
     /// ([`Call::reconciliation_id`]).
@@ -851,11 +904,10 @@ impl Request {
             v: u64,
             id: String,
         }
-        // Skip the streaming fast path if the line contains `\u` escapes so
-        // ignored unknown fields with unpaired UTF-16 surrogates (e.g. `\uD800`)
-        // go through canonical `Value` decoding rather than `IgnoredAny`.
-        if trimmed.trim_start().starts_with('{')
-            && !trimmed.contains("\\u")
+        // Skip the streaming fast path on constructs where `IgnoredAny` can
+        // diverge from canonical `Value` validation (unpaired `\u` surrogates
+        // or out-of-range numbers like `1e999` in ignored unknown fields).
+        if fast_path_safe(trimmed)
             && let Ok(header) = serde_json::from_str::<RequestHeader>(trimmed)
             && header.v == u64::from(PROTOCOL_VERSION)
             && let Ok(id) = RequestId::parse(&header.id)
@@ -1836,8 +1888,7 @@ impl ServerMessage {
         struct WireDictation {
             dictation_event: crate::dictation::DictationEvent,
         }
-        if trimmed.trim_start().starts_with('{')
-            && !trimmed.contains("\\u")
+        if fast_path_safe(trimmed)
             && let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed)
         {
             if header.dictation_event {
@@ -3014,6 +3065,30 @@ mod extension_tests {
         );
         assert_eq!(
             ServerMessage::parse(&bad_surrogate_ev).unwrap_err().code,
+            IpcError::PROTOCOL
+        );
+
+        // Out-of-range numeric literals in ignored unknown fields must also be
+        // rejected identically to canonical `serde_json::Value` parsing.
+        let bad_num_req = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","extra":1e999}}"#
+        );
+        assert_eq!(
+            Request::parse(&bad_num_req).unwrap_err().error.code,
+            IpcError::PROTOCOL
+        );
+        let bad_num_ev = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"extra":1e999}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&bad_num_ev).unwrap_err().code,
+            IpcError::PROTOCOL
+        );
+        let bad_num_resp = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","ok":true,"result":{{}},"extra":1e999}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&bad_num_resp).unwrap_err().code,
             IpcError::PROTOCOL
         );
     }

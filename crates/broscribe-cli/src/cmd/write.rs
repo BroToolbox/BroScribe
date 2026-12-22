@@ -2199,14 +2199,17 @@ fn merge_auto(
                         }
                         outcomes.push(to_value(&outcome)?);
                     }
-                    ops::AutoGroupBatchItem::SkippedError {
-                        meeting_id,
+                    ops::AutoGroupBatchItem::CommittedWithError {
+                        outcome,
+                        revision,
                         error,
-                        committed,
                     } => {
-                        if let Some(publication) = committed {
-                            publications.push(publication);
-                        }
+                        publications.push(revision);
+                        let mut entry = to_value(&outcome)?;
+                        entry["follow_up_error"] = json!(error.to_string());
+                        outcomes.push(entry);
+                    }
+                    ops::AutoGroupBatchItem::SkippedError { meeting_id, error } => {
                         outcomes.push(
                             json!({ "meeting_id": meeting_id, "skipped": error.to_string() }),
                         );
@@ -2277,6 +2280,15 @@ fn merge_auto(
                         out,
                         "{}  skipped: {why}",
                         o["meeting_id"].as_str().unwrap_or("?")
+                    )?;
+                } else if let Some(why) = o["follow_up_error"].as_str() {
+                    writeln!(
+                        out,
+                        "{}  {} group(s) added; speakers {} -> {} (follow-up error: {why})",
+                        o["meeting_id"].as_str().unwrap_or("?"),
+                        o["groups_added"],
+                        o["speakers_before"],
+                        o["speakers_after"]
                     )?;
                 } else {
                     writeln!(
@@ -2660,6 +2672,106 @@ mod tests {
         assert!(
             !partial_audio.exists(),
             "committed meeting before targeted fatal error must still receive after_identity follow-up"
+        );
+
+        // 3) Under `--all`, a post-save follow-up failure (e.g. voiceprints
+        // dir sync error) must report the committed outcome with
+        // `follow_up_error` (never `skipped`) and still trigger `after_identity`.
+        let late_id = MeetingId::parse("m-00a103").unwrap();
+        let mut m_late = Meeting::new(
+            late_id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m_late.processing.status = ProcessingStatus::Done;
+        let mut ls1 = Speaker::new(s1, "t0");
+        ls1.talk_s = 10.0;
+        ls1.person_id = Some(ana.id.clone());
+        ls1.assignment = Assignment::Auto;
+        ls1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        let mut ls2 = Speaker::new(s2, "t0");
+        ls2.talk_s = 10.0;
+        ls2.rejected_person_ids.push(ana.id.clone());
+        ls2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        m_late.speakers = vec![ls1, ls2];
+        m_late.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: s1,
+            members: vec![s2],
+            origin: GroupOrigin::Auto { score: 0.95 },
+            at: m_late.created_at,
+        });
+        m_late.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 2.0,
+            text: "late".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        let late_dir = lib
+            .write(|tx| {
+                let d = tx.create_meeting_dir(&m_late)?;
+                let weak = broscribe_core::schema::Voiceprint {
+                    id: "vp-weak-late".into(),
+                    model: model.clone(),
+                    dim: 4,
+                    vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+                    source: broscribe_core::schema::VoiceprintSource {
+                        kind: broscribe_core::schema::VoiceprintKind::Auto,
+                        meeting_id: Some(late_id.clone()),
+                        sha256: None,
+                        start: 0.0,
+                        end: 2.0,
+                        ranges: Vec::new(),
+                        speaker_id: Some(s1),
+                        speaker_track: Some("t0".into()),
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: broscribe_core::schema::Strength::Weak,
+                    created_at: broscribe_core::schema::now(),
+                };
+                tx.upsert_voiceprints(&ana.id, vec![weak])?;
+                Ok(d)
+            })
+            .unwrap();
+        attach_recording(&late_dir, &mut m_late);
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            tx.save_meeting(&m_late)?;
+            index.upsert_meeting(tx, &m_late)
+        })
+        .unwrap();
+        let late_audio = late_dir.join("audio.wav");
+        assert!(late_audio.exists());
+
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(
+            broscribe_core::paths::VOICEPRINTS_JSON,
+        ));
+        let (code, value) = run(tmp.path(), &["speakers", "merge", "--auto", "--all"]);
+        assert_eq!(code, 0, "{value}");
+        let late_row = value["meetings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["meeting_id"] == late_id.as_str())
+            .expect("late meeting row");
+        assert!(
+            late_row["follow_up_error"].is_string(),
+            "committed late failure must report follow_up_error: {late_row}"
+        );
+        assert!(
+            late_row.get("skipped").is_none() || late_row["skipped"].is_null(),
+            "committed meeting must not be reported as skipped: {late_row}"
+        );
+        assert!(
+            !late_audio.exists(),
+            "committed late failure under --all must still receive after_identity retention"
         );
     }
 }

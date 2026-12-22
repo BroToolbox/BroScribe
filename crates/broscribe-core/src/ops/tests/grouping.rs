@@ -1287,7 +1287,10 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
             assert!(outcome.skipped.is_none());
             assert!(revision.is_some());
         }
-        AutoGroupBatchItem::SkippedError { error, .. } => panic!("MA should group: {error}"),
+        AutoGroupBatchItem::SkippedError { error, .. }
+        | AutoGroupBatchItem::CommittedWithError { error, .. } => {
+            panic!("MA should group: {error}")
+        }
     }
     match &items[1] {
         AutoGroupBatchItem::Ok(outcome, revision) => {
@@ -1295,19 +1298,18 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
             assert!(outcome.skipped.is_some(), "busy MB must be skipped");
             assert!(revision.is_none());
         }
-        AutoGroupBatchItem::SkippedError { error, .. } => panic!("MB should skip cleanly: {error}"),
+        AutoGroupBatchItem::SkippedError { error, .. }
+        | AutoGroupBatchItem::CommittedWithError { error, .. } => {
+            panic!("MB should skip cleanly: {error}")
+        }
     }
     match &items[2] {
-        AutoGroupBatchItem::SkippedError {
-            meeting_id,
-            error,
-            committed,
-        } => {
+        AutoGroupBatchItem::SkippedError { meeting_id, error } => {
             assert_eq!(*meeting_id, mid(MA));
             assert_eq!(error.code(), "invalid_input");
-            assert!(committed.is_none());
         }
-        AutoGroupBatchItem::Ok(outcome, _) => {
+        AutoGroupBatchItem::Ok(outcome, _)
+        | AutoGroupBatchItem::CommittedWithError { outcome, .. } => {
             panic!("bogus dir hint must be rejected, got {outcome:?}")
         }
     }
@@ -1413,7 +1415,8 @@ fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_o
             assert_eq!(outcome.groups_added, 1);
             assert!(revision.is_some());
         }
-        AutoGroupBatchItem::SkippedError { error, .. } => {
+        AutoGroupBatchItem::SkippedError { error, .. }
+        | AutoGroupBatchItem::CommittedWithError { error, .. } => {
             panic!("entry 4 should commit before entry 5 fails: {error}")
         }
     }
@@ -1533,21 +1536,19 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
         "late failure after canonical save must charge write budget and stop before MB"
     );
     match &turn.items[0] {
-        AutoGroupBatchItem::SkippedError {
-            meeting_id,
+        AutoGroupBatchItem::CommittedWithError {
+            outcome,
+            revision,
             error,
-            committed,
         } => {
-            assert_eq!(*meeting_id, mid(MA));
+            assert_eq!(outcome.meeting_id, mid(MA));
             assert_eq!(error.code(), "io");
-            assert!(
-                committed.is_some(),
-                "late failure after save_and_index must preserve committed TranscriptRevision"
-            );
+            assert_eq!(revision.meeting(), &mid(MA));
         }
-        AutoGroupBatchItem::Ok(outcome, _) => {
-            panic!("expected injected voiceprints dir sync error, got {outcome:?}")
-        }
+        other => panic!(
+            "expected CommittedWithError for voiceprints dir sync failure, got {:?}",
+            std::mem::discriminant(other)
+        ),
     }
     // MA's canonical meeting on disk cleared Ana's rejected Auto assignment; MB
     // was not yet mutated in turn 1.
@@ -1566,5 +1567,147 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
             .unwrap()
             .person_id,
         Some(pid(ANA))
+    );
+
+    // Next, test `continue_on_error = false` on MB with a late weak-sample
+    // failure: `fatal` AND `fatal_committed` must both be populated.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    let fatal_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[1..],
+                MODEL,
+                Some(&auto_thresholds()),
+                false,
+                4,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(fatal_turn.items.is_empty());
+    assert_eq!(fatal_turn.fatal.expect("fatal error").code(), "io");
+    assert_eq!(
+        fatal_turn
+            .fatal_committed
+            .expect("fatal_committed revision")
+            .meeting(),
+        &mid(MB)
+    );
+}
+
+#[test]
+fn auto_group_meetings_batch_tracks_publication_across_render_and_index_failures() {
+    use std::time::Duration;
+
+    let ma = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let mb = meeting(MB, 11, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let mc = meeting(MC, 12, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let (_tmp, lib) = setup(people(), vec![ma, mb, mc]);
+    let entries = vec![
+        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
+        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
+        (Some(lib.meeting_dir(&mid(MC)).unwrap()), mid(MC)),
+    ];
+
+    // 1) Failure right after atomic `meeting.json` rename (`FAIL_AFTER_MEETING_JSON`):
+    // MA is already published on disk, so it must return `CommittedWithError`
+    // and consume the 1-write budget (yielding before MB).
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    let turn1 = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn1.fatal.is_none());
+    assert_eq!(
+        turn1.items.len(),
+        1,
+        "post-rename failure must charge write budget and yield before MB"
+    );
+    match &turn1.items[0] {
+        AutoGroupBatchItem::CommittedWithError {
+            outcome,
+            revision,
+            error,
+        } => {
+            assert_eq!(outcome.meeting_id, mid(MA));
+            assert_eq!(outcome.groups_added, 1);
+            assert_eq!(revision.meeting(), &mid(MA));
+            assert_eq!(error.code(), "internal");
+        }
+        other => panic!(
+            "expected CommittedWithError after FAIL_AFTER_MEETING_JSON, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap().speaker_groups.len(), 1);
+    assert!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker_groups
+            .is_empty()
+    );
+
+    // 2) SQLite index failure after canonical `meeting.json` save (install a
+    // SQLite trigger so `lib.write` bootstrap and `Index::open` succeed, then
+    // `upsert_meeting` fails AFTER `publish_meeting_edit` persists MB): MB must
+    // still return `CommittedWithError` and charge the 1-write budget (yielding
+    // before MC).
+    let index_path = Index::path(lib.root());
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
+             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
+        )
+        .unwrap();
+    }
+    let turn2 = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[1..],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn2.fatal.is_none());
+    assert_eq!(
+        turn2.items.len(),
+        1,
+        "index failure after canonical save must charge write budget and yield before MC"
+    );
+    match &turn2.items[0] {
+        AutoGroupBatchItem::CommittedWithError {
+            outcome, revision, ..
+        } => {
+            assert_eq!(outcome.meeting_id, mid(MB));
+            assert_eq!(outcome.groups_added, 1);
+            assert_eq!(revision.meeting(), &mid(MB));
+        }
+        other => panic!(
+            "expected CommittedWithError on SQLite index failure, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    assert_eq!(lib.load_meeting(&mid(MB)).unwrap().speaker_groups.len(), 1);
+    assert!(
+        lib.load_meeting(&mid(MC))
+            .unwrap()
+            .speaker_groups
+            .is_empty()
     );
 }

@@ -582,11 +582,12 @@ impl MeetingView {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
-        self.select_transcript_row(ix, window, cx);
-        self.following_transcript = false;
         let Some(row) = self.transcript_row(ix) else {
             return;
         };
+        let already_visible = self.transcript_row_fully_visible(row);
+        self.transcript_cursor = Some(row);
+        self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
         let initial = line.text.clone();
@@ -628,10 +629,7 @@ impl MeetingView {
             opener,
             _subscription: subscription,
         });
-        // Reveal while the row still has its measured bounds so an already
-        // visible row stays in place instead of jumping to the viewport top.
-        self.reveal_transcript_line(ix);
-        self.remeasure_transcript_line(&segs);
+        self.finish_opening_inline_editor(ix, &segs, already_visible);
         cx.notify();
     }
 
@@ -994,12 +992,15 @@ impl MeetingView {
             return;
         };
         self.set_tab(MeetingTab::Transcript, cx);
+        let already_visible = self
+            .transcript_row(ix)
+            .is_some_and(|row| self.transcript_row_fully_visible(row));
         self.pending_merge = Some((ids.clone(), spec));
-        self.remeasure_transcript_line(&ids);
         if let Some(row) = self.transcript_row(ix) {
-            self.select_entry(row, window, cx);
+            self.transcript_cursor = Some(row);
             self.merge_focus.focus(window, cx);
         }
+        self.finish_opening_inline_editor(ix, &ids, already_visible);
         cx.notify();
     }
 
@@ -1112,11 +1113,12 @@ impl MeetingView {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
-        self.select_transcript_row(ix, window, cx);
-        self.following_transcript = false;
         let Some(row) = self.transcript_row(ix) else {
             return;
         };
+        let already_visible = self.transcript_row_fully_visible(row);
+        self.transcript_cursor = Some(row);
+        self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
         form_focus.focus(window, cx);
@@ -1137,10 +1139,7 @@ impl MeetingView {
             form_focus,
             opener,
         });
-        // Reveal while the row still has its measured bounds so an already
-        // visible row stays in place instead of jumping to the viewport top.
-        self.reveal_transcript_line(ix);
-        self.remeasure_transcript_line(&segs);
+        self.finish_opening_inline_editor(ix, &segs, already_visible);
         cx.notify();
     }
 
@@ -1798,6 +1797,38 @@ impl MeetingView {
         self.transcript_line_rows.get(line).copied().flatten()
     }
 
+    /// Whether `row`'s actual painted bounds (accounting for GPUI's list
+    /// vertical padding `kit::RING_OUTSET`, which `bounds_for_item` omits) lie
+    /// completely within the transcript list viewport.
+    fn transcript_row_fully_visible(&self, row: usize) -> bool {
+        let list = &self.transcript_list;
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= gpui::Pixels::ZERO {
+            return false;
+        }
+        let Some(bounds) = list.bounds_for_item(self.transcript_item(row)) else {
+            return false;
+        };
+        // GPUI paints each item shifted down by `padding.top` (`kit::RING_OUTSET`)
+        // while `bounds_for_item` omits vertical padding; the usable vertical
+        // span inside the padded list is `[viewport.top, viewport.bottom - 2*pad]`.
+        let pad = kit::RING_OUTSET;
+        bounds.top() >= viewport.top() && bounds.bottom() + pad * 2. <= viewport.bottom()
+    }
+
+    /// Completes opening an inline editor (text edit, split, or merge preview):
+    /// always remeasures the row for its expanded height; if the row was
+    /// already fully visible, leaves `transcript_placed` unset so the row stays
+    /// in place and the kit's focus reveal scrolls just enough if the editor
+    /// expands below the viewport; if it was clipped or off-screen, reveals
+    /// after remeasuring so the expanded editor anchors cleanly at the top.
+    fn finish_opening_inline_editor(&mut self, ix: usize, segs: &[u32], already_visible: bool) {
+        self.remeasure_transcript_line(segs);
+        if !already_visible {
+            self.reveal_transcript_line(ix);
+        }
+    }
+
     fn reveal_item(&self, item: usize) {
         let list = &self.transcript_list;
         if item >= list.item_count() {
@@ -1837,12 +1868,14 @@ impl MeetingView {
             });
             return;
         };
-        if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
-            // Already fully inside the viewport: leave scroll position and
-            // kit focus-reveal state untouched.
+        let pad = kit::RING_OUTSET;
+        let usable_height = (viewport.size.height - pad * 2.).max(gpui::Pixels::ZERO);
+        if bounds.top() >= viewport.top() && bounds.bottom() + pad * 2. <= viewport.bottom() {
+            // Already fully inside the padded viewport: leave scroll position
+            // and kit focus-reveal state untouched.
             return;
         }
-        if bounds.size.height >= viewport.size.height || bounds.top() < viewport.top() {
+        if bounds.size.height >= usable_height || bounds.top() < viewport.top() {
             self.place_transcript().scroll_to(gpui::ListOffset {
                 item_ix: item,
                 offset_in_item: gpui::Pixels::ZERO,

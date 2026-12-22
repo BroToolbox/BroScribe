@@ -973,13 +973,20 @@ pub fn auto_group_meeting_if_changed(
 /// Per-entry outcome of [`auto_group_meetings_batch`].
 pub enum AutoGroupBatchItem {
     Ok(AutoGroupOutcome, Option<TranscriptRevision>),
+    /// Canonical `meeting.json` was durably persisted, but a follow-up step
+    /// (rendered output, SQLite index update, or weak-sample sync) failed.
+    /// The committed outcome and revision are preserved so callers still run
+    /// post-commit follow-up and report the error without claiming the meeting
+    /// was skipped.
+    CommittedWithError {
+        outcome: AutoGroupOutcome,
+        revision: TranscriptRevision,
+        error: Error,
+    },
+    /// Entry failed before any canonical meeting mutation persisted on disk.
     SkippedError {
         meeting_id: MeetingId,
         error: Error,
-        /// Populated when `save_and_index` persisted the meeting before a late
-        /// follow-up step (such as weak-sample sync) failed, so callers still
-        /// run search-vector / retention follow-up.
-        committed: Option<TranscriptRevision>,
     },
 }
 
@@ -990,7 +997,7 @@ pub struct AutoGroupBatchTurn {
     /// Stopping error when `!continue_on_error`.
     pub fatal: Option<Error>,
     /// Committed transcript revision for the entry that raised `fatal`, when
-    /// canonical persistence succeeded before a late follow-up step failed.
+    /// canonical `meeting.json` persistence succeeded before a follow-up failed.
     pub fatal_committed: Option<TranscriptRevision>,
 }
 
@@ -1056,7 +1063,7 @@ pub(crate) fn auto_group_meetings_batch_with_budget(
         if writes >= max_writes || (!results.is_empty() && started.elapsed() >= turn_budget) {
             break;
         }
-        let mut committed = None;
+        let mut committed: Option<(AutoGroupOutcome, TranscriptRevision)> = None;
         match auto_group_meeting_inner(
             tx,
             AutoGroupIndex::Lazy(&mut index),
@@ -1077,24 +1084,30 @@ pub(crate) fn auto_group_meetings_batch_with_budget(
                 results.push(AutoGroupBatchItem::Ok(outcome, publication));
             }
             Err(error) if continue_on_error => {
-                // A late error (e.g. after canonical save / partial weak-sample
-                // sync) may have mutated files on disk; clear cached prints,
-                // charge write budget, and preserve committed follow-up.
+                // A late error (after canonical `meeting.json` rename, SQLite
+                // indexing, or partial weak-sample sync) may have mutated files
+                // on disk; clear cached prints, charge write budget when
+                // committed, and preserve the committed outcome + revision.
                 vp_cache.clear();
-                if committed.is_some() {
+                if let Some((outcome, revision)) = committed {
                     writes += 1;
+                    results.push(AutoGroupBatchItem::CommittedWithError {
+                        outcome,
+                        revision,
+                        error,
+                    });
+                } else {
+                    results.push(AutoGroupBatchItem::SkippedError {
+                        meeting_id: meeting_id.clone(),
+                        error,
+                    });
                 }
-                results.push(AutoGroupBatchItem::SkippedError {
-                    meeting_id: meeting_id.clone(),
-                    error,
-                    committed,
-                });
             }
             Err(error) => {
                 return Ok(AutoGroupBatchTurn {
                     items: results,
                     fatal: Some(error),
-                    fatal_committed: committed,
+                    fatal_committed: committed.map(|(_, revision)| revision),
                 });
             }
         }
@@ -1116,7 +1129,7 @@ fn auto_group_meeting_inner(
     thresholds: Option<&Thresholds>,
     active_jobs: Option<&crate::queue::ActiveJobSnapshot>,
     vp_cache: &mut std::collections::HashMap<PersonId, Voiceprints>,
-    committed_out: Option<&mut Option<TranscriptRevision>>,
+    committed_out: Option<&mut Option<(AutoGroupOutcome, TranscriptRevision)>>,
 ) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
     let lib = tx.library().clone();
     let mut out = AutoGroupOutcome {
@@ -1223,25 +1236,39 @@ fn auto_group_meeting_inner(
         let renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
         let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
         mark_grouping_stale(&mut full);
-        match index_mode {
-            AutoGroupIndex::Direct(idx) => save_and_index(tx, idx, &mut full)?,
-            AutoGroupIndex::Lazy(slot) => {
-                let idx = match slot {
-                    Some(idx) => idx,
-                    None => slot.insert(Index::open(tx.root())?),
-                };
-                save_and_index(tx, idx, &mut full)?;
-            }
-            AutoGroupIndex::Ephemeral => {
-                let mut opened = Index::open(tx.root())?;
-                save_and_index(tx, &mut opened, &mut full)?;
-            }
-        }
+        full.updated_at = crate::schema::now();
+        // `publish_meeting_edit` treats the atomic `meeting.json` rename as the
+        // canonical publication boundary: an error returned as `Ok(Some(err))`
+        // (rendered-output or dir-sync failure), a SQLite index failure, or a
+        // weak-sample sync failure still leaves a durably committed meeting on
+        // disk that must receive follow-up and count toward the write budget.
+        let mut follow_up_err = tx.publish_meeting_edit(&full)?;
         let revision = TranscriptRevision::capture(&full)?;
         if let Some(slot) = committed_out {
-            *slot = Some(revision.clone());
+            *slot = Some((out.clone(), revision.clone()));
         }
-        super::sync_weak_samples(tx, &full, &renamed)?;
+        let index_res = match index_mode {
+            AutoGroupIndex::Direct(idx) => idx.upsert_meeting(tx, &full),
+            AutoGroupIndex::Lazy(slot) => match slot {
+                Some(idx) => idx.upsert_meeting(tx, &full),
+                None => Index::open(tx.root()).and_then(|opened| {
+                    let idx = slot.insert(opened);
+                    idx.upsert_meeting(tx, &full)
+                }),
+            },
+            AutoGroupIndex::Ephemeral => {
+                Index::open(tx.root()).and_then(|mut opened| opened.upsert_meeting(tx, &full))
+            }
+        };
+        if let Err(err) = index_res {
+            follow_up_err.get_or_insert(err);
+        }
+        if let Err(err) = super::sync_weak_samples(tx, &full, &renamed) {
+            follow_up_err.get_or_insert(err);
+        }
+        if let Some(err) = follow_up_err {
+            return Err(err);
+        }
         Ok((out, Some(revision)))
     })
 }
