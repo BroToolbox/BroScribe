@@ -3568,6 +3568,11 @@ fn canonical_review_items(
                 continue;
             }
         };
+        // Ignore non-canonical copies (e.g. a restored `backup/` folder that
+        // sorts before the authoritative `<date>-<slug>-<id>` folder).
+        if crate::lifecycle::meeting_id_of_folder(&dir).as_ref() != Some(&meeting.id) {
+            continue;
+        }
         if !seen.insert(meeting.id.clone()) {
             continue;
         }
@@ -3608,7 +3613,7 @@ fn canonical_review_items(
             .total_cmp(&a.talk_s)
             .then_with(|| b.started_at.cmp(&a.started_at))
             .then_with(|| a.meeting_id.cmp(&b.meeting_id))
-            .then_with(|| a.speaker_id.cmp(&b.speaker_id))
+            .then_with(|| a.speaker_id.to_string().cmp(&b.speaker_id.to_string()))
     });
     Ok(items)
 }

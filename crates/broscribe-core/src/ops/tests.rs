@@ -8026,7 +8026,7 @@ fn every_speaker_count_surface_agrees() {
 #[test]
 fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
     let m1 = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
-    let m2 = meeting(MB, 2, vec![spk(1, Some(basis(1)))]);
+    let m2 = meeting(MB, 2, vec![spk(2, Some(basis(1))), spk(10, Some(basis(2)))]);
     let (_tmp, lib) = setup(Vec::new(), vec![m1, m2]);
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
@@ -8042,8 +8042,21 @@ fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
         "skipped unreadable meeting must leave pending.rebuild set"
     );
 
-    // Restore MB on disk while `pending.rebuild` remains set.
-    fs::write(&mb_json, saved_mb).unwrap();
+    // Restore MB on disk while `pending.rebuild` remains set, and also drop a
+    // stale non-canonical `2026/01/backup` copy that sorts ahead of MB's real
+    // folder with an extra unnamed speaker S9 and a different title.
+    fs::write(&mb_json, &saved_mb).unwrap();
+    let mut backup_mb: Meeting = serde_json::from_slice(&saved_mb).unwrap();
+    backup_mb.title = Some("Stale backup copy".into());
+    backup_mb.speakers.push(spk(9, Some(basis(3))));
+    let backup_dir = lib.root().join("2026/01/backup");
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::write(
+        backup_dir.join(paths::MEETING_JSON),
+        serde_json::to_vec(&backup_mb).unwrap(),
+    )
+    .unwrap();
+    assert!(lib.list_meeting_dirs().unwrap().contains(&backup_dir));
     assert!(Index::pending_review_state(lib.root()).unwrap().rebuild);
 
     let fallback_work = review_work(&lib, &config).unwrap();
@@ -8056,11 +8069,25 @@ fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
     let fallback_count = review_count(&lib, &config).unwrap();
     let fallback_voices = voices_needing_names(&lib, &config).unwrap();
     assert!(
-        fallback_keys.contains(&(mid(MB), sid(1))),
+        fallback_keys.contains(&(mid(MB), sid(2))) && fallback_keys.contains(&(mid(MB), sid(10))),
         "restored meeting absent from SQLite must appear in Review while rebuild is pending"
     );
+    assert!(
+        !fallback_keys.contains(&(mid(MB), sid(9))),
+        "non-canonical backup folder must not shadow the authoritative meeting"
+    );
+    assert!(
+        fallback_work
+            .queue
+            .entries
+            .iter()
+            .all(|e| e.item.meeting_title.as_deref() != Some("Stale backup copy"))
+    );
 
-    // A clean rebuild must yield the exact same queue membership and counts.
+    // Remove the stray non-canonical backup copy before rebuilding, then verify
+    // the clean rebuild yields the exact same queue membership, order (including
+    // SQLite's textual tie-breaker `S10` before `S2`) and counts.
+    fs::remove_dir_all(&backup_dir).unwrap();
     lib.write(|tx| Index::rebuild(tx)).unwrap();
     assert!(!Index::pending_review_state(lib.root()).unwrap().rebuild);
     let rebuilt_work = review_work(&lib, &config).unwrap();

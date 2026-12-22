@@ -1362,8 +1362,9 @@ fn retired_speaker_model_in_config_migrates_before_reidentify_check() {
 }
 
 /// Holding the cleanup fence around `reidentify`'s final live idle check and
-/// publication excludes concurrent lease-free retry claims, and a claimed retry
-/// job causes `reidentify` to defer the meeting until the job completes.
+/// publication excludes concurrent lease-free retry claims during the actual
+/// `Visit::Planned` publication path, and an already-claimed retry job causes
+/// `reidentify` to defer the meeting until the job completes.
 #[test]
 fn reidentify_publication_is_fenced_against_retryable_failed_job_claims() {
     use broscribe_core::queue::{JOB_JSON, JobState, Queue};
@@ -1388,9 +1389,10 @@ fn reidentify_publication_is_fenced_against_retryable_failed_job_claims() {
     assert_eq!(failed.state, JobState::Failed);
     assert!(failed.lease.is_none());
 
-    // 1. Verify that holding `cleanup::fenced` (as `reidentify` does across its
-    // live idle check and publication) blocks a concurrent lease-free claim on
-    // the retryable failed job until the fence is released.
+    // 1. Synchronize inside `reidentify`'s real `Visit::Planned` path (right
+    // after the live idle check and before `save`/`publish`): verify that
+    // `cleanup::fence_held()` is true and that a concurrent lease-free retry
+    // claim blocks until publication finishes and releases the fence.
     let lib_bg = lib.clone();
     let job_id_bg = job_id.clone();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -1404,42 +1406,68 @@ fn reidentify_publication_is_fenced_against_retryable_failed_job_claims() {
         claimed_tx.send(lease.is_some()).unwrap();
         lease
     });
-    let fence_blocked = broscribe_core::cleanup::fenced(lib.root(), || {
-        entered_tx.send(()).unwrap();
-        Ok(claimed_rx
-            .recv_timeout(std::time::Duration::from_millis(80))
-            .is_err())
-    })
-    .unwrap();
-    assert!(
-        fence_blocked,
-        "lease-free retry claim must block while cleanup::fenced is held"
-    );
-    assert!(
-        claimed_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap(),
-        "retry claim should proceed once cleanup::fenced is released"
-    );
-    let active_lease = claim_thread.join().unwrap().unwrap();
-
-    // 2. While that claimed retry job is active, `reidentify` must defer `b`
-    // rather than publishing over it, then name `b/S1` once the job finishes.
+    let expected_b = b.clone();
+    let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_ran_clone = std::sync::Arc::clone(&hook_ran);
+    let claimed_rx = std::sync::Arc::new(std::sync::Mutex::new(claimed_rx));
+    let claimed_rx_hook = std::sync::Arc::clone(&claimed_rx);
+    super::BEFORE_PLANNED_PUBLISH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |mid| {
+            assert_eq!(mid, &expected_b);
+            assert!(
+                broscribe_core::cleanup::fence_held(),
+                "reidentify must hold cleanup::fenced across live idle check and publication"
+            );
+            entered_tx.send(()).unwrap();
+            let blocked = claimed_rx_hook
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err();
+            assert!(
+                blocked,
+                "lease-free retry claim must block while reidentify publishes"
+            );
+            hook_ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+    });
     lab.request(Some(&a));
     let out = lab.run(10);
     assert!(!out.continues);
-    assert_eq!(lab.state(&b, 1), (Assignment::None, None));
-    assert_eq!(lab.status().deferred, vec![b.clone()]);
+    assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(lab.state(&b, 1), (Assignment::Auto, Some(ana.clone())));
+    assert!(
+        claimed_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "retry claim should proceed once reidentify releases the fence"
+    );
+    let active_lease = claim_thread.join().unwrap().unwrap();
+
+    // 2. While that claimed retry job is active, a subsequent reidentify pass
+    // must defer `b` rather than publishing over it, then resume once done.
+    let c = lab.meeting(&[e(0)]);
+    let job_c = reprocessing(&lab, &c);
+    let lease_c = queue.claim(lib, &job_c, &probe).unwrap().unwrap();
+    lab.request(Some(&a));
+    let out = lab.run(10);
+    assert!(!out.continues);
+    assert_eq!(lab.state(&c, 1), (Assignment::None, None));
+    assert!(lab.status().deferred.contains(&c));
 
     active_lease
         .commit(lib, JobState::Done, |_, _| Ok(()))
         .unwrap();
     active_lease.release(lib).unwrap();
+    lease_c.commit(lib, JobState::Done, |_, _| Ok(())).unwrap();
+    lease_c.release(lib).unwrap();
     let reid_id = learning::job_id(MODEL);
     let mut reid_job = queue.get(&reid_id).unwrap();
     reid_job.not_before = Some(schema::now() - chrono::TimeDelta::seconds(1));
     fsutil::write_json_atomic(&queue.job_dir(&reid_id).join(JOB_JSON), &reid_job).unwrap();
     lab.finish();
-    assert_eq!(lab.state(&b, 1), (Assignment::Auto, Some(ana)));
+    assert_eq!(lab.state(&c, 1), (Assignment::Auto, Some(ana)));
     assert_eq!(lab.status().state, JobState::Done);
 }

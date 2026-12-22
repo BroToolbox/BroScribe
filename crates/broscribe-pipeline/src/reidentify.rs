@@ -52,6 +52,15 @@ use chrono::TimeDelta;
 
 use crate::reresolve::{self, Evidence, Repaired, Visit};
 
+#[cfg(test)]
+type PlannedPublishHook = Box<dyn FnOnce(&MeetingId)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PLANNED_PUBLISH: std::cell::RefCell<Option<PlannedPublishHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Meetings one run visits before the job yields to the rest of the queue.
 pub const MEETINGS_PER_RUN: usize = 40;
 /// How long a job that only waits for busy meetings waits before retrying.
@@ -457,6 +466,14 @@ impl Run<'_> {
                             .check_meeting_idle_except(plan.base(), reresolve::IGNORED_BUSY)
                         {
                             Ok(()) => {
+                                #[cfg(test)]
+                                {
+                                    let hook = BEFORE_PLANNED_PUBLISH
+                                        .with(|slot| slot.borrow_mut().take());
+                                    if let Some(hook) = hook {
+                                        hook(&meeting);
+                                    }
+                                }
                                 let source = origin == Origin::Source;
                                 let changes = plan.changes.clone();
                                 // Recorded before any file is written (see `recover`).
