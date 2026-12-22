@@ -249,26 +249,59 @@ pub(crate) fn apply_gate_copy(
 }
 
 /// Applies the gate gains to `samples` in place: per-frame gain with a linear
-/// ramp across each frame (no clicks).
+/// ramp across each frame (no clicks), parallelized across whole-frame slices
+/// on long tracks identically to [`apply_gate_copy`].
 pub(crate) fn apply_gate(samples: &mut [f32], gated: &[bool], rate: u32, cfg: &GateConfig) {
+    let frame = frame_len(rate);
     let floor = 10f32.powf(-cfg.attenuation_db / 20.0);
-    let mut prev = 1.0f32;
-    for (k, chunk) in samples.chunks_mut(frame_len(rate)).enumerate() {
-        let target = if gated[k] { floor } else { 1.0 };
-        if prev == target {
-            if target != 1.0 {
-                for x in chunk.iter_mut() {
-                    *x *= target;
-                }
-            }
+    let n_frames = samples.len().div_ceil(frame);
+    let apply_slice = |slice: &mut [f32], start_frame: usize| {
+        let mut prev = if start_frame > 0 && gated[start_frame - 1] {
+            floor
         } else {
-            let step = (target - prev) / chunk.len() as f32;
-            for (i, x) in chunk.iter_mut().enumerate() {
-                *x *= prev + step * (i + 1) as f32;
+            1.0f32
+        };
+        for (offset, chunk) in slice.chunks_mut(frame).enumerate() {
+            let target = if gated[start_frame + offset] {
+                floor
+            } else {
+                1.0
+            };
+            if prev == target {
+                if target != 1.0 {
+                    for x in chunk.iter_mut() {
+                        *x *= target;
+                    }
+                }
+            } else {
+                let step = (target - prev) / chunk.len() as f32;
+                for (i, x) in chunk.iter_mut().enumerate() {
+                    *x *= prev + step * (i + 1) as f32;
+                }
+                prev = target;
             }
-            prev = target;
         }
+    };
+    let workers = if samples.len() >= 1_000_000 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+            .min(n_frames.max(1))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        apply_slice(samples, 0);
+        return;
     }
+    let frames_per_worker = n_frames.div_ceil(workers);
+    let samples_per_worker = frames_per_worker * frame;
+    std::thread::scope(|s| {
+        for (idx, chunk) in samples.chunks_mut(samples_per_worker).enumerate() {
+            let start_frame = idx * frames_per_worker;
+            s.spawn(move || apply_slice(chunk, start_frame));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -357,13 +390,39 @@ mod tests {
         let copied = apply_gate_copy(&src, &gated, RATE, &cfg);
         let mut in_place = src.clone();
         apply_gate(&mut in_place, &gated, RATE, &cfg);
+        let mut serial = src;
+        let floor = 10f32.powf(-cfg.attenuation_db / 20.0);
+        let mut prev = 1.0f32;
+        for (k, chunk) in serial.chunks_mut(frame).enumerate() {
+            let target = if gated[k] { floor } else { 1.0 };
+            if prev == target {
+                if target != 1.0 {
+                    for x in chunk.iter_mut() {
+                        *x *= target;
+                    }
+                }
+            } else {
+                let step = (target - prev) / chunk.len() as f32;
+                for (i, x) in chunk.iter_mut().enumerate() {
+                    *x *= prev + step * (i + 1) as f32;
+                }
+                prev = target;
+            }
+        }
         assert_eq!(copied.len(), in_place.len());
         assert!(
             copied
                 .iter()
-                .zip(&in_place)
+                .zip(&serial)
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "parallel apply_gate_copy must be bit-for-bit identical to apply_gate"
+            "parallel apply_gate_copy must be bit-for-bit identical to serial"
+        );
+        assert!(
+            in_place
+                .iter()
+                .zip(&serial)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "parallel apply_gate must be bit-for-bit identical to serial"
         );
     }
 }

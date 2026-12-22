@@ -891,13 +891,17 @@ impl Request {
         if !line.starts_with('{') || !line.ends_with('}') {
             return Err(IpcError::protocol("request did not serialise to an object"));
         }
-        let id = to_line(&self.id)?;
         line.pop();
         if line.len() > 1 {
             line.push(',');
         }
         use std::fmt::Write as _;
-        let _ = write!(line, r#""v":{PROTOCOL_VERSION},"id":{id}}}"#);
+        // `RequestId` is validated to `[A-Za-z0-9._:-]`, requiring no JSON escaping.
+        let _ = write!(
+            line,
+            r#""v":{PROTOCOL_VERSION},"id":"{}"}}"#,
+            self.id.as_str()
+        );
         Ok(line)
     }
 
@@ -1883,41 +1887,48 @@ pub enum ServerMessage {
 impl ServerMessage {
     pub fn parse(line: &str) -> Result<Self, IpcError> {
         let trimmed = line.trim_end();
-        // Fast zero-DOM path: peek envelope discriminant and version without
-        // building an intermediate `serde_json::Value` map, then deserialize
-        // the concrete message type directly from the JSON slice.
-        #[derive(Deserialize)]
-        struct ServerHeader {
-            #[serde(default)]
-            v: Option<u64>,
-            #[serde(default, deserialize_with = "present")]
-            event: bool,
-            #[serde(default, deserialize_with = "present")]
-            dictation_event: bool,
-        }
-        #[derive(Deserialize)]
-        struct WireDictation {
-            dictation_event: crate::dictation::DictationEvent,
-        }
-        if fast_path_safe(trimmed)
-            && let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed)
-        {
-            if header.dictation_event {
-                if header.v == Some(u64::from(PROTOCOL_VERSION))
-                    && let Ok(wire) = serde_json::from_str::<WireDictation>(trimmed)
+        // Fast single-pass streaming path for canonical event lines where
+        // `"event"` is the first key (all daemon-emitted `Event::to_line()`
+        // frames): skips both `ServerHeader` pre-scanning and the internal
+        // `serde::__private::de::Content` DOM allocation caused by
+        // `#[serde(tag = "event")]`.
+        if fast_path_safe(trimmed) {
+            if let Ok(Some(event)) = parse_event_single_pass(trimmed) {
+                return Ok(Self::Event(event));
+            }
+            // Fast zero-DOM path for responses, dictation events, or events
+            // whose `"event"` tag is not the first key.
+            #[derive(Deserialize)]
+            struct ServerHeader {
+                #[serde(default)]
+                v: Option<u64>,
+                #[serde(default, deserialize_with = "present")]
+                event: bool,
+                #[serde(default, deserialize_with = "present")]
+                dictation_event: bool,
+            }
+            #[derive(Deserialize)]
+            struct WireDictation {
+                dictation_event: crate::dictation::DictationEvent,
+            }
+            if let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed) {
+                if header.dictation_event {
+                    if header.v == Some(u64::from(PROTOCOL_VERSION))
+                        && let Ok(wire) = serde_json::from_str::<WireDictation>(trimmed)
+                    {
+                        return Ok(Self::Dictation(wire.dictation_event));
+                    }
+                } else if header.event {
+                    if header.v == Some(u64::from(PROTOCOL_VERSION))
+                        && let Ok(event) = serde_json::from_str::<Event>(trimmed)
+                    {
+                        return Ok(Self::Event(event));
+                    }
+                } else if let Ok(wire) = serde_json::from_str::<WireResponse>(trimmed)
+                    && let Ok(response) = Response::from_wire(wire)
                 {
-                    return Ok(Self::Dictation(wire.dictation_event));
+                    return Ok(Self::Response(response));
                 }
-            } else if header.event {
-                if header.v == Some(u64::from(PROTOCOL_VERSION))
-                    && let Ok(event) = serde_json::from_str::<Event>(trimmed)
-                {
-                    return Ok(Self::Event(event));
-                }
-            } else if let Ok(wire) = serde_json::from_str::<WireResponse>(trimmed)
-                && let Ok(response) = Response::from_wire(wire)
-            {
-                return Ok(Self::Response(response));
             }
         }
 
@@ -1941,6 +1952,275 @@ impl ServerMessage {
         }
         Response::from_value(Value::Object(map)).map(Self::Response)
     }
+}
+
+/// Streams a `{"event":"...", ..., "v":N}` JSON line in one pass without
+/// `ServerHeader` pre-parsing or serde's internally-tagged `Content` DOM.
+/// Returns `Ok(None)` when `"event"` is not the first key (or version is not
+/// `PROTOCOL_VERSION`), and `Err(_)` on any unexpected/duplicate envelope key
+/// so callers fall through to the canonical `Value` path identically.
+fn parse_event_single_pass(trimmed: &str) -> Result<Option<Event>, serde_json::Error> {
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+
+    // Quick byte-level prefix check: skip leading whitespace + `{` + whitespace,
+    // require `"event"` to be the first key before initializing the deserializer.
+    let rest = trimmed.trim_start();
+    let Some(after_brace) = rest.strip_prefix('{') else {
+        return Ok(None);
+    };
+    if !after_brace.trim_start().starts_with("\"event\"") {
+        return Ok(None);
+    }
+
+    struct CaptureVersionMap<'v, A> {
+        map: A,
+        version: &'v mut Option<u64>,
+        duplicate_or_conflict: &'v mut bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for CaptureVersionMap<'_, A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            loop {
+                let Some(key) = self.map.next_key::<std::borrow::Cow<'de, str>>()? else {
+                    return Ok(None);
+                };
+                if key == "v" {
+                    if self.version.is_some() {
+                        *self.duplicate_or_conflict = true;
+                        return Err(de::Error::custom("duplicate version"));
+                    }
+                    *self.version = Some(self.map.next_value::<u64>()?);
+                    continue;
+                }
+                if key == "event" || key == "dictation_event" {
+                    *self.duplicate_or_conflict = true;
+                    return Err(de::Error::custom("conflicting envelope key"));
+                }
+                return seed
+                    .deserialize(de::value::CowStrDeserializer::new(key))
+                    .map(Some);
+            }
+        }
+
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.map.next_value_seed(seed)
+        }
+    }
+
+    struct MapDeserializer<'v, A> {
+        map: CaptureVersionMap<'v, A>,
+    }
+
+    impl<'de, A: MapAccess<'de>> Deserializer<'de> for MapDeserializer<'_, A> {
+        type Error = A::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_map(self.map)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct MetersFields {
+        me_dbfs: f32,
+        others_dbfs: f32,
+    }
+    #[derive(Deserialize)]
+    struct LiveTranscriptFields {
+        session_id: String,
+        segment: LiveSegment,
+    }
+    #[derive(Deserialize)]
+    struct LiveIdentityFields {
+        session_id: String,
+        identity: crate::live::LiveIdentityState,
+    }
+    #[derive(Deserialize)]
+    struct PreviewGapFields {
+        session_id: String,
+        track: Track,
+        from_s: f64,
+        to_s: f64,
+    }
+    #[derive(Deserialize)]
+    struct PreviewFields {
+        session_id: String,
+        preview: PreviewState,
+    }
+    #[derive(Deserialize)]
+    struct CaptureWarningFields {
+        session_id: String,
+        warning: crate::capture::CaptureWarning,
+    }
+    #[derive(Deserialize)]
+    struct NotificationDismissedFields {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct StartReaderFields {
+        session_id: String,
+        app_id: String,
+        pid: u32,
+        elapsed_s: f64,
+        reader_generation: u64,
+    }
+    #[derive(Deserialize)]
+    struct StopReaderFields {
+        session_id: String,
+    }
+    #[derive(Deserialize)]
+    struct LaggedFields {
+        dropped: u64,
+    }
+    #[derive(Deserialize)]
+    struct SetupLevelsFields {
+        #[serde(default)]
+        session: Option<String>,
+        me: SetupLevel,
+        #[serde(default)]
+        others: Option<SetupLevel>,
+    }
+    #[derive(Deserialize)]
+    struct EmptyFields {}
+
+    struct EventVisitor;
+    impl<'de> Visitor<'de> for EventVisitor {
+        type Value = Option<Event>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a server event JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let Some(first_key) = map.next_key::<std::borrow::Cow<'de, str>>()? else {
+                return Ok(None);
+            };
+            if first_key != "event" {
+                return Ok(None);
+            }
+            let tag = map.next_value::<std::borrow::Cow<'de, str>>()?;
+            let mut version = None;
+            let mut conflict = false;
+            let de = MapDeserializer {
+                map: CaptureVersionMap {
+                    map,
+                    version: &mut version,
+                    duplicate_or_conflict: &mut conflict,
+                },
+            };
+            let event = match tag.as_ref() {
+                "state" => Event::State(Box::new(DaemonState::deserialize(de)?)),
+                "meters" => {
+                    let f = MetersFields::deserialize(de)?;
+                    Event::Meters {
+                        me_dbfs: f.me_dbfs,
+                        others_dbfs: f.others_dbfs,
+                    }
+                }
+                "live_transcript" => {
+                    let f = LiveTranscriptFields::deserialize(de)?;
+                    Event::LiveTranscript {
+                        session_id: f.session_id,
+                        segment: f.segment,
+                    }
+                }
+                "live_turn" => Event::LiveTurn(Box::new(crate::live::LiveTurn::deserialize(de)?)),
+                "live_identity" => {
+                    let f = LiveIdentityFields::deserialize(de)?;
+                    Event::LiveIdentity {
+                        session_id: f.session_id,
+                        identity: f.identity,
+                    }
+                }
+                "preview_gap" => {
+                    let f = PreviewGapFields::deserialize(de)?;
+                    Event::PreviewGap {
+                        session_id: f.session_id,
+                        track: f.track,
+                        from_s: f.from_s,
+                        to_s: f.to_s,
+                    }
+                }
+                "preview" => {
+                    let f = PreviewFields::deserialize(de)?;
+                    Event::Preview {
+                        session_id: f.session_id,
+                        preview: f.preview,
+                    }
+                }
+                "capture_warning" => {
+                    let f = CaptureWarningFields::deserialize(de)?;
+                    Event::CaptureWarning {
+                        session_id: f.session_id,
+                        warning: f.warning,
+                    }
+                }
+                "job_progress" => Event::JobProgress(JobProgress::deserialize(de)?),
+                "notification" => Event::Notification(NotificationRequest::deserialize(de)?),
+                "notification_dismissed" => {
+                    let f = NotificationDismissedFields::deserialize(de)?;
+                    Event::NotificationDismissed { id: f.id }
+                }
+                "start_reader" => {
+                    let f = StartReaderFields::deserialize(de)?;
+                    Event::StartReader {
+                        session_id: f.session_id,
+                        app_id: f.app_id,
+                        pid: f.pid,
+                        elapsed_s: f.elapsed_s,
+                        reader_generation: f.reader_generation,
+                    }
+                }
+                "stop_reader" => {
+                    let f = StopReaderFields::deserialize(de)?;
+                    Event::StopReader {
+                        session_id: f.session_id,
+                    }
+                }
+                "lagged" => {
+                    let f = LaggedFields::deserialize(de)?;
+                    Event::Lagged { dropped: f.dropped }
+                }
+                "setup_levels" => {
+                    let f = SetupLevelsFields::deserialize(de)?;
+                    Event::SetupLevels {
+                        session: f.session,
+                        me: f.me,
+                        others: f.others,
+                    }
+                }
+                "show_main_window" => {
+                    let _ = EmptyFields::deserialize(de)?;
+                    Event::ShowMainWindow
+                }
+                _ => return Ok(None),
+            };
+            if conflict || version != Some(u64::from(PROTOCOL_VERSION)) {
+                return Ok(None);
+            }
+            Ok(Some(event))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let event = de.deserialize_map(EventVisitor)?;
+    if event.is_some() {
+        de.end()?;
+    }
+    Ok(event)
 }
 
 // ---- helpers ----
@@ -3153,6 +3433,60 @@ mod extension_tests {
                 id: resp.id,
                 outcome: Ok(serde_json::json!({"note": "ok"})),
             })
+        );
+    }
+
+    #[test]
+    fn single_pass_event_parser_matches_canonical_value_and_handles_edge_cases() {
+        // Reordered `"v"` first falls back cleanly and parses identically.
+        let reordered_ev = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-12.5,"others_dbfs":-40.0}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&reordered_ev).unwrap(),
+            ServerMessage::Event(Event::Meters {
+                me_dbfs: -12.5,
+                others_dbfs: -40.0
+            })
+        );
+
+        // Wrong version on canonical event-first line must return UNSUPPORTED_VERSION.
+        let wrong_v = r#"{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"v":1}"#;
+        assert_eq!(
+            ServerMessage::parse(wrong_v).unwrap_err().code,
+            IpcError::UNSUPPORTED_VERSION
+        );
+
+        // Missing version must return INVALID_REQUEST.
+        let missing_v = r#"{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0}"#;
+        assert_eq!(
+            ServerMessage::parse(missing_v).unwrap_err().code,
+            IpcError::INVALID_REQUEST
+        );
+
+        // Duplicate `"v"` (last value wins in `serde_json::Value`) must route
+        // through canonical fallback and reject wrong final version.
+        let dup_v = format!(
+            r#"{{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"v":{PROTOCOL_VERSION},"v":1}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&dup_v).unwrap_err().code,
+            IpcError::UNSUPPORTED_VERSION
+        );
+
+        // Duplicate `"event"` key falls back cleanly to canonical last-value semantics.
+        let dup_ev =
+            format!(r#"{{"event":"meters","event":"lagged","dropped":7,"v":{PROTOCOL_VERSION}}}"#);
+        assert_eq!(
+            ServerMessage::parse(&dup_ev).unwrap(),
+            ServerMessage::Event(Event::Lagged { dropped: 7 })
+        );
+
+        // ShowMainWindow unit event round-trips through single-pass parser.
+        let show = Event::ShowMainWindow.to_line().unwrap();
+        assert_eq!(
+            ServerMessage::parse(&show).unwrap(),
+            ServerMessage::Event(Event::ShowMainWindow)
         );
     }
 }

@@ -18,8 +18,24 @@ const PARALLEL_MIN_S: usize = 120;
 /// Minimum owned duration per chunk (10 ms frames = 60 s), keeping warm-up
 /// overhead bounded and chunk boundaries deterministic from track length alone.
 const MIN_CHUNK_FRAMES: usize = 6_000;
-/// Maximum number of deterministic AEC chunks per track.
-const MAX_CHUNKS: usize = 8;
+/// Maximum number of deterministic AEC chunks per track (independent of CPU
+/// core count, while keeping up to 16 cores busy and reducing straggler tail
+/// latency when chunks have uneven far-end activity).
+const MAX_CHUNKS: usize = 16;
+/// Aligned render mean-square threshold below which far-end audio is treated
+/// as digital/room silence (-100 dBFS, far below the -60 dBFS VAD floor).
+const RENDER_SILENCE_E: f32 = 1e-10;
+/// Continuous aligned render silence (10 ms frames = 1.5 s) processed through
+/// AEC3 before entering bypass so room reverb and the 512 ms delay buffer drain.
+const SILENCE_HOLD_FRAMES: usize = 150;
+/// Pre-roll frames (150 ms) processed through AEC3 before render resumes or a
+/// chunk ends so OLA/framing buffers flush cleanly before echo returns.
+const WAKE_PREROLL_FRAMES: usize = 15;
+/// Initial wake frames fed into AEC3 to flush its stale 80-sample framing tail
+/// from before the bypass while continuing to emit clean captured audio.
+const WAKE_FLUSH_FRAMES: usize = 2;
+/// Minimum silent far-end span (300 ms) required to engage bypass.
+const BYPASS_MIN_SPAN_FRAMES: usize = 30;
 /// Minimum active far-end speech (10 ms frames) required in a worker's warm-up
 /// window so its adaptive filter converges before its owned slice starts.
 const WARMUP_MIN_ACTIVE_FRAMES: usize = 300;
@@ -96,6 +112,32 @@ fn run_aec_chunk(
         end_frame
     };
 
+    let allow_bypass = end_frame.saturating_sub(emit_start_frame)
+        > SILENCE_HOLD_FRAMES + WAKE_PREROLL_FRAMES + BYPASS_MIN_SPAN_FRAMES;
+    let mut peek_buf = if allow_bypass {
+        vec![0.0f32; n]
+    } else {
+        Vec::new()
+    };
+    let mut is_render_silent = |f_idx: usize| -> bool {
+        let start = f_idx * n;
+        if start >= mic.len() {
+            return true;
+        }
+        let count = (mic.len() - start).min(n);
+        if count == n
+            && let Some(src) = reference.borrow_range(start, n)
+        {
+            return mean_square(src) <= RENDER_SILENCE_E;
+        }
+        reference.fill_range(start, &mut peek_buf);
+        mean_square(&peek_buf[..count]) <= RENDER_SILENCE_E
+    };
+
+    let mut silent_render_run = 0usize;
+    let mut in_bypass = false;
+    let mut wake_stage = 0usize;
+
     for frame_idx in warmup_start_frame..total_end {
         let start = frame_idx * n;
         if start >= mic.len() {
@@ -103,6 +145,44 @@ fn run_aec_chunk(
         }
         let end = (start + n).min(mic.len());
         let count = end - start;
+        let cap_in: &[f32] = if count == n {
+            &mic[start..end]
+        } else {
+            fill(&mut capture_buf, &mic[start..end]);
+            &capture_buf
+        };
+
+        if in_bypass {
+            let wake_idx = frame_idx + WAKE_PREROLL_FRAMES;
+            let must_wake = wake_idx >= end_frame || !is_render_silent(wake_idx);
+            if must_wake {
+                in_bypass = false;
+                wake_stage = WAKE_FLUSH_FRAMES + 1;
+                silent_render_run = 0;
+            } else {
+                let rel_frame = frame_idx - emit_start_frame;
+                let out_start = rel_frame * n;
+                let out_end = out_start + count;
+                out[out_start..out_end].copy_from_slice(&cap_in[..count]);
+                if let Some((be, ae, re)) = energies.as_mut() {
+                    let cap_e = mean_square(&cap_in[..count]);
+                    be[rel_frame] = cap_e;
+                    ae[rel_frame] = cap_e;
+                    let borrowed_ref = (count == n)
+                        .then(|| reference.borrow_range(start, n))
+                        .flatten();
+                    re[rel_frame] = match borrowed_ref {
+                        Some(src) => mean_square(src),
+                        None => {
+                            reference.fill_range(start, &mut render_buf);
+                            mean_square(&render_buf[..count])
+                        }
+                    };
+                }
+                continue;
+            }
+        }
+
         let borrowed_ref = if count == n {
             reference.borrow_range(start, n)
         } else {
@@ -115,19 +195,24 @@ fn run_aec_chunk(
                 &render_buf
             }
         };
+        let render_e = if allow_bypass || energies.is_some() {
+            mean_square(&render_slice[..count])
+        } else {
+            0.0
+        };
         apm.process_render_f32(&[render_slice], &mut [&mut render_out])
             .map_err(|e| DspError::Aec(e.to_string()))?;
-
-        let cap_in: &[f32] = if count == n {
-            &mic[start..end]
-        } else {
-            fill(&mut capture_buf, &mic[start..end]);
-            &capture_buf
-        };
 
         if frame_idx < emit_start_frame {
             apm.process_capture_f32(&[cap_in], &mut [&mut capture_out])
                 .map_err(|e| DspError::Aec(e.to_string()))?;
+            if allow_bypass {
+                if render_e <= RENDER_SILENCE_E {
+                    silent_render_run += 1;
+                } else {
+                    silent_render_run = 0;
+                }
+            }
             continue;
         }
 
@@ -150,18 +235,56 @@ fn run_aec_chunk(
         let rel_frame = frame_idx - emit_start_frame;
         let out_start = rel_frame * n;
         let out_end = out_start + count;
-        if count == n {
-            apm.process_capture_f32(&[cap_in], &mut [&mut out[out_start..out_end]])
-                .map_err(|e| DspError::Aec(e.to_string()))?;
-        } else {
+        if wake_stage > 0 {
             apm.process_capture_f32(&[cap_in], &mut [&mut capture_out])
                 .map_err(|e| DspError::Aec(e.to_string()))?;
-            out[out_start..out_end].copy_from_slice(&capture_out[..count]);
+            if wake_stage > 1 {
+                // Flush stale pre-bypass OLA/blocker tail while emitting clean capture.
+                out[out_start..out_end].copy_from_slice(&cap_in[..count]);
+            } else {
+                // Smooth 10 ms linear crossfade back into warm AEC output.
+                let inv = 1.0 / count.max(1) as f32;
+                for (i, dst) in out[out_start..out_end].iter_mut().enumerate() {
+                    let alpha = (i + 1) as f32 * inv;
+                    *dst = cap_in[i] * (1.0 - alpha) + capture_out[i] * alpha;
+                }
+            }
+            wake_stage -= 1;
+            silent_render_run = 0;
+        } else {
+            if count == n {
+                apm.process_capture_f32(&[cap_in], &mut [&mut out[out_start..out_end]])
+                    .map_err(|e| DspError::Aec(e.to_string()))?;
+            } else {
+                apm.process_capture_f32(&[cap_in], &mut [&mut capture_out])
+                    .map_err(|e| DspError::Aec(e.to_string()))?;
+                out[out_start..out_end].copy_from_slice(&capture_out[..count]);
+            }
+            if allow_bypass {
+                if render_e <= RENDER_SILENCE_E {
+                    silent_render_run += 1;
+                    let lookahead_end = frame_idx + WAKE_PREROLL_FRAMES + BYPASS_MIN_SPAN_FRAMES;
+                    if silent_render_run >= SILENCE_HOLD_FRAMES
+                        && lookahead_end < end_frame
+                        && (frame_idx + 1..=lookahead_end).all(&mut is_render_silent)
+                    {
+                        // Smooth 10 ms linear crossfade from AEC into clean capture bypass.
+                        let inv = 1.0 / count.max(1) as f32;
+                        for (i, dst) in out[out_start..out_end].iter_mut().enumerate() {
+                            let alpha = (i + 1) as f32 * inv;
+                            *dst = *dst * (1.0 - alpha) + cap_in[i] * alpha;
+                        }
+                        in_bypass = true;
+                    }
+                } else {
+                    silent_render_run = 0;
+                }
+            }
         }
         if let Some((be, ae, re)) = energies.as_mut() {
             be[rel_frame] = mean_square(&cap_in[..count]);
             ae[rel_frame] = mean_square(&out[out_start..out_end]);
-            re[rel_frame] = mean_square(&render_slice[..count]);
+            re[rel_frame] = render_e;
         }
     }
     Ok(())
@@ -795,6 +918,71 @@ mod tests {
             assert!(
                 erle >= AEC_MIN_ERLE_DB,
                 "{label} ERLE {erle:.1} dB < {AEC_MIN_ERLE_DB}"
+            );
+        }
+    }
+
+    #[test]
+    fn far_end_silence_bypass_preserves_erle_near_end_and_energy_consistency() {
+        let rate = 16_000u32;
+        let frame = frame_len(rate);
+        // 16 s track: far-end active [0..4 s] and [11..16 s], silent [4..11 s],
+        // with near-end speech during [6..9 s] (deep inside the bypass span).
+        let len = 16 * rate as usize;
+        let mut system = vec![0.0f32; len];
+        let burst1 = crate::synth::noise(4 * rate as usize, -20.0, 201);
+        let burst2 = crate::synth::noise(5 * rate as usize, -20.0, 202);
+        system[..4 * rate as usize].copy_from_slice(&burst1);
+        system[11 * rate as usize..].copy_from_slice(&burst2);
+
+        let delay = 320usize; // 20 ms
+        let mut mic = crate::synth::noise(len, -70.0, 203);
+        for i in delay..len {
+            mic[i] += 0.45 * system[i - delay];
+        }
+        let near = crate::synth::noise(3 * rate as usize, -18.0, 204);
+        for (m, &s) in mic[6 * rate as usize..9 * rate as usize]
+            .iter_mut()
+            .zip(&near)
+        {
+            *m += s;
+        }
+
+        let sys_e = frame_energies(&system, frame);
+        let sys_active = energy_vad(&sys_e, &VadConfig::default());
+        let alignment = Alignment {
+            offset_s: delay as f64 / f64::from(rate),
+            drift_ppm: 0.0,
+            windows: Vec::new(),
+        };
+        let reference = AlignedReference::new(&system, len, rate, &alignment, 0.01);
+        let out =
+            run_aec_aligned_with_plan(&mic, &reference, rate, 10, true, &sys_active, 1, 1).unwrap();
+
+        let n_frames = len / frame;
+        // Both pre-bypass and post-bypass far-end spans must maintain strong ERLE.
+        for (label, from, to) in [
+            ("pre_bypass", 220usize, 390usize),
+            ("post_bypass", 1150, 1580),
+        ] {
+            let mut mask = vec![false; n_frames];
+            mask[from..to].fill(true);
+            let erle = erle_db(&mic, &out.cancelled, rate, &mask).expect(label);
+            assert!(
+                erle >= AEC_MIN_ERLE_DB,
+                "{label} ERLE {erle:.1} dB < {AEC_MIN_ERLE_DB}"
+            );
+        }
+        // Near-end speech inside the bypassed span must pass through untouched.
+        let near_range = 6 * rate as usize..9 * rate as usize;
+        assert_eq!(out.cancelled[near_range.clone()], mic[near_range]);
+
+        // Frame energies reported by `run_aec_chunk` must match recomputed energies.
+        let recomputed = frame_energies(&out.cancelled, frame);
+        for (i, (&got, &want)) in out.after_e.iter().zip(&recomputed).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6 * want.max(1.0),
+                "frame {i}: got {got} != want {want}"
             );
         }
     }

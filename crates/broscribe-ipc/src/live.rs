@@ -209,10 +209,24 @@ fn encode_frame_into(frame: &Frame, compact: bool, buf: &mut Vec<u8>) -> io::Res
                     let payload_bytes = f.samples.len() * 4;
                     buf.reserve(FRAME_HEADER_BYTES + payload_bytes);
                     write_header(buf, track, KIND_AUDIO, f.start_sample, count);
-                    buf.resize(FRAME_HEADER_BYTES + payload_bytes, 0);
-                    let (dst_chunks, _) = buf[FRAME_HEADER_BYTES..].as_chunks_mut::<4>();
-                    for (dst, &s) in dst_chunks.iter_mut().zip(&f.samples) {
-                        *dst = s.to_le_bytes();
+                    #[cfg(target_endian = "little")]
+                    {
+                        // SAFETY: `f32` has no padding and `u8` has alignment 1.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                f.samples.as_ptr().cast::<u8>(),
+                                payload_bytes,
+                            )
+                        };
+                        buf.extend_from_slice(bytes);
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    {
+                        buf.resize(FRAME_HEADER_BYTES + payload_bytes, 0);
+                        let (dst_chunks, _) = buf[FRAME_HEADER_BYTES..].as_chunks_mut::<4>();
+                        for (dst, &s) in dst_chunks.iter_mut().zip(&f.samples) {
+                            *dst = s.to_le_bytes();
+                        }
                     }
                 }
             }
@@ -308,22 +322,37 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             start_sample
                 .checked_add(n as u64)
                 .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
-            let mut samples = Vec::with_capacity(n);
-            let mut buf = [0u8; 4096];
-            let mut rem = n;
-            while rem > 0 {
-                let take = rem.min(buf.len() / 4);
-                let slice = &mut buf[..take * 4];
-                r.read_exact(slice)?;
-                samples.extend(
-                    slice
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes(*c)),
-                );
-                rem -= take;
-            }
+            #[cfg(target_endian = "little")]
+            let samples = {
+                let mut samples = vec![0.0f32; n];
+                // SAFETY: `samples` is initialized, exclusively borrowed, `u8`
+                // has alignment 1, and every 4-byte bit pattern is a valid `f32`.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast::<u8>(), n * 4)
+                };
+                r.read_exact(bytes)?;
+                samples
+            };
+            #[cfg(not(target_endian = "little"))]
+            let samples = {
+                let mut samples = Vec::with_capacity(n);
+                let mut buf = [0u8; 4096];
+                let mut rem = n;
+                while rem > 0 {
+                    let take = rem.min(buf.len() / 4);
+                    let slice = &mut buf[..take * 4];
+                    r.read_exact(slice)?;
+                    samples.extend(
+                        slice
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c)),
+                    );
+                    rem -= take;
+                }
+                samples
+            };
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
                 start_sample,
@@ -337,7 +366,7 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
                 .checked_add(n as u64)
                 .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
             let mut samples = Vec::with_capacity(n);
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 65_536];
             let mut rem = n;
             while rem > 0 {
                 let take = rem.min(buf.len() / 2);

@@ -81,6 +81,76 @@ pub fn placements(manifest: &SessionManifest, track: Track) -> Vec<Placement> {
     out
 }
 
+/// Indexed placements with prefix-max end times for exact `O(log N)`
+/// [`Self::journal_point`] queries even across arbitrarily long gaps or
+/// nested/overlapping intervals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlacementIndex {
+    placements: Vec<Placement>,
+    prefix_max_end: Vec<u64>,
+}
+
+impl PlacementIndex {
+    pub fn from_placements(placements: Vec<Placement>) -> Self {
+        let mut prefix_max_end = Vec::with_capacity(placements.len());
+        let mut max_end = 0u64;
+        for p in &placements {
+            max_end = max_end.max(p.end());
+            prefix_max_end.push(max_end);
+        }
+        Self {
+            placements,
+            prefix_max_end,
+        }
+    }
+
+    pub fn placements(&self) -> &[Placement] {
+        &self.placements
+    }
+
+    pub fn push(&mut self, p: Placement) {
+        let max_end = self
+            .prefix_max_end
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(p.end());
+        self.placements.push(p);
+        self.prefix_max_end.push(max_end);
+    }
+
+    /// Exact `O(log N)` equivalent of [`journal_point`].
+    pub fn journal_point(&self, sample: u64) -> Option<JournalPoint> {
+        let hi = self.placements.partition_point(|p| p.start <= sample);
+        let mut end_match: Option<&Placement> = None;
+        let mut found: Option<&Placement> = None;
+        for i in (0..hi).rev() {
+            if self.prefix_max_end[i] < sample {
+                break;
+            }
+            let p = &self.placements[i];
+            if p.start <= sample && sample < p.end() {
+                found = Some(p);
+                break;
+            }
+            if end_match.is_none() && p.end() == sample {
+                end_match = Some(p);
+            }
+        }
+        point_from_placement(found.or(end_match)?, sample)
+    }
+}
+
+#[inline]
+fn point_from_placement(p: &Placement, sample: u64) -> Option<JournalPoint> {
+    let step = f64::from(p.rate) / f64::from(LIVE_SAMPLE_RATE);
+    let frame = ((sample - p.start) as f64 * step).round() as u64;
+    Some(JournalPoint {
+        seq: p.seq,
+        frame: frame.min(p.frames),
+    })
+}
+
 /// The journal position of live sample `sample`: the latest placement that
 /// holds it (host-time jitter can make neighbours overlap by a sample), or
 /// whose end it is.
@@ -88,11 +158,13 @@ pub fn journal_point(placements: &[Placement], sample: u64) -> Option<JournalPoi
     // Placements from [`placements`] are ordered by monotonic recording start
     // time, so only entries with `start <= sample` can contain or end at
     // `sample`.
-    debug_assert!(placements.windows(2).all(|w| w[0].start <= w[1].start));
     let hi = placements.partition_point(|p| p.start <= sample);
     let mut end_match: Option<&Placement> = None;
     let mut found: Option<&Placement> = None;
+    let mut prev_start = u64::MAX;
     for p in placements[..hi].iter().rev() {
+        debug_assert!(p.start <= prev_start);
+        prev_start = p.start;
         if p.start <= sample && sample < p.end() {
             found = Some(p);
             break;
@@ -101,13 +173,7 @@ pub fn journal_point(placements: &[Placement], sample: u64) -> Option<JournalPoi
             end_match = Some(p);
         }
     }
-    let p = found.or(end_match)?;
-    let step = f64::from(p.rate) / f64::from(LIVE_SAMPLE_RATE);
-    let frame = ((sample - p.start) as f64 * step).round() as u64;
-    Some(JournalPoint {
-        seq: p.seq,
-        frame: frame.min(p.frames),
-    })
+    point_from_placement(found.or(end_match)?, sample)
 }
 
 #[cfg(test)]
@@ -153,5 +219,47 @@ mod tests {
             }
         );
         assert!(placements(&manifest, Track::Mic).is_empty());
+    }
+
+    #[test]
+    fn placement_index_matches_linear_scan_on_gaps_and_nested_intervals() {
+        let list = vec![
+            Placement {
+                seq: 0,
+                segment: 0,
+                start: 0,
+                len: 1_000,
+                frames: 3_000,
+                rate: 48_000,
+            },
+            // Pathological nested interval inside seq 0.
+            Placement {
+                seq: 1,
+                segment: 0,
+                start: 100,
+                len: 50,
+                frames: 150,
+                rate: 48_000,
+            },
+            // Regular chunk after a gap [1000..2000).
+            Placement {
+                seq: 2,
+                segment: 0,
+                start: 2_000,
+                len: 500,
+                frames: 1_500,
+                rate: 48_000,
+            },
+        ];
+        let index = PlacementIndex::from_placements(list.clone());
+        for sample in [
+            0, 99, 100, 149, 150, 500, 999, 1_000, 1_500, 2_000, 2_500, 3_000,
+        ] {
+            assert_eq!(
+                index.journal_point(sample),
+                journal_point(&list, sample),
+                "sample={sample}"
+            );
+        }
     }
 }

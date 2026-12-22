@@ -173,6 +173,8 @@ pub fn process_echo<'a>(
     // bar (owned, so it is gated in place), plus any precomputed frame
     // energies from the AEC pass so gating avoids rescanning any track.
     let mut precomputed_energies: Option<PrecomputedEnergies> = None;
+    let mut disproven_echo_mask: Option<Vec<bool>> = None;
+    let try_direct = report.alignment.is_measured();
     let gate_input: Cow<'a, [f32]> = match requested {
         EchoHandling::None => unreachable!("returned above"),
         EchoHandling::ResidueGating => Cow::Borrowed(mic),
@@ -204,13 +206,21 @@ pub fn process_echo<'a>(
                     report.erle_db = erle_m.erle_db;
                     match erle_m.erle_db {
                         Some(e) if e >= cfg.min_erle_db => {
-                            if frames_carry_echo(mic, &reference, &erle_m.measured, rate, cfg) {
+                            if frames_carry_echo(
+                                mic,
+                                &reference,
+                                &erle_m.measured,
+                                rate,
+                                cfg,
+                                try_direct,
+                            ) {
                                 report.applied = EchoHandling::FullAec;
                                 return Ok(EchoResult {
                                     mic: Cow::Owned(aec_out.cancelled),
                                     report,
                                 });
                             }
+                            disproven_echo_mask = Some(erle_m.measured);
                             // The canceller removed sound that is not the
                             // system's (near-end it took for echo): its output
                             // is dropped and the captured mic is gated.
@@ -276,7 +286,9 @@ pub fn process_echo<'a>(
         Some("no mic sound where the system track plays")
     } else if !decisions.gated.contains(&true) {
         Some("no mic frame is explained by the system track")
-    } else if frames_carry_echo(mic, &reference, &decisions.gated, rate, cfg) {
+    } else if disproven_echo_mask.as_deref() == Some(decisions.gated.as_slice()) {
+        Some("the mic frames to gate do not carry the system track's sound")
+    } else if frames_carry_echo(mic, &reference, &decisions.gated, rate, cfg, try_direct) {
         None
     } else {
         Some("the mic frames to gate do not carry the system track's sound")
@@ -366,6 +378,7 @@ fn window_carries_echo(
     max_lag: usize,
     lead_lag: isize,
     min_peak: f64,
+    try_direct: bool,
     correlator: &mut Correlator,
     m: &mut Vec<f32>,
     r: &mut Vec<f32>,
@@ -413,25 +426,28 @@ fn window_carries_echo(
     if !scale.is_finite() || scale <= 0.0 {
         return false;
     }
-    // Fast direct check around the aligned render lead (±4 samples): any single
-    // lag reaching `min_peak` guarantees the full lag max does too, skipping
-    // the 524k-point FFT on echo-bearing tracks.
-    let max_lag_i = (max_lag as isize).min(win_len as isize - 1);
-    let eff_min = min_lag.max(-max_lag_i);
-    for delta in [0isize, -1, 1, -2, 2, -3, 3, -4, 4] {
-        let lag = lead_lag + delta;
-        if lag < eff_min || lag > max_lag_i {
-            continue;
-        }
-        let dot = if lag >= 0 {
-            let d = lag as usize;
-            dot_f64_8(&r[..win_len - d], &m[d..])
-        } else {
-            let d = lag.unsigned_abs();
-            dot_f64_8(&r[d..], &m[..win_len - d])
-        };
-        if dot.abs() / scale >= min_peak {
-            return true;
+    // Fast direct check around the aligned render lead (±4 samples) when an
+    // alignment was measured: any single lag reaching `min_peak` guarantees
+    // the full lag max does too, skipping the FFT on echo-bearing tracks while
+    // avoiding wasted speculative dot products on unaligned non-echo tracks.
+    if try_direct {
+        let max_lag_i = (max_lag as isize).min(win_len as isize - 1);
+        let eff_min = min_lag.max(-max_lag_i);
+        for delta in [0isize, -1, 1, -2, 2, -3, 3, -4, 4] {
+            let lag = lead_lag + delta;
+            if lag < eff_min || lag > max_lag_i {
+                continue;
+            }
+            let dot = if lag >= 0 {
+                let d = lag as usize;
+                dot_f64_8(&r[..win_len - d], &m[d..])
+            } else {
+                let d = lag.unsigned_abs();
+                dot_f64_8(&r[d..], &m[..win_len - d])
+            };
+            if dot.abs() / scale >= min_peak {
+                return true;
+            }
         }
     }
     correlator
@@ -448,6 +464,7 @@ fn frames_carry_echo(
     frames: &[bool],
     rate: u32,
     cfg: &EchoConfig,
+    try_direct: bool,
 ) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -487,6 +504,7 @@ fn frames_carry_echo(
             max_lag,
             lead_lag,
             min_peak,
+            try_direct,
             &mut correlator,
             &mut m,
             &mut r,
@@ -519,6 +537,7 @@ fn frames_carry_echo(
                 max_lag,
                 lead_lag,
                 min_peak,
+                try_direct,
                 &mut correlator,
                 &mut m,
                 &mut r,
@@ -551,6 +570,7 @@ fn frames_carry_echo(
                         max_lag,
                         lead_lag,
                         min_peak,
+                        try_direct,
                         &mut local_corr,
                         &mut local_m,
                         &mut local_r,

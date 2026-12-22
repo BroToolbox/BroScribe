@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use broscribe_capture::anchors::{journal_point, placements};
+use broscribe_capture::anchors::{PlacementIndex, placements};
 use broscribe_capture::journal::{self, Track as CaptureTrack};
 #[cfg(test)]
 use broscribe_core::config::Config;
@@ -957,7 +957,8 @@ pub fn attribute<G>(
             published.extend(board.refresh_evidence(&after, &names));
         }
         let manifest = journal::load_manifest(&preview.journal_dir).map_err(fail)?;
-        let placed = placements(&manifest, capture_track(turn.track));
+        let placed =
+            PlacementIndex::from_placements(placements(&manifest, capture_track(turn.track)));
         let decision = record_decision(
             tx,
             &params.session_id,
@@ -971,8 +972,8 @@ pub fn attribute<G>(
                     track: turn.track.as_str().to_owned(),
                     from_sample: turn.from_sample,
                     to_sample: turn.to_sample,
-                    from: journal_point(&placed, turn.from_sample),
-                    to: journal_point(&placed, turn.to_sample),
+                    from: placed.journal_point(turn.from_sample),
+                    to: placed.journal_point(turn.to_sample),
                 },
             },
         )

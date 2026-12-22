@@ -210,49 +210,98 @@ pub fn estimate_alignment(
         }
         None
     };
-    let workers = if spans.len() >= 4 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 12)
-            .min(spans.len())
-    } else {
-        1
+    let eval_batch = |batch: &[(usize, usize)]| -> Vec<WindowLag> {
+        let workers = if batch.len() >= 4 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 12)
+                .min(batch.len())
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut correlator = Correlator::new();
+            batch
+                .iter()
+                .filter_map(|&span| eval_span(&mut correlator, span))
+                .collect()
+        } else {
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let next = AtomicUsize::new(0);
+            let next_ref = &next;
+            let slots: Vec<Mutex<Option<WindowLag>>> =
+                (0..batch.len()).map(|_| Mutex::new(None)).collect();
+            let slots_ref = &slots;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        let mut local = Correlator::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= batch.len() {
+                                break;
+                            }
+                            if let Some(w) = eval_span(&mut local, batch[idx]) {
+                                *slots_ref[idx].lock().expect("window lag slot") = Some(w);
+                            }
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().expect("window lag slot"))
+                .collect()
+        }
     };
-    let mut windows: Vec<WindowLag> = if workers <= 1 {
-        let mut correlator = Correlator::new();
-        spans
-            .into_iter()
-            .filter_map(|span| eval_span(&mut correlator, span))
-            .collect()
-    } else {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let next = AtomicUsize::new(0);
-        let next_ref = &next;
-        let spans_ref = &spans;
-        let slots: Vec<Mutex<Option<WindowLag>>> =
-            (0..spans.len()).map(|_| Mutex::new(None)).collect();
-        let slots_ref = &slots;
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(move || {
-                    let mut local = Correlator::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= spans_ref.len() {
-                            break;
-                        }
-                        if let Some(w) = eval_span(&mut local, spans_ref[idx]) {
-                            *slots_ref[idx].lock().expect("window lag slot") = Some(w);
-                        }
-                    }
-                });
+
+    // Adaptive two-stage stratified probing on long recordings (`spans.len() > 16`):
+    // probe 12 evenly spaced spans covering `[0..end]`. If at least 6 correlate
+    // with unanimous agreement (`<= outlier_s`), plausible drift, and >= 50%
+    // track span coverage, return directly without scanning the other 90% of
+    // windows. Otherwise evaluate every remaining span so sparse speech or
+    // mid-call delay jumps get exact full-track coverage.
+    const STRATIFIED_MIN_SPANS: usize = 16;
+    const PROBE_COUNT: usize = 12;
+    const MIN_PROBES_FOR_EARLY_EXIT: usize = 6;
+    let mut windows: Vec<WindowLag> = if spans.len() > STRATIFIED_MIN_SPANS {
+        let mut is_probe = vec![false; spans.len()];
+        let mut probe_spans = Vec::with_capacity(PROBE_COUNT);
+        for i in 0..PROBE_COUNT {
+            let idx = (i * (spans.len() - 1)) / (PROBE_COUNT - 1);
+            if !is_probe[idx] {
+                is_probe[idx] = true;
+                probe_spans.push(spans[idx]);
             }
-        });
-        slots
+        }
+        let mut probed = eval_batch(&probe_spans);
+        if probed.len() >= MIN_PROBES_FOR_EARLY_EXIT {
+            let (offset, slope) = fit(&probed);
+            let drift_ppm = slope * 1e6;
+            let all_agree = probed
+                .iter()
+                .all(|w| (w.lag_s - (offset + slope * w.center_s)).abs() <= cfg.outlier_s);
+            let candidate = Alignment {
+                offset_s: offset,
+                drift_ppm,
+                windows: probed.clone(),
+            };
+            let track_len_s = len as f64 / fs;
+            if all_agree && candidate.is_consistent_linear_fit(track_len_s, cfg.window_s) {
+                return Some(candidate);
+            }
+        }
+        let rest_spans: Vec<(usize, usize)> = spans
             .into_iter()
-            .filter_map(|m| m.into_inner().expect("window lag slot"))
-            .collect()
+            .enumerate()
+            .filter_map(|(i, span)| (!is_probe[i]).then_some(span))
+            .collect();
+        probed.extend(eval_batch(&rest_spans));
+        probed.sort_by(|a, b| a.center_s.total_cmp(&b.center_s));
+        probed
+    } else {
+        eval_batch(&spans)
     };
     if windows.is_empty() {
         return None;
@@ -783,5 +832,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stratified_alignment_handles_long_consistent_and_midcall_jump() {
+        // 20 windows (window_s = 2.0, hop_s = 2.0 => 40 s > STRATIFIED_MIN_SPANS = 16).
+        let len = 40 * RATE as usize;
+        let system = crate::synth::noise(len, -20.0, 51);
+        let delay1 = 400usize; // 25 ms
+        let mut mic = crate::synth::noise(len, -70.0, 52);
+        for (m, s) in mic[delay1..].iter_mut().zip(&system) {
+            *m += 0.45 * s;
+        }
+        let cfg = AlignConfig {
+            window_s: 2.0,
+            hop_s: 2.0,
+            ..AlignConfig::default()
+        };
+        let consistent = estimate_alignment(&mic, &system, RATE, &cfg).expect("consistent");
+        assert!(
+            consistent.windows.len() <= 12,
+            "stratified probe should short-circuit on unanimous linear track: got {}",
+            consistent.windows.len()
+        );
+        assert!(consistent.is_consistent_linear_fit(40.0, 2.0));
+        assert!((consistent.offset_s - delay1 as f64 / f64::from(RATE)).abs() < 1e-4);
+
+        // Now inject a mid-call delay jump from 25 ms to 180 ms at 20 s:
+        // stratified probe must detect disagreement and fall back to all 20 windows.
+        let delay2 = 2_880usize; // 180 ms
+        let jump = 20 * RATE as usize;
+        let mut mic_jump = crate::synth::noise(len, -70.0, 53);
+        for i in delay1..jump {
+            mic_jump[i] += 0.45 * system[i - delay1];
+        }
+        for i in jump.max(delay2)..len {
+            mic_jump[i] += 0.45 * system[i - delay2];
+        }
+        let jumped = estimate_alignment(&mic_jump, &system, RATE, &cfg).expect("jumped");
+        assert!(
+            jumped.windows.len() > 12,
+            "mid-call jump must trigger full Stage 2 scan: got {} windows",
+            jumped.windows.len()
+        );
+        assert!(!jumped.is_consistent_linear_fit(40.0, 2.0));
     }
 }

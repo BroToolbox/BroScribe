@@ -6,10 +6,142 @@
 //! linear interpolation between phases. The kernel is centred on each output
 //! instant, so resampling adds no delay. An exact 1:1 ratio is a copy.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 /// Zero crossings of the sinc on each side.
 const ZERO_CROSSINGS: usize = 16;
 /// Table entries per input sample.
 const PHASES: usize = 256;
+/// Maximum number of immutable polyphase kernels kept in the process cache.
+const MAX_CACHED_KERNELS: usize = 32;
+
+struct CachedKernel {
+    passthrough: bool,
+    int_step: Option<u64>,
+    rational: Option<(u64, u64)>,
+    half: usize,
+    stride: usize,
+    poly: Arc<[f32]>,
+}
+
+type KernelCacheMap = HashMap<(u64, u64), Arc<CachedKernel>>;
+
+static KERNEL_CACHE: LazyLock<Mutex<KernelCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn build_or_cached_kernel(in_rate: f64, out_rate: f64) -> Arc<CachedKernel> {
+    let key = (in_rate.to_bits(), out_rate.to_bits());
+    {
+        let cache = KERNEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = cache.get(&key) {
+            return Arc::clone(k);
+        }
+    }
+    let step = in_rate / out_rate;
+    let passthrough = (step - 1.0).abs() < 1e-12;
+    let rounded = step.round();
+    let int_step =
+        (!passthrough && (2.0..=1e6).contains(&rounded) && (step - rounded).abs() < 1e-12)
+            .then_some(rounded as u64);
+    let rational = (!passthrough && int_step.is_none())
+        .then(|| exact_rational(step))
+        .flatten();
+    // Cut-off as a fraction of the input Nyquist frequency.
+    let fc = 0.95 * (1.0 / step).min(1.0);
+    let half = if passthrough {
+        0
+    } else {
+        (ZERO_CROSSINGS as f64 / fc).ceil() as usize
+    };
+    let taps = 2 * half;
+    let stride = taps.next_multiple_of(16);
+    let poly: Arc<[f32]> = if passthrough {
+        Arc::from([])
+    } else if int_step.is_some() {
+        // Exact integer step lands on `frac == 0` (`q == PHASES`) for every
+        // output sample: `idx = (k + 1) * PHASES`, `t = (k + 1) - half`.
+        let half_f = half as f64;
+        let mut row = vec![0.0f32; stride];
+        for (k, slot) in row.iter_mut().take(taps.saturating_sub(1)).enumerate() {
+            let t = (k + 1) as f64 - half_f;
+            *slot = blackman_sinc_weight(t, fc, half_f);
+        }
+        Arc::from(row)
+    } else {
+        let max_idx = taps * PHASES;
+        let mid_idx = half * PHASES;
+        let half_f = half as f64;
+        let inv_phases = 1.0 / PHASES as f64;
+        // Even symmetry around `t = 0`: `w(max_idx - idx) == w(idx)` halves
+        // trigonometric evaluations during construction.
+        let mut half_weights = Vec::with_capacity(mid_idx + 1);
+        for idx in 0..=mid_idx {
+            let t = idx as f64 * inv_phases - half_f;
+            half_weights.push(blackman_sinc_weight(t, fc, half_f));
+        }
+        let sample_weight = |idx: usize| -> f32 {
+            if idx < max_idx {
+                half_weights[idx.min(max_idx - idx)]
+            } else {
+                0.0
+            }
+        };
+        if let Some((num, den)) = rational {
+            // Pre-interpolate each exact rational phase `m = 0..den` from
+            // the 256-phase table so outputs match the general table within
+            // floating-point rounding while cutting runtime FMAs in half.
+            let den_usize = den as usize;
+            let mut poly = vec![0.0f32; den_usize * stride];
+            for m in 0..den_usize {
+                let frac = ((m as u64 * num) % den) as f64 / den as f64;
+                let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
+                let q = u.floor() as usize;
+                let row = &mut poly[m * stride..m * stride + taps];
+                if q >= PHASES {
+                    for (k, slot) in row.iter_mut().enumerate() {
+                        *slot = sample_weight(k * PHASES + PHASES);
+                    }
+                } else {
+                    let f = (u - q as f64) as f32;
+                    let one_minus_f = 1.0 - f;
+                    for (k, slot) in row.iter_mut().enumerate() {
+                        let w0 = sample_weight(k * PHASES + q);
+                        let w1 = sample_weight(k * PHASES + q + 1);
+                        *slot = w0 * one_minus_f + w1 * f;
+                    }
+                }
+            }
+            Arc::from(poly)
+        } else {
+            let mut poly = vec![0.0f32; (PHASES + 1) * stride];
+            for q in 0..=PHASES {
+                let row = &mut poly[q * stride..q * stride + taps];
+                for (k, slot) in row.iter_mut().enumerate() {
+                    *slot = sample_weight(k * PHASES + q);
+                }
+            }
+            Arc::from(poly)
+        }
+    };
+    let kernel = Arc::new(CachedKernel {
+        passthrough,
+        int_step,
+        rational,
+        half,
+        stride,
+        poly,
+    });
+    // Cache exact/standard rate pairs (`passthrough`, integer, or small rational
+    // ratios) so arbitrary skew-corrected fractional rates never evict them.
+    if passthrough || int_step.is_some() || rational.is_some() {
+        let mut cache = KERNEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_KERNELS {
+            cache.clear();
+        }
+        return Arc::clone(cache.entry(key).or_insert(kernel));
+    }
+    kernel
+}
 
 pub struct Resampler {
     /// Input samples per output sample.
@@ -29,8 +161,8 @@ pub struct Resampler {
     /// zero weights so interior dot products run in pure 16-lane FMA chunks
     /// with no scalar remainder loop.
     stride: usize,
-    /// Polyphase kernel rows of length `stride`.
-    poly: Vec<f32>,
+    /// Polyphase kernel rows of length `stride` (shared via `Arc` for cached rates).
+    poly: Arc<[f32]>,
     buf: Vec<f32>,
     /// Index of the first live sample in `buf`.
     head: usize,
@@ -79,99 +211,15 @@ impl Resampler {
     /// for skew-corrected rates).
     pub fn new(in_rate: f64, out_rate: f64) -> Self {
         let step = in_rate / out_rate;
-        let passthrough = (step - 1.0).abs() < 1e-12;
-        let rounded = step.round();
-        let int_step =
-            (!passthrough && (2.0..=1e6).contains(&rounded) && (step - rounded).abs() < 1e-12)
-                .then_some(rounded as u64);
-        let rational = (!passthrough && int_step.is_none())
-            .then(|| exact_rational(step))
-            .flatten();
-        // Cut-off as a fraction of the input Nyquist frequency.
-        let fc = 0.95 * (1.0 / step).min(1.0);
-        let half = if passthrough {
-            0
-        } else {
-            (ZERO_CROSSINGS as f64 / fc).ceil() as usize
-        };
-        let taps = 2 * half;
-        let stride = taps.next_multiple_of(16);
-        let poly = if passthrough {
-            Vec::new()
-        } else if int_step.is_some() {
-            // Exact integer step lands on `frac == 0` (`q == PHASES`) for every
-            // output sample: `idx = (k + 1) * PHASES`, `t = (k + 1) - half`.
-            let half_f = half as f64;
-            let mut row = vec![0.0f32; stride];
-            for (k, slot) in row.iter_mut().take(taps.saturating_sub(1)).enumerate() {
-                let t = (k + 1) as f64 - half_f;
-                *slot = blackman_sinc_weight(t, fc, half_f);
-            }
-            row
-        } else {
-            let max_idx = taps * PHASES;
-            let mid_idx = half * PHASES;
-            let half_f = half as f64;
-            let inv_phases = 1.0 / PHASES as f64;
-            // Even symmetry around `t = 0`: `w(max_idx - idx) == w(idx)` halves
-            // trigonometric evaluations during construction.
-            let mut half_weights = Vec::with_capacity(mid_idx + 1);
-            for idx in 0..=mid_idx {
-                let t = idx as f64 * inv_phases - half_f;
-                half_weights.push(blackman_sinc_weight(t, fc, half_f));
-            }
-            let sample_weight = |idx: usize| -> f32 {
-                if idx < max_idx {
-                    half_weights[idx.min(max_idx - idx)]
-                } else {
-                    0.0
-                }
-            };
-            if let Some((num, den)) = rational {
-                // Pre-interpolate each exact rational phase `m = 0..den` from
-                // the 256-phase table so outputs match the general table within
-                // floating-point rounding while cutting runtime FMAs in half.
-                let den_usize = den as usize;
-                let mut poly = vec![0.0f32; den_usize * stride];
-                for m in 0..den_usize {
-                    let frac = ((m as u64 * num) % den) as f64 / den as f64;
-                    let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
-                    let q = u.floor() as usize;
-                    let row = &mut poly[m * stride..m * stride + taps];
-                    if q >= PHASES {
-                        for (k, slot) in row.iter_mut().enumerate() {
-                            *slot = sample_weight(k * PHASES + PHASES);
-                        }
-                    } else {
-                        let f = (u - q as f64) as f32;
-                        let one_minus_f = 1.0 - f;
-                        for (k, slot) in row.iter_mut().enumerate() {
-                            let w0 = sample_weight(k * PHASES + q);
-                            let w1 = sample_weight(k * PHASES + q + 1);
-                            *slot = w0 * one_minus_f + w1 * f;
-                        }
-                    }
-                }
-                poly
-            } else {
-                let mut poly = vec![0.0f32; (PHASES + 1) * stride];
-                for q in 0..=PHASES {
-                    let row = &mut poly[q * stride..q * stride + taps];
-                    for (k, slot) in row.iter_mut().enumerate() {
-                        *slot = sample_weight(k * PHASES + q);
-                    }
-                }
-                poly
-            }
-        };
+        let kernel = build_or_cached_kernel(in_rate, out_rate);
         Self {
             step,
-            passthrough,
-            int_step,
-            rational,
-            half,
-            stride,
-            poly,
+            passthrough: kernel.passthrough,
+            int_step: kernel.int_step,
+            rational: kernel.rational,
+            half: kernel.half,
+            stride: kernel.stride,
+            poly: Arc::clone(&kernel.poly),
             buf: Vec::new(),
             head: 0,
             buf_start: 0,
@@ -211,10 +259,43 @@ impl Resampler {
         out.resize(len, 0.0);
         self.fed = input.len() as u64;
         self.ended = true;
-        let mut produced = 0u64;
-        let filled = self.pull_from_slice(input, 0, input.len() as i64, true, &mut produced, out);
-        self.produced = produced;
-        out.truncate(filled);
+        let workers = if len >= 65_536 && input.len() >= 131_072 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 8)
+                .min(len / 16_384)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut produced = 0u64;
+            let filled =
+                self.pull_from_slice(input, 0, input.len() as i64, true, &mut produced, out);
+            self.produced = produced;
+            out.truncate(filled);
+        } else {
+            let per_worker = len.div_ceil(workers);
+            let input_len = input.len() as i64;
+            let resampler = &*self;
+            std::thread::scope(|s| {
+                for (idx, chunk) in out.chunks_mut(per_worker).enumerate() {
+                    let start = (idx * per_worker) as u64;
+                    s.spawn(move || {
+                        let mut produced = start;
+                        let filled = resampler.pull_from_slice(
+                            input,
+                            0,
+                            input_len,
+                            true,
+                            &mut produced,
+                            chunk,
+                        );
+                        debug_assert_eq!(filled, chunk.len());
+                    });
+                }
+            });
+            self.produced = len as u64;
+        }
     }
 
     /// Output length for `input_frames` input samples.
@@ -457,8 +538,51 @@ impl Resampler {
             prod += 1;
         }
         // Branchless padded interior (pure 16-lane FMA SIMD, zero remainder).
+        // When `step` is close to a small integer (e.g. skew-corrected
+        // 48 kHz -> 16 kHz where `step ≈ 3.00015`), batch 8 consecutive outputs
+        // sharing phase index `q` so each weight row is read from L1 once per
+        // 8 outputs instead of alternating two rows per sample.
         assert!(self.poly.len() >= (PHASES + 1) * stride);
+        let nearest_step = self.step.round();
+        let near_int_step = (self.step - nearest_step).abs() < 0.01 && nearest_step >= 1.0;
+        let k_step = nearest_step as i64;
         while n < out.len() {
+            if near_int_step && n + 8 <= out.len() {
+                let p0 = prod as f64 * self.step;
+                let p7 = (prod + 7) as f64 * self.step;
+                let base0 = p0.floor() as i64;
+                let base7 = p7.floor() as i64;
+                if base7 <= max_interior_base && base7 == base0 + 7 * k_step {
+                    let u0 = ((1.0 - (p0 - base0 as f64)) * PHASES as f64).max(0.0);
+                    let u7 = ((1.0 - (p7 - base7 as f64)) * PHASES as f64).max(0.0);
+                    let q0 = (u0 as usize).min(PHASES);
+                    let q7 = (u7 as usize).min(PHASES);
+                    if q0 == q7 && q0 < PHASES {
+                        let w0 = &self.poly[q0 * stride..(q0 + 1) * stride];
+                        let w1 = &self.poly[(q0 + 1) * stride..(q0 + 2) * stride];
+                        let off0 = (base0 + 1 - half - buf_start) as usize;
+                        let step_u = k_step as usize;
+                        let mut s0 = [0.0f32; 8];
+                        for (k, slot) in s0.iter_mut().enumerate() {
+                            let off = off0 + k * step_u;
+                            *slot = dot_padded(&slice[off..off + stride], w0);
+                        }
+                        for (k, &v0) in s0.iter().enumerate() {
+                            let off = off0 + k * step_u;
+                            let v1 = dot_padded(&slice[off..off + stride], w1);
+                            let pk = (prod + k as u64) as f64 * self.step;
+                            let uk = ((1.0 - (pk - (base0 + k as i64 * k_step) as f64))
+                                * PHASES as f64)
+                                .max(0.0);
+                            let f = (uk - q0 as f64) as f32;
+                            out[n + k] = v0 * (1.0 - f) + v1 * f;
+                        }
+                        n += 8;
+                        prod += 8;
+                        continue;
+                    }
+                }
+            }
             let p = prod as f64 * self.step;
             let base = p.floor() as i64;
             if base > max_interior_base {
@@ -1128,5 +1252,45 @@ mod tests {
         assert!((emitted - 2.0).abs() < 1e-6, "emitted_s={emitted}");
         let out = sink.finish();
         assert_eq!(out.len(), 32_000);
+    }
+
+    #[test]
+    fn skewed_batched_and_parallel_process_match_direct_reference() {
+        // Long enough (> 131,072 input, > 65,536 output) to exercise both the
+        // 8-wide phase-shared SIMD path and multi-threaded `Resampler::process`.
+        let input = sine(48_000.0, 440.0, 210_000);
+        for in_rate in [48_002.4, 47_997.6] {
+            let mut r = Resampler::new(in_rate, 16_000.0);
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+
+            // Compare bit-for-bit against single-threaded streaming push/pull.
+            let mut stream = Resampler::new(in_rate, 16_000.0);
+            stream.push(&input);
+            stream.finish();
+            let mut streamed = vec![0.0f32; out.len()];
+            let n = stream.pull(&mut streamed);
+            assert_eq!(n, out.len());
+            assert_eq!(out, streamed, "parallel process must match streaming");
+
+            // Spot-check interior accuracy against direct trig reference.
+            let sample_ref = direct_reference(&input[..12_000], in_rate, 16_000.0);
+            let max_diff = out[200..3_600]
+                .iter()
+                .zip(&sample_ref[200..3_600])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "in_rate={in_rate}: max_diff={max_diff}");
+        }
+    }
+
+    #[test]
+    fn kernel_cache_reuses_standard_rates_across_instances() {
+        let a = Resampler::new(44_100.0, 16_000.0);
+        let b = Resampler::new(44_100.0, 16_000.0);
+        assert!(Arc::ptr_eq(&a.poly, &b.poly));
+        let c = Resampler::new(48_000.0, 16_000.0);
+        let d = Resampler::new(48_000.0, 16_000.0);
+        assert!(Arc::ptr_eq(&c.poly, &d.poly));
     }
 }

@@ -57,6 +57,8 @@ use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, learni
 pub const JOURNAL_DIR: &str = "journal";
 /// A session journal's manifest (the capture crate writes it).
 pub const SESSION_MANIFEST: &str = "session.json";
+/// Append-only chunk write-ahead log paired with [`SESSION_MANIFEST`] while recording.
+pub const SESSION_WAL: &str = "session.wal";
 /// Journal format version written and read by the capture crate.
 pub const SESSION_MANIFEST_VERSION: u32 = 1;
 
