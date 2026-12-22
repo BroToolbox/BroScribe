@@ -1602,7 +1602,7 @@ impl MeetingView {
         let meeting_id = self.meeting_id.clone();
         let check = cx.background_executor().spawn(async move {
             let config = Config::load(&data_dir)?;
-            let meeting = library.load_meeting(&meeting_id)?;
+            let meeting = library.load_meeting_without_words(&meeting_id)?;
             if !meeting
                 .recording
                 .as_ref()

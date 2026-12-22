@@ -7,9 +7,7 @@ use std::path::Path;
 use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{USER_REGISTRY_FILE, validate_model_id};
-
-const BUILTIN: &str = include_str!("../registry.toml");
+use crate::registry::{BUILTIN, USER_REGISTRY_FILE, validate_model_id};
 
 /// Placeholders allowed in argument values. There is deliberately none for
 /// the prompt: transcripts never go in argv.
@@ -392,7 +390,12 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     /// The providers shipped with BroScribe.
     pub fn builtin() -> Result<Self> {
-        Self::parse(BUILTIN, "built-in registry")
+        static BUILTIN_CACHE: std::sync::OnceLock<Result<ProviderRegistry>> =
+            std::sync::OnceLock::new();
+        match BUILTIN_CACHE.get_or_init(|| Self::parse(BUILTIN, "built-in registry")) {
+            Ok(reg) => Ok(reg.clone()),
+            Err(_) => Self::parse(BUILTIN, "built-in registry"),
+        }
     }
 
     /// Built-in providers with `[[provider]]` entries of `<data_dir>/models.toml` applied.

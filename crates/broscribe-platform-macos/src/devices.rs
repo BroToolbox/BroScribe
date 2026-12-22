@@ -6,6 +6,7 @@ use std::ptr::NonNull;
 
 use broscribe_platform::devices::collect_devices;
 use broscribe_platform::{DeviceDetails, DeviceInfo, DeviceTransport, Error, Result};
+use objc2::rc::autoreleasepool;
 use objc2_core_audio::*;
 use objc2_core_audio_types::{AudioStreamBasicDescription, AudioValueRange, AudioValueTranslation};
 use objc2_core_foundation::{CFRetained, CFString};
@@ -31,7 +32,7 @@ impl DeviceInfo for MacDeviceInfo {
 
     fn permission_status(&self, permission: &str) -> Result<String> {
         match permission {
-            "microphone" => {
+            "microphone" => autoreleasepool(|_| {
                 let media = objc2_foundation::NSString::from_str("soun");
                 let status: isize = unsafe {
                     objc2::msg_send![objc2::class!(AVCaptureDevice), authorizationStatusForMediaType: &*media]
@@ -42,7 +43,7 @@ impl DeviceInfo for MacDeviceInfo {
                     _ => "denied",
                 }
                 .into())
-            }
+            }),
             "system_audio" => Ok(audio_capture_tcc()
                 .map_or("not_determined", |tcc| tcc.status())
                 .into()),
@@ -52,15 +53,18 @@ impl DeviceInfo for MacDeviceInfo {
 
     fn request_permission(&self, permission: &str) -> Result<String> {
         if permission == "microphone" {
-            let media = objc2_foundation::NSString::from_str("soun");
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            let completion = block2::RcBlock::new(move |granted: objc2::runtime::Bool| {
-                let _ = send.send(granted.as_bool());
+            let receive = autoreleasepool(|_| {
+                let media = objc2_foundation::NSString::from_str("soun");
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                let completion = block2::RcBlock::new(move |granted: objc2::runtime::Bool| {
+                    let _ = send.send(granted.as_bool());
+                });
+                unsafe {
+                    let _: () = objc2::msg_send![objc2::class!(AVCaptureDevice),
+                        requestAccessForMediaType: &*media, completionHandler: &*completion];
+                }
+                receive
             });
-            unsafe {
-                let _: () = objc2::msg_send![objc2::class!(AVCaptureDevice),
-                    requestAccessForMediaType: &*media, completionHandler: &*completion];
-            }
             receive
                 .recv_timeout(std::time::Duration::from_secs(120))
                 .map(|granted| if granted { "granted" } else { "denied" }.into())
@@ -270,7 +274,7 @@ pub(crate) fn value<T: Copy>(
     Ok(unsafe { out.assume_init() })
 }
 
-fn array<T: Copy>(
+pub(crate) fn array<T: Copy>(
     id: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
@@ -333,6 +337,76 @@ pub(crate) fn string(
     let pointer = NonNull::new(raw as *mut CFString).ok_or(kAudioHardwareIllegalOperationError)?;
     // SAFETY: Core Audio CFString-valued properties transfer a +1 reference.
     Ok(unsafe { CFRetained::from_raw(pointer) }.to_string())
+}
+
+/// Shared Core Audio HAL property listener registration bundle that rolls back
+/// partial installs on error and unregisters every listener on [`Drop`].
+/// Callbacks MUST NOT dereference `client_data` (only an opaque unique token is
+/// passed so in-flight callbacks during drop can never use-after-free).
+pub(crate) struct HalListeners {
+    token: usize,
+    proc: AudioObjectPropertyListenerProc,
+    registered: Vec<(AudioObjectID, AudioObjectPropertyAddress)>,
+}
+
+impl HalListeners {
+    pub(crate) fn install(
+        proc: AudioObjectPropertyListenerProc,
+        targets: impl IntoIterator<Item = (AudioObjectID, AudioObjectPropertySelector)>,
+    ) -> std::result::Result<Self, i32> {
+        static NEXT_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut bundle = Self {
+            token,
+            proc,
+            registered: Vec::new(),
+        };
+        for (object, selector) in targets {
+            let addr = address(selector, kAudioObjectPropertyScopeGlobal);
+            // SAFETY: `proc` is a valid Core Audio listener that never
+            // dereferences `client_data`; `bundle.close()` removes every
+            // registered tuple with the exact same `(object, addr, proc, token)`.
+            let status = unsafe {
+                objc2_core_audio::AudioObjectAddPropertyListener(
+                    object,
+                    NonNull::from(&addr),
+                    proc,
+                    bundle.token as *mut c_void,
+                )
+            };
+            if status != 0 {
+                bundle.close();
+                return Err(status);
+            }
+            bundle.registered.push((object, addr));
+        }
+        Ok(bundle)
+    }
+
+    pub(crate) fn token(&self) -> usize {
+        self.token
+    }
+
+    pub(crate) fn close(&mut self) {
+        for (object, addr) in self.registered.drain(..) {
+            // SAFETY: matches the exact `(object, addr, proc, token)` passed
+            // to `AudioObjectAddPropertyListener` in `install`.
+            let _ = unsafe {
+                objc2_core_audio::AudioObjectRemovePropertyListener(
+                    object,
+                    NonNull::from(&addr),
+                    self.proc,
+                    self.token as *mut c_void,
+                )
+            };
+        }
+    }
+}
+
+impl Drop for HalListeners {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 fn data_source(id: AudioObjectID, scope: AudioObjectPropertyScope) -> Option<String> {

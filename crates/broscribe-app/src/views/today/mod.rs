@@ -334,17 +334,8 @@ impl Capture {
 }
 
 fn confirms_recording_library(daemon: &DaemonClient, open: &Path) -> bool {
-    daemon.connected
-        && daemon.panel.missed_updates.is_none()
-        && daemon.reported_library().is_some_and(|reported| {
-            reported.is_absolute()
-                && !reported
-                    .to_string_lossy()
-                    .contains(char::REPLACEMENT_CHARACTER)
-                && open
-                    .canonicalize()
-                    .is_ok_and(|open| reported.canonicalize().is_ok_and(|agent| agent == open))
-        })
+    daemon.panel.missed_updates.is_none()
+        && crate::state::verified_daemon_library(daemon, open).is_some()
 }
 
 #[derive(Default)]

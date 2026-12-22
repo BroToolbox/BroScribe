@@ -31,12 +31,17 @@ pub(super) struct CommandJob {
     cancel_flag: Arc<AtomicBool>,
     progress: tokio::sync::watch::Sender<Option<(f64, f64)>>,
     edit_history: Arc<Mutex<crate::cmd::identity_review::EditHistory>>,
-    reply: oneshot::Sender<Result<Value>>,
+    pub(super) reply: Option<oneshot::Sender<Result<Value>>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl CommandJob {
-    pub(super) fn run(self, deps: &Deps, runtime_mode: ServerRuntime) {
+    pub(super) fn run_with_reply(
+        self,
+        deps: &Deps,
+        runtime_mode: ServerRuntime,
+        reply: Arc<Mutex<Option<oneshot::Sender<Result<Value>>>>>,
+    ) {
         let Self {
             data_dir,
             library,
@@ -46,7 +51,7 @@ impl CommandJob {
             cancel_flag,
             progress,
             edit_history,
-            reply,
+            reply: _inline_reply,
             _permit,
         } = self;
         let result = (|| {
@@ -79,7 +84,9 @@ impl CommandJob {
                 }),
             }
         })();
-        let _ = reply.send(result);
+        if let Some(tx) = reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(result);
+        }
     }
 }
 
@@ -253,7 +260,7 @@ impl Server {
         command: Command,
         input: Option<String>,
     ) -> CallToolResult {
-        reply(self.run_command(ctx, command, input, false).await)
+        reply_value(self.run_command(ctx, command, input, false).await)
     }
 
     async fn command_write(
@@ -262,7 +269,7 @@ impl Server {
         command: Command,
         input: Option<String>,
     ) -> CallToolResult {
-        reply(self.run_command(ctx, command, input, true).await)
+        reply_value(self.run_command(ctx, command, input, true).await)
     }
 
     async fn run_command(
@@ -298,7 +305,7 @@ impl Server {
                 cancel_flag: cancel_flag.0.clone(),
                 progress: updates,
                 edit_history: self.edit_history.clone(),
-                reply: tx,
+                reply: Some(tx),
                 _permit: permit,
             }))).await.map_err(|_| Error::Internal("command worker closed".into()))?;
             let mut last_progress = 0.0;

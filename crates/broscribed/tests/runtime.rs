@@ -2512,3 +2512,71 @@ fn profile_builder_subprocess() {
     };
     assert!(status.success());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn current_thread_runtime_smoke_covers_background_status_subscribe_and_accessory_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("accessory-runs");
+    let accessory = synthetic_command(
+        tmp.path(),
+        "accessory-smoke",
+        &format!("printf x >> '{}'", marker.display()),
+        r#"<nul set /p "=x" >> "%~dp0accessory-runs""#,
+    );
+    let d = daemon_with_accessory(tmp.path(), Some(accessory));
+    d.start_detection(
+        Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::default()),
+        Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+        Box::new(broscribe_detect::FakeClock::new()),
+    )
+    .unwrap();
+    d.start_background();
+
+    // Status and DetectStatus run off the current-thread reactor without stalling.
+    let status = d.handle(Request::new(Call::Status)).await;
+    assert!(status.outcome.is_ok());
+    let detect = d.handle(Request::new(Call::DetectStatus)).await;
+    assert!(detect.outcome.is_ok());
+
+    // Launch accessory twice across cooldown with no subscribers: the second
+    // launch only succeeds if the async tokio::process::Command wait task
+    // observed exit and cleared `accessory_running` back to false.
+    d.launch_at_login(&broscribe_core::config::Config::default());
+    let wait_for_len = |expected: usize| {
+        let marker = marker.clone();
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if std::fs::read(&marker).is_ok_and(|b| b.len() >= expected) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            false
+        }
+    };
+    assert!(wait_for_len(1).await, "first accessory launch did not run");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    d.launch_at_login(&broscribe_core::config::Config::default());
+    assert!(
+        wait_for_len(2).await,
+        "second accessory launch did not run (accessory_running was not cleared on exit)"
+    );
+
+    // Subscribe + snapshot round-trip works cleanly on current_thread.
+    let mut sub = d.subscribe();
+    let d_snap = d.clone();
+    let snapshot = tokio::task::spawn_blocking(move || d_snap.subscription_snapshot())
+        .await
+        .unwrap();
+    assert!(matches!(snapshot.first(), Some(Event::State(_))));
+    let shown = d.handle(Request::new(Call::AppShow)).await;
+    assert_eq!(shown.outcome.unwrap()["subscribers"], 1);
+    let ev = tokio::time::timeout(Duration::from_secs(1), sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, Event::ShowMainWindow);
+    drop(sub);
+    d.finish().await;
+}

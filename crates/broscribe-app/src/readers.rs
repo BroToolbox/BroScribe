@@ -56,7 +56,7 @@ use broscribe_platform_native::NativePlatform;
 use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, CancelToken, Client, Endpoint};
 use broscribe_readers::{
     Polled, ReaderBatch, ReaderHost, ReaderSession, ReaderStartRefusal, SessionPolicy, SnapshotJob,
-    builtin_rules,
+    builtin_rules_shared,
 };
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
@@ -64,7 +64,7 @@ use gpui::{App, AppContext as _, Context, Entity, Task};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 struct Clock {
@@ -194,9 +194,7 @@ struct Incarnation {
     _claims: Vec<Acquired>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use broscribe_core::lock;
 
 /// Makes the platform's accessibility reader; called once, off GPUI's loop.
 type ReaderFactory = Box<dyn FnOnce() -> Arc<dyn AppUiReader> + Send>;
@@ -641,9 +639,9 @@ async fn prepare(
 ) -> std::result::Result<Prepared, NotPrepared> {
     use NotPrepared::Refused;
     let reader = Arc::clone(LazyLock::force(&native));
-    let rule = builtin_rules()
+    let rule = builtin_rules_shared()
         .map_err(|_| Refused(ReaderStartRefusal::Prepare))?
-        .into_iter()
+        .iter()
         .find(|rule| rule.id == app)
         .ok_or(Refused(ReaderStartRefusal::NoRule))?;
     if !reader.inner.is_trusted() {
@@ -678,9 +676,7 @@ async fn prepare(
     {
         acquired.push(claim);
     }
-    let visual_fallback_enabled = Config::load(&data_dir)
-        .map(|cfg| cfg.readers.visual_fallback_enabled())
-        .unwrap_or(false);
+    let visual_fallback_enabled = visual_fallback_enabled(&data_dir);
     Ok(Prepared {
         reader,
         generation,
@@ -707,6 +703,16 @@ pub struct AppReaders {
     link: Arc<dyn ReaderLink>,
     outgoing: mpsc::Sender<ReaderBatch>,
     data_dir: PathBuf,
+    /// Active library root (honors `--library` override); `None` falls back to
+    /// `config.toml` / platform default in unit tests.
+    library_root: Option<PathBuf>,
+    /// Most recent library root reported by the connected daemon (`Event::State`),
+    /// cleared on disconnect so self-alias loading only trusts a verified match.
+    reported_library: Option<PathBuf>,
+    /// Bumped whenever `reported_library` changes or the daemon disconnects so
+    /// in-flight snapshots and alias loads started under a previous authority
+    /// cannot emit or install stale library-specific classifications.
+    authority_generation: u64,
     admission: Arc<ModeLease>,
     /// The 1 Hz snapshot loop; runs only while a reader session exists, so an
     /// idle app never wakes GPUI's loop.
@@ -715,10 +721,22 @@ pub struct AppReaders {
     _send: Task<()>,
     _dispatch: Task<()>,
 }
+/// Reads `[readers] visual_fallback` directly (failing closed on I/O or parse error).
+fn visual_fallback_enabled(data_dir: &std::path::Path) -> bool {
+    Config::load(data_dir)
+        .map(|cfg| cfg.readers.visual_fallback_enabled())
+        .unwrap_or(false)
+}
+
 impl AppReaders {
     /// Makes nothing platform-specific on GPUI's loop: the first start makes
     /// the platform reader on the background executor.
-    pub fn attach(data_dir: PathBuf, admission: Arc<ModeLease>, cx: &mut App) -> Entity<Self> {
+    pub fn attach(
+        data_dir: PathBuf,
+        library_root: PathBuf,
+        admission: Arc<ModeLease>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let link = Arc::new(AgentLink(Endpoint::new(&data_dir)));
         let visual = NativePlatform::visual_tile_reader_for(&data_dir);
         Self::with_factory(
@@ -726,6 +744,7 @@ impl AppReaders {
             visual,
             link,
             data_dir,
+            Some(library_root),
             admission,
             cx,
         )
@@ -742,6 +761,7 @@ impl AppReaders {
             Arc::new(NoVisualTileReader),
             link,
             data_dir,
+            None,
             admission,
             cx,
         )
@@ -751,6 +771,7 @@ impl AppReaders {
         visual: Arc<dyn VisualTileReader>,
         link: Arc<dyn ReaderLink>,
         data_dir: PathBuf,
+        library_root: Option<PathBuf>,
         admission: Arc<ModeLease>,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -791,6 +812,7 @@ impl AppReaders {
                 }
             });
             let mut this = Self::parts(make, visual, link, data_dir, outgoing, admission, cx);
+            this.library_root = library_root;
             this._send = send;
             this._dispatch = cx.spawn(async move |_, _| NativePlatform::dispatch_ui_events().await);
             this
@@ -839,6 +861,9 @@ impl AppReaders {
             link,
             outgoing,
             data_dir,
+            library_root: None,
+            reported_library: None,
+            authority_generation: 0,
             admission,
             poll: None,
             _manual: cx.background_spawn(worker),
@@ -922,7 +947,38 @@ impl AppReaders {
             // Events were missed: every reader stops; the daemon's resync
             // (`start_reader`) right after attaches fresh incarnations.
             Event::Lagged { .. } => self.stop_all(),
-            Event::State(state) if state.recording.is_none() => self.stop_all(),
+            Event::State(state) => {
+                let next_reported = Some(PathBuf::from(&state.library));
+                let reported_changed = self.reported_library != next_reported;
+                self.reported_library = next_reported;
+                if state.recording.is_none() {
+                    if reported_changed {
+                        self.authority_generation = self.authority_generation.wrapping_add(1);
+                    }
+                    self.stop_all();
+                } else if reported_changed {
+                    self.authority_generation = self.authority_generation.wrapping_add(1);
+                    let auth_gen = self.authority_generation;
+                    let active: Vec<(String, u64)> = self
+                        .incarnations
+                        .iter()
+                        .filter_map(|(session_id, held)| {
+                            held.issued
+                                .map(|generation| (session_id.clone(), generation))
+                        })
+                        .collect();
+                    for (session_id, generation) in active {
+                        // Immediately fail closed: drop previous library's self
+                        // aliases + open activity intervals and pause polling
+                        // until the new authority's reload completes.
+                        self.reset_self_classification(&session_id);
+                        if let Some(clock) = self.clocks.get_mut(&session_id) {
+                            clock.aliases_ready = false;
+                        }
+                        self.spawn_self_aliases_load(session_id, generation, auth_gen, cx);
+                    }
+                }
+            }
             _ => {}
         }
         self.sync_poll(cx);
@@ -1015,20 +1071,42 @@ impl AppReaders {
                 aliases_ready: false,
             },
         );
+        let auth_gen = self.authority_generation;
+        self.spawn_self_aliases_load(session_id, generation, auth_gen, cx);
+        self.sync_poll(cx);
+    }
+
+    fn spawn_self_aliases_load(
+        &self,
+        session_id: String,
+        generation: u64,
+        auth_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
         let data_dir = self.data_dir.clone();
+        let library_root = self.library_root.clone();
+        let reported_library = self.reported_library.clone();
+        let reported_for_bg = reported_library.clone();
         let admission = self.admission.clone();
         let load = cx.background_executor().spawn(async move {
             let _admission = admission;
-            load_self_aliases(&data_dir)
+            load_self_aliases(
+                &data_dir,
+                library_root.as_deref(),
+                reported_for_bg.as_deref(),
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, _| {
-                // Ignore a read belonging to an ended/restarted reader.
+                // Ignore a read belonging to an ended/restarted reader or a
+                // superseded authority/reported-library transition.
                 if this
                     .incarnations
                     .get(&session_id)
                     .is_none_or(|held| held.issued != Some(generation))
+                    || this.authority_generation != auth_gen
+                    || this.reported_library != reported_library
                 {
                     return;
                 }
@@ -1047,7 +1125,6 @@ impl AppReaders {
             .ok();
         })
         .detach();
-        self.sync_poll(cx);
     }
     /// Reports off GPUI's loop that `start` (its session, app, process and
     /// generation) could not be made.
@@ -1088,7 +1165,14 @@ impl AppReaders {
             hosted.host.set_self_aliases(session_id, aliases);
         }
     }
+    fn reset_self_classification(&mut self, session_id: &str) {
+        if let Some(hosted) = &mut self.hosted {
+            hosted.host.reset_self_classification(session_id);
+        }
+    }
     pub fn disconnected(&mut self, cx: &mut Context<Self>) {
+        self.authority_generation = self.authority_generation.wrapping_add(1);
+        self.reported_library = None;
         self.stop_all();
         self.sync_poll(cx);
     }
@@ -1140,36 +1224,50 @@ impl AppReaders {
             self.stop_session(&id);
         }
         self.sync_poll(cx);
+        let auth_gen = self.authority_generation;
         for mut job in jobs {
             let data_dir = self.data_dir.clone();
             let snapshot = cx.background_executor().spawn(async move {
-                // Re-read the visual-fallback privacy switch off the UI loop so
-                // turning it off mid-call stops ScreenCaptureKit immediately;
-                // fail closed on config-load errors.
-                let visual_enabled = Config::load(&data_dir)
-                    .map(|cfg| cfg.readers.visual_fallback_enabled())
-                    .unwrap_or(false);
+                // Re-check the visual-fallback privacy switch off the UI loop
+                // on every poll so turning it off mid-call stops
+                // ScreenCaptureKit immediately; fail closed on config errors.
+                let visual_enabled = visual_fallback_enabled(&data_dir);
                 job.set_visual_fallback_enabled(visual_enabled);
                 let tree = job.run();
                 (job, tree)
             });
             cx.spawn(async move |this, cx| {
                 let (job, tree) = snapshot.await;
-                this.update(cx, |this, cx| this.finish_snapshot(job, tree, cx))
+                this.update(cx, |this, cx| this.finish_snapshot(job, tree, auth_gen, cx))
                     .ok();
             })
             .detach();
         }
     }
-    /// Applies a snapshot on GPUI's loop (stale ones are ignored by the host).
-    fn finish_snapshot(&mut self, job: SnapshotJob, tree: Result<AxTree>, cx: &mut Context<Self>) {
+    /// Applies a snapshot on GPUI's loop (stale ones are ignored by the host,
+    /// and snapshots started before a reported-library authority transition are
+    /// fenced so old-library self classifications are never forwarded).
+    fn finish_snapshot(
+        &mut self,
+        job: SnapshotJob,
+        tree: Result<AxTree>,
+        auth_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if auth_gen != self.authority_generation {
+            // Release the host's in-flight poll slot without applying the
+            // stale-authority snapshot or mutating caption/roster dedup history.
+            if let Some(Hosted { host, .. }) = &mut self.hosted {
+                host.discard_poll(job);
+            }
+            return;
+        }
         let id = job.session_id().to_owned();
         let completed_s = self.clocks.get(&id).map(|clock| {
             let now = cx.background_executor().now();
             clock.elapsed_s + now.saturating_duration_since(clock.anchor).as_secs_f64()
         });
         let polled = match &mut self.hosted {
-            // A failed snapshot stops its reader inside the host.
             Some(Hosted { host, reader }) => reader.releasing(|| match completed_s {
                 Some(at) => host.finish_poll_at(job, tree, at),
                 None => host.finish_poll(job, tree),
@@ -1183,7 +1281,7 @@ impl AppReaders {
             Polled::Stale | Polled::Unchanged => {}
             // The reader stopped: its last (unknown) observation still goes,
             // so the daemon stops trusting earlier evidence at once. Its
-            // incarnation is forgotten: the next announcement attaches anew.
+            // incarnation is forgotten so the next announcement attaches anew.
             Polled::Failed { batch, .. } => {
                 let _ = self.outgoing.try_send(batch);
                 self.stop_session(&id);
@@ -1206,10 +1304,42 @@ impl Drop for AppReaders {
         self.manual.close();
     }
 }
-fn load_self_aliases(data_dir: &std::path::Path) -> Result<Vec<String>> {
-    let config = Config::load(data_dir)?;
-    let paths = broscribe_platform::resolve_paths(NativePlatform::paths().as_ref())?;
-    let library = Library::open_existing(paths.library(None, config.library.as_deref()))?;
+/// Loads library-specific self aliases bound to the verified recording library.
+///
+/// When an open library (`library_override`) is bound (production `AppReaders::attach`),
+/// aliases are loaded ONLY if the daemon has reported a library that canonically
+/// matches `library_override`. On mismatch or unresolved authority, this returns
+/// `Ok(Vec::new())` so built-in self labels remain active without leaking another
+/// library's self identity into the recording.
+fn load_self_aliases(
+    data_dir: &std::path::Path,
+    library_override: Option<&std::path::Path>,
+    reported_library: Option<&std::path::Path>,
+) -> Result<Vec<String>> {
+    let root = match library_override {
+        Some(open) => {
+            let Some(reported) = reported_library else {
+                return Ok(Vec::new());
+            };
+            let Some(verified) = crate::state::verify_library_paths(open, reported) else {
+                return Ok(Vec::new());
+            };
+            verified
+        }
+        None => {
+            let config = Config::load(data_dir)?;
+            let paths = broscribe_platform::resolve_paths(NativePlatform::paths().as_ref())?;
+            let configured = paths.library(None, config.library.as_deref());
+            match reported_library {
+                Some(reported) => match crate::state::verify_library_paths(&configured, reported) {
+                    Some(verified) => verified,
+                    None => return Ok(Vec::new()),
+                },
+                None => configured,
+            }
+        }
+    };
+    let library = Library::open_existing(root)?;
     Ok(library
         .list_people()?
         .into_iter()
@@ -2193,14 +2323,46 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            load_self_aliases(dir.path()).unwrap(),
+            load_self_aliases(dir.path(), None, None).unwrap(),
             vec!["Synthetic Owner", "Synthetic Alias"]
         );
         me.name = "Updated Owner".into();
         me.aliases = vec!["Updated Alias".into()];
         library.write(|tx| tx.save_person(&me)).unwrap();
-        let aliases = load_self_aliases(dir.path()).unwrap();
+        let aliases = load_self_aliases(dir.path(), None, None).unwrap();
         assert_eq!(aliases, vec!["Updated Owner", "Updated Alias"]);
+
+        // An explicit `--library` override loads its self aliases only when the
+        // daemon reports that exact verified library; mismatch or unresolved
+        // authority fails closed to empty library aliases (preserving built-in labels).
+        let override_lib = Library::open(dir.path().join("override-library")).unwrap();
+        let mut override_me = Person::new(PersonId::parse("p-333333").unwrap(), "Override Owner");
+        override_me.is_self = true;
+        override_me.aliases = vec!["Override Alias".into()];
+        override_lib
+            .write(|tx| tx.save_person(&override_me))
+            .unwrap();
+        assert_eq!(
+            load_self_aliases(
+                dir.path(),
+                Some(override_lib.root()),
+                Some(override_lib.root())
+            )
+            .unwrap(),
+            vec!["Override Owner", "Override Alias"]
+        );
+        assert!(
+            load_self_aliases(dir.path(), Some(override_lib.root()), Some(library.root()))
+                .unwrap()
+                .is_empty(),
+            "mismatched daemon library must omit app library self aliases"
+        );
+        assert!(
+            load_self_aliases(dir.path(), Some(override_lib.root()), None)
+                .unwrap()
+                .is_empty(),
+            "unresolved daemon library must omit app library self aliases"
+        );
 
         let tree = teams_caption("Updated Alias");
         let rule = broscribe_readers::builtin_rules()
@@ -2215,6 +2377,149 @@ mod tests {
                 .read(&tree, 1.0)
                 .iter()
                 .any(|event| { matches!(event, ReaderEvent::Caption(caption) if caption.is_self) })
+        );
+    }
+
+    #[gpui::test]
+    async fn app_readers_binds_self_aliases_to_verified_recording_library_across_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_a = Library::open(dir.path().join("lib-a")).unwrap();
+        let lib_b = Library::open(dir.path().join("lib-b")).unwrap();
+        let mut self_a = Person::new(PersonId::parse("p-111111").unwrap(), "Alice Owner");
+        self_a.is_self = true;
+        lib_a.write(|tx| tx.save_person(&self_a)).unwrap();
+        let mut self_b = Person::new(PersonId::parse("p-222222").unwrap(), "Bob Override");
+        self_b.is_self = true;
+        lib_b.write(|tx| tx.save_person(&self_b)).unwrap();
+
+        let reader = Arc::new(broscribe_platform::fakes::FakeAppUiReader::default());
+        let (tx, mut rx) = mpsc::channel(16);
+        let clock = cx
+            .executor()
+            .dispatcher()
+            .as_test()
+            .unwrap()
+            .scheduler()
+            .clock();
+        let host = cx.update(|cx| {
+            let entity =
+                AppReaders::with_outgoing(made(reader.clone()), link(), dir.path().into(), tx, cx);
+            entity.update(cx, |this, _| {
+                this.library_root = Some(lib_b.root().to_path_buf());
+            });
+            entity
+        });
+
+        let state_for = |lib: &Library, session: &str| {
+            let st: broscribe_ipc::DaemonState = serde_json::from_value(serde_json::json!({
+                "pid": 123,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": lib.root().display().to_string(),
+                "recording": {
+                    "session_id": session,
+                    "status": "recording",
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "elapsed_s": 0.0,
+                    "health": { "tracks": [] }
+                },
+                "stopped": [],
+                "saved": [],
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" },
+                "pending_notifications": []
+            }))
+            .unwrap();
+            Event::State(Box::new(st))
+        };
+        let start_session = |session: &str, generation: u64| Event::StartReader {
+            session_id: session.into(),
+            app_id: "teams".into(),
+            pid: 4242,
+            elapsed_s: 1.0,
+            reader_generation: generation,
+        };
+
+        // 1) Daemon records into library A while app opened `--library B`:
+        //    Bob Override (B's self) must NOT be classified as `is_self`,
+        //    while built-in "You" still classifies as `is_self`.
+        reader.set_tree(4242, teams_caption("Bob Override"));
+        host.update(cx, |this, cx| {
+            this.handle_event(&state_for(&lib_a, "s1"), cx).unwrap();
+            this.handle_event(&start_session("s1", 1), cx).unwrap();
+        });
+        cx.run_until_parked();
+        clock.advance(Duration::from_secs(2));
+        cx.run_until_parked();
+        let batch_mismatch = rx.try_recv().expect("mismatch caption batch");
+        assert!(
+            batch_mismatch.events.iter().any(|ev| matches!(
+                ev,
+                ReaderEvent::Caption(c) if c.speaker_name == "Bob Override" && !c.is_self
+            )),
+            "mismatched daemon library must not apply library B's self aliases"
+        );
+        reader.set_tree(4242, teams_caption("You"));
+        clock.advance(Duration::from_secs(2));
+        cx.run_until_parked();
+        let batch_builtin = rx.try_recv().expect("built-in self caption batch");
+        assert!(
+            batch_builtin.events.iter().any(|ev| matches!(
+                ev,
+                ReaderEvent::Caption(c) if c.speaker_name == "You" && c.is_self
+            )),
+            "built-in self labels must stay active on library mismatch"
+        );
+
+        // 2) Reconnect to a daemon verified on library B: Bob Override now
+        //    classifies as `is_self == true` for the new reader generation.
+        host.update(cx, |this, cx| this.disconnected(cx));
+        cx.run_until_parked();
+        reader.set_tree(4242, teams_caption("Bob Override"));
+        host.update(cx, |this, cx| {
+            this.handle_event(&state_for(&lib_b, "s2"), cx).unwrap();
+            this.handle_event(&start_session("s2", 1), cx).unwrap();
+        });
+        cx.run_until_parked();
+        clock.advance(Duration::from_secs(2));
+        cx.run_until_parked();
+        let batch_match = rx.try_recv().expect("verified match caption batch");
+        assert!(
+            batch_match.events.iter().any(|ev| matches!(
+                ev,
+                ReaderEvent::Caption(c) if c.speaker_name == "Bob Override" && c.is_self
+            )),
+            "verified daemon library B must apply library B's self aliases after reconnect"
+        );
+
+        // 3) Mid-recording authority transition (without disconnect): switching
+        //    reported library from B -> A immediately clears B's aliases, pauses
+        //    polls until reload completes, and classifies Bob Override as non-self.
+        let prev_auth_gen = host.read_with(cx, |this, _| this.authority_generation);
+        host.update(cx, |this, cx| {
+            this.handle_event(&state_for(&lib_a, "s2"), cx).unwrap();
+            assert!(
+                this.authority_generation > prev_auth_gen,
+                "reported library transition must bump authority_generation"
+            );
+            assert!(
+                !this.clocks.get("s2").expect("active clock").aliases_ready,
+                "active session must pause polls while reloading self aliases after authority change"
+            );
+        });
+        cx.run_until_parked();
+        reader.set_tree(4242, teams_caption("Bob Override"));
+        clock.advance(Duration::from_secs(2));
+        cx.run_until_parked();
+        let batch_after_switch = rx.try_recv().expect("post-transition caption batch");
+        assert!(
+            batch_after_switch.events.iter().any(|ev| matches!(
+                ev,
+                ReaderEvent::Caption(c) if c.speaker_name == "Bob Override" && !c.is_self
+            )),
+            "mid-recording switch from library B to A must clear B's self aliases"
         );
     }
 

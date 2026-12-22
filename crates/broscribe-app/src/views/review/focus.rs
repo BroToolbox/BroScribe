@@ -158,18 +158,21 @@ impl FocusMode {
             }
             self.titles.insert(key.clone(), title.clone());
         }
+        let mut answered: HashSet<&RowKey> = self.answers.iter().map(|a| &a.key).collect();
+        let mut added = Vec::new();
         for key in &self.seen {
-            if present.contains(key) || self.answers.iter().any(|a| &a.key == key) {
+            if present.contains(key) || !answered.insert(key) {
                 continue;
             }
             let outcome = self.intents.remove(key).unwrap_or(Outcome::NoLonger);
-            self.answers.push(Answer {
+            added.push(Answer {
                 key: key.clone(),
                 meeting_title: self.titles.get(key).cloned().flatten(),
                 outcome,
             });
             self.skipped.remove(key);
         }
+        self.answers.extend(added);
     }
 
     /// The decision just asked for `key` ("Named Ana Example").

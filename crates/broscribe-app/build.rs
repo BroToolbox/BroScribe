@@ -493,6 +493,7 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
 
     // ALL_ENTRIES for copy gate verification across every locale and variant
     code.push_str("/// A single catalog string entry exposed for automated copy gates.\n");
+    code.push_str("#[cfg(test)]\n");
     code.push_str("#[derive(Clone, Copy, Debug)]\n");
     code.push_str("pub struct CatalogEntry {\n");
     code.push_str("    pub locale: Locale,\n");
@@ -501,6 +502,7 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
     code.push_str("    pub text: &'static str,\n");
     code.push_str("}\n\n");
     code.push_str("/// Every catalog string across all locales and forms.\n");
+    code.push_str("#[cfg(test)]\n");
     code.push_str("pub const ALL_ENTRIES: &[CatalogEntry] = &[\n");
     for (_, locale_expr, entries) in catalogs {
         for (key, value) in entries {

@@ -36,13 +36,37 @@ pub struct MediaInfo {
 /// Receives decoded audio. `format` is called exactly once, before any `samples`.
 pub trait PcmSink {
     fn format(&mut self, sample_rate: u32) -> Result<()>;
+    /// Optional hint of total source-rate mono frames about to be emitted
+    /// (called after `format`), letting sinks pre-reserve output capacity once
+    /// instead of repeatedly reallocating during long decodes.
+    fn reserve_hint(&mut self, _frames: usize) {}
     fn samples(&mut self, mono: &[f32]) -> Result<()>;
 }
 
 pub trait MediaDecoder: Send + Sync {
     fn name(&self) -> &str;
+    /// Whether this decoder's backing runtime/binaries are available.
+    fn is_available(&self) -> bool {
+        true
+    }
     /// Reads metadata without decoding the audio.
     fn probe(&self, path: &Path) -> Result<MediaInfo>;
+    /// Reads metadata for the `index`-th audio track (0-based, in container
+    /// order) without decoding the audio. Decoders that inspect one stream at
+    /// a time override this; the default probes the container and verifies
+    /// that track `index` exists.
+    fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        let info = self.probe(path)?;
+        let tracks = info.tracks.len().max(info.audio_tracks as usize);
+        if index < tracks {
+            Ok(info)
+        } else {
+            Err(Error::Decode(format!(
+                "{}: no audio track {index}",
+                path.display()
+            )))
+        }
+    }
     /// Decodes the first audio track, downmixed to mono, into `sink`. Errors
     /// returned by the sink are passed through unchanged.
     fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo>;
@@ -76,14 +100,36 @@ impl DecoderChain {
     }
 
     pub fn names(&self) -> Vec<&str> {
-        self.0.iter().map(|d| d.name()).collect()
+        self.0
+            .iter()
+            .filter(|d| d.is_available())
+            .map(|d| d.name())
+            .collect()
     }
 
     /// The first successful probe; the last error otherwise.
     pub fn probe(&self, path: &Path) -> Result<MediaInfo> {
         let mut last = None;
         for d in &self.0 {
+            if !d.is_available() {
+                continue;
+            }
             match d.probe(path) {
+                Ok(info) => return Ok(info),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| no_decoder(path)))
+    }
+
+    /// The first successful track probe; the last error otherwise.
+    pub fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        let mut last = None;
+        for d in &self.0 {
+            if !d.is_available() {
+                continue;
+            }
+            match d.probe_track(path, index) {
                 Ok(info) => return Ok(info),
                 Err(e) => last = Some(e),
             }
@@ -117,6 +163,9 @@ impl DecoderChain {
     ) -> Result<MediaInfo> {
         let mut last = None;
         for d in &self.0 {
+            if !d.is_available() {
+                continue;
+            }
             let mut tracked = TrackingSink {
                 inner: &mut *sink,
                 emitted: false,
@@ -148,6 +197,10 @@ impl PcmSink for TrackingSink<'_> {
         self.inner
             .format(sample_rate)
             .inspect_err(|_| self.sink_failed = true)
+    }
+
+    fn reserve_hint(&mut self, frames: usize) {
+        self.inner.reserve_hint(frames);
     }
 
     fn samples(&mut self, mono: &[f32]) -> Result<()> {
@@ -226,5 +279,68 @@ mod tests {
             chain.probe(Path::new("x")).unwrap_err().code(),
             "unsupported"
         );
+    }
+
+    #[test]
+    fn decoder_chain_forwards_reserve_hint_for_decode_and_decode_track() {
+        struct HintingDecoder;
+        impl MediaDecoder for HintingDecoder {
+            fn name(&self) -> &str {
+                "hinting"
+            }
+            fn probe(&self, _: &Path) -> Result<MediaInfo> {
+                Ok(MediaInfo {
+                    sample_rate: 48_000,
+                    channels: 1,
+                    duration_s: Some(2.0),
+                    audio_tracks: 2,
+                    ..Default::default()
+                })
+            }
+            fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+                self.decode_track(path, 0, sink)
+            }
+            fn decode_track(
+                &self,
+                path: &Path,
+                index: usize,
+                sink: &mut dyn PcmSink,
+            ) -> Result<MediaInfo> {
+                sink.format(48_000)?;
+                sink.reserve_hint(48_000 * (index + 1));
+                sink.samples(&[0.25; 16])?;
+                self.probe(path)
+            }
+        }
+        #[derive(Default)]
+        struct RecordingSink {
+            hints: Vec<usize>,
+            samples: usize,
+        }
+        impl PcmSink for RecordingSink {
+            fn format(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn reserve_hint(&mut self, frames: usize) {
+                self.hints.push(frames);
+            }
+            fn samples(&mut self, mono: &[f32]) -> Result<()> {
+                self.samples += mono.len();
+                Ok(())
+            }
+        }
+
+        let chain = DecoderChain::new(vec![Box::new(HintingDecoder)]);
+        let mut sink = RecordingSink::default();
+        chain.decode(Path::new("a.wav"), &mut sink).unwrap();
+        assert_eq!(sink.hints, vec![48_000]);
+        assert_eq!(sink.samples, 16);
+
+        let mut track_sink = RecordingSink::default();
+        chain
+            .decode_track(Path::new("a.wav"), 1, &mut track_sink)
+            .unwrap();
+        assert_eq!(track_sink.hints, vec![96_000]);
+        assert_eq!(track_sink.samples, 16);
     }
 }

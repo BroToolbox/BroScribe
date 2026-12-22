@@ -696,13 +696,17 @@ impl NotificationHost {
                 cx,
             );
             if delivery == NotificationDelivery::Delivered {
-                self.deliveries.get_mut(&id).unwrap().update = Some(DeliveredUpdate {
-                    scope: scope.clone(),
-                    build: release.build,
-                    previous: seen,
-                });
+                if let Some(entry) = self.deliveries.get_mut(&id) {
+                    entry.update = Some(DeliveredUpdate {
+                        scope: scope.clone(),
+                        build: release.build,
+                        previous: seen,
+                    });
+                } else {
+                    tracing::warn!("update notification delivered without tracked delivery entry");
+                }
             }
-            self.update_claim.as_mut().unwrap().delivery = match delivery {
+            let next_delivery = match delivery {
                 NotificationDelivery::Pending => UpdateDelivery::Pending,
                 NotificationDelivery::Delivered | NotificationDelivery::Denied => {
                     ui_state::finish_update_claim(
@@ -714,6 +718,11 @@ impl NotificationHost {
                     UpdateDelivery::Finished
                 }
             };
+            if let Some(claim) = self.update_claim.as_mut() {
+                claim.delivery = next_delivery;
+            } else {
+                tracing::warn!("update claim cleared before delivery state updated");
+            }
         } else if seen.is_none_or(|build| build < release.build) {
             let save = ui_state::claim_update_notice(cx, &scope, release.build);
             let data_dir = self.data_dir.clone();
@@ -1372,7 +1381,7 @@ fn notification_not_found(error: &IpcError) -> bool {
 }
 
 fn caption_capable(app: &str) -> bool {
-    broscribe_readers::builtin_rules().is_ok_and(|rules| {
+    broscribe_readers::builtin_rules_shared().is_ok_and(|rules| {
         rules
             .iter()
             .any(|rule| rule.id == app && rule.captions.is_some())

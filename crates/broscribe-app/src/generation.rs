@@ -131,7 +131,8 @@ fn input_text(input: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 /// Reads `job` and, once it is finished, the meeting's result for `target`.
-/// Reads `job.json` and `meeting.json`: background executor only.
+/// Reads `job.json` and `meeting.json` (without deserializing word timings):
+/// background executor only.
 pub fn read_job(
     lib: &Library,
     job: &JobId,
@@ -139,37 +140,127 @@ pub fn read_job(
     target: &GenerationTarget,
     expected: Option<&str>,
 ) -> Result<JobRead> {
-    let queue = Queue::open(lib.root())?;
-    let finished = || {
-        Ok(JobRead::Finished(
-            target.result_created(&lib.load_meeting(meeting)?),
-        ))
-    };
-    match queue.get(job) {
-        Ok(j) if expected.is_some_and(|run| j.generation_run.as_deref() != Some(run)) => {
-            Ok(JobRead::Superseded)
+    GenerationBatchReader::new(lib)
+        .read_job_inner(job, meeting, target, expected, false)
+        .0
+}
+
+/// Batch reader for watched generation jobs: opens `.queue` once and snapshots
+/// queue ranks at most once across all watched jobs (lazily, only if at least
+/// one watched job is `Queued`) instead of scanning `.queue/` once per job.
+pub(crate) struct GenerationBatchReader<'a> {
+    lib: &'a Library,
+    queue: Option<Option<Queue>>,
+    ranks: Option<std::collections::HashMap<JobId, usize>>,
+}
+
+impl<'a> GenerationBatchReader<'a> {
+    pub(crate) fn new(lib: &'a Library) -> Self {
+        Self {
+            lib,
+            queue: None,
+            ranks: None,
         }
-        Ok(j) if j.error.as_deref() == Some(broscribe_core::queue::GENERATION_CANCELLED) => {
-            Ok(JobRead::Cancelled)
-        }
-        Ok(j) => match j.state {
-            JobState::Queued | JobState::Running | JobState::Analyzed => {
-                let running = j.state != JobState::Queued;
-                Ok(JobRead::Pending(PendingJob {
-                    generation_run: j.generation_run,
-                    running,
-                    since: j.updated_at,
-                    ahead: if running { 0 } else { queue.jobs_ahead(job)? },
-                    provider: input_text(&j.input, "provider"),
-                    model: input_text(&j.input, "model"),
-                }))
+    }
+
+    /// Like [`read_job`], also returning the meeting's title from the same
+    /// word-stripped meeting read when the job is terminal (skipping the
+    /// meeting read for pending, retrying, cancelled, superseded, and error
+    /// outcomes).
+    pub(crate) fn read_job_with_title(
+        &mut self,
+        job: &JobId,
+        meeting: &MeetingId,
+        target: &GenerationTarget,
+        expected: Option<&str>,
+    ) -> (Result<JobRead>, Option<String>) {
+        self.read_job_inner(job, meeting, target, expected, true)
+    }
+
+    fn read_job_inner(
+        &mut self,
+        job: &JobId,
+        meeting: &MeetingId,
+        target: &GenerationTarget,
+        expected: Option<&str>,
+        with_title: bool,
+    ) -> (Result<JobRead>, Option<String>) {
+        let lib = self.lib;
+        let load_title = || {
+            with_title
+                .then(|| {
+                    lib.load_meeting_without_words(meeting)
+                        .ok()
+                        .and_then(|m| m.title)
+                })
+                .flatten()
+        };
+        if self.queue.is_none() {
+            match Queue::open_existing(lib.root()) {
+                Ok(queue) => self.queue = Some(queue),
+                Err(e) => return (Err(e), None),
             }
-            JobState::Failed if j.is_claimable() => Ok(JobRead::Retrying(j.error)),
-            JobState::Failed => Ok(JobRead::Failed(j.error)),
-            JobState::Done => finished(),
-        },
-        Err(Error::NotFound(_)) => finished(),
-        Err(e) => Err(e),
+        }
+        let finished = || match lib.load_meeting_without_words(meeting) {
+            Ok(m) => {
+                let created = target.result_created(&m);
+                let title = with_title.then_some(m.title).flatten();
+                (Ok(JobRead::Finished(created)), title)
+            }
+            Err(e) => (Err(e), None),
+        };
+        let Some(queue) = self.queue.as_ref().and_then(Option::as_ref) else {
+            return finished();
+        };
+        let read = match queue.get(job) {
+            Ok(j) if expected.is_some_and(|run| j.generation_run.as_deref() != Some(run)) => {
+                return (Ok(JobRead::Superseded), None);
+            }
+            Ok(j) if j.error.as_deref() == Some(broscribe_core::queue::GENERATION_CANCELLED) => {
+                return (Ok(JobRead::Cancelled), None);
+            }
+            Ok(j) => match j.state {
+                JobState::Queued | JobState::Running | JobState::Analyzed => {
+                    let running = j.state != JobState::Queued;
+                    let ahead = if running {
+                        Ok(0)
+                    } else if let Some(ranks) = &self.ranks {
+                        Ok(ranks.get(job).copied().unwrap_or(0))
+                    } else {
+                        queue.snapshot().map(|snapshot| {
+                            let ranks = snapshot.ranks();
+                            let rank = ranks.get(job).copied().unwrap_or(0);
+                            self.ranks = Some(ranks);
+                            rank
+                        })
+                    };
+                    match ahead {
+                        Ok(ahead) => {
+                            return (
+                                Ok(JobRead::Pending(PendingJob {
+                                    generation_run: j.generation_run,
+                                    running,
+                                    since: j.updated_at,
+                                    ahead,
+                                    provider: input_text(&j.input, "provider"),
+                                    model: input_text(&j.input, "model"),
+                                })),
+                                None,
+                            );
+                        }
+                        Err(e) => return (Err(e), None),
+                    }
+                }
+                JobState::Failed if j.is_claimable() => {
+                    return (Ok(JobRead::Retrying(j.error)), None);
+                }
+                JobState::Failed => Ok(JobRead::Failed(j.error)),
+                JobState::Done => return finished(),
+            },
+            Err(Error::NotFound(_)) => return finished(),
+            Err(e) => return (Err(e), None),
+        };
+        (read, load_title())
     }
 }
 

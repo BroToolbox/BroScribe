@@ -17,7 +17,7 @@
 use crate::rules::{CallReading, Extracted, ReaderRule};
 use crate::{
     CallObservation, CallState, IncompleteReason, ManualAccessibility, ReaderBatch, ReaderHealth,
-    ReaderStartRefusal, RuleEngine, builtin_rules,
+    ReaderStartRefusal, RuleEngine,
 };
 use broscribe_core::{Error, Result};
 use broscribe_platform::{
@@ -373,10 +373,11 @@ impl ReaderHost {
         {
             return Ok(false);
         }
-        let rule = builtin_rules()
+        let rule = crate::rules::builtin_rules_shared()
             .map_err(|_| ReaderStartRefusal::Observe)?
-            .into_iter()
+            .iter()
             .find(|r| r.id == session.app)
+            .cloned()
             .ok_or(ReaderStartRefusal::NoRule)?;
         if !self.reader.is_trusted() {
             return Err(ReaderStartRefusal::Untrusted);
@@ -414,7 +415,7 @@ impl ReaderHost {
             session.session_id.clone(),
             Running {
                 session,
-                engine: RuleEngine::shared(Arc::new(rule)),
+                engine: RuleEngine::shared(rule),
                 observation,
                 scope,
                 dirty,
@@ -443,28 +444,28 @@ impl ReaderHost {
         );
         Ok(true)
     }
-    /// Takes one user of `pid`'s manual-accessibility lease. The first user
-    /// turns it on only when the app reports it off, and owns it only once
-    /// the app reads back on; any failure leaves the reader running without
-    /// it.
-    fn acquire_manual(&mut self, pid: u32) -> ManualAccessibility {
-        if let Some(lease) = self.manual.get_mut(&pid) {
+    /// Shared refcounted lease bookkeeping for per-process accessibility
+    /// switches (`AXManualAccessibility` and `AXEnhancedUserInterface`).
+    fn acquire_switch(
+        leases: &mut HashMap<u32, ManualLease>,
+        pid: u32,
+        read: impl Fn(u32) -> Result<Option<bool>>,
+        write: impl Fn(u32, bool) -> Result<()>,
+    ) -> ManualAccessibility {
+        if let Some(lease) = leases.get_mut(&pid) {
             lease.users += 1;
             return lease.state;
         }
-        let (owned, state) = match self.reader.manual_accessibility(pid) {
+        let (owned, state) = match read(pid) {
             Ok(None) => (false, ManualAccessibility::Unsupported),
             Ok(Some(true)) => (false, ManualAccessibility::AlreadyOn),
             Err(_) => (false, ManualAccessibility::Failed),
-            Ok(Some(false)) => {
-                let set = self.reader.set_manual_accessibility(pid, true);
-                match (set, self.reader.manual_accessibility(pid)) {
-                    (Ok(()), Ok(Some(true))) => (true, ManualAccessibility::EnabledByBroscribe),
-                    _ => (false, ManualAccessibility::Failed),
-                }
-            }
+            Ok(Some(false)) => match (write(pid, true), read(pid)) {
+                (Ok(()), Ok(Some(true))) => (true, ManualAccessibility::EnabledByBroscribe),
+                _ => (false, ManualAccessibility::Failed),
+            },
         };
-        self.manual.insert(
+        leases.insert(
             pid,
             ManualLease {
                 users: 1,
@@ -473,69 +474,90 @@ impl ReaderHost {
             },
         );
         state
+    }
+
+    fn release_switch(
+        leases: &mut HashMap<u32, ManualLease>,
+        pid: u32,
+        read: impl Fn(u32) -> Result<Option<bool>>,
+        write: impl Fn(u32, bool) -> Result<()>,
+    ) {
+        let Some(lease) = leases.get_mut(&pid) else {
+            return;
+        };
+        lease.users -= 1;
+        if lease.users > 0 {
+            return;
+        }
+        let owned = lease.owned;
+        leases.remove(&pid);
+        if owned && matches!(read(pid), Ok(Some(true))) {
+            let _ = write(pid, false);
+        }
+    }
+
+    /// Takes one user of `pid`'s manual-accessibility lease.
+    fn acquire_manual(&mut self, pid: u32) -> ManualAccessibility {
+        let reader = Arc::clone(&self.reader);
+        Self::acquire_switch(
+            &mut self.manual,
+            pid,
+            |p| reader.manual_accessibility(p),
+            |p, on| reader.set_manual_accessibility(p, on),
+        )
     }
     /// Gives back one user of `pid`'s lease; the last one turns the switch
     /// off again only if BroScribe turned it on and it is still on.
     fn release_manual(&mut self, pid: u32) {
-        let Some(lease) = self.manual.get_mut(&pid) else {
-            return;
-        };
-        lease.users -= 1;
-        if lease.users > 0 {
-            return;
-        }
-        let owned = lease.owned;
-        self.manual.remove(&pid);
-        if owned && matches!(self.reader.manual_accessibility(pid), Ok(Some(true))) {
-            let _ = self.reader.set_manual_accessibility(pid, false);
-        }
+        let reader = Arc::clone(&self.reader);
+        Self::release_switch(
+            &mut self.manual,
+            pid,
+            |p| reader.manual_accessibility(p),
+            |p, on| reader.set_manual_accessibility(p, on),
+        );
     }
     /// Lease-based acquisition of `AXEnhancedUserInterface` (restored when the
     /// last reader of `pid` stops).
     fn acquire_enhanced(&mut self, pid: u32) -> ManualAccessibility {
-        if let Some(lease) = self.enhanced.get_mut(&pid) {
-            lease.users += 1;
-            return lease.state;
-        }
-        let (owned, state) = match self.reader.enhanced_user_interface(pid) {
-            Ok(None) => (false, ManualAccessibility::Unsupported),
-            Ok(Some(true)) => (false, ManualAccessibility::AlreadyOn),
-            Err(_) => (false, ManualAccessibility::Failed),
-            Ok(Some(false)) => {
-                let set = self.reader.set_enhanced_user_interface(pid, true);
-                match (set, self.reader.enhanced_user_interface(pid)) {
-                    (Ok(()), Ok(Some(true))) => (true, ManualAccessibility::EnabledByBroscribe),
-                    _ => (false, ManualAccessibility::Failed),
-                }
-            }
-        };
-        self.enhanced.insert(
+        let reader = Arc::clone(&self.reader);
+        Self::acquire_switch(
+            &mut self.enhanced,
             pid,
-            ManualLease {
-                users: 1,
-                owned,
-                state,
-            },
-        );
-        state
+            |p| reader.enhanced_user_interface(p),
+            |p, on| reader.set_enhanced_user_interface(p, on),
+        )
     }
     fn release_enhanced(&mut self, pid: u32) {
-        let Some(lease) = self.enhanced.get_mut(&pid) else {
-            return;
-        };
-        lease.users -= 1;
-        if lease.users > 0 {
-            return;
-        }
-        let owned = lease.owned;
-        self.enhanced.remove(&pid);
-        if owned && matches!(self.reader.enhanced_user_interface(pid), Ok(Some(true))) {
-            let _ = self.reader.set_enhanced_user_interface(pid, false);
-        }
+        let reader = Arc::clone(&self.reader);
+        Self::release_switch(
+            &mut self.enhanced,
+            pid,
+            |p| reader.enhanced_user_interface(p),
+            |p, on| reader.set_enhanced_user_interface(p, on),
+        );
     }
     pub fn set_self_aliases(&mut self, session_id: &str, aliases: Vec<String>) {
         if let Some(run) = self.sessions.get_mut(session_id) {
             run.engine.set_self_aliases(aliases);
+        }
+    }
+
+    /// Clears library-specific self aliases and drops open activity intervals
+    /// for `session_id` during an authority transition.
+    pub fn reset_self_classification(&mut self, session_id: &str) {
+        if let Some(run) = self.sessions.get_mut(session_id) {
+            run.engine.reset_self_classification();
+        }
+    }
+
+    /// Releases the in-flight poll slot for `job` without applying the
+    /// snapshot or mutating caption, roster, or activity deduplication state.
+    pub fn discard_poll(&mut self, job: SnapshotJob) {
+        if let Some(run) = self.sessions.get_mut(&job.session_id)
+            && run.generation == job.generation
+        {
+            run.in_flight = false;
         }
     }
     pub fn pause(&mut self, session_id: &str) {
@@ -684,7 +706,7 @@ impl ReaderHost {
                 run.failures = run.failures.saturating_add(1);
                 let exponent = i32::try_from(run.failures - 1).unwrap_or(i32::MAX).min(16);
                 let delay = (MIN_INTERVAL_S * 2f64.powi(exponent)).min(MAX_BACKOFF_S);
-                run.retry_at_s = Some(job.elapsed_s + delay);
+                run.retry_at_s = Some(monotonic_completed_s + delay);
                 run.health.incomplete = Some(IncompleteReason::Transient);
                 run.health.consecutive_failures = run.failures;
                 run.health.retry_after_s = run.retry_at_s;

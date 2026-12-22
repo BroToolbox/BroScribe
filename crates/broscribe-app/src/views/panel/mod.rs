@@ -2222,8 +2222,10 @@ pub struct RecordingPanel {
     more_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     more_focus: gpui::FocusHandle,
     delete: Option<(Entity<DeleteMeetingPrompt>, Subscription)>,
-    library_match: Option<std::path::PathBuf>,
+    library_match: Option<view::LibraryMatch>,
     library_match_revision: u64,
+    library_recheck: Option<gpui::Task<()>>,
+    library_recheck_pending: bool,
     /// Whether the app's in-process local worker currently runs a job on the
     /// open library (observed from `AppState` on value change so queued
     /// stopped summaries reflect local work even with zero daemon events).
@@ -11292,7 +11294,7 @@ mod tests {
         h.event(cx, state_for(&other));
         h.act(cx, |view, window, cx| {
             assert!(view.live_reviews.is_empty());
-            view.open_meeting(id.as_str(), cx);
+            view.open_meeting(id.as_str(), window, cx);
             view.open_delete(id.as_str(), meeting.title.clone(), window, cx);
             assert!(view.delete.is_none());
             assert_eq!(view.state.read(cx).route(), &crate::state::Route::Today);
@@ -11389,8 +11391,8 @@ mod tests {
             );
         })
         .unwrap();
-        h.act(cx, |view, _, cx| {
-            view.open_notification_meeting(&notice.id, id, cx);
+        h.act(cx, |view, window, cx| {
+            view.open_notification_meeting(&notice.id, id, window, cx);
         });
         assert!(h.agent.calls().is_empty());
 
@@ -13844,6 +13846,270 @@ mod tests {
                 )
             );
             assert_eq!(items[3].1, "");
+        });
+    }
+
+    #[gpui::test]
+    fn panel_revalidates_library_authority_on_missing_directory_and_reconnect(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, lib, s) = fixtures::state(cx, dir.path());
+        let lib_dir = lib.root().to_path_buf();
+        let agent = FakeAgent::new();
+        let transport: Arc<dyn Transport> = agent.clone();
+        let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
+        let notifications = cx.update(|cx| {
+            NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.path().join("data"),
+                cx,
+            )
+        });
+        let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        let window = Harness::open(cx, &daemon, &notifications, &state, &starter);
+
+        let state_event = || {
+            let Event::State(mut st) = daemon_state(None, json!([]), json!([])) else {
+                unreachable!()
+            };
+            st.library = lib_dir.display().to_string();
+            Event::State(st)
+        };
+        daemon.update(cx, |d, cx| d.received(state_event(), cx));
+        cx.run_until_parked();
+
+        let rev1 = window
+            .update(cx, |panel, _, cx| panel.library_link_revision(cx))
+            .unwrap()
+            .expect("matching library should verify initially");
+
+        // Remove the library directory while daemon remains connected:
+        // action-time revalidation must immediately fail closed and bump revision.
+        let moved = dir.path().join("lib-moved");
+        std::fs::rename(&lib_dir, &moved).unwrap();
+        window
+            .update(cx, |panel, window, cx| {
+                panel.open_delete(&s.meeting.to_string(), None, window, cx);
+                assert!(
+                    panel.delete.is_none(),
+                    "delete prompt must fail closed when library moved/missing"
+                );
+                assert!(
+                    panel.library_link_revision(cx).is_none(),
+                    "library authority must clear immediately after move"
+                );
+                assert!(panel.library_match_revision > rev1);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Restore directory and reconnect daemon: authority recovers with a new revision.
+        std::fs::rename(&moved, &lib_dir).unwrap();
+        daemon.update(cx, |d, cx| d.lost(None, cx));
+        cx.run_until_parked();
+        daemon.update(cx, |d, cx| d.received(state_event(), cx));
+        cx.run_until_parked();
+        let rev2 = window
+            .update(cx, |panel, _, cx| panel.library_link_revision(cx))
+            .unwrap()
+            .expect("authority should recover after restore + reconnect");
+        assert!(rev2 > rev1);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn panel_invalidates_library_authority_when_symlink_retargets(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_a = dir.path().join("lib-a");
+        let lib_b = dir.path().join("lib-b");
+        let _la = broscribe_core::Library::open(&lib_a).unwrap();
+        let _lb = broscribe_core::Library::open(&lib_b).unwrap();
+        let link = dir.path().join("lib-link");
+        std::os::unix::fs::symlink(&lib_a, &link).unwrap();
+
+        let opened = broscribe_core::Library::open(&link).unwrap();
+        let s = fixtures::seed(&opened);
+        let cli_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cli_calls_for_fake = cli_calls.clone();
+        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+            dir.path(),
+        ))
+        .unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    paths,
+                    Default::default(),
+                    opened,
+                    move |req, _| {
+                        cli_calls_for_fake.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert!(
+                            req.args.iter().any(|a| a == "--expect-library"),
+                            "panel delete must bind CLI invocations with --expect-library"
+                        );
+                        Ok(json!({
+                            "owned_audio": [],
+                            "jobs_cancelled": 0,
+                            "people_affected": 0,
+                            "moved_original": false,
+                            "preview_confirmation": "tok-lib-a"
+                        }))
+                    },
+                ),
+                cx,
+            )
+        });
+        cx.update(gpui::init);
+        let agent = FakeAgent::new();
+        let transport: Arc<dyn Transport> = agent.clone();
+        let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
+        let notifications = cx.update(|cx| {
+            NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.path().join("data"),
+                cx,
+            )
+        });
+        let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        let mut panel_entity = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                RecordingPanel::new(
+                    daemon.clone(),
+                    notifications.clone(),
+                    state.clone(),
+                    starter.clone(),
+                    window,
+                    cx,
+                )
+            });
+            panel_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let panel = panel_entity.unwrap();
+
+        // Daemon canonicalized `lib-a` at startup while app holds symlink `lib-link -> lib-a`.
+        let canon_a = lib_a.canonicalize().unwrap().display().to_string();
+        let state_event = || {
+            let Event::State(mut st) = daemon_state(None, json!([]), json!([])) else {
+                unreachable!()
+            };
+            st.library = canon_a.clone();
+            Event::State(st)
+        };
+        daemon.update(cx, |d, cx| d.received(state_event(), cx));
+        cx.run_until_parked();
+
+        let rev_before = panel
+            .read_with(cx, |panel, cx| panel.library_link_revision(cx))
+            .expect("symlink to lib-a matches daemon's canonical lib-a");
+
+        // Retarget symlink `lib-link -> lib-b` while raw path strings remain identical.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&lib_b, &link).unwrap();
+
+        // 1) Action-time revalidation must fail closed immediately even before another State event.
+        cx.update_window(window.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_delete(&s.meeting.to_string(), None, window, cx);
+                assert!(
+                    panel.delete.is_none(),
+                    "delete prompt must refuse action after symlink retarget"
+                );
+                assert!(panel.library_link_revision(cx).is_none());
+                assert!(panel.library_match_revision > rev_before);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 2) Retarget back to `lib-a` and verify background `Event::State` revalidation
+        //    picks up the change without a disconnect or raw-string change.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&lib_a, &link).unwrap();
+        daemon.update(cx, |d, cx| d.received(state_event(), cx));
+        cx.run_until_parked();
+        let rev_restored = panel
+            .read_with(cx, |panel, cx| panel.library_link_revision(cx))
+            .expect("background State revalidation should detect symlink restore");
+        assert!(rev_restored > rev_before);
+
+        // 3) Retarget to `lib-b` again and verify background `Event::State` revalidation
+        //    invalidates authority automatically off the UI thread.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&lib_b, &link).unwrap();
+        daemon.update(cx, |d, cx| d.received(state_event(), cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert!(
+                panel.library_link_revision(cx).is_none(),
+                "background State revalidation must invalidate retargeted symlink"
+            );
+            assert!(panel.library_match_revision > rev_restored);
+        });
+
+        // 4) Open delete prompt while verified on `lib-a`, let dry-run settle into
+        //    Planned (with --expect-library), then retarget symlink to `lib-b` before
+        //    confirming: DeleteMeetingPrompt must refuse confirmation without invoking CLI.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&lib_a, &link).unwrap();
+        daemon.update(cx, |d, cx| d.received(state_event(), cx));
+        cx.run_until_parked();
+        let prompt = cx
+            .update_window(window.into(), |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_delete(
+                        &s.meeting.to_string(),
+                        Some("Lib A Title".into()),
+                        window,
+                        cx,
+                    );
+                    panel
+                        .delete
+                        .as_ref()
+                        .map(|(prompt, _)| prompt.clone())
+                        .expect("delete prompt should open while verified on lib-a")
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let calls_after_plan = cli_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            calls_after_plan, 1,
+            "dry-run preview should run once on lib-a"
+        );
+        prompt.read_with(cx, |prompt, _| {
+            assert!(
+                matches!(
+                    prompt.phase(),
+                    crate::views::delete_meeting::DeletePhase::Planned(_)
+                ),
+                "dry-run preview should settle into Planned"
+            );
+        });
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&lib_b, &link).unwrap();
+        prompt.update(cx, |prompt, cx| {
+            prompt.confirm(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cli_calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_after_plan,
+            "confirm after symlink retarget must fail closed without invoking CLI on lib-b"
+        );
+        prompt.read_with(cx, |prompt, _| {
+            assert!(
+                matches!(
+                    prompt.phase(),
+                    crate::views::delete_meeting::DeletePhase::Failed(_)
+                ),
+                "confirm across retargeted symlink must transition to Failed"
+            );
         });
     }
 }

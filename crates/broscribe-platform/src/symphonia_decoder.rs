@@ -44,6 +44,12 @@ impl MediaDecoder for SymphoniaDecoder {
         media_info(&mut *format, &track, path)
     }
 
+    fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        let mut format = open(path)?;
+        let track = select_track(format.as_ref(), path, Some(index))?.clone();
+        media_info(&mut *format, &track, path)
+    }
+
     fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
         decode_selected(path, None, sink)
     }
@@ -103,6 +109,9 @@ fn decode_selected(path: &Path, index: Option<usize>, sink: &mut dyn PcmSink) ->
             };
             if rate.is_none() {
                 sink.format(r)?;
+                if let Some(dur) = info.duration_s.filter(|d| d.is_finite() && *d > 0.0) {
+                    sink.reserve_hint((dur * f64::from(r)).ceil().min(usize::MAX as f64) as usize);
+                }
                 rate = Some(r);
             }
             frames += emit_silence(sink, silence, &mut mono)?;
@@ -129,6 +138,11 @@ fn decode_selected(path: &Path, index: Option<usize>, sink: &mut dyn PcmSink) ->
         match rate {
             None => {
                 sink.format(buf_rate)?;
+                if let Some(dur) = info.duration_s.filter(|d| d.is_finite() && *d > 0.0) {
+                    sink.reserve_hint(
+                        (dur * f64::from(buf_rate)).ceil().min(usize::MAX as f64) as usize
+                    );
+                }
                 rate = Some(buf_rate);
             }
             Some(r) if r != buf_rate => {

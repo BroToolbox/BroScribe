@@ -266,6 +266,9 @@ fn capture_window(sc_window: &AnyObject, window_frame: AxRect) -> Option<CFRetai
 
 /// Renders a `CGImage` into a tightly packed RGBA8 buffer in memory.
 fn cgimage_to_rgba(image: &CGImage) -> Option<(Vec<u8>, usize, usize)> {
+    thread_local! {
+        static DEVICE_RGB: Option<CFRetained<CGColorSpace>> = CGColorSpace::new_device_rgb();
+    }
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -273,21 +276,23 @@ fn cgimage_to_rgba(image: &CGImage) -> Option<(Vec<u8>, usize, usize)> {
     }
     let bytes_per_row = width.checked_mul(4)?;
     let mut buf = vec![0u8; bytes_per_row.checked_mul(height)?];
-    let space = CGColorSpace::new_device_rgb()?;
     let bitmap_info = CGImageByteOrderInfo::Order32Big.0 | CGImageAlphaInfo::PremultipliedLast.0;
     // SAFETY: `buf` is valid for `bytes_per_row * height` bytes for the
     // lifetime of the bitmap context, which is dropped before `buf` returns.
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            buf.as_mut_ptr().cast::<c_void>(),
-            width,
-            height,
-            8,
-            bytes_per_row,
-            Some(&space),
-            bitmap_info,
-        )
-    }?;
+    let ctx = DEVICE_RGB.with(|space| {
+        let space = space.as_deref()?;
+        unsafe {
+            CGBitmapContextCreate(
+                buf.as_mut_ptr().cast::<c_void>(),
+                width,
+                height,
+                8,
+                bytes_per_row,
+                Some(space),
+                bitmap_info,
+            )
+        }
+    })?;
     let rect = CGRect::new(
         CGPoint::new(0.0, 0.0),
         CGSize::new(width as f64, height as f64),
@@ -300,58 +305,61 @@ fn cgimage_to_rgba(image: &CGImage) -> Option<(Vec<u8>, usize, usize)> {
 /// Runs local Apple Vision `VNRecognizeTextRequest` on an in-memory `CGImage`
 /// nameplate crop and returns the leftmost high-confidence candidate.
 fn recognize_name_vision(image: &CGImage) -> Option<String> {
-    let req_cls = AnyClass::get(c"VNRecognizeTextRequest")?;
-    let handler_cls = AnyClass::get(c"VNImageRequestHandler")?;
+    autoreleasepool(|_| {
+        let req_cls = AnyClass::get(c"VNRecognizeTextRequest")?;
+        let handler_cls = AnyClass::get(c"VNImageRequestHandler")?;
 
-    // SAFETY: standard Apple Vision request configuration and synchronous run.
-    unsafe {
-        let req_alloc: *mut AnyObject = msg_send![req_cls, alloc];
-        let req_raw: *mut AnyObject = msg_send![req_alloc, init];
-        let request = Retained::from_raw(req_raw)?;
-        // VNRequestTextRecognitionLevelAccurate == 0
-        let _: () = msg_send![&request, setRecognitionLevel: 0_isize];
-        let _: () = msg_send![&request, setUsesLanguageCorrection: Bool::NO];
-        let _: () = msg_send![&request, setAutomaticallyDetectsLanguage: Bool::YES];
+        // SAFETY: standard Apple Vision request configuration and synchronous run.
+        unsafe {
+            let req_alloc: *mut AnyObject = msg_send![req_cls, alloc];
+            let req_raw: *mut AnyObject = msg_send![req_alloc, init];
+            let request = Retained::from_raw(req_raw)?;
+            // VNRequestTextRecognitionLevelAccurate == 0
+            let _: () = msg_send![&request, setRecognitionLevel: 0_isize];
+            let _: () = msg_send![&request, setUsesLanguageCorrection: Bool::NO];
+            let _: () = msg_send![&request, setAutomaticallyDetectsLanguage: Bool::YES];
 
-        let opts = NSDictionary::<NSString, AnyObject>::new();
-        let handler_alloc: *mut AnyObject = msg_send![handler_cls, alloc];
-        let img_ptr = CGImagePtr(ptr::from_ref(image));
-        let handler_raw: *mut AnyObject = msg_send![
-            handler_alloc,
-            initWithCGImage: img_ptr,
-            options: &*opts
-        ];
-        let handler = Retained::from_raw(handler_raw)?;
+            let opts = NSDictionary::<NSString, AnyObject>::new();
+            let handler_alloc: *mut AnyObject = msg_send![handler_cls, alloc];
+            let img_ptr = CGImagePtr(ptr::from_ref(image));
+            let handler_raw: *mut AnyObject = msg_send![
+                handler_alloc,
+                initWithCGImage: img_ptr,
+                options: &*opts
+            ];
+            let handler = Retained::from_raw(handler_raw)?;
 
-        let requests = NSArray::from_retained_slice(std::slice::from_ref(&request));
-        let mut err: *mut NSError = ptr::null_mut();
-        let ok: Bool = msg_send![&handler, performRequests: &*requests, error: &mut err];
-        if !ok.as_bool() {
-            return None;
-        }
-        let obs: Option<Retained<NSArray<AnyObject>>> = msg_send![&request, results];
-        let obs = obs?;
-        let mut best: Option<(f64, String)> = None;
-        for item in obs.iter() {
-            let box_rect: CGRect = msg_send![&item, boundingBox];
-            let candidates: Retained<NSArray<AnyObject>> = msg_send![&item, topCandidates: 1_usize];
-            let Some(top) = candidates.firstObject() else {
-                continue;
-            };
-            let confidence: f32 = msg_send![&top, confidence];
-            if confidence < 0.5 {
-                continue;
+            let requests = NSArray::from_retained_slice(std::slice::from_ref(&request));
+            let mut err: *mut NSError = ptr::null_mut();
+            let ok: Bool = msg_send![&handler, performRequests: &*requests, error: &mut err];
+            if !ok.as_bool() {
+                return None;
             }
-            let text: Retained<NSString> = msg_send![&top, string];
-            let Some(clean) = accept_ocr_candidate(&text.to_string()) else {
-                continue;
-            };
-            if best.as_ref().is_none_or(|(x, _)| box_rect.origin.x < *x) {
-                best = Some((box_rect.origin.x, clean));
+            let obs: Option<Retained<NSArray<AnyObject>>> = msg_send![&request, results];
+            let obs = obs?;
+            let mut best: Option<(f64, String)> = None;
+            for item in obs.iter() {
+                let box_rect: CGRect = msg_send![&item, boundingBox];
+                let candidates: Retained<NSArray<AnyObject>> =
+                    msg_send![&item, topCandidates: 1_usize];
+                let Some(top) = candidates.firstObject() else {
+                    continue;
+                };
+                let confidence: f32 = msg_send![&top, confidence];
+                if confidence < 0.5 {
+                    continue;
+                }
+                let text: Retained<NSString> = msg_send![&top, string];
+                let Some(clean) = accept_ocr_candidate(&text.to_string()) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(x, _)| box_rect.origin.x < *x) {
+                    best = Some((box_rect.origin.x, clean));
+                }
             }
+            best.map(|(_, s)| s)
         }
-        best.map(|(_, s)| s)
-    }
+    })
 }
 
 #[cfg(test)]

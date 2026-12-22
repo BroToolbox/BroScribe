@@ -143,7 +143,7 @@ impl Scope {
     }
 
     pub(super) fn load(&self, lib: &Library, id: &MeetingId) -> Result<Value> {
-        self.read(&lib.load_meeting(id)?)
+        self.read(&lib.load_meeting_without_words(id)?)
     }
 
     pub(super) fn record<T>(

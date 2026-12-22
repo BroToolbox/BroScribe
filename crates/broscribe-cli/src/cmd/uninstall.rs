@@ -1936,7 +1936,7 @@ fn sign_out(ctx: &Ctx<'_>, profile: &Profile, revoke: bool, report: &mut Report)
         std::sync::Arc::new(|_| {}),
     )
     .map_err(integrations::core)?
-    .with_trust_store(ctx.deps.execution.trust_store())
+    .with_shared_trust_store(ctx.deps.execution.trust_store_arc())
     .with_reauth_notification_delivery(false);
     for id in IntegrationId::ALL {
         if id == IntegrationId::MicrosoftGraph {

@@ -93,6 +93,7 @@ fn install(cx: &mut App) {
 /// between light and dark. GPUI redraws every window when the theme changes;
 /// nothing repaints otherwise.
 pub fn follow_appearance(window: &mut Window, cx: &mut App) {
+    wake_display_accessibility(cx);
     sync_appearance(window, cx);
     window.observe_window_appearance(sync_appearance).detach();
 }
@@ -297,13 +298,40 @@ pub fn apply_display_preferences(preferences: DisplayPreferences, cx: &mut App) 
     true
 }
 
-/// Reads system settings at startup and while a window is open. Cocoa
-/// sources read on GPUI's loop. At most one platform read is in flight.
+struct DisplayFollowWake {
+    wake_tx: futures::channel::mpsc::UnboundedSender<()>,
+    _task: gpui::Task<()>,
+}
+impl gpui::Global for DisplayFollowWake {}
+
+/// Wakes [`follow_display_accessibility`] immediately when a window opens or
+/// activates after the app was parked idle in the menu bar with zero windows.
+pub fn wake_display_accessibility(cx: &App) {
+    if let Some(wake) = cx.try_global::<DisplayFollowWake>() {
+        let _ = wake.wake_tx.unbounded_send(());
+    }
+}
+
+/// Reads system settings at startup and whenever they change while a window is
+/// open. Cocoa sources subscribe to native OS notifications (zero timer
+/// wakeups even while windows are open); platforms without push notifications
+/// poll while a window is open and park on [`DisplayFollowWake`] with zero
+/// background timer wakeups when no windows are open.
 pub fn follow_display_accessibility(source: Arc<dyn DisplayAccessibility>, cx: &mut App) {
+    use futures::StreamExt as _;
+
     let executor = cx.background_executor().clone();
     let main_thread = source.requires_main_thread();
-    cx.spawn(async move |cx| {
+    let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded();
+    let push_tx = wake_tx.clone();
+    let subscription = source.subscribe_changes(Box::new(move || {
+        let _ = push_tx.unbounded_send(());
+    }));
+    let event_driven = subscription.is_some();
+    let task = cx.spawn(async move |cx| {
+        let _subscription = subscription;
         let mut read = true;
+        let mut has_windows = cx.update(|cx| !cx.windows().is_empty());
         loop {
             if read {
                 if main_thread {
@@ -314,11 +342,25 @@ pub fn follow_display_accessibility(source: Arc<dyn DisplayAccessibility>, cx: &
                     cx.update(|cx| apply_display_preferences(preferences, cx));
                 }
             }
-            executor.timer(DISPLAY_POLL_INTERVAL).await;
-            read = cx.update(|cx| !cx.windows().is_empty());
+            if !event_driven && has_windows {
+                executor.timer(DISPLAY_POLL_INTERVAL).await;
+                // Drain any wakeups queued while a window was already open.
+                while wake_rx.try_recv().is_ok() {}
+            } else {
+                if wake_rx.next().await.is_none() {
+                    break;
+                }
+                // Coalesce bursts of OS notifications or window activations.
+                while wake_rx.try_recv().is_ok() {}
+            }
+            has_windows = cx.update(|cx| !cx.windows().is_empty());
+            read = has_windows;
         }
-    })
-    .detach();
+    });
+    cx.set_global(DisplayFollowWake {
+        wake_tx,
+        _task: task,
+    });
 }
 
 #[cfg(test)]
@@ -458,6 +500,62 @@ mod tests {
             assert_eq!(cx.theme().theme_name().as_ref(), LIGHT);
             assert_eq!(cx.theme().font_size, largest);
         });
+    }
+
+    #[gpui::test]
+    fn event_driven_display_settings_never_poll_while_windows_are_open(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::FakeDisplayAccessibility;
+
+        let contrast = DisplayPreferences {
+            increase_contrast: true,
+            ..DisplayPreferences::default()
+        };
+        let off = DisplayPreferences::default();
+        cx.update(|cx| {
+            init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        struct WindowView;
+        impl gpui::Render for WindowView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        cx.add_window(|_, _| WindowView);
+        let source = FakeDisplayAccessibility::new(contrast).with_push_notifications();
+        cx.update(|cx| follow_display_accessibility(Arc::new(source.clone()), cx));
+        cx.run_until_parked();
+        assert_eq!(source.reads(), 1);
+        cx.update(|cx| assert!(more_contrast(cx)));
+
+        // Advancing time while a window is open triggers zero background polls.
+        cx.executor().advance_clock(DISPLAY_POLL_INTERVAL * 10);
+        cx.run_until_parked();
+        assert_eq!(source.reads(), 1);
+
+        // A native change notification wakes and updates immediately with no timer wait.
+        source.set(off);
+        cx.run_until_parked();
+        assert_eq!(source.reads(), 2);
+        cx.update(|cx| assert!(!more_contrast(cx)));
+
+        // Re-initializing cancels the previous follower task and drops its
+        // subscription immediately so updates on the old source no longer fire.
+        let replacement = FakeDisplayAccessibility::new(contrast).with_push_notifications();
+        cx.update(|cx| follow_display_accessibility(Arc::new(replacement.clone()), cx));
+        cx.run_until_parked();
+        assert_eq!(replacement.reads(), 1);
+        source.set(contrast);
+        cx.run_until_parked();
+        assert_eq!(
+            source.reads(),
+            2,
+            "previous subscription must be unregistered when replaced"
+        );
     }
 
     /// macOS accent colour (*verify* on a Mac set to a colour other than

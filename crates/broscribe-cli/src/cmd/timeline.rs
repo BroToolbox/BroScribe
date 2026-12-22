@@ -116,7 +116,7 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
     };
     let samples = match &clip.source {
         ClipSource::Meeting { meeting_id, sha256 } => {
-            let m = lib.load_meeting(meeting_id)?;
+            let m = lib.load_meeting_without_words(meeting_id)?;
             if sha256
                 .as_ref()
                 .is_some_and(|hash| Some(hash) != m.recording.as_ref().map(|r| &r.sha256))
@@ -185,7 +185,7 @@ fn sample_row<'a>(
     let meeting = source.meeting_id.as_ref().and_then(|id| {
         meetings
             .entry(id.clone())
-            .or_insert_with(|| lib.load_meeting(id).ok())
+            .or_insert_with(|| lib.load_meeting_without_words(id).ok())
             .as_ref()
     });
     // The stretch `people clip` exports ([`ops::clip_of_sample`]).
@@ -226,28 +226,31 @@ pub(super) fn samples(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
         .iter()
         .map(|vp| sample_row(&lib, &ctx.paths.cache_dir, &id, vp, &mut meetings))
         .collect::<Result<Vec<_>>>()?;
-    ctx.emit(json!({"person_id": id, "samples": rows}), |out| {
-        if rows.is_empty() {
-            writeln!(out, "No voice samples.")?;
-        }
-        for row in rows {
-            writeln!(
-                out,
-                "{}  {:?}  {:?}  {:.2}s  {}  {}",
-                row.id,
-                row.kind,
-                row.strength,
-                row.duration_s,
-                row.meeting_title.as_deref().unwrap_or(""),
-                if row.audio_available {
-                    "Audio available"
-                } else {
-                    "Audio no longer available"
-                }
-            )?;
-        }
-        Ok(())
-    })
+    ctx.emit_lazy(
+        || json!({"person_id": id, "samples": rows}),
+        |out| {
+            if rows.is_empty() {
+                writeln!(out, "No voice samples.")?;
+            }
+            for row in &rows {
+                writeln!(
+                    out,
+                    "{}  {:?}  {:?}  {:.2}s  {}  {}",
+                    row.id,
+                    row.kind,
+                    row.strength,
+                    row.duration_s,
+                    row.meeting_title.as_deref().unwrap_or(""),
+                    if row.audio_available {
+                        "Audio available"
+                    } else {
+                        "Audio no longer available"
+                    }
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn person_clip(
@@ -300,10 +303,10 @@ fn markers(m: &broscribe_core::schema::Meeting) -> Vec<Marker<'_>> {
 pub(super) fn timeline(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
-    let m = lib.load_meeting(&id)?;
+    let m = lib.load_meeting_without_words(&id)?;
     let rows = markers(&m);
-    ctx.emit(
-        json!({"meeting_id": id, "bookmarks": m.bookmarks, "notes": m.notes, "timeline": rows}),
+    ctx.emit_lazy(
+        || json!({"meeting_id": id, "bookmarks": m.bookmarks, "notes": m.notes, "timeline": rows}),
         |out| {
             if rows.is_empty() {
                 writeln!(out, "No bookmarks or notes.")?;

@@ -149,6 +149,40 @@ pub fn wait_readable(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
     wait_ready(stream, libc::POLLIN, deadline)
 }
 
+/// Waits until `primary` becomes readable (or `wake` becomes readable/closed).
+/// Returns `Ok(true)` if `wake` fired, `Ok(false)` if `primary` is ready.
+pub fn wait_readable_or_wake(primary: &impl AsRawFd, wake: &impl AsRawFd) -> io::Result<bool> {
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: primary.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: two valid pollfd entries.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds[1].revents != 0 {
+            return Ok(true);
+        }
+        if fds[0].revents != 0 {
+            return Ok(false);
+        }
+    }
+}
+
 /// Waits for a write on a nonblocking stream.
 pub fn wait_writable(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
     wait_ready(stream, libc::POLLOUT, deadline)

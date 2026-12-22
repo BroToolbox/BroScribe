@@ -647,8 +647,13 @@ enum LegacyTrackRead {
 }
 impl EventEmitter<DaemonEvent> for DaemonClient {}
 impl DaemonClient {
-    pub fn attach(data_dir: PathBuf, admission: Arc<ModeLease>, cx: &mut App) -> Entity<Self> {
-        let readers = AppReaders::attach(data_dir.clone(), admission.clone(), cx);
+    pub fn attach(
+        data_dir: PathBuf,
+        library_root: PathBuf,
+        admission: Arc<ModeLease>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let readers = AppReaders::attach(data_dir.clone(), library_root, admission.clone(), cx);
         let transport: Arc<dyn Transport> = Arc::new(SocketTransport::new(data_dir));
         let reader_admission = admission.clone();
         cx.new(|cx: &mut Context<Self>| {

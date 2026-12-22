@@ -295,7 +295,7 @@ fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Resu
 /// computed with a model other than `model`.
 fn has_other_embeddings(lib: &Library, model: &str) -> Result<bool> {
     for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_at(&dir)?;
+        let m = lib.load_meeting_without_segments_at(&dir)?;
         if m.speakers
             .iter()
             .filter_map(|s| s.centroid.as_ref())

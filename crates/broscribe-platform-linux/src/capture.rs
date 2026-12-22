@@ -130,14 +130,26 @@ impl MicCapture for LinuxMicCapture {
         let (ready, started) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("broscribe-mic-delivery".into()).spawn(move || {
             let setup = (|| -> Result<_> {
-                let host = match device_id.as_deref() {
-                    Some(id) => { let id: cpal::DeviceId = id.parse().map_err(|e| crate::platform_error("parsing microphone id", e))?; cpal::host_from_id(id.host()).map_err(|e| crate::platform_error("opening microphone host", e))? }
+                let parsed_id = device_id
+                    .as_deref()
+                    .map(|id| {
+                        id.parse::<cpal::DeviceId>()
+                            .map_err(|e| crate::platform_error("parsing microphone id", e))
+                    })
+                    .transpose()?;
+                let host = match parsed_id.as_ref() {
+                    Some(id) => cpal::host_from_id(id.host())
+                        .map_err(|e| crate::platform_error("opening microphone host", e))?,
                     None => host(),
                 };
-                let follows_default = device_id.is_none();
-                let device = match device_id {
-                    Some(id) => host.device_by_id(&id.parse().map_err(|e| crate::platform_error("parsing microphone id", e))?).ok_or_else(|| Error::NotFound("selected microphone".into()))?,
-                    None => host.default_input_device().ok_or_else(|| Error::NotFound("default microphone".into()))?,
+                let follows_default = parsed_id.is_none();
+                let device = match parsed_id.as_ref() {
+                    Some(id) => host
+                        .device_by_id(id)
+                        .ok_or_else(|| Error::NotFound("selected microphone".into()))?,
+                    None => host
+                        .default_input_device()
+                        .ok_or_else(|| Error::NotFound("default microphone".into()))?,
                 };
                 let format = device.default_input_config().map_err(|e| crate::platform_error("reading microphone format", e))?;
                 let rate = format.sample_rate(); let channels = format.channels() as usize;

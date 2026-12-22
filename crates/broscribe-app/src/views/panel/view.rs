@@ -218,6 +218,21 @@ impl DraftInputs {
     }
 }
 
+/// Cached canonical verification outcome for a specific `(open_root, reported)`
+/// pair so hot-path render frames and Activity ticks avoid calling
+/// `Path::canonicalize()` on GPUI's UI thread in both matched and mismatched
+/// steady states. Sensitive actions revalidate live, and `Event::State` triggers
+/// a coalesced background revalidation so symlink retargets or directory moves
+/// are caught off the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LibraryMatch {
+    pub(super) open_root: std::path::PathBuf,
+    pub(super) reported: std::path::PathBuf,
+    /// Canonical directory when `open_root` and `reported` match; `None` when
+    /// mismatched or inaccessible.
+    pub(super) canonical: Option<std::path::PathBuf>,
+}
+
 impl RecordingPanel {
     fn grace_pending(&self, cx: &App) -> bool {
         self.daemon.read(cx).connected
@@ -279,7 +294,7 @@ impl RecordingPanel {
                         event,
                         DaemonEvent::Received(Event::State(_)) | DaemonEvent::Disconnected
                     ) {
-                        this.sync_library_match(window, cx);
+                        this.on_daemon_library_event(event, window, cx);
                     }
                 },
             ),
@@ -424,6 +439,8 @@ impl RecordingPanel {
             delete: None,
             library_match: None,
             library_match_revision: 0,
+            library_recheck: None,
+            library_recheck_pending: false,
             local_worker_job_running,
             live_naming: None,
             dock_target: dock::DockTarget::SpeakingNow,
@@ -512,7 +529,7 @@ impl RecordingPanel {
         if self.model(cx).job_running {
             return true;
         }
-        let same_library = self.library_match.is_some()
+        let same_library = self.is_library_matched()
             || self
                 .state
                 .read(cx)
@@ -1599,6 +1616,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_library_match_now(window, cx);
         if !self.attendance_is_current(target, cx) {
             return;
         }
@@ -1657,6 +1675,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_library_match_now(window, cx);
         if !self.attendance_is_current(target, cx)
             || !self.model(cx).recording.as_ref().is_some_and(|recording| {
                 self.roster_key.0.as_deref() == Some(target.session.as_str())
@@ -2075,6 +2094,7 @@ impl RecordingPanel {
         if !self.can_resolve_journal(&session, cx) {
             return;
         }
+        self.refresh_library_match_now(window, cx);
         if self.library_link_revision(cx) != library_revision {
             return;
         }
@@ -2157,6 +2177,7 @@ impl RecordingPanel {
             |_, _| true,
             move |window, cx| {
                 let _ = panel.update(cx, |this, cx| {
+                    this.refresh_library_match_now(window, cx);
                     if !this.can_resolve_journal(&session, cx)
                         || !this.library_link_is_current(library_revision, cx)
                         || this.journal_library(cx) != Some(library_root.as_path())
@@ -2192,33 +2213,166 @@ impl RecordingPanel {
         );
     }
 
+    pub(super) fn is_library_matched(&self) -> bool {
+        self.library_match
+            .as_ref()
+            .is_some_and(|m| m.canonical.is_some())
+    }
+
+    fn cache_matches_raw(&self, open_root: &std::path::Path, reported: &std::path::Path) -> bool {
+        self.library_match
+            .as_ref()
+            .is_some_and(|m| m.open_root == open_root && m.reported == reported)
+    }
+
     fn journal_library<'a>(&self, cx: &'a App) -> Option<&'a std::path::Path> {
         self.verified_library(cx).map(|(reported, _)| reported)
     }
 
-    fn verified_library<'a>(
-        &self,
-        cx: &'a App,
-    ) -> Option<(&'a std::path::Path, std::path::PathBuf)> {
+    /// O(1), zero-syscall verification against the cached canonical match.
+    /// Fails closed immediately on same-turn disconnect, relative/lossy report,
+    /// or any raw `(open_root, reported)` change before `sync_library_match`.
+    fn verified_library<'a>(&self, cx: &'a App) -> Option<(&'a std::path::Path, &std::path::Path)> {
         let daemon = self.daemon.read(cx);
         let reported = daemon.reported_library()?;
-        // As in Activity, require both paths to resolve to the same
-        // directory and reject a relative or lossy agent report.
         if !daemon.connected || crate::state::agent_runs_elsewhere(reported, reported) {
             return None;
         }
-        let open = self.state.read(cx).library().root().canonicalize().ok()?;
-        (reported.canonicalize().ok()? == open).then_some((reported, open))
+        let open_root = self.state.read(cx).library().root();
+        let entry = self.library_match.as_ref()?;
+        let canonical = entry.canonical.as_deref()?;
+        (entry.open_root == open_root && entry.reported == reported)
+            .then_some((reported, canonical))
+    }
+
+    fn on_daemon_library_event(
+        &mut self,
+        event: &crate::daemon::DaemonEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, crate::daemon::DaemonEvent::Disconnected) {
+            self.refresh_library_match_now(window, cx);
+            return;
+        }
+        let daemon = self.daemon.read(cx);
+        let open_root = self.state.read(cx).library().root();
+        if daemon.connected
+            && let Some(reported) = daemon.reported_library()
+            && !crate::state::agent_runs_elsewhere(reported, reported)
+            && self.cache_matches_raw(open_root, reported)
+        {
+            self.sync_live_reviews(cx);
+            self.schedule_library_revalidation(window, cx);
+            return;
+        }
+        self.refresh_library_match_now(window, cx);
+    }
+
+    fn schedule_library_revalidation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library_recheck.is_some() {
+            self.library_recheck_pending = true;
+            return;
+        }
+        let daemon = self.daemon.read(cx);
+        let Some(reported) = daemon.reported_library().filter(|_| daemon.connected) else {
+            return;
+        };
+        if crate::state::agent_runs_elsewhere(reported, reported) {
+            return;
+        }
+        let open_root = self.state.read(cx).library().root().to_path_buf();
+        let reported = reported.to_path_buf();
+        self.library_recheck_pending = false;
+        let open_bg = open_root.clone();
+        let reported_bg = reported.clone();
+        let verify = cx
+            .background_executor()
+            .spawn(async move { crate::state::verify_library_paths(&open_bg, &reported_bg) });
+        self.library_recheck = Some(cx.spawn_in(window, async move |panel, cx| {
+            let canonical = verify.await;
+            let _ = panel.update_in(cx, |this, window, cx| {
+                this.library_recheck = None;
+                let rerun = std::mem::take(&mut this.library_recheck_pending);
+                let daemon = this.daemon.read(cx);
+                let current_open = this.state.read(cx).library().root();
+                if daemon.connected
+                    && current_open == open_root
+                    && daemon.reported_library() == Some(reported.as_path())
+                {
+                    this.apply_library_match(
+                        Some(LibraryMatch {
+                            open_root,
+                            reported,
+                            canonical,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+                if rerun {
+                    this.schedule_library_revalidation(window, cx);
+                }
+            });
+        }));
     }
 
     fn sync_library_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let matched = self.verified_library(cx).map(|(_, root)| root);
-        if self.library_match == matched {
+        let daemon = self.daemon.read(cx);
+        let open_root = self.state.read(cx).library().root();
+        // Steady-state fast path: when connected and raw `(open_root, reported)`
+        // are unchanged from the cached verification (matched or mismatched),
+        // skip filesystem canonicalization on the UI thread.
+        if daemon.connected
+            && let Some(reported) = daemon.reported_library()
+            && !crate::state::agent_runs_elsewhere(reported, reported)
+            && self.cache_matches_raw(open_root, reported)
+        {
             self.sync_live_reviews(cx);
             return;
         }
-        let matches = matched.is_some();
-        self.library_match = matched;
+        self.refresh_library_match_now(window, cx);
+    }
+
+    /// Synchronously revalidates canonical library identity against disk.
+    /// Used on connection/path transitions and immediately before sensitive
+    /// user actions so symlink retargets or missing directories fail closed.
+    fn refresh_library_match_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library_recheck = None;
+        self.library_recheck_pending = false;
+        let daemon = self.daemon.read(cx);
+        let open_root = self.state.read(cx).library().root();
+        let fresh = daemon
+            .connected
+            .then(|| daemon.reported_library())
+            .flatten()
+            .filter(|reported| !crate::state::agent_runs_elsewhere(reported, reported))
+            .map(|reported| LibraryMatch {
+                open_root: open_root.to_path_buf(),
+                reported: reported.to_path_buf(),
+                canonical: crate::state::verify_library_paths(open_root, reported),
+            });
+        self.apply_library_match(fresh, window, cx);
+    }
+
+    fn apply_library_match(
+        &mut self,
+        fresh: Option<LibraryMatch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old_canonical = self
+            .library_match
+            .as_ref()
+            .and_then(|m| m.canonical.as_deref());
+        let new_canonical = fresh.as_ref().and_then(|m| m.canonical.as_deref());
+        if old_canonical == new_canonical {
+            self.library_match = fresh;
+            self.sync_live_reviews(cx);
+            return;
+        }
+        let matches = new_canonical.is_some();
+        self.library_match = fresh;
         self.library_match_revision += 1;
         self.live_revision += 1;
         self.live_name_undo = None;
@@ -2233,6 +2387,18 @@ impl RecordingPanel {
                 .is_some_and(|(picker, _)| picker.read(cx).search_focused(window, cx))
         {
             self.roster_focus.focus(window, cx);
+        }
+        if self.delete.as_ref().is_some_and(|(prompt, _)| {
+            !matches!(
+                prompt.read(cx).phase(),
+                crate::views::delete_meeting::DeletePhase::Deleting
+                    | crate::views::delete_meeting::DeletePhase::Dismissing
+            )
+        }) && let Some((prompt, _)) = self.delete.take()
+        {
+            prompt.update(cx, |prompt, cx| prompt.cancel(cx));
+            window.close_dialog(cx);
+            self.first_control.focus(window, cx);
         }
         self.roster_open = false;
         self.selected_person = None;
@@ -2253,20 +2419,12 @@ impl RecordingPanel {
                 Self::remove_unverified_meeting_link(&mut control.status);
             }
         }
-        if self.delete.as_ref().is_some_and(|(prompt, _)| {
-            *prompt.read(cx).phase() != crate::views::delete_meeting::DeletePhase::Deleting
-        }) && let Some((prompt, _)) = self.delete.take()
-        {
-            prompt.update(cx, |prompt, cx| prompt.cancel(cx));
-            window.close_dialog(cx);
-            self.first_control.focus(window, cx);
-        }
         cx.notify();
     }
 
     pub(super) fn library_link_revision(&self, cx: &App) -> Option<u64> {
-        let (_, root) = self.verified_library(cx)?;
-        (self.library_match.as_ref() == Some(&root)).then_some(self.library_match_revision)
+        self.verified_library(cx)
+            .map(|_| self.library_match_revision)
     }
 
     pub(super) fn library_link_is_current(&self, revision: Option<u64>, cx: &App) -> bool {
@@ -2281,10 +2439,38 @@ impl RecordingPanel {
         }
     }
 
+    pub(super) fn open_notification_meeting_checked(
+        &mut self,
+        notification: &str,
+        meeting: &str,
+        revision: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_library_match_now(window, cx);
+        if !self.library_link_is_current(revision, cx) {
+            return;
+        }
+        self.open_notification_meeting_verified(notification, meeting, window, cx);
+    }
+
+    #[cfg(test)]
     pub(super) fn open_notification_meeting(
         &mut self,
         notification: &str,
         meeting: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_library_match_now(window, cx);
+        self.open_notification_meeting_verified(notification, meeting, window, cx);
+    }
+
+    fn open_notification_meeting_verified(
+        &mut self,
+        notification: &str,
+        meeting: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(library_revision) = self.library_link_revision(cx) else {
@@ -2305,9 +2491,10 @@ impl RecordingPanel {
             |error| error.code != "not_found",
             cx,
         );
-        cx.spawn(async move |panel, cx| {
+        cx.spawn_in(window, async move |panel, cx| {
             let result = request.await;
-            let _ = panel.update(cx, |panel, cx| {
+            let _ = panel.update_in(cx, |panel, window, cx| {
+                panel.refresh_library_match_now(window, cx);
                 if !panel.library_link_is_current(Some(library_revision), cx) {
                     return;
                 }
@@ -2320,17 +2507,42 @@ impl RecordingPanel {
                     });
                 }
                 if opened {
-                    panel.open_meeting(&meeting, cx);
+                    panel.open_meeting_verified(&meeting, cx);
                 }
             });
         })
         .detach();
     }
 
-    pub(super) fn open_meeting(&mut self, meeting_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_meeting_checked(
+        &mut self,
+        meeting_id: &str,
+        revision: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_library_match_now(window, cx);
+        if !self.library_link_is_current(revision, cx) {
+            return;
+        }
+        self.open_meeting_verified(meeting_id, cx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_meeting(
+        &mut self,
+        meeting_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_library_match_now(window, cx);
         if self.journal_library(cx).is_none() {
             return;
         }
+        self.open_meeting_verified(meeting_id, cx);
+    }
+
+    fn open_meeting_verified(&mut self, meeting_id: &str, cx: &mut Context<Self>) {
         let Ok(id) = MeetingId::parse(meeting_id) else {
             return;
         };
@@ -2421,8 +2633,36 @@ impl RecordingPanel {
         true
     }
 
+    /// "Delete meeting" for a saved recording: the shared confirmation bound
+    /// to the verified canonical library directory.
+    pub(super) fn open_delete_checked(
+        &mut self,
+        meeting_id: &str,
+        title: Option<String>,
+        revision: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_library_match_now(window, cx);
+        if !self.library_link_is_current(revision, cx) {
+            return;
+        }
+        self.open_delete_verified(meeting_id, title, window, cx);
+    }
+
     /// "Delete meeting" for a saved recording: the shared confirmation.
     pub fn open_delete(
+        &mut self,
+        meeting_id: &str,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_library_match_now(window, cx);
+        self.open_delete_verified(meeting_id, title, window, cx);
+    }
+
+    fn open_delete_verified(
         &mut self,
         meeting_id: &str,
         title: Option<String>,
@@ -2432,11 +2672,23 @@ impl RecordingPanel {
         let Ok(id) = MeetingId::parse(meeting_id) else {
             return;
         };
-        if self.delete.is_some() || self.journal_library(cx).is_none() {
+        let Some((_, canonical)) = self.verified_library(cx) else {
+            return;
+        };
+        if self.delete.is_some() {
             return;
         }
+        let expected_library = canonical.to_path_buf();
         let state = self.state.clone();
-        let prompt = cx.new(|cx| DeleteMeetingPrompt::with_title(state, id, title, cx));
+        let prompt = cx.new(|cx| {
+            DeleteMeetingPrompt::with_title_for_library(
+                state,
+                id,
+                title,
+                Some(expected_library),
+                cx,
+            )
+        });
         let subscription = cx.subscribe(&prompt, |this, _, ev: &DeleteEvent, cx| {
             this.delete = None;
             if let DeleteEvent::Deleted {
@@ -2484,7 +2736,12 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live_pending() || self.live_naming.is_some() || self.dock_attendance.is_some() {
+        self.refresh_library_match_now(window, cx);
+        if !self.library_link_is_current(library_revision, cx)
+            || self.live_pending()
+            || self.live_naming.is_some()
+            || self.dock_attendance.is_some()
+        {
             return;
         }
         let turn_id = shown.turn_id.clone();
@@ -2605,6 +2862,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_library_match_now(window, cx);
         if !self.library_link_is_current(library_revision, cx)
             || self.live_pending()
             || self.live_naming.is_some()
@@ -2616,6 +2874,7 @@ impl RecordingPanel {
     }
 
     fn advance_live_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_library_match_now(window, cx);
         if self.library_link_revision(cx).is_none()
             || !self
                 .model(cx)
@@ -2660,6 +2919,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_library_match_now(window, cx);
         let Some(library_revision) = self.library_link_revision(cx) else {
             return;
         };
@@ -2745,7 +3005,7 @@ impl RecordingPanel {
                 description: i18n::fmt_in(locale, Key::PanelClearLine, &[("time", &position)]),
             });
         }
-        if self.library_match.is_some() {
+        if self.is_library_matched() {
             actions.push(LiveRowAction {
                 action: LiveAction::Name,
                 id: "name",
@@ -3076,18 +3336,15 @@ impl RecordingPanel {
         }) {
             return true;
         }
-        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
-            model
-                .journal_issues
-                .iter()
-                .map(|issue| (issue.session_id.as_str(), issue))
-                .collect();
         model.stopped.iter().any(|s| {
             matches!(s.state, StoppedRecordingState::Retrying { .. })
                 && matches!(
                     save_failure(
                         &s.state,
-                        issues_by_session.get(s.session_id.as_str()).copied()
+                        model
+                            .journal_issues
+                            .iter()
+                            .find(|issue| issue.session_id == s.session_id),
                     ),
                     Some(SaveFailure::Automatic { .. })
                 )
@@ -3132,7 +3389,7 @@ impl RecordingPanel {
     /// recording's published meeting await the user's review; once per
     /// meeting, dropped when the agent no longer lists it.
     fn sync_live_reviews(&mut self, cx: &mut Context<Self>) {
-        if self.library_match.is_none() {
+        if !self.is_library_matched() {
             self.live_reviews.clear();
             self.live_review_revision = None;
             return;
@@ -3163,7 +3420,7 @@ impl RecordingPanel {
             let library = self.state.read(cx).library().clone();
             let read = cx.background_executor().spawn(async move {
                 library
-                    .load_meeting(&id)
+                    .load_meeting_without_words(&id)
                     .map(|meeting| live_publication(&library, &meeting))
             });
             cx.spawn(async move |this, cx| {
@@ -3175,7 +3432,7 @@ impl RecordingPanel {
                     }
                 };
                 this.update(cx, |this, cx| {
-                    if this.library_match.is_some()
+                    if this.is_library_matched()
                         && this.library_match_revision == library_revision
                         && this.live_review_revision == Some(revision)
                         && let Some(held) = this.live_reviews.get_mut(&meeting_id)
@@ -3376,6 +3633,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_library_match_now(window, cx);
         if !self.attendance_is_current(target, cx)
             || self.dock_attendance.is_some()
             || self.live_naming.is_some()
@@ -3430,6 +3688,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_library_match_now(window, cx);
         if !self.attendance_is_current(target, cx) {
             return;
         }

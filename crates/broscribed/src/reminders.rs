@@ -24,7 +24,7 @@ use broscribe_ipc::{
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Shared, config_or_default, lock};
+use crate::daemon::{Shared, config_or_default_shared, lock};
 
 /// Watermarks of fired reminders inside the data folder.
 pub const STATE_FILE: &str = "notification-state.json";
@@ -127,7 +127,7 @@ pub(crate) struct CalendarReminder {
 
 /// One pass, on a blocking thread.
 pub(crate) fn tick(s: &Arc<Shared>) {
-    let config = config_or_default(&s.cfg.data_dir);
+    let config = config_or_default_shared(&s.cfg.data_dir);
     let settings = &config.notifications;
     let now = Utc::now();
     withdraw_stale(s, now);

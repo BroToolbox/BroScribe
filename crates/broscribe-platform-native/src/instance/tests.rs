@@ -268,3 +268,22 @@ fn a_partial_line_does_not_extend_the_wire_deadline() {
         "data available after the original deadline cannot revive the request"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn dropping_handoff_listener_after_socket_unlink_does_not_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, _requests) = handoff_channel();
+    let listener = NativeInstanceChannel::new(dir.path())
+        .listen(sender)
+        .unwrap();
+    let socket = unix::location(dir.path()).unwrap();
+    std::fs::remove_file(&socket.path).unwrap();
+    let started = Instant::now();
+    drop(listener);
+    assert!(
+        started.elapsed() < Duration::from_millis(190),
+        "drop took {:?} after socket unlink (expected wake-pipe join under PROBE_WAIT=200ms)",
+        started.elapsed()
+    );
+}

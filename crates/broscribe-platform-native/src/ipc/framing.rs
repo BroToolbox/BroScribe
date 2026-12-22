@@ -137,6 +137,7 @@ pub(crate) struct Lines<W> {
 }
 
 const CHUNK: usize = 8 * 1024;
+const SHRINK_CAP: usize = 64 * 1024;
 
 impl<W: Wire> Lines<W> {
     pub(crate) fn new(wire: W) -> Self {
@@ -159,6 +160,7 @@ impl<W: Wire> Lines<W> {
         max: usize,
         deadline: Option<Instant>,
     ) -> io::Result<Option<String>> {
+        let mut chunk = [0u8; CHUNK];
         loop {
             let pending = &self.buf[self.start..];
             if let Some(offset) = pending[self.scanned..].iter().position(|b| *b == b'\n') {
@@ -166,6 +168,13 @@ impl<W: Wire> Lines<W> {
                 let line = self.buf[self.start..end].to_vec();
                 self.start = end + 1;
                 self.scanned = 0;
+                if self.start == self.buf.len() {
+                    self.buf.clear();
+                    self.start = 0;
+                    if self.buf.capacity() > SHRINK_CAP {
+                        self.buf.shrink_to(CHUNK);
+                    }
+                }
                 // Like `read_line`: the line and its newline fit in `max` bytes.
                 if line.len() >= max {
                     return Err(too_long(max));
@@ -182,17 +191,7 @@ impl<W: Wire> Lines<W> {
                 self.buf.drain(..self.start);
                 self.start = 0;
             }
-            let filled = self.buf.len();
-            self.buf.resize(filled + CHUNK, 0);
-            let read = self.wire.read_some(&mut self.buf[filled..], deadline);
-            let n = match read {
-                Ok(n) => n,
-                Err(e) => {
-                    self.buf.truncate(filled);
-                    return Err(e);
-                }
-            };
-            self.buf.truncate(filled + n);
+            let n = self.wire.read_some(&mut chunk, deadline)?;
             if n == 0 {
                 let rest = self.buf.split_off(self.start);
                 self.buf.clear();
@@ -201,6 +200,7 @@ impl<W: Wire> Lines<W> {
                 let len = rest.len();
                 return finish_line(rest, len, max);
             }
+            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 }

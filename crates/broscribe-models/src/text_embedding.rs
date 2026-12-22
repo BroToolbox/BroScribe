@@ -12,7 +12,9 @@
 //! Texts are never logged.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -354,18 +356,24 @@ impl RtenTextEmbedder {
             return Ok(Vec::new());
         }
         let loaded = self.loaded()?;
-        let mut vectors = Vec::with_capacity(texts.len());
+        // Bucket by length when spanning multiple batches so one long passage
+        // does not pad an entire batch of short utterances to max sequence length.
+        let mut order: Vec<usize> = (0..texts.len()).collect();
+        if texts.len() > self.batch_size {
+            order.sort_by_key(|&i| texts[i].len());
+        }
+        let mut vectors: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
         let mut prefixed: Vec<String> = Vec::new();
 
-        for chunk in texts.chunks(self.batch_size) {
+        for chunk in order.chunks(self.batch_size) {
             if let Some(scope) = scope {
                 scope.check_cancelled()?;
             }
             let batch_refs: Vec<&str> = if prefix.is_empty() {
-                chunk.iter().map(String::as_str).collect()
+                chunk.iter().map(|&i| texts[i].as_str()).collect()
             } else {
                 prefixed.clear();
-                prefixed.extend(chunk.iter().map(|s| format!("{prefix}{s}")));
+                prefixed.extend(chunk.iter().map(|&i| format!("{prefix}{}", texts[i])));
                 prefixed.iter().map(String::as_str).collect()
             };
             let encodings = loaded
@@ -448,7 +456,7 @@ impl RtenTextEmbedder {
                 )));
             }
 
-            vectors.extend(pool_hidden_states(
+            let pooled = pool_hidden_states(
                 &self.id,
                 self.pooling,
                 &data,
@@ -456,7 +464,18 @@ impl RtenTextEmbedder {
                 batch_len,
                 seq_len,
                 hidden,
-            )?);
+            )?;
+            if pooled.len() != chunk.len() {
+                return Err(Error::Inference(format!(
+                    "model {} returned {} vectors for {} inputs",
+                    self.id,
+                    pooled.len(),
+                    chunk.len()
+                )));
+            }
+            for (&orig_idx, vec) in chunk.iter().zip(pooled) {
+                vectors[orig_idx] = vec;
+            }
         }
         finish(&self.id, texts.len(), vectors)
     }
@@ -889,6 +908,7 @@ impl TextEmbedder for HttpEmbedder {
 /// Deterministic bag-of-words embedder for tests: each lowercase
 /// alphanumeric word adds 1 to a hashed dimension, so texts sharing words
 /// are similar. Counts its calls and embedded texts.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct FakeTextEmbedder {
     key: String,
@@ -897,6 +917,7 @@ pub struct FakeTextEmbedder {
     texts: AtomicUsize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FakeTextEmbedder {
     pub fn new(key: &str, dim: usize) -> Self {
         Self {
@@ -939,6 +960,7 @@ impl FakeTextEmbedder {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl TextEmbedder for FakeTextEmbedder {
     fn model_key(&self) -> &str {
         &self.key

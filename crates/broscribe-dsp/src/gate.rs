@@ -89,7 +89,10 @@ pub fn residue_gate(
     vad: &VadConfig,
     cfg: &GateConfig,
 ) -> GateOutput {
-    let decisions = gate_decisions(mic, mic, aligned_system, rate, vad, cfg);
+    let frame = frame_len(rate);
+    let mic_e = frame_energies(mic, frame);
+    let sys_e = frame_energies(aligned_system, frame);
+    let decisions = gate_decisions_with_energies(&mic_e, None, sys_e, None, vad, cfg);
     let mut output = mic.to_vec();
     apply_gate(&mut output, &decisions.gated, rate, cfg);
     GateOutput {
@@ -114,31 +117,26 @@ impl GateDecisions {
     }
 }
 
-/// Decisions for gating `input`, whose frames count as sound only where
-/// `captured` (the mic as recorded, same timeline; `input` itself unless an
-/// echo canceller produced `input`) has sound too.
-pub(crate) fn gate_decisions(
-    input: &[f32],
-    captured: &[f32],
-    aligned_system: &[f32],
-    rate: u32,
+/// Per-frame decisions reusing precomputed 10 ms frame energies for `input`
+/// (`mic_e`), optionally `captured` (`captured_e`), the aligned system
+/// reference (`sys_e`), and an optional precomputed `aligned_active` VAD mask.
+pub(crate) fn gate_decisions_with_energies(
+    mic_e: &[f32],
+    captured_e: Option<&[f32]>,
+    mut sys_e: Vec<f32>,
+    aligned_active: Option<Vec<bool>>,
     vad: &VadConfig,
     cfg: &GateConfig,
 ) -> GateDecisions {
-    let frame = frame_len(rate);
-    let mic_e = frame_energies(input, frame);
-    let captured_e = if std::ptr::eq(input, captured) {
-        None
-    } else {
-        Some(frame_energies(captured, frame))
-    };
     let sound = |k: usize| {
-        let captured = captured_e.as_ref().map_or(mic_e[k], |c| c[k]);
+        let captured = captured_e.map_or(mic_e[k], |c| c[k]);
         mic_e[k] > SILENCE_ENERGY && captured > SILENCE_ENERGY
     };
-    let mut sys_e = frame_energies(aligned_system, frame);
     sys_e.resize(mic_e.len(), 0.0);
-    let system_active = energy_vad(&sys_e, vad);
+    let system_active = match aligned_active {
+        Some(active) if active.len() == sys_e.len() => active,
+        _ => energy_vad(&sys_e, vad),
+    };
 
     // Reverberant envelope: peak hold with exponential decay, then the max
     // over the look-back window (echo arrives up to a few frames later).
@@ -156,8 +154,9 @@ pub(crate) fn gate_decisions(
         })
         .collect();
 
+    let min_env_e = 10f32.powf(cfg.min_system_dbfs / 10.0).max(SILENCE_ENERGY);
     let ratios: Vec<f32> = (0..env.len())
-        .filter(|&k| system_active[k] && sound(k) && db(env[k]) >= cfg.min_system_dbfs)
+        .filter(|&k| system_active[k] && sound(k) && env[k] >= min_env_e)
         .map(|k| mic_e[k] / env[k])
         .collect();
     let erl = quantile(&ratios, cfg.erl_percentile);
@@ -183,12 +182,19 @@ pub(crate) fn apply_gate(samples: &mut [f32], gated: &[bool], rate: u32, cfg: &G
     let mut prev = 1.0f32;
     for (k, chunk) in samples.chunks_mut(frame_len(rate)).enumerate() {
         let target = if gated[k] { floor } else { 1.0 };
-        let n = chunk.len() as f32;
-        for (i, x) in chunk.iter_mut().enumerate() {
-            let g = prev + (target - prev) * (i + 1) as f32 / n;
-            *x *= g;
+        if prev == target {
+            if target != 1.0 {
+                for x in chunk.iter_mut() {
+                    *x *= target;
+                }
+            }
+        } else {
+            let step = (target - prev) / chunk.len() as f32;
+            for (i, x) in chunk.iter_mut().enumerate() {
+                *x *= prev + step * (i + 1) as f32;
+            }
+            prev = target;
         }
-        prev = target;
     }
 }
 

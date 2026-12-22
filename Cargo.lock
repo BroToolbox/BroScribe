@@ -932,6 +932,7 @@ name = "broscribe-cli"
 version = "0.6.0"
 dependencies = [
  "broscribe-capture",
+ "broscribe-cli",
  "broscribe-core",
  "broscribe-detect",
  "broscribe-dsp",
@@ -1083,7 +1084,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sherpa-onnx",
  "tempfile",
  "tracing",
 ]

@@ -48,9 +48,10 @@ objc2-foundation = { workspace = true, features = [
     "NSObject",
     "NSString",
     "NSURL",
-    # Recording overlay: screen-configuration observer on the main queue.
+    # Recording overlay and display accessibility: notification observers on the main queue.
     "NSGeometry",
     "NSNotification",
+    "NSDistributedNotificationCenter",
     "NSOperation",
     "NSProcessInfo",
     "NSFileManager",
@@ -162,6 +163,7 @@ objc2-application-services = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribe-readers = { workspace = true, features = ["conformance"] }
 futures.workspace = true
 tempfile.workspace = true

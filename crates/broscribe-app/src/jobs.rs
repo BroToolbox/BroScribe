@@ -377,9 +377,7 @@ impl Drop for WorkerReceiver {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use broscribe_core::lock;
 
 // ---- status shown by the UI ----
 

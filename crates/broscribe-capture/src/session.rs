@@ -7,7 +7,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -193,7 +193,7 @@ impl Recorder {
                 message: "insufficient disk headroom for recording".into(),
             });
         }
-        let mut journal = JournalWriter::create(
+        let mut journal = JournalWriter::create_with_started_at(
             &cfg.journal_root,
             &cfg.session_id,
             SessionMeta {
@@ -211,8 +211,8 @@ impl Recorder {
             },
             CHUNK_SECONDS,
             std::process::id(),
+            cfg.started_at.to_utc(),
         )?;
-        journal.set_started_at(cfg.started_at.to_utc())?;
         // The journal is this session's in this library: its ledger says so.
         broscribe_core::ledger::Store::journal(&cfg.journal_root, &cfg.library_root).record(
             &broscribe_core::ledger::Owner::Session(cfg.session_id.clone()),
@@ -1195,6 +1195,7 @@ impl Job {
                         runs.into_iter().filter_map(|run| run.capture).collect(),
                     );
                     preview_control.stop.store(true, Ordering::Release);
+                    feed.close();
                     if let Some(sender) = sender {
                         let _ = sender.join();
                     }
@@ -1292,6 +1293,7 @@ impl Job {
                     out.events.notice(CaptureNotice::Stopped { reason });
                 }
                 preview_control.stop.store(true, Ordering::Release);
+                feed.close();
                 if let Some(sender) = sender {
                     let _ = sender.join();
                 }
@@ -1374,9 +1376,7 @@ impl Job {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
+use broscribe_core::lock;
 
 /// Publishes the journal's recording state and time to the session status.
 fn report(status: &Mutex<SessionStatus>, journal: &JournalWriter, now: u64) {
@@ -1478,16 +1478,14 @@ fn append(
             .and_then(|run| run.device.as_ref())
             .filter(|(generation, _)| *generation == audio.generation)
             .map(|(_, device)| device);
-        writer.begin_segment(
+        writer.begin_segment_with_device(
             audio.track,
             audio.generation,
             device.and_then(|d| d.name.clone()),
+            device.and_then(|d| d.id.clone()),
             audio.chunk.sample_rate,
             host,
         )?;
-        if let Some(id) = device.and_then(|d| d.id.as_deref()) {
-            writer.set_device(audio.track, audio.generation, None, Some(id))?;
-        }
     }
     // A callback can arrive after resume even though its samples were captured
     // during the pause. Use capture time, not worker arrival time, to exclude it.

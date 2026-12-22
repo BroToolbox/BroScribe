@@ -299,16 +299,41 @@ pub fn accent_roles(accent: Option<u32>, dark: bool, more_contrast: bool) -> Opt
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BrandKey {
+    dark: bool,
+    more_contrast: bool,
+    accent: Option<u32>,
+}
+
 /// The brand colours for `cx`'s theme mode and display settings.
+/// Cached on the UI thread by `(dark, more_contrast, accent)` so per-element
+/// styling calls do not recompute WCAG contrast blends on every frame.
 pub fn brand(cx: &App) -> Brand {
+    thread_local! {
+        static CACHE: std::cell::Cell<Option<(BrandKey, Brand)>> =
+            const { std::cell::Cell::new(None) };
+    }
     let preferences = super::theme::display_preferences(cx);
     let dark = cx.theme().mode.is_dark();
-    let mut brand = Brand::from_palette(palette(dark, preferences.more_contrast()));
-    if let Some(accent) = accent_roles(preferences.accent(dark), dark, preferences.more_contrast())
+    let more_contrast = preferences.more_contrast();
+    let accent = preferences.accent(dark);
+    let key = BrandKey {
+        dark,
+        more_contrast,
+        accent,
+    };
+    if let Some((cached_key, cached_brand)) = CACHE.get()
+        && cached_key == key
     {
+        return cached_brand;
+    }
+    let mut brand = Brand::from_palette(palette(dark, more_contrast));
+    if let Some(accent) = accent_roles(accent, dark, more_contrast) {
         brand.selection_mark = colour(accent.mark);
         brand.selected = colour(accent.selected);
     }
+    CACHE.set(Some((key, brand)));
     brand
 }
 

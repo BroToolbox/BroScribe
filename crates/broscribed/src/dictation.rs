@@ -51,6 +51,8 @@ pub(crate) struct Manager {
     state: Mutex<State>,
     capture: Mutex<Option<Box<dyn CaptureSession>>>,
     data_dir: PathBuf,
+    config_cache: broscribe_core::config::ConfigCache,
+    history_config_cache: broscribe_core::config::ConfigCache,
     store: DictationStore,
     mic: Arc<dyn MicCapture>,
     muter: Box<dyn SystemAudioMuter>,
@@ -58,7 +60,7 @@ pub(crate) struct Manager {
     worker_command: WorkerCommand,
     library: PathBuf,
     capture_limit: Duration,
-    wake: Notify,
+    wake: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -70,18 +72,20 @@ struct State {
     worker: Option<Worker>,
     sending_worker: Option<DictationWorkerState>,
     pending_unload: bool,
-    config: Option<Config>,
-    model_stamp: Option<[Option<FileStamp>; 2]>,
+    config: Option<Arc<Config>>,
+    models_snapshot: Option<broscribe_core::config::ModelsSnapshot>,
+    verified_bytes: Option<Option<Vec<u8>>>,
     checked_config: Option<Instant>,
     last_sweep: Option<Instant>,
+    /// Last failed retention-sweep refresh; backs off periodic retries to 60 s
+    /// without marking `last_sweep` completed.
+    last_sweep_error: Option<Instant>,
     mute_recovery_pending: bool,
     last_mute_recovery: Option<Instant>,
     mute_issue: Option<String>,
     last_issue: Option<String>,
     metrics: DictationMetrics,
 }
-
-type FileStamp = (std::time::SystemTime, u64);
 
 struct Starting {
     id: DictationId,
@@ -110,8 +114,9 @@ struct Active {
 
 #[derive(Default)]
 struct Audio {
-    rate: Option<u32>,
-    samples: Vec<f32>,
+    source_rate: Option<u32>,
+    resampler: broscribe_capture::resample::Resample16k,
+    flushed: bool,
     rate_changed: bool,
 }
 
@@ -149,6 +154,8 @@ impl Manager {
                 ..State::default()
             }),
             data_dir: data_dir.into(),
+            config_cache: broscribe_core::config::ConfigCache::new(),
+            history_config_cache: broscribe_core::config::ConfigCache::new(),
             store,
             mic,
             muter,
@@ -156,7 +163,7 @@ impl Manager {
             worker_command,
             library: library.into(),
             capture_limit: CAPTURE_LIMIT,
-            wake: Notify::new(),
+            wake: Arc::new(Notify::new()),
         }
     }
 
@@ -316,17 +323,32 @@ impl Manager {
             .start(
                 mic.as_ref().map(|device| device.id.as_str()),
                 Box::new(move |chunk| {
+                    use broscribe_platform::PcmSink as _;
                     let mut audio = lock(&sink_audio);
-                    let rate = *audio.rate.get_or_insert(chunk.sample_rate);
-                    if chunk.sample_rate != rate || !(1..=MAX_SAMPLE_RATE).contains(&rate) {
+                    let rate = match audio.source_rate {
+                        Some(rate) => rate,
+                        None => {
+                            if !(1..=MAX_SAMPLE_RATE).contains(&chunk.sample_rate) {
+                                audio.rate_changed = true;
+                                return;
+                            }
+                            let max_16k = (limit.as_secs_f64()
+                                * f64::from(broscribe_capture::resample::TARGET_RATE))
+                            .ceil() as usize;
+                            audio.resampler.set_max_out_samples(max_16k);
+                            if audio.resampler.format(chunk.sample_rate).is_err() {
+                                audio.rate_changed = true;
+                                return;
+                            }
+                            audio.source_rate = Some(chunk.sample_rate);
+                            chunk.sample_rate
+                        }
+                    };
+                    if chunk.sample_rate != rate {
                         audio.rate_changed = true;
                         return;
                     }
-                    let max_samples = (limit.as_secs_f64() * f64::from(rate)).ceil() as usize;
-                    let available = max_samples.saturating_sub(audio.samples.len());
-                    audio
-                        .samples
-                        .extend(chunk.samples_mono_f32.into_iter().take(available));
+                    let _ = audio.resampler.samples(&chunk.samples_mono_f32);
                 }),
             )
             .map_err(|error| {
@@ -675,18 +697,32 @@ impl Manager {
 
     fn ensure_worker(&self) -> Result<(), IpcError> {
         if lock(&self.state).worker.is_none() {
-            let worker = Worker::spawn(&self.worker_command, &self.library).map_err(|error| {
-                self.issue(error.to_string());
-                IpcError::new("dictation_worker", "Could not start the dictation worker.")
-            })?;
+            let worker = Worker::spawn(&self.worker_command, &self.library, Arc::clone(&self.wake))
+                .map_err(|error| {
+                    self.issue(error.to_string());
+                    IpcError::new("dictation_worker", "Could not start the dictation worker.")
+                })?;
             lock(&self.state).worker = Some(worker);
         }
         Ok(())
     }
 
-    fn refresh(&self) -> Result<Config, IpcError> {
-        lock(&self.state).checked_config = Some(Instant::now());
-        let (config, _) = Config::load_effective(&self.data_dir).inspect_err(|error| {
+    fn read_verified_bytes(&self, asr: &str) -> Option<Option<Vec<u8>>> {
+        if validate_model_id(asr).is_ok() {
+            Config::read_optional_bytes(&self.data_dir.join("models").join(asr).join(".verified"))
+                .ok()
+        } else {
+            Some(None)
+        }
+    }
+
+    fn refresh(&self) -> Result<Arc<Config>, IpcError> {
+        let now = Instant::now();
+        let (config, models_snapshot) = self
+            .config_cache
+            .load_effective_snapshot(&self.data_dir)
+            .inspect_err(|error| {
+            lock(&self.state).checked_config = Some(now);
             self.invalidate_worker();
             self.issue(format!(
                 "Dictation settings could not be read ({})",
@@ -698,19 +734,22 @@ impl Manager {
             .asr_model
             .as_deref()
             .unwrap_or(&config.profile.asr);
-        let stamp = |path: &Path| {
-            let metadata = std::fs::metadata(path).ok()?;
-            Some((metadata.modified().ok()?, metadata.len()))
-        };
-        let model_stamp = [
-            stamp(&self.data_dir.join("models.toml")),
-            if validate_model_id(asr).is_ok() {
-                stamp(&self.data_dir.join("models").join(asr).join(".verified"))
-            } else {
-                None
-            },
-        ];
+        let verified_bytes = self.read_verified_bytes(asr);
         let mut state = lock(&self.state);
+        state.checked_config = Some(now);
+        // `load_effective_snapshot` returns the exact `models.toml` snapshot
+        // parsed alongside `config`, so `Arc::ptr_eq` plus matching snapshots
+        // guarantees neither config nor registry nor `.verified` changed.
+        if state
+            .config
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &config))
+            && state.models_snapshot.as_ref() == Some(&models_snapshot)
+            && state.verified_bytes.is_some()
+            && state.verified_bytes == verified_bytes
+        {
+            return Ok(config);
+        }
         let invalidated = state.config.as_ref().is_some_and(|old| {
             old.dictation
                 .asr_model
@@ -722,11 +761,13 @@ impl Manager {
                 || old.dictation.ai_prompt != config.dictation.ai_prompt
                 || old.dictation.mic != config.dictation.mic
                 || old.profile.llm != config.profile.llm
-        }) || state
-            .model_stamp
-            .is_some_and(|previous| previous != model_stamp);
-        state.config = Some(config.clone());
-        state.model_stamp = Some(model_stamp);
+        }) || state.config.is_some()
+            && (state.models_snapshot.as_ref() != Some(&models_snapshot)
+                || state.verified_bytes != verified_bytes
+                || verified_bytes.is_none());
+        state.config = Some(Arc::clone(&config));
+        state.models_snapshot = Some(models_snapshot);
+        state.verified_bytes = verified_bytes;
         drop(state);
         if invalidated {
             self.invalidate_worker();
@@ -900,8 +941,8 @@ impl Manager {
                 reason: reason.map(str::to_owned),
             },
         };
-        let config = match Config::load(&self.data_dir) {
-            Ok(config) => config.dictation,
+        let config = match self.history_config_cache.load(&self.data_dir) {
+            Ok(config) => config.dictation.clone(),
             Err(error) => {
                 self.invalidate_worker();
                 self.issue(format!(
@@ -944,12 +985,18 @@ impl Manager {
             }
             let can_check_config = state
                 .checked_config
-                .is_none_or(|last| time.duration_since(last) >= Duration::from_secs(1));
+                .is_none_or(|last| time.saturating_duration_since(last) >= Duration::from_secs(1));
+            let sweep_due = state
+                .last_sweep
+                .is_none_or(|last| time.saturating_duration_since(last) >= Duration::from_secs(60));
+            let error_backoff = state.checked_config.is_some()
+                && state.last_sweep_error.is_some_and(|last| {
+                    time.saturating_duration_since(last) < Duration::from_secs(60)
+                });
             let sweep = state.active.is_none()
                 && can_check_config
-                && state
-                    .last_sweep
-                    .is_none_or(|last| time.duration_since(last) >= Duration::from_secs(60))
+                && sweep_due
+                && !error_backoff
                 && state
                     .worker
                     .as_ref()
@@ -958,17 +1005,27 @@ impl Manager {
             (refresh, sweep)
         };
         if sweep {
-            if let Ok(config) = self.refresh() {
-                lock(&self.state).last_sweep = Some(time);
-                if let Err(error) = self.store.sweep(
-                    now(),
-                    config.dictation.history_max,
-                    config.dictation.keep_audio,
-                ) {
-                    self.issue(format!(
-                        "Could not apply dictation retention ({})",
-                        error.code()
-                    ));
+            match self.refresh() {
+                Ok(config) => {
+                    let mut state = lock(&self.state);
+                    state.last_sweep = Some(time);
+                    state.last_sweep_error = None;
+                    drop(state);
+                    if let Err(error) = self.store.sweep(
+                        now(),
+                        config.dictation.history_max,
+                        config.dictation.keep_audio,
+                    ) {
+                        self.issue(format!(
+                            "Could not apply dictation retention ({})",
+                            error.code()
+                        ));
+                    }
+                }
+                Err(_) => {
+                    let mut state = lock(&self.state);
+                    state.last_sweep_error = Some(time);
+                    state.checked_config = Some(time);
                 }
             }
         } else if refresh {
@@ -1016,13 +1073,46 @@ impl Manager {
                 .is_some_and(|worker| worker.pending.is_some())
         {
             Duration::from_millis(50)
-        } else if state.worker.is_some() {
-            Duration::from_secs(1)
+        } else if let Some(worker) = state.worker.as_ref() {
+            // Worker replies and unexpected exits wake the runner via `self.wake`.
+            // Sleep until the earliest of idle unload, retention sweep, mute recovery,
+            // or a low-frequency config check instead of waking at 1 Hz.
+            const IDLE_CONFIG_CHECK: Duration = Duration::from_secs(15);
+            let sweep_ref = match (state.last_sweep, state.last_sweep_error) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let sweep_wait = sweep_ref.map_or(Duration::from_secs(1), |last| {
+                Duration::from_secs(60)
+                    .saturating_sub(last.elapsed())
+                    .max(Duration::from_secs(1))
+            });
+            let unload_wait = state
+                .config
+                .as_ref()
+                .and_then(|config| match config.dictation.unload_after {
+                    DictationUnloadPolicy::Immediate => Some(Duration::ZERO),
+                    DictationUnloadPolicy::Minutes(n) => Some(
+                        Duration::from_secs(u64::from(n) * 60)
+                            .saturating_sub(time.saturating_duration_since(worker.last_used)),
+                    ),
+                    DictationUnloadPolicy::Never => None,
+                })
+                .unwrap_or(IDLE_CONFIG_CHECK);
+            let mut wait = unload_wait.min(sweep_wait).min(IDLE_CONFIG_CHECK);
+            if state.mute_recovery_pending {
+                wait = wait.min(MUTE_RECOVERY_INTERVAL);
+            }
+            wait.max(Duration::from_millis(50))
         } else if state.mute_recovery_pending {
             MUTE_RECOVERY_INTERVAL
         } else {
             // Start and warmup wake us immediately. Only retention needs a timer.
-            state.last_sweep.map_or(Duration::from_secs(1), |last| {
+            let sweep_ref = match (state.last_sweep, state.last_sweep_error) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            sweep_ref.map_or(Duration::from_secs(1), |last| {
                 Duration::from_secs(60)
                     .saturating_sub(last.elapsed())
                     .max(Duration::from_secs(1))
@@ -1182,24 +1272,31 @@ impl Manager {
             )
         };
         let (rate, level, samples) = {
-            let audio = lock(&audio);
-            let rate = audio.rate.unwrap_or_default();
+            let mut audio = lock(&audio);
+            let rate = audio
+                .source_rate
+                .map_or(0, |_| broscribe_capture::resample::TARGET_RATE);
             let level = meter_due.then(|| {
                 let count = (u64::from(rate) * LEVEL_INTERVAL.as_millis() as u64 / 1000) as usize;
-                broscribe_platform::capture::levels(
-                    &audio.samples[audio.samples.len().saturating_sub(count)..],
-                )
-                .1
+                let buf = audio.resampler.output();
+                broscribe_platform::capture::levels(&buf[buf.len().saturating_sub(count)..]).1
             });
             let samples = if !send {
                 None
             } else if !recording {
-                Some(audio.samples.clone())
+                // Capture has already stopped (`finish_capture`); flush the
+                // resampler tail and move the completed 16 kHz PCM buffer out
+                // without cloning.
+                if !audio.flushed {
+                    audio.resampler.flush();
+                    audio.flushed = true;
+                }
+                Some(audio.resampler.take_samples())
             } else {
                 let window = rate as usize * PARTIAL_WINDOW.as_secs() as usize;
                 partial_start
                     .filter(|_| window > 0)
-                    .and_then(|start| audio.samples.get(start..start + window))
+                    .and_then(|start| audio.resampler.output().get(start..start + window))
                     .map(<[f32]>::to_vec)
             };
             (rate, level, samples)
@@ -1209,6 +1306,11 @@ impl Manager {
         let State { active, worker, .. } = &mut *state;
         let active = active.as_mut().expect("operation owns capture");
         if active.disconnected || active.meeting_pending {
+            if !recording && let Some(samples) = samples {
+                let audio = active.audio.clone();
+                drop(state);
+                lock(&audio).resampler.set_samples(samples);
+            }
             return Ok(());
         }
         if let Some(level) = level {
@@ -1441,7 +1543,11 @@ struct WorkerProcess {
 }
 
 impl Worker {
-    fn spawn(command: &WorkerCommand, library: &Path) -> broscribe_core::Result<Self> {
+    fn spawn(
+        command: &WorkerCommand,
+        library: &Path,
+        wake: Arc<Notify>,
+    ) -> broscribe_core::Result<Self> {
         let mut command = command.std_command(library, &[OsStr::new("dictate")]);
         command
             .stdin(Stdio::piped())
@@ -1477,7 +1583,10 @@ impl Worker {
                 if sender.try_send(reply).is_err() {
                     break;
                 }
+                wake.notify_one();
             }
+            drop(sender);
+            wake.notify_one();
         });
         let start = Instant::now();
         let mut worker = Self {
@@ -3191,9 +3300,13 @@ mod tests {
             state.checked_config = None;
             state.last_sweep = None;
         }
-        fixture.manager.tick();
+        let wait_on_error = fixture.manager.tick();
         assert_eq!(fixture.manager.store.list().unwrap().len(), 6);
         assert!(lock(&fixture.manager.state).last_sweep.is_none());
+        assert!(
+            wait_on_error >= Duration::from_secs(50),
+            "broken config must back off retention sweeps instead of spinning at 1 Hz: {wait_on_error:?}"
+        );
 
         std::fs::remove_file(Config::path(&fixture.manager.data_dir)).unwrap();
         Config::update(&fixture.manager.data_dir, |config| {
@@ -3205,5 +3318,101 @@ mod tests {
         fixture.manager.tick();
         assert!(lock(&fixture.manager.state).last_sweep.is_some());
         assert_eq!(fixture.manager.store.list().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn high_rate_capture_resamples_incrementally_to_16k_and_respects_cap() {
+        use broscribe_platform::PcmSink as _;
+
+        let mut resampler = broscribe_capture::resample::Resample16k::new();
+        // 1 second cap at 16 kHz even when fed 3 seconds of 48 kHz audio.
+        let cap = broscribe_capture::resample::TARGET_RATE as usize;
+        resampler.set_max_out_samples(cap);
+        resampler.format(48_000).unwrap();
+        resampler.reserve_hint(48_000 * 3);
+        let chunk: Vec<f32> = (0..4_800)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        for _ in 0..30 {
+            resampler.samples(&chunk).unwrap();
+        }
+        resampler.flush();
+        let out = resampler.take_samples();
+        assert_eq!(out.len(), cap);
+        let energy: f32 = out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32;
+        assert!(energy > 0.05, "resampled 440 Hz tone lost signal: {energy}");
+    }
+
+    #[test]
+    fn malformed_config_during_active_dictation_is_throttled() {
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let (_id, _events) = fixture.start();
+        std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
+        lock(&fixture.manager.state).checked_config = None;
+
+        // First tick detects malformed config, marks pending_unload, records the
+        // issue, and advances checked_config so subsequent 50 ms ticks do not spin.
+        let wait = fixture.manager.tick();
+        assert_eq!(wait, Duration::from_millis(50));
+        {
+            let mut state = lock(&fixture.manager.state);
+            assert!(state.pending_unload);
+            assert!(state.checked_config.is_some());
+            assert!(state.last_issue.is_some());
+            // Clear sentinel issue: a throttled second tick must not re-run refresh().
+            state.last_issue = None;
+        }
+        fixture.manager.tick();
+        assert!(
+            lock(&fixture.manager.state).last_issue.is_none(),
+            "active dictation with malformed config must throttle config re-reads to 1 Hz"
+        );
+    }
+
+    #[test]
+    fn models_toml_change_invalidates_warm_worker_and_save_does_not_evict_refresh_cache() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        let (id, mut events) = fixture.start();
+        let cfg_before_save = Arc::clone(lock(&fixture.manager.state).config.as_ref().unwrap());
+        let fence = fixture.finish(&id);
+        fixture
+            .replies
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Saved dictation.".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+            })
+            .unwrap();
+        fixture.manager.tick();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DictationEvent::Processing { .. }
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DictationEvent::Completed { .. }
+        ));
+        assert_eq!(fixture.manager.status().worker, DictationWorkerState::Ready);
+
+        // `save()` uses its own cache so `refresh()` still hits the same `Arc<Config>`.
+        lock(&fixture.manager.state).checked_config = None;
+        let cfg_after_save = fixture.manager.refresh().unwrap();
+        assert!(Arc::ptr_eq(&cfg_before_save, &cfg_after_save));
+        assert_eq!(fixture.manager.status().worker, DictationWorkerState::Ready);
+
+        // Modifying `models.toml` alone invalidates the warm worker from the same snapshot.
+        let models_path = fixture.manager.data_dir.join("models.toml");
+        std::fs::write(&models_path, "# custom registry override\n").unwrap();
+        lock(&fixture.manager.state).checked_config = None;
+        fixture.manager.tick();
+        assert_eq!(
+            fixture.manager.status().worker,
+            DictationWorkerState::Unloaded
+        );
     }
 }

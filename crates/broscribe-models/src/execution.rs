@@ -58,6 +58,10 @@ struct Inner {
     process: Arc<dyn ProcessTreeControl>,
     trust: Arc<dyn TrustStore>,
     http: OnceLock<Http>,
+    /// Dedicated zero-root agent for plain `http://` (loopback) requests so
+    /// loopback-only callers never probe the OS trust store, while still
+    /// keeping TLS verification on with empty roots against HTTPS redirects.
+    plain_http: OnceLock<ureq::Agent>,
     /// Ephemeral CSPRNG-seeded SipHash key pair used to partition in-process
     /// cache entries by credential without storing raw keys or unkeyed hashes.
     cache_hashers: [RandomState; 2],
@@ -104,6 +108,7 @@ impl ExecutionContext {
                 process,
                 trust,
                 http: OnceLock::new(),
+                plain_http: OnceLock::new(),
                 cache_hashers: [RandomState::new(), RandomState::new()],
                 models_etag_cache: Mutex::new(ModelsEtagCache::default()),
             }),
@@ -176,9 +181,23 @@ impl ExecutionContext {
         self.inner.trust.as_ref()
     }
 
+    /// Shared handle to the platform trust store for lazy HTTPS clients.
+    pub fn trust_store_arc(&self) -> Arc<dyn TrustStore> {
+        Arc::clone(&self.inner.trust)
+    }
+
     /// The trust choice (reads the OS store on first use).
     pub fn tls_state(&self) -> &TlsState {
         &self.http().state
+    }
+
+    /// Whether HTTPS trust-store probing has already run on this context and
+    /// found the OS store unavailable. Never triggers probing when untouched.
+    pub fn tls_is_unavailable(&self) -> bool {
+        self.inner
+            .http
+            .get()
+            .is_some_and(|http| matches!(http.state, TlsState::Unavailable { .. }))
     }
 
     fn http(&self) -> &Http {
@@ -188,16 +207,23 @@ impl ExecutionContext {
     }
 
     /// The shared agent for a request to `url`: HTTP statuses are returned,
-    /// not raised, and callers set their timeouts per request. Anything but
-    /// plain `http://` (loopback only, checked by the callers' URL rules)
-    /// needs the OS roots; without them it fails here, before connecting.
+    /// not raised, and callers set their timeouts per request. Plain `http://`
+    /// (loopback only, checked by the callers' URL rules) uses a zero-root
+    /// agent without probing the OS trust store; anything else needs the OS
+    /// roots and fails here before connecting when they are unavailable.
     pub(crate) fn http_agent(&self, url: &str) -> Result<&ureq::Agent> {
-        let http = self.http();
         let plain = url
             .get(..7)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+        if plain {
+            return Ok(self
+                .inner
+                .plain_http
+                .get_or_init(|| crate::http::agent(RootCerts::Specific(Arc::new(Vec::new())))));
+        }
+        let http = self.http();
         match &http.state {
-            TlsState::Unavailable { reason } if !plain => Err(Error::Service {
+            TlsState::Unavailable { reason } => Err(Error::Service {
                 code: TRUST_STORE_UNAVAILABLE,
                 message: format!(
                     "the system trust store is unavailable ({reason}), so HTTPS connections are off; local models and agent CLIs still work"
@@ -288,8 +314,10 @@ mod tests {
     fn system_roots_are_used_verbatim_with_verification_on() {
         let der = vec![0x30, 0x03, 0x02, 0x01, 0x01];
         let (trust, context) = context(Some(vec![der.clone()]));
+        assert!(!context.tls_is_unavailable());
         assert_eq!(trust.reads.load(Ordering::SeqCst), 0, "read on first use");
         assert_eq!(context.tls_state(), &TlsState::System { roots: 1 });
+        assert!(!context.tls_is_unavailable());
         let agent = context.http_agent("https://api.example.org/v1").unwrap();
         let tls = agent.config().tls_config();
         assert!(!tls.disable_verification());
@@ -310,6 +338,20 @@ mod tests {
     fn unavailable_store_refuses_https_before_connecting_and_keeps_loopback() {
         for roots in [None, Some(Vec::new())] {
             let (trust, context) = context(roots);
+            assert!(
+                !context.tls_is_unavailable(),
+                "untouched context must not report unavailable or probe TLS"
+            );
+            assert_eq!(trust.reads.load(Ordering::SeqCst), 0);
+            // Plain loopback HTTP must never trigger OS trust-store probing.
+            let plain_agent = context.http_agent("http://127.0.0.1:11434/v1").unwrap();
+            let plain_tls = plain_agent.config().tls_config();
+            assert!(!plain_tls.disable_verification());
+            assert!(
+                matches!(plain_tls.root_certs(), RootCerts::Specific(certs) if certs.is_empty())
+            );
+            assert_eq!(trust.reads.load(Ordering::SeqCst), 0);
+            assert!(!context.tls_is_unavailable());
             for url in [
                 "https://api.example.org/v1/models",
                 "HTTPS://api.example.org/v1",
@@ -318,6 +360,7 @@ mod tests {
                 let err = context.http_agent(url).unwrap_err();
                 assert_eq!(err.code(), TRUST_STORE_UNAVAILABLE, "{url}");
             }
+            assert!(context.tls_is_unavailable());
             assert!(matches!(context.tls_state(), TlsState::Unavailable { .. }));
             let agent = context.http_agent("http://127.0.0.1:11434/v1").unwrap();
             let tls = agent.config().tls_config();

@@ -169,7 +169,7 @@ const REDIRECT_DRAIN_LIMIT: u64 = 8 * 1024;
 /// (bounds empty-frame gzip tarpit streams while allowing incompressible inputs).
 const GZIP_WIRE_HEADROOM: u64 = 64 * 1024;
 /// Maximum byte length of a single cached `ETag` or `Last-Modified` header value.
-const MAX_VALIDATOR_BYTES: usize = 512;
+const MAX_VALIDATOR_BYTES: usize = broscribe_core::MAX_HTTP_VALIDATOR_BYTES;
 
 /// Validates a cached HTTP validator header value (`Last-Modified` or `ETag`
 /// outer bounds): non-empty, trimmed, within [`MAX_VALIDATOR_BYTES`], and
@@ -181,24 +181,15 @@ pub(crate) fn is_valid_validator(value: &str) -> bool {
         && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-fn is_opaque_etag(value: &str) -> bool {
-    value.len() >= 2
-        && value.starts_with('"')
-        && value.ends_with('"')
-        && value[1..value.len() - 1]
-            .bytes()
-            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
-}
-
 /// Validates RFC 9110 §8.8.3 entity-tag syntax (`"..."` or `W/"..."`, never `*`,
 /// no spaces, no internal double quotes, no CTLs).
 pub(crate) fn is_valid_etag(value: &str) -> bool {
-    is_valid_validator(value) && is_opaque_etag(value.strip_prefix("W/").unwrap_or(value))
+    broscribe_core::is_valid_http_etag(value)
 }
 
 /// Validates a strong RFC 9110 entity-tag (`"..."`, never weak `W/`).
 pub(crate) fn is_strong_etag(etag: &str) -> bool {
-    is_valid_validator(etag) && is_opaque_etag(etag)
+    broscribe_core::is_strong_http_etag(etag)
 }
 
 /// Parses a canonical RFC 9110 §5.6.7 IMF-fixdate (e.g.

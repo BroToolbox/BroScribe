@@ -118,7 +118,7 @@ const TOOLS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub(super) enum ServerRuntime {
-    /// Production `broscribe mcp`: multi-threaded tokio runtime with the
+    /// Production `broscribe mcp`: current-thread tokio runtime with the
     /// caller's environment-selector policy.
     Production(crate::EnvSelectors),
     /// In-process test `serve_on`: single-threaded tokio runtime and isolated
@@ -128,11 +128,12 @@ pub(super) enum ServerRuntime {
 
 impl ServerRuntime {
     fn build_tokio(self) -> std::io::Result<tokio::runtime::Runtime> {
-        let mut builder = match self {
-            ServerRuntime::Production(_) => tokio::runtime::Builder::new_multi_thread(),
-            ServerRuntime::Test => tokio::runtime::Builder::new_current_thread(),
-        };
-        builder.enable_all().build()
+        // MCP speaks single-stream JSON-RPC over stdio and offloads blocking
+        // library/SQLite work to the blocking pool; a current-thread async
+        // runtime avoids spawning one idle worker thread per CPU core.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
     }
 
     pub(super) fn env_selectors(self) -> crate::EnvSelectors {
@@ -244,6 +245,10 @@ where
 {
     let lib = server.lib.clone();
     let data_dir = server.data_dir.clone();
+    let text_models_ttl = server.text_models.ttl;
+    let embedder_clock: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+    let evict_wake = Arc::clone(&server.text_models.wake);
+    let protocol_embedder_clock = Arc::clone(&embedder_clock);
     let runtime = runtime_mode
         .build_tokio()
         .map_err(|e| Error::io("starting the MCP runtime", e))?;
@@ -251,15 +256,58 @@ where
         .name("broscribe-mcp".into())
         .spawn(move || {
             runtime.block_on(async move {
-                let service = server
-                    .serve((reader, writer))
-                    .await
-                    .map_err(|e| Error::Internal(format!("MCP initialisation failed: {e}")))?;
-                service
-                    .waiting()
-                    .await
-                    .map_err(|e| Error::Internal(format!("MCP server stopped: {e}")))?;
-                Ok(())
+                let text_models = Arc::clone(&server.text_models);
+                let wake = Arc::clone(&server.text_models.wake);
+                let weak_jobs = server.jobs.downgrade();
+                let evictor = tokio::spawn(async move {
+                    loop {
+                        let text_deadline = text_models.evict_if_idle();
+                        let embedder_deadline = {
+                            let mut guard = protocol_embedder_clock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            match *guard {
+                                Some(t) if t.elapsed() >= text_models.ttl => {
+                                    *guard = None;
+                                    drop(guard);
+                                    if let Some(tx) = weak_jobs.upgrade() {
+                                        let _ = tx.try_send(WorkerJob::EvictIdleEmbedder);
+                                    }
+                                    None
+                                }
+                                Some(t) => Some(t + text_models.ttl),
+                                None => None,
+                            }
+                        };
+                        let next = match (text_deadline, embedder_deadline) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        match next {
+                            Some(at) => {
+                                tokio::select! {
+                                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                                    _ = wake.notified() => {}
+                                }
+                            }
+                            None => wake.notified().await,
+                        }
+                    }
+                });
+                let result = async {
+                    let service = server
+                        .serve((reader, writer))
+                        .await
+                        .map_err(|e| Error::Internal(format!("MCP initialisation failed: {e}")))?;
+                    service
+                        .waiting()
+                        .await
+                        .map_err(|e| Error::Internal(format!("MCP server stopped: {e}")))?;
+                    Ok(())
+                }
+                .await;
+                evictor.abort();
+                result
             })
         })
         .map_err(|e| Error::io("starting the MCP thread", e))?;
@@ -268,13 +316,35 @@ where
     // Independent command jobs have bounded admission and borrow the same
     // platform adapters. Keep their lifetime within the server's mode lease.
     std::thread::scope(|scope| {
-        let mut embedder = None;
+        let mut embedder: Option<Box<dyn SpeakerEmbedder + Send>> = None;
         while let Some(job) = requests.blocking_recv() {
+            if embedder.is_some() {
+                let evict = {
+                    let mut guard = embedder_clock.lock().unwrap_or_else(|e| e.into_inner());
+                    let expired = guard.is_none_or(|t| t.elapsed() >= text_models_ttl);
+                    if expired {
+                        *guard = None;
+                    }
+                    expired
+                };
+                if evict {
+                    embedder = None;
+                }
+            }
             match job {
-                WorkerJob::Command(job) => {
-                    let _ = std::thread::Builder::new()
+                WorkerJob::EvictIdleEmbedder => {}
+                WorkerJob::Command(mut job) => {
+                    let reply = Arc::new(Mutex::new(job.reply.take()));
+                    let thread_reply = Arc::clone(&reply);
+                    if let Err(err) = std::thread::Builder::new()
                         .name("broscribe-mcp-command".into())
-                        .spawn_scoped(scope, move || job.run(deps, runtime_mode));
+                        .spawn_scoped(scope, move || {
+                            job.run_with_reply(deps, runtime_mode, thread_reply)
+                        })
+                        && let Some(tx) = reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        let _ = tx.send(Err(Error::io("starting MCP command thread", err)));
+                    }
                 }
                 WorkerJob::Samples(job) => {
                     // Cancelled (or abandoned) while queued: never computed.
@@ -290,6 +360,11 @@ where
                         job.speaker,
                         &job.model,
                     );
+                    *embedder_clock.lock().unwrap_or_else(|e| e.into_inner()) =
+                        embedder.is_some().then(std::time::Instant::now);
+                    if embedder.is_some() {
+                        evict_wake.notify_one();
+                    }
                     let _ = job.reply.send(samples);
                 }
                 WorkerJob::Retention { target, reply } => {
@@ -426,6 +501,8 @@ struct SampleJob {
 enum WorkerJob {
     Command(Box<commands::CommandJob>),
     Samples(SampleJob),
+    /// Wakes the worker thread to drop an idle speaker embedder once its TTL expires.
+    EvictIdleEmbedder,
     /// Retention after a committed naming (its follow-up, whatever happens
     /// to the request).
     Retention {
@@ -446,7 +523,7 @@ fn confirmation_samples(
     speaker: SpeakerId,
     model: &str,
 ) -> Result<Vec<ConfirmationSample>> {
-    let meeting = lib.load_meeting(meeting_id)?;
+    let meeting = lib.load_meeting_without_words(meeting_id)?;
     if lib.meeting_audio_path(&meeting)?.is_none() {
         return Ok(Vec::new());
     }
@@ -1036,6 +1113,133 @@ impl UtteranceHit {
 
 // ---- server ----
 
+/// Cached local text embedding model for MCP semantic/hybrid searches,
+/// avoiding reloading ONNX weights and re-parsing the 17 MB tokenizer on
+/// every search call. Evicted after 5 minutes idle or when model files change.
+const TEXT_MODEL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(PartialEq, Eq)]
+struct TextModelCacheKey {
+    model_id: String,
+    model_dir: PathBuf,
+    models_bytes: Option<Vec<u8>>,
+    verified_bytes: Vec<u8>,
+}
+
+struct CachedTextModel {
+    key: TextModelCacheKey,
+    model: Arc<vectors::TextModel>,
+    last_used: std::time::Instant,
+}
+
+struct TextModelCache {
+    slot: Mutex<Option<CachedTextModel>>,
+    ttl: std::time::Duration,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Default for TextModelCache {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            ttl: TEXT_MODEL_CACHE_TTL,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl TextModelCache {
+    /// Drops a cached model whose idle TTL has elapsed, returning the next
+    /// expiry deadline if a live model remains cached.
+    fn evict_if_idle(&self) -> Option<std::time::Instant> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_ref()?;
+        if entry.last_used.elapsed() >= self.ttl {
+            *guard = None;
+            None
+        } else {
+            Some(entry.last_used + self.ttl)
+        }
+    }
+
+    fn get_or_load(
+        &self,
+        config: &Config,
+        data_dir: &Path,
+        secrets: &dyn SecretStore,
+        execution: &ExecutionContext,
+    ) -> Result<Arc<vectors::TextModel>> {
+        let model_id = config.profile.text_embedding.trim();
+        // Only cache verified local registry models; parse `models.toml` once
+        // from the exact bytes stored in the cache key and build the local
+        // embedder from that same registry entry (no reopen / no remote path).
+        if !model_id.is_empty()
+            && !broscribe_core::config::is_text_embedding_off(model_id)
+            && !model_id.contains(':')
+        {
+            let models_path = data_dir.join("models.toml");
+            if let Ok(models_bytes) = Config::read_optional_bytes(&models_path)
+                && let Ok(registry) = broscribe_models::Registry::load_from_bytes(
+                    &models_path,
+                    models_bytes.as_deref(),
+                )
+                && let Some(entry) = registry.get(model_id)
+            {
+                let resolved_dir = broscribe_models::ModelStore::new(data_dir)
+                    .model_dir(model_id)
+                    .ok();
+                let verified_bytes = resolved_dir.as_ref().and_then(|dir| {
+                    std::fs::read(dir.join(broscribe_models::store::VERIFIED_MARKER)).ok()
+                });
+                let cache_key =
+                    resolved_dir
+                        .zip(verified_bytes)
+                        .map(|(model_dir, verified_bytes)| TextModelCacheKey {
+                            model_id: model_id.to_owned(),
+                            model_dir,
+                            models_bytes,
+                            verified_bytes,
+                        });
+                let now = std::time::Instant::now();
+                {
+                    let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(key) = &cache_key
+                        && let Some(cached) = guard.as_mut()
+                        && cached.key == *key
+                        && now.duration_since(cached.last_used) < self.ttl
+                    {
+                        cached.last_used = now;
+                        return Ok(Arc::clone(&cached.model));
+                    }
+                    *guard = None;
+                }
+                let loaded = Arc::new(vectors::local_text_model_from_entry(entry, data_dir)?);
+                if let Some(key) = cache_key
+                    && loaded.embedder().is_some()
+                {
+                    *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTextModel {
+                        key,
+                        model: Arc::clone(&loaded),
+                        last_used: now,
+                    });
+                    self.wake.notify_one();
+                }
+                return Ok(loaded);
+            }
+        }
+        // Release any previously cached local model when semantic search is
+        // turned off, switched to a remote provider, or unverified.
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(Arc::new(vectors::text_model(
+            config, data_dir, secrets, execution,
+        )?))
+    }
+}
+
+/// Cached `(config_bytes, tool_set)` pair shared between `tools/list` and the
+/// background tool-change watcher so both stay synchronized on the same bytes.
+type ServedToolsSnapshot = (Option<Vec<u8>>, BTreeSet<&'static str>);
+
 #[derive(Clone)]
 struct Server {
     lib: Library,
@@ -1049,13 +1253,14 @@ struct Server {
     /// The bounded queue of the [`Deps`] thread.
     jobs: mpsc::Sender<WorkerJob>,
     query_vectors: Arc<QueryVectors>,
+    text_models: Arc<TextModelCache>,
     /// The wall clock relative date filters (`since 30d`) resolve against.
     clock: crate::WallClock,
     tool_router: ToolRouter<Self>,
     /// Set once this session's tool-list watcher runs.
     tools_watch: Arc<std::sync::atomic::AtomicBool>,
-    /// Last tool set served to this session or seen by its watcher.
-    last_served_tools: Arc<Mutex<Option<BTreeSet<&'static str>>>>,
+    /// Last `(config_bytes, tool_set)` served to this session or seen by its watcher.
+    last_served_tools: Arc<Mutex<Option<ServedToolsSnapshot>>>,
     command_slots: Arc<tokio::sync::Semaphore>,
     write_slots: Arc<tokio::sync::Semaphore>,
     edit_history: Arc<Mutex<crate::cmd::identity_review::EditHistory>>,
@@ -1104,8 +1309,9 @@ impl Server {
             execution: deps.execution.clone(),
             jobs,
             query_vectors: Arc::default(),
+            text_models: Arc::default(),
             clock: deps.clock.clone(),
-            tool_router: Self::read_tools() + Self::write_tools(),
+            tool_router: Self::shared_router().clone(),
             tools_watch: Arc::default(),
             last_served_tools: Arc::default(),
             command_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -1141,6 +1347,13 @@ impl Server {
 }
 
 impl Server {
+    /// Shared tool router built and compacted once per process instead of
+    /// rebuilding all 198 JSON schemas on every server / catalog lookup.
+    pub(crate) fn shared_router() -> &'static ToolRouter<Self> {
+        static ROUTER: std::sync::OnceLock<ToolRouter<Server>> = std::sync::OnceLock::new();
+        ROUTER.get_or_init(|| Self::read_tools() + Self::write_tools())
+    }
+
     fn read_tools() -> ToolRouter<Self> {
         compact_router(Self::library_reads() + Self::command_reads() + Self::event_reads())
     }
@@ -1213,7 +1426,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<SearchUtterancesParams>,
     ) -> CallToolResult {
-        reply(self.search(&ctx, p).await)
+        reply_value(self.search(&ctx, p).await)
     }
 
     #[tool(
@@ -1225,9 +1438,9 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<MeetingParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| {
-                let meeting = lib.load_meeting(&meeting_id(&p.meeting_id)?)?;
+                let meeting = lib.load_meeting_without_words(&meeting_id(&p.meeting_id)?)?;
                 meeting_view(&meeting, &lib.people_lookup()?)
             })
             .await,
@@ -1244,9 +1457,9 @@ impl Server {
         Parameters(p): Parameters<MeetingParams>,
     ) -> CallToolResult {
         let now = self.now();
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| {
-                let meeting = lib.load_meeting(&meeting_id(&p.meeting_id)?)?;
+                let meeting = lib.load_meeting_without_words(&meeting_id(&p.meeting_id)?)?;
                 Ok(serde_json::json!(
                     broscribe_core::follow_up::FollowUp::from_meeting(
                         &meeting,
@@ -1268,7 +1481,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<MeetingParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 generation_status(&lib, &meeting_id(&p.meeting_id)?)
             })
@@ -1285,7 +1498,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<TranscriptParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| transcript(&lib, &p))
                 .await,
         )
@@ -1525,7 +1738,7 @@ impl Server {
                 let meeting = p
                     .meeting_id
                     .as_deref()
-                    .map(|m| lib.load_meeting(&meeting_id(m)?))
+                    .map(|m| lib.load_meeting_without_words(&meeting_id(m)?))
                     .transpose()?;
                 let mut view = query::templates_view(&data_dir, &config, meeting.as_ref())?;
                 if p.include_body == Some(false)
@@ -2074,7 +2287,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ForgetParams>,
     ) -> CallToolResult {
-        reply(self.forget(&ctx, p, false).await)
+        reply_value(self.forget(&ctx, p, false).await)
     }
 
     #[tool(
@@ -2091,7 +2304,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ForgetParams>,
     ) -> CallToolResult {
-        reply(self.forget(&ctx, p, true).await)
+        reply_value(self.forget(&ctx, p, true).await)
     }
 
     #[tool(
@@ -2108,7 +2321,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<RejectSpeakerParams>,
     ) -> CallToolResult {
-        reply(self.reject(&ctx, p).await)
+        reply_value(self.reject(&ctx, p).await)
     }
 
     #[tool(
@@ -2125,7 +2338,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<UnconfirmSpeakerParams>,
     ) -> CallToolResult {
-        reply(self.unconfirm(&ctx, p).await)
+        reply_value(self.unconfirm(&ctx, p).await)
     }
 
     #[tool(
@@ -2142,7 +2355,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ReviewDecisionParams>,
     ) -> CallToolResult {
-        reply(self.set_speaker_review_dismissed(&ctx, p, true).await)
+        reply_value(self.set_speaker_review_dismissed(&ctx, p, true).await)
     }
 
     #[tool(
@@ -2159,7 +2372,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ReviewDecisionParams>,
     ) -> CallToolResult {
-        reply(self.set_speaker_review_dismissed(&ctx, p, false).await)
+        reply_value(self.set_speaker_review_dismissed(&ctx, p, false).await)
     }
 
     #[tool(
@@ -2176,7 +2389,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<NameSpeakerParams>,
     ) -> CallToolResult {
-        reply(self.name(&ctx, p).await)
+        reply_value(self.name(&ctx, p).await)
     }
 
     #[tool(
@@ -2207,7 +2420,7 @@ impl Server {
         if let Ok(value) = &mut result {
             value["agent_notified"] = self.kick_agent().await.into();
         }
-        reply(result)
+        reply_value(result)
     }
 
     #[tool(
@@ -2305,7 +2518,7 @@ impl Server {
     async fn gated<T: Send + 'static>(
         &self,
         ctx: &RequestContext<RoleServer>,
-        f: impl FnOnce(Library, Config) -> Result<T> + Send + 'static,
+        f: impl FnOnce(Library, Arc<Config>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.require_normal()?;
         self.gated_local(ctx, f).await
@@ -2315,7 +2528,7 @@ impl Server {
     async fn gated_local<T: Send + 'static>(
         &self,
         ctx: &RequestContext<RoleServer>,
-        f: impl FnOnce(Library, Config) -> Result<T> + Send + 'static,
+        f: impl FnOnce(Library, Arc<Config>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let lib = self.lib.clone();
         let data_dir = self.data_dir.clone();
@@ -2349,7 +2562,8 @@ impl Server {
                 &lib,
                 || cancel.check(),
                 |tx, index| {
-                    let fence = ops::SpeakerFence::of(&tx.library().load_meeting(&meeting)?);
+                    let fence =
+                        ops::SpeakerFence::of(&tx.library().load_meeting_without_words(&meeting)?);
                     let decide = if dismissed {
                         ops::dismiss_review
                     } else {
@@ -2366,7 +2580,7 @@ impl Server {
     async fn gated_write<T: Send + 'static>(
         &self,
         ctx: &RequestContext<RoleServer>,
-        f: impl FnOnce(Library, Config, Cancel) -> Result<T> + Send + 'static,
+        f: impl FnOnce(Library, Arc<Config>, Cancel) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.require_normal()?;
         let lib = self.lib.clone();
@@ -2443,6 +2657,7 @@ impl Server {
         let secrets = Arc::clone(&self.secrets);
         let execution = self.execution.clone();
         let kept = Arc::clone(&self.query_vectors);
+        let text_models = Arc::clone(&self.text_models);
         let data_dir = self.data_dir.clone();
         let now = self.now();
         let prepared = until_cancelled(
@@ -2455,6 +2670,7 @@ impl Server {
                     secrets.as_ref(),
                     &execution,
                     &kept,
+                    &text_models,
                     p,
                     now,
                 )
@@ -2693,7 +2909,7 @@ impl Server {
     async fn refresh_vectors(
         &self,
         publications: Vec<SearchPublication>,
-        config: Config,
+        config: Arc<Config>,
     ) -> Option<&'static str> {
         let lib = self.lib.clone();
         let data_dir = self.data_dir.clone();
@@ -2780,7 +2996,7 @@ impl Server {
         let revision = p.revision.clone();
         let (model, fence, kept, search_config) = self
             .gated(ctx, move |lib, config| {
-                let m = lib.load_meeting(&read)?;
+                let m = lib.load_meeting_without_words(&read)?;
                 if let Some(expected) = revision {
                     ops::check_speaker_revision(&m, speaker, &expected)?;
                 }
@@ -2920,7 +3136,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<rmcp::model::ListToolsResult, ErrorData> {
         let data_dir = self.data_dir.clone();
-        let served = blocking(move || served_tools(&data_dir))
+        let (bytes, served) = blocking(move || served_tools_snapshot(&data_dir))
             .await
             .map_err(|e| protocol_error(&e))?;
         {
@@ -2928,7 +3144,7 @@ impl ServerHandler for Server {
                 .last_served_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some(served.clone());
+            *guard = Some((bytes, served.clone()));
         }
         self.watch_tools(&context.peer);
         let supports_cache_hints = context
@@ -2958,12 +3174,12 @@ impl ServerHandler for Server {
 
     async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
         let data_dir = self.data_dir.clone();
-        if let Ok(served) = blocking(move || served_tools(&data_dir)).await {
+        if let Ok(snapshot) = blocking(move || served_tools_snapshot(&data_dir)).await {
             let mut guard = self
                 .last_served_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.get_or_insert(served);
+            guard.get_or_insert(snapshot);
         }
         self.watch_tools(&context.peer);
     }
@@ -3165,6 +3381,15 @@ fn reply<T: Serialize>(result: Result<T>) -> CallToolResult {
     }
 }
 
+/// A tool result already materialized as JSON: passes the `Value` directly to
+/// `CallToolResult::structured` without deep-cloning through `serde_json::to_value`.
+fn reply_value(result: Result<Value>) -> CallToolResult {
+    match result {
+        Ok(v) => CallToolResult::structured(v),
+        Err(e) => tool_error(&e),
+    }
+}
+
 /// `<code>: <message>` as text, the CLI error envelope as structured content.
 fn tool_error(e: &Error) -> CallToolResult {
     tracing::debug!(code = e.code(), "tool failed: {e}");
@@ -3203,9 +3428,18 @@ fn tool_not_enabled(tool: &str) -> Error {
     }
 }
 
+/// The tools this server lists and accepts now (none while MCP is off), paired
+/// with the exact `config.toml` bytes they were parsed from.
+fn served_tools_snapshot(data_dir: &Path) -> Result<ServedToolsSnapshot> {
+    let path = Config::path(data_dir);
+    let bytes = Config::read_optional_bytes(&path).map_err(|e| Error::io_at(&path, e))?;
+    let config = Config::parse_bytes(&path, bytes.as_deref())?;
+    Ok((bytes, catalog::served(&config)))
+}
+
 /// The tools this server lists and accepts now (none while MCP is off).
 fn served_tools(data_dir: &Path) -> Result<BTreeSet<&'static str>> {
-    Config::load(data_dir).map(|config| catalog::served(&config))
+    served_tools_snapshot(data_dir).map(|(_, served)| served)
 }
 
 /// Re-reads `[mcp]` every [`TOOLS_POLL`] while the session's transport is
@@ -3214,27 +3448,48 @@ fn served_tools(data_dir: &Path) -> Result<BTreeSet<&'static str>> {
 async fn watch_served_tools(
     data_dir: PathBuf,
     peer: Peer<RoleServer>,
-    last: Arc<Mutex<Option<BTreeSet<&'static str>>>>,
+    last: Arc<Mutex<Option<ServedToolsSnapshot>>>,
 ) {
+    let config_path = Config::path(&data_dir);
     loop {
         tokio::time::sleep(TOOLS_POLL).await;
         if peer.is_transport_closed() {
             return;
         }
-        let dir = data_dir.clone();
-        let Some(now) = blocking(move || served_tools(&dir)).await.ok() else {
+        let path = config_path.clone();
+        let Ok(raw) = blocking(move || {
+            Config::read_optional_bytes(&path).map_err(|e| Error::io_at(&path, e))
+        })
+        .await
+        else {
+            continue;
+        };
+        {
+            let guard = last.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_bytes, _)) = guard.as_ref()
+                && cached_bytes == &raw
+            {
+                continue;
+            }
+        }
+        let Ok(now) =
+            Config::parse_bytes(&config_path, raw.as_deref()).map(|cfg| catalog::served(&cfg))
+        else {
             continue;
         };
         let changed = {
             let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
                 None => {
-                    *guard = Some(now);
+                    *guard = Some((raw, now));
                     false
                 }
-                Some(prev) if prev == &now => false,
+                Some((_, prev)) if prev == &now => {
+                    *guard = Some((raw, now));
+                    false
+                }
                 Some(_) => {
-                    *guard = Some(now);
+                    *guard = Some((raw, now));
                     true
                 }
             }
@@ -3245,10 +3500,12 @@ async fn watch_served_tools(
     }
 }
 
-/// The current config, or `mcp_disabled` unless `[mcp] enabled = true`. Read
-/// for every request, so turning MCP off stops a running server's access.
-pub(crate) fn enabled_config(data_dir: &Path) -> Result<Config> {
-    let config = Config::load_effective(data_dir)?.0;
+/// The current config, or `mcp_disabled` unless `[mcp] enabled = true`. Re-reads
+/// the raw config bytes on every admission via the shared byte-validated
+/// [`broscribe_core::config::ConfigCache`] (no reopen/TOCTOU), returning an
+/// `Arc<Config>` to avoid `Config::clone` on cache hits.
+pub(crate) fn enabled_config(data_dir: &Path) -> Result<Arc<Config>> {
+    let config = crate::shared_config_cache().load_effective(data_dir)?;
     if config.mcp_enabled() {
         Ok(config)
     } else {
@@ -3320,6 +3577,7 @@ fn prepare_search(
     secrets: &dyn SecretStore,
     execution: &ExecutionContext,
     kept: &QueryVectors,
+    text_models: &TextModelCache,
     p: SearchUtterancesParams,
     now: DateTime<Utc>,
 ) -> Result<PreparedSearch> {
@@ -3327,7 +3585,7 @@ fn prepare_search(
     let mut q = search_query(&p.filters, p.meeting_id.as_deref(), page.is_some(), at)?;
     let requested = p.mode.map(Into::into);
     let note = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
-        let model = vectors::text_model(config, data_dir, secrets, execution)?;
+        let model = text_models.get_or_load(config, data_dir, secrets, execution)?;
         let reused = page
             .as_ref()
             .and_then(|page| page.after.as_ref())
@@ -3416,7 +3674,7 @@ fn search_query(
 fn generation_status(lib: &Library, id: &MeetingId) -> Result<Value> {
     use broscribe_core::queue::{ENRICH_KIND, Queue, TEMPLATE_KIND, job_refers_to};
 
-    let meeting = lib.load_meeting(id)?;
+    let meeting = lib.load_meeting_without_words(id)?;
     let mut jobs = Vec::new();
     let template_prefix = format!("{id}/");
     if let Some(queue) = Queue::open_existing(lib.root())? {
@@ -3514,7 +3772,12 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
 /// slice along with `total` (and `next_offset` when more utterances follow).
 fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     let max_count = p.limit.map(|n| limit(Some(n))).transpose()?;
-    let meeting = lib.load_meeting(&meeting_id(&p.meeting_id)?)?;
+    let id = meeting_id(&p.meeting_id)?;
+    let meeting = if p.include_words {
+        lib.load_meeting(&id)?
+    } else {
+        lib.load_meeting_without_words(&id)?
+    };
     let people = lib.people_lookup()?;
     let filter = TranscriptFilter {
         who: p
@@ -3542,6 +3805,16 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         Some(n) => start.saturating_add(n).min(total),
         None => total,
     };
+    let segments_by_id: std::collections::HashMap<u32, &broscribe_core::schema::Segment> =
+        if p.include_words {
+            let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
+            for seg in &meeting.segments {
+                map.entry(seg.id).or_insert(seg);
+            }
+            map
+        } else {
+            std::collections::HashMap::new()
+        };
     let utterances: Vec<Value> = all[start..end]
         .iter()
         .map(|s| {
@@ -3562,14 +3835,9 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
                 u["edited"] = json!(true);
             }
             if p.include_words
-                && let Some(raw) = meeting.segments.iter().find(|seg| seg.id == s.segment_id)
+                && let Some(raw) = segments_by_id.get(&s.segment_id).copied()
             {
-                u["track"] = json!(raw.track);
-                u["text_sha256"] = json!(ops::segment_fingerprint(raw).text_sha256);
-                u["words"] = json!(raw.words);
-                if let Some(orig) = s.original_text {
-                    u["original_text"] = json!(orig);
-                }
+                crate::cmd::read::attach_word_fields(&mut u, s, raw);
             }
             query::provenance(s, &mut u);
             match view.as_ref().map(|v| v.line(s.segment_id)) {
@@ -3740,22 +4008,17 @@ fn compact_schema_node(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn count_refs_in_value(val: &Value, counts: &mut BTreeMap<String, usize>) {
-    match val {
-        Value::Object(obj) => count_refs_in_schema(obj, counts),
-        Value::Array(arr) => {
-            for item in arr {
-                count_refs_in_value(item, counts);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn count_refs_in_schema(
     obj: &serde_json::Map<String, Value>,
     counts: &mut BTreeMap<String, usize>,
 ) {
+    fn walk(val: &Value, counts: &mut BTreeMap<String, usize>) {
+        match val {
+            Value::Object(o) => count_refs_in_schema(o, counts),
+            Value::Array(a) => a.iter().for_each(|v| walk(v, counts)),
+            _ => {}
+        }
+    }
     if let Some(name) = obj
         .get("$ref")
         .and_then(Value::as_str)
@@ -3763,21 +4026,7 @@ fn count_refs_in_schema(
     {
         *counts.entry(name.to_owned()).or_insert(0) += 1;
     }
-    for child in obj.values() {
-        count_refs_in_value(child, counts);
-    }
-}
-
-fn replace_refs_in_value(val: &mut Value, name: &str, target: &serde_json::Map<String, Value>) {
-    match val {
-        Value::Object(obj) => replace_refs_in_schema(obj, name, target),
-        Value::Array(arr) => {
-            for item in arr {
-                replace_refs_in_value(item, name, target);
-            }
-        }
-        _ => {}
-    }
+    obj.values().for_each(|v| walk(v, counts));
 }
 
 fn replace_refs_in_schema(
@@ -3785,9 +4034,14 @@ fn replace_refs_in_schema(
     name: &str,
     target: &serde_json::Map<String, Value>,
 ) {
-    for child in obj.values_mut() {
-        replace_refs_in_value(child, name, target);
+    fn walk(val: &mut Value, name: &str, target: &serde_json::Map<String, Value>) {
+        match val {
+            Value::Object(o) => replace_refs_in_schema(o, name, target),
+            Value::Array(a) => a.iter_mut().for_each(|v| walk(v, name, target)),
+            _ => {}
+        }
     }
+    obj.values_mut().for_each(|v| walk(v, name, target));
     if obj
         .get("$ref")
         .and_then(Value::as_str)
@@ -3876,7 +4130,7 @@ fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
                 "unknown resource {uri:?} (expected {URI_TEMPLATE})"
             ))
         })?;
-    let mut meeting = lib.load_meeting(&meeting_id(id)?)?;
+    let mut meeting = lib.load_meeting_without_words(&meeting_id(id)?)?;
     meeting.notes_body = None;
     render::render_meeting_md(&meeting, &lib.people_lookup()?)
 }
@@ -5410,5 +5664,40 @@ mod tests {
                     < serde_json::to_string(&with_body).unwrap().len()
             );
         });
+    }
+
+    #[test]
+    fn text_model_cache_evicts_idle_and_never_caches_remote_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let d = deps(data_dir);
+        let cache = TextModelCache {
+            slot: Mutex::new(None),
+            ttl: std::time::Duration::from_millis(20),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        // Built-in HTTP provider without `:` must never populate the local cache.
+        let mut remote_cfg = Config::default();
+        remote_cfg.profile.text_embedding = "openai-embeddings".into();
+        let loaded = cache
+            .get_or_load(&remote_cfg, data_dir, d.secrets.as_ref(), &d.execution)
+            .unwrap();
+        assert!(loaded.embedder().is_none());
+        assert!(cache.slot.lock().unwrap().is_none());
+
+        // An entry older than TTL is evicted immediately by `evict_if_idle`.
+        *cache.slot.lock().unwrap() = Some(CachedTextModel {
+            key: TextModelCacheKey {
+                model_id: "fake-local".into(),
+                model_dir: data_dir.join("models").join("fake-local"),
+                models_bytes: None,
+                verified_bytes: b"{}".to_vec(),
+            },
+            model: loaded,
+            last_used: std::time::Instant::now() - std::time::Duration::from_secs(1),
+        });
+        assert!(cache.evict_if_idle().is_none());
+        assert!(cache.slot.lock().unwrap().is_none());
     }
 }

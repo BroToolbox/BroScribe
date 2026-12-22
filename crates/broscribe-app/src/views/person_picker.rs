@@ -433,9 +433,36 @@ pub struct VoiceTarget {
     pub speaker_id: SpeakerId,
 }
 
+/// Slims a [`Meeting`] to the speaker, grouping, and participant metadata read
+/// by [`VoiceTarget`], [`ops::voice_matches`], [`ops::SpeakerFence`], and
+/// [`ops::speaker_revision`], dropping transcript segments, enrichments,
+/// templates, translations, and notes so long-lived views never pin megabytes
+/// of meeting payloads in memory.
+pub(crate) fn slim_for_voice_ranking(meeting: &Meeting) -> Meeting {
+    let mut slim = Meeting::new(meeting.id.clone(), meeting.source, meeting.started_at);
+    slim.created_at = meeting.created_at;
+    slim.updated_at = meeting.updated_at;
+    slim.participants = meeting.participants.clone();
+    slim.speakers = meeting.speakers.clone();
+    slim.speaker_namespace = meeting.speaker_namespace.clone();
+    slim.speaker_groups = meeting.speaker_groups.clone();
+    slim.not_same = meeting.not_same.clone();
+    slim
+}
+
 impl VoiceTarget {
     /// `speaker` of `meeting`, as the meeting was read; `None` when absent.
     pub fn of(meeting: &Meeting, speaker: SpeakerId) -> Option<Self> {
+        meeting.speaker(speaker)?;
+        Some(Self {
+            meeting: slim_for_voice_ranking(meeting),
+            speaker_id: speaker,
+        })
+    }
+
+    /// Builds a [`VoiceTarget`] from a meeting already slimmed by
+    /// [`slim_for_voice_ranking`], avoiding a redundant re-slim pass.
+    pub(crate) fn from_slim(meeting: &Meeting, speaker: SpeakerId) -> Option<Self> {
         meeting.speaker(speaker)?;
         Some(Self {
             meeting: meeting.clone(),

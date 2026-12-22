@@ -28,6 +28,29 @@ pub struct PersonSamples {
     pub weak: Vec<Vec<f32>>,
 }
 
+/// Borrowed view of one person's confirmed and weak embedding pools, allowing
+/// callers (such as meeting-filtered scoring in `ops`) to score without cloning
+/// the underlying vectors.
+pub(crate) trait SamplePoolEntry {
+    fn person_id(&self) -> &PersonId;
+    fn confirmed(&self) -> impl Iterator<Item = &[f32]>;
+    fn weak(&self) -> impl Iterator<Item = &[f32]>;
+}
+
+impl SamplePoolEntry for &PersonSamples {
+    fn person_id(&self) -> &PersonId {
+        &self.person_id
+    }
+
+    fn confirmed(&self) -> impl Iterator<Item = &[f32]> {
+        self.confirmed.iter().map(Vec::as_slice)
+    }
+
+    fn weak(&self) -> impl Iterator<Item = &[f32]> {
+        self.weak.iter().map(Vec::as_slice)
+    }
+}
+
 /// Score of a speaker centroid against one person (plan §13.8, §16.5): the
 /// top 3 confirmed samples by cosine, filled with the best weak samples when
 /// fewer than 3 confirmed exist, averaged with weights 1 (confirmed) and
@@ -35,7 +58,7 @@ pub struct PersonSamples {
 /// infinite vector) are ignored. `None` when the person has no usable
 /// sample.
 pub fn score(centroid: &[f32], person: &PersonSamples) -> Option<f32> {
-    score_pool(centroid, person, Pool::Ordinary)
+    score_pool(centroid, &person, Pool::Ordinary)
 }
 
 /// Which of a person's samples [`score_pool`] reads.
@@ -50,7 +73,11 @@ enum Pool {
 /// The `k` (at most [`TOP_K`]) highest finite cosines of `centroid` to
 /// `samples`, best first, and how many there are: one pass with a bounded
 /// insertion, no allocation and no sort of every score.
-fn top_cosines(centroid: &[f32], samples: &[Vec<f32>], k: usize) -> ([f32; TOP_K], usize) {
+fn top_cosines<'a>(
+    centroid: &[f32],
+    samples: impl IntoIterator<Item = &'a [f32]>,
+    k: usize,
+) -> ([f32; TOP_K], usize) {
     let k = k.min(TOP_K);
     let mut best = [f32::NEG_INFINITY; TOP_K];
     let mut n = 0;
@@ -79,10 +106,10 @@ fn top_cosines(centroid: &[f32], samples: &[Vec<f32>], k: usize) -> ([f32; TOP_K
     (best, n)
 }
 
-fn score_pool(centroid: &[f32], person: &PersonSamples, pool: Pool) -> Option<f32> {
-    let (confirmed, nc) = top_cosines(centroid, &person.confirmed, TOP_K);
+fn score_pool<P: SamplePoolEntry>(centroid: &[f32], person: &P, pool: Pool) -> Option<f32> {
+    let (confirmed, nc) = top_cosines(centroid, person.confirmed(), TOP_K);
     let (weak, nw) = match pool {
-        Pool::Ordinary => top_cosines(centroid, &person.weak, TOP_K - nc),
+        Pool::Ordinary => top_cosines(centroid, person.weak(), TOP_K - nc),
         Pool::Confirmed => ([0.0; TOP_K], 0),
     };
     if nc == 0 && nw == 0 {
@@ -145,6 +172,20 @@ pub fn rank(
     roster: Option<&BTreeSet<PersonId>>,
     thresholds: Option<&Thresholds>,
 ) -> Vec<Ranked> {
+    rank_entries(centroid, people.iter(), rejected, roster, thresholds)
+}
+
+pub(crate) fn rank_entries<P, I>(
+    centroid: &[f32],
+    people: I,
+    rejected: &[PersonId],
+    roster: Option<&BTreeSet<PersonId>>,
+    thresholds: Option<&Thresholds>,
+) -> Vec<Ranked>
+where
+    P: SamplePoolEntry,
+    I: IntoIterator<Item = P>,
+{
     rank_pool(
         centroid,
         people,
@@ -155,14 +196,18 @@ pub fn rank(
     )
 }
 
-fn rank_pool(
+fn rank_pool<P, I>(
     centroid: &[f32],
-    people: &[PersonSamples],
+    people: I,
     rejected: &[PersonId],
     roster: Option<&BTreeSet<PersonId>>,
     thresholds: Option<&Thresholds>,
     pool: Pool,
-) -> Vec<Ranked> {
+) -> Vec<Ranked>
+where
+    P: SamplePoolEntry,
+    I: IntoIterator<Item = P>,
+{
     // A NaN or infinite centroid matches no one (never a NaN score first).
     if !centroid.iter().all(|x| x.is_finite()) {
         return Vec::new();
@@ -170,13 +215,14 @@ fn rank_pool(
     let margin = thresholds.and_then(|t| t.margin).unwrap_or(0.0);
     let boost = (0.5 * margin.max(0.0)).min(0.03);
     let mut ranked: Vec<Ranked> = people
-        .iter()
-        .filter(|p| !rejected.contains(&p.person_id))
+        .into_iter()
+        .filter(|p| !rejected.contains(p.person_id()))
         .filter_map(|p| {
-            let raw = score_pool(centroid, p, pool)?;
-            let on_roster = roster.is_some_and(|r| r.contains(&p.person_id));
+            let raw = score_pool(centroid, &p, pool)?;
+            let person_id = p.person_id();
+            let on_roster = roster.is_some_and(|r| r.contains(person_id));
             Some(Ranked {
-                person_id: p.person_id.clone(),
+                person_id: person_id.clone(),
                 score: raw,
                 boosted: raw + if on_roster { boost } else { 0.0 },
             })
@@ -293,8 +339,54 @@ pub fn resolve_voice(
     roster: Option<&BTreeSet<PersonId>>,
     current_auto: Option<&PersonId>,
 ) -> Resolution {
-    let ranked = rank(centroid, people, rejected, roster, thresholds);
-    let mut ordinary = resolve_ranked(&ranked, thresholds);
+    resolve_voice_entries(
+        centroid,
+        people.iter(),
+        rejected,
+        thresholds,
+        roster,
+        current_auto,
+    )
+}
+
+pub(crate) fn resolve_voice_entries<P, I>(
+    centroid: &[f32],
+    people: I,
+    rejected: &[PersonId],
+    thresholds: Option<&Thresholds>,
+    roster: Option<&BTreeSet<PersonId>>,
+    current_auto: Option<&PersonId>,
+) -> Resolution
+where
+    P: SamplePoolEntry,
+    I: IntoIterator<Item = P> + Clone,
+{
+    let ranked = rank_entries(centroid, people.clone(), rejected, roster, thresholds);
+    resolve_voice_with_ranked(
+        centroid,
+        &ranked,
+        people,
+        rejected,
+        thresholds,
+        roster,
+        current_auto,
+    )
+}
+
+pub(crate) fn resolve_voice_with_ranked<P, I>(
+    centroid: &[f32],
+    ranked: &[Ranked],
+    people: I,
+    rejected: &[PersonId],
+    thresholds: Option<&Thresholds>,
+    roster: Option<&BTreeSet<PersonId>>,
+    current_auto: Option<&PersonId>,
+) -> Resolution
+where
+    P: SamplePoolEntry,
+    I: IntoIterator<Item = P>,
+{
+    let mut ordinary = resolve_ranked(ranked, thresholds);
     let (Assignment::Auto, Some(person), Some(t), Some(best)) = (
         ordinary.assignment,
         ordinary.person_id.as_ref(),

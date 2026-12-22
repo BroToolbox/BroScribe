@@ -8,13 +8,17 @@ use broscribe_platform::resolve_paths;
 use broscribe_platform_native::NativePlatform;
 
 fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = broscribe_cli::try_fast_version(&args, &mut std::io::stdout()) {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(e) => {
             broscribe_cli::write_error(
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
-                std::env::args_os().any(|arg| arg == "--json"),
+                args.iter().any(|arg| arg == "--json"),
                 &broscribe_core::Error::io("locating executable", e),
             );
             return ExitCode::FAILURE;
@@ -27,7 +31,7 @@ fn main() -> ExitCode {
             broscribe_cli::write_error(
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
-                std::env::args_os().any(|arg| arg == "--json"),
+                args.iter().any(|arg| arg == "--json"),
                 &error,
             );
             return ExitCode::FAILURE;
@@ -60,11 +64,6 @@ fn main() -> ExitCode {
     };
     // Unlocked handles: `broscribe mcp` writes through tokio's stdout, which
     // takes the std lock per write, so holding it here would deadlock.
-    let code = broscribe_cli::run(
-        std::env::args_os().collect(),
-        &deps,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    );
+    let code = broscribe_cli::run(args, &deps, &mut std::io::stdout(), &mut std::io::stderr());
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

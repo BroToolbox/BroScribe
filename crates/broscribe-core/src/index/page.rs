@@ -495,7 +495,7 @@ impl Index {
     /// The index state this connection reads now. Inside a read snapshot
     /// it is the snapshot's; a later write or rebuild changes it.
     pub fn read_revision(&self) -> Result<IndexRevision> {
-        self.read_snapshot(|| Ok(self.identity()?.0))
+        self.read_snapshot_without_vectors(|| Ok(self.identity()?.0))
     }
 
     /// The index identity and cursor secret in the current snapshot.
@@ -506,7 +506,7 @@ impl Index {
 
     /// The attached vector cache's identity; `None` without one.
     fn vector_identity(&self) -> Result<Option<IndexRevision>> {
-        if !self.vectors {
+        if !self.ensure_vectors() {
             return Ok(None);
         }
         let (instance, _, revision) = schema::identity(&self.conn, "vec")?;
@@ -539,7 +539,10 @@ impl Index {
             .as_ref()
             .map(|c| CursorState::decode(c.as_str()))
             .transpose()?;
-        self.read_snapshot(|| {
+        if uses_vectors {
+            let _ = self.ensure_vectors();
+        }
+        self.read_snapshot_without_vectors(|| {
             let (index, secret) = self.identity()?;
             let vectors = if uses_vectors {
                 self.vector_identity()?

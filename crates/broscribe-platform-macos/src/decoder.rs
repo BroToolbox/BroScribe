@@ -75,6 +75,19 @@ impl MediaDecoder for MacMediaDecoder {
         autoreleasepool(|_| Ok(Asset::open(path)?.media_info(0)))
     }
 
+    fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        autoreleasepool(|_| {
+            let asset = Asset::open(path)?;
+            if index >= asset.tracks.len() {
+                return Err(Error::Decode(format!(
+                    "{}: no audio track {index}",
+                    path.display()
+                )));
+            }
+            Ok(asset.media_info(index))
+        })
+    }
+
     fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
         self.decode_track(path, 0, sink)
     }
@@ -181,6 +194,14 @@ impl Asset {
     /// untitled. Facts AVFoundation reported are kept (see
     /// [`merge_track_metadata`]).
     fn merge_container_metadata(&mut self, path: &Path) {
+        if self.created_at.is_some()
+            && self
+                .infos
+                .iter()
+                .all(|info| info.title.is_some() && info.language.is_some())
+        {
+            return;
+        }
         let Ok(other) = SymphoniaDecoder::new().probe(path) else {
             return;
         };
@@ -299,6 +320,7 @@ fn decode_track(path: &Path, index: usize, sink: &mut dyn PcmSink) -> Result<Med
         rate: None,
         timeline: Timeline::default(),
         range_end_s: asset.ranges[index].map(|(_, end)| end),
+        duration_s: info.duration_s,
         frames: 0,
         pcm: Vec::new(),
         mono: Vec::new(),
@@ -382,6 +404,7 @@ struct Emitter<'a, 's> {
     rate: Option<u32>,
     timeline: Timeline,
     range_end_s: Option<f64>,
+    duration_s: Option<f64>,
     frames: u64,
     pcm: Vec<f32>,
     mono: Vec<f32>,
@@ -433,6 +456,11 @@ impl Emitter<'_, '_> {
         match self.rate {
             None => {
                 self.sink.format(rate)?;
+                if let Some(dur) = self.duration_s.filter(|d| d.is_finite() && *d > 0.0) {
+                    self.sink.reserve_hint(
+                        (dur * f64::from(rate)).ceil().min(usize::MAX as f64) as usize
+                    );
+                }
                 self.rate = Some(rate);
                 self.timeline.end = self
                     .range_end_s

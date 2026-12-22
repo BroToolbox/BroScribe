@@ -457,6 +457,21 @@ fn compute_low_self_samples(samples: &[(Voiceprint, Vec<f32>)], below: f32) -> V
     low
 }
 
+fn load_kept_state(
+    load_kept: bool,
+    allow_unreadable_kept: bool,
+    read: impl FnOnce() -> Result<Arc<Kept>>,
+) -> Result<(Arc<Kept>, bool)> {
+    if !load_kept {
+        return Ok((Arc::new(Kept::new()), false));
+    }
+    match read() {
+        Ok(kept) => Ok((kept, false)),
+        Err(_) if allow_unreadable_kept => Ok((Arc::new(Kept::new()), true)),
+        Err(error) => Err(error),
+    }
+}
+
 fn load_profile(
     lib: &Library,
     person: &PersonId,
@@ -474,15 +489,9 @@ fn load_profile(
     };
     let prints = lib.load_voiceprints(person)?;
     let data = Arc::new(build_cached_profile(person, model, below, &prints)?);
-    let (kept, kept_unreadable) = if load_kept {
-        match read_kept(lib, person) {
-            Ok(kept) => (Arc::new(kept), false),
-            Err(_) if allow_unreadable_kept => (Arc::new(Kept::new()), true),
-            Err(error) => return Err(error),
-        }
-    } else {
-        (Arc::new(Kept::new()), false)
-    };
+    let (kept, kept_unreadable) = load_kept_state(load_kept, allow_unreadable_kept, || {
+        Ok(Arc::new(read_kept(lib, person)?))
+    })?;
     Ok(Profile {
         name,
         data,
@@ -503,15 +512,9 @@ fn load_profile_cached(
         super::review_voice_files::read_identity_profile(lib, person, model, below, |prints| {
             build_cached_profile(person, model, below, prints)
         })?;
-    let (kept, kept_unreadable) = if load_kept {
-        match super::review_voice_files::read_kept(lib, person) {
-            Ok(kept) => (kept, false),
-            Err(_) if allow_unreadable_kept => (Arc::new(Kept::new()), true),
-            Err(error) => return Err(error),
-        }
-    } else {
-        (Arc::new(Kept::new()), false)
-    };
+    let (kept, kept_unreadable) = load_kept_state(load_kept, allow_unreadable_kept, || {
+        super::review_voice_files::read_kept(lib, person)
+    })?;
     Ok(Profile {
         name: None,
         data,

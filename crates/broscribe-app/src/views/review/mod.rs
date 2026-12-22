@@ -208,7 +208,7 @@ impl ReviewRow {
     fn voice_target(&self) -> Option<Arc<VoiceTarget>> {
         self.voice_meeting
             .as_ref()
-            .and_then(|meeting| VoiceTarget::of(meeting, self.entry.item.speaker_id))
+            .and_then(|meeting| VoiceTarget::from_slim(meeting, self.entry.item.speaker_id))
             .map(Arc::new)
     }
 
@@ -545,12 +545,39 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
         .iter()
         .any(|entry| entry.too_short)
         .then(|| ops::ShortReviewPreview::read_using(config, &queue, &mut files));
-    let mut fences = HashMap::new();
+    let dismissed_rows = ops::dismissed_speakers_using(lib, &mut files)?;
+    let mut loaded: HashMap<MeetingId, (Arc<Meeting>, Arc<SpeakerFence>)> = HashMap::new();
+    for id in queue
+        .entries
+        .iter()
+        .map(|entry| &entry.item.meeting_id)
+        .chain(dismissed_rows.iter().map(|row| &row.meeting_id))
+    {
+        if !loaded.contains_key(id)
+            && let Ok((_, meeting)) = files.find(id)
+        {
+            let fence = Arc::new(SpeakerFence::of(meeting));
+            loaded.insert(id.clone(), (Arc::clone(meeting), fence));
+        }
+    }
+    let clips_by_meeting: HashMap<&MeetingId, ops::MeetingSampleClips<'_>> = loaded
+        .iter()
+        .map(|(id, (meeting, _))| (id, ops::MeetingSampleClips::new(meeting)))
+        .collect();
+    let slim_voice_meetings: HashMap<&MeetingId, Arc<Meeting>> = loaded
+        .iter()
+        .map(|(id, (meeting, _))| {
+            (
+                id,
+                Arc::new(crate::views::person_picker::slim_for_voice_ranking(meeting)),
+            )
+        })
+        .collect();
     let mut rows = Vec::new();
     let mut without_transcript = Vec::new();
     for entry in queue.entries {
         let item = &entry.item;
-        let meeting = read_meeting(&mut files, &mut fences, &item.meeting_id);
+        let meeting = loaded.get(&item.meeting_id);
         if meeting
             .as_ref()
             .is_some_and(|(m, _)| ops::is_grouped_member(m, item.speaker_id))
@@ -561,26 +588,26 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
             without_transcript.push(entry);
             continue;
         }
+        let clips = clips_by_meeting.get(&item.meeting_id);
         rows.push(ReviewRow {
             source: meeting.as_ref().and_then(|(m, _)| sample_source(m)),
             samples: meeting
                 .as_ref()
-                .map(|(m, _)| review_samples(m, item.speaker_id))
+                .map(|(m, _)| review_samples(m, clips, item.speaker_id))
                 .unwrap_or_default(),
             fence: meeting.as_ref().map(|(_, fence)| Arc::clone(fence)),
-            voice_meeting: meeting.as_ref().map(|(m, _)| Arc::clone(m)),
+            voice_meeting: slim_voice_meetings.get(&item.meeting_id).map(Arc::clone),
             entry,
         });
     }
-    let dismissed = ops::dismissed_speakers_using(lib, &mut files)?
+    let dismissed = dismissed_rows
         .into_iter()
         .map(|row| {
-            let meeting = read_meeting(&mut files, &mut fences, &row.meeting_id);
+            let meeting = loaded.get(&row.meeting_id);
+            let clips = clips_by_meeting.get(&row.meeting_id);
             DismissedEntry {
                 source: meeting.as_ref().and_then(|(m, _)| sample_source(m)),
-                samples: meeting
-                    .as_ref()
-                    .map_or_else(Vec::new, |(m, _)| ops::sample_clips(m, row.speaker_id)),
+                samples: clips.map_or_else(Vec::new, |c| c.sample_clips(row.speaker_id)),
                 fence: meeting.as_ref().map(|(_, fence)| Arc::clone(fence)),
                 revision: meeting.as_ref().and_then(|(meeting, _)| {
                     meeting
@@ -609,7 +636,11 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
     })
 }
 
-fn review_samples(meeting: &Meeting, speaker: SpeakerId) -> Vec<SampleClip> {
+fn review_samples(
+    meeting: &Meeting,
+    clips: Option<&ops::MeetingSampleClips<'_>>,
+    speaker: SpeakerId,
+) -> Vec<SampleClip> {
     let conflict = meeting
         .speaker(speaker)
         .and_then(|speaker| speaker.identity_conflict.as_ref());
@@ -638,7 +669,10 @@ fn review_samples(meeting: &Meeting, speaker: SpeakerId) -> Vec<SampleClip> {
             return clips;
         }
     }
-    ops::sample_clips(meeting, speaker)
+    clips.map_or_else(
+        || ops::sample_clips(meeting, speaker),
+        |c| c.sample_clips(speaker),
+    )
 }
 
 fn sample_source(meeting: &Meeting) -> Option<ClipSource> {
@@ -650,20 +684,6 @@ fn sample_source(meeting: &Meeting) -> Option<ClipSource> {
         meeting_id: meeting.id.clone(),
         sha256: Some(rec.sha256.clone()),
     })
-}
-
-/// The meeting `id` with its speakers' fence, read once per load; `None`
-/// when it cannot be read.
-fn read_meeting<'a>(
-    files: &'a mut ops::ReviewFiles<'_>,
-    fences: &mut HashMap<MeetingId, Arc<SpeakerFence>>,
-    id: &MeetingId,
-) -> Option<(&'a Arc<Meeting>, Arc<SpeakerFence>)> {
-    let (_, meeting) = files.find(id).ok()?;
-    let fence = fences
-        .entry(id.clone())
-        .or_insert_with(|| Arc::new(SpeakerFence::of(meeting)));
-    Some((meeting, Arc::clone(fence)))
 }
 
 fn voice_name(speaker: SpeakerId, cx: &App) -> String {
@@ -764,18 +784,7 @@ fn title_or_untitled<'a>(title: Option<&'a str>, cx: &App) -> &'a str {
 }
 
 fn duration(seconds: f64, spoken: bool, cx: &App) -> String {
-    let locale = i18n::locale(cx);
-    if seconds > 0. && seconds < 1. {
-        if spoken {
-            i18n::t(Key::ReviewSubsecond, cx).to_owned()
-        } else {
-            format!("<{}", crate::ui::format::length_in(locale, 1.))
-        }
-    } else if spoken {
-        crate::ui::format::spoken_length_in(locale, seconds)
-    } else {
-        crate::ui::format::length_in(locale, seconds)
-    }
+    crate::ui::format::review_duration_in(i18n::locale(cx), seconds, spoken)
 }
 
 fn voice_score(score: f32, cx: &App) -> String {

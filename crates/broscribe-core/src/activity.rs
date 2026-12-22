@@ -1146,6 +1146,15 @@ pub fn snapshot_with_recording_retries(
     })
 }
 
+/// Options controlling optional expensive checks in [`snapshot_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotOptions {
+    /// Skip `older_storage` (`Config::load` + meeting folder inventory scan).
+    /// Used on queue-record-only refreshes (such as 5-second worker lease
+    /// heartbeats) where callers retain the previously discovered notice row.
+    pub skip_older_storage: bool,
+}
+
 /// Like [`snapshot_with_recording_retries`], also carrying the matching agent's
 /// connection state and stopped-recording metadata (title, discardability, and
 /// journal issues) for failed recording jobs. The callback is invoked lazily
@@ -1154,6 +1163,23 @@ pub fn snapshot_with_recording_sessions(
     lib: &Library,
     probe: &dyn ProcessProbe,
     at: DateTime<FixedOffset>,
+    recording_session: impl FnMut(&str) -> RecordingSessionLookup,
+) -> Result<ActivitySnapshot> {
+    snapshot_with_options(
+        lib,
+        probe,
+        at,
+        SnapshotOptions::default(),
+        recording_session,
+    )
+}
+
+/// [`snapshot_with_recording_sessions`] with explicit [`SnapshotOptions`].
+pub fn snapshot_with_options(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    at: DateTime<FixedOffset>,
+    options: SnapshotOptions,
     recording_session: impl FnMut(&str) -> RecordingSessionLookup,
 ) -> Result<ActivitySnapshot> {
     let mut meetings_lookup: Option<Option<TolerantMeetingLookup<'_>>> = None;
@@ -1212,7 +1238,9 @@ pub fn snapshot_with_recording_sessions(
     CleanupReceipt::ManualJournal.add(lib, at, &mut activity);
     CleanupReceipt::ProfileMerge.add(lib, at, &mut activity);
     CleanupReceipt::TemplateFiles.add(lib, at, &mut activity);
-    if let Err(error) = older_storage(lib, &mut activity) {
+    if !options.skip_older_storage
+        && let Err(error) = older_storage(lib, &mut activity)
+    {
         tracing::debug!(code = error.code(), "reading the older recordings notice");
     }
     pending_removals(

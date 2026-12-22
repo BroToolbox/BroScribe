@@ -263,6 +263,42 @@ impl Detector {
         self.poll_with_event_policy(|_, _| (PolicyChoice::Cap(Policy::Auto), None))
     }
 
+    /// Non-blocking fast path when no apps are open or watched and the mic
+    /// monitor has a fresh non-blocking idle cache hit. Returns `None` when a
+    /// blocking [`poll_with_event_policy`](Self::poll_with_event_policy) is
+    /// required.
+    pub fn try_poll_idle(&mut self) -> Option<Result<Vec<DetectEvent>>> {
+        if self.machine.has_open_apps() || !self.watched.is_empty() {
+            return None;
+        }
+        let users = match self.mic.try_mic_users_nonblocking()? {
+            Ok(users) if users.is_empty() => users,
+            Ok(_) => return None,
+            Err(error) => {
+                self.last = None;
+                return Some(Err(error));
+            }
+        };
+        debug_assert!(users.is_empty());
+        let mic_sampled_at = self.clock.now();
+        self.meeting_app_on_mic = false;
+        let sightings = BTreeMap::new();
+        let at = self.reading();
+        let events = self.machine.step_with_event_policy(
+            at.mono,
+            &self.rules,
+            &self.policies,
+            &sightings,
+            |_| None,
+        );
+        self.last = Some(Observation {
+            at,
+            mic_sampled_at,
+            sightings,
+        });
+        Some(Ok(events))
+    }
+
     /// Resolve the calendar's say on a new meeting when an app holds the mic
     /// with a matching rule, with the ID of any occurrence linked at that time.
     /// Both remain with the detection through policy reloads.
@@ -617,5 +653,52 @@ mod tests {
         clock.shift_wall(Duration::from_secs(60), false);
         assert_eq!(clock.now() - mono, Duration::from_secs(3));
         assert!(clock.wall() < wall);
+    }
+
+    #[test]
+    fn try_poll_idle_handles_cached_idle_and_defers_when_watched_or_uncached() {
+        struct CachedIdleMic {
+            cached_idle: Arc<std::sync::atomic::AtomicBool>,
+            blocking_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl MicUsageMonitor for CachedIdleMic {
+            fn mic_users(&self) -> Result<Vec<MicUser>> {
+                self.blocking_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn try_mic_users_nonblocking(&self) -> Option<Result<Vec<MicUser>>> {
+                self.cached_idle
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| Ok(Vec::new()))
+            }
+        }
+
+        let cached_idle = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let blocking_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut detector = Detector::new(
+            DetectRules::builtin().unwrap(),
+            Box::new(CachedIdleMic {
+                cached_idle: cached_idle.clone(),
+                blocking_calls: blocking_calls.clone(),
+            }),
+            Box::new(UnavailableWindows(false)),
+            Box::new(FakeClock::new()),
+        );
+        // Idle cache hit avoids blocking mic_users() and records observation.
+        let events = detector.try_poll_idle().expect("idle hit").unwrap();
+        assert!(events.is_empty());
+        assert_eq!(blocking_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(detector.last_observation().is_some());
+        assert!(!detector.meeting_app_on_mic());
+
+        // Watched app defers to blocking poll.
+        detector.set_watched(["zoom".to_owned()]);
+        assert!(detector.try_poll_idle().is_none());
+        detector.set_watched(std::iter::empty::<String>());
+
+        // Cache miss defers to blocking poll.
+        cached_idle.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(detector.try_poll_idle().is_none());
     }
 }

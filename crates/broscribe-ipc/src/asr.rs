@@ -48,25 +48,43 @@ pub fn write_region(w: &mut impl Write, lang: Option<&str>, samples: &[f32]) -> 
     if samples.is_empty() || samples.len() > MAX_SAMPLES {
         return Err(invalid());
     }
-    let pcm: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
     write_bytes(
         w,
         lang.unwrap_or_default().as_bytes(),
         crate::live::MAX_LANGUAGE_BYTES,
     )?;
-    write_bytes(w, &pcm, MAX_SAMPLES * 4)?;
+    let byte_len = samples.len() * 4;
+    w.write_all(&(byte_len as u32).to_le_bytes())?;
+    let mut chunk_buf = [0u8; 4096];
+    for chunk in samples.chunks(chunk_buf.len() / 4) {
+        for (dst, &sample) in chunk_buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = sample.to_le_bytes();
+        }
+        w.write_all(&chunk_buf[..chunk.len() * 4])?;
+    }
     w.flush()
 }
 
 pub fn read_region(r: &mut impl Read) -> io::Result<(Option<String>, Vec<f32>)> {
     let lang = String::from_utf8(read_bytes(r, crate::live::MAX_LANGUAGE_BYTES)?)
         .map_err(|_| invalid())?;
-    let pcm = read_bytes(r, MAX_SAMPLES * 4)?;
-    let (chunks, extra) = pcm.as_chunks::<4>();
-    if chunks.is_empty() || !extra.is_empty() {
+    let mut size = [0; 4];
+    r.read_exact(&mut size)?;
+    let len = u32::from_le_bytes(size) as usize;
+    if len == 0 || len > MAX_SAMPLES * 4 || !len.is_multiple_of(4) {
         return Err(invalid());
     }
-    let samples = chunks.iter().copied().map(f32::from_le_bytes).collect();
+    let mut samples = Vec::with_capacity(len / 4);
+    let mut chunk_buf = [0u8; 4096];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk_buf.len());
+        r.read_exact(&mut chunk_buf[..to_read])?;
+        for bytes in chunk_buf[..to_read].as_chunks::<4>().0 {
+            samples.push(f32::from_le_bytes(*bytes));
+        }
+        remaining -= to_read;
+    }
     Ok(((!lang.is_empty()).then_some(lang), samples))
 }
 

@@ -65,11 +65,7 @@ fn input_kind(input: &serde_json::Value) -> Result<ImportKind> {
 }
 
 fn import_jobs(queue: &Queue) -> Result<Vec<Job>> {
-    let mut jobs = Vec::new();
-    for kind in IMPORT_KINDS {
-        jobs.extend(queue.list(kind)?);
-    }
-    Ok(jobs)
+    queue.list_kinds(&IMPORT_KINDS)
 }
 
 /// Loaded once for a file or folder. Other audio never needs speaker models.

@@ -175,7 +175,7 @@ pub struct Meeting {
     /// automatically nor suggested as duplicates. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_same: Vec<[SpeakerId; 2]>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_meeting_segments")]
     pub segments: Vec<Segment>,
     /// "Only this line" corrections: the person the user attributed one
     /// transcript segment to, overriding its speaker's person for that
@@ -226,6 +226,9 @@ pub struct Meeting {
     /// cannot grant such a meeting the legacy fallback for saved sidecars.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ledger_tracked: bool,
+    /// Set when loaded via [`with_skip_segment_words`]; never persisted.
+    #[serde(skip)]
+    pub(crate) words_stripped: bool,
     pub created_at: DateTime<FixedOffset>,
     pub updated_at: DateTime<FixedOffset>,
 }
@@ -279,6 +282,7 @@ impl Meeting {
             review_notes: Vec::new(),
             live_attributions: Vec::new(),
             ledger_tracked: true,
+            words_stripped: false,
             created_at: now,
             updated_at: now,
         }
@@ -1404,6 +1408,140 @@ impl Centroid {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SegmentLoad {
+    Full,
+    SkipWords,
+    SkipAll,
+}
+
+std::thread_local! {
+    static SEGMENT_LOAD: std::cell::Cell<SegmentLoad> =
+        const { std::cell::Cell::new(SegmentLoad::Full) };
+}
+
+fn with_segment_load<R>(mode: SegmentLoad, f: impl FnOnce() -> R) -> R {
+    struct Reset(SegmentLoad);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SEGMENT_LOAD.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = SEGMENT_LOAD.with(|cell| cell.replace(cell.get().max(mode)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Runs `f` while validating and immediately discarding [`Segment::words`].
+/// Only safe for read-only consumers that never inspect word-level timestamps
+/// or write the resulting [`Meeting`] back to disk.
+pub(crate) fn with_skip_segment_words<R>(f: impl FnOnce() -> R) -> R {
+    with_segment_load(SegmentLoad::SkipWords, f)
+}
+
+/// Runs `f` while validating and immediately discarding [`Meeting::segments`]
+/// (including every segment's `words` and `speech_overlap`). Preserves full
+/// canonical JSON and schema validation with zero segment/word heap allocation.
+/// Only safe for read-only metadata/reference scans that never inspect
+/// transcript text or write the resulting [`Meeting`] back to disk.
+pub(crate) fn with_skip_segments<R>(f: impl FnOnce() -> R) -> R {
+    with_segment_load(SegmentLoad::SkipAll, f)
+}
+
+/// Zero-allocation mirror of [`Word`] used when skipping retained word arrays
+/// so malformed `words` entries are still rejected identically to full loads.
+#[derive(Deserialize)]
+struct ValidatedWord<'a> {
+    #[serde(borrow, rename = "text")]
+    _text: std::borrow::Cow<'a, str>,
+    #[serde(rename = "start")]
+    _start: f64,
+    #[serde(rename = "end")]
+    _end: f64,
+}
+
+struct DropSeq<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for DropSeq<T> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<(), A::Error> {
+        while seq.next_element::<T>()?.is_some() {}
+        Ok(())
+    }
+}
+
+fn drop_seq<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<(), D::Error> {
+    deserializer.deserialize_seq(DropSeq::<T>(std::marker::PhantomData))
+}
+
+/// Zero-allocation mirror of [`Segment`] used when skipping retained segment
+/// arrays so malformed segments, words, or overlaps fail identically to full loads.
+#[derive(Deserialize)]
+struct ValidatedSegment<'a> {
+    #[serde(rename = "id")]
+    _id: u32,
+    #[serde(borrow, rename = "track")]
+    _track: std::borrow::Cow<'a, str>,
+    #[serde(default, rename = "speaker")]
+    _speaker: Option<SpeakerId>,
+    #[serde(rename = "start")]
+    _start: f64,
+    #[serde(rename = "end")]
+    _end: f64,
+    #[serde(borrow, rename = "text")]
+    _text: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow, rename = "original_text")]
+    _original_text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(
+        default,
+        rename = "words",
+        deserialize_with = "drop_seq::<ValidatedWord, _>"
+    )]
+    _words: (),
+    #[serde(
+        default,
+        rename = "speech_overlap",
+        deserialize_with = "drop_seq::<[f64; 2], _>"
+    )]
+    _speech_overlap: (),
+}
+
+fn deserialize_meeting_segments<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<Segment>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if SEGMENT_LOAD.with(std::cell::Cell::get) == SegmentLoad::SkipAll {
+        drop_seq::<ValidatedSegment<'de>, _>(deserializer)?;
+        Ok(Vec::new())
+    } else {
+        Vec::<Segment>::deserialize(deserializer)
+    }
+}
+
+fn deserialize_segment_words<'de, D>(deserializer: D) -> std::result::Result<Vec<Word>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if SEGMENT_LOAD.with(std::cell::Cell::get) != SegmentLoad::Full {
+        drop_seq::<ValidatedWord<'de>, _>(deserializer)?;
+        Ok(Vec::new())
+    } else {
+        Vec::<Word>::deserialize(deserializer)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub id: u32,
@@ -1416,7 +1554,7 @@ pub struct Segment {
     /// Original ASR text before the user's first manual edit; omitted when unedited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_segment_words")]
     pub words: Vec<Word>,
     /// Concurrent voices on this track, clipped to the segment in meeting time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2308,9 +2446,14 @@ pub fn decode_vector(s: &str, dim: usize) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+/// Raw 32-byte SHA-256 digest of `bytes`.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+    hex(&sha256_bytes(bytes))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -2962,5 +3105,48 @@ pub(crate) mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn with_skip_segments_validates_schema_and_drops_segments() {
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000001").unwrap(),
+            Source::Import,
+            ts("2026-11-13T14:00:00Z"),
+        );
+        m.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            start: 0.0,
+            end: 2.0,
+            text: "Hello world".into(),
+            original_text: Some("Helo world".into()),
+            words: vec![Word {
+                text: "Hello".into(),
+                start: 0.0,
+                end: 1.0,
+            }],
+            speech_overlap: vec![[0.5, 1.0]],
+        });
+        let raw = serde_json::to_vec(&m).unwrap();
+        let skipped: Meeting = with_skip_segments(|| serde_json::from_slice(&raw)).unwrap();
+        assert!(skipped.segments.is_empty());
+        assert_eq!(skipped.id, m.id);
+
+        for bad in [
+            serde_json::json!(42),
+            serde_json::json!([{}]),
+            serde_json::json!([{"id": 1, "track": "mic", "start": 0.0, "end": 1.0, "text": "x", "words": 42}]),
+            serde_json::json!([{"id": 1, "track": "mic", "start": 0.0, "end": 1.0, "text": "x", "speech_overlap": [1.0]}]),
+        ] {
+            let mut value = serde_json::to_value(&m).unwrap();
+            value["segments"] = bad;
+            let bytes = serde_json::to_vec(&value).unwrap();
+            assert!(
+                with_skip_segments(|| serde_json::from_slice::<Meeting>(&bytes)).is_err(),
+                "malformed segments must fail even when skipped"
+            );
+        }
     }
 }

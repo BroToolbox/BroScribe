@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::DspError;
 use crate::activity::{VadConfig, energy_vad, frame_energies, frame_len};
-use crate::aec::{AEC_MIN_ERLE_DB, measured_erle_db, run_aec};
-use crate::align::{AlignConfig, Alignment, align_reference, estimate_alignment};
+use crate::aec::{AEC_MIN_ERLE_DB, measured_erle_from_energies, run_aec_aligned};
+use crate::align::{AlignConfig, AlignedReference, Alignment, estimate_alignment};
 use crate::fft::Correlator;
-use crate::gate::{GateConfig, apply_gate, gate_decisions};
+use crate::gate::{GateConfig, apply_gate, gate_decisions_with_energies};
 use crate::setup::Setup;
 
 /// Echo handling for the mic track; also the audio-check recommendation.
@@ -158,32 +158,56 @@ pub fn process_echo<'a>(
         Alignment::zero()
     });
     let lead_s = cfg.render_lead_ms / 1000.0;
-    let reference = align_reference(system, mic.len(), rate, &alignment, lead_s);
+    let ref_alignment = alignment.for_reference(cfg.align.outlier_s);
+    let reference = AlignedReference::new(system, mic.len(), rate, &ref_alignment, lead_s);
     report.alignment = alignment;
 
+    struct PrecomputedEnergies {
+        mic: Vec<f32>,
+        captured: Option<Vec<f32>>,
+        reference: Vec<f32>,
+        aligned_active: Option<Vec<bool>>,
+    }
+
     // The track to gate: the mic itself, or the AEC output that missed the
-    // bar (owned, so it is gated in place).
+    // bar (owned, so it is gated in place), plus any precomputed frame
+    // energies from the AEC pass so gating avoids rescanning any track.
+    let mut precomputed_energies: Option<PrecomputedEnergies> = None;
     let gate_input: Cow<'a, [f32]> = match requested {
         EchoHandling::None => unreachable!("returned above"),
         EchoHandling::ResidueGating => Cow::Borrowed(mic),
         EchoHandling::FullAec => {
-            match run_aec(mic, &reference, rate, cfg.render_lead_ms.round() as i32) {
-                Ok(cancelled) => {
-                    let (erle, measured) = measured_erle_db(
-                        mic,
-                        &cancelled,
-                        rate,
-                        &system_active,
+            let track_len_s = mic.len() as f64 / f64::from(rate);
+            let consistent_alignment = report
+                .alignment
+                .is_consistent_linear_fit(track_len_s, cfg.align.window_s);
+            match run_aec_aligned(
+                mic,
+                &reference,
+                rate,
+                cfg.render_lead_ms.round() as i32,
+                consistent_alignment,
+                &system_active,
+            ) {
+                Ok(aec_out) => {
+                    // Measure ERLE against the *aligned* system activity so
+                    // large acoustic lags (up to 500 ms) align accurately with
+                    // mic echo frames.
+                    let aligned_active = energy_vad(&aec_out.ref_e, &cfg.vad);
+                    let erle_m = measured_erle_from_energies(
+                        &aec_out.before_e,
+                        &aec_out.after_e,
+                        &aligned_active,
                         cfg.convergence_s,
                         cfg.min_mic_dbfs,
                     );
-                    report.erle_db = erle;
-                    match erle {
+                    report.erle_db = erle_m.erle_db;
+                    match erle_m.erle_db {
                         Some(e) if e >= cfg.min_erle_db => {
-                            if frames_carry_echo(mic, &reference, &measured, rate, cfg) {
+                            if frames_carry_echo(mic, &reference, &erle_m.measured, rate, cfg) {
                                 report.applied = EchoHandling::FullAec;
                                 return Ok(EchoResult {
-                                    mic: Cow::Owned(cancelled),
+                                    mic: Cow::Owned(aec_out.cancelled),
                                     report,
                                 });
                             }
@@ -195,23 +219,31 @@ pub fn process_echo<'a>(
                                 "AEC removed {e:.1} dB of mic sound that does not carry the \
                                  system track's sound: residue gating"
                             ));
+                            precomputed_energies = Some(PrecomputedEnergies {
+                                mic: aec_out.before_e,
+                                captured: None,
+                                reference: aec_out.ref_e,
+                                aligned_active: Some(aligned_active),
+                            });
                             Cow::Borrowed(mic)
                         }
-                        Some(e) => {
+                        other => {
                             report.degraded = true;
-                            report.reason = Some(format!(
-                                "AEC ERLE {e:.1} dB below {:.1} dB: residue gating",
-                                cfg.min_erle_db
-                            ));
-                            Cow::Owned(cancelled)
-                        }
-                        // No echo-bearing frames to measure: AEC is not shown
-                        // to work, so it never counts as a pass.
-                        None => {
-                            report.degraded = true;
-                            report.reason =
-                                Some("AEC ERLE could not be measured: residue gating".into());
-                            Cow::Owned(cancelled)
+                            report.reason = Some(match other {
+                                Some(e) => format!(
+                                    "AEC ERLE {e:.1} dB below {:.1} dB: residue gating",
+                                    cfg.min_erle_db
+                                ),
+                                // No echo-bearing frames to measure: never counts as a pass.
+                                None => "AEC ERLE could not be measured: residue gating".into(),
+                            });
+                            precomputed_energies = Some(PrecomputedEnergies {
+                                mic: aec_out.after_e,
+                                captured: Some(aec_out.before_e),
+                                reference: aec_out.ref_e,
+                                aligned_active: Some(aligned_active),
+                            });
+                            Cow::Owned(aec_out.cancelled)
                         }
                     }
                 }
@@ -223,7 +255,23 @@ pub fn process_echo<'a>(
             }
         }
     };
-    let decisions = gate_decisions(&gate_input, mic, &reference, rate, &cfg.vad, &cfg.gate);
+    let decisions = match precomputed_energies.take() {
+        Some(e) => gate_decisions_with_energies(
+            &e.mic,
+            e.captured.as_deref(),
+            e.reference,
+            e.aligned_active,
+            &cfg.vad,
+            &cfg.gate,
+        ),
+        None => {
+            // `precomputed_energies` is `None` only when `gate_input` is the
+            // unmodified `mic` (ResidueGating or FullAec error).
+            let mic_e = frame_energies(&gate_input, frame);
+            let ref_e = reference.frame_energies(frame);
+            gate_decisions_with_energies(&mic_e, None, ref_e, None, &cfg.vad, &cfg.gate)
+        }
+    };
     let unproven = if decisions.erl_db.is_none() {
         Some("no mic sound where the system track plays")
     } else if !decisions.gated.contains(&true) {
@@ -261,12 +309,30 @@ fn left_unprocessed<'a>(mic: &'a [f32], mut report: EchoReport, why: &str) -> Ec
     }
 }
 
+/// Walks `ms` (starting at sample `start`) in contiguous per-frame slices so
+/// callers avoid dividing `(start + n) / frame` per sample.
+fn for_each_frame_slice(
+    start: usize,
+    mut rem: &[f32],
+    frame: usize,
+    frames: &[bool],
+    mut f: impl FnMut(bool, &[f32]),
+) {
+    let mut pos = start;
+    while !rem.is_empty() {
+        let take = (frame - (pos % frame)).min(rem.len());
+        f(frames[pos / frame], &rem[..take]);
+        pos += take;
+        rem = &rem[take..];
+    }
+}
+
 /// Whether selected captured mic frames carry the system's sound at a
 /// causal lag. Only the mic is masked: common mask edges and whitening
 /// must not turn unrelated narrow-band signals into echo evidence.
 fn frames_carry_echo(
     mic: &[f32],
-    reference: &[f32],
+    reference: &AlignedReference<'_>,
     frames: &[bool],
     rate: u32,
     cfg: &EchoConfig,
@@ -284,30 +350,34 @@ fn frames_carry_echo(
         // A tiny tail cannot vouch for the whole recording. Overlap the
         // previous coverage so every evidence window has the same length.
         let start = end.saturating_sub(window);
-        let (ms, rs) = (&mic[start..end], &reference[start..end]);
-        m.clear();
-        r.clear();
+        let ms = &mic[start..end];
+        let win_len = ms.len();
         let mut count = 0usize;
-        let (mut mic_sum, mut reference_sum) = (0.0f64, 0.0f64);
-        for (n, (&x, &y)) in ms.iter().zip(rs).enumerate() {
-            if frames[(start + n) / frame] {
-                count += 1;
-                mic_sum += f64::from(x);
+        let mut mic_sum = 0.0f64;
+        for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
+            if selected {
+                count += slice.len();
+                mic_sum += slice.iter().map(|&x| f64::from(x)).sum::<f64>();
             }
-            reference_sum += f64::from(y);
-        }
+        });
         if count == 0 {
             continue;
         }
+        r.resize(win_len, 0.0);
+        reference.fill_range(start, &mut r);
+        let reference_sum: f64 = r.iter().map(|&y| f64::from(y)).sum();
         let mic_mean = (mic_sum / count as f64) as f32;
-        let reference_mean = (reference_sum / rs.len() as f64) as f32;
-        for (n, (&x, &y)) in ms.iter().zip(rs).enumerate() {
-            m.push(if frames[(start + n) / frame] {
-                x - mic_mean
+        let reference_mean = (reference_sum / win_len as f64) as f32;
+        m.clear();
+        for_each_frame_slice(start, ms, frame, frames, |selected, slice| {
+            if selected {
+                m.extend(slice.iter().map(|&x| x - mic_mean));
             } else {
-                0.0
-            });
-            r.push(y - reference_mean);
+                m.resize(m.len() + slice.len(), 0.0);
+            }
+        });
+        for y in &mut r {
+            *y -= reference_mean;
         }
         if let Some(peak) = correlator.amplitude_correlation(&r, &m, min_lag, max_lag)
             && peak >= f64::from(cfg.align.min_peak)
@@ -535,6 +605,206 @@ mod tests {
             let out = process_echo(&mic, &system, RATE, handling, &EchoConfig::default()).unwrap();
             assert_ne!(out.report.applied, EchoHandling::None, "{:?}", out.report);
             assert!(power(&out.mic) < power(&mic), "{:?}", out.report);
+        }
+    }
+
+    #[test]
+    fn erle_measures_short_bursts_at_large_acoustic_lag() {
+        // Short 250 ms system bursts with a 350 ms acoustic lag: unaligned
+        // `system_active` would miss every burst in the mic, whereas measuring
+        // ERLE against `aligned_active` aligns accurately and passes AEC.
+        let mut spec = crate::synth::EchoSceneSpec::laptop(12.0);
+        spec.echo_delay_s = 0.35;
+        spec.far_spans = vec![
+            (0.2, 2.6),
+            (3.0, 3.25),
+            (4.5, 4.75),
+            (6.0, 6.25),
+            (7.5, 7.75),
+            (9.0, 9.25),
+            (10.5, 10.75),
+        ];
+        spec.near_spans.clear();
+        let scene = crate::synth::echo_scene(&spec);
+        let out = process_echo(
+            &scene.mic,
+            &scene.system,
+            scene.rate,
+            EchoHandling::FullAec,
+            &EchoConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.report.applied,
+            EchoHandling::FullAec,
+            "{:?}",
+            out.report
+        );
+        let erle = out.report.erle_db.expect("measured aligned ERLE");
+        assert!(erle >= AEC_MIN_ERLE_DB, "ERLE {erle:.1} dB");
+    }
+
+    fn make_delay_jump(
+        total_s: usize,
+        jump_s: usize,
+        d_first: usize,
+        d_second: usize,
+        seed: u64,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let total_samples = total_s * RATE as usize;
+        let jump_sample = jump_s * RATE as usize;
+        let system = crate::synth::noise(total_samples, -20.0, seed);
+        let mut mic = crate::synth::noise(total_samples, -65.0, seed + 1);
+        for i in d_first..jump_sample {
+            mic[i] += 0.45 * system[i - d_first];
+        }
+        for i in jump_sample.max(d_second)..total_samples {
+            mic[i] += 0.45 * system[i - d_second];
+        }
+        (system, mic)
+    }
+
+    fn assert_span_erle(label: &str, mic: &[f32], out: &[f32], from_frame: usize, to_frame: usize) {
+        let n_frames = mic.len() / frame_len(RATE);
+        let mut mask = vec![false; n_frames];
+        mask[from_frame..to_frame].fill(true);
+        let erle = crate::aec::erle_db(mic, out, RATE, &mask).expect(label);
+        assert!(
+            erle >= AEC_MIN_ERLE_DB,
+            "{label} ERLE {erle:.1} dB < {AEC_MIN_ERLE_DB}"
+        );
+    }
+
+    #[test]
+    fn mid_call_delay_jump_keeps_adaptive_aec_and_cancels_both_halves() {
+        let delay1 = (0.025 * f64::from(RATE)) as usize;
+        let delay2 = (0.205 * f64::from(RATE)) as usize;
+        let (system, mic) = make_delay_jump(36, 18, delay1, delay2, 91);
+        let cfg = EchoConfig {
+            align: AlignConfig {
+                window_s: 10.0,
+                hop_s: 10.0,
+                ..AlignConfig::default()
+            },
+            ..EchoConfig::default()
+        };
+        let out = process_echo(&mic, &system, RATE, EchoHandling::FullAec, &cfg).unwrap();
+        assert!(
+            !out.report
+                .alignment
+                .is_consistent_linear_fit(36.0, cfg.align.window_s),
+            "discontinuous delay jump must not bypass adaptive delay estimator: {:?}",
+            out.report.alignment
+        );
+        assert_eq!(
+            out.report.applied,
+            EchoHandling::FullAec,
+            "{:?}",
+            out.report
+        );
+        assert_span_erle("first_half", &mic, &out.mic, 300, 1700);
+        assert_span_erle("second_half", &mic, &out.mic, 2300, 3500);
+    }
+
+    #[test]
+    fn mid_call_delay_jump_with_default_config_keeps_adaptive_aec_across_1_2_and_3_window_tracks() {
+        // Production-default 30 s windows across 1-, 2-, and 3-window tracks with
+        // upward (25 -> 205 ms) and downward (205 -> 25 ms) mid-call delay jumps.
+        let delay1 = (0.025 * f64::from(RATE)) as usize;
+        let delay2 = (0.205 * f64::from(RATE)) as usize;
+        let cfg = EchoConfig::default();
+
+        for (label, total_s, jump_s, d1, d2, seed, want_wins, span1, span2, check_6k_ppm) in [
+            (
+                "36s_1win_up",
+                36,
+                18,
+                delay1,
+                delay2,
+                111u64,
+                1,
+                (300, 1700),
+                (2300, 3500),
+                false,
+            ),
+            (
+                "60s_2win_up",
+                60,
+                30,
+                delay1,
+                delay2,
+                121,
+                2,
+                (300, 2900),
+                (3500, 5900),
+                true,
+            ),
+            (
+                "60s_2win_down",
+                60,
+                30,
+                delay2,
+                delay1,
+                125,
+                2,
+                (300, 2900),
+                (3500, 5900),
+                true,
+            ),
+            (
+                "90s_3win_up",
+                90,
+                60,
+                delay1,
+                delay2,
+                131,
+                3,
+                (300, 5900),
+                (6500, 8900),
+                false,
+            ),
+            (
+                "90s_3win_down",
+                90,
+                60,
+                delay2,
+                delay1,
+                135,
+                3,
+                (300, 5900),
+                (6500, 8900),
+                false,
+            ),
+        ] {
+            let (system, mic) = make_delay_jump(total_s, jump_s, d1, d2, seed);
+            let out = process_echo(&mic, &system, RATE, EchoHandling::FullAec, &cfg).unwrap();
+            assert_eq!(out.report.alignment.windows.len(), want_wins, "{label}");
+            if check_6k_ppm {
+                assert!(
+                    out.report.alignment.windows.iter().all(|w| w.used),
+                    "{label}"
+                );
+                assert!(
+                    out.report.alignment.drift_ppm.abs() > 5_000.0,
+                    "{label}: {:?}",
+                    out.report.alignment
+                );
+            }
+            assert!(
+                !out.report
+                    .alignment
+                    .is_consistent_linear_fit(total_s as f64, cfg.align.window_s),
+                "{label}: must not bypass adaptive delay estimator: {:?}",
+                out.report.alignment
+            );
+            assert_eq!(
+                out.report.applied,
+                EchoHandling::FullAec,
+                "{label}: {:?}",
+                out.report
+            );
+            assert_span_erle(&format!("{label} before"), &mic, &out.mic, span1.0, span1.1);
+            assert_span_erle(&format!("{label} after"), &mic, &out.mic, span2.0, span2.1);
         }
     }
 }

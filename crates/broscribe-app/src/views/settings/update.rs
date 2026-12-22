@@ -37,7 +37,7 @@ use std::ffi::OsString;
 #[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ui::kit::Button;
@@ -1281,9 +1281,7 @@ impl DownloadProgress {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use broscribe_core::lock;
 
 /// Runs one step's `broscribe --json update …` child through the app's
 /// shared [`CliRunner`] transport, which drains stdout (up to its limit) and

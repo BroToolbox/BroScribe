@@ -110,6 +110,35 @@ pub fn check_search_confirmation(
     Ok(())
 }
 
+/// Resolves a local registry text-embedding entry directly from an already-loaded
+/// [`broscribe_models::ModelEntry`] without re-reading `models.toml` or touching
+/// remote providers.
+pub fn local_text_model_from_entry(
+    entry: &broscribe_models::ModelEntry,
+    data_dir: &Path,
+) -> Result<TextModel> {
+    let id = &entry.id;
+    if !entry.has_role(Role::TextEmbedding) {
+        return Err(Error::InvalidInput(format!(
+            "model {id} is not a text-embedding model"
+        )));
+    }
+    if entry.runtime != RTEN_RUNTIME {
+        return Err(Error::Unsupported(format!(
+            "text-embedding runtime {} (model {id})",
+            entry.runtime
+        )));
+    }
+    match RtenTextEmbedder::new(entry, &ModelStore::new(data_dir)) {
+        Ok(e) => Ok(TextModel::Ready(Box::new(e))),
+        Err(e) if e.code() == "model_missing" => Ok(TextModel::Unavailable {
+            id: id.clone(),
+            reason: e.to_string(),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
 /// Resolves `profile.text_embedding` to an embedder without loading model
 /// weights or sending anything. A registry model must be installed (its
 /// files are read on first use, never over the network); a provider must be
@@ -140,22 +169,7 @@ pub fn text_model(
     }
     let registry = Registry::load(data_dir)?;
     if let Some(entry) = registry.get(id) {
-        if !entry.has_role(Role::TextEmbedding) {
-            return Err(Error::InvalidInput(format!(
-                "model {id} is not a text-embedding model"
-            )));
-        }
-        if entry.runtime != RTEN_RUNTIME {
-            return Err(Error::Unsupported(format!(
-                "text-embedding runtime {} (model {id})",
-                entry.runtime
-            )));
-        }
-        return match RtenTextEmbedder::new(entry, &ModelStore::new(data_dir)) {
-            Ok(e) => Ok(TextModel::Ready(Box::new(e))),
-            Err(e) if e.code() == "model_missing" => unavailable(e.to_string()),
-            Err(e) => Err(e),
-        };
+        return local_text_model_from_entry(entry, data_dir);
     }
     let providers = ProviderRegistry::load(data_dir)?;
     let Some(entry) = providers.get(id) else {
@@ -246,6 +260,9 @@ struct PendingEmbeddings {
 impl PendingEmbeddings {
     fn read(lib: &Library, model: &str, meeting: Option<&MeetingId>) -> Result<Self> {
         let index = Index::open_readonly(lib.root())?;
+        // Attach the vector cache before starting the snapshot transaction
+        // (SQLite disallows ATTACH inside a transaction).
+        let _ = index.vectors_attached();
         index.read_snapshot(|| {
             let windows = index.pending_windows(model, meeting)?;
             let mut revisions = HashMap::new();
@@ -283,7 +300,12 @@ fn embed_pending(
         pending: missing.len(),
         ..VectorReport::default()
     };
-    for batch in missing.chunks(EMBED_BATCH) {
+    let mut missing_iter = missing.into_iter();
+    loop {
+        let batch: Vec<PendingWindow> = missing_iter.by_ref().take(EMBED_BATCH).collect();
+        if batch.is_empty() {
+            break;
+        }
         let batch_revisions = batch
             .iter()
             .map(|p| (p.meeting_id.clone(), revisions[&p.meeting_id].clone()))
@@ -296,37 +318,41 @@ fn embed_pending(
             approval: approval.approval,
             cancelled: approval.cancelled,
         };
-        let texts: Vec<String> = batch.iter().map(|p| p.text.clone()).collect();
+        let (batch_meta, texts): (Vec<(MeetingId, String)>, Vec<String>) = batch
+            .into_iter()
+            .map(|p| ((p.meeting_id, p.text_sha256), p.text))
+            .unzip();
         let vectors = embedder.embed_scoped(&texts, &scope)?;
-        if vectors.len() != batch.len() {
+        drop(texts);
+        if vectors.len() != batch_meta.len() {
             return Err(Error::Inference(format!(
                 "text model {model} returned {} vectors for {} texts",
                 vectors.len(),
-                batch.len()
+                batch_meta.len()
             )));
         }
         let (stored, stale) = lib.write(|tx| {
             let index = Index::open_readonly(tx.root())?;
-            let mut current: HashMap<&MeetingId, bool> = HashMap::new();
-            let mut accepted = Vec::with_capacity(batch.len());
+            let mut current: HashMap<MeetingId, bool> = HashMap::new();
+            let mut accepted = Vec::with_capacity(batch_meta.len());
             let mut stale = 0;
-            for (p, v) in batch.iter().zip(&vectors) {
-                let unchanged = match current.get(&p.meeting_id) {
+            for ((meeting_id, text_sha256), v) in batch_meta.into_iter().zip(vectors) {
+                let unchanged = match current.get(&meeting_id) {
                     Some(ok) => *ok,
                     None => {
-                        let ok = index.window_revision(&p.meeting_id)?
-                            == revisions.get(&p.meeting_id).cloned().flatten();
-                        current.insert(&p.meeting_id, ok);
+                        let ok = index.window_revision(&meeting_id)?
+                            == revisions.get(&meeting_id).cloned().flatten();
+                        current.insert(meeting_id, ok);
                         ok
                     }
                 };
                 if unchanged {
-                    accepted.push((p.text_sha256.clone(), v.clone()));
+                    accepted.push((text_sha256, v));
                 } else {
                     stale += 1;
                 }
             }
-            let stored = cache.insert(tx, &model, &accepted)?;
+            let stored = cache.insert_owned(tx, &model, accepted)?;
             Ok((stored, stale))
         })?;
         report.embedded += stored;
@@ -377,18 +403,21 @@ pub fn refresh_publication(
     })
 }
 
-fn refresh_publication_with(
+fn refresh_publication_using(
     lib: &Library,
     publication: &SearchPublication,
     config: &Config,
     confirmation: &str,
     data_dir: &Path,
+    model_slot: &mut Option<TextModel>,
     load_model: impl FnOnce() -> Result<TextModel>,
 ) -> Result<()> {
     let run = || {
         check_search_confirmation(config, data_dir, Some(confirmation))?;
-        let model = load_model()?;
-        if let Some(embedder) = model.embedder() {
+        if model_slot.is_none() {
+            *model_slot = Some(load_model()?);
+        }
+        if let Some(embedder) = model_slot.as_ref().and_then(TextModel::embedder) {
             embed_missing_bound(
                 lib,
                 embedder,
@@ -407,6 +436,26 @@ fn refresh_publication_with(
         Err(Error::ConsentRequired(_)) => Ok(()),
         result => result,
     }
+}
+
+fn refresh_publication_with(
+    lib: &Library,
+    publication: &SearchPublication,
+    config: &Config,
+    confirmation: &str,
+    data_dir: &Path,
+    load_model: impl FnOnce() -> Result<TextModel>,
+) -> Result<()> {
+    let mut model = None;
+    refresh_publication_using(
+        lib,
+        publication,
+        config,
+        confirmation,
+        data_dir,
+        &mut model,
+        load_model,
+    )
 }
 
 /// Refresh a set of exact revisions under the initiating configuration.
@@ -442,15 +491,18 @@ pub fn refresh_publications_bound(
     secrets: &dyn SecretStore,
     execution: &ExecutionContext,
 ) -> Result<()> {
+    // Load the text embedding model (and its 17 MB tokenizer) at most once
+    // across all publications in this batch instead of once per meeting.
+    let mut model = None;
     for publication in publications {
-        refresh_publication(
+        refresh_publication_using(
             lib,
             publication,
             config,
             confirmation,
             data_dir,
-            secrets,
-            execution,
+            &mut model,
+            || text_model(config, data_dir, secrets, execution),
         )?;
     }
     Ok(())
@@ -475,21 +527,27 @@ pub(crate) fn refresh_completed_with(
     data_dir: &Path,
     load_model: impl Fn(&Config) -> Result<TextModel>,
 ) -> Result<()> {
+    let mut cached: Option<(String, TextModel)> = None;
     for completed in &summary.search {
         let config = Config::load_effective(data_dir)?.0;
-        if completed
-            .model
-            .as_deref()
-            .is_none_or(|model| model == config.profile.text_embedding.trim())
-        {
-            refresh_publication_with(
+        let model_id = config.profile.text_embedding.trim();
+        if completed.model.as_deref().is_none_or(|m| m == model_id) {
+            let mut slot = cached
+                .take()
+                .and_then(|(id, m)| (id == model_id).then_some(m));
+            let res = refresh_publication_using(
                 lib,
                 &completed.publication,
                 &config,
                 &completed.confirmation,
                 data_dir,
+                &mut slot,
                 || load_model(&config),
-            )?;
+            );
+            if let Some(m) = slot {
+                cached = Some((model_id.to_owned(), m));
+            }
+            res?;
         }
     }
     Ok(())

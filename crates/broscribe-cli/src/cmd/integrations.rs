@@ -204,7 +204,7 @@ fn open(ctx: &Ctx<'_>) -> Result<(Integrations, InvalidTables)> {
         notify(ctx.background_notes()),
     )
     .map_err(core)?
-    .with_trust_store(deps.execution.trust_store())
+    .with_shared_trust_store(deps.execution.trust_store_arc())
     .with_reauth_notification_delivery(false);
     Ok((service, invalid))
 }

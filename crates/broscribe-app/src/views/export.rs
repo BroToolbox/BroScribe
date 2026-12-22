@@ -329,16 +329,23 @@ pub(super) fn export_file_name(base: &str, format: ExportFormat) -> String {
 
 fn save_dir(library: &Path, last_dir: Option<&Path>, paths: &dyn AppPaths) -> Option<PathBuf> {
     let library = library.canonicalize().ok()?;
-    [
-        last_dir.map(Path::to_owned),
-        Some(paths.documents_dir()),
-        library.parent().map(Path::to_owned),
-        Some(std::env::temp_dir()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|path| path.canonicalize().ok())
-    .find(|path| path.is_dir() && !path.starts_with(&library))
+    let accept = |path: &Path| {
+        if !path.is_dir() {
+            return None;
+        }
+        let canon = path.canonicalize().ok()?;
+        (canon.is_dir() && !canon.starts_with(&library)).then_some(canon)
+    };
+    if let Some(dir) = last_dir.and_then(accept) {
+        return Some(dir);
+    }
+    if let Some(dir) = accept(&paths.documents_dir()) {
+        return Some(dir);
+    }
+    if let Some(dir) = library.parent().and_then(accept) {
+        return Some(dir);
+    }
+    accept(&std::env::temp_dir())
 }
 
 struct GpuiFileActions;

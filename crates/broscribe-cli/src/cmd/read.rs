@@ -216,25 +216,29 @@ fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let hits = template_hits(&lib, a.query.as_deref(), a.limit)?;
-    let value = json!({
-        "query": a.query,
-        "in": "template",
-        "mode": SearchMode::Keyword,
-        "results": to_value(&hits)?,
-    });
-    ctx.emit(value, |out| {
-        if hits.is_empty() {
-            writeln!(out, "No results.")?;
-        }
-        for h in &hits {
-            writeln!(
-                out,
-                "{}  {} ({}): {}",
-                h.meeting_id, h.template_name, h.template_id, h.snippet
-            )?;
-        }
-        Ok(())
-    })
+    ctx.emit_try_lazy(
+        || {
+            Ok(json!({
+                "query": a.query,
+                "in": "template",
+                "mode": SearchMode::Keyword,
+                "results": to_value(&hits)?,
+            }))
+        },
+        |out| {
+            if hits.is_empty() {
+                writeln!(out, "No results.")?;
+            }
+            for h in &hits {
+                writeln!(
+                    out,
+                    "{}  {} ({}): {}",
+                    h.meeting_id, h.template_name, h.template_id, h.snippet
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// `meetings`: meetings whose title, tags or participants match, newest
@@ -356,25 +360,30 @@ pub(super) fn filters(ctx: &mut Ctx<'_>) -> Result<()> {
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => (Vec::new(), Vec::new()),
         Err(e) => return Err(e),
     };
-    let tag_rows: Vec<_> = tags
-        .iter()
-        .map(|(tag, count)| json!({"tag": tag, "meetings": count}))
-        .collect();
-    let app_rows: Vec<_> = apps
-        .iter()
-        .map(|id| json!({"id": id, "name": names.get(id).unwrap_or(id)}))
-        .collect();
-    ctx.emit(json!({"tags": tag_rows, "apps": app_rows}), |out| {
-        writeln!(out, "Tags:")?;
-        for (tag, count) in tags {
-            writeln!(out, "  {tag} ({count} meetings)")?;
-        }
-        writeln!(out, "Apps:")?;
-        for id in apps {
-            writeln!(out, "  {} ({id})", names.get(&id).unwrap_or(&id))?;
-        }
-        Ok(())
-    })
+    ctx.emit_lazy(
+        || {
+            let tag_rows: Vec<_> = tags
+                .iter()
+                .map(|(tag, count)| json!({"tag": tag, "meetings": count}))
+                .collect();
+            let app_rows: Vec<_> = apps
+                .iter()
+                .map(|id| json!({"id": id, "name": names.get(id).unwrap_or(id)}))
+                .collect();
+            json!({"tags": tag_rows, "apps": app_rows})
+        },
+        |out| {
+            writeln!(out, "Tags:")?;
+            for (tag, count) in &tags {
+                writeln!(out, "  {tag} ({count} meetings)")?;
+            }
+            writeln!(out, "Apps:")?;
+            for id in &apps {
+                writeln!(out, "  {} ({id})", names.get(id).unwrap_or(id))?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn library_transcript_hits(
@@ -393,7 +402,7 @@ fn library_transcript_hits(
         limit: None,
         ..query.clone()
     };
-    let mut filters = SearchQuery {
+    let filters = SearchQuery {
         text: None,
         limit: None,
         ..query.clone()
@@ -407,10 +416,22 @@ fn library_transcript_hits(
     let mut rows = Vec::new();
     loop {
         let page = index.search_page(&q, &request)?;
+        let mut candidates = Vec::new();
+        let mut candidate_ids = Vec::new();
         for hit in page.items {
             if seen.insert(hit.meeting_id.clone()) {
-                filters.meeting = Some(hit.meeting_id.clone());
-                if let Some(meeting) = index.search_meetings(&filters)?.into_iter().next() {
+                candidate_ids.push(hit.meeting_id.clone());
+                candidates.push(hit);
+            }
+        }
+        if !candidate_ids.is_empty() {
+            let mut matched: std::collections::HashMap<_, _> = index
+                .search_meetings_by_ids(&filters, &candidate_ids)?
+                .into_iter()
+                .map(|m| (m.meeting_id.clone(), m))
+                .collect();
+            for hit in candidates {
+                if let Some(meeting) = matched.remove(&hit.meeting_id) {
                     rows.push((meeting, hit));
                     if rows.len() + metadata.len() == limit {
                         return Ok(rows);
@@ -447,197 +468,216 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let id = meeting_id(meeting)?;
-    let m = lib.load_meeting(&id)?;
-    let dir = lib.meeting_dir(&id)?;
+    let (dir, m) = lib.find_meeting_without_words(&id)?;
     let people = lib.people_lookup()?;
     let tags = m.effective_tags();
-    let speakers: Vec<Value> = m
-        .speakers
-        .iter()
-        .map(|s| {
-            json!({
-                "id": s.id,
-                "name": speaker_label_as(&m, Some(s.id), &people, NameStyle::Json),
-                "person_id": s.person_id,
-                "assignment": s.assignment,
-                "revision": ops::speaker_revision(&m, s),
-                "score": s.score,
-                "suggestion": s.suggestion.as_ref().map(|g| json!({
-                    "person_id": g.person_id,
-                    "name": people.display_name(&g.person_id),
-                    "score": g.score,
-                })),
-                "talk_s": s.talk_s,
-                "merged_into": ops::is_grouped_member(&m, s.id)
-                    .then(|| ops::effective_speaker(&m, s.id)),
-                "review_dismissed": ops::review_dismissed(&m, s.id),
-                "live_promotion": s.live_promotion,
-                "live_suggestion_lines": s.live_suggestion_lines,
-                "identity_conflict": ops::visible_identity_conflict(&m, s),
-            })
-        })
-        .collect();
     let review_notes: Vec<_> = ops::visible_review_notes(&m, &people)
         .map(|(_, note)| note)
         .collect();
-    let mut value = json!({
-        "id": m.id,
-        "title": m.title,
-        "source": m.source,
-        "import_kind": m.import_kind,
-        "source_id": m.source_id,
-        "app": m.app,
-        "started_at": m.started_at,
-        "duration_s": m.duration_s,
-        "languages": m.languages,
-        "language_effective": m.language_effective,
-        "participants": m.participants,
-        "tags": tags,
-        "user_tags": m.tags,
-        "tags_removed": m.tags_removed,
-        "bookmarks": m.bookmarks,
-        "notes": m.notes,
-        "recording": m.recording,
-        "speakers": speakers,
-        "speaker_groups": m.speaker_groups,
-        "not_same": m.not_same,
-        "segments": m.segments.len(),
-        "models": m.models,
-        "processing": m.processing,
-        "review_notes": review_notes,
-        "live_attributions": m.live_attributions,
-        "enrichment": enrichment_view(&m),
-        "path": dir,
-    });
-    if let Some(body) = &m.notes_body {
-        value["notes_body"] = json!(body);
-        value["notes_revision"] = json!(ops::notes_body_revision(&m));
-    }
-    ctx.emit(value, |out| {
-        writeln!(
-            out,
-            "{}  {}",
-            m.id,
-            m.title.as_deref().unwrap_or("(untitled)")
-        )?;
-        writeln!(out, "started:  {}", m.started_at.to_rfc3339())?;
-        writeln!(out, "duration: {}", format_hms(m.duration_s))?;
-        if !m.import_kind.is_meeting() {
-            writeln!(out, "kind:     other audio")?;
-        }
-        if !m.languages.is_empty() {
-            let langs: Vec<&str> = m.languages.iter().map(|l| l.lang.as_str()).collect();
-            writeln!(out, "language: {}", langs.join(", "))?;
-        }
-        if let Some(note) = &m.language_effective {
-            writeln!(out, "          {note}")?;
-        }
-        if !tags.is_empty() {
-            writeln!(out, "tags:     {}", tags.join(", "))?;
-        }
-        if !m.tags.is_empty() {
-            writeln!(out, "added tags: {}", m.tags.join(", "))?;
-        }
-        if !m.tags_removed.is_empty() {
-            writeln!(out, "removed tags: {}", m.tags_removed.join(", "))?;
-        }
-        if let Some(e) = &m.enrichment
-            && !e.tags.is_empty()
-        {
-            writeln!(out, "summary tags: {}", e.tags.join(", "))?;
-        }
-        if let Some(app) = &m.app {
-            writeln!(out, "app:      {app}")?;
-        }
-        if let Some(r) = &m.recording {
-            writeln!(out, "audio:    {} ({:?})", r.path.display(), r.state)?;
-        }
-        writeln!(out, "folder:   {}", dir.display())?;
-        writeln!(out, "segments: {}", m.segments.len())?;
-        if let Some(e) = &m.enrichment {
-            let model = match (&e.model, e.model_reported) {
-                (Some(model), true) => model.clone(),
-                (Some(model), false) => format!("{model} (requested)"),
-                (None, _) => "provider default model".to_owned(),
-            };
-            let stale = if ops::enrichment_is_stale(&m) {
-                "  (stale)"
-            } else {
-                ""
-            };
+    ctx.emit_lazy(
+        || {
+            let speakers: Vec<Value> = m
+                .speakers
+                .iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "name": speaker_label_as(&m, Some(s.id), &people, NameStyle::Json),
+                        "person_id": s.person_id,
+                        "assignment": s.assignment,
+                        "revision": ops::speaker_revision(&m, s),
+                        "score": s.score,
+                        "suggestion": s.suggestion.as_ref().map(|g| json!({
+                            "person_id": g.person_id,
+                            "name": people.display_name(&g.person_id),
+                            "score": g.score,
+                        })),
+                        "talk_s": s.talk_s,
+                        "merged_into": ops::is_grouped_member(&m, s.id)
+                            .then(|| ops::effective_speaker(&m, s.id)),
+                        "review_dismissed": ops::review_dismissed(&m, s.id),
+                        "live_promotion": s.live_promotion,
+                        "live_suggestion_lines": s.live_suggestion_lines,
+                        "identity_conflict": ops::visible_identity_conflict(&m, s),
+                    })
+                })
+                .collect();
+            let mut value = json!({
+                "id": m.id,
+                "title": m.title,
+                "source": m.source,
+                "import_kind": m.import_kind,
+                "source_id": m.source_id,
+                "app": m.app,
+                "started_at": m.started_at,
+                "duration_s": m.duration_s,
+                "languages": m.languages,
+                "language_effective": m.language_effective,
+                "participants": m.participants,
+                "tags": tags,
+                "user_tags": m.tags,
+                "tags_removed": m.tags_removed,
+                "bookmarks": m.bookmarks,
+                "notes": m.notes,
+                "recording": m.recording,
+                "speakers": speakers,
+                "speaker_groups": m.speaker_groups,
+                "not_same": m.not_same,
+                "segments": m.segments.len(),
+                "models": m.models,
+                "processing": m.processing,
+                "review_notes": review_notes,
+                "live_attributions": m.live_attributions,
+                "enrichment": enrichment_view(&m),
+                "path": dir,
+            });
+            if let Some(body) = &m.notes_body {
+                value["notes_body"] = json!(body);
+                value["notes_revision"] = json!(ops::notes_body_revision(&m));
+            }
+            value
+        },
+        |out| {
             writeln!(
                 out,
-                "summary:  {} · {model} · {}{stale}",
-                e.provider,
-                e.created_at.to_rfc3339()
+                "{}  {}",
+                m.id,
+                m.title.as_deref().unwrap_or("(untitled)")
             )?;
-            if let Some(instructions) = &e.instructions {
-                writeln!(out, "summary instructions: {instructions}")?;
+            writeln!(out, "started:  {}", m.started_at.to_rfc3339())?;
+            writeln!(out, "duration: {}", format_hms(m.duration_s))?;
+            if !m.import_kind.is_meeting() {
+                writeln!(out, "kind:     other audio")?;
             }
-        }
-        if let Some(body) = &m.notes_body {
-            writeln!(out, "notes:")?;
-            for line in body.lines() {
-                writeln!(out, "  {line}")?;
+            if !m.languages.is_empty() {
+                let langs: Vec<&str> = m.languages.iter().map(|l| l.lang.as_str()).collect();
+                writeln!(out, "language: {}", langs.join(", "))?;
             }
-        }
-        writeln!(out, "speakers:")?;
-        for s in &m.speakers {
-            let mut line = format!(
-                "  {}  {}  [{}]  talk {}",
-                s.id,
-                speaker_label(&m, Some(s.id), &people),
-                assignment_str(s.assignment),
-                format_hms(s.talk_s)
-            );
-            if let Some(g) = &s.suggestion {
-                line.push_str(&format!(
-                    "  suggestion: {} ({:.2})",
-                    people
-                        .display_name(&g.person_id)
-                        .unwrap_or(g.person_id.as_str()),
-                    g.score
-                ));
+            if let Some(note) = &m.language_effective {
+                writeln!(out, "          {note}")?;
             }
-            if let Some(n) = s
-                .live_suggestion_lines
-                .or_else(|| s.live_promotion.as_ref().map(|p| p.line_count))
+            if !tags.is_empty() {
+                writeln!(out, "tags:     {}", tags.join(", "))?;
+            }
+            if !m.tags.is_empty() {
+                writeln!(out, "added tags: {}", m.tags.join(", "))?;
+            }
+            if !m.tags_removed.is_empty() {
+                writeln!(out, "removed tags: {}", m.tags_removed.join(", "))?;
+            }
+            if let Some(e) = &m.enrichment
+                && !e.tags.is_empty()
             {
-                line.push_str(&format!(
-                    "  named while recording on {n} {}",
-                    if n == 1 { "line" } else { "lines" }
-                ));
+                writeln!(out, "summary tags: {}", e.tags.join(", "))?;
             }
-            if ops::is_grouped_member(&m, s.id) {
-                line.push_str(&format!(
-                    "  merged into {}",
-                    ops::effective_speaker(&m, s.id)
-                ));
+            if let Some(app) = &m.app {
+                writeln!(out, "app:      {app}")?;
             }
-            if ops::review_dismissed(&m, s.id) {
-                line.push_str("  dismissed from review (can't tell)");
+            if let Some(r) = &m.recording {
+                writeln!(out, "audio:    {} ({:?})", r.path.display(), r.state)?;
             }
-            writeln!(out, "{line}")?;
-        }
-        for g in &m.speaker_groups {
-            let members: Vec<String> = g.members.iter().map(ToString::to_string).collect();
-            writeln!(
-                out,
-                "  {}: {} (+ {}, {})",
-                g.id,
-                g.kept,
-                members.join(", "),
-                group_origin(&g.origin)
-            )?;
-        }
-        if !review_notes.is_empty() {
-            writeln!(out, "needs review:")?;
-            for n in &review_notes {
-                writeln!(out, "  {}", n.text)?;
+            writeln!(out, "folder:   {}", dir.display())?;
+            writeln!(out, "segments: {}", m.segments.len())?;
+            if let Some(e) = &m.enrichment {
+                let model = match (&e.model, e.model_reported) {
+                    (Some(model), true) => model.clone(),
+                    (Some(model), false) => format!("{model} (requested)"),
+                    (None, _) => "provider default model".to_owned(),
+                };
+                let stale = if ops::enrichment_is_stale(&m) {
+                    "  (stale)"
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "summary:  {} · {model} · {}{stale}",
+                    e.provider,
+                    e.created_at.to_rfc3339()
+                )?;
+                if let Some(instructions) = &e.instructions {
+                    writeln!(out, "summary instructions: {instructions}")?;
+                }
             }
-        }
-        Ok(())
-    })
+            if let Some(body) = &m.notes_body {
+                writeln!(out, "notes:")?;
+                for line in body.lines() {
+                    writeln!(out, "  {line}")?;
+                }
+            }
+            writeln!(out, "speakers:")?;
+            for s in &m.speakers {
+                let mut line = format!(
+                    "  {}  {}  [{}]  talk {}",
+                    s.id,
+                    speaker_label(&m, Some(s.id), &people),
+                    assignment_str(s.assignment),
+                    format_hms(s.talk_s)
+                );
+                if let Some(g) = &s.suggestion {
+                    line.push_str(&format!(
+                        "  suggestion: {} ({:.2})",
+                        people
+                            .display_name(&g.person_id)
+                            .unwrap_or(g.person_id.as_str()),
+                        g.score
+                    ));
+                }
+                if let Some(n) = s
+                    .live_suggestion_lines
+                    .or_else(|| s.live_promotion.as_ref().map(|p| p.line_count))
+                {
+                    line.push_str(&format!(
+                        "  named while recording on {n} {}",
+                        if n == 1 { "line" } else { "lines" }
+                    ));
+                }
+                if ops::is_grouped_member(&m, s.id) {
+                    line.push_str(&format!(
+                        "  merged into {}",
+                        ops::effective_speaker(&m, s.id)
+                    ));
+                }
+                if ops::review_dismissed(&m, s.id) {
+                    line.push_str("  dismissed from review (can't tell)");
+                }
+                writeln!(out, "{line}")?;
+            }
+            for g in &m.speaker_groups {
+                let members: Vec<String> = g.members.iter().map(ToString::to_string).collect();
+                writeln!(
+                    out,
+                    "  {}: {} (+ {}, {})",
+                    g.id,
+                    g.kept,
+                    members.join(", "),
+                    group_origin(&g.origin)
+                )?;
+            }
+            if !review_notes.is_empty() {
+                writeln!(out, "needs review:")?;
+                for n in &review_notes {
+                    writeln!(out, "  {}", n.text)?;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Attaches word-level and raw segment fields (`track`, `text_sha256`, `words`,
+/// and `original_text`) shared by CLI `transcript --words` and MCP `get_transcript`.
+pub(crate) fn attach_word_fields(
+    target: &mut Value,
+    s: &TranscriptSegment<'_>,
+    raw: &broscribe_core::schema::Segment,
+) {
+    target["track"] = json!(raw.track);
+    target["text_sha256"] = json!(ops::segment_fingerprint(raw).text_sha256);
+    target["words"] = json!(raw.words);
+    if let Some(orig) = s.original_text {
+        target["original_text"] = json!(orig);
+    }
 }
 
 /// One transcript segment as `transcript --json` shows it: the core
@@ -647,7 +687,7 @@ fn segment_value(
     s: &TranscriptSegment<'_>,
     meeting: &Meeting,
     people: &PeopleLookup,
-    include_words: bool,
+    segments_by_id: Option<&std::collections::HashMap<u32, &broscribe_core::schema::Segment>>,
 ) -> Value {
     let mut v = json!({
         "id": s.segment_id,
@@ -664,13 +704,8 @@ fn segment_value(
     if s.edited {
         v["edited"] = json!(true);
     }
-    if include_words && let Some(raw) = meeting.segments.iter().find(|seg| seg.id == s.segment_id) {
-        v["track"] = json!(raw.track);
-        v["text_sha256"] = json!(ops::segment_fingerprint(raw).text_sha256);
-        v["words"] = json!(raw.words);
-        if let Some(orig) = s.original_text {
-            v["original_text"] = json!(orig);
-        }
+    if let Some(raw) = segments_by_id.and_then(|map| map.get(&s.segment_id).copied()) {
+        attach_word_fields(&mut v, s, raw);
     }
     provenance(s, &mut v);
     v
@@ -716,7 +751,12 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let id = meeting_id(a.meeting.as_deref().unwrap_or_default())?;
-    let m = lib.load_meeting(&id)?;
+    let need_words = a.words && ctx.json && !a.find_stdin;
+    let m = if need_words {
+        lib.load_meeting(&id)?
+    } else {
+        lib.load_meeting_without_words(&id)?
+    };
     let people = lib.people_lookup()?;
     let filter = TranscriptFilter {
         who: a
@@ -736,21 +776,23 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
             .iter()
             .filter(|line| transcript::line_matches(line, &query))
             .collect();
-        return ctx.emit(
-            json!({
-                "meeting_id": m.id,
-                "matches": matches.iter().map(|line| json!({
-                    "segment_ids": line.segment_ids,
-                    "start": line.start,
-                    "end": line.end,
-                    "speaker": line.speaker,
-                    "speaker_name": line.json_speaker_label(&m, &people),
-                    "overlapping_speech": line.overlapping_speech,
-                    "text": line.text,
-                })).collect::<Vec<_>>(),
-            }),
+        return ctx.emit_lazy(
+            || {
+                json!({
+                    "meeting_id": m.id,
+                    "matches": matches.iter().map(|line| json!({
+                        "segment_ids": line.segment_ids,
+                        "start": line.start,
+                        "end": line.end,
+                        "speaker": line.speaker,
+                        "speaker_name": line.json_speaker_label(&m, &people),
+                        "overlapping_speech": line.overlapping_speech,
+                        "text": line.text,
+                    })).collect::<Vec<_>>(),
+                })
+            },
             |out| {
-                for line in matches {
+                for line in &matches {
                     writeln!(out, "{}", line.display(NameStyle::Plain))?;
                 }
                 Ok(())
@@ -762,30 +804,52 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         .as_deref()
         .map(|lang| translation::View::new(&m, lang))
         .transpose()?;
-    let mut value = json!({
-        "meeting_id": m.id,
-        "title": m.title,
-        "started_at": m.started_at,
-        "segments": segments.iter().map(|s| segment_value(s, &m, &people, a.words)).collect::<Vec<_>>(),
-        "bookmarks": m.bookmarks,
-        "notes": m.notes,
-    });
     let mut shown = segments;
+    if ctx.json {
+        let segments_by_id: Option<
+            std::collections::HashMap<u32, &broscribe_core::schema::Segment>,
+        > = need_words.then(|| {
+            let mut map = std::collections::HashMap::with_capacity(m.segments.len());
+            for seg in &m.segments {
+                map.entry(seg.id).or_insert(seg);
+            }
+            map
+        });
+        let mut value = json!({
+            "meeting_id": m.id,
+            "title": m.title,
+            "started_at": m.started_at,
+            "segments": shown
+                .iter()
+                .map(|s| segment_value(s, &m, &people, segments_by_id.as_ref()))
+                .collect::<Vec<_>>(),
+            "bookmarks": m.bookmarks,
+            "notes": m.notes,
+        });
+        if let Some(view) = &view {
+            let stale = apply_translation(view, &mut shown, value["segments"].as_array_mut());
+            value["translation"] = view.header(shown.iter().map(|s| s.segment_id));
+            if stale > 0 {
+                ctx.note(format!(
+                    "note: {stale} line(s) changed since the translation and are shown in the original language"
+                ));
+            }
+        }
+        return ctx.emit_json(value);
+    }
     if let Some(view) = &view {
-        let stale = apply_translation(view, &mut shown, value["segments"].as_array_mut());
-        value["translation"] = view.header(shown.iter().map(|s| s.segment_id));
+        let stale = apply_translation(view, &mut shown, None);
         if stale > 0 {
             ctx.note(format!(
                 "note: {stale} line(s) changed since the translation and are shown in the original language"
             ));
         }
     }
-    ctx.emit(value, |out| {
-        for line in transcript::merge_lines(&shown) {
-            writeln!(out, "{}", line.display(NameStyle::Plain))?;
-        }
-        Ok(())
-    })
+    for line in transcript::merge_lines(&shown) {
+        writeln!(ctx.out, "{}", line.display(NameStyle::Plain))
+            .map_err(|e| Error::io("writing output", e))?;
+    }
+    Ok(())
 }
 
 fn profile_text(value: Option<&str>) -> Option<String> {
@@ -895,7 +959,7 @@ pub(crate) fn voice_matches(
     }
     let mid = meeting_id(meeting)?;
     let sid = speaker_id(speaker)?;
-    let m = lib.load_meeting(&mid)?;
+    let m = lib.load_meeting_without_words(&mid)?;
     let model = config.profile.speaker_embedding.clone();
     let people = ops::load_person_samples(lib, &model)?;
     let roster = m.roster_person_ids(config.calendar.invitees_for_suggestions());
@@ -939,31 +1003,34 @@ pub(super) fn speaker_matches(
     limit: Option<usize>,
 ) -> Result<()> {
     let out = voice_matches(lib, config, meeting, speaker, limit)?;
-    ctx.emit(to_value(&out)?, |w| {
-        if out.matches.is_empty() {
-            writeln!(
-                w,
-                "No voice matches for {} {}.",
-                out.meeting_id, out.speaker_id
-            )?;
-        }
-        for v in &out.matches {
-            let likely = if v.likely { "  likely" } else { "" };
-            let current = if v.current_suggestion {
-                "  (current suggestion)"
-            } else {
-                ""
-            };
-            writeln!(
-                w,
-                "{}  {}  voice {:.2}{likely}{current}",
-                v.person_id,
-                v.name.as_deref().unwrap_or("(unnamed)"),
-                v.score
-            )?;
-        }
-        Ok(())
-    })
+    ctx.emit_try_lazy(
+        || to_value(&out),
+        |w| {
+            if out.matches.is_empty() {
+                writeln!(
+                    w,
+                    "No voice matches for {} {}.",
+                    out.meeting_id, out.speaker_id
+                )?;
+            }
+            for v in &out.matches {
+                let likely = if v.likely { "  likely" } else { "" };
+                let current = if v.current_suggestion {
+                    "  (current suggestion)"
+                } else {
+                    ""
+                };
+                writeln!(
+                    w,
+                    "{}  {}  voice {:.2}{likely}{current}",
+                    v.person_id,
+                    v.name.as_deref().unwrap_or("(unnamed)"),
+                    v.score
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// `speakers duplicates` / MCP `speaker_duplicates`: pairs of speakers shown
@@ -1000,7 +1067,7 @@ pub(crate) fn speaker_duplicates(
     style: NameStyle,
 ) -> Result<Duplicates> {
     let mid = meeting_id(meeting)?;
-    let m = lib.load_meeting(&mid)?;
+    let m = lib.load_meeting_without_words(&mid)?;
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
     let proven = ops::caption_proven(lib, &m)?;
@@ -1036,25 +1103,28 @@ pub(super) fn duplicates(
         NameStyle::Raw
     };
     let out = speaker_duplicates(lib, config, meeting, style)?;
-    ctx.emit(to_value(&out)?, |w| {
-        if out.merge.is_none() {
-            writeln!(
-                w,
-                "No duplicates suggested: {} has no calibrated merge threshold.",
-                out.model
-            )?;
-        } else if out.duplicates.is_empty() {
-            writeln!(w, "No possible duplicates in {}.", out.meeting_id)?;
-        }
-        for d in &out.duplicates {
-            writeln!(
-                w,
-                "{} ({}) sounds like {} ({})  {:.2}",
-                d.b, d.b_name, d.a, d.a_name, d.score
-            )?;
-        }
-        Ok(())
-    })
+    ctx.emit_try_lazy(
+        || to_value(&out),
+        |w| {
+            if out.merge.is_none() {
+                writeln!(
+                    w,
+                    "No duplicates suggested: {} has no calibrated merge threshold.",
+                    out.model
+                )?;
+            } else if out.duplicates.is_empty() {
+                writeln!(w, "No possible duplicates in {}.", out.meeting_id)?;
+            }
+            for d in &out.duplicates {
+                writeln!(
+                    w,
+                    "{} ({}) sounds like {} ({})  {:.2}",
+                    d.b, d.b_name, d.a, d.a_name, d.score
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// `people show <person>`: [`ops::person_view`], the projection MCP
@@ -1067,65 +1137,68 @@ pub(super) fn person(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let p = ops::find_person(&lib, reference)?
         .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))?;
     let view = ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &p.id)?;
-    ctx.emit(to_value(&view)?, |out| {
-        let p = &view.person;
-        let me = if p.is_self { " (me)" } else { "" };
-        writeln!(out, "{}  {}{me}", p.id, NameStyle::Plain.apply(&p.name))?;
-        if !p.aliases.is_empty() {
-            let aliases: Vec<String> = p
-                .aliases
-                .iter()
-                .map(|a| NameStyle::Plain.apply(a))
-                .collect();
-            writeln!(out, "aliases: {}", aliases.join(", "))?;
-        }
-        if !p.emails.is_empty() {
-            writeln!(out, "e-mails: {}", p.emails.join(", "))?;
-        }
-        if let Some(company) = profile_text(p.company.as_deref()) {
-            writeln!(out, "company: {company}")?;
-        }
-        if let Some(role) = profile_text(p.role.as_deref()) {
-            writeln!(out, "role: {role}")?;
-        }
-        writeln!(out, "voiceprints:")?;
-        if view.voiceprints.is_empty() {
-            writeln!(out, "  none")?;
-        }
-        for v in &view.voiceprints {
-            let strength = match v.strength {
-                Strength::Confirmed => "confirmed",
-                Strength::Weak => "weak",
-            };
-            writeln!(out, "  {}: {} {} ({strength})", v.model, v.count, v.kind)?;
-        }
-        writeln!(out, "meetings:")?;
-        if view.meetings.is_empty() {
-            writeln!(out, "  none")?;
-        }
-        for m in &view.meetings {
-            let mut line = format!(
-                "  {}  {}  {}",
-                m.meeting_id,
-                m.title.as_deref().unwrap_or("(untitled)"),
-                format_hms(m.talk_s)
-            );
-            if m.lines > 0 {
-                line.push_str(&format!("  {} corrected line(s)", m.lines));
+    ctx.emit_try_lazy(
+        || to_value(&view),
+        |out| {
+            let p = &view.person;
+            let me = if p.is_self { " (me)" } else { "" };
+            writeln!(out, "{}  {}{me}", p.id, NameStyle::Plain.apply(&p.name))?;
+            if !p.aliases.is_empty() {
+                let aliases: Vec<String> = p
+                    .aliases
+                    .iter()
+                    .map(|a| NameStyle::Plain.apply(a))
+                    .collect();
+                writeln!(out, "aliases: {}", aliases.join(", "))?;
             }
-            if !m.live_review.is_empty() {
-                line.push_str(&format!(
-                    "  {} live decision(s) to review",
-                    m.live_review.len()
-                ));
+            if !p.emails.is_empty() {
+                writeln!(out, "e-mails: {}", p.emails.join(", "))?;
             }
-            writeln!(out, "{line}")?;
-        }
-        if !view.notes.trim().is_empty() {
-            writeln!(out, "\n{}", view.notes.trim_end())?;
-        }
-        Ok(())
-    })
+            if let Some(company) = profile_text(p.company.as_deref()) {
+                writeln!(out, "company: {company}")?;
+            }
+            if let Some(role) = profile_text(p.role.as_deref()) {
+                writeln!(out, "role: {role}")?;
+            }
+            writeln!(out, "voiceprints:")?;
+            if view.voiceprints.is_empty() {
+                writeln!(out, "  none")?;
+            }
+            for v in &view.voiceprints {
+                let strength = match v.strength {
+                    Strength::Confirmed => "confirmed",
+                    Strength::Weak => "weak",
+                };
+                writeln!(out, "  {}: {} {} ({strength})", v.model, v.count, v.kind)?;
+            }
+            writeln!(out, "meetings:")?;
+            if view.meetings.is_empty() {
+                writeln!(out, "  none")?;
+            }
+            for m in &view.meetings {
+                let mut line = format!(
+                    "  {}  {}  {}",
+                    m.meeting_id,
+                    m.title.as_deref().unwrap_or("(untitled)"),
+                    format_hms(m.talk_s)
+                );
+                if m.lines > 0 {
+                    line.push_str(&format!("  {} corrected line(s)", m.lines));
+                }
+                if !m.live_review.is_empty() {
+                    line.push_str(&format!(
+                        "  {} live decision(s) to review",
+                        m.live_review.len()
+                    ));
+                }
+                writeln!(out, "{line}")?;
+            }
+            if !view.notes.trim().is_empty() {
+                writeln!(out, "\n{}", view.notes.trim_end())?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The accounts a directory command uses: the named one (its errors are the
@@ -1357,7 +1430,7 @@ pub(super) fn lookup_people(
 ) -> Result<()> {
     let service = super::integrations::service(ctx)?;
     let lookup = directory_lookup(&service, query, integration, account)?;
-    ctx.emit(to_value(&lookup)?, |out| lookup.write_human(out))
+    ctx.emit_try_lazy(|| to_value(&lookup), |out| lookup.write_human(out))
 }
 
 /// A photo cached from `integration`'s directory.
@@ -1459,7 +1532,7 @@ pub(super) fn person_photo(
         Ok(None)
     })?;
     let photos = PersonPhotos::new(person.id, cached);
-    ctx.emit(to_value(&photos)?, |out| photos.write_human(out))
+    ctx.emit_try_lazy(|| to_value(&photos), |out| photos.write_human(out))
 }
 
 #[cfg(test)]

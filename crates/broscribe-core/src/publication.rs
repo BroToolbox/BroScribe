@@ -129,7 +129,14 @@ fn speaker_assignment_revision(meeting: &Meeting) -> Result<String> {
 
 /// All inputs that can affect the transcript text and labels in a prompt.
 /// Keep the fingerprint encoding compatible with already queued jobs.
+/// Refuses meetings loaded with stripped words/segments so callers can never
+/// compute a corrupted transcript revision.
 pub fn transcript_revision(meeting: &Meeting) -> Result<String> {
+    if meeting.words_stripped {
+        return Err(Error::Internal(
+            "cannot compute transcript revision from a meeting loaded without words".into(),
+        ));
+    }
     ProviderConsent::fingerprint(&(
         &meeting.segments,
         attribution_revision(meeting),

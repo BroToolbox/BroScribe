@@ -12,7 +12,7 @@ use crate::{Ctx, cli::FollowUpAction};
 
 pub(super) fn run(ctx: &mut Ctx<'_>, meeting: &str, action: FollowUpAction) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
-    let meeting = lib.load_meeting(&meeting_id(meeting)?)?;
+    let meeting = lib.load_meeting_without_words(&meeting_id(meeting)?)?;
     let draft = FollowUp::from_meeting(&meeting, &lib.people_lookup()?, ctx.deps.clock.now())?;
     let stale_warning = "Summary out of date. Generate it again to include the summary and tasks.";
     if action == FollowUpAction::Preview {

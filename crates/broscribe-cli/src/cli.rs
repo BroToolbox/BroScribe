@@ -336,7 +336,7 @@ pub(crate) enum Command {
         #[arg(long, requires = "yes")]
         expect_preview: Option<String>,
         /// Refuse unless the selected library matches this fingerprint.
-        #[arg(long, requires = "yes")]
+        #[arg(long)]
         expect_library: Option<String>,
     },
     /// Speaker identity tools.

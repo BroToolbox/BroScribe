@@ -5,14 +5,13 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
+pub use broscribe_capture::resample::{Resample16k, TARGET_RATE};
 use broscribe_core::{Error, Result};
+#[cfg(test)]
+use broscribe_platform::PcmSink;
 use broscribe_platform::ffmpeg_decoder::FfmpegDecoder;
-use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo, PcmSink};
+use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo};
 use sha2::{Digest, Sha256};
-use sherpa_onnx::LinearResampler;
-
-/// Rate every model runs at.
-pub const TARGET_RATE: u32 = 16_000;
 
 /// One analysis track's address in stored or externally referenced audio.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,10 +104,16 @@ pub fn playback_mix(
 ) -> Result<Vec<f32>> {
     let mut mix = Vec::new();
     for source in meeting_tracks(meeting) {
+        let offset = crate::multitrack::offset_frames(source.offset_s)?;
         let samples = decode_meeting_track(lib, decoders, meeting, &source)?;
-        let offset = (source.offset_s * f64::from(TARGET_RATE)).round() as i64;
         let skip = offset.saturating_neg().max(0) as usize;
         let start = offset.max(0) as usize;
+        if mix.is_empty() && skip == 0 && start == 0 {
+            // Avoid a second full-track allocation (~230 MiB/h) for the common
+            // track-0 / single-track zero-offset case.
+            mix = samples;
+            continue;
+        }
         let samples = &samples[skip.min(samples.len())..];
         mix.resize(mix.len().max(start + samples.len()), 0.0);
         for (out, input) in mix[start..].iter_mut().zip(samples) {
@@ -149,78 +154,6 @@ impl DecodedAudio {
     }
 }
 
-/// Streams decoded audio through a resampler (skipped at 16 kHz).
-struct Resample16k {
-    rate: Option<u32>,
-    resampler: Option<LinearResampler>,
-    /// Source-rate samples received.
-    received: u64,
-    out: Vec<f32>,
-}
-
-impl Resample16k {
-    fn new() -> Self {
-        Self {
-            rate: None,
-            resampler: None,
-            received: 0,
-            out: Vec::new(),
-        }
-    }
-
-    /// Flushes the resampler's tail; returns the 16 kHz samples.
-    fn finish(mut self) -> Vec<f32> {
-        if let Some(r) = self.resampler.take() {
-            let tail = r.resample(&[], true);
-            self.out.extend_from_slice(&tail);
-        }
-        self.out
-    }
-
-    fn emitted_s(&self) -> Option<f64> {
-        let rate = self.rate.filter(|r| *r > 0)?;
-        Some(self.received as f64 / f64::from(rate))
-    }
-}
-
-impl PcmSink for Resample16k {
-    fn format(&mut self, sample_rate: u32) -> Result<()> {
-        if sample_rate == 0 {
-            return Err(Error::Decode("decoder reported a sample rate of 0".into()));
-        }
-        self.rate = Some(sample_rate);
-        self.resampler = if sample_rate == TARGET_RATE {
-            None
-        } else {
-            let rate_in = i32::try_from(sample_rate)
-                .map_err(|_| Error::Decode(format!("sample rate {sample_rate} out of range")))?;
-            Some(
-                LinearResampler::create(rate_in, TARGET_RATE as i32).ok_or_else(|| {
-                    Error::Inference(format!(
-                        "could not create a {sample_rate} Hz → {TARGET_RATE} Hz resampler"
-                    ))
-                })?,
-            )
-        };
-        Ok(())
-    }
-
-    fn samples(&mut self, mono: &[f32]) -> Result<()> {
-        if self.rate.is_none() {
-            return Err(Error::Internal("samples before format".into()));
-        }
-        self.received += mono.len() as u64;
-        match &self.resampler {
-            Some(r) => {
-                let out = r.resample(mono, false);
-                self.out.extend_from_slice(&out);
-            }
-            None => self.out.extend_from_slice(mono),
-        }
-        Ok(())
-    }
-}
-
 /// Decodes `path` to 16 kHz mono f32.
 ///
 /// After decoding, the emitted duration (samples ÷ decoded rate) is compared
@@ -245,10 +178,14 @@ fn decode_checked(chain: &DecoderChain, path: &Path, index: Option<usize>) -> Re
         Some(i) => chain.decode_track(path, i, &mut sink)?,
     };
     if duration_mismatch(sink.emitted_s(), info.duration_s) {
-        match chain.0.iter().find(|d| d.name() == FfmpegDecoder::NAME) {
+        match chain
+            .0
+            .iter()
+            .find(|d| d.name() == FfmpegDecoder::NAME && d.is_available())
+        {
             Some(ffmpeg) => {
                 tracing::warn!(
-                    path = %path.display(),
+                    container = %info.container,
                     track = index,
                     emitted_s = sink.emitted_s(),
                     container_s = info.duration_s,
@@ -261,7 +198,7 @@ fn decode_checked(chain: &DecoderChain, path: &Path, index: Option<usize>) -> Re
                 });
             }
             None => tracing::warn!(
-                path = %path.display(),
+                container = %info.container,
                 track = index,
                 emitted_s = sink.emitted_s(),
                 container_s = info.duration_s,
@@ -489,5 +426,53 @@ mod tests {
         let s = vec![0.0; 16_000];
         assert_eq!(slice_s(&s, 0.5, 2.0).len(), 8_000);
         assert_eq!(slice_s(&s, 2.0, 3.0).len(), 0);
+    }
+
+    #[test]
+    fn playback_mix_rejects_unbounded_offsets_and_preserves_zero_offset_move_path() {
+        use broscribe_core::schema::{
+            Handling, Meeting, Recording, RecordingSource, RecordingState, Source, now,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(tmp.path()).unwrap();
+        let mut m = Meeting::new(
+            broscribe_core::MeetingId::parse("m-000001").unwrap(),
+            Source::Import,
+            now(),
+        );
+        let track_path = tmp.path().join("t0.wav");
+        write_wav(&track_path, 16_000, &[0.5, -0.5, 1.5, -1.5]);
+        let chain = DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]);
+
+        // Unbounded or non-finite offset must fail fast with invalid_input before decoding.
+        for bad_offset in [f64::NAN, f64::INFINITY, 1_000_000.0] {
+            m.recording = Some(Recording {
+                state: RecordingState::Available,
+                handling: Handling::Reference,
+                path: track_path.clone(),
+                original_path: None,
+                sha256: "0".repeat(64),
+                bytes: 0,
+                source_sha256: None,
+                sources: vec![RecordingSource {
+                    path: track_path.clone(),
+                    track_index: 0,
+                    offset_s: bad_offset,
+                    sha256: "0".repeat(64),
+                }],
+                retention_override: None,
+                delete_after: None,
+            });
+            let err = playback_mix(&lib, &chain, &m).unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "offset {bad_offset}");
+        }
+
+        // Valid zero-offset track moves directly into `mix` and still normalizes peak > 1.0.
+        m.recording.as_mut().unwrap().sources[0].offset_s = 0.0;
+        let mixed = playback_mix(&lib, &chain, &m).unwrap();
+        assert_eq!(mixed.len(), 4);
+        assert!((mixed[2] - 1.0).abs() < 1e-4, "{mixed:?}");
+        assert!((mixed[3] + 1.0).abs() < 1e-4, "{mixed:?}");
     }
 }

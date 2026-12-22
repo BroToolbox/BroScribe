@@ -585,10 +585,12 @@ pub fn canonical_temp_dir() -> Option<PathBuf> {
 
 /// Deterministic [`PlatformAboutReader`]: returns the facts it was given,
 /// or fails as if the executable could not be located.
+#[cfg(any(test, feature = "test-support"))]
 pub struct FakeAboutReader {
     result: std::result::Result<AboutFacts, String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FakeAboutReader {
     pub fn new(facts: AboutFacts) -> Self {
         Self { result: Ok(facts) }
@@ -601,6 +603,7 @@ impl FakeAboutReader {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PlatformAboutReader for FakeAboutReader {
     fn read(&self) -> Result<AboutFacts> {
         self.result.clone().map_err(|message| {

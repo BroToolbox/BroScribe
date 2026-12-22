@@ -248,7 +248,7 @@ pub(crate) fn template_result_view(
     meeting: &MeetingId,
     template_id: &str,
 ) -> Result<Value> {
-    let m = lib.load_meeting(meeting)?;
+    let m = lib.load_meeting_without_words(meeting)?;
     let r = m
         .template_results
         .iter()
@@ -310,7 +310,11 @@ pub(crate) fn export_doc_with_notes_options(
     include_saved_notes: bool,
     include_timed_notes: Option<bool>,
 ) -> Result<ExportDoc> {
-    let mut m = lib.load_meeting(meeting)?;
+    let mut m = if format == ExportFormat::Srt {
+        lib.load_meeting(meeting)?
+    } else {
+        lib.load_meeting_without_words(meeting)?
+    };
     if include.is_empty() || !include_saved_notes {
         m.notes_body = None;
     }

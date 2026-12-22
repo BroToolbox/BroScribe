@@ -99,17 +99,7 @@ impl Decision {
 }
 
 fn speech_time_in(locale: Locale, seconds: f64, spoken: bool) -> String {
-    let duration = if seconds > 0.0 && seconds < 1.0 {
-        if spoken {
-            i18n::t_in(locale, Key::ReviewSubsecond).to_owned()
-        } else {
-            format!("<{}", length_in(locale, 1.))
-        }
-    } else if spoken {
-        spoken_length_in(locale, seconds)
-    } else {
-        length_in(locale, seconds)
-    };
+    let duration = crate::ui::format::review_duration_in(locale, seconds, spoken);
     i18n::fmt_in(locale, Key::ReviewSpeech, &[("duration", &duration)])
 }
 

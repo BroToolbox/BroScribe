@@ -67,6 +67,7 @@ pub use identity_checks::{
     remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
 };
 
+pub(crate) use attribution::generated_is_stale_with;
 pub use attribution::{
     LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MIN_CLEAN_S, STALE_REVIEW,
     SegmentAttribution, SegmentFingerprint, attribution_revision, carry_line_labels,
@@ -109,24 +110,27 @@ pub use person_merge::{
     dismiss_person_duplicate, merge_people, pending_person_merge, person_duplicates,
     preview_person_merge, resolve_merged_person, resolve_merged_person_id,
 };
-pub(crate) use person_merge::{check_meeting_write, check_profile_write, merge_redirect_path};
+pub(crate) use person_merge::{
+    check_meeting_write, check_meeting_write_against, check_profile_write, merge_redirect_path,
+    pending_meeting_write_source,
+};
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
 pub use recording::{
     Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
-    RecordingKeepEdit, RecordingKeepOutcome, StopKeepingEffect, clip_of, clip_of_sample,
-    clip_of_sample_in_meeting, confirmations_hold_recording, enqueue_playback_cache,
-    is_readable_playback_cache_name, legacy_playback_cache_sha, listed_jobs, locate_clip,
-    open_ready_playback_cache, playback_cache_candidate, playback_cache_job_id, playback_cache_key,
-    playback_cache_path, ready_playback_cache, recording_available_for_keep, recording_in_use,
-    recording_job_in_use, recording_retention, reference_clip, sample_reads_meeting,
-    set_recording_keep, set_recording_keep_checked,
+    RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver, StopKeepingEffect, clip_of,
+    clip_of_sample, clip_of_sample_in_meeting, confirmations_hold_recording,
+    enqueue_playback_cache, is_readable_playback_cache_name, legacy_playback_cache_sha,
+    listed_jobs, locate_clip, open_ready_playback_cache, playback_cache_candidate,
+    playback_cache_job_id, playback_cache_key, playback_cache_path, ready_playback_cache,
+    recording_available_for_keep, recording_in_use, recording_job_in_use, recording_retention,
+    reference_clip, sample_reads_meeting, set_recording_keep, set_recording_keep_checked,
 };
 pub use review::{
-    DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, SampleClip, dismiss_review,
-    dismissed_speakers, dismissed_speakers_using, first_speaker_segment, restore_review,
-    restore_review_dismissals, review_dismissed, review_dismissed_at, review_dismissed_count,
-    sample_clips,
+    DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, MeetingSampleClips, SampleClip,
+    dismiss_review, dismissed_speakers, dismissed_speakers_count_using, dismissed_speakers_using,
+    first_speaker_segment, restore_review, restore_review_dismissals, review_dismissed,
+    review_dismissed_at, review_dismissed_count, sample_clips,
 };
 pub(crate) use review_history::ReviewCapture;
 pub use review_history::{ReviewEdit, record_review_edit};
@@ -712,9 +716,92 @@ impl PeopleSamples {
             .collect();
         std::borrow::Cow::Owned(out)
     }
+
+    /// Borrowed zero-clone sample pool excluding `meeting`'s own automatic weak
+    /// evidence and line confirmations, matching [`Self::for_meeting`].
+    pub(crate) fn for_meeting_entries<'a>(
+        &'a self,
+        meeting: &'a MeetingId,
+    ) -> impl Iterator<Item = FilteredPersonSamples<'a>> + Clone {
+        self.filtered_entries(SampleFilter::ForMeeting(meeting))
+    }
+
+    fn filtered_entries<'a>(
+        &'a self,
+        filter: SampleFilter<'a>,
+    ) -> impl Iterator<Item = FilteredPersonSamples<'a>> + Clone {
+        self.people
+            .iter()
+            .enumerate()
+            .map(move |(i, person)| FilteredPersonSamples {
+                person,
+                confirmed_origin: &self.confirmed_origin[i],
+                weak_meeting: &self.weak_meeting[i],
+                weak_auto_meeting: &self.weak_auto_meeting[i],
+                filter,
+            })
+    }
 }
 
-pub(crate) fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Result<()> {
+#[derive(Clone, Copy)]
+enum SampleFilter<'a> {
+    ForMeeting(&'a MeetingId),
+    ForBenchmark(&'a [MeetingId]),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FilteredPersonSamples<'a> {
+    person: &'a PersonSamples,
+    confirmed_origin: &'a [ConfirmedOrigin],
+    weak_meeting: &'a [Option<MeetingId>],
+    weak_auto_meeting: &'a [Option<MeetingId>],
+    filter: SampleFilter<'a>,
+}
+
+impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
+    fn person_id(&self) -> &PersonId {
+        &self.person.person_id
+    }
+
+    fn confirmed(&self) -> impl Iterator<Item = &[f32]> {
+        let filter = self.filter;
+        self.person
+            .confirmed
+            .iter()
+            .zip(self.confirmed_origin)
+            .filter(move |(_, source)| match filter {
+                SampleFilter::ForMeeting(meeting) => {
+                    !(source.from_line && source.meeting.as_ref() == Some(meeting))
+                }
+                SampleFilter::ForBenchmark(excluded) => source
+                    .meeting
+                    .as_ref()
+                    .is_none_or(|id| !excluded.contains(id)),
+            })
+            .map(|(vector, _)| vector.as_slice())
+    }
+
+    fn weak(&self) -> impl Iterator<Item = &[f32]> {
+        let filter = self.filter;
+        let origins = match filter {
+            SampleFilter::ForMeeting(_) => self.weak_auto_meeting,
+            SampleFilter::ForBenchmark(_) => self.weak_meeting,
+        };
+        self.person
+            .weak
+            .iter()
+            .zip(origins)
+            .filter(move |(_, source)| match filter {
+                SampleFilter::ForMeeting(meeting) => source.as_ref() != Some(meeting),
+                SampleFilter::ForBenchmark(excluded) => {
+                    source.as_ref().is_none_or(|id| !excluded.contains(id))
+                }
+            })
+            .map(|(vector, _)| vector.as_slice())
+    }
+}
+
+pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Result<()> {
     if prints.person_id != *person {
         return Err(Error::InvalidInput(format!(
             "Voice samples for {person} belong to a different profile ({}).",
@@ -732,10 +819,15 @@ pub(crate) fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints
 /// and skipped so one misplaced file cannot block identification for the rest
 /// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
-    let mut out = PeopleSamples::default();
-    let sources = std::cell::LazyCell::new(|| lib.meeting_lookup_tolerant());
+    struct LoadedProfile {
+        person_id: PersonId,
+        vps: Voiceprints,
+    }
+
+    let mut profiles: Vec<LoadedProfile> = Vec::new();
+    let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
     for person in lib.list_people()? {
-        let vps = lib.load_voiceprints(&person.id)?;
+        let mut vps = lib.load_voiceprints(&person.id)?;
         if vps.person_id != person.id {
             tracing::warn!(
                 person = %person.id,
@@ -744,33 +836,73 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
             );
             continue;
         }
+        vps.embeddings.retain(|vp| vp.model == model);
+        if vps.embeddings.is_empty() {
+            continue;
+        }
+        let profile_idx = profiles.len();
+        for (vp_idx, vp) in vps.embeddings.iter().enumerate() {
+            if matches!(
+                vp.source.kind,
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity
+            ) && let Some(id) = &vp.source.meeting_id
+            {
+                reader_checks
+                    .entry(id.clone())
+                    .or_default()
+                    .push((profile_idx, vp_idx));
+            }
+        }
+        profiles.push(LoadedProfile {
+            person_id: person.id,
+            vps,
+        });
+    }
+
+    // Validate reader-derived voiceprints grouped by source meeting so each
+    // referenced canonical meeting is parsed at most once (without words) and
+    // dropped immediately before loading the next meeting, keeping RAM bounded.
+    let mut allowed_reader: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    if !reader_checks.is_empty()
+        && let Ok(lookup) = lib.meeting_lookup_tolerant()
+    {
+        for (meeting_id, refs) in reader_checks {
+            let Ok(meeting) = lookup.load_without_words(&meeting_id) else {
+                continue;
+            };
+            let evidence = UserSpeakerEvidence::of(&meeting);
+            for (profile_idx, vp_idx) in refs {
+                let profile = &profiles[profile_idx];
+                let vp = &profile.vps.embeddings[vp_idx];
+                if evidence.allows_voiceprint(&meeting, vp, &profile.person_id) {
+                    allowed_reader.insert((profile_idx, vp_idx));
+                }
+            }
+        }
+    }
+
+    let mut out = PeopleSamples::default();
+    for (profile_idx, profile) in profiles.into_iter().enumerate() {
         let mut samples = PersonSamples {
-            person_id: person.id.clone(),
+            person_id: profile.person_id,
             confirmed: Vec::new(),
             weak: Vec::new(),
         };
         let mut auto_meeting = Vec::new();
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
-        for vp in vps.embeddings.iter().filter(|v| v.model == model) {
+        for (vp_idx, vp) in profile.vps.embeddings.iter().enumerate() {
             // A profile may have been unreadable when a split, merge or
             // replay moved the audio. Check its reader evidence against
             // the published meeting even when the automatic name is gone.
             if matches!(
                 vp.source.kind,
                 VoiceprintKind::Captions | VoiceprintKind::UiActivity
-            ) && let Some(id) = &vp.source.meeting_id
+            ) && vp.source.meeting_id.is_some()
+                && !allowed_reader.contains(&(profile_idx, vp_idx))
             {
-                let Some(meeting) = sources
-                    .as_ref()
-                    .ok()
-                    .and_then(|lookup| lookup.load(id).ok())
-                else {
-                    continue;
-                };
-                if !UserSpeakerEvidence::of(&meeting).allows_voiceprint(&meeting, vp, &person.id) {
-                    continue;
-                }
+                continue;
             }
             let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
                 continue;
@@ -981,7 +1113,46 @@ pub fn resolve_meeting(
     thresholds: Option<&Thresholds>,
     roster: Option<&BTreeSet<PersonId>>,
 ) -> Result<Vec<SpeakerChange>> {
-    let people = people.for_meeting(&meeting.id);
+    let meeting_id = meeting.id.clone();
+    resolve_meeting_with_filter(
+        meeting,
+        model,
+        people,
+        SampleFilter::ForMeeting(&meeting_id),
+        thresholds,
+        roster,
+    )
+}
+
+/// [`resolve_meeting`] excluding all samples (confirmed and weak) sourced from
+/// any meeting in `exclude_meetings`, without cloning the sample corpus.
+pub fn resolve_meeting_excluding(
+    meeting: &mut Meeting,
+    model: &str,
+    people: &PeopleSamples,
+    exclude_meetings: &[MeetingId],
+    thresholds: Option<&Thresholds>,
+    roster: Option<&BTreeSet<PersonId>>,
+) -> Result<Vec<SpeakerChange>> {
+    resolve_meeting_with_filter(
+        meeting,
+        model,
+        people,
+        SampleFilter::ForBenchmark(exclude_meetings),
+        thresholds,
+        roster,
+    )
+}
+
+fn resolve_meeting_with_filter(
+    meeting: &mut Meeting,
+    model: &str,
+    people: &PeopleSamples,
+    filter: SampleFilter<'_>,
+    thresholds: Option<&Thresholds>,
+    roster: Option<&BTreeSet<PersonId>>,
+) -> Result<Vec<SpeakerChange>> {
+    let pool = people.filtered_entries(filter);
     let frozen: BTreeSet<SpeakerId> = meeting
         .speaker_groups
         .iter()
@@ -1008,9 +1179,9 @@ pub fn resolve_meeting(
         let Some(centroid) = identity::usable_vector(&c.vector_b64, c.dim)? else {
             continue;
         };
-        let res = identity::resolve_voice(
+        let res = identity::resolve_voice_entries(
             &centroid,
-            &people,
+            pool.clone(),
             group_rejections
                 .get(&s.id)
                 .unwrap_or(&s.rejected_person_ids),
@@ -1046,7 +1217,8 @@ pub fn resolve_rejected_kept(
     thresholds: Option<&Thresholds>,
     roster: Option<&BTreeSet<PersonId>>,
 ) -> Result<Vec<SpeakerChange>> {
-    let people = people.for_meeting(&meeting.id);
+    let meeting_id = meeting.id.clone();
+    let pool = people.for_meeting_entries(&meeting_id);
     let kept: Vec<(SpeakerId, Vec<PersonId>)> = meeting
         .speaker_groups
         .iter()
@@ -1073,7 +1245,14 @@ pub fn resolve_rejected_kept(
         };
         let res = match centroid {
             // Its current person is rejected: any name it gets is new.
-            Some(c) => identity::resolve_voice(&c, &people, &rejected, thresholds, roster, None),
+            Some(c) => identity::resolve_voice_entries(
+                &c,
+                pool.clone(),
+                &rejected,
+                thresholds,
+                roster,
+                None,
+            ),
             None => Resolution {
                 assignment: Assignment::None,
                 person_id: None,
@@ -1156,18 +1335,18 @@ pub fn voice_matches(
         return Ok(Vec::new());
     };
     let confirmed = speaker.assignment == Assignment::Confirmed;
-    let benchmark;
-    let pool: std::borrow::Cow<'_, [PersonSamples]> = if confirmed {
-        benchmark = people.for_benchmark(&meeting.id);
-        std::borrow::Cow::Borrowed(benchmark.all())
-    } else {
-        people.for_meeting(&meeting.id)
-    };
     let rejected = effective_rejections(meeting, shown);
-    let ranked = identity::rank(&centroid, &pool, &rejected, roster, thresholds);
-    let likely = identity::resolve_voice(
+    let filter = if confirmed {
+        SampleFilter::ForBenchmark(std::slice::from_ref(&meeting.id))
+    } else {
+        SampleFilter::ForMeeting(&meeting.id)
+    };
+    let pool = people.filtered_entries(filter);
+    let ranked = identity::rank_entries(&centroid, pool.clone(), &rejected, roster, thresholds);
+    let likely = identity::resolve_voice_with_ranked(
         &centroid,
-        &pool,
+        &ranked,
+        pool,
         &rejected,
         thresholds,
         roster,
@@ -1942,8 +2121,7 @@ pub fn reject_suggestion(
         meeting.set_generated_stale();
     }
 
-    let people = load_person_samples(&lib, model)?;
-    let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
+    let mut changed = !separated.is_empty();
     let mut rejections = effective_rejections(&meeting, speaker_id);
     if !rejections.contains(&rejected) {
         rejections.push(rejected.clone());
@@ -1951,7 +2129,6 @@ pub fn reject_suggestion(
     let s = meeting
         .speaker_mut(speaker_id)
         .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
-    let mut changed = !separated.is_empty();
     if !s.rejected_person_ids.contains(&rejected) {
         s.rejected_person_ids.push(rejected.clone());
         changed = true;
@@ -1966,14 +2143,18 @@ pub fn reject_suggestion(
         };
         let res = match centroid {
             // It pointed at the rejected person: any name it gets is new.
-            Some(c) => identity::resolve_voice(
-                &c,
-                &people.for_meeting(meeting_id),
-                &rejections,
-                thresholds,
-                Some(&roster),
-                None,
-            ),
+            Some(c) => {
+                let people = load_person_samples(&lib, model)?;
+                let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
+                identity::resolve_voice_entries(
+                    &c,
+                    people.for_meeting_entries(meeting_id),
+                    &rejections,
+                    thresholds,
+                    Some(&roster),
+                    None,
+                )
+            }
             None => Resolution {
                 assignment: Assignment::None,
                 person_id: None,
@@ -3082,9 +3263,9 @@ fn unconfirm_speaker_inner(
         None => None,
     };
     let res = match centroid {
-        Some(c) => identity::resolve_voice(
+        Some(c) => identity::resolve_voice_entries(
             &c,
-            &people.for_meeting(meeting_id),
+            people.for_meeting_entries(meeting_id),
             &rejections,
             thresholds,
             Some(&roster),
@@ -3236,7 +3417,7 @@ impl<'a> ReviewFiles<'a> {
             .entry(id.clone())
             .or_insert_with(|| {
                 lookup
-                    .find(id)
+                    .find_without_words(id)
                     .map(|(dir, meeting)| (dir, Arc::new(meeting)))
             })
             .as_ref()
@@ -3270,7 +3451,7 @@ pub fn configured_review_queue(lib: &Library, config: &Config) -> Result<ReviewQ
     configured_review_queue_using(lib, config, &mut ReviewFiles::new(lib))
 }
 
-fn configured_review_queue_using(
+pub fn configured_review_queue_using(
     lib: &Library,
     config: &Config,
     files: &mut ReviewFiles<'_>,
@@ -3340,6 +3521,7 @@ fn read_review_entries(
     }
     let mut out = Vec::with_capacity(items.len());
     let mut people = None;
+    let mut evidence_by_meeting: HashMap<MeetingId, UserSpeakerEvidence> = HashMap::new();
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
         let placement = review_placement(
@@ -3374,10 +3556,13 @@ fn read_review_entries(
             item.suggested_name = None;
             item.suggested_score = speaker.suggestion.as_ref().map(|s| s.score);
             if too_short {
+                let evidence = evidence_by_meeting
+                    .entry(m.id.clone())
+                    .or_insert_with(|| UserSpeakerEvidence::of(m));
                 short_target = Some(ShortReviewTarget {
                     meeting_id: m.id.clone(),
                     speaker_id: speaker.id,
-                    revision: short_review::revision(m, speaker.id)?,
+                    revision: short_review::revision_with_evidence(m, speaker.id, evidence)?,
                 });
             }
         }
@@ -3466,6 +3651,10 @@ pub(crate) struct ReviewEvidence {
 impl ReviewEvidence {
     pub(crate) fn of(meeting: &Meeting, id: SpeakerId) -> Self {
         let has_segment = first_speaker_segment(meeting, id).is_some();
+        Self::of_with_segment(meeting, id, has_segment)
+    }
+
+    pub(crate) fn of_with_segment(meeting: &Meeting, id: SpeakerId, has_segment: bool) -> Self {
         Self {
             dismissed: is_grouped_member(meeting, id) || review_dismissed(meeting, id),
             has_segment,
@@ -3582,6 +3771,27 @@ fn indexed_review_queue(
     pending: &BTreeSet<MeetingId>,
     files: &mut ReviewFiles<'_>,
 ) -> Result<ReviewQueue> {
+    let mut used_disk_probe = false;
+    indexed_review_queue_tracked(
+        lib,
+        index,
+        config,
+        naming_only,
+        pending,
+        files,
+        &mut used_disk_probe,
+    )
+}
+
+fn indexed_review_queue_tracked(
+    lib: &Library,
+    index: &Index,
+    config: &Config,
+    naming_only: bool,
+    pending: &BTreeSet<MeetingId>,
+    files: &mut ReviewFiles<'_>,
+    used_disk_probe: &mut bool,
+) -> Result<ReviewQueue> {
     let min = config.review_min_speech_s();
     let mut entries = Vec::new();
     let mut grouping = Vec::new();
@@ -3589,6 +3799,7 @@ fn indexed_review_queue(
     for row in index.indexed_review_candidates()? {
         let item = row.item;
         let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) {
+            *used_disk_probe = true;
             // The repair journal identifies the few candidates whose file
             // can be newer than this snapshot.
             let current = files.find(&item.meeting_id).ok();
@@ -3612,6 +3823,7 @@ fn indexed_review_queue(
             (placement, evidence, talk_s)
         } else {
             let placement = row.evidence.placement(item.talk_s, min, || {
+                *used_disk_probe = true;
                 *audio_presence
                     .entry(item.meeting_id.clone())
                     .or_insert_with(|| {
@@ -3865,14 +4077,29 @@ pub(crate) fn indexed_meeting_naming_queue(
     config: &Config,
 ) -> Result<ReviewQueue> {
     let pending = Index::pending_review_meetings(lib.root())?;
-    indexed_review_queue(
+    Ok(indexed_meeting_naming_queue_tracked(lib, index, config, &pending)?.0)
+}
+
+/// Same as [`indexed_meeting_naming_queue`], also reporting whether any
+/// on-disk probe (pending meeting or audio-file presence check) ran so callers
+/// can safely cache index-pure snapshots by [`crate::index::IndexRevision`].
+pub(crate) fn indexed_meeting_naming_queue_tracked(
+    lib: &Library,
+    index: &Index,
+    config: &Config,
+    pending: &BTreeSet<MeetingId>,
+) -> Result<(ReviewQueue, bool)> {
+    let mut used_disk_probe = !pending.is_empty();
+    let queue = indexed_review_queue_tracked(
         lib,
         index,
         config,
         true,
-        &pending,
+        pending,
         &mut ReviewFiles::new(lib),
-    )
+        &mut used_disk_probe,
+    )?;
+    Ok((queue, used_disk_probe))
 }
 
 /// Placement of a meeting's unnamed voices in Review.
@@ -3923,7 +4150,7 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
         .collect();
     let mut raw: Vec<(ReviewItem, bool, bool, Option<GroupEvidence>)> = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let meeting = match lib.load_meeting_at(&dir) {
+        let meeting = match lib.load_meeting_without_words_at(&dir) {
             Ok(meeting) => meeting,
             Err(error) => {
                 tracing::warn!(
@@ -3933,6 +4160,7 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
                 continue;
             }
         };
+        let mut evidence: Option<UserSpeakerEvidence> = None;
         for speaker in effective_speakers(&meeting) {
             let person = speaker.person_id.as_ref().and_then(|id| people.get(id));
             let is_candidate =
@@ -3949,10 +4177,11 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
             }
             let without_transcript = placement == ReviewPlacement::WithoutTranscript;
             let too_short = placement == ReviewPlacement::TooShort;
-            let group_evidence = if !without_transcript
-                && !identity_review::settled_auto_name(lib, &meeting, speaker.id)
-            {
-                GroupEvidence::for_index(&meeting, speaker.id)?
+            let settled =
+                speaker.assignment == Assignment::Auto && person.is_some_and(|p| !p.needs_review);
+            let group_evidence = if !without_transcript && !settled {
+                let ev = evidence.get_or_insert_with(|| UserSpeakerEvidence::of(&meeting));
+                GroupEvidence::for_index_with_evidence(&meeting, speaker.id, ev)?
             } else {
                 None
             };
@@ -3980,7 +4209,7 @@ fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
     raw.sort_by(|a, b| {
         b.0.talk_s
             .total_cmp(&a.0.talk_s)
-            .then_with(|| b.0.started_at.timestamp().cmp(&a.0.started_at.timestamp()))
+            .then_with(|| b.0.started_at.cmp(&a.0.started_at))
             .then_with(|| a.0.meeting_id.cmp(&b.0.meeting_id))
             .then_with(|| a.0.speaker_id.cmp(&b.0.speaker_id))
     });
@@ -4374,7 +4603,7 @@ pub fn preview_forget(
     photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
 ) -> Result<ForgetPreview> {
     let (id, person) = forget_subject(lib, reference, anonymise)?;
-    let plan = plan_forget(lib, &id, person.as_ref(), anonymise, photos)?;
+    let plan = plan_forget(lib, &id, person.as_ref(), anonymise, false, photos)?;
     if let Some(entry) = plan.removal.pending() {
         return Err(entry.error());
     }
@@ -4419,6 +4648,7 @@ fn plan_forget(
     id: &PersonId,
     person: Option<&Person>,
     anonymise: bool,
+    load_full: bool,
     photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
 ) -> Result<ForgetPlan> {
     use crate::cleanup::{Doubt, Removal, Target};
@@ -4455,19 +4685,81 @@ fn plan_forget(
     {
         removal.doubt(&profile, Doubt::RestoreProfile);
     }
-    let mut meetings = Vec::new();
-    for meeting_dir in lib.list_meeting_dirs()? {
-        match lib.load_meeting_at(&meeting_dir) {
-            Ok(m) => {
-                let has_legacy_identity_note = anonymise
-                    && m.review_notes
-                        .iter()
-                        .any(|note| note.source == schema::ReviewSource::SpeakerIdentity);
-                if meeting_references_person(&m, id) || has_legacy_identity_note {
-                    lib.preflight_meeting_record_update(&meeting_dir, &m, &mut removal);
-                }
-                meetings.push(m);
+    let meeting_dirs = lib.list_meeting_dirs()?;
+    let scan_one = |meeting_dir: &Path| -> std::result::Result<Option<Meeting>, Error> {
+        // Validate every segment and word in full while discarding segment heap
+        // allocations on the initial reference scan; matching meetings reload
+        // in full when `load_full` is true.
+        let m = lib.load_meeting_without_segments_at(meeting_dir)?;
+        let has_anonymise_reference = anonymise
+            && (m
+                .live_attributions
+                .iter()
+                .any(|a| a.person_id.as_ref() == Some(id))
+                || m.review_notes
+                    .iter()
+                    .any(|note| note.source == schema::ReviewSource::SpeakerIdentity)
+                || m.speakers.iter().any(|s| {
+                    s.identity_conflict
+                        .as_ref()
+                        .is_some_and(|c| c.unlinked_caption.is_some())
+                }));
+        if meeting_references_person(&m, id) || has_anonymise_reference {
+            if load_full {
+                Ok(Some(lib.load_meeting_at(meeting_dir)?))
+            } else {
+                Ok(Some(m))
             }
+        } else {
+            Ok(None)
+        }
+    };
+    let workers = if meeting_dirs.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    type ScanOutcome = std::result::Result<Option<Meeting>, Error>;
+    let scanned: Vec<ScanOutcome> = if workers <= 1 {
+        meeting_dirs.iter().map(|d| scan_one(d)).collect()
+    } else {
+        let chunk_size = meeting_dirs.len().div_ceil(workers);
+        let chunks: Vec<&[PathBuf]> = meeting_dirs.chunks(chunk_size).collect();
+        let mut results: Vec<(Vec<ScanOutcome>, usize)> =
+            (0..chunks.len()).map(|_| (Vec::new(), 0)).collect();
+        std::thread::scope(|s| {
+            for (chunk, slot) in chunks.into_iter().zip(&mut results) {
+                s.spawn(move || {
+                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                    let reads_before = crate::library::meeting_reads();
+                    slot.0 = chunk.iter().map(|d| scan_one(d)).collect();
+                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                    {
+                        slot.1 = crate::library::meeting_reads() - reads_before;
+                    }
+                });
+            }
+        });
+        let mut flat = Vec::with_capacity(meeting_dirs.len());
+        for (chunk_res, _reads) in results {
+            #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+            crate::library::add_meeting_reads(_reads);
+            flat.extend(chunk_res);
+        }
+        flat
+    };
+    let mut preflight: Option<crate::library::MeetingUpdatePreflight> = None;
+    let mut meetings = Vec::new();
+    for (meeting_dir, outcome) in meeting_dirs.iter().zip(scanned) {
+        match outcome {
+            Ok(Some(full)) => {
+                let pf = preflight.get_or_insert_with(|| lib.prepare_meeting_update_preflight());
+                lib.preflight_meeting_record_update_with(meeting_dir, &full, &mut removal, pf);
+                meetings.push(full);
+            }
+            Ok(None) => {}
             Err(e) => removal.failed(&e, &meeting_dir.join(paths::MEETING_JSON)),
         }
     }
@@ -4533,7 +4825,8 @@ fn forget(
     let lib = tx.library().clone();
     let root = tx.root().to_owned();
     crate::cleanup::fenced(&root, || {
-        let planned = crate::cleanup::decide(|| plan_forget(&lib, id, person, anonymise, photos))?;
+        let planned =
+            crate::cleanup::decide(|| plan_forget(&lib, id, person, anonymise, true, photos))?;
         let (removal, rest) = planned.unzip(|plan| {
             let ForgetPlan {
                 removal,
@@ -4698,6 +4991,7 @@ fn forget_records(
                 s.rejected_person_ids.retain(|r| r != id);
                 if s.identity_conflict.as_ref().is_some_and(|conflict| {
                     conflict.candidate.as_ref() == Some(id)
+                        || conflict.lines.iter().any(|line| line.person_id == *id)
                         || conflict
                             .unlinked_caption
                             .as_deref()
@@ -5297,9 +5591,7 @@ pub fn mark_recording_missing(lib: &Library, id: &MeetingId) -> Result<Option<Me
 
 // ---- internals ----
 
-fn fold(s: &str) -> String {
-    s.trim().to_lowercase()
-}
+use crate::fold;
 
 fn speaker_not_found(meeting: &MeetingId, speaker: SpeakerId) -> Error {
     Error::NotFound(format!("speaker {speaker} in meeting {meeting}"))

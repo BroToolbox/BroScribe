@@ -257,24 +257,9 @@ struct GoogleSyncCache {
 }
 
 /// Validates a cached or received HTTP entity-tag before sending it in `If-None-Match`.
-/// Requires RFC 9110 §8.8.3 entity-tag syntax (`"..."` or `W/"..."`, ASCII `etagc` bytes
-/// `0x21` / `0x23..=0x7e`, allowing empty `""` / `W/""`), `<= 512` bytes, never `*`, and a
-/// valid `HeaderValue`.
+/// Delegates syntax checks to [`broscribe_core::is_valid_http_etag`] and verifies `HeaderValue`.
 pub(crate) fn is_valid_http_etag(etag: &str) -> bool {
-    if etag.is_empty() || etag.len() > 512 || etag == "*" {
-        return false;
-    }
-    let quoted = etag.strip_prefix("W/").unwrap_or(etag);
-    let Some(inner) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return false;
-    };
-    if !inner
-        .bytes()
-        .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
-    {
-        return false;
-    }
-    ureq::http::HeaderValue::from_str(etag).is_ok()
+    broscribe_core::is_valid_http_etag(etag) && ureq::http::HeaderValue::from_str(etag).is_ok()
 }
 
 fn floor_utc_hour(t: DateTime<Utc>) -> DateTime<Utc> {
@@ -497,6 +482,14 @@ impl Integrations {
     /// synchronous OS retrieval, and fails without a weaker fallback.
     pub fn with_trust_store(mut self, store: &dyn TrustStore) -> Self {
         self.http = Http::from_trust_store(store);
+        self
+    }
+
+    /// Like [`Self::with_trust_store`], but defers the initial trust-store probe
+    /// until the first remote HTTP request so daemon startup, status reads, and
+    /// native-only calendar work do not load OS root certificates eagerly.
+    pub fn with_shared_trust_store(mut self, store: Arc<dyn TrustStore>) -> Self {
+        self.http = Http::from_shared_trust_store(store);
         self
     }
 
@@ -2144,12 +2137,13 @@ impl Integrations {
             }
         };
         let mut cache = CalendarCache { events };
-        cache.prune(Utc::now());
+        let now = Utc::now();
+        cache.prune(now);
         self.state(id, |dir, s| {
             Self::fence(id, generation, s)?;
-            write_json_private_if_changed(&dir.join(CALENDAR_FILE), &cache)?;
+            let _ = crate::store::write_json_private_changed(&dir.join(CALENDAR_FILE), &cache)?;
             s.capabilities.calendar = Capability::Available;
-            s.last_sync = Some(Utc::now());
+            s.last_sync = Some(now);
             Ok(())
         })?;
         Ok(cache)

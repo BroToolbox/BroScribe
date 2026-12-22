@@ -1496,6 +1496,44 @@ fn forget_person_anonymises() {
     assert!(idx.search_meetings(&by_person).unwrap().is_empty());
 }
 
+#[test]
+fn forget_person_clears_identity_conflict_lines_on_confirmed_speaker() {
+    let mut rng = Rng::new(71);
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let bia = Person::new(pid(BIA), "Bia Example");
+    let mut s1 = spk(1, Some(rng.voice(0, 0.03)));
+    s1.assignment = Assignment::Confirmed;
+    s1.person_id = Some(pid(BIA));
+    // Speaker is confirmed as Bia, so guard_automatic_names does not touch it,
+    // yet its identity_conflict.lines still names Ana.
+    s1.identity_conflict = Some(IdentityConflict {
+        candidate: Some(pid(BIA)),
+        lines: vec![identity_conflict::NamedLine {
+            segment_id: 1,
+            person_id: pid(ANA),
+            start: 0.0,
+            end: 5.0,
+            live_decision: None,
+        }],
+        rejected: false,
+        unlinked_caption: None,
+    });
+    let m = meeting(MA, 10, vec![s1]);
+    let (_tmp, lib) = setup(
+        vec![(ana, rng.voices(0, 2, 0.03)), (bia, rng.voices(1, 2, 0.03))],
+        vec![m],
+    );
+    let out = with_index(&lib, |tx, idx| forget_person(tx, idx, "ana example")).unwrap();
+    assert!(out.person_deleted);
+    let loaded = lib.load_meeting(&mid(MA)).unwrap();
+    let s1 = loaded.speaker(sid(1)).unwrap();
+    assert_eq!(s1.person_id, Some(pid(BIA)));
+    assert!(
+        s1.identity_conflict.is_none(),
+        "forgotten person ID must not survive in identity_conflict.lines"
+    );
+}
+
 /// Cleanup class (forget): a hint file that cannot be read or is damaged
 /// keeps the forget pending. Tombstones fence its hints while each
 /// inaccessible job is reported and waits for retry.

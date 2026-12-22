@@ -288,11 +288,32 @@ pub(crate) fn caption_view(meeting: &Meeting, groups: &[SpeakerGroup]) -> Result
 /// `provisional` groups): a snapshot of the speakers and transcript about
 /// to be published (the folder's saved captions and the recording's tracks
 /// are read). Empty without saved captions.
+#[cfg(test)]
 pub(crate) fn embed_saved_captions(
     env: &Env<'_>,
     meeting: &Meeting,
     provisional: &[SpeakerGroup],
     embedder: &dyn SpeakerEmbedder,
+) -> Result<RangeEmbeddings> {
+    embed_saved_captions_with_staged(env, meeting, provisional, embedder, None)
+}
+
+/// Whether `meeting_id`'s folder has a `captions.jsonl` sidecar (present or
+/// unreadable) that might need audio during replay.
+pub(crate) fn has_saved_captions(lib: &Library, meeting_id: &MeetingId) -> Result<bool> {
+    let dir = lib.meeting_dir(meeting_id)?;
+    Ok(cleanup::present_or_unknown(&dir.join("captions.jsonl")))
+}
+
+/// Same as [`embed_saved_captions`], reading only the wanted clean ranges from
+/// pre-staged [`crate::multitrack::StagedTrackPcm`] files when provided instead
+/// of holding full tracks in RAM or decoding every track from disk a second time.
+pub(crate) fn embed_saved_captions_with_staged(
+    env: &Env<'_>,
+    meeting: &Meeting,
+    provisional: &[SpeakerGroup],
+    embedder: &dyn SpeakerEmbedder,
+    mut staged: Option<&mut [(&str, Option<crate::multitrack::StagedTrackPcm>, f64)]>,
 ) -> Result<RangeEmbeddings> {
     let dir = env.lib.meeting_dir(&meeting.id)?;
     let Some(saved) = saved_namings(env.lib, &dir, meeting, provisional, &mut None)? else {
@@ -321,33 +342,17 @@ pub(crate) fn embed_saved_captions(
         let setup = meeting_setup(meeting);
         let people = env.lib.list_people()?;
         let self_names = crate::record::self_names_for(&people, &saved.roster);
-        for n in crate::record::reader_activity_evidence_bytes(
-            Some(&saved.captions_bytes),
-            meeting,
-            setup,
-            &self_names,
-        )? {
-            if n.source == broscribe_readers::ActivitySource::SoleVisiblePresence {
-                continue;
-            }
-            if let Some(s) = meeting.speaker(n.speaker_id) {
-                wanted_ranges
-                    .entry(s.track.clone())
-                    .or_default()
-                    .extend(activity::agreed_clean_ranges(s, &n));
-            }
-        }
-        if let Some(view) = saved.view.as_ref() {
+        for target in std::iter::once(meeting).chain(saved.view.as_ref()) {
             for n in crate::record::reader_activity_evidence_bytes(
                 Some(&saved.captions_bytes),
-                view,
+                target,
                 setup,
                 &self_names,
             )? {
                 if n.source == broscribe_readers::ActivitySource::SoleVisiblePresence {
                     continue;
                 }
-                if let Some(s) = view.speaker(n.speaker_id) {
+                if let Some(s) = target.speaker(n.speaker_id) {
                     wanted_ranges
                         .entry(s.track.clone())
                         .or_default()
@@ -357,18 +362,72 @@ pub(crate) fn embed_saved_captions(
         }
     }
     let sources = crate::audio::meeting_tracks(meeting);
-    embed_wanted_ranges(wanted_ranges, embedder, |track| {
+    let mut out = RangeEmbeddings::new(embedder.model_id());
+    for (track, mut ranges) in wanted_ranges {
+        ranges.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        ranges.dedup();
+        if let Some(staged_list) = staged.as_deref_mut() {
+            let idx = staged_list
+                .iter()
+                .position(|(id, pcm, _)| *id == track && pcm.is_some())
+                .or_else(|| (staged_list.len() == 1 && staged_list[0].1.is_some()).then_some(0));
+            if let Some(idx) = idx {
+                let (_, pcm, offset) = &mut staged_list[idx];
+                let pcm = pcm.as_mut().expect("checked is_some");
+                let offset = *offset;
+                embed_track_ranges(&mut out, &track, ranges, embedder, |range| {
+                    let start_s = f64::from(range[0]) - offset;
+                    let end_s = f64::from(range[1]) - offset;
+                    pcm.read_range(start_s, end_s).map(std::borrow::Cow::Owned)
+                })?;
+                continue;
+            }
+        }
         // As re-embedding: a single source stands for any track label.
         let source = sources
             .iter()
             .find(|s| s.track == track)
             .or_else(|| (sources.len() == 1).then(|| &sources[0]));
         let Some(source) = source else {
-            return Ok(None);
+            continue;
         };
         let samples = crate::audio::decode_meeting_track(env.lib, env.decoders, meeting, source)?;
-        Ok(Some((Cow::Owned(samples), source.offset_s)))
-    })
+        let rate = f64::from(crate::audio::TARGET_RATE);
+        let duration = samples.len() as f64 / rate;
+        let offset = source.offset_s;
+        embed_track_ranges(&mut out, &track, ranges, embedder, |range| {
+            let a = (f64::from(range[0]) - offset).max(0.0).min(duration);
+            let b = (f64::from(range[1]) - offset).max(a).min(duration);
+            let first = ((a * rate) as usize).min(samples.len());
+            let last = ((b * rate) as usize).min(samples.len());
+            Ok(std::borrow::Cow::Borrowed(&samples[first..last]))
+        })?;
+    }
+    Ok(out)
+}
+
+fn embed_track_ranges<'a>(
+    out: &mut RangeEmbeddings,
+    track: &str,
+    ranges: Vec<[f32; 2]>,
+    embedder: &dyn SpeakerEmbedder,
+    mut read_clip: impl FnMut([f32; 2]) -> Result<std::borrow::Cow<'a, [f32]>>,
+) -> Result<()> {
+    for range in ranges {
+        let clip = read_clip(range)?;
+        if clip.is_empty() {
+            continue;
+        }
+        let embedded = crate::analyze::embed_clip_parts(&clip, embedder)?;
+        let vectors: Vec<&[f32]> = embedded
+            .iter()
+            .map(|(_, vector)| vector.as_slice())
+            .collect();
+        if let Some(vector) = broscribe_core::identity::mean_normalized(&vectors) {
+            out.insert(track, range, vector);
+        }
+    }
+    Ok(())
 }
 
 /// Embeds each of the [`alignment::agreed_clean_ranges`] of the speakers
@@ -481,35 +540,37 @@ pub(crate) fn speaker_changes(
         .collect()
 }
 
-/// The namings of `names` whose identity was not forgotten since `meeting`
-/// started; recording and replay both filter through it. A naming is dropped
-/// when the caption participant an earlier pass linked lost its person, or a
-/// forget tombstone matches the linked person (ID, names, e-mails) or,
-/// without a link, the caption name (normalised as caption matching does),
-/// the roster's e-mail for it or the person it matches. `people` is the
-/// library's people.
-pub(crate) fn drop_forgotten(
+/// Shared forget-tombstone filter for caption and UI-activity namings.
+#[allow(clippy::too_many_arguments)]
+fn drop_forgotten_with<'a, T: Clone>(
     lib: &Library,
-    people: &[Person],
+    people: &'a [Person],
     meeting: &Meeting,
     roster: &[RosterMember],
-    names: &[CaptionNaming],
-) -> Result<Vec<CaptionNaming>> {
+    names: &[T],
+    warn_missing_person: bool,
+    participant_of: impl for<'m> Fn(&'m Meeting, &T) -> Option<&'m broscribe_core::schema::Participant>,
+    name_of: impl Fn(&T) -> &str,
+    is_self: impl Fn(&T) -> bool,
+    match_person: impl Fn(&T, &'a [Person], &[RosterMember], &Meeting) -> Option<&'a Person>,
+) -> Result<Vec<T>> {
     let mut kept = Vec::with_capacity(names.len());
     'naming: for naming in names {
         let mut keys: Vec<&str> = Vec::new();
         let mut name_keys: Vec<&str> = Vec::new();
-        let person = match crate::record::caption_participant(meeting, naming) {
+        let person = match participant_of(meeting, naming) {
             Some(participant) => match &participant.person_id {
                 Some(id) => match people.iter().find(|p| p.id == *id) {
                     Some(p) => Some(p),
                     None => {
-                        tracing::warn!(
-                            meeting = %meeting.id,
-                            person = %id,
-                            "caption participant links a person missing from the library; \
-                             skipping its caption naming"
-                        );
+                        if warn_missing_person {
+                            tracing::warn!(
+                                meeting = %meeting.id,
+                                person = %id,
+                                "caption participant links a person missing from the library; \
+                                 skipping its caption naming"
+                            );
+                        }
                         continue;
                     }
                 },
@@ -517,16 +578,17 @@ pub(crate) fn drop_forgotten(
                 None => continue,
             },
             None => {
-                let name = folded_name(&naming.name);
-                name_keys.push(&naming.name);
-                keys.extend(naming.is_self.then_some("self"));
+                let raw_name = name_of(naming);
+                let name = folded_name(raw_name);
+                name_keys.push(raw_name);
+                keys.extend(is_self(naming).then_some("self"));
                 keys.extend(
                     roster
                         .iter()
                         .filter(|r| folded_name(&r.name) == name)
                         .filter_map(|r| r.email.as_deref()),
                 );
-                alignment::match_person(naming, people, roster)
+                match_person(naming, people, roster, meeting)
             }
         };
         if let Some(p) = person {
@@ -554,6 +616,34 @@ pub(crate) fn drop_forgotten(
     Ok(kept)
 }
 
+/// The namings of `names` whose identity was not forgotten since `meeting`
+/// started; recording and replay both filter through it. A naming is dropped
+/// when the caption participant an earlier pass linked lost its person, or a
+/// forget tombstone matches the linked person (ID, names, e-mails) or,
+/// without a link, the caption name (normalised as caption matching does),
+/// the roster's e-mail for it or the person it matches. `people` is the
+/// library's people.
+pub(crate) fn drop_forgotten(
+    lib: &Library,
+    people: &[Person],
+    meeting: &Meeting,
+    roster: &[RosterMember],
+    names: &[CaptionNaming],
+) -> Result<Vec<CaptionNaming>> {
+    drop_forgotten_with(
+        lib,
+        people,
+        meeting,
+        roster,
+        names,
+        true,
+        crate::record::caption_participant,
+        |n| &n.name,
+        |n| n.is_self,
+        |n, people, roster, _| alignment::match_person(n, people, roster),
+    )
+}
+
 /// Drops UI-activity namings whose identity was forgotten since `meeting`
 /// started, matching [`drop_forgotten`].
 pub(crate) fn drop_forgotten_activity(
@@ -563,58 +653,20 @@ pub(crate) fn drop_forgotten_activity(
     roster: &[RosterMember],
     names: &[ActivityNaming],
 ) -> Result<Vec<ActivityNaming>> {
-    let mut kept = Vec::with_capacity(names.len());
-    'naming: for naming in names {
-        let mut keys: Vec<&str> = Vec::new();
-        let mut name_keys: Vec<&str> = Vec::new();
-        let person = match crate::record::activity_participant(meeting, naming) {
-            Some(participant) => match &participant.person_id {
-                Some(id) => match people.iter().find(|p| p.id == *id) {
-                    Some(p) => Some(p),
-                    None => continue,
-                },
-                None => continue,
-            },
-            None => {
-                let name = folded_name(&naming.name);
-                name_keys.push(&naming.name);
-                keys.extend(
-                    roster
-                        .iter()
-                        .filter(|r| folded_name(&r.name) == name)
-                        .filter_map(|r| r.email.as_deref()),
-                );
-                activity::match_person_deterministic(
-                    &naming.name,
-                    people,
-                    roster,
-                    &meeting.participants,
-                )
-            }
-        };
-        if let Some(p) = person {
-            keys.push(p.id.as_str());
-            keys.extend(p.emails.iter().map(String::as_str));
-            name_keys.extend(
-                std::iter::once(&p.name)
-                    .chain(&p.aliases)
-                    .map(String::as_str),
-            );
-        }
-        let forgotten = |at: Option<_>| at.is_some_and(|at| at >= meeting.started_at);
-        for key in keys {
-            if forgotten(ops::forgotten_since(lib, key)?) {
-                continue 'naming;
-            }
-        }
-        for name in name_keys {
-            if forgotten(ops::name_forgotten_since(lib, name)?) {
-                continue 'naming;
-            }
-        }
-        kept.push(naming.clone());
-    }
-    Ok(kept)
+    drop_forgotten_with(
+        lib,
+        people,
+        meeting,
+        roster,
+        names,
+        false,
+        crate::record::activity_participant,
+        |n| &n.name,
+        |_| false,
+        |n, people, roster, meeting| {
+            activity::match_person_deterministic(&n.name, people, roster, &meeting.participants)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2261,5 +2313,86 @@ mod bounded_caption_tests {
                 && p.person_id.is_none()
                 && p.evidence.iter().any(|e| e == "ui_activity")
         }));
+    }
+
+    #[test]
+    fn staged_and_direct_caption_embedding_receive_bit_exact_slices() {
+        use std::sync::Mutex;
+
+        struct RecordingEmbedder(Mutex<Vec<Vec<f32>>>);
+        impl SpeakerEmbedder for RecordingEmbedder {
+            fn model_id(&self) -> &str {
+                "recording"
+            }
+            fn dim(&self) -> usize {
+                4
+            }
+            fn embed(&self, samples: &[f32]) -> Result<Option<Vec<f32>>> {
+                self.0.lock().unwrap().push(samples.to_vec());
+                Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rate = f64::from(crate::audio::TARGET_RATE);
+        let duration = 32_000_f64 / rate;
+        // Include lengths whose `(n as f64 / 16000.0) * 16000.0` truncates below `n`
+        // (e.g. 29 and 16_002) plus positive and negative offsets.
+        let samples: Vec<f32> = (0..32_000).map(|i| (i as f32) * 1e-5).collect();
+        let mut staged =
+            crate::multitrack::StagedTrackPcm::write(dir.path(), 0.0, &samples).unwrap();
+        let ranges = vec![
+            [0.0_f32, (29.0 / rate) as f32],
+            [0.0_f32, (16_002.0 / rate) as f32],
+            [0.5_f32, (0.5 + 16_002.0 / rate) as f32],
+        ];
+        for offset in [-0.25_f64, 0.0, 0.375] {
+            let direct_rec = RecordingEmbedder(Mutex::new(Vec::new()));
+            let mut direct_out = super::RangeEmbeddings::new(direct_rec.model_id());
+            super::embed_track_ranges(
+                &mut direct_out,
+                "system",
+                ranges.clone(),
+                &direct_rec,
+                |range| {
+                    let a = (f64::from(range[0]) - offset).max(0.0).min(duration);
+                    let b = (f64::from(range[1]) - offset).max(a).min(duration);
+                    let first = ((a * rate) as usize).min(samples.len());
+                    let last = ((b * rate) as usize).min(samples.len());
+                    Ok(std::borrow::Cow::Borrowed(&samples[first..last]))
+                },
+            )
+            .unwrap();
+
+            let staged_rec = RecordingEmbedder(Mutex::new(Vec::new()));
+            let mut staged_out = super::RangeEmbeddings::new(staged_rec.model_id());
+            super::embed_track_ranges(
+                &mut staged_out,
+                "system",
+                ranges.clone(),
+                &staged_rec,
+                |range| {
+                    let start_s = f64::from(range[0]) - offset;
+                    let end_s = f64::from(range[1]) - offset;
+                    staged
+                        .read_range(start_s, end_s)
+                        .map(std::borrow::Cow::Owned)
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                *direct_rec.0.lock().unwrap(),
+                *staged_rec.0.lock().unwrap(),
+                "staged vs direct slices diverged at offset={offset}"
+            );
+            for range in &ranges {
+                assert_eq!(
+                    direct_out.get("system", *range),
+                    staged_out.get("system", *range),
+                    "staged vs direct RangeEmbeddings diverged at offset={offset}, range={range:?}"
+                );
+            }
+        }
     }
 }

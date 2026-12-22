@@ -32,6 +32,9 @@ pub struct WhisperAsr {
     state: Mutex<WhisperState>,
     /// The tokenized hotword prompt; empty for none.
     prompt: Vec<WhisperTokenId>,
+    /// Last hotwords slice passed to [`Asr::set_hotwords`], to skip redundant
+    /// retokenization when callers pass the same list repeatedly.
+    last_hotwords: Vec<String>,
     threads: i32,
     beam_size: i32,
 }
@@ -51,6 +54,7 @@ impl WhisperAsr {
             ctx,
             state: Mutex::new(state),
             prompt: Vec::new(),
+            last_hotwords: Vec::new(),
             threads: threads.max(1),
             beam_size: beam_size.max(1),
         })
@@ -144,6 +148,9 @@ impl Asr for WhisperAsr {
     }
 
     fn set_hotwords(&mut self, terms: &[String]) -> Result<()> {
+        if terms == self.last_hotwords.as_slice() {
+            return Ok(());
+        }
         let limit = self.prompt_limit();
         let prompt = fit_prompt(terms, limit, |text| self.count_tokens(text))?;
         self.prompt = if prompt.is_empty() {
@@ -159,6 +166,8 @@ impl Asr for WhisperAsr {
                 self.prompt.len()
             )));
         }
+        self.last_hotwords.clear();
+        self.last_hotwords.extend_from_slice(terms);
         Ok(())
     }
 }
@@ -217,24 +226,54 @@ pub(crate) fn fit_prompt(
     max_tokens: usize,
     mut count: impl FnMut(&str) -> Result<usize>,
 ) -> Result<String> {
-    let mut prompt = String::new();
-    let mut taken: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut clean: Vec<&str> = Vec::with_capacity(terms.len());
     for term in terms {
         let term = term.trim();
         if term.is_empty() || term.contains('\0') {
             continue;
         }
-        let key = term.to_lowercase();
-        if taken.contains(&key) {
-            continue;
+        if seen.insert(term.to_lowercase()) {
+            clean.push(term);
         }
+    }
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    // Binary search for the longest contiguous prefix that fits `max_tokens`
+    // in O(log N) tokenizer calls instead of O(N), then scan remaining shorter
+    // candidates until the token ceiling is reached.
+    let mut lo = 0usize;
+    let mut hi = clean.len();
+    let mut best_tokens = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let tokens = count(&clean[..mid].join(PROMPT_SEPARATOR))?;
+        if tokens <= max_tokens {
+            lo = mid;
+            best_tokens = tokens;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut prompt = clean[..lo].join(PROMPT_SEPARATOR);
+    if lo >= clean.len() || best_tokens >= max_tokens {
+        return Ok(prompt);
+    }
+    // `clean[lo]` itself did not fit right after `clean[..lo]`; try later,
+    // potentially shorter terms in order while headroom remains.
+    for &term in &clean[lo + 1..] {
         let len = prompt.len();
         if !prompt.is_empty() {
             prompt.push_str(PROMPT_SEPARATOR);
         }
         prompt.push_str(term);
-        if count(&prompt)? <= max_tokens {
-            taken.push(key);
+        let tokens = count(&prompt)?;
+        if tokens <= max_tokens {
+            best_tokens = tokens;
+            if best_tokens >= max_tokens {
+                break;
+            }
         } else {
             prompt.truncate(len);
         }

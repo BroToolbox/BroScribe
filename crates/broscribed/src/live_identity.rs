@@ -45,7 +45,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use broscribe_capture::anchors::{journal_point, placements};
 use broscribe_capture::journal::{self, Track as CaptureTrack};
+#[cfg(test)]
 use broscribe_core::config::Config;
+use broscribe_core::config::ConfigCache;
 use broscribe_core::live_identity::{
     LiveAction, LiveRange, NewDecision, evidence_fingerprint, forget_fence as live_forget_fence,
     record_decision,
@@ -111,63 +113,72 @@ struct NameCache {
     names: HashMap<String, (Stamp, Option<String>)>,
 }
 
-/// `[live] identity` as last applied from `<data_dir>/config.toml`. The
-/// file is re-read only when its size or modification time changes; a read
-/// that fails keeps the last applied value, and one older than it (by
-/// config revision) is ignored. Missing: on.
+/// `[live] identity` as last applied from `<data_dir>/config.toml`, checked at
+/// most once per `poll` off the daemon's `current_thread` reactor via
+/// [`broscribe_core::config::ConfigCache`]. A read that fails keeps the last
+/// applied value, and one older than it (by config revision) is ignored.
+/// Missing: on.
 struct ConfigWatch {
     data_dir: PathBuf,
-    stamp: Stamp,
+    cache: Arc<ConfigCache>,
     revision: u64,
     enabled: bool,
-    checked: Instant,
+    last_error_code: Option<&'static str>,
+    checked: Option<Instant>,
     poll: Duration,
 }
 
 impl ConfigWatch {
-    fn new(data_dir: PathBuf, poll: Duration) -> Self {
+    async fn new(data_dir: PathBuf, poll: Duration) -> Self {
         let mut watch = Self {
-            stamp: file_stamp(&Config::path(&data_dir)),
             data_dir,
+            cache: Arc::new(ConfigCache::new()),
             revision: 0,
             enabled: true,
-            checked: Instant::now(),
+            last_error_code: None,
+            checked: None,
             poll: poll.max(Duration::from_millis(1)),
         };
-        watch.apply();
+        watch.enabled().await;
         watch
     }
 
-    /// Whether live speaker analysis is on; checks the file at most once
-    /// per `poll`.
-    fn enabled(&mut self) -> bool {
-        if self.checked.elapsed() >= self.poll {
-            self.checked = Instant::now();
-            let stamp = file_stamp(&Config::path(&self.data_dir));
-            if stamp != self.stamp {
-                self.stamp = stamp;
-                self.apply();
-            }
+    async fn enabled(&mut self) -> bool {
+        if self.checked.is_some_and(|at| at.elapsed() < self.poll) {
+            return self.enabled;
         }
-        self.enabled
-    }
-
-    fn apply(&mut self) {
-        match Config::load(&self.data_dir) {
+        self.checked = Some(Instant::now());
+        let cache = Arc::clone(&self.cache);
+        let dir = self.data_dir.clone();
+        let Ok(res) = tokio::task::spawn_blocking(move || cache.load(&dir)).await else {
+            return self.enabled;
+        };
+        match res {
             Ok(config) if config.revision() >= self.revision => {
+                self.last_error_code = None;
                 self.revision = config.revision();
                 self.enabled = config.live_identity_enabled();
             }
-            Ok(config) => tracing::debug!(
-                read = config.revision(),
-                applied = self.revision,
-                "live speakers: older config ignored"
-            ),
-            Err(e) => tracing::warn!(
-                code = e.code(),
-                "live speakers: config unreadable; keeping the last setting"
-            ),
+            Ok(config) => {
+                self.last_error_code = None;
+                tracing::debug!(
+                    read = config.revision(),
+                    applied = self.revision,
+                    "live speakers: older config ignored"
+                );
+            }
+            Err(e) => {
+                let code = e.code();
+                if self.last_error_code != Some(code) {
+                    self.last_error_code = Some(code);
+                    tracing::warn!(
+                        code,
+                        "live speakers: config unreadable; keeping the last setting"
+                    );
+                }
+            }
         }
+        self.enabled
     }
 }
 
@@ -464,11 +475,16 @@ impl LivePreview {
             );
             return;
         }
-        self.attach_library(
-            Library::open_existing(&library)
-                .and_then(|library| library.with_mode_lease(Arc::clone(&admission)))
-                .ok(),
-        );
+        let preview = Arc::clone(&self);
+        let lib_path = library.clone();
+        let lib_admission = Arc::clone(&admission);
+        let _ = tokio::task::spawn_blocking(move || {
+            let opened = Library::open_existing(&lib_path)
+                .and_then(|library| library.with_mode_lease(lib_admission))
+                .ok();
+            preview.attach_library(opened);
+        })
+        .await;
         if !self.settings.enabled {
             self.set_identity(LiveIdentityStatus::Disabled, 0);
             return;
@@ -483,11 +499,11 @@ impl LivePreview {
             );
             return;
         }
-        let mut config = ConfigWatch::new(data_dir, restart.config_poll);
+        let mut config = ConfigWatch::new(data_dir, restart.config_poll).await;
         'session: while !stop.is_triggered() {
-            if !config.enabled() {
+            if !config.enabled().await {
                 self.set_identity(LiveIdentityStatus::Disabled, self.epoch());
-                while !config.enabled() {
+                while !config.enabled().await {
                     tokio::select! {
                         () = tokio::time::sleep(config.poll) => {}
                         () = stop.wait() => break 'session,
@@ -502,7 +518,7 @@ impl LivePreview {
                 Run::Disabled => {}
                 Run::GaveUp => {
                     // Unavailable until the session ends or it is turned off.
-                    while config.enabled() {
+                    while config.enabled().await {
                         tokio::select! {
                             () = tokio::time::sleep(config.poll) => {}
                             () = stop.wait() => break 'session,
@@ -540,7 +556,18 @@ impl LivePreview {
             // Before the reader thread exists, so it never overwrites what
             // the worker reports.
             self.set_identity(LiveIdentityStatus::Loading { elapsed_ms: 0 }, epoch);
-            let (ended, ready) = match self.spawn(worker, library, epoch, admission) {
+            let spawn_result = {
+                let preview = Arc::clone(self);
+                let worker = worker.clone();
+                let library = library.to_owned();
+                let admission = Arc::clone(admission);
+                tokio::task::spawn_blocking(move || {
+                    preview.spawn(&worker, &library, epoch, &admission)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            };
+            let (ended, ready) = match spawn_result {
                 Ok(child) => self.watch(child, stop, config, restart.load_deadline).await,
                 Err(e) => {
                     tracing::warn!("live speakers worker did not start: {e}");
@@ -592,7 +619,7 @@ impl LivePreview {
                 () = tokio::time::sleep(delay) => {}
                 () = stop.wait() => return Run::Stopped,
             }
-            if !config.enabled() {
+            if !config.enabled().await {
                 return Run::Disabled;
             }
         }
@@ -733,7 +760,7 @@ impl LivePreview {
                 self.close(&mut w.child).await;
                 break Ended::Stopped;
             }
-            if !config.enabled() {
+            if !config.enabled().await {
                 tracing::info!("live speakers turned off; stopping the worker");
                 self.close(&mut w.child).await;
                 break Ended::Disabled;

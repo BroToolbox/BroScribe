@@ -57,6 +57,90 @@ pub fn stable_path(path: &Path) -> PathBuf {
         })
 }
 
+/// Creates a private anonymous temporary file in `dir` before any sensitive
+/// bytes are written to it.
+///
+/// On Unix the file is created with mode `0o600` (`O_EXCL`), explicitly
+/// unlinked, and verified via `fstat` (`nlink() == 0`) before returning so
+/// an unlink failure or filesystem that denies deletion aborts before any
+/// bytes are written to disk.
+///
+/// On Windows this delegates to `tempfile::tempfile_in(dir)` (a
+/// `FILE_FLAG_DELETE_ON_CLOSE` file, which remains visible in `dir` until
+/// its handle closes).
+pub fn create_anonymous_private_file(dir: &Path) -> Result<File> {
+    #[cfg(unix)]
+    {
+        create_anonymous_private_file_unix(dir, |p| fs::remove_file(p))
+    }
+    #[cfg(not(unix))]
+    {
+        tempfile::tempfile_in(dir).map_err(|e| Error::io_at(dir, e))
+    }
+}
+
+#[cfg(unix)]
+fn create_anonymous_private_file_unix(
+    dir: &Path,
+    unlink: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let mut created = None;
+    for _ in 0..16 {
+        let name = format!(
+            ".broscribe-anon-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let tmp = dir.join(name);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true).mode(0o600);
+        match options.open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::io_at(dir, e)),
+        }
+    }
+    let (tmp, file) = created.ok_or_else(|| {
+        Error::io_at(
+            dir,
+            io::Error::new(
+                ErrorKind::AlreadyExists,
+                "exhausted attempts creating anonymous temporary file",
+            ),
+        )
+    })?;
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::io_at(&tmp, e));
+    }
+    if let Err(e) = unlink(&tmp) {
+        return Err(Error::io_at(&tmp, e));
+    }
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(Error::io_at(&tmp, e));
+        }
+    };
+    if meta.nlink() != 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::io_at(
+            &tmp,
+            io::Error::other(format!(
+                "temporary file still has {} link(s) after unlink",
+                meta.nlink()
+            )),
+        ));
+    }
+    Ok(file)
+}
+
 /// Replaces `path` with `bytes` so readers see either the old or the new file.
 /// The parent folder must exist.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -921,5 +1005,43 @@ mod tests {
             "rename already succeeded before dir sync failed: {err}"
         );
         assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anonymous_private_file_is_unlinked_and_rejects_unlink_failure() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = create_anonymous_private_file(dir.path()).unwrap();
+        file.write_all(b"private pcm").unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.nlink(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // Zero visible entries remain in `dir` even while the handle is open.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(file);
+
+        // Injected unlink failure aborts before any bytes are written, leaving
+        // at most a zero-byte placeholder (no sensitive bytes).
+        let fail_dir = tempfile::tempdir().unwrap();
+        let err = create_anonymous_private_file_unix(fail_dir.path(), |_| {
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "injected unlink failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "io");
+        for entry in fs::read_dir(fail_dir.path()).unwrap() {
+            assert_eq!(entry.unwrap().metadata().unwrap().len(), 0);
+        }
+
+        // Silent no-op unlink (simulating a filesystem/wrapper ignoring unlink
+        // errors) is caught by the `nlink() == 0` guard and cleaned up.
+        let noop_dir = tempfile::tempdir().unwrap();
+        let err = create_anonymous_private_file_unix(noop_dir.path(), |_| Ok(())).unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert_eq!(fs::read_dir(noop_dir.path()).unwrap().count(), 0);
     }
 }

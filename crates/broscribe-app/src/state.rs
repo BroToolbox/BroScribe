@@ -33,7 +33,7 @@ use gpui::{
 
 use crate::generation::{
     GenerationFailure, GenerationNotice, GenerationSubmission, GenerationWatcher, JobRead,
-    NotificationSink, Outcome, WatchedJob, finished_result, read_job,
+    NotificationSink, Outcome, WatchedJob, finished_result,
 };
 use crate::i18n;
 use crate::jobs::activity::{ActivityFeed, ActivityProvider};
@@ -301,6 +301,35 @@ pub(crate) fn agent_runs_elsewhere(agent: &Path, open: &Path) -> bool {
         .to_string_lossy()
         .contains(char::REPLACEMENT_CHARACTER);
     lossy || !agent.is_absolute() || absolute_dir(agent) != open
+}
+
+/// Canonically verifies that an agent's `reported` library path refers to the
+/// same directory as `open`, failing closed on relative/lossy paths or
+/// unreadable/missing directories. Avoids a second `canonicalize()` when both
+/// raw paths are identical.
+pub(crate) fn verify_library_paths(open: &Path, reported: &Path) -> Option<PathBuf> {
+    if agent_runs_elsewhere(reported, reported) {
+        return None;
+    }
+    let open_canon = open.canonicalize().ok()?;
+    if reported == open {
+        return Some(open_canon);
+    }
+    (reported.canonicalize().ok()? == open_canon).then_some(open_canon)
+}
+
+/// Resolves `open` and the daemon's reported library canonically, failing
+/// closed on disconnected daemons or relative/lossy reported paths and avoiding
+/// a redundant second `canonicalize()` when both raw paths are equal.
+pub(crate) fn verified_daemon_library(
+    daemon: &crate::daemon::DaemonClient,
+    open: &Path,
+) -> Option<PathBuf> {
+    if !daemon.connected {
+        return None;
+    }
+    let reported = daemon.reported_library()?;
+    verify_library_paths(open, reported)
 }
 
 /// Emitted by [`AppState`] for listeners outside the view tree (the status item).
@@ -878,6 +907,11 @@ impl AppState {
     pub(crate) fn refresh_activity(&self, cx: &mut App) {
         self.activity
             .update(cx, |feed, cx| feed.refresh(&self.library, cx));
+    }
+
+    pub(crate) fn refresh_activity_queue_records(&self, cx: &mut App) {
+        self.activity
+            .update(cx, |feed, cx| feed.refresh_queue_records(&self.library, cx));
     }
 
     pub fn paths(&self) -> &ResolvedPaths {
@@ -1709,7 +1743,7 @@ impl AppState {
                 async move {
                     // A loaded, untitled meeting is distinct from a missing one.
                     library
-                        .load_meeting(&id)
+                        .load_meeting_without_words(&id)
                         .ok()
                         .map(|meeting| meeting.title.unwrap_or_default())
                 }
@@ -2364,20 +2398,16 @@ impl AppState {
         let lib = self.library.clone();
         let watched = self.generation.snapshot();
         let task = cx.background_executor().spawn(async move {
+            let mut reader = crate::generation::GenerationBatchReader::new(&lib);
             watched
                 .into_iter()
                 .map(|(job, run, w)| {
-                    let read = read_job(
-                        &lib,
+                    let (read, title) = reader.read_job_with_title(
                         &job,
                         &w.meeting_id,
                         &w.target,
                         w.generation_run.as_deref(),
                     );
-                    let title = match &read {
-                        Ok(JobRead::Pending(_)) => None,
-                        _ => lib.load_meeting(&w.meeting_id).ok().and_then(|m| m.title),
-                    };
                     (job, run, read, title)
                 })
                 .collect::<Vec<GenerationRead>>()
@@ -2930,7 +2960,13 @@ impl AppState {
                 catalog.schedule_refresh_for_model_mutation(cx);
             });
         }
-        if changes.queue || changes.queue_records || changes.pending || changes.affects_meetings() {
+        if changes.is_queue_records_only() {
+            self.refresh_activity_queue_records(cx);
+        } else if changes.queue
+            || changes.queue_records
+            || changes.pending
+            || changes.affects_meetings()
+        {
             self.refresh_activity(cx);
         }
         // Job record changes include lease heartbeats. Activity observes them
@@ -2982,6 +3018,7 @@ impl AppState {
     /// The watcher keeps Library and People current while the window is in
     /// the background. Fall back to a read on activation if it failed to start.
     pub(crate) fn window_activated(&mut self, cx: &mut Context<Self>) {
+        crate::ui::theme::wake_display_accessibility(cx);
         // Republish synchronously first so calendar-day "Done today" expiries
         // clear immediately on wake/activation even before the watcher check.
         self.activity.update(cx, |feed, cx| feed.publish(cx));

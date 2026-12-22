@@ -64,6 +64,15 @@ fn meeting_voices(meeting: &Meeting) -> MeetingVoices {
 pub(super) struct VoiceFromMeeting {
     person: PersonId,
     meetings: Option<Vec<MeetingHit>>,
+    /// Cached localized picker options for `meetings`, keyed by `(Locale, local date)`
+    /// so re-renders never reformat dates while midnight rollovers invalidate "Today"/"Yesterday".
+    meeting_options: std::cell::RefCell<
+        Option<(
+            crate::i18n::Locale,
+            chrono::NaiveDate,
+            Vec<crate::ui::select::OptionItem>,
+        )>,
+    >,
     selected: Option<MeetingVoices>,
     meeting_id: Option<MeetingId>,
     choice: Option<usize>,
@@ -92,6 +101,7 @@ impl PeopleView {
         self.own_voice = Some(VoiceFromMeeting {
             person,
             meetings: None,
+            meeting_options: std::cell::RefCell::new(None),
             selected: None,
             meeting_id: None,
             choice: None,
@@ -142,7 +152,10 @@ impl PeopleView {
                     return;
                 };
                 match result {
-                    Ok(meetings) => dialog.meetings = Some(meetings),
+                    Ok(meetings) => {
+                        dialog.meetings = Some(meetings);
+                        *dialog.meeting_options.borrow_mut() = None;
+                    }
                     Err(error) => {
                         dialog.status = Some((
                             StatusKind::Failed,
@@ -180,7 +193,7 @@ impl PeopleView {
         self.playback.stop(&self.state, cx);
         let lib = self.state.read(cx).library().clone();
         let work = cx.background_executor().spawn(async move {
-            lib.load_meeting(&id)
+            lib.load_meeting_without_words(&id)
                 .map(|meeting| meeting_voices(&meeting))
         });
         cx.spawn(async move |view, cx| {
@@ -419,18 +432,28 @@ impl PeopleView {
             )
             .into_any_element();
         }
-        let options = meetings
-            .iter()
-            .map(|meeting| {
-                let title = meeting
-                    .title
-                    .as_deref()
-                    .unwrap_or(i18n::t(Key::CommonUntitledMeeting, cx));
-                let date =
-                    crate::ui::format::local_date_time_in(i18n::locale(cx), &meeting.started_at);
-                OptionItem::new(meeting.meeting_id.to_string(), format!("{title} · {date}"))
-            })
-            .collect();
+        let locale = i18n::locale(cx);
+        let today = chrono::Local::now().date_naive();
+        let options = {
+            let mut cached = voice.meeting_options.borrow_mut();
+            if cached
+                .as_ref()
+                .is_none_or(|(loc, day, _)| *loc != locale || *day != today)
+            {
+                let untitled = i18n::t_in(locale, Key::CommonUntitledMeeting);
+                let built = meetings
+                    .iter()
+                    .map(|meeting| {
+                        let title = meeting.title.as_deref().unwrap_or(untitled);
+                        let date =
+                            crate::ui::format::local_date_time_in(locale, &meeting.started_at);
+                        OptionItem::new(meeting.meeting_id.to_string(), format!("{title} · {date}"))
+                    })
+                    .collect();
+                *cached = Some((locale, today, built));
+            }
+            cached.as_ref().expect("populated above").2.clone()
+        };
         let selected = voice
             .meeting_id
             .as_ref()

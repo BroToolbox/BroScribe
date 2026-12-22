@@ -71,10 +71,15 @@ pub enum DictationEvent {
 
 impl DictationEvent {
     pub fn to_line(&self) -> serde_json::Result<String> {
-        serde_json::to_string(&serde_json::json!({
-            "v": crate::PROTOCOL_VERSION,
-            "dictation_event": self,
-        }))
+        #[derive(Serialize)]
+        struct WireDictationEvent<'a> {
+            v: u32,
+            dictation_event: &'a DictationEvent,
+        }
+        serde_json::to_string(&WireDictationEvent {
+            v: crate::PROTOCOL_VERSION,
+            dictation_event: self,
+        })
     }
 }
 

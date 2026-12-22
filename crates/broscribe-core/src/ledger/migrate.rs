@@ -4,6 +4,7 @@
 //! identity evidence. Anything ambiguous stays unlisted, so it is never
 //! deleted.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -69,17 +70,29 @@ struct Survey {
     meetings: Vec<(PathBuf, Meeting)>,
     jobs: Vec<Job>,
     people: crate::render::PeopleLookup,
+    recording_sha_counts: HashMap<String, usize>,
+    source_id_counts: HashMap<String, usize>,
 }
 
 impl Survey {
     fn read(lib: &Library) -> Result<Self> {
         let mut meetings = Vec::new();
+        let mut recording_sha_counts: HashMap<String, usize> = HashMap::new();
+        let mut source_id_counts: HashMap<String, usize> = HashMap::new();
         for dir in lib.list_meeting_dirs()? {
             // A record that does not read gets no ledger: nothing of it is
             // ever deleted until it reads again.
-            let Ok(meeting) = lib.load_meeting_at(&dir) else {
+            let Ok(meeting) = lib.load_meeting_without_words_at(&dir) else {
                 continue;
             };
+            if let Some(recording) = &meeting.recording {
+                *recording_sha_counts
+                    .entry(recording.sha256.clone())
+                    .or_insert(0) += 1;
+            }
+            if let Some(source_id) = &meeting.source_id {
+                *source_id_counts.entry(source_id.clone()).or_insert(0) += 1;
+            }
             meetings.push((dir, meeting));
         }
         let jobs = match Queue::open_existing(lib.root())? {
@@ -91,6 +104,8 @@ impl Survey {
             meetings,
             jobs,
             people,
+            recording_sha_counts,
+            source_id_counts,
         })
     }
 }
@@ -340,9 +355,6 @@ fn adopt_jobs(
             super::job_mark(j.id.as_str(), &j.input),
         )
     };
-    let unique = |same: &dyn Fn(&Meeting) -> bool| {
-        survey.meetings.iter().filter(|(_, m)| same(m)).count() == 1
-    };
     for j in &survey.jobs {
         match j.kind.as_str() {
             kind if is_import_kind(kind)
@@ -350,14 +362,14 @@ fn adopt_jobs(
                     .recording
                     .as_ref()
                     .is_some_and(|r| r.sha256 == j.key)
-                && unique(&|m| m.recording.as_ref().is_some_and(|r| r.sha256 == j.key)) =>
+                && survey.recording_sha_counts.get(&j.key).copied() == Some(1) =>
             {
                 job(j)
             }
             MANIFEST_KIND
                 if meeting.source == Source::Import
                     && meeting.source_id.as_deref() == Some(j.key.as_str())
-                    && unique(&|m| m.source_id.as_deref() == Some(j.key.as_str())) =>
+                    && survey.source_id_counts.get(&j.key).copied() == Some(1) =>
             {
                 job(j)
             }

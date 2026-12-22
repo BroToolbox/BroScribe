@@ -12,12 +12,31 @@ pub fn frame_len(rate: u32) -> usize {
     (rate as usize / 100).max(1)
 }
 
+/// Mean-square energy of `samples` using 8 independent accumulators so LLVM
+/// auto-vectorizes the dot product on NEON and AVX2/SSE.
+#[inline]
+pub(crate) fn mean_square(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut acc = [0.0f32; 8];
+    let (chunks, rem) = samples.as_chunks::<8>();
+    for c in chunks {
+        for lane in 0..8 {
+            acc[lane] += c[lane] * c[lane];
+        }
+    }
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for &v in rem {
+        sum += v * v;
+    }
+    sum / samples.len() as f32
+}
+
 /// Mean-square energy of each `frame`-sample frame; the last partial frame
 /// counts as one frame.
 pub fn frame_energies(x: &[f32], frame: usize) -> Vec<f32> {
-    x.chunks(frame.max(1))
-        .map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32)
-        .collect()
+    x.chunks(frame.max(1)).map(mean_square).collect()
 }
 
 /// Energy VAD settings.
@@ -62,14 +81,20 @@ pub fn energy_vad(energies: &[f32], cfg: &VadConfig) -> Vec<bool> {
     if energies.is_empty() {
         return Vec::new();
     }
-    let mut levels: Vec<f32> = energies.iter().map(|&e| db(e)).collect();
-    levels.sort_by(f32::total_cmp);
-    let floor = levels[levels.len() / 10].min(cfg.max_floor_dbfs);
+    // `db` is monotonic in energy (and clamps NaN/sub-floor to SILENCE_ENERGY),
+    // so selecting the 10th percentile on floored energies gives the exact same
+    // noise floor without O(F log F) sorting or per-frame `log10` calls.
+    let mut scratch: Vec<f32> = energies.iter().map(|&e| e.max(SILENCE_ENERGY)).collect();
+    let idx = scratch.len() / 10;
+    let (_, &mut floor_e, _) = scratch.select_nth_unstable_by(idx, f32::total_cmp);
+    let floor = db(floor_e).min(cfg.max_floor_dbfs);
     let threshold = (floor + cfg.above_floor_db).max(cfg.min_level_dbfs);
+    let threshold_e = 10f32.powf(threshold / 10.0);
+    let always_active = threshold < -120.0;
     let mut out = Vec::with_capacity(energies.len());
     let mut hang = 0usize;
     for &e in energies {
-        if db(e) > threshold {
+        if always_active || (!e.is_nan() && e > SILENCE_ENERGY && e > threshold_e) {
             hang = cfg.hangover_frames + 1;
         }
         out.push(hang > 0);
@@ -78,15 +103,15 @@ pub fn energy_vad(energies: &[f32], cfg: &VadConfig) -> Vec<bool> {
     out
 }
 
-/// `p`-quantile (0..=1) of `values` (sorted copy; `None` when empty).
+/// `p`-quantile (0..=1) of `values` (`None` when empty).
 pub(crate) fn quantile(values: &[f32], p: f32) -> Option<f32> {
     if values.is_empty() {
         return None;
     }
     let mut v = values.to_vec();
-    v.sort_by(f32::total_cmp);
     let idx = ((v.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
-    Some(v[idx])
+    let (_, &mut value, _) = v.select_nth_unstable_by(idx, f32::total_cmp);
+    Some(value)
 }
 
 #[cfg(test)]
@@ -162,5 +187,17 @@ mod tests {
         assert!(active[..95].iter().all(|a| !*a));
         assert!(active[330..690].iter().all(|a| !*a));
         assert!(active[930..].iter().all(|a| !*a));
+    }
+
+    #[test]
+    fn energy_vad_handles_infinite_frame_without_poisoning_other_frames() {
+        let mut energies = vec![1e-6f32; 100];
+        energies[20] = f32::INFINITY;
+        for e in &mut energies[50..70] {
+            *e = 0.05;
+        }
+        let active = energy_vad(&energies, &VadConfig::default());
+        assert!(active[20]);
+        assert!(active[55..68].iter().all(|a| *a));
     }
 }

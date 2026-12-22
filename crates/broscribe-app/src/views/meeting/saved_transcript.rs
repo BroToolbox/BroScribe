@@ -300,19 +300,27 @@ impl MeetingView {
             // new anchor after it releases its mutable list borrow.
             window.defer(cx, move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.following_transcript = this
+                    let next_following = this
                         .playback
                         .current_line
                         .and_then(|ix| this.transcript_row(ix))
                         .is_some_and(|row| !this.transcript_row_outside(row));
+                    let mut changed = this.following_transcript != next_following;
+                    this.following_transcript = next_following;
                     if this.naming.is_none()
                         && this.focused_entry(window).is_none()
                         && let Some(active) = this.active_transcript_row()
                         && this.transcript_row_outside(active)
                     {
-                        this.transcript_cursor = Some(this.transcript_scroll_top().item_ix);
+                        let next_cursor = Some(this.transcript_scroll_top().item_ix);
+                        if this.transcript_cursor != next_cursor {
+                            this.transcript_cursor = next_cursor;
+                            changed = true;
+                        }
                     }
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 });
             });
         });
@@ -360,17 +368,19 @@ impl MeetingView {
             .iter()
             .position(|row| row.is_focused(window))
             .and_then(old_key);
-        let mut saved = self
-            .transcript_entries
+        let old_entries = std::mem::take(&mut self.transcript_entries);
+        let old_keys: Vec<Option<(bool, usize)>> =
+            old_entries.iter().map(|&entry| key(entry, old)).collect();
+        let old_markers = std::mem::replace(&mut self.timeline, markers);
+        let mut saved = old_entries
             .iter()
             .copied()
             .zip(self.transcript_rows.drain(..))
             .filter_map(|(entry, handle)| Some((key(entry, old)?, handle)))
             .collect::<HashMap<_, _>>();
-        let old_len = self.transcript_entries.len();
-        self.transcript_entries.clear();
+        let old_len = old_entries.len();
         self.transcript_line_rows.clear();
-        let mut upcoming = markers.iter().enumerate().peekable();
+        let mut upcoming = self.timeline.iter().enumerate().peekable();
         for (ix, line) in lines.iter().enumerate() {
             while let Some((marker, _)) = upcoming.next_if(|(_, mark)| mark.at <= line.start) {
                 self.transcript_entries.push(Entry::Marker(marker));
@@ -387,14 +397,17 @@ impl MeetingView {
         }
         self.transcript_entries
             .extend(upcoming.map(|(ix, _)| Entry::Marker(ix)));
-        self.timeline = markers;
+        let mut all_reused = true;
         self.transcript_rows = self
             .transcript_entries
             .iter()
             .map(|&entry| {
-                key(entry, lines)
-                    .and_then(|key| saved.remove(&key))
-                    .unwrap_or_else(|| cx.focus_handle())
+                if let Some(handle) = key(entry, lines).and_then(|key| saved.remove(&key)) {
+                    handle
+                } else {
+                    all_reused = false;
+                    cx.focus_handle()
+                }
             })
             .collect();
         let index_of = |row_key| {
@@ -403,10 +416,36 @@ impl MeetingView {
                 .position(|&entry| key(entry, lines) == Some(row_key))
         };
         let start = self.transcript_item(0);
-        self.transcript_list.splice_focusable(
-            start..start + old_len,
-            self.transcript_rows.iter().cloned().map(Some),
-        );
+        let same_shape = all_reused
+            && old_len == self.transcript_entries.len()
+            && old_keys
+                .iter()
+                .zip(&self.transcript_entries)
+                .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == key(new_entry, lines));
+        if same_shape {
+            // Only remeasure rows whose content or marker actually changed
+            // instead of splicing and re-measuring the entire transcript.
+            for (row_ix, (&old_entry, &new_entry)) in
+                old_entries.iter().zip(&self.transcript_entries).enumerate()
+            {
+                let changed = match (old_entry, new_entry) {
+                    (Entry::Line(o), Entry::Line(n)) => old.get(o) != lines.get(n),
+                    (Entry::Marker(o), Entry::Marker(n)) => {
+                        old_markers.get(o) != self.timeline.get(n)
+                    }
+                    _ => true,
+                };
+                if changed {
+                    let item_ix = start + row_ix;
+                    self.transcript_list.remeasure_items(item_ix..item_ix + 1);
+                }
+            }
+        } else {
+            self.transcript_list.splice_focusable(
+                start..start + old_len,
+                self.transcript_rows.iter().cloned().map(Some),
+            );
+        }
         self.transcript_cursor = cursor.and_then(index_of);
         if let Some(ix) = top.and_then(index_of) {
             self.place_transcript().scroll_to(gpui::ListOffset {

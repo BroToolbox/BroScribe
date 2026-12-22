@@ -41,6 +41,41 @@ pub trait WatchHandle: Send {
     fn stop(self: Box<Self>);
 }
 
+/// Typed classification of a library or data-dir change, shared between the
+/// platform watcher filter and the app's change aggregator so path parsing
+/// rules exist in one place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryChange {
+    Root,
+    Config,
+    ModelsConfig,
+    ModelsDir,
+    People,
+    Pending(PathBuf),
+    Index,
+    Queue,
+    QueueJob(String),
+    Meeting(PathBuf),
+}
+
+impl LibraryChange {
+    /// Reconstructs the canonical path reported by [`ChangeCallback`].
+    pub fn to_path(&self, root: &Path) -> PathBuf {
+        match self {
+            Self::Root => root.to_path_buf(),
+            Self::Config => root.join(CONFIG_FILE),
+            Self::ModelsConfig => root.join("models.toml"),
+            Self::ModelsDir => root.join("models"),
+            Self::People => root.join(PEOPLE_DIR),
+            Self::Pending(rel) => root.join(rel),
+            Self::Index => root.join(INDEX_DB),
+            Self::Queue => root.join(QUEUE_DIR),
+            Self::QueueJob(job) => root.join(QUEUE_DIR).join(job).join(JOB_JSON),
+            Self::Meeting(rel) => root.join(rel),
+        }
+    }
+}
+
 /// Maps raw changed paths to the library items views refresh.
 ///
 /// Queue job directory creation/removal is reported as `.queue` to wake idle
@@ -70,8 +105,9 @@ impl LibraryChangeFilter {
         &self.canonical_root
     }
 
-    /// The item to report for a change at `changed`, if any.
-    pub fn classify(&self, changed: &Path) -> Option<PathBuf> {
+    /// Classifies a raw filesystem path into a typed [`LibraryChange`], if
+    /// relevant to views or workers.
+    pub fn classify_change(&self, changed: &Path) -> Option<LibraryChange> {
         let rel = changed
             .strip_prefix(&self.canonical_root)
             .or_else(|_| changed.strip_prefix(&self.root))
@@ -84,47 +120,92 @@ impl LibraryChangeFilter {
             })
             .collect::<Option<_>>()?;
         match parts.as_slice() {
-            [file] if *file == CONFIG_FILE => Some(self.root.join(CONFIG_FILE)),
-            ["models.toml"] => Some(self.root.join("models.toml")),
-            ["models"] => Some(self.root.join("models")),
+            [file] if *file == CONFIG_FILE => Some(LibraryChange::Config),
+            ["models.toml"] => Some(LibraryChange::ModelsConfig),
+            ["models"] => Some(LibraryChange::ModelsDir),
             ["models", entry] => {
                 if entry.ends_with(".lock") && self.root.join("models").join(entry).is_file() {
                     None
                 } else {
-                    Some(self.root.join("models"))
+                    Some(LibraryChange::ModelsDir)
                 }
             }
-            ["models", _id, file, ..] if *file != ".partial" => Some(self.root.join("models")),
-            [".model-replacements"] | [".model-replacements", ..] => Some(self.root.join("models")),
-            [first, ..] if *first == PEOPLE_DIR => Some(self.root.join(PEOPLE_DIR)),
+            ["models", _id, file, ..] if *file != ".partial" => Some(LibraryChange::ModelsDir),
+            [".model-replacements"] | [".model-replacements", ..] => Some(LibraryChange::ModelsDir),
+            [first, ..] if *first == PEOPLE_DIR => Some(LibraryChange::People),
             // Pending removals (Activity's "needs attention" rows), written
             // and removed by any process.
-            [file] if *file == PENDING_FILE => Some(self.root.join(PENDING_FILE)),
-            [QUEUE_DIR, job] if !job.starts_with('.') => Some(self.root.join(QUEUE_DIR)),
+            [file] if *file == PENDING_FILE => Some(LibraryChange::Pending(PathBuf::from(file))),
+            [QUEUE_DIR, job] if !job.starts_with('.') => Some(LibraryChange::Queue),
             [QUEUE_DIR, job, JOB_JSON] if !job.starts_with('.') => {
-                Some(self.root.join(QUEUE_DIR).join(job).join(JOB_JSON))
+                Some(LibraryChange::QueueJob((*job).to_owned()))
             }
-            [CleanupReceipt::DIR, file] if CleanupReceipt::file_profile(file).is_some() => {
-                Some(self.root.join(CleanupReceipt::DIR).join(file))
-            }
+            [CleanupReceipt::DIR, file] if CleanupReceipt::file_profile(file).is_some() => Some(
+                LibraryChange::Pending(Path::new(CleanupReceipt::DIR).join(file)),
+            ),
             [dir, file] if *dir == INDEX_DIR => {
                 if CleanupReceipt::file_profile(file).is_some() {
-                    return Some(self.root.join(INDEX_DIR).join(file));
+                    return Some(LibraryChange::Pending(Path::new(INDEX_DIR).join(file)));
                 }
                 let db = Path::new(INDEX_DB).file_name()?.to_str()?;
                 let base = file
                     .strip_suffix("-wal")
                     .or_else(|| file.strip_suffix("-journal"))
                     .unwrap_or(*file);
-                (base == db).then(|| self.root.join(INDEX_DB))
+                (base == db).then_some(LibraryChange::Index)
             }
             [year, month, name, ..]
                 if is_digits(year, 4) && is_digits(month, 2) && !name.starts_with('.') =>
             {
-                Some(self.root.join(year).join(month).join(name))
+                Some(LibraryChange::Meeting(
+                    [*year, *month, *name].iter().collect(),
+                ))
             }
             _ => None,
         }
+    }
+
+    /// Classifies an already-reported library-relative path (such as one
+    /// emitted by [`ChangeDebouncer`], including empty root rescans and
+    /// coalesced `.queue` paths) into a typed [`LibraryChange`].
+    pub fn classify_reported(rel: &Path) -> Option<LibraryChange> {
+        let parts: Vec<&str> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+        match parts.as_slice() {
+            [] => Some(LibraryChange::Root),
+            [first, ..] if *first == PEOPLE_DIR => Some(LibraryChange::People),
+            [file] if *file == PENDING_FILE => Some(LibraryChange::Pending(PathBuf::from(file))),
+            [dir, file]
+                if (*dir == INDEX_DIR || *dir == CleanupReceipt::DIR)
+                    && CleanupReceipt::file_profile(file).is_some() =>
+            {
+                Some(LibraryChange::Pending(Path::new(dir).join(file)))
+            }
+            [first, file] if *first == INDEX_DIR && file.ends_with("-shm") => {
+                // SQLite's shared-memory index of the WAL: readers write it
+                // too, and it never holds data of its own. A commit always
+                // changes the database or its `-wal` as well.
+                None
+            }
+            [first, ..] if *first == INDEX_DIR => Some(LibraryChange::Index),
+            [QUEUE_DIR, job, JOB_JSON] => Some(LibraryChange::QueueJob((*job).to_owned())),
+            [first, ..] if *first == QUEUE_DIR => Some(LibraryChange::Queue),
+            [year, month, name, ..] if is_digits(year, 4) && is_digits(month, 2) => Some(
+                LibraryChange::Meeting([*year, *month, *name].iter().collect()),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The item to report for a change at `changed`, if any.
+    pub fn classify(&self, changed: &Path) -> Option<PathBuf> {
+        self.classify_change(changed)
+            .map(|change| change.to_path(&self.root))
     }
 }
 

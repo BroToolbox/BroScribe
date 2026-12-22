@@ -313,15 +313,14 @@ impl DetectionMachine {
         }
     }
 
-    /// Whether any app is past `Idle`/`Cooldown` (the poller then keeps
-    /// reading windows to confirm ends).
+    /// Whether any app is in `Asking` or `Active` (the poller then keeps
+    /// reading windows to track titles and confirm ends). `Ignored` only
+    /// checks `sighting.mic_held`, so it does not require 1 Hz OS window
+    /// enumeration during its 20 s release debounce.
     pub fn has_open_apps(&self) -> bool {
-        self.states.values().any(|s| {
-            matches!(
-                s,
-                AppState::Asking { .. } | AppState::Active { .. } | AppState::Ignored { .. }
-            )
-        })
+        self.states
+            .values()
+            .any(|s| matches!(s, AppState::Asking { .. } | AppState::Active { .. }))
     }
 
     /// Apps in `Active` or `Asking`, by ID. While a recording runs the
@@ -1687,5 +1686,30 @@ policy_without_titles = "off"
                 assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
             }
         }
+    }
+
+    #[test]
+    fn has_open_apps_excludes_ignored_state() {
+        let mut tl = Timeline::new();
+        tl.overrides.insert("zoom".into(), Policy::Ask);
+        let sighting = Sighting {
+            mic_held: true,
+            bundle_id: Some("us.zoom.xos".into()),
+            has_windows: true,
+            title: TitleState::NotRequired,
+        };
+        let map = BTreeMap::from([("zoom".to_owned(), sighting)]);
+        let events = tl.machine.step(tl.t0, &tl.rules, &tl.overrides, &map);
+        assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+        assert!(
+            tl.machine.has_open_apps(),
+            "Asking requires window tracking"
+        );
+        tl.machine.answer("zoom", Answer::Ignore);
+        assert_eq!(tl.machine.state("zoom"), DetectState::Ignored);
+        assert!(
+            !tl.machine.has_open_apps(),
+            "Ignored only watches mic_held and must not force 1 Hz OS window reads"
+        );
     }
 }

@@ -174,19 +174,27 @@ pub fn agent_build(
 }
 
 /// `config.toml`, or the defaults when it does not load: capture (daemon
-/// start-up, recording) must never depend on a readable config.
-pub fn config_or_default(data_dir: &std::path::Path) -> Config {
-    Config::load_effective(data_dir)
-        .map(|(config, _)| config)
-        .unwrap_or_else(|error| {
+/// start-up, recording) must never depend on a readable config. Reads the raw
+/// bytes on every check via [`broscribe_core::config::ConfigCache`] so privacy
+/// settings never stay stale across permission changes or mtime-preserving
+/// edits, while skipping TOML parsing and `Config::clone` when unchanged.
+pub(crate) fn config_or_default_shared(data_dir: &std::path::Path) -> Arc<Config> {
+    static CACHE: broscribe_core::config::ConfigCache = broscribe_core::config::ConfigCache::new();
+    match CACHE.load_effective(data_dir) {
+        Ok(config) => config,
+        Err(error) => {
             tracing::warn!(%error, "config.toml does not load; using the defaults");
-            Config::default()
-        })
+            Arc::new(Config::default())
+        }
+    }
 }
 
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Owned clone wrapper around [`config_or_default_shared`].
+pub fn config_or_default(data_dir: &std::path::Path) -> Config {
+    (*config_or_default_shared(data_dir)).clone()
 }
+
+pub(crate) use broscribe_core::lock;
 
 /// The running session and what the daemon keeps beside it.
 pub(crate) struct Active {
@@ -305,9 +313,14 @@ enum Pending {
     /// when it has one.
     OpenMeeting(NotificationRequest, Instant, Option<NotificationRequest>),
     OpenIntegration(NotificationRequest, String),
-    /// The notice, its session, and the notice without the meeting title
-    /// when it has one.
-    FailedRecording(NotificationRequest, String, Option<NotificationRequest>),
+    /// The notice, its age, its session, and the notice without the meeting
+    /// title when it has one.
+    FailedRecording(
+        NotificationRequest,
+        Instant,
+        String,
+        Option<NotificationRequest>,
+    ),
     /// A calendar meeting is about to start ([`crate::reminders`]). Never a
     /// detection ask: it offers Record and Dismiss, its Record is checked
     /// again against the reminder's binding before anything starts, and a
@@ -335,6 +348,10 @@ pub(crate) struct Shared {
     requests: Mutex<RequestLog>,
     pub jobs: Mutex<JobsState>,
     pub session: Mutex<Option<Active>>,
+    /// Lock-free mirror of `self.session.is_some()`, updated exclusively while
+    /// holding `self.session`, so async tasks on the `current_thread` reactor
+    /// can check `is_recording()` without blocking behind capture/journal work.
+    recording: AtomicBool,
     pub(crate) dictation: crate::dictation::Manager,
     /// `DaemonState.preview` and the recording that owns it: set at a
     /// start's commit and released at its stop, both under the session
@@ -360,6 +377,9 @@ pub(crate) struct Shared {
     pub(crate) retry_gen: AtomicU64,
     pub integrations: Mutex<Option<Arc<dyn crate::integrations::IntegrationMaintenance>>>,
     pub integration_kick: Notify,
+    /// Wake the reader-poll loop when a recording session starts so it stays
+    /// parked with zero idle wakeups while not recording.
+    pub reader_wake: Notify,
     pub audio_check: Mutex<Arc<dyn crate::audio_check::AudioCheck>>,
     /// Capture admission held by something other than a running session: an
     /// audio check, a setup capture or permission prompt, or a recording
@@ -572,7 +592,7 @@ impl Shared {
     }
 
     pub fn is_recording(&self) -> bool {
-        lock(&self.session).is_some()
+        self.recording.load(Ordering::Acquire)
     }
 
     /// Re-read grants without prompting or holding the capture session lock.
@@ -654,7 +674,7 @@ impl Shared {
                                 untitled,
                                 ..
                             }
-                            | Pending::FailedRecording(n, _, untitled)
+                            | Pending::FailedRecording(n, _, _, untitled)
                             | Pending::OpenMeeting(n, _, untitled)
                             | Pending::CalendarReminder {
                                 notification: n,
@@ -668,7 +688,7 @@ impl Shared {
                 // Titles hidden since a notice was posted: a reconnecting
                 // client replays it without the title.
                 let hide = replay.iter().any(|(_, untitled)| untitled.is_some())
-                    && !config_or_default(&self.cfg.data_dir)
+                    && !config_or_default_shared(&self.cfg.data_dir)
                         .notifications
                         .show_meeting_title;
                 replay
@@ -792,6 +812,9 @@ impl Shared {
     }
 
     pub fn publish_state(&self) {
+        if self.bus.subscriber_count() == 0 {
+            return;
+        }
         self.bus.publish(Event::State(Box::new(self.state())));
     }
 
@@ -841,23 +864,48 @@ impl Shared {
         let command = self.cfg.accessory.clone().map(Ok).unwrap_or_else(|| {
             WorkerCommand::bundled_executable("broscribe-app").map(WorkerCommand::new)
         });
-        let child = command.and_then(|command| {
-            let mut command = command;
+        let prepared = command.map(|mut command| {
             command.data_dir_override = self.cfg.worker.data_dir_override.clone();
-            command
-                .std_command(&self.cfg.library, &accessory_args(at_login))
-                .stdin(Stdio::null())
+            let mut cmd = command.std_command(&self.cfg.library, &accessory_args(at_login));
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            cmd
         });
-        match child {
-            Ok(mut child) => {
+        match prepared {
+            Ok(mut cmd) => {
                 let running = self.accessory_running.clone();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                    running.store(false, Ordering::Release);
-                });
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let mut async_cmd = tokio::process::Command::from(cmd);
+                    match async_cmd.spawn() {
+                        Ok(mut child) => {
+                            // If invoked from a blocking thread as the runtime
+                            // is shutting down, this task is dropped harmlessly
+                            // as the daemon process itself is exiting.
+                            handle.spawn(async move {
+                                let _ = child.wait().await;
+                                running.store(false, Ordering::Release);
+                            });
+                        }
+                        Err(error) => {
+                            self.accessory_running.store(false, Ordering::Release);
+                            tracing::warn!(%error, "could not open accessory UI");
+                        }
+                    }
+                } else {
+                    match cmd.spawn() {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                                running.store(false, Ordering::Release);
+                            });
+                        }
+                        Err(error) => {
+                            self.accessory_running.store(false, Ordering::Release);
+                            tracing::warn!(%error, "could not open accessory UI");
+                        }
+                    }
+                }
             }
             Err(error) => {
                 self.accessory_running.store(false, Ordering::Release);
@@ -1108,6 +1156,7 @@ impl Shared {
         &self,
         notices: Vec<(String, NotificationRequest, Option<NotificationRequest>)>,
     ) {
+        const FAILED_RECORDINGS_MAX: usize = 32;
         if notices.is_empty() {
             return;
         }
@@ -1129,10 +1178,25 @@ impl Shared {
                 }
                 pending.insert(
                     n.id.clone(),
-                    Pending::FailedRecording(n.clone(), session, untitled),
+                    Pending::FailedRecording(n.clone(), Instant::now(), session, untitled),
                 );
                 self.bus.publish(Event::Notification(n));
                 published_any = true;
+            }
+            let mut failed: Vec<(Instant, String)> = pending
+                .iter()
+                .filter_map(|(id, notice)| match notice {
+                    Pending::FailedRecording(_, at, _, _) => Some((*at, id.clone())),
+                    _ => None,
+                })
+                .collect();
+            if failed.len() > FAILED_RECORDINGS_MAX {
+                failed.sort_unstable();
+                let excess = failed.len() - FAILED_RECORDINGS_MAX;
+                for (_, id) in failed.into_iter().take(excess) {
+                    pending.remove(&id);
+                    self.bus.publish(Event::NotificationDismissed { id });
+                }
             }
         }
         if published_any {
@@ -1195,6 +1259,7 @@ impl Daemon {
                 engine,
                 requests: Mutex::new(RequestLog::default()),
                 session: Mutex::new(None),
+                recording: AtomicBool::new(false),
                 dictation,
                 jobs: Mutex::new(JobsState::default()),
                 preview: Mutex::new(PreviewSlot::default()),
@@ -1208,6 +1273,7 @@ impl Daemon {
                 retry_gen: AtomicU64::new(0),
                 integrations: Mutex::new(None),
                 integration_kick: Notify::new(),
+                reader_wake: Notify::new(),
                 audio_check: Mutex::new(Arc::new(crate::audio_check::DeviceAudioCheck {
                     mic: Arc::from(broscribe_platform_native::NativePlatform::mic_capture()),
                     devices: Arc::from(broscribe_platform_native::NativePlatform::device_info()),
@@ -1366,18 +1432,23 @@ impl Daemon {
         let reader_shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
             loop {
+                if !reader_shared.is_recording() {
+                    tokio::select! {
+                        () = reader_shared.shutdown.wait() => break,
+                        () = reader_shared.reader_wake.notified() => continue,
+                    }
+                }
                 tokio::select! {
                     () = reader_shared.shutdown.wait() => break,
                     () = tokio::time::sleep(reader_shared.cfg.reader_poll) => {
-                        crate::readers::tick(&reader_shared);
-                        if reader_shared.is_recording() {
-                            let shared = Arc::clone(&reader_shared);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if shared.refresh_capture_access().1 {
-                                    shared.publish_state();
-                                }
-                            }).await;
-                        }
+                        let shared = Arc::clone(&reader_shared);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::readers::tick(&shared);
+                            if shared.is_recording() && shared.refresh_capture_access().1 {
+                                shared.publish_state();
+                            }
+                        })
+                        .await;
                     }
                 }
             }
@@ -1434,6 +1505,21 @@ impl Daemon {
         });
     }
 
+    /// Withdraws a pending ask prompt for `app` only if the detector is no
+    /// longer in `DetectState::Asking`, serialized under `s.detector → s.pending`
+    /// so a delayed `AskExpired` from an earlier `ask → auto → ask` reload can
+    /// never remove a newer valid prompt.
+    pub(crate) fn expire_prompt_if_not_asking(&self, app: &str) {
+        let detector = lock(&self.shared.detector);
+        if detector
+            .as_ref()
+            .is_some_and(|det| det.state(app) == broscribe_detect::DetectState::Asking)
+        {
+            return;
+        }
+        self.expire_prompt(app);
+    }
+
     /// What a new subscriber receives first: the state, pending prompts,
     /// the current reader incarnation (`start_reader`), which never resets a
     /// reader already running it, and the latest cached meter pair (if any).
@@ -1473,40 +1559,85 @@ impl Daemon {
     /// Asks the user whether to record (detection policy `ask`); the answer
     /// arrives as `notification.action` (`record` / `ignore`).
     pub fn ask_to_record(&self, params: RecordStartParams) -> String {
-        let id = format!("ask-{}", params.app.as_deref().unwrap_or("unknown"));
-        let app_name = meeting_app_name(&self.shared, &params);
-        let show_title = config_or_default(&self.shared.cfg.data_dir)
-            .notifications
-            .show_meeting_title;
-        let notification = ask_notification(&id, &params, app_name.as_deref(), show_title);
-        let untitled = Some(ask_notification(&id, &params, app_name.as_deref(), false))
-            .filter(|untitled| *untitled != notification);
-        let mut pending = lock(&self.shared.pending);
-        if !pending.contains_key(&id) {
-            // The detected call answers the calendar reminder: one prompt.
-            pending.retain(|id, p| {
-                let reminder = matches!(p, Pending::CalendarReminder { .. });
-                if reminder {
-                    self.shared
-                        .bus
-                        .publish(Event::NotificationDismissed { id: id.clone() });
-                }
-                !reminder
-            });
-            pending.insert(
-                id.clone(),
-                Pending::AskRecord {
-                    params,
-                    notification: notification.clone(),
-                    untitled,
-                    created: Instant::now(),
-                },
-            );
-            self.shared.bus.publish(Event::Notification(notification));
-            drop(pending);
+        let (id, notification, untitled) = self.build_ask_prompt(&params);
+        if self.insert_ask_prompt(&id, params, notification, untitled) {
             self.shared.launch_accessory();
         }
         id
+    }
+
+    /// Revalidates that `params.app` is still in `DetectState::Asking` (and no
+    /// recording started) under `s.detector → s.pending` before inserting the
+    /// prompt. Serializes delayed `spawn_blocking` prompt publication with
+    /// concurrent `reload` / `poll` / `ignore` transitions so an `AskExpired`
+    /// can never be overtaken by a stale prompt.
+    pub(crate) fn ask_to_record_if_asking(&self, params: RecordStartParams) -> Option<String> {
+        let (id, notification, untitled) = self.build_ask_prompt(&params);
+        let inserted = {
+            let detector = lock(&self.shared.detector);
+            if self.shared.is_recording() {
+                return None;
+            }
+            if let (Some(det), Some(app)) = (detector.as_ref(), params.app.as_deref())
+                && det.state(app) != broscribe_detect::DetectState::Asking
+            {
+                return None;
+            }
+            self.insert_ask_prompt(&id, params, notification, untitled)
+        };
+        if inserted {
+            self.shared.launch_accessory();
+        }
+        Some(id)
+    }
+
+    fn build_ask_prompt(
+        &self,
+        params: &RecordStartParams,
+    ) -> (String, NotificationRequest, Option<NotificationRequest>) {
+        let id = format!("ask-{}", params.app.as_deref().unwrap_or("unknown"));
+        let app_name = meeting_app_name(&self.shared, params);
+        let show_title = config_or_default_shared(&self.shared.cfg.data_dir)
+            .notifications
+            .show_meeting_title;
+        let notification = ask_notification(&id, params, app_name.as_deref(), show_title);
+        let untitled = Some(ask_notification(&id, params, app_name.as_deref(), false))
+            .filter(|untitled| *untitled != notification);
+        (id, notification, untitled)
+    }
+
+    fn insert_ask_prompt(
+        &self,
+        id: &str,
+        params: RecordStartParams,
+        notification: NotificationRequest,
+        untitled: Option<NotificationRequest>,
+    ) -> bool {
+        let mut pending = lock(&self.shared.pending);
+        if pending.contains_key(id) {
+            return false;
+        }
+        // The detected call answers the calendar reminder: one prompt.
+        pending.retain(|id, p| {
+            let reminder = matches!(p, Pending::CalendarReminder { .. });
+            if reminder {
+                self.shared
+                    .bus
+                    .publish(Event::NotificationDismissed { id: id.clone() });
+            }
+            !reminder
+        });
+        pending.insert(
+            id.to_owned(),
+            Pending::AskRecord {
+                params,
+                notification: notification.clone(),
+                untitled,
+                created: Instant::now(),
+            },
+        );
+        self.shared.bus.publish(Event::Notification(notification));
+        true
     }
 
     /// A client connection: install admissions it acquires are bound to it
@@ -1635,7 +1766,7 @@ impl Daemon {
                 s.cfg.build.as_ref(),
                 s.startup_pending.load(Ordering::Acquire),
             )),
-            Call::Status => to_value(&s.state()),
+            Call::Status => blocking(move || to_value(&s.state())).await,
             Call::RequestStatus { request_id } => to_value(&lock(&s.requests).state(&request_id)),
             Call::Subscribe => Ok(json!({ "subscribed": true })),
             Call::AppShow => Ok(json!({
@@ -1679,13 +1810,16 @@ impl Daemon {
             }
             Call::RecordStop { session_id } => stop_recording(s, Some(session_id)).await,
             Call::RecordStatus => {
-                let state = s.state();
-                let mut reply = json!({ "recording": state.recording });
-                if !state.discard_left_in_place.is_empty() {
-                    reply["discard_left_in_place"] = json!(state.discard_left_in_place);
-                    reply["discard_receipts"] = json!(state.discard_receipts);
-                }
-                Ok(reply)
+                blocking(move || {
+                    let state = s.state();
+                    let mut reply = json!({ "recording": state.recording });
+                    if !state.discard_left_in_place.is_empty() {
+                        reply["discard_left_in_place"] = json!(state.discard_left_in_place);
+                        reply["discard_receipts"] = json!(state.discard_receipts);
+                    }
+                    Ok(reply)
+                })
+                .await
             }
             Call::RecordPause { session_id } => {
                 blocking(move || {
@@ -1829,19 +1963,22 @@ impl Daemon {
                 ..
             } => blocking(move || record_participant(&s, &session_id, &person_ref, action)).await,
             Call::RecordLive { session_id } => {
-                let active = lock(&s.session)
-                    .as_ref()
-                    .map(|a| (Arc::clone(&a.live_preview), a.handle.health().track_pauses));
-                let mut snapshot = crate::live_identity::snapshot_for(
-                    active.as_ref().map(|(preview, _)| preview.as_ref()),
-                    &session_id,
-                )?;
-                if let Some((_, pauses)) = active {
-                    snapshot.track_pauses = pauses;
-                }
-                serde_json::to_value(snapshot).map_err(|e| {
-                    IpcError::new("internal", format!("serializing live preview: {e}"))
+                blocking(move || {
+                    let active = lock(&s.session)
+                        .as_ref()
+                        .map(|a| (Arc::clone(&a.live_preview), a.handle.health().track_pauses));
+                    let mut snapshot = crate::live_identity::snapshot_for(
+                        active.as_ref().map(|(preview, _)| preview.as_ref()),
+                        &session_id,
+                    )?;
+                    if let Some((_, pauses)) = active {
+                        snapshot.track_pauses = pauses;
+                    }
+                    serde_json::to_value(snapshot).map_err(|e| {
+                        IpcError::new("internal", format!("serializing live preview: {e}"))
+                    })
                 })
+                .await
             }
             Call::RecordLiveAttribute(params) => {
                 blocking(move || record_live_attribute(&s, params)).await
@@ -1866,7 +2003,7 @@ impl Daemon {
                 })
                 .await
             }
-            Call::DetectStatus => crate::detection::status(&s),
+            Call::DetectStatus => blocking(move || crate::detection::status(&s)).await,
             Call::DetectReload => self.reload_detection().await,
             Call::CalendarUpcoming {
                 limit,
@@ -1905,7 +2042,7 @@ impl Daemon {
                 purpose,
             } => blocking(move || crate::sample::capture(&s, &session, seconds, &purpose)).await,
             Call::CaptureSampleStop { session, discard } => {
-                crate::sample::stop(&s, &session, discard)
+                blocking(move || crate::sample::stop(&s, &session, discard)).await
             }
             Call::PermissionsStatus => blocking(move || crate::sample::permissions(&s, None)).await,
             Call::PermissionsRequest { permission } => {
@@ -2017,24 +2154,127 @@ impl Daemon {
                     })
                     .transpose()
                     .map_err(IpcError::from)?;
-                drop(start_retention(
-                    &s,
-                    RetentionScope::Current(meetings),
-                    None,
-                )?);
-                Ok(json!({ "started": true }))
+                blocking(move || {
+                    drop(start_retention(
+                        &s,
+                        RetentionScope::Current(meetings),
+                        None,
+                    )?);
+                    Ok(json!({ "started": true }))
+                })
+                .await
             }
             Call::NotificationAction {
                 notification_id,
                 action,
             } => {
-                let pending = lock(&s.pending).remove(&notification_id);
-                match (pending, action.as_str()) {
-                    (None, _) => Err(IpcError::from_core(&Error::NotFound(format!(
-                        "notification {notification_id}"
-                    )))),
-                    (Some(Pending::OpenMeeting(notification, _, _)), "open") => {
-                        blocking(move || {
+                enum PendingWork {
+                    AskRecord(RecordStartParams),
+                    OpenMeeting(NotificationRequest, String),
+                    DismissOnly(Value, String),
+                    CalendarRecord(crate::reminders::CalendarReminder, String),
+                }
+                enum ActionOutcome {
+                    Done(Value),
+                    WaitAutoRecord(RecordStartParams),
+                }
+                let rt = tokio::runtime::Handle::current();
+                match blocking(move || {
+                    // Acquire `s.detector → s.pending` in the same lock order
+                    // as `ask_to_record_if_asking` and `expire_prompt_if_not_asking`
+                    // so consuming an `AskRecord` prompt, validating `Asking`,
+                    // and recording the user's detector answer happen atomically
+                    // with zero republication or post-expiry start gap.
+                    let work = {
+                        let mut detector = lock(&s.detector);
+                        let mut pending_map = lock(&s.pending);
+                        match (pending_map.remove(&notification_id), action.as_str()) {
+                            (None, _) => {
+                                return Err(IpcError::from_core(&Error::NotFound(format!(
+                                    "notification {notification_id}"
+                                ))));
+                            }
+                            (Some(Pending::AskRecord { params, .. }), "record") => {
+                                if let (Some(d), Some(app)) =
+                                    (detector.as_mut(), params.app.as_deref())
+                                {
+                                    if d.state(app) != broscribe_detect::DetectState::Asking {
+                                        s.bus.publish(Event::NotificationDismissed {
+                                            id: notification_id,
+                                        });
+                                        return Err(IpcError::new(
+                                            MEETING_ENDED,
+                                            "this detection prompt has expired",
+                                        ));
+                                    }
+                                    d.answer(app, broscribe_detect::Answer::Record);
+                                }
+                                s.bus.publish(Event::NotificationDismissed {
+                                    id: notification_id,
+                                });
+                                PendingWork::AskRecord(params)
+                            }
+                            (Some(Pending::AskRecord { params, .. }), "ignore") => {
+                                if let (Some(d), Some(app)) =
+                                    (detector.as_mut(), params.app.as_deref())
+                                {
+                                    d.answer(app, broscribe_detect::Answer::Ignore);
+                                }
+                                s.bus.publish(Event::NotificationDismissed {
+                                    id: notification_id,
+                                });
+                                return Ok(ActionOutcome::Done(json!({ "ignored": true })));
+                            }
+                            (Some(Pending::OpenMeeting(notification, _, _)), "open") => {
+                                PendingWork::OpenMeeting(notification, notification_id)
+                            }
+                            (Some(Pending::OpenMeeting(..)), "dismiss") => {
+                                PendingWork::DismissOnly(
+                                    json!({ "dismissed": true }),
+                                    notification_id,
+                                )
+                            }
+                            (Some(Pending::OpenIntegration(_, integration)), "open") => {
+                                PendingWork::DismissOnly(
+                                    json!({ "integration": integration }),
+                                    notification_id,
+                                )
+                            }
+                            (Some(Pending::FailedRecording(_, _, session, _)), "open") => {
+                                PendingWork::DismissOnly(
+                                    json!({ "recording_session": session }),
+                                    notification_id,
+                                )
+                            }
+                            (Some(Pending::CalendarReminder { reminder, .. }), "record") => {
+                                PendingWork::CalendarRecord(reminder, notification_id)
+                            }
+                            (Some(Pending::CalendarReminder { .. }), "dismiss" | "ignore") => {
+                                PendingWork::DismissOnly(
+                                    json!({ "dismissed": true }),
+                                    notification_id,
+                                )
+                            }
+                            (Some(p), other) => {
+                                pending_map.insert(notification_id, p);
+                                return Err(IpcError::from_core(&Error::InvalidInput(format!(
+                                    "unknown notification action {other:?}"
+                                ))));
+                            }
+                        }
+                    };
+                    match work {
+                        PendingWork::AskRecord(params) => {
+                            match start_recording(&s, params.clone(), rt, Admit::Answered) {
+                                // A setup capture or permission prompt holds the
+                                // start: wait it out as a detected start does.
+                                Err(error) if error.code == "busy" => {
+                                    Ok(ActionOutcome::WaitAutoRecord(params))
+                                }
+                                outcome => outcome.map(ActionOutcome::Done),
+                            }
+                        }
+                        PendingWork::OpenMeeting(notification, id_to_dismiss) => {
                             let id = notification.meeting_id.ok_or_else(|| {
                                 IpcError::new("invalid_input", "notification has no meeting")
                             })?;
@@ -2045,95 +2285,38 @@ impl Daemon {
                                         .map_err(IpcError::from)?,
                                 )
                                 .map_err(IpcError::from)?;
-                            s.bus.publish(Event::NotificationDismissed {
-                                id: notification_id,
-                            });
-                            Ok(json!({"meeting_id":meeting.id}))
-                        })
-                        .await
-                    }
-                    (Some(Pending::OpenMeeting(..)), "dismiss") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        Ok(json!({"dismissed": true}))
-                    }
-                    (Some(Pending::OpenIntegration(_, integration)), "open") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        Ok(json!({"integration":integration}))
-                    }
-                    (Some(Pending::FailedRecording(_, session, _)), "open") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        Ok(json!({"recording_session": session}))
-                    }
-                    (Some(Pending::AskRecord { params, .. }), "record") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        if let (Some(d), Some(app)) =
-                            (lock(&s.detector).as_mut(), params.app.as_deref())
-                        {
-                            d.answer(app, broscribe_detect::Answer::Record);
+                            s.bus
+                                .publish(Event::NotificationDismissed { id: id_to_dismiss });
+                            Ok(ActionOutcome::Done(json!({ "meeting_id": meeting.id })))
                         }
-                        let rt = tokio::runtime::Handle::current();
-                        let attempt = params.clone();
-                        match blocking(move || start_recording(&s, attempt, rt, Admit::Answered))
-                            .await
-                        {
-                            // A setup capture or permission prompt holds the
-                            // start: wait it out as a detected start does.
-                            Err(error) if error.code == "busy" => {
-                                let d = self.clone();
-                                tokio::spawn(async move {
-                                    d.auto_record(params, AutoStart::Answered).await
-                                });
-                                Ok(json!({ "waiting": true }))
-                            }
-                            outcome => outcome,
+                        PendingWork::DismissOnly(response, id_to_dismiss) => {
+                            s.bus
+                                .publish(Event::NotificationDismissed { id: id_to_dismiss });
+                            Ok(ActionOutcome::Done(response))
                         }
-                    }
-                    (Some(Pending::CalendarReminder { reminder, .. }), "record") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        let rt = tokio::runtime::Handle::current();
-                        blocking(move || {
+                        PendingWork::CalendarRecord(reminder, id_to_dismiss) => {
+                            s.bus
+                                .publish(Event::NotificationDismissed { id: id_to_dismiss });
                             let params = crate::reminders::admit_reminder_start(
                                 &s,
                                 &reminder,
                                 chrono::Utc::now(),
                             )?;
-                            start_recording(&s, params, rt, Admit::Always)
-                        })
-                        .await
-                    }
-                    (Some(Pending::CalendarReminder { .. }), "dismiss" | "ignore") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        Ok(json!({ "dismissed": true }))
-                    }
-                    (Some(Pending::AskRecord { params, .. }), "ignore") => {
-                        s.bus.publish(Event::NotificationDismissed {
-                            id: notification_id,
-                        });
-                        if let (Some(d), Some(app)) =
-                            (lock(&s.detector).as_mut(), params.app.as_deref())
-                        {
-                            d.answer(app, broscribe_detect::Answer::Ignore);
+                            start_recording(&s, params, rt, Admit::Always).map(ActionOutcome::Done)
                         }
-                        Ok(json!({ "ignored": true }))
                     }
-                    (Some(p), other) => {
-                        lock(&s.pending).insert(notification_id, p);
-                        Err(IpcError::from_core(&Error::InvalidInput(format!(
-                            "unknown notification action {other:?}"
-                        ))))
+                })
+                .await
+                {
+                    Ok(ActionOutcome::Done(val)) => Ok(val),
+                    Ok(ActionOutcome::WaitAutoRecord(params)) => {
+                        let d = self.clone();
+                        tokio::spawn(
+                            async move { d.auto_record(params, AutoStart::Answered).await },
+                        );
+                        Ok(json!({ "waiting": true }))
                     }
+                    Err(err) => Err(err),
                 }
             }
         }
@@ -2184,7 +2367,7 @@ where
     if !out.publications.is_empty() {
         let s3 = Arc::clone(&s);
         tokio::spawn(async move {
-            run_retention(&s3, RetentionScope::Published(out.publications)).await
+            run_retention(Arc::clone(&s3), RetentionScope::Published(out.publications)).await
         });
     }
     kick_queue(&s);
@@ -4212,7 +4395,7 @@ pub(crate) fn set_stopped_states(
                 Ok(out)
             })
             .unwrap_or_default();
-        let show_title = config_or_default(&s.cfg.data_dir)
+        let show_title = config_or_default_shared(&s.cfg.data_dir)
             .notifications
             .show_meeting_title;
         let mut notices = Vec::with_capacity(failures.len());
@@ -4874,6 +5057,7 @@ fn start_recording(
         last_meters,
         discard_requested,
     });
+    s.recording.store(true, Ordering::Release);
     // The session owns admission now: every admission refuses while it
     // exists, so the slot is released under the same mutex.
     drop(slot);
@@ -4885,6 +5069,7 @@ fn start_recording(
     }
     s.publish_state();
     crate::readers::restart(s);
+    s.reader_wake.notify_one();
     s.integration_kick.notify_one();
     Ok(json!({ "session_id": session_id }))
 }
@@ -5122,9 +5307,13 @@ impl Daemon {
                 }
                 MEETING_ENDED => {
                     if origin == AutoStart::Answered {
-                        self.shared.notify(answered_start_ended(
-                            meeting_app_name(&self.shared, &params).as_deref(),
-                        ));
+                        let s = Arc::clone(&self.shared);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            s.notify(answered_start_ended(
+                                meeting_app_name(&s, &params).as_deref(),
+                            ));
+                        })
+                        .await;
                     }
                     return;
                 }
@@ -5133,10 +5322,14 @@ impl Daemon {
                 _ => {}
             }
             tracing::warn!(code = %error.code, "auto-record start failed: {}", error.message);
-            self.shared.notify(auto_record_failed(
-                meeting_app_name(&self.shared, &params).as_deref(),
-                &error,
-            ));
+            let s = Arc::clone(&self.shared);
+            let _ = tokio::task::spawn_blocking(move || {
+                s.notify(auto_record_failed(
+                    meeting_app_name(&s, &params).as_deref(),
+                    &error,
+                ));
+            })
+            .await;
             return;
         }
     }
@@ -5314,6 +5507,7 @@ fn stop_selected(
                 // Its supervisors finish on their own; what they still
                 // report is no longer this daemon's preview.
                 s.own_preview(None);
+                s.recording.store(false, Ordering::Release);
                 session.take()
             }
         }
@@ -5480,7 +5674,7 @@ fn resume_detections(s: &Arc<Shared>) {
                     .values()
                     .any(|p| matches!(p, Pending::AskRecord { params: asked, .. } if asked.app == params.app));
                 if !asked {
-                    daemon.ask_to_record(params);
+                    daemon.ask_to_record_if_asking(params);
                 }
             }
             _ => {}
@@ -6896,7 +7090,7 @@ fn install_locked<'a>(
 /// left to the next pass rather than repaired at every poll.
 async fn retention_loop(s: Arc<Shared>) {
     loop {
-        run_retention(&s, RetentionScope::Current(None)).await;
+        run_retention(Arc::clone(&s), RetentionScope::Current(None)).await;
         if s.shutdown.is_triggered() {
             return;
         }
@@ -6955,16 +7149,19 @@ enum RetentionScope {
 }
 
 /// Background work waits its turn; an explicit request gets a busy response.
-async fn run_retention(s: &Shared, scope: RetentionScope) {
+async fn run_retention(s: Arc<Shared>, scope: RetentionScope) {
     let reservation = tokio::select! {
         () = s.shutdown.wait() => return,
         reservation = Arc::clone(&s.retention).lock_owned() => reservation,
     };
-    match start_retention(s, scope, Some(reservation)) {
-        Ok(task) => {
+    let s2 = Arc::clone(&s);
+    match tokio::task::spawn_blocking(move || start_retention(&s2, scope, Some(reservation))).await
+    {
+        Ok(Ok(task)) => {
             let _ = task.await;
         }
-        Err(error) => tracing::debug!(code = error.code, "retention did not start"),
+        Ok(Err(error)) => tracing::debug!(code = error.code, "retention did not start"),
+        Err(_) => tracing::debug!("retention start task failed"),
     }
 }
 
@@ -8053,7 +8250,25 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::default());
         let d = daemon(tmp.path(), engine.clone());
-        d.set_detector(zoom_in_meeting());
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+        d.start_detection(
+            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 8,
+                    bundle_id: Some("us.zoom.CptHost".into()),
+                    responsible_pid: Some(7),
+                    responsible_bundle_id: Some("us.zoom.xos".into()),
+                },
+            ])),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        )
+        .unwrap();
+        let _ = crate::detection::poll(&d.shared).unwrap();
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Asking
+        );
         let (answer, prompt) = std::sync::mpsc::channel();
         d.set_setup_devices(
             Arc::new(SlowPrompt(Mutex::new(prompt))),
@@ -14466,6 +14681,232 @@ pub(crate) mod tests {
         });
         t1.await.unwrap();
         t2.await.unwrap();
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_thread_reactor_stays_responsive_while_session_lock_is_held() {
+        use std::sync::mpsc;
+
+        struct CachedIdleMic;
+        impl broscribe_platform::MicUsageMonitor for CachedIdleMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<broscribe_platform::MicUser>> {
+                Ok(Vec::new())
+            }
+            fn try_mic_users_nonblocking(
+                &self,
+            ) -> Option<broscribe_platform::Result<Vec<broscribe_platform::MicUser>>> {
+                Some(Ok(Vec::new()))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        d.start_detection(
+            Box::new(CachedIdleMic),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::new()),
+        )
+        .unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let shared = Arc::clone(&d.shared);
+        let holder = std::thread::spawn(move || {
+            let _guard = lock(&shared.session);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        locked_rx.recv().unwrap();
+
+        // Lock-free `is_recording()` must return immediately even while another
+        // thread holds `s.session` (covers post-poll check in `detection::tick`
+        // and the reader poll loop on the current-thread reactor).
+        assert!(!d.shared.is_recording());
+
+        let tick_daemon = d.clone();
+        let tick_task = tokio::spawn(async move {
+            crate::detection::tick(&tick_daemon).await;
+        });
+        // Give `tick_task` a chance to poll on this current-thread reactor.
+        tokio::task::yield_now().await;
+
+        let started = Instant::now();
+        let ping = tokio::time::timeout(
+            Duration::from_millis(500),
+            d.handle(Request::new(Call::Ping)),
+        )
+        .await
+        .expect("Ping must not stall while another thread holds s.session");
+        assert!(ping.outcome.is_ok());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "Ping was delayed by {:?} under session lock contention",
+            started.elapsed()
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        tick_task.await.unwrap();
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_ask_to_record_does_not_publish_after_policy_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        d.start_detection(
+            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 42,
+                    bundle_id: Some("us.zoom.xos".into()),
+                    responsible_pid: Some(42),
+                    responsible_bundle_id: Some("us.zoom.xos".into()),
+                },
+            ])),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        )
+        .unwrap();
+
+        let events = crate::detection::poll(&d.shared).unwrap().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, broscribe_detect::DetectEvent::AskUser { app_id, .. } if app_id == "zoom")),
+            "expected AskUser event for zoom, got {events:?}"
+        );
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Asking
+        );
+
+        // While zoom is still `Asking`, `ask_to_record_if_asking` admits the prompt,
+        // and a delayed `expire_prompt_if_not_asking` leaves the valid prompt intact.
+        let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
+        assert_eq!(
+            d.ask_to_record_if_asking(params.clone()).as_deref(),
+            Some("ask-zoom")
+        );
+        assert_eq!(d.state().pending_notifications.len(), 1);
+        d.expire_prompt_if_not_asking("zoom");
+        assert_eq!(
+            d.state().pending_notifications.len(),
+            1,
+            "delayed AskExpired must not drop a prompt while detector is Asking"
+        );
+        d.expire_prompt("zoom");
+        assert!(d.state().pending_notifications.is_empty());
+
+        // Before a delayed `ask_to_record` task runs, policy reloads to `off`.
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"off\"\n");
+        d.reload_detection().await.unwrap();
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Ignored
+        );
+
+        // Delayed prompt publication must see the superseded state and stay silent.
+        assert!(d.ask_to_record_if_asking(params).is_none());
+        assert!(d.state().pending_notifications.is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn notification_ignore_atomically_consumes_prompt_and_detector_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        d.start_detection(
+            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 42,
+                    bundle_id: Some("us.zoom.xos".into()),
+                    responsible_pid: Some(42),
+                    responsible_bundle_id: Some("us.zoom.xos".into()),
+                },
+            ])),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        )
+        .unwrap();
+
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
+        assert_eq!(
+            d.ask_to_record_if_asking(params.clone()).as_deref(),
+            Some("ask-zoom")
+        );
+        let resp = d
+            .handle(Request::new(Call::NotificationAction {
+                notification_id: "ask-zoom".into(),
+                action: "ignore".into(),
+            }))
+            .await;
+        assert!(resp.outcome.is_ok());
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Ignored
+        );
+        assert!(d.ask_to_record_if_asking(params).is_none());
+        assert!(d.state().pending_notifications.is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_ask_prompt_cannot_start_recording_after_policy_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        d.start_detection(
+            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 42,
+                    bundle_id: Some("us.zoom.xos".into()),
+                    responsible_pid: Some(42),
+                    responsible_bundle_id: Some("us.zoom.xos".into()),
+                },
+            ])),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        )
+        .unwrap();
+
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
+        let prompt_id = d
+            .ask_to_record_if_asking(params)
+            .expect("zoom is Asking so prompt must be admitted");
+
+        // Reload policy to `off` without running the async `AskExpired`
+        // handler yet, leaving the stale prompt in `s.pending`.
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"off\"\n");
+        let (_, events) = crate::detection::reload(&d.shared).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, broscribe_detect::DetectEvent::AskExpired { app_id } if app_id == "zoom"))
+        );
+        assert_eq!(d.state().pending_notifications.len(), 1);
+
+        // Answering Record on the stale prompt must fail, dismiss it, and not record.
+        let err = d
+            .handle(Request::new(Call::NotificationAction {
+                notification_id: prompt_id,
+                action: "record".into(),
+            }))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(err.code, MEETING_ENDED);
+        assert!(d.state().pending_notifications.is_empty());
+        assert!(!d.shared.is_recording());
+        assert!(lock(&engine.started).is_empty());
         d.finish().await;
     }
 }

@@ -368,3 +368,38 @@ fn r43_a_journal_folder_without_its_session_record_never_matches() {
     .unwrap();
     assert!(matches!(check(&store, &entry), Check::Matches));
 }
+
+#[test]
+fn file_mark_builder_matches_bytes_mark() {
+    let span = MARK_SPAN as usize;
+    let lengths = [
+        0,
+        1,
+        17,
+        span - 1,
+        span,
+        span + 1,
+        2 * span - 1,
+        2 * span,
+        2 * span + 1,
+        3 * span + 137,
+    ];
+    let chunk_sizes = [1, 7, 1024, span - 13, span, span + 19, 3 * span];
+    for len in lengths {
+        let data: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+            .collect();
+        let expected = bytes_mark(&data);
+        for chunk in chunk_sizes {
+            let mut builder = FileMarkBuilder::new();
+            for part in data.chunks(chunk) {
+                builder.update(part);
+            }
+            assert_eq!(
+                builder.finish(),
+                expected,
+                "mismatch for len={len} chunk={chunk}"
+            );
+        }
+    }
+}

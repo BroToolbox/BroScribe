@@ -2,7 +2,7 @@
 //! On save only the analysis crosses into the ordinary import transaction.
 
 use super::*;
-use crate::analyze::{Turn, analyze_ephemeral, analyze_speech, build_speakers, clusters};
+use crate::analyze::{Turn, analyze_ephemeral_models, analyze_speech, build_speakers, clusters};
 use crate::audio::DecodedAudio;
 use crate::reprocess::speech_models_used;
 use broscribe_core::config::Config;
@@ -137,12 +137,12 @@ pub fn transcribe_file_ephemeral(
     m.models = speech_models_used(&config.profile);
     let analysis = match opts.kind {
         ImportKind::Meeting => {
-            let mut models = provider.load(&config.profile)?;
+            let mut models = provider.load_ephemeral(&config.profile)?;
             if models.asr.accepts_hotwords() {
                 models.asr.set_hotwords(&config.hotwords)?;
             }
             m.models.diarization = Some(config.profile.diarization.clone());
-            analyze_ephemeral(&decoded.samples, &mut models, &m.languages)?
+            analyze_ephemeral_models(&decoded.samples, &mut models, &m.languages)?
         }
         ImportKind::OtherAudio => {
             let mut models = provider.load_speech(&config.profile)?;

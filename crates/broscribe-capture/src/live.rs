@@ -46,10 +46,16 @@ struct TrackQueue {
     seconds: f64,
 }
 
+#[derive(Default)]
+struct FeedState {
+    closed: bool,
+    queues: [TrackQueue; 2],
+}
+
 /// Bounded drop-oldest queue per track.
 pub struct LiveFeed {
     capacity_s: f64,
-    queues: Mutex<[TrackQueue; 2]>,
+    state: Mutex<FeedState>,
     ready: Condvar,
 }
 
@@ -58,26 +64,36 @@ impl LiveFeed {
     pub fn new(capacity_s: f64) -> Self {
         Self {
             capacity_s: capacity_s.max(0.1),
-            queues: Mutex::new([TrackQueue::default(), TrackQueue::default()]),
+            state: Mutex::new(FeedState::default()),
             ready: Condvar::new(),
         }
     }
 
+    /// Signals shutdown so any waiter in [`Self::pop_timeout`] wakes at once
+    /// after draining queued items instead of sleeping until its poll timeout.
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+
     /// Queues a journaled block; drops the oldest audio when full.
     pub fn push(&self, audio: LiveAudio) {
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let q = &mut queues[audio.track.index()];
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let q = &mut state.queues[audio.track.index()];
         q.seconds += audio.duration_s();
         q.items.push_back(LiveItem::Audio(audio));
         while q.seconds > self.capacity_s {
             // The oldest audio item, possibly behind a leading gap.
             let Some(pos) = q.items.iter().position(|i| matches!(i, LiveItem::Audio(_))) else {
+                q.seconds = 0.0;
                 break;
             };
             let Some(LiveItem::Audio(old)) = q.items.remove(pos) else {
                 break;
             };
-            q.seconds -= old.duration_s();
+            q.seconds = (q.seconds - old.duration_s()).max(0.0);
             let (from, to) = (old.start_s, old.start_s + old.duration_s());
             // Merge with a gap right before it, else insert one in its place.
             match pos.checked_sub(1).and_then(|p| q.items.get_mut(p)) {
@@ -92,18 +108,20 @@ impl LiveFeed {
                 ),
             }
         }
-        drop(queues);
-        self.ready.notify_all();
+        drop(state);
+        self.ready.notify_one();
     }
 
     /// The oldest item of either track (mic first on ties), waiting up to
     /// `timeout` for one.
     pub fn pop_timeout(&self, timeout: Duration) -> Option<LiveItem> {
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-        if queues.iter().all(|q| q.items.is_empty()) {
-            queues = self
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed && state.queues.iter().all(|q| q.items.is_empty()) {
+            state = self
                 .ready
-                .wait_timeout_while(queues, timeout, |qs| qs.iter().all(|q| q.items.is_empty()))
+                .wait_timeout_while(state, timeout, |s| {
+                    !s.closed && s.queues.iter().all(|q| q.items.is_empty())
+                })
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -113,16 +131,20 @@ impl LiveFeed {
                 LiveItem::Gap { from_s, .. } => *from_s,
             })
         };
-        let pick = match (start(&queues[0]), start(&queues[1])) {
+        let pick = match (start(&state.queues[0]), start(&state.queues[1])) {
             (Some(a), Some(b)) => usize::from(b < a),
             (Some(_), None) => 0,
             (None, Some(_)) => 1,
             (None, None) => return None,
         };
-        let q = &mut queues[pick];
+        let q = &mut state.queues[pick];
         let item = q.items.pop_front()?;
         if let LiveItem::Audio(a) = &item {
-            q.seconds -= a.duration_s();
+            q.seconds = if q.items.iter().any(|i| matches!(i, LiveItem::Audio(_))) {
+                (q.seconds - a.duration_s()).max(0.0)
+            } else {
+                0.0
+            };
         }
         Some(item)
     }
@@ -147,7 +169,7 @@ mod tests {
         for i in 0..6 {
             feed.push(block(Track::Mic, f64::from(i)));
         }
-        assert!(feed.queues.lock().unwrap()[0].seconds <= 3.0 + 1e-9);
+        assert!(feed.state.lock().unwrap().queues[0].seconds <= 3.0 + 1e-9);
         let first = feed.pop_timeout(Duration::ZERO).unwrap();
         assert_eq!(
             first,
@@ -192,8 +214,26 @@ mod tests {
         for i in 0..10_000 {
             feed.push(block(Track::System, f64::from(i)));
         }
-        let queues = feed.queues.lock().unwrap();
+        let state = feed.state.lock().unwrap();
         // Two seconds of audio plus one merged gap.
-        assert!(queues[1].items.len() <= 3, "{}", queues[1].items.len());
+        assert!(
+            state.queues[1].items.len() <= 3,
+            "{}",
+            state.queues[1].items.len()
+        );
+    }
+
+    #[test]
+    fn close_wakes_waiter_immediately_after_draining() {
+        let feed = std::sync::Arc::new(LiveFeed::new(5.0));
+        feed.push(block(Track::Mic, 0.0));
+        feed.close();
+        assert!(matches!(
+            feed.pop_timeout(Duration::from_secs(5)),
+            Some(LiveItem::Audio(_))
+        ));
+        let start = std::time::Instant::now();
+        assert!(feed.pop_timeout(Duration::from_secs(5)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

@@ -422,22 +422,26 @@ impl PreviewBoard {
         if named.is_some() {
             status = LiveTurnStatus::Named;
         }
-        let next = LiveTurn {
-            epoch: derived.epoch,
-            status,
-            unresolved: derived.unresolved,
-            voice: derived.voice,
-            suggestion: derived.suggestion,
-            named,
-            evidence: self.evidence.clone(),
-            ..turn.clone()
-        };
-        if next == *turn {
+        if turn.epoch == derived.epoch
+            && turn.status == status
+            && turn.unresolved == derived.unresolved
+            && turn.voice == derived.voice
+            && turn.suggestion == derived.suggestion
+            && turn.named == named
+            && turn.evidence == self.evidence
+        {
             return None;
         }
-        let revision = turn.revision + 1;
-        self.turns[idx] = LiveTurn { revision, ..next };
-        Some(wire_turn(&self.turns[idx]))
+        let turn = &mut self.turns[idx];
+        turn.revision += 1;
+        turn.epoch = derived.epoch;
+        turn.status = status;
+        turn.unresolved = derived.unresolved;
+        turn.voice = derived.voice;
+        turn.suggestion = derived.suggestion;
+        turn.named = named;
+        turn.evidence.clone_from(&self.evidence);
+        Some(wire_turn(turn))
     }
 
     /// Who the turn's words fall on, from the retained spans.

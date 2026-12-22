@@ -411,6 +411,134 @@ fn list_batches(queue: &Queue) -> Result<Vec<BatchFile>> {
     Ok(out)
 }
 
+/// Checks whether an unreadable meeting folder may correspond to this manifest entry.
+fn unreadable_suspicion(
+    dir: &Path,
+    hash: &EntryHash,
+    hashes: &[&str],
+    source_id: Option<&str>,
+) -> Result<Option<crate::finish::Suspicion>> {
+    use crate::finish::{Sought, Suspicion};
+    if crate::finish::holds_audio(dir, &hash.sha256, hash.bytes)? {
+        return Ok(Some(Suspicion::Named));
+    }
+    Ok(crate::finish::suspicion(
+        dir,
+        Sought::Entry { hashes, source_id },
+    ))
+}
+
+/// Validates SHA / `source_id` conflict rules and unreadable-folder suspicion.
+fn check_canonical_match(
+    by_sha: Option<(&MeetingId, Option<&str>)>,
+    by_source: Option<&MeetingId>,
+    source_id: Option<&str>,
+    suspect: Option<(&Path, &Error, crate::finish::Suspicion)>,
+) -> Result<()> {
+    let sid = source_id.unwrap_or_default();
+    let matched_source = match (by_sha, by_source) {
+        (Some((a_id, _)), Some(b_id)) if a_id != b_id => {
+            return Err(Error::AlreadyExists(format!(
+                "source_id {sid:?} belongs to meeting {b_id}, but this audio is meeting {a_id}"
+            )));
+        }
+        (Some((a_id, old_sid)), _) => match (source_id, old_sid) {
+            (Some(new), Some(old)) if new != old => {
+                return Err(Error::AlreadyExists(format!(
+                    "this audio is already meeting {a_id} with source_id {old:?}, not {new:?}"
+                )));
+            }
+            _ => Some(old_sid),
+        },
+        (None, Some(b_id)) => {
+            return Err(Error::AlreadyExists(format!(
+                "source_id {sid:?} belongs to meeting {b_id}, which has other audio"
+            )));
+        }
+        (None, None) => None,
+    };
+    let answered =
+        matched_source.is_some_and(|old_sid| source_id.is_none_or(|s| old_sid == Some(s)));
+    match suspect {
+        Some((dir, error, why)) if !answered => {
+            Err(why.refusal(dir, error, "this entry's meeting"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Single-pass index of existing meetings by recording hashes and manifest
+/// `source_id`, used during manifest pre-validation to avoid O(E × M) full
+/// library scans and redundant disk reads.
+struct CanonicalIndex {
+    /// Maps each recording/source hash to `(dir_order, meeting_id, manifest_source_id)`
+    /// for the first directory carrying that hash so multi-hash lookup preserves
+    /// exact directory-order precedence with [`canonical_meeting`].
+    by_sha: std::collections::HashMap<String, (usize, MeetingId, Option<String>)>,
+    by_source: std::collections::HashMap<String, MeetingId>,
+    unreadable: Vec<(PathBuf, Error)>,
+}
+
+impl CanonicalIndex {
+    fn build(lib: &Library) -> Result<Self> {
+        let mut by_sha = std::collections::HashMap::new();
+        let mut by_source = std::collections::HashMap::new();
+        let mut unreadable = Vec::new();
+        for (dir_idx, dir) in lib.list_meeting_dirs()?.into_iter().enumerate() {
+            let m = match lib.load_meeting_without_segments_at(&dir) {
+                Ok(m) => m,
+                Err(error) => {
+                    unreadable.push((dir, error));
+                    continue;
+                }
+            };
+            let sid = manifest_source_id(&m).map(str::to_owned);
+            if let Some(r) = &m.recording {
+                by_sha
+                    .entry(r.sha256.clone())
+                    .or_insert_with(|| (dir_idx, m.id.clone(), sid.clone()));
+                if let Some(src) = &r.source_sha256 {
+                    by_sha
+                        .entry(src.clone())
+                        .or_insert_with(|| (dir_idx, m.id.clone(), sid.clone()));
+                }
+            }
+            if let Some(sid) = sid {
+                by_source.entry(sid).or_insert(m.id);
+            }
+        }
+        Ok(Self {
+            by_sha,
+            by_source,
+            unreadable,
+        })
+    }
+
+    fn check(&self, hash: &EntryHash, source_id: Option<&str>) -> Result<()> {
+        let hashes: Vec<&str> = std::iter::once(&hash.sha256)
+            .chain(&hash.legacy)
+            .map(String::as_str)
+            .collect();
+        let by_sha = hashes
+            .iter()
+            .filter_map(|h| self.by_sha.get(*h))
+            .min_by_key(|(idx, _, _)| *idx)
+            .map(|(_, id, sid)| (id, sid.as_deref()));
+        let by_source = source_id.and_then(|sid| self.by_source.get(sid));
+        let mut suspect = None;
+        for (dir, error) in &self.unreadable {
+            if suspect.is_none() {
+                if let Some(why) = unreadable_suspicion(dir, hash, &hashes, source_id)? {
+                    suspect = Some((dir.as_path(), error, why));
+                } else {
+                    tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+                }
+            }
+        }
+        check_canonical_match(by_sha, by_source, source_id, suspect)
+    }
+}
+
 /// The library meeting a manifest entry is, decided by the library files:
 /// the meeting with this entry's audio ([`EntryHash::matches`]), else none.
 /// `already_exists` when the entry's `source_id` belongs to a meeting with
@@ -431,32 +559,19 @@ fn canonical_meeting(
     hash: &EntryHash,
     source_id: Option<&str>,
 ) -> Result<Option<Meeting>> {
-    use crate::finish::{Sought, Suspicion};
     let hashes: Vec<&str> = std::iter::once(&hash.sha256)
         .chain(&hash.legacy)
         .map(String::as_str)
         .collect();
-    let judge = |dir: &Path| -> Result<Option<Suspicion>> {
-        if crate::finish::holds_audio(dir, &hash.sha256, hash.bytes)? {
-            return Ok(Some(Suspicion::Named));
-        }
-        Ok(crate::finish::suspicion(
-            dir,
-            Sought::Entry {
-                hashes: &hashes,
-                source_id,
-            },
-        ))
-    };
-    let mut by_sha: Option<Meeting> = None;
-    let mut by_source: Option<Meeting> = None;
-    let mut suspect: Option<(PathBuf, Error, Suspicion)> = None;
+    let mut by_sha: Option<PathBuf> = None;
+    let mut by_source: Option<MeetingId> = None;
+    let mut suspect: Option<(PathBuf, Error, crate::finish::Suspicion)> = None;
     for dir in lib.list_meeting_dirs()? {
-        let m = match lib.load_meeting_at(&dir) {
+        let m = match lib.load_meeting_without_segments_at(&dir) {
             Ok(m) => m,
             Err(error) => {
                 if suspect.is_none()
-                    && let Some(why) = judge(&dir)?
+                    && let Some(why) = unreadable_suspicion(&dir, hash, &hashes, source_id)?
                 {
                     suspect = Some((dir, error, why));
                 } else {
@@ -465,43 +580,23 @@ fn canonical_meeting(
                 continue;
             }
         };
-        let sha_match = m.recording.as_ref().is_some_and(|r| hash.matches(r));
-        let source_match = source_id.is_some() && manifest_source_id(&m) == source_id;
-        if source_match && by_source.is_none() {
-            by_source = Some(m.clone());
+        if source_id.is_some() && manifest_source_id(&m) == source_id && by_source.is_none() {
+            by_source = Some(m.id.clone());
         }
-        if sha_match && by_sha.is_none() {
-            by_sha = Some(m);
+        if m.recording.as_ref().is_some_and(|r| hash.matches(r)) && by_sha.is_none() {
+            by_sha = Some(dir);
         }
     }
-    let sid = source_id.unwrap_or_default();
-    let found = match (by_sha, by_source) {
-        (Some(a), Some(b)) if a.id != b.id => Err(Error::AlreadyExists(format!(
-            "source_id {sid:?} belongs to meeting {}, but this audio is meeting {}",
-            b.id, a.id
-        ))),
-        (Some(a), _) => match (source_id, manifest_source_id(&a)) {
-            (Some(new), Some(old)) if new != old => Err(Error::AlreadyExists(format!(
-                "this audio is already meeting {} with source_id {old:?}, not {new:?}",
-                a.id
-            ))),
-            _ => Ok(Some(a)),
-        },
-        (None, Some(b)) => Err(Error::AlreadyExists(format!(
-            "source_id {sid:?} belongs to meeting {}, which has other audio",
-            b.id
-        ))),
-        (None, None) => Ok(None),
-    }?;
-    let answered = found
-        .as_ref()
-        .is_some_and(|a| source_id.is_none_or(|s| manifest_source_id(a) == Some(s)));
-    match suspect {
-        Some((dir, error, why)) if !answered => {
-            Err(why.refusal(&dir, &error, "this entry's meeting"))
-        }
-        _ => Ok(found),
-    }
+    let by_sha = by_sha.map(|d| lib.load_meeting_at(&d)).transpose()?;
+    check_canonical_match(
+        by_sha.as_ref().map(|m| (&m.id, manifest_source_id(m))),
+        by_source.as_ref(),
+        source_id,
+        suspect
+            .as_ref()
+            .map(|(dir, error, why)| (dir.as_path(), error, *why)),
+    )?;
+    Ok(by_sha)
 }
 
 /// The model of a speaker centroid that is not `model`, if any.
@@ -587,6 +682,7 @@ fn import_manifest_inner(
     // Two entries that resolve to one job key (the same recording without a
     // `source_id`) would share a job and lose all but one entry's hints: the
     // later one is reported as its own failure instead.
+    let canonical_index = CanonicalIndex::build(env.lib)?;
     let mut keys: BTreeMap<String, usize> = BTreeMap::new();
     let inputs: Vec<_> = manifest
         .meetings
@@ -602,7 +698,7 @@ fn import_manifest_inner(
                 return Err(Error::NotFound(e.audio_path.display().to_string()));
             }
             let hash = entry_hash(e)?;
-            canonical_meeting(env.lib, &hash, e.source_id.as_deref())?;
+            canonical_index.check(&hash, e.source_id.as_deref())?;
             let key = e.source_id.clone().unwrap_or_else(|| hash.sha256.clone());
             if let Some(first) = keys.get(&key) {
                 return Err(Error::InvalidManifest(format!(
@@ -858,9 +954,12 @@ fn import_languages(env: &Env<'_>, entry: &ManifestMeeting, duration_s: f64) -> 
         .collect()
 }
 
-fn embed_source_hints(
+#[allow(clippy::too_many_arguments)]
+fn embed_one_source_hints(
     entry: &ManifestMeeting,
-    audio: &[Vec<f32>],
+    i: usize,
+    source: &crate::manifest::ManifestSource,
+    samples: &[f32],
     turns: &[crate::analyze::Turn],
     speakers: &[schema::Speaker],
     known: &[Person],
@@ -869,58 +968,52 @@ fn embed_source_hints(
     Vec<crate::hints::HintPerson>,
     Vec<crate::hints::HintSpeaker>,
 )> {
-    let mut people = Vec::new();
-    let mut labelled = Vec::new();
-    for (i, (source, samples)) in entry.sources.iter().zip(audio).enumerate() {
-        let track = format!("t{i}");
-        let track_speakers: Vec<_> = speakers
-            .iter()
-            .filter(|s| s.track == track)
-            .cloned()
-            .collect();
-        let local_turns: Vec<_> = turns
-            .iter()
-            .filter(|t| track_speakers.iter().any(|s| s.id == t.speaker))
-            .map(|t| crate::analyze::Turn {
-                start: t.start - source.offset_s,
-                end: t.end - source.offset_s,
-                speaker: t.speaker,
-            })
-            .collect();
-        let mut hints = entry.hints.clone();
-        for hint in &mut hints {
-            for range in &mut hint.ranges {
-                range.0 -= source.offset_s;
-                range.1 -= source.offset_s;
-            }
+    let track = format!("t{i}");
+    let track_speakers: Vec<_> = speakers
+        .iter()
+        .filter(|s| s.track == track)
+        .cloned()
+        .collect();
+    let local_turns: Vec<_> = turns
+        .iter()
+        .filter(|t| track_speakers.iter().any(|s| s.id == t.speaker))
+        .map(|t| crate::analyze::Turn {
+            start: t.start - source.offset_s,
+            end: t.end - source.offset_s,
+            speaker: t.speaker,
+        })
+        .collect();
+    let mut hints = entry.hints.clone();
+    for hint in &mut hints {
+        for range in &mut hint.ranges {
+            range.0 -= source.offset_s;
+            range.1 -= source.offset_s;
         }
-        if let Some(hint) = &source.person_hint {
-            hints.push(crate::manifest::SpeakerHint {
-                name: hint.name.clone(),
-                email: hint.email.clone(),
-                is_self: hint.is_self,
-                ranges: vec![(
-                    (0.0f64).max(-source.offset_s),
-                    samples.len() as f64 / 16000.0,
-                )],
-            });
+    }
+    if let Some(hint) = &source.person_hint {
+        hints.push(crate::manifest::SpeakerHint {
+            name: hint.name.clone(),
+            email: hint.email.clone(),
+            is_self: hint.is_self,
+            ranges: vec![(
+                (0.0f64).max(-source.offset_s),
+                samples.len() as f64 / 16000.0,
+            )],
+        });
+    }
+    let groups = group_hints(&hints, known);
+    let (mut people, labelled) = embed_hints(
+        samples,
+        &local_turns,
+        &track_speakers,
+        &groups,
+        models.embedder.as_ref(),
+    )?;
+    for person in &mut people {
+        for sample in &mut person.samples {
+            sample.start += source.offset_s;
+            sample.end += source.offset_s;
         }
-        let groups = group_hints(&hints, known);
-        let (mut p, s) = embed_hints(
-            samples,
-            &local_turns,
-            &track_speakers,
-            &groups,
-            models.embedder.as_ref(),
-        )?;
-        for person in &mut p {
-            for sample in &mut person.samples {
-                sample.start += source.offset_s;
-                sample.end += source.offset_s;
-            }
-        }
-        people.extend(p);
-        labelled.extend(s);
     }
     Ok((people, labelled))
 }
@@ -1212,23 +1305,64 @@ impl Run<'_, '_> {
                 })
                 .into_iter()
                 .collect();
-            let (analysis, audio) = crate::multitrack::analyze_sources_with_audio(
+            let created_at = env.decoders.probe(path).ok().and_then(|i| i.created_at);
+            // Stream every multi-track import (Reference, Copy, and Move) so at
+            // most one independent track's PCM is held in RAM at a time. Copy
+            // and Move spill each track's decoded 16 kHz PCM into a private
+            // auto-unlinked temp file inside the job directory for streaming
+            // multi-track encoding.
+            let mut per_track: Vec<
+                Option<(
+                    Vec<crate::hints::HintPerson>,
+                    Vec<crate::hints::HintSpeaker>,
+                )>,
+            > = vec![None; entry.sources.len()];
+            let spill_for_encode = handling != Handling::Reference && self.encoder.is_some();
+            let mut staged_tracks: Vec<Option<crate::multitrack::StagedTrackPcm>> =
+                (0..entry.sources.len()).map(|_| None).collect();
+            let job_dir = lease.job_dir();
+            let analysis = crate::multitrack::analyze_sources_streaming(
                 env,
                 &entry.sources,
                 models,
                 &languages,
+                None,
+                None,
                 me.as_ref(),
+                |i, samples, analysis, models| {
+                    let embedded = embed_one_source_hints(
+                        entry,
+                        i,
+                        &entry.sources[i],
+                        samples,
+                        &analysis.diar_segments,
+                        &analysis.speakers,
+                        &self.people,
+                        models,
+                    )?;
+                    per_track[i] = Some(embedded);
+                    if spill_for_encode {
+                        staged_tracks[i] = Some(crate::multitrack::StagedTrackPcm::write(
+                            &job_dir,
+                            entry.sources[i].offset_s,
+                            samples,
+                        )?);
+                    }
+                    Ok(())
+                },
             )?;
-            let (people, speakers) = embed_source_hints(
-                entry,
-                &audio,
-                &analysis.diar_segments,
-                &analysis.speakers,
-                &self.people,
-                models,
-            )?;
-            let created_at = env.decoders.probe(path).ok().and_then(|i| i.created_at);
-            (analysis, people, speakers, created_at, Some(audio))
+            let mut people = Vec::new();
+            let mut speakers = Vec::new();
+            for (p, s) in per_track.into_iter().flatten() {
+                people.extend(p);
+                speakers.extend(s);
+            }
+            let staged_pcm = if handling != Handling::Reference {
+                Some(staged_tracks.into_iter().flatten().collect::<Vec<_>>())
+            } else {
+                None
+            };
+            (analysis, people, speakers, created_at, staged_pcm)
         };
 
         let started_at = entry
@@ -1283,7 +1417,7 @@ impl Run<'_, '_> {
         };
         let mut ext = crate::finish::audio_ext(path);
         let owned_audio = source_audio.filter(|_| handling != Handling::Reference);
-        let staged = if let Some(audio) = owned_audio {
+        let staged = if let Some(mut staged_pcm) = owned_audio {
             let encoder = self
                 .encoder
                 .ok_or_else(|| Error::Internal("analysis needs an encoder".into()))?;
@@ -1291,14 +1425,15 @@ impl Run<'_, '_> {
             // This attempt's own file: no other holder writes or removes it.
             let stage = crate::import::StagedAudio::for_encoder(env.lib, lease, encoder)?;
             stage.encode(env.lib, lease, |out| {
-                crate::multitrack::encode_sources(
+                crate::multitrack::encode_staged_sources(
                     env.decoders,
                     &entry.sources,
-                    &audio,
+                    &mut staged_pcm,
                     encoder,
                     out,
                 )
             })?;
+            drop(staged_pcm);
             Some(stage)
         } else if entry.sources.is_empty() {
             let staged = stage_audio(env.lib, lease, path, handling, &ext)?;
@@ -1443,19 +1578,26 @@ impl Run<'_, '_> {
             )?;
             (people, speakers, decoded.info.created_at)
         } else {
-            let audio = entry
-                .sources
-                .iter()
-                .map(|s| crate::multitrack::decode_source(env.decoders, s))
-                .collect::<Result<Vec<_>>>()?;
-            let (people, speakers) = embed_source_hints(
-                entry,
-                &audio,
-                &segment_runs(existing),
-                &existing.speakers,
-                &self.people,
-                models,
-            )?;
+            // Decode, embed hints, and drop one source track at a time so
+            // existing-meeting hint refreshes stay bounded to one track in RAM.
+            let turns = segment_runs(existing);
+            let mut people = Vec::new();
+            let mut speakers = Vec::new();
+            for (i, source) in entry.sources.iter().enumerate() {
+                let samples = crate::multitrack::decode_source(env.decoders, source)?;
+                let (p, s) = embed_one_source_hints(
+                    entry,
+                    i,
+                    source,
+                    &samples,
+                    &turns,
+                    &existing.speakers,
+                    &self.people,
+                    models,
+                )?;
+                people.extend(p);
+                speakers.extend(s);
+            }
             (
                 people,
                 speakers,

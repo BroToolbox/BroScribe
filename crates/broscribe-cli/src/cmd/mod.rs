@@ -89,11 +89,7 @@ fn format_cli_hint(path: &Path, source: crate::LibrarySource, powershell: bool) 
 
 /// Short canonical-path fingerprint binding a printed command to one library.
 pub(crate) fn library_fingerprint(root: &Path) -> String {
-    broscribe_platform::profile_key(
-        broscribe_platform::stable_path(root)
-            .as_os_str()
-            .as_encoded_bytes(),
-    )
+    broscribe_platform::library_fingerprint(root)
 }
 
 /// Refuses a bound command when the opened library differs from `expected`.

@@ -53,6 +53,7 @@ mod search;
 pub mod vectors;
 pub mod windows;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -81,10 +82,13 @@ pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
 use crate::manual_actions::{self, ManualAction};
-use crate::schema::{Meeting, Person};
+use crate::schema::{
+    ActionStatus, Assignment, Meeting, Person, ProcessingStatus, RecordingState, Source,
+    StatusSource,
+};
 use crate::{
-    Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, library::canonical_file_present,
-    paths,
+    Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx, fsutil,
+    library::canonical_file_present, paths,
 };
 
 /// File in `.index/` listing what [`Index::repair_pending`] must re-index.
@@ -101,8 +105,9 @@ pub struct Index {
     enrichment_name_style: crate::render::NameStyle,
     /// Opened by [`Index::open_readonly`]: writes are refused.
     read_only: bool,
-    /// The vector cache is attached as schema `vec` (read-only).
-    vectors: bool,
+    /// The vector cache is attached as schema `vec` (read-only); `None`
+    /// means lazy-unattached on a read-only connection until first vector use.
+    vectors: Cell<Option<bool>>,
     /// The layout's version: [`INDEX_SCHEMA_VERSION`], or a migratable
     /// older one when a read-only open could not upgrade it.
     /// Queries that need a newer layout check it and return nothing below.
@@ -124,6 +129,13 @@ pub struct RebuildReport {
 }
 
 pub use crate::library::SkippedFile;
+
+/// Pending canonical writes that the search index has not yet absorbed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingReviewState {
+    pub(crate) rebuild: bool,
+    pub(crate) meetings: BTreeSet<MeetingId>,
+}
 
 /// `.index/pending.json`: the meetings and people whose files changed
 /// without (yet) the matching index update.
@@ -438,29 +450,37 @@ impl Index {
     /// rebuild.
     pub fn open(lib_root: &Path) -> Result<Self> {
         let mut conn = open_rw(lib_root)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
-        match schema::stored_version(&tx)? {
-            None => {
-                schema::create(&tx)?;
-                let lib = Library::open_existing(lib_root)?;
-                schema::set_complete(&tx, !has_indexable_files(&lib)?)?;
+        // Fast path: when the index is already at the current schema version
+        // with its identity initialised, skip acquiring a write transaction.
+        let needs_init = match schema::stored_version(&conn)? {
+            Some(v) if v == INDEX_SCHEMA_VERSION => !schema::has_identity(&conn)?,
+            _ => true,
+        };
+        if needs_init {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db)?;
+            match schema::stored_version(&tx)? {
+                None => {
+                    schema::create(&tx)?;
+                    let lib = Library::open_existing(lib_root)?;
+                    schema::set_complete(&tx, !has_indexable_files(&lib)?)?;
+                }
+                Some(v) if schema::is_migratable(v) => schema::migrate(&tx, v).map_err(db)?,
+                Some(v) => {
+                    check_version(v)?;
+                    schema::ensure_identity(&tx)?;
+                }
             }
-            Some(v) if schema::is_migratable(v) => schema::migrate(&tx, v).map_err(db)?,
-            Some(v) => {
-                check_version(v)?;
-                schema::ensure_identity(&tx)?;
-            }
+            tx.commit().map_err(db)?;
         }
-        tx.commit().map_err(db)?;
         Ok(Self {
             conn,
             lib_root: lib_root.to_owned(),
             review_config: crate::config::Config::default(),
             enrichment_name_style: crate::render::NameStyle::Raw,
             read_only: false,
-            vectors: false,
+            vectors: Cell::new(Some(false)),
             version: INDEX_SCHEMA_VERSION,
         })
     }
@@ -509,7 +529,6 @@ impl Index {
         if version < schema::PRECISE_START_VERSION {
             schema::register_start_key(&conn).map_err(db)?;
         }
-        let vectors = attach_vectors(&conn, lib_root);
         conn.execute_batch("PRAGMA query_only = ON").map_err(db)?;
         Ok(Self {
             conn,
@@ -517,7 +536,7 @@ impl Index {
             review_config: crate::config::Config::default(),
             enrichment_name_style: crate::render::NameStyle::Raw,
             read_only: true,
-            vectors,
+            vectors: Cell::new(None),
             version,
         })
     }
@@ -584,8 +603,29 @@ impl Index {
     }
 
     /// Whether the vector cache is attached (read-only connections only).
+    /// Lazily attaches `vectors.sqlite` on first check so non-semantic reads
+    /// never touch the vector database file.
     pub fn vectors_attached(&self) -> bool {
-        self.vectors
+        self.ensure_vectors()
+    }
+
+    /// Lazily attaches the read-only vector cache outside a transaction.
+    pub(super) fn ensure_vectors(&self) -> bool {
+        if let Some(attached) = self.vectors.get() {
+            return attached;
+        }
+        if !self.read_only {
+            return false;
+        }
+        if !self.conn.is_autocommit() {
+            tracing::warn!(
+                "vector cache requested inside an open read transaction before attachment"
+            );
+            return false;
+        }
+        let attached = attach_vectors(&self.conn, &self.lib_root);
+        self.vectors.set(Some(attached));
+        attached
     }
 
     fn dated_meetings(&self) -> &'static str {
@@ -631,6 +671,7 @@ impl Index {
         match schema::stored_version(&t)? {
             Some(INDEX_SCHEMA_VERSION) => {
                 schema::clear(&t)?;
+                schema::ensure_secondary_indexes(&t)?;
                 schema::renew_identity(&t).map_err(db)?;
             }
             None => schema::create(&t)?,
@@ -643,10 +684,13 @@ impl Index {
         let mut report = RebuildReport::default();
         // What this rebuild could not index: still pending afterwards.
         let mut unindexed = PendingRepair::default();
+        let mut people_names: HashMap<PersonId, (String, String)> = HashMap::new();
         for id in person_ids_on_disk(lib)? {
             match lib.load_person(&id) {
                 Ok(person) => {
                     write_person(&t, &person)?;
+                    people_names
+                        .insert(person.id.clone(), (person.name.clone(), fold(&person.name)));
                     report.people += 1;
                 }
                 Err(e) => {
@@ -677,32 +721,90 @@ impl Index {
             scan_indexable_folders(lib, &mut report.skipped)?
         };
         unindexed.rebuild = report.skipped.len() > before_scan;
-        for dir in dirs {
-            let path = dir.join(paths::MEETING_JSON);
-            let meeting = match lib.load_meeting_at(&dir) {
-                Ok(m) => m,
-                Err(e) => {
+
+        // Drop non-PK secondary indexes on meeting-derived tables before bulk
+        // inserts and recreate them bottom-up inside this same transaction.
+        schema::drop_bulk_indexes(&t)?;
+
+        let workers = if dirs.len() >= 16 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 4)
+        } else {
+            1
+        };
+        const BATCH_SIZE: usize = 32;
+        for batch in dirs.chunks(BATCH_SIZE) {
+            let prepared: Vec<Result<PreparedBulkMeeting>> = if workers <= 1 {
+                batch
+                    .iter()
+                    .map(|dir| prepare_bulk_meeting(lib, dir))
+                    .collect()
+            } else {
+                let sub_size = batch.len().div_ceil(workers);
+                let subs: Vec<&[PathBuf]> = batch.chunks(sub_size).collect();
+                let mut slots: Vec<(Vec<Result<PreparedBulkMeeting>>, usize)> =
+                    (0..subs.len()).map(|_| (Vec::new(), 0)).collect();
+                std::thread::scope(|s| {
+                    for (sub, slot) in subs.into_iter().zip(&mut slots) {
+                        s.spawn(move || {
+                            #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                            let reads_before = crate::library::meeting_reads();
+                            slot.0 = sub
+                                .iter()
+                                .map(|dir| prepare_bulk_meeting(lib, dir))
+                                .collect();
+                            #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                            {
+                                slot.1 = crate::library::meeting_reads() - reads_before;
+                            }
+                        });
+                    }
+                });
+                let mut flat = Vec::with_capacity(batch.len());
+                for (items, _reads) in slots {
+                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                    crate::library::add_meeting_reads(_reads);
+                    flat.extend(items);
+                }
+                flat
+            };
+            for (dir, outcome) in batch.iter().zip(prepared) {
+                let path = dir.join(paths::MEETING_JSON);
+                let item = match outcome {
+                    Ok(item) => item,
+                    Err(e) => {
+                        unindexed.rebuild = true;
+                        report.skipped.push(SkippedFile {
+                            path,
+                            error: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                if !seen.insert(item.meeting.id.clone()) {
+                    // A repair by ID would find only one of the folders.
                     unindexed.rebuild = true;
                     report.skipped.push(SkippedFile {
                         path,
-                        error: e.to_string(),
+                        error: format!("duplicate meeting ID {}", item.meeting.id),
                     });
                     continue;
                 }
-            };
-            if !seen.insert(meeting.id.clone()) {
-                // A repair by ID would find only one of the folders.
-                unindexed.rebuild = true;
-                report.skipped.push(SkippedFile {
-                    path,
-                    error: format!("duplicate meeting ID {}", meeting.id),
-                });
-                continue;
+                let utterances = item.meeting.segments.len();
+                report.windows += write_prepared_meeting_bulk(&t, &item, &people_names)?;
+                report.meetings += 1;
+                report.utterances += utterances;
             }
-            report.windows += write_meeting(&t, &meeting, &rel_dir(lib, &dir))?;
-            report.meetings += 1;
-            report.utterances += meeting.segments.len();
         }
+        // Recreate all secondary indexes bottom-up and populate utterances_fts
+        // in one ordered bulk pass inside the same atomic transaction.
+        schema::create_bulk_indexes(&t)?;
+        t.execute(
+            "INSERT INTO utterances_fts(rowid, text) SELECT id, text FROM utterances",
+            [],
+        )
+        .map_err(db)?;
         if review_backfill && let Some(skipped) = report.skipped.first() {
             // Keep the existing keyword rows and revision together. The
             // schema still marks the backfill pending, so it can retry.
@@ -731,10 +833,11 @@ impl Index {
         write_pending(lib.root(), &unindexed)?;
         tx.index_forget_all();
 
-        if VectorCache::path(lib.root()).is_file() {
-            let referenced = text_hashes(&conn)?;
-            report.vectors_pruned = VectorCache::open(lib.root())?.prune(tx, &referenced)?;
-        }
+        // Shrink the 64 MiB writer SQLite page cache before opening
+        // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
+        // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
+        let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
+        report.vectors_pruned = prune_vectors_for(&conn, tx)?;
         Ok(report)
     }
 
@@ -812,7 +915,7 @@ impl Index {
             Ok(pending.rebuild || !pending.people.is_empty())
         };
         let before = incomplete()?;
-        index.read_snapshot(|| {
+        index.read_snapshot_without_vectors(|| {
             let pending = before || incomplete()?;
             Ok((index.list_people()?, pending))
         })
@@ -979,6 +1082,17 @@ impl Index {
         Ok(read_pending(lib_root)?.meetings)
     }
 
+    /// Pending repair state for review queries, including whether a full
+    /// rebuild is required (in which case every meeting must be treated as
+    /// potentially stale in SQLite).
+    pub(crate) fn pending_review_state(lib_root: &Path) -> Result<PendingReviewState> {
+        let pending = read_pending(lib_root)?;
+        Ok(PendingReviewState {
+            rebuild: pending.rebuild,
+            meetings: pending.meetings,
+        })
+    }
+
     /// Makes the index current as [`Index::health`] reads it under the
     /// lock: rebuilds the whole index when it asks for that (a deleted or
     /// recreated incomplete database included; afterwards only what the
@@ -1095,7 +1209,7 @@ impl Index {
         let meetings = health
             .meetings
             .iter()
-            .filter_map(|id| Some((id, lookup.as_ref()?.find(id))));
+            .filter_map(|id| Some((id, lookup.as_ref()?.find_without_words(id))));
         for (id, result) in meetings {
             match result {
                 Ok((dir, meeting)) => {
@@ -1184,11 +1298,7 @@ impl Index {
     /// Drops text-vector cache entries no search window uses any more (after
     /// a meeting was removed); returns how many went.
     pub fn prune_vectors(&mut self, tx: &WriteTx<'_>) -> Result<usize> {
-        if !VectorCache::path(tx.root()).is_file() {
-            return Ok(0);
-        }
-        let referenced = text_hashes(&self.conn)?;
-        VectorCache::open(tx.root())?.prune(tx, &referenced)
+        prune_vectors_for(&self.conn, tx)
     }
 
     /// Replaces the person's rows and refreshes the meetings that mention them.
@@ -1224,7 +1334,21 @@ impl Index {
     /// Runs `f` inside one read transaction, so every statement it runs
     /// sees the same snapshot even while a writer commits; inside a
     /// transaction already open on this connection `f` simply runs in it.
+    /// Ensures the read-only vector cache is attached before opening the
+    /// transaction so vector queries inside `f` behave consistently.
     pub fn read_snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.read_only && self.conn.is_autocommit() {
+            let _ = self.ensure_vectors();
+        }
+        self.read_snapshot_without_vectors(f)
+    }
+
+    /// Internal snapshot helper for non-vector reads so they never touch
+    /// `vectors.sqlite` when no semantic query runs.
+    pub(super) fn read_snapshot_without_vectors<T>(
+        &self,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         if !self.conn.is_autocommit() {
             return f();
         }
@@ -1241,6 +1365,22 @@ impl Index {
         self.conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)
+    }
+}
+
+/// Prunes stale entries from `.index/vectors.sqlite` using an in-SQLite
+/// read-only anti-join when the index path is valid UTF-8, falling back to
+/// hash-set pruning on non-UTF-8 Unix paths.
+fn prune_vectors_for(conn: &Connection, tx: &WriteTx<'_>) -> Result<usize> {
+    if !VectorCache::path(tx.root()).is_file() {
+        return Ok(0);
+    }
+    let index_path = Index::path(tx.root());
+    let mut cache = VectorCache::open(tx.root())?;
+    if index_path.to_str().is_some() {
+        cache.prune_against_index(tx, &index_path)
+    } else {
+        cache.prune(tx, &text_hashes(conn)?)
     }
 }
 
@@ -1362,6 +1502,10 @@ fn open_reader(path: &Path) -> Result<Connection> {
         .or_else(|_| Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY))
         .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    // Short-lived read connections use a 16 MiB page cache so concurrent UI
+    // background queries don't each allocate 64 MiB private heap caches.
+    conn.execute_batch("PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")
+        .map_err(db)?;
     // Closing the last connection would otherwise checkpoint the WAL into
     // the database and delete the `-wal` file: file changes the library
     // watcher reports as index changes, which make views read again.
@@ -1661,6 +1805,8 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
     )
     .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;")
+        .map_err(db)?;
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
     {
         conn.execute_batch("PRAGMA synchronous = OFF").map_err(db)?;
@@ -1677,10 +1823,7 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Case folding for name, alias, e-mail and tag matching (as in `library`).
-fn fold(s: &str) -> String {
-    s.trim().to_lowercase()
-}
+use crate::fold;
 
 /// The snake_case name serde gives a unit enum variant.
 fn enum_str<T: Serialize>(v: &T) -> Result<String> {
@@ -1688,6 +1831,64 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String> {
         Ok(serde_json::Value::String(s)) => Ok(s),
         Ok(other) => Err(Error::Internal(format!("not a unit variant: {other}"))),
         Err(e) => Err(Error::Internal(e.to_string())),
+    }
+}
+
+fn assignment_str(v: Assignment) -> &'static str {
+    match v {
+        Assignment::Confirmed => "confirmed",
+        Assignment::Auto => "auto",
+        Assignment::Suggested => "suggested",
+        Assignment::None => "none",
+    }
+}
+
+fn source_str(v: Source) -> &'static str {
+    match v {
+        Source::Import => "import",
+        Source::Recording => "recording",
+    }
+}
+
+fn processing_status_str(v: ProcessingStatus) -> &'static str {
+    match v {
+        ProcessingStatus::Queued => "queued",
+        ProcessingStatus::Analyzed => "analyzed",
+        ProcessingStatus::Provisional => "provisional",
+        ProcessingStatus::Done => "done",
+        ProcessingStatus::Failed => "failed",
+    }
+}
+
+fn recording_state_str(v: RecordingState) -> &'static str {
+    match v {
+        RecordingState::Available => "available",
+        RecordingState::Missing => "missing",
+        RecordingState::Deleted => "deleted",
+    }
+}
+
+fn person_relation_str(v: PersonRelation) -> &'static str {
+    match v {
+        PersonRelation::Speaker => "speaker",
+        PersonRelation::Line => "line",
+        PersonRelation::Participant => "participant",
+        PersonRelation::LiveReview => "live_review",
+    }
+}
+
+pub(super) fn action_status_str(v: ActionStatus) -> &'static str {
+    match v {
+        ActionStatus::Open => "open",
+        ActionStatus::Done => "done",
+        ActionStatus::Dropped => "dropped",
+    }
+}
+
+pub(super) fn status_source_str(v: StatusSource) -> &'static str {
+    match v {
+        StatusSource::User => "user",
+        StatusSource::Llm => "llm",
     }
 }
 
@@ -1949,62 +2150,197 @@ fn transcript_rows_match(
     Ok(expected.next().is_none())
 }
 
+/// Pre-computed per-meeting derived rows built once for both parallel bulk
+/// rebuilds and incremental meeting updates.
+struct PreparedMeetingData {
+    rel_dir: String,
+    attribution: Vec<crate::ops::SegmentAttribution>,
+    windows: Vec<Window>,
+    window_rev: String,
+    attr_rev: Option<String>,
+    speakers: Vec<PreparedSpeaker>,
+    review_audio_json: Option<String>,
+    has_live_review: bool,
+    has_live_naming: bool,
+}
+
+struct PreparedBulkMeeting {
+    meeting: Meeting,
+    data: PreparedMeetingData,
+}
+
+enum WriteMode<'a> {
+    Bulk {
+        people_names: &'a HashMap<PersonId, (String, String)>,
+    },
+    Incremental,
+}
+
+struct PreparedSpeaker {
+    speaker_id: String,
+    person_id: Option<PersonId>,
+    assignment: &'static str,
+    score: Option<f64>,
+    suggested_person_id: Option<PersonId>,
+    suggested_score: Option<f64>,
+    talk_s: f64,
+    track: String,
+    label: String,
+    review_json: String,
+    check_json: Option<String>,
+}
+
+fn shown_speakers_with_segments(m: &Meeting) -> HashSet<SpeakerId> {
+    let mut set = HashSet::new();
+    for seg in &m.segments {
+        if let Some(id) = seg.speaker {
+            set.insert(crate::ops::effective_speaker(m, id));
+        }
+    }
+    set
+}
+
+fn prepare_meeting_data(
+    m: &Meeting,
+    rel_dir: String,
+    with_attr_rev: bool,
+) -> Result<PreparedMeetingData> {
+    let attribution = crate::ops::effective_attribution(m);
+    let windows = windows::attributed_windows(m, &attribution);
+    let window_rev = window_revision(&windows);
+    let attr_rev = (with_attr_rev && (!m.template_results.is_empty() || m.enrichment.is_some()))
+        .then(|| crate::ops::attribution_revision(m));
+    let has_seg = shown_speakers_with_segments(m);
+    let user_evidence = crate::ops::UserSpeakerEvidence::of(m);
+    let mut needs_audio_presence = false;
+    let mut speakers = Vec::new();
+    for s in crate::ops::effective_speakers(m) {
+        let review = crate::ops::ReviewEvidence::of_with_segment(m, s.id, has_seg.contains(&s.id));
+        needs_audio_presence |= review.needs_audio_presence();
+        let group = crate::ops::GroupEvidence::for_index_with_evidence(m, s.id, &user_evidence)?;
+        let check = crate::ops::CheckEvidence::of(m, s);
+        speakers.push(PreparedSpeaker {
+            speaker_id: s.id.to_string(),
+            person_id: s.person_id.clone(),
+            assignment: assignment_str(s.assignment),
+            score: s.score.map(f64::from),
+            suggested_person_id: s.suggestion.as_ref().map(|x| x.person_id.clone()),
+            suggested_score: s.suggestion.as_ref().map(|x| f64::from(x.score)),
+            talk_s: crate::ops::effective_talk_s(m, s.id),
+            track: s.track.clone(),
+            label: crate::render::unnamed_speaker_label(m, s.id),
+            review_json: projection_json(&(review, group))?,
+            check_json: check.as_ref().map(projection_json).transpose()?,
+        });
+    }
+    let audio = needs_audio_presence
+        .then(|| crate::ops::ReviewAudio::of(m))
+        .flatten();
+    let review_audio_json = audio.as_ref().map(projection_json).transpose()?;
+    let has_live_review = crate::live_identity::has_live_review(m);
+    let has_live_naming = !crate::live_identity::speaker_namings(m).is_empty();
+    Ok(PreparedMeetingData {
+        rel_dir,
+        attribution,
+        windows,
+        window_rev,
+        attr_rev,
+        speakers,
+        review_audio_json,
+        has_live_review,
+        has_live_naming,
+    })
+}
+
+fn prepare_bulk_meeting(lib: &Library, dir: &Path) -> Result<PreparedBulkMeeting> {
+    let meeting = lib.load_meeting_without_words_at(dir)?;
+    let data = prepare_meeting_data(&meeting, rel_dir(lib, dir), true)?;
+    Ok(PreparedBulkMeeting { meeting, data })
+}
+
+fn write_prepared_meeting_bulk(
+    conn: &Connection,
+    prepared: &PreparedBulkMeeting,
+    people_names: &HashMap<PersonId, (String, String)>,
+) -> Result<usize> {
+    write_meeting_rows(
+        conn,
+        &prepared.meeting,
+        &prepared.data,
+        WriteMode::Bulk { people_names },
+    )
+}
+
 /// Writes every row of the meeting; returns its window count. The
 /// transcript rows (windows, utterances, their full text) are rewritten
 /// only when they differ from what is stored.
 fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
+    let data = prepare_meeting_data(m, dir.to_owned(), false)?;
+    write_meeting_rows(conn, m, &data, WriteMode::Incremental)
+}
+
+fn write_meeting_rows(
+    conn: &Connection,
+    m: &Meeting,
+    data: &PreparedMeetingData,
+    mode: WriteMode<'_>,
+) -> Result<usize> {
     let id = m.id.as_str();
-    // A line correction's person, else the named speaker's (confirmed or
-    // auto): the same attribution `meeting.md` shows.
-    let attribution = crate::ops::effective_attribution(m);
-    let windows = windows::attributed_windows(m, &attribution);
-    let mut window_rows: BTreeMap<String, WindowRow> = BTreeMap::new();
-    let mut window_of: HashMap<u32, &str> = HashMap::new();
-    for w in &windows {
-        let (Some(first), Some(last)) = (w.segment_ids.first(), w.segment_ids.last()) else {
-            continue;
-        };
-        window_rows.insert(
-            w.id.clone(),
-            WindowRow {
-                speaker: w.speaker.map(|s| s.to_string()),
-                person: w.person_id.as_ref().map(|p| p.as_str().to_owned()),
-                first: i64::from(*first),
-                last: i64::from(*last),
-                start: w.start,
-                end: w.end,
-                text_sha256: w.text_sha256.clone(),
-            },
-        );
-        for seg in &w.segment_ids {
-            window_of.insert(*seg, &w.id);
+    let mut window_of: HashMap<u32, &str> = HashMap::with_capacity(m.segments.len());
+    for w in &data.windows {
+        for &seg in &w.segment_ids {
+            window_of.insert(seg, w.id.as_str());
         }
     }
-    let utterance_rows: Vec<UtteranceRow> = m
-        .segments
-        .iter()
-        .zip(&attribution)
-        .map(|(seg, who)| UtteranceRow {
-            segment: i64::from(seg.id),
-            speaker: seg
-                .speaker
-                .map(|s| crate::ops::effective_speaker(m, s).to_string()),
-            person: who.person_id.as_ref().map(|p| p.as_str().to_owned()),
-            start: seg.start,
-            end: seg.end,
-            text: seg.text.clone(),
-            window: window_of
-                .get(&seg.id)
-                .copied()
-                .unwrap_or_default()
-                .to_owned(),
-        })
-        .collect();
-    let keep_transcript = transcript_rows_match(conn, id, &window_rows, &utterance_rows)?;
-    if !keep_transcript {
-        delete_transcript_rows(conn, id)?;
-    }
-    delete_meeting_level_rows(conn, id)?;
+
+    let keep_transcript = if matches!(mode, WriteMode::Incremental) {
+        let mut window_rows: BTreeMap<String, WindowRow> = BTreeMap::new();
+        for w in &data.windows {
+            let (Some(first), Some(last)) = (w.segment_ids.first(), w.segment_ids.last()) else {
+                continue;
+            };
+            window_rows.insert(
+                w.id.clone(),
+                WindowRow {
+                    speaker: w.speaker.map(|s| s.to_string()),
+                    person: w.person_id.as_ref().map(|p| p.as_str().to_owned()),
+                    first: i64::from(*first),
+                    last: i64::from(*last),
+                    start: w.start,
+                    end: w.end,
+                    text_sha256: w.text_sha256.clone(),
+                },
+            );
+        }
+        let utterance_rows: Vec<UtteranceRow> = m
+            .segments
+            .iter()
+            .zip(&data.attribution)
+            .map(|(seg, who)| UtteranceRow {
+                segment: i64::from(seg.id),
+                speaker: seg
+                    .speaker
+                    .map(|s| crate::ops::effective_speaker(m, s).to_string()),
+                person: who.person_id.as_ref().map(|p| p.as_str().to_owned()),
+                start: seg.start,
+                end: seg.end,
+                text: seg.text.clone(),
+                window: window_of
+                    .get(&seg.id)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+            .collect();
+        let matches = transcript_rows_match(conn, id, &window_rows, &utterance_rows)?;
+        if !matches {
+            delete_transcript_rows(conn, id)?;
+        }
+        delete_meeting_level_rows(conn, id)?;
+        matches
+    } else {
+        false
+    };
 
     let mut languages: Vec<&str> = Vec::new();
     for span in &m.languages {
@@ -2013,118 +2349,153 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
         }
     }
     let language = (!languages.is_empty()).then(|| languages.join(","));
-    let recording_state = m
-        .recording
-        .as_ref()
-        .map(|r| enum_str(&r.state))
-        .transpose()?;
-    let mut needs_audio_presence = false;
-    // One row per shown speaker, with the group's effective talk time.
-    for s in crate::ops::effective_speakers(m) {
-        let review = crate::ops::ReviewEvidence::of(m, s.id);
-        needs_audio_presence |= review.needs_audio_presence();
-        let group = crate::ops::GroupEvidence::for_index(m, s.id)?;
-        let check = crate::ops::CheckEvidence::of(m, s);
-        conn.execute(
-            "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
-                                             suggested_person_id, suggested_score, talk_s,
-                                             track, label, review_evidence, check_evidence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                id,
-                s.id.to_string(),
-                s.person_id.as_ref().map(PersonId::as_str),
-                enum_str(&s.assignment)?,
-                s.score.map(f64::from),
-                s.suggestion.as_ref().map(|x| x.person_id.as_str()),
-                s.suggestion.as_ref().map(|x| f64::from(x.score)),
-                crate::ops::effective_talk_s(m, s.id),
-                s.track,
-                crate::render::unnamed_speaker_label(m, s.id),
-                projection_json(&(review, group))?,
-                check.as_ref().map(projection_json).transpose()?,
-            ],
-        )
-        .map_err(db)?;
+    let recording_state = m.recording.as_ref().map(|r| recording_state_str(r.state));
+    if !data.speakers.is_empty() {
+        let mut speaker_stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
+                                                 suggested_person_id, suggested_score, talk_s,
+                                                 track, label, review_evidence, check_evidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .map_err(db)?;
+        for s in &data.speakers {
+            speaker_stmt
+                .execute(params![
+                    id,
+                    s.speaker_id,
+                    s.person_id.as_ref().map(PersonId::as_str),
+                    s.assignment,
+                    s.score,
+                    s.suggested_person_id.as_ref().map(PersonId::as_str),
+                    s.suggested_score,
+                    s.talk_s,
+                    s.track,
+                    s.label,
+                    s.review_json,
+                    s.check_json,
+                ])
+                .map_err(db)?;
+        }
     }
-    let session = (m.source == crate::schema::Source::Recording
-        && m.processing.status == crate::schema::ProcessingStatus::Provisional)
+    let session = (m.source == Source::Recording
+        && m.processing.status == ProcessingStatus::Provisional)
         .then(|| m.source_id.as_deref()?.strip_prefix("recording:"))
         .flatten();
-    let audio = needs_audio_presence
-        .then(|| crate::ops::ReviewAudio::of(m))
-        .flatten();
-    conn.execute(
-        "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
-                              app, app_fold, language, recording_state, processing_status,
-                              window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        params![
-            id,
-            dir,
-            m.title,
-            m.started_at.to_rfc3339(),
-            schema::start_key(&m.started_at),
-            m.duration_s,
-            enum_str(&m.source)?,
-            m.app,
-            m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
-            language,
-            recording_state,
-            enum_str(&m.processing.status)?,
-            window_revision(&windows),
-            m.setup,
-            crate::live_identity::has_live_review(m),
-            audio.as_ref().map(projection_json).transpose()?,
-            session,
-            !crate::live_identity::speaker_namings(m).is_empty(),
-            m.import_kind.as_str(),
-        ],
-    )
-    .map_err(db)?;
+    {
+        let mut meeting_stmt = conn
+            .prepare_cached(
+                "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
+                                      app, app_fold, language, recording_state, processing_status,
+                                      window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            )
+            .map_err(db)?;
+        meeting_stmt
+            .execute(params![
+                id,
+                data.rel_dir,
+                m.title,
+                m.started_at.to_rfc3339(),
+                schema::start_key(&m.started_at),
+                m.duration_s,
+                source_str(m.source),
+                m.app,
+                m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
+                language,
+                recording_state,
+                processing_status_str(m.processing.status),
+                data.window_rev,
+                m.setup,
+                data.has_live_review,
+                data.review_audio_json,
+                session,
+                data.has_live_naming,
+                m.import_kind.as_str(),
+            ])
+            .map_err(db)?;
+    }
 
     // Displayed tags: user ∪ enrichment − removed (plan §10.3).
-    for tag in &m.effective_tags() {
-        let folded = fold(tag);
-        if folded.is_empty() {
-            continue;
+    let is_bulk = matches!(mode, WriteMode::Bulk { .. });
+    let mut fts_tags: Vec<(String, String)> = Vec::new();
+    {
+        let tags = m.effective_tags();
+        if !tags.is_empty() {
+            let mut seen_folds: HashSet<String> = if is_bulk {
+                HashSet::with_capacity(tags.len())
+            } else {
+                HashSet::new()
+            };
+            let mut tag_stmt = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(db)?;
+            for tag in &tags {
+                let folded = fold(tag);
+                if !folded.is_empty() {
+                    let trimmed = tag.trim();
+                    tag_stmt.execute(params![id, trimmed, folded]).map_err(db)?;
+                    if is_bulk && seen_folds.insert(folded.clone()) {
+                        fts_tags.push((folded, trimmed.to_owned()));
+                    }
+                }
+            }
+            if !fts_tags.is_empty() {
+                fts_tags.sort_by(|a, b| a.0.cmp(&b.0));
+            }
         }
-        conn.execute(
-            "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
-            params![id, tag.trim(), folded],
-        )
-        .map_err(db)?;
     }
 
-    for p in &m.participants {
-        conn.execute(
-            "INSERT INTO participants(meeting_id, name, name_fold, email, email_fold,
-                                      person_id, is_self)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                id,
-                p.name,
-                p.name.as_deref().map(fold),
-                p.email,
-                p.email.as_deref().map(fold),
-                p.person_id.as_ref().map(PersonId::as_str),
-                p.is_self,
-            ],
-        )
-        .map_err(db)?;
+    let mut fts_participants: Vec<String> = Vec::new();
+    let mut fts_person_ids: HashSet<&PersonId> = HashSet::new();
+    if !m.participants.is_empty() {
+        let mut participant_stmt = conn
+            .prepare_cached(
+                "INSERT INTO participants(meeting_id, name, name_fold, email, email_fold,
+                                          person_id, is_self)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(db)?;
+        for p in &m.participants {
+            participant_stmt
+                .execute(params![
+                    id,
+                    p.name,
+                    p.name.as_deref().map(fold),
+                    p.email,
+                    p.email.as_deref().map(fold),
+                    p.person_id.as_ref().map(PersonId::as_str),
+                    p.is_self,
+                ])
+                .map_err(db)?;
+            if is_bulk {
+                fts_participants.push(format!(
+                    "{} {}",
+                    p.name.as_deref().unwrap_or(""),
+                    p.email.as_deref().unwrap_or("")
+                ));
+                if let Some(pid) = &p.person_id {
+                    fts_person_ids.insert(pid);
+                }
+            }
+        }
     }
 
-    // The people the meeting relates to, for `Index::person_meeting_candidates`:
-    // named shown speakers, attributed lines, linked participants and the
-    // targets of live decisions awaiting review (a candidate, never a
-    // name the transcript shows).
     let mut relations: BTreeSet<(&PersonId, PersonRelation)> = BTreeSet::new();
     for s in crate::ops::effective_speakers(m) {
         if let Some(p) = s.named_person() {
             relations.insert((p, PersonRelation::Speaker));
+            if is_bulk {
+                fts_person_ids.insert(p);
+            }
         }
     }
-    for a in &attribution {
+    for a in &data.attribution {
+        if is_bulk && let Some(p) = &a.person_id {
+            fts_person_ids.insert(p);
+        }
         if let Some(p) = a.line_person() {
             relations.insert((p, PersonRelation::Line));
         }
@@ -2137,57 +2508,122 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
             relations.insert((p, PersonRelation::LiveReview));
         }
     }
-    for (person, relation) in relations {
-        conn.execute(
-            "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES (?1, ?2, ?3)",
-            params![person.as_str(), id, enum_str(&relation)?],
-        )
-        .map_err(db)?;
+    if !relations.is_empty() {
+        let mut rel_stmt = conn
+            .prepare_cached(
+                "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(db)?;
+        for (person, relation) in relations {
+            rel_stmt
+                .execute(params![person.as_str(), id, person_relation_str(relation)])
+                .map_err(db)?;
+        }
     }
 
     if !keep_transcript {
-        for (wid, w) in &window_rows {
-            conn.execute(
-                "INSERT OR REPLACE INTO windows(id, meeting_id, speaker_id, person_id,
-                                                first_segment, last_segment, start_s, end_s,
-                                                text_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    wid,
-                    id,
-                    w.speaker,
-                    w.person,
-                    w.first,
-                    w.last,
-                    w.start,
-                    w.end,
-                    w.text_sha256,
-                ],
-            )
-            .map_err(db)?;
+        if !data.windows.is_empty() {
+            let mut win_stmt = conn
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO windows(id, meeting_id, speaker_id, person_id,
+                                                    first_segment, last_segment, start_s, end_s,
+                                                    text_sha256)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(db)?;
+            for w in &data.windows {
+                let (Some(&first), Some(&last)) = (w.segment_ids.first(), w.segment_ids.last())
+                else {
+                    continue;
+                };
+                win_stmt
+                    .execute(params![
+                        w.id,
+                        id,
+                        w.speaker.map(|s| s.to_string()),
+                        w.person_id.as_ref().map(PersonId::as_str),
+                        i64::from(first),
+                        i64::from(last),
+                        w.start,
+                        w.end,
+                        w.text_sha256,
+                    ])
+                    .map_err(db)?;
+            }
         }
-        for u in &utterance_rows {
-            conn.execute(
-                "INSERT INTO utterances(meeting_id, segment_id, speaker_id, person_id,
-                                        start_s, end_s, text, window_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    id, u.segment, u.speaker, u.person, u.start, u.end, u.text, u.window,
-                ],
-            )
-            .map_err(db)?;
+        if !m.segments.is_empty() {
+            let mut utt_stmt = conn
+                .prepare_cached(
+                    "INSERT INTO utterances(meeting_id, segment_id, speaker_id, person_id,
+                                            start_s, end_s, text, window_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(db)?;
+            for (seg, who) in m.segments.iter().zip(&data.attribution) {
+                let spk = seg
+                    .speaker
+                    .map(|s| crate::ops::effective_speaker(m, s).to_string());
+                let wid = window_of.get(&seg.id).copied().unwrap_or_default();
+                utt_stmt
+                    .execute(params![
+                        id,
+                        i64::from(seg.id),
+                        spk,
+                        who.person_id.as_ref().map(PersonId::as_str),
+                        seg.start,
+                        seg.end,
+                        seg.text,
+                        wid,
+                    ])
+                    .map_err(db)?;
+            }
+            if matches!(mode, WriteMode::Incremental) {
+                conn.prepare_cached(
+                    "INSERT INTO utterances_fts(rowid, text)
+                     SELECT id, text FROM utterances WHERE meeting_id = ?1",
+                )
+                .map_err(db)?
+                .execute([id])
+                .map_err(db)?;
+            }
         }
-        conn.execute(
-            "INSERT INTO utterances_fts(rowid, text)
-             SELECT id, text FROM utterances WHERE meeting_id = ?1",
-            [id],
-        )
-        .map_err(db)?;
     }
 
-    refresh_meeting_fts(conn, id)?;
-    enrichment::write_rows(conn, m)?;
-    Ok(windows.len())
+    match mode {
+        WriteMode::Bulk { people_names } => {
+            let mut linked_names: Vec<(&str, &str, &str)> = fts_person_ids
+                .into_iter()
+                .filter_map(|pid| {
+                    people_names
+                        .get(pid)
+                        .map(|(name, folded)| (folded.as_str(), pid.as_str(), name.as_str()))
+                })
+                .collect();
+            linked_names.sort_unstable();
+            fts_participants.extend(linked_names.into_iter().map(|(_, _, name)| name.to_owned()));
+            let tags_joined = fts_tags
+                .iter()
+                .map(|(_, tag)| tag.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            conn.prepare_cached(
+                "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(db)?
+            .execute(params![
+                id,
+                m.title.as_deref().unwrap_or_default(),
+                tags_joined,
+                fts_participants.join(" "),
+            ])
+            .map_err(db)?;
+        }
+        WriteMode::Incremental => refresh_meeting_fts_inner(conn, id, false)?,
+    }
+
+    enrichment::write_rows(conn, m, &data.window_rev, data.attr_rev.as_deref())?;
+    Ok(data.windows.len())
 }
 
 fn projection_json(value: &impl Serialize) -> Result<String> {
@@ -2197,16 +2633,25 @@ fn projection_json(value: &impl Serialize) -> Result<String> {
 /// Rewrites the meeting's `meetings_fts` row from the other tables: title,
 /// tags, participants (names, e-mails, linked people) and named speakers.
 fn refresh_meeting_fts(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("DELETE FROM meetings_fts WHERE meeting_id = ?1", [id])
-        .map_err(db)?;
-    let title: Option<String> =
-        match conn.query_row("SELECT title FROM meetings WHERE id = ?1", [id], |r| {
-            r.get(0)
-        }) {
-            Ok(t) => t,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
-            Err(e) => return Err(db(e)),
-        };
+    refresh_meeting_fts_inner(conn, id, true)
+}
+
+fn refresh_meeting_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
+    if delete_existing {
+        conn.prepare_cached("DELETE FROM meetings_fts WHERE meeting_id = ?1")
+            .map_err(db)?
+            .execute([id])
+            .map_err(db)?;
+    }
+    let title: Option<String> = match conn
+        .prepare_cached("SELECT title FROM meetings WHERE id = ?1")
+        .map_err(db)?
+        .query_row([id], |r| r.get(0))
+    {
+        Ok(t) => t,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
+        Err(e) => return Err(db(e)),
+    };
     let tags = collect_strings(
         conn,
         "SELECT tag FROM tags WHERE meeting_id = ?1 ORDER BY tag_fold",
@@ -2234,22 +2679,23 @@ fn refresh_meeting_fts(conn: &Connection, id: &str) -> Result<()> {
          ORDER BY name_fold, id",
         id,
     )?);
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
          VALUES (?1, ?2, ?3, ?4)",
-        params![
-            id,
-            title.unwrap_or_default(),
-            tags.join(" "),
-            participants.join(" ")
-        ],
     )
+    .map_err(db)?
+    .execute(params![
+        id,
+        title.unwrap_or_default(),
+        tags.join(" "),
+        participants.join(" ")
+    ])
     .map_err(db)?;
     Ok(())
 }
 
 fn collect_strings(conn: &Connection, sql: &str, id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(sql).map_err(db)?;
+    let mut stmt = conn.prepare_cached(sql).map_err(db)?;
     stmt.query_map([id], |r| r.get(0))
         .map_err(db)?
         .collect::<rusqlite::Result<_>>()

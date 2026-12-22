@@ -112,7 +112,7 @@ impl Preview {
             // The preview may have stayed open across a CLI edit or a refresh.
             // Compare exactly what the user saw, including owner labels.
             let meeting = library
-                .load_meeting(&id)
+                .load_meeting_without_words(&id)
                 .map_err(|_| Key::MeetingFollowChanged)?;
             let people = library
                 .people_lookup()

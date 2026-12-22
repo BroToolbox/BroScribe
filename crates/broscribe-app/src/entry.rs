@@ -270,6 +270,7 @@ impl Shell {
 
     fn show(&mut self, route: Option<Route>, cx: &mut App) {
         ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
+        ui::theme::wake_display_accessibility(cx);
         self.sync_taskbar(cx);
         if let Some(route) = route
             && !ui::settings_window::navigate_route(route.clone(), cx)
@@ -280,6 +281,7 @@ impl Shell {
 
     fn show_settings(&mut self, page: Option<crate::state::SettingsPage>, cx: &mut App) {
         ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
+        ui::theme::wake_display_accessibility(cx);
         self.sync_taskbar(cx);
         if let Err(error) = ui::settings_window::show(&self.state, &self.deps, page, cx) {
             tracing::error!(%error, "cannot open Settings");
@@ -754,6 +756,7 @@ fn launched(
     }
     let daemon = DaemonClient::attach(
         state.read(cx).paths().data_dir.clone(),
+        state.read(cx).library().root().to_path_buf(),
         state.read(cx).cli().admission(),
         cx,
     );

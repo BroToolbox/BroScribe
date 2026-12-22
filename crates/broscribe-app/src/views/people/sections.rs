@@ -22,10 +22,11 @@ fn sample_kind(kind: VoiceprintKind, cx: &App) -> &'static str {
 }
 
 fn similarity_reason(below: usize, total: usize, cx: &App) -> String {
+    let below = format::integer_in(i18n::locale(cx), below);
     i18n::fmt_plural(
         PluralKey::PeopleSectionSimilarity,
         total as u64,
-        &[("below", &below.to_string())],
+        &[("below", &below)],
         cx,
     )
 }

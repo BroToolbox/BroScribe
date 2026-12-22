@@ -58,8 +58,13 @@ pub(crate) fn read_recheck_in(locale: Locale, lib: &Library, model: &str) -> Res
     let status = learning::status(lib, model)?;
     let mut titles = Vec::new();
     if let Some(report) = status.as_ref().and_then(|s| s.report.as_ref()) {
+        let lookup = lib.meeting_lookup_tolerant().ok();
         for m in ordered(&report.meetings).take(LINKED_MEETINGS) {
-            match lib.load_meeting(&m.meeting_id) {
+            let loaded = match &lookup {
+                Some(lookup) => lookup.load_without_words(&m.meeting_id),
+                None => lib.load_meeting_without_words(&m.meeting_id),
+            };
+            match loaded {
                 Ok(meeting) => titles.push((
                     m.meeting_id.clone(),
                     format!(

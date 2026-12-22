@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset};
@@ -1935,16 +1935,31 @@ impl Config {
 
     /// Reads the config; a missing file gives the defaults (revision 0).
     /// Needs no lock: writes replace the file atomically.
+    /// Loads `config.toml` from `data_dir`, returning defaults when absent.
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = Self::path(data_dir);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io_at(&path, e)),
         };
-        let mut config: Self = toml::from_str(&text)
+        Self::parse_bytes(&path, bytes.as_deref())
+    }
+
+    /// Parses `config.toml` directly from already-read bytes (`None` means the
+    /// file was absent and returns defaults), avoiding a second disk read when
+    /// callers validate a byte-keyed cache.
+    pub fn parse_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<Self> {
+        let Some(bytes) = bytes else {
+            return Ok(Self::default());
+        };
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            Error::io_at(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            )
+        })?;
+        let mut config: Self = toml::from_str(text)
             .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
         // Older calibration could write a suggestion floor above automatic naming.
         // Preserve legacy grouping, switch known models to their named default and
@@ -1960,42 +1975,49 @@ impl Config {
             }
         }
         config.strip_named_naming_values();
-        config.validate(&path)?;
+        config.validate(path)?;
         Ok(config)
+    }
+
+    fn parse_user_model_ids(bytes: Option<&[u8]>) -> Option<BTreeSet<String>> {
+        let Some(bytes) = bytes else {
+            return Some(BTreeSet::new());
+        };
+        let text = std::str::from_utf8(bytes).ok()?;
+        #[derive(Deserialize)]
+        struct UserRegistryIds {
+            #[serde(rename = "model", default)]
+            models: Vec<UserModelId>,
+        }
+        #[derive(Deserialize)]
+        struct UserModelId {
+            #[serde(default)]
+            id: Option<String>,
+        }
+        toml::from_str::<UserRegistryIds>(text).ok().map(|user| {
+            user.models
+                .into_iter()
+                .filter_map(|m| m.id)
+                .collect::<BTreeSet<String>>()
+        })
     }
 
     /// Reads `<data_dir>/models.toml` and returns user-declared model IDs.
     /// Returns `None` when `models.toml` is unreadable or malformed so callers
     /// skip retired-model migration cleanly.
     fn user_model_ids(data_dir: &Path) -> Option<BTreeSet<String>> {
-        match std::fs::read_to_string(data_dir.join("models.toml")) {
-            Ok(text) => {
-                #[derive(Deserialize)]
-                struct UserRegistryIds {
-                    #[serde(rename = "model", default)]
-                    models: Vec<UserModelId>,
-                }
-                #[derive(Deserialize)]
-                struct UserModelId {
-                    #[serde(default)]
-                    id: Option<String>,
-                }
-                toml::from_str::<UserRegistryIds>(&text).ok().map(|user| {
-                    user.models
-                        .into_iter()
-                        .filter_map(|m| m.id)
-                        .collect::<BTreeSet<String>>()
-                })
-            }
+        match std::fs::read(data_dir.join("models.toml")) {
+            Ok(bytes) => Self::parse_user_model_ids(Some(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
             Err(_) => None,
         }
     }
 
-    /// Applies built-in retired-model migrations in memory unless the user
-    /// re-declared those IDs in `<data_dir>/models.toml`.
-    pub fn apply_effective_profile(&mut self, data_dir: &Path) -> Vec<ModelMigration> {
-        let Some(user_ids) = Self::user_model_ids(data_dir) else {
+    fn apply_effective_with_user_ids(
+        &mut self,
+        user_ids: Option<BTreeSet<String>>,
+    ) -> Vec<ModelMigration> {
+        let Some(user_ids) = user_ids else {
             return Vec::new();
         };
         if let Some(id) = &mut self.dictation.asr_model {
@@ -2009,6 +2031,12 @@ impl Config {
             }
         }
         migrate_profile(&mut self.profile, |id| user_ids.contains(id))
+    }
+
+    /// Applies built-in retired-model migrations in memory unless the user
+    /// re-declared those IDs in `<data_dir>/models.toml`.
+    pub fn apply_effective_profile(&mut self, data_dir: &Path) -> Vec<ModelMigration> {
+        self.apply_effective_with_user_ids(Self::user_model_ids(data_dir))
     }
 
     /// Returns this config with built-in retired-model migrations applied in memory.
@@ -2035,6 +2063,35 @@ impl Config {
         let mut config = Self::load(data_dir)?;
         let migrations = config.apply_effective_profile(data_dir);
         Ok((config, migrations))
+    }
+
+    /// Parses `config.toml` and applies retired-model migrations directly from
+    /// already-read bytes so callers caching by raw bytes never reopen either
+    /// file between key computation and parsing.
+    ///
+    /// - `config_bytes`: `Some(bytes)` when `config.toml` was read, `None` when absent.
+    /// - `models_bytes`: `Some(Some(bytes))` when `models.toml` was read,
+    ///   `Some(None)` when absent, `None` when unreadable (skips migration).
+    pub fn load_effective_from_bytes(
+        data_dir: &Path,
+        config_bytes: Option<&[u8]>,
+        models_bytes: Option<Option<&[u8]>>,
+    ) -> Result<(Self, Vec<ModelMigration>)> {
+        let mut config = Self::parse_bytes(&Self::path(data_dir), config_bytes)?;
+        let user_ids = models_bytes.and_then(Self::parse_user_model_ids);
+        let migrations = config.apply_effective_with_user_ids(user_ids);
+        Ok((config, migrations))
+    }
+
+    /// Reads the raw bytes of a small config file for fail-closed cache
+    /// validation. Returns `Ok(None)` when absent and `Err` on permission or
+    /// I/O failures.
+    pub fn read_optional_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The persisted revision this value was read at or last saved as.
@@ -3875,6 +3932,184 @@ mod notification_tests {
             );
             assert_eq!(loaded.default_language.as_deref(), Some("es"), "{raw}");
             assert_eq!(loaded.preferred_languages(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn config_cache_reuses_arc_invalidates_on_same_size_edit_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ConfigCache::new();
+        let path = Config::path(dir.path());
+
+        // Missing file caches defaults and returns the exact same Arc on hit.
+        let first = cache.load_effective(dir.path()).unwrap();
+        let second = cache.load_effective(dir.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.notifications.show_meeting_title);
+
+        // Same-size replacement invalidates immediately even if mtime is unchanged.
+        std::fs::write(&path, "[notifications]\nshow_meeting_title = true \n").unwrap();
+        let enabled = cache.load_effective(dir.path()).unwrap();
+        assert!(enabled.notifications.show_meeting_title);
+        std::fs::write(&path, "[notifications]\nshow_meeting_title = false\n").unwrap();
+        let disabled = cache.load_effective(dir.path()).unwrap();
+        assert!(!disabled.notifications.show_meeting_title);
+        assert!(!Arc::ptr_eq(&enabled, &disabled));
+
+        // Parse error clears the cache and fails closed instead of returning stale config.
+        std::fs::write(&path, "[invalid").unwrap();
+        assert!(cache.load_effective(dir.path()).is_err());
+        assert!(cache.load(dir.path()).is_err());
+
+        // Restoring valid bytes succeeds and caches again.
+        std::fs::write(&path, "[notifications]\nshow_meeting_title = false\n").unwrap();
+        let restored = cache.load(dir.path()).unwrap();
+        let restored_hit = cache.load(dir.path()).unwrap();
+        assert!(!restored.notifications.show_meeting_title);
+        assert!(Arc::ptr_eq(&restored, &restored_hit));
+
+        // Changing models.toml invalidates load_effective.
+        let before_models = cache.load_effective(dir.path()).unwrap();
+        std::fs::write(dir.path().join("models.toml"), "# comment\n").unwrap();
+        let after_models = cache.load_effective(dir.path()).unwrap();
+        assert!(!Arc::ptr_eq(&before_models, &after_models));
+    }
+}
+
+/// Outcome of reading `models.toml` alongside `config.toml` during
+/// [`ConfigCache::load_effective_snapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelsSnapshot {
+    Present(Arc<[u8]>),
+    Missing,
+    Unreadable,
+}
+
+impl ModelsSnapshot {
+    fn from_optional(bytes: Option<Arc<[u8]>>) -> Self {
+        match bytes {
+            Some(bytes) => Self::Present(bytes),
+            None => Self::Missing,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ConfigCacheKey {
+    data_dir: PathBuf,
+    effective: bool,
+    config_bytes: Option<Vec<u8>>,
+    models_bytes: Option<Arc<[u8]>>,
+}
+
+/// Fail-closed, byte-keyed cache for `config.toml` (and optionally
+/// `models.toml` for retired-model migration).
+///
+/// Every lookup reads the raw bytes and parses strictly from those exact bytes
+/// on a miss so privacy- or authorization-sensitive settings never stay stale
+/// across permission changes, same-size mtime-preserving edits, or concurrent
+/// file replacements, while skipping TOML parsing and `Config::clone` on hits.
+pub struct ConfigCache {
+    slot: Mutex<Option<(ConfigCacheKey, Arc<Config>)>>,
+}
+
+impl Default for ConfigCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfigCache {
+    pub const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    pub fn clear(&self) {
+        *crate::lock(&self.slot) = None;
+    }
+
+    /// Loads `config.toml` without retired-model migration (`Config::load`).
+    pub fn load(&self, data_dir: &Path) -> Result<Arc<Config>> {
+        self.load_inner(data_dir, false).map(|(config, _)| config)
+    }
+
+    /// Loads `config.toml` with retired-model migration (`Config::load_effective`).
+    pub fn load_effective(&self, data_dir: &Path) -> Result<Arc<Config>> {
+        self.load_inner(data_dir, true).map(|(config, _)| config)
+    }
+
+    /// Loads `config.toml` with retired-model migration and returns the exact
+    /// `models.toml` read outcome used to parse it.
+    pub fn load_effective_snapshot(
+        &self,
+        data_dir: &Path,
+    ) -> Result<(Arc<Config>, ModelsSnapshot)> {
+        self.load_inner(data_dir, true)
+    }
+
+    fn load_inner(
+        &self,
+        data_dir: &Path,
+        effective: bool,
+    ) -> Result<(Arc<Config>, ModelsSnapshot)> {
+        let config_path = Config::path(data_dir);
+        let config_bytes = match Config::read_optional_bytes(&config_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.clear();
+                return Err(Error::io_at(&config_path, e));
+            }
+        };
+        let models_bytes = if effective {
+            match Config::read_optional_bytes(&data_dir.join("models.toml")) {
+                Ok(bytes) => bytes.map(Arc::<[u8]>::from),
+                Err(_) => {
+                    self.clear();
+                    let (config, _) =
+                        Config::load_effective_from_bytes(data_dir, config_bytes.as_deref(), None)?;
+                    return Ok((Arc::new(config), ModelsSnapshot::Unreadable));
+                }
+            }
+        } else {
+            None
+        };
+        let key = ConfigCacheKey {
+            data_dir: data_dir.to_path_buf(),
+            effective,
+            config_bytes,
+            models_bytes,
+        };
+        if let Some((cached_key, cached_cfg)) = crate::lock(&self.slot).as_ref()
+            && cached_key == &key
+        {
+            return Ok((
+                Arc::clone(cached_cfg),
+                ModelsSnapshot::from_optional(cached_key.models_bytes.clone()),
+            ));
+        }
+        let parsed = if effective {
+            Config::load_effective_from_bytes(
+                data_dir,
+                key.config_bytes.as_deref(),
+                Some(key.models_bytes.as_deref()),
+            )
+            .map(|(config, _)| config)
+        } else {
+            Config::parse_bytes(&config_path, key.config_bytes.as_deref())
+        };
+        match parsed {
+            Ok(config) => {
+                let config = Arc::new(config);
+                let snapshot = ModelsSnapshot::from_optional(key.models_bytes.clone());
+                *crate::lock(&self.slot) = Some((key, Arc::clone(&config)));
+                Ok((config, snapshot))
+            }
+            Err(error) => {
+                self.clear();
+                Err(error)
+            }
         }
     }
 }

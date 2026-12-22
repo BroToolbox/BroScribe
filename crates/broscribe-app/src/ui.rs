@@ -1048,6 +1048,9 @@ impl MainWindow {
 
     fn enter_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.library.update(cx, |view, cx| {
+            view.set_covered_by_settings(true, window, cx)
+        });
         self.state.update(cx, |state, _| {
             state.cover_meeting(window.window_handle(), true)
         });
@@ -1071,7 +1074,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(settings) = &self.settings {
-            settings.update(cx, |view, _| view.set_embedded_active(true));
+            settings.update(cx, |view, cx| view.set_embedded_active(true, cx));
         }
         if self.settings_open {
             return;
@@ -1161,6 +1164,9 @@ impl MainWindow {
         self.settings_open = false;
         self.state.update(cx, |state, _| {
             state.cover_meeting(window.window_handle(), false)
+        });
+        self.library.update(cx, |view, cx| {
+            view.set_covered_by_settings(false, window, cx)
         });
         let route = self.state.read(cx).route().clone();
         self.activity.sync(&route, window, cx);
@@ -1611,6 +1617,8 @@ impl MainWindow {
                 }
             }
             Route::LibraryPerson { person } => {
+                self.library
+                    .update(cx, |view, cx| view.on_enter_route(window, cx));
                 // Returning from a meeting keeps the live list and its scroll.
                 if !restored {
                     self.library.update(cx, |view, cx| {
@@ -1622,6 +1630,8 @@ impl MainWindow {
                 }
             }
             Route::Meetings => {
+                self.library
+                    .update(cx, |view, cx| view.on_enter_route(window, cx));
                 if !keep_sidebar_focus && previous.is_some() {
                     self.library.read(cx).list_focus(cx).focus(window, cx);
                 }

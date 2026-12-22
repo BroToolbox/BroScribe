@@ -26,6 +26,7 @@ pub use host::{
 };
 pub use rules::{
     CallContext, CallReading, CallRule, Extracted, ReaderRule, RuleEngine, builtin_rules,
+    builtin_rules_shared,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

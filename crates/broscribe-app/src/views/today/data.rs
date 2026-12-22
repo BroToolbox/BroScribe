@@ -269,7 +269,7 @@ impl LibraryRows {
             .map(|hit| {
                 let loaded = lookup
                     .as_ref()
-                    .and_then(|lookup| lookup.load(&hit.meeting_id).ok());
+                    .and_then(|lookup| lookup.load_without_words(&hit.meeting_id).ok());
                 let recording_session = loaded
                     .as_ref()
                     .and_then(broscribe_core::lifecycle::recording_session)

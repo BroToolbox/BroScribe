@@ -145,7 +145,10 @@ pub(crate) fn analyze_tracks_with(
             models.embedder.model_id()
         )));
     }
-    let echo = broscribe_dsp::process_echo(
+    let broscribe_dsp::EchoResult {
+        mic: echo_mic,
+        report: echo_report,
+    } = broscribe_dsp::process_echo(
         mic,
         system,
         rate,
@@ -154,15 +157,27 @@ pub(crate) fn analyze_tracks_with(
     )
     .map_err(|e| Error::Inference(e.to_string()))?;
     // An untouched mic at the model rate stays borrowed: no whole-track copy.
+    // When resampling is needed, drop the high-rate AEC buffer immediately
+    // before resampling the system track or running inference.
     let mic: std::borrow::Cow<'_, [f32]> = if rate == TARGET_RATE {
-        echo.mic
+        echo_mic
     } else {
-        std::borrow::Cow::Owned(multitrack::resample_slice(&echo.mic, rate))
+        let resampled = broscribe_capture::resample::resample(
+            &echo_mic,
+            f64::from(rate),
+            f64::from(TARGET_RATE),
+        );
+        drop(echo_mic);
+        std::borrow::Cow::Owned(resampled)
     };
     let system = if rate == TARGET_RATE {
         std::borrow::Cow::Borrowed(system)
     } else {
-        std::borrow::Cow::Owned(multitrack::resample_slice(system, rate))
+        std::borrow::Cow::Owned(broscribe_capture::resample::resample(
+            system,
+            f64::from(rate),
+            f64::from(TARGET_RATE),
+        ))
     };
     // A non-room mic is one voice; its speakers are built below from the
     // scoring embeddings, so its transcription embeds nothing.
@@ -177,7 +192,7 @@ pub(crate) fn analyze_tracks_with(
         let mut merged = multitrack::empty();
         multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
         multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
-        return Ok((merged, echo.report));
+        return Ok((merged, echo_report));
     }
     let model = models.embedder.model_id();
     let me_vectors = me
@@ -222,7 +237,7 @@ pub(crate) fn analyze_tracks_with(
         let mut merged = multitrack::empty();
         multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
         multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
-        return Ok((merged, echo.report));
+        return Ok((merged, echo_report));
     }
     let remote_vectors: std::collections::BTreeMap<SpeakerId, Vec<f32>> = system_analysis
         .speakers
@@ -237,8 +252,8 @@ pub(crate) fn analyze_tracks_with(
             .iter()
             .filter_map(|r| {
                 let speaker = r.speaker?;
-                let start = r.start + echo.report.alignment.lag_s_at(r.start);
-                let end = r.end + echo.report.alignment.lag_s_at(r.end);
+                let start = r.start + echo_report.alignment.lag_s_at(r.start);
+                let end = r.end + echo_report.alignment.lag_s_at(r.end);
                 Some((start, end, speaker))
             })
             .collect(),
@@ -297,8 +312,8 @@ pub(crate) fn analyze_tracks_with(
         .segments
         .iter()
         .map(|s| SystemSegment {
-            start_s: s.start + echo.report.alignment.lag_s_at(s.start),
-            end_s: s.end + echo.report.alignment.lag_s_at(s.end),
+            start_s: s.start + echo_report.alignment.lag_s_at(s.start),
+            end_s: s.end + echo_report.alignment.lag_s_at(s.end),
             text: s.text.clone(),
         })
         .collect();
@@ -373,7 +388,7 @@ pub(crate) fn analyze_tracks_with(
     let mut merged = multitrack::empty();
     multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
     multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
-    Ok((merged, echo.report))
+    Ok((merged, echo_report))
 }
 
 type EmbeddedPart = (crate::ranges::Range, Vec<f32>);
@@ -2027,23 +2042,6 @@ pub(crate) fn self_names_for(
     names
 }
 
-/// Aligns saved UI speaking-activity and legacy active-speaker events in
-/// `dir/captions.jsonl` against `meeting`'s diarized speaker turns.
-#[allow(dead_code)]
-pub(crate) fn reader_activity_evidence(
-    dir: &std::path::Path,
-    meeting: &Meeting,
-    setup: Setup,
-    self_names: &[String],
-) -> Result<Vec<broscribe_readers::ActivityNaming>> {
-    let captions = dir.join("captions.jsonl");
-    if !captions.exists() {
-        return Ok(Vec::new());
-    }
-    let bytes = std::fs::read(&captions).map_err(|e| Error::io_at(&captions, e))?;
-    reader_activity_evidence_bytes(Some(&bytes), meeting, setup, self_names)
-}
-
 /// Aligns verified `captions.jsonl` bytes (speaker-activity and legacy
 /// active-speaker events) against `meeting`'s diarized speaker turns.
 pub(crate) fn reader_activity_evidence_bytes(
@@ -2561,6 +2559,13 @@ pub(crate) fn write_caption_names(
         tx.save_person(person)?;
         index.upsert_person(tx, person)?;
     }
+    // Cache decoded voiceprint vectors per `(model, person)` so naming multiple
+    // speakers in one commit loads each other person's `voiceprints.json` once
+    // instead of once per named speaker inside the exclusive `WriteTx`.
+    let mut model_vectors: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<broscribe_core::PersonId, Vec<Vec<f32>>>,
+    > = std::collections::HashMap::new();
     for (person, print) in &writes.prints {
         let model = print.model.clone();
         let mut prints = tx.library().load_voiceprints(person)?;
@@ -2568,12 +2573,31 @@ pub(crate) fn write_caption_names(
             continue;
         }
         prints.upsert(vec![print.clone()]);
-        let mut between = Vec::new();
-        for other in people.iter().filter(|p| p.id != *person) {
-            for other_print in tx.library().load_voiceprints(&other.id)?.embeddings {
-                if other_print.model == model {
-                    between.push(other_print.vector()?);
+        let by_person = match model_vectors.entry(model.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let mut loaded: std::collections::BTreeMap<
+                    broscribe_core::PersonId,
+                    Vec<Vec<f32>>,
+                > = std::collections::BTreeMap::new();
+                for p in people {
+                    let mut vecs = Vec::new();
+                    for vp in tx.library().load_voiceprints(&p.id)?.embeddings {
+                        if vp.model == model {
+                            vecs.push(vp.vector()?);
+                        }
+                    }
+                    if !vecs.is_empty() {
+                        loaded.insert(p.id.clone(), vecs);
+                    }
                 }
+                vacant.insert(loaded)
+            }
+        };
+        let mut between = Vec::new();
+        for (other_id, vecs) in by_person.iter() {
+            if other_id != person {
+                between.extend(vecs.iter().cloned());
             }
         }
         alignment::promote_captions(&mut prints.embeddings, &model, &between, false)?;
@@ -2584,6 +2608,13 @@ pub(crate) fn write_caption_names(
             false,
         )?;
         tx.save_voiceprints(&prints)?;
+        let mut updated_vecs = Vec::new();
+        for vp in &prints.embeddings {
+            if vp.model == model {
+                updated_vecs.push(vp.vector()?);
+            }
+        }
+        by_person.insert(person.clone(), updated_vecs);
     }
     Ok(())
 }

@@ -360,11 +360,18 @@ impl MeetingSearch {
                     self.metadata_count += batch.metadata;
                 }
                 self.recording_sessions.extend(batch.recording_sessions);
-                for (id, matched) in batch.snippets {
-                    if let Some(hit) = self.results.iter_mut().find(|h| h.meeting_id == id) {
-                        hit.snippet = Some(matched.snippet.clone());
+                if !batch.snippets.is_empty() {
+                    let mut positions: std::collections::HashMap<MeetingId, usize> =
+                        std::collections::HashMap::with_capacity(self.results.len());
+                    for (idx, hit) in self.results.iter().enumerate() {
+                        positions.entry(hit.meeting_id.clone()).or_insert(idx);
                     }
-                    self.transcript_matches.insert(id, matched);
+                    for (id, matched) in batch.snippets {
+                        if let Some(&idx) = positions.get(&id) {
+                            self.results[idx].snippet = Some(matched.snippet.clone());
+                        }
+                        self.transcript_matches.insert(id, matched);
+                    }
                 }
                 self.listed = batch.listed;
                 self.matched = batch.matched;

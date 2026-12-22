@@ -22,7 +22,10 @@ where
         broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
         Some(&NativePlatform::paths().profile_claims()),
     )?);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    // A single-threaded async reactor drives local IPC + timers on the main
+    // thread with zero idle async worker threads; blocking disk, SQLite,
+    // capture, and platform work uses Tokio's elastic blocking pool.
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(run(std::sync::Arc::clone(&lease)));
@@ -294,7 +297,11 @@ async fn serve_requests(
             .write_line(response.to_line().map_err(io::Error::other)?)
             .await?;
         if let Some(mut sub) = subscriber {
-            for event in daemon.subscription_snapshot() {
+            let d = daemon.clone();
+            let snapshot = tokio::task::spawn_blocking(move || d.subscription_snapshot())
+                .await
+                .map_err(io::Error::other)?;
+            for event in snapshot {
                 write
                     .write_line(event.to_line().map_err(io::Error::other)?)
                     .await?;
@@ -309,10 +316,17 @@ async fn serve_requests(
                 // Events were dropped: the authoritative state, prompts and
                 // the current reader incarnation follow at once, so the
                 // client never keeps acting on what it missed.
-                for event in daemon.resync_after(published.event()) {
-                    write
-                        .write_line(event.to_line().map_err(io::Error::other)?)
-                        .await?;
+                if matches!(published.event(), broscribe_ipc::Event::Lagged { .. }) {
+                    let d = daemon.clone();
+                    let event = published.event().clone();
+                    let resync = tokio::task::spawn_blocking(move || d.resync_after(&event))
+                        .await
+                        .map_err(io::Error::other)?;
+                    for event in resync {
+                        write
+                            .write_line(event.to_line().map_err(io::Error::other)?)
+                            .await?;
+                    }
                 }
             }
             return Ok(());

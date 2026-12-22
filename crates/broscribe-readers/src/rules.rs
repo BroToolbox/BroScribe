@@ -13,7 +13,7 @@ use broscribe_platform::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Synthetic per-rule, per-platform conformance matrix for the platform
 /// crates' mapper tests (test support only, never in production builds).
@@ -38,10 +38,8 @@ fn default_attribute() -> String {
 }
 impl Field {
     fn read(&self, scope: &AxNode) -> Option<String> {
-        let selected;
         let node = if let Some(selector) = &self.selector {
-            selected = selector.select_within(scope);
-            *selected.get(self.index)?
+            selector.select_nth_within(scope, self.index)?
         } else {
             scope
         };
@@ -476,6 +474,7 @@ impl ReaderRule {
     /// The roster, captions and active speaker `tree` shows (pure).
     pub fn extract(&self, tree: &AxTree) -> Extracted {
         let mut roster = Vec::new();
+        let mut seen_roster = std::collections::HashSet::new();
         for item in self.roster.items.select(&tree.root) {
             if let Some(name) = self.roster.name.read(item) {
                 let entry = (
@@ -485,7 +484,7 @@ impl ReaderRule {
                         .as_ref()
                         .and_then(|field| field.read(item)),
                 );
-                if !roster.contains(&entry) {
+                if seen_roster.insert(entry.clone()) {
                     roster.push(entry);
                 }
             }
@@ -566,7 +565,7 @@ pub fn reader_for_app<'a>(rules: &'a [ReaderRule], native_id: &str) -> Option<&'
     rules.iter().find(|rule| rule.matches_app(native_id))
 }
 
-pub fn builtin_rules() -> Result<Vec<ReaderRule>> {
+fn parse_builtin_rules() -> Result<Vec<Arc<ReaderRule>>> {
     [
         include_str!("../readers/teams.toml"),
         include_str!("../readers/zoom.toml"),
@@ -581,8 +580,27 @@ pub fn builtin_rules() -> Result<Vec<ReaderRule>> {
         include_str!("../readers/webex.toml"),
     ]
     .into_iter()
-    .map(ReaderRule::parse)
+    .map(|raw| ReaderRule::parse(raw).map(Arc::new))
     .collect()
+}
+
+/// Shared, process-wide memoized built-in reader rules so attaching a reader
+/// never reparses embedded TOML and CSS selectors on GPUI's main thread.
+pub fn builtin_rules_shared() -> Result<&'static [Arc<ReaderRule>]> {
+    static CACHE: OnceLock<Vec<Arc<ReaderRule>>> = OnceLock::new();
+    if let Some(rules) = CACHE.get() {
+        return Ok(rules.as_slice());
+    }
+    let parsed = parse_builtin_rules()?;
+    let _ = CACHE.set(parsed);
+    Ok(CACHE.get().expect("initialized above").as_slice())
+}
+
+pub fn builtin_rules() -> Result<Vec<ReaderRule>> {
+    Ok(builtin_rules_shared()?
+        .iter()
+        .map(|rule| (**rule).clone())
+        .collect())
 }
 
 /// One reader incarnation's rule and history: caption revisions, the last
@@ -625,6 +643,14 @@ impl RuleEngine {
         folded.sort();
         folded.dedup();
         self.folded_self = folded;
+    }
+
+    /// Clears library-specific self aliases and drops open activity intervals
+    /// so a mid-recording authority transition cannot carry a prior library's
+    /// `is_self` classification forward across continuous speech.
+    pub fn reset_self_classification(&mut self) {
+        self.set_self_aliases(Vec::new());
+        self.intervals.clear_open_intervals();
     }
     /// [`ReaderRule::read_call`] of this engine's rule.
     pub fn read_call(&self, tree: &AxTree) -> CallReading {
@@ -722,14 +748,21 @@ impl RuleEngine {
                 muted: tile.muted,
             });
         }
+        // Pre-index samples by participant key (preserving first-match order)
+        // so roster and active-speaker merges are O(1) instead of recomputing
+        // NFKC keys across all tiles.
+        let mut sample_index: HashMap<String, usize> = HashMap::with_capacity(samples.len());
+        for (i, s) in samples.iter().enumerate() {
+            sample_index
+                .entry(IntervalBuilder::participant_key(&s.display_name))
+                .or_insert(i);
+        }
         // Include roster entries that did not appear as tiles (presence).
         for (name, _) in &extracted.roster {
             let key = IntervalBuilder::participant_key(name);
-            if !samples
-                .iter()
-                .any(|s| IntervalBuilder::participant_key(&s.display_name) == key)
-            {
+            if let std::collections::hash_map::Entry::Vacant(slot) = sample_index.entry(key) {
                 let is_self = has_self_tag(name) || self.folded_self.contains(&folded_name(name));
+                slot.insert(samples.len());
                 samples.push(SampleParticipant {
                     display_name: name.clone(),
                     is_self,
@@ -748,26 +781,28 @@ impl RuleEngine {
                     continue;
                 }
                 let key = IntervalBuilder::participant_key(&normalized);
-                if let Some(existing) = samples
-                    .iter_mut()
-                    .find(|s| IntervalBuilder::participant_key(&s.display_name) == key)
-                {
-                    if explicit_self {
-                        existing.is_self = true;
+                match sample_index.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        let existing = &mut samples[*slot.get()];
+                        if explicit_self {
+                            existing.is_self = true;
+                        }
+                        if !existing.muted {
+                            existing.speaking = true;
+                        }
                     }
-                    if !existing.muted {
-                        existing.speaking = true;
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let is_self =
+                            explicit_self || self.folded_self.contains(&folded_name(&normalized));
+                        slot.insert(samples.len());
+                        samples.push(SampleParticipant {
+                            display_name: normalized,
+                            is_self,
+                            speaking: true,
+                            active: false,
+                            muted: false,
+                        });
                     }
-                } else {
-                    let is_self =
-                        explicit_self || self.folded_self.contains(&folded_name(&normalized));
-                    samples.push(SampleParticipant {
-                        display_name: normalized,
-                        is_self,
-                        speaking: true,
-                        active: false,
-                        muted: false,
-                    });
                 }
             }
         }
@@ -856,35 +891,43 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
-/// Whether `target` (by node pointer inside `root`) sits under a minimized or
-/// hidden `AXWindow`/`AXWebArea`. Tiles inside hidden windows never request
-/// visual/OCR capture so an unrelated window at the same coordinates cannot be
-/// captured instead.
-fn is_in_hidden_subtree(root: &AxNode, target: *const AxNode, parent_hidden: bool) -> Option<bool> {
-    let hidden = parent_hidden || root.document.as_ref().is_some_and(|d| d.hidden());
-    if std::ptr::eq(root, target) {
-        return Some(hidden);
+/// Collects pointers to every node sitting under a minimized or hidden
+/// `AXWindow`/`AXWebArea` in one O(N) pass, avoiding an O(T × N) full-tree
+/// walk per tile. Tiles inside hidden windows never request visual/OCR capture.
+fn collect_hidden_nodes(
+    node: &AxNode,
+    parent_hidden: bool,
+    out: &mut std::collections::HashSet<*const AxNode>,
+) {
+    let hidden = parent_hidden || node.document.as_ref().is_some_and(|d| d.hidden());
+    if hidden {
+        out.insert(std::ptr::from_ref(node));
     }
-    for child in &root.children {
-        if let Some(found) = is_in_hidden_subtree(child, target, hidden) {
-            return Some(found);
-        }
+    for child in &node.children {
+        collect_hidden_nodes(child, hidden, out);
     }
-    None
 }
 
 fn extract_tiles(rule: &TileRule, tree: &AxTree) -> Vec<ExtractedTile> {
     let mut out = Vec::new();
     let mut seen_ptrs = std::collections::HashSet::new();
     let mut seen_ids = std::collections::HashSet::new();
+    let mut hidden_ptrs: Option<std::collections::HashSet<*const AxNode>> = None;
     let selectors = std::iter::once(&rule.items).chain(rule.extra_items.iter());
     for sel in selectors {
         for item in sel.select(&tree.root) {
-            if !seen_ptrs.insert(std::ptr::from_ref(item)) {
+            let item_ptr = std::ptr::from_ref(item);
+            if !seen_ptrs.insert(item_ptr) {
                 continue;
             }
             let idx = out.len();
-            let hidden = is_in_hidden_subtree(&tree.root, item, false).unwrap_or(false);
+            let hidden = hidden_ptrs
+                .get_or_insert_with(|| {
+                    let mut set = std::collections::HashSet::new();
+                    collect_hidden_nodes(&tree.root, false, &mut set);
+                    set
+                })
+                .contains(&item_ptr);
             let mut name = rule
                 .name
                 .read(item)

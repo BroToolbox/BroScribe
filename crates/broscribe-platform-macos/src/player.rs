@@ -25,7 +25,7 @@ use broscribe_platform::player::{
     check_audio_file, check_range, needs_playable_cache,
 };
 use broscribe_platform::{AudioPlayer, Error, MediaDecoder, PlayerState, Result};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_av_foundation::{AVFileTypeWAVE, AVPlayer, AVPlayerStatus, AVPlayerTimeControlStatus};
 use objc2_avf_audio::AVAudioPlayer;
@@ -231,33 +231,38 @@ impl MacAudioPlayer {
     /// Opens the file on the caller's thread (`AVAudioPlayer` reads its
     /// header; the file was checked and probed off the UI loop).
     fn open_single(url: &NSURL, hint: Option<&NSString>, start_s: f64) -> Result<Engine> {
-        // SAFETY: `url` is a valid file URL; the error out-parameter is
-        // handled by the binding.
-        let player = unsafe {
-            AVAudioPlayer::initWithContentsOfURL_fileTypeHint_error(
-                AVAudioPlayer::alloc(),
-                url,
-                hint,
-            )
-        }
-        .map_err(|e| ns_error("opening audio", &e))?;
-        // SAFETY: property writes / preparation on a freshly created player.
-        unsafe {
-            player.setCurrentTime(start_s);
-            player.prepareToPlay();
-        }
-        Ok(Engine::Single(player))
+        autoreleasepool(|_| {
+            // SAFETY: `url` is a valid file URL; the error out-parameter is
+            // handled by the binding.
+            let player = unsafe {
+                AVAudioPlayer::initWithContentsOfURL_fileTypeHint_error(
+                    AVAudioPlayer::alloc(),
+                    url,
+                    hint,
+                )
+            }
+            .map_err(|e| ns_error("opening audio", &e))?;
+            // SAFETY: property writes / preparation on a freshly created player.
+            unsafe {
+                player.setCurrentTime(start_s);
+                player.prepareToPlay();
+            }
+            Ok(Engine::Single(player))
+        })
     }
 
     fn open_cache(file: &File, start_s: f64) -> Result<Engine> {
-        // On Darwin, opening /dev/fd/N duplicates N. AVFoundation receives
-        // the verified file even if its cache name changes during this open.
-        let path = format!("/dev/fd/{}", file.as_raw_fd());
-        let url = NSURL::from_file_path(Path::new(&path))
-            .ok_or_else(|| Error::Internal("creating a URL for the playback descriptor".into()))?;
-        // SAFETY: immutable AVFoundation constant. The descriptor URL has no
-        // extension to identify the generated single-track WAV.
-        Self::open_single(&url, unsafe { AVFileTypeWAVE }, start_s)
+        autoreleasepool(|_| {
+            // On Darwin, opening /dev/fd/N duplicates N. AVFoundation receives
+            // the verified file even if its cache name changes during this open.
+            let path = format!("/dev/fd/{}", file.as_raw_fd());
+            let url = NSURL::from_file_path(Path::new(&path)).ok_or_else(|| {
+                Error::Internal("creating a URL for the playback descriptor".into())
+            })?;
+            // SAFETY: immutable AVFoundation constant. The descriptor URL has no
+            // extension to identify the generated single-track WAV.
+            Self::open_single(&url, unsafe { AVFileTypeWAVE }, start_s)
+        })
     }
 
     fn open_mixed(url: &NSURL, start_s: f64) -> Result<Engine> {

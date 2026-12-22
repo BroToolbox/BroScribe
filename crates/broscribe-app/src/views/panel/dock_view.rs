@@ -255,17 +255,6 @@ impl RecordingPanel {
         library_revision?;
         let session = self.model(cx).active_session()?;
         let target = self.attendance_target(session, cx);
-        let batch: VecDeque<_> = self
-            .model(cx)
-            .turns
-            .iter()
-            .filter_map(|turn| {
-                let person = dock::suggested_person(turn)?;
-                chip.person
-                    .is(person)
-                    .then(|| (ShownTurn::of(turn), person.person_id.clone()))
-            })
-            .collect();
         let person = chip.person.clone();
         let panel = cx.weak_entity();
         let locale = i18n::locale(cx);
@@ -339,9 +328,24 @@ impl RecordingPanel {
                             }
                         }),
                 );
+                // Compute the suggested-turn batch lazily only when the user
+                // actually opens the chip's menu (never per chip per render frame).
+                let batch: VecDeque<_> = panel
+                    .read_with(cx, |this, cx| {
+                        this.model(cx)
+                            .turns
+                            .iter()
+                            .filter_map(|turn| {
+                                let suggested = dock::suggested_person(turn)?;
+                                person
+                                    .is(suggested)
+                                    .then(|| (ShownTurn::of(turn), suggested.person_id.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if !batch.is_empty() {
                     let panel = panel.clone();
-                    let batch = batch.clone();
                     menu = menu.item(
                         kit::MenuItem::new(i18n::plural(
                             i18n::PluralKey::PanelDockAcceptSuggested,

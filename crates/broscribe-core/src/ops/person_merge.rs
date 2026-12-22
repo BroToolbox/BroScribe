@@ -624,7 +624,7 @@ pub fn merge_people(
                 &lib,
                 model,
                 thresholds,
-                |lib, id| lib.load_voiceprints(id).map(Arc::new),
+                super::review_voice_files::read,
                 |_, _| None,
             )?
             .iter()
@@ -944,18 +944,33 @@ pub(crate) fn check_profile_write(lib: &Library, person: &PersonId) -> Result<()
     Ok(())
 }
 
-pub(crate) fn check_meeting_write(lib: &Library, meeting: &Meeting) -> Result<()> {
-    if let Some(merge) = read_optional::<PendingMerge>(lib, PENDING)?
-        && merge.cleanup
-        && (super::meeting_references_person(meeting, &merge.request.source)
+/// Returns the source person of an active cleanup-phase merge, if any.
+/// Batch preflights read this once and pass it to [`check_meeting_write_against`].
+pub(crate) fn pending_meeting_write_source(lib: &Library) -> Result<Option<PersonId>> {
+    Ok(read_optional::<PendingMerge>(lib, PENDING)?
+        .filter(|merge| merge.cleanup)
+        .map(|merge| merge.request.source))
+}
+
+pub(crate) fn check_meeting_write_against(
+    pending_source: Option<&PersonId>,
+    meeting: &Meeting,
+) -> Result<()> {
+    if let Some(source) = pending_source
+        && (super::meeting_references_person(meeting, source)
             || meeting
                 .live_attributions
                 .iter()
-                .any(|turn| turn.person_id.as_ref() == Some(&merge.request.source)))
+                .any(|turn| turn.person_id.as_ref() == Some(source)))
     {
         return Err(source_write_busy());
     }
     Ok(())
+}
+
+pub(crate) fn check_meeting_write(lib: &Library, meeting: &Meeting) -> Result<()> {
+    let source = pending_meeting_write_source(lib)?;
+    check_meeting_write_against(source.as_ref(), meeting)
 }
 
 fn source_write_busy() -> Error {

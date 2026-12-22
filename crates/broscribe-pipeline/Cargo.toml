@@ -20,8 +20,6 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-# LinearResampler (16 kHz conversion, design §6.3).
-sherpa-onnx.workspace = true
 # Calibration runs in a temporary library (plan §13.7).
 tempfile.workspace = true
 tracing.workspace = true
@@ -29,6 +27,8 @@ tracing.workspace = true
 [dev-dependencies]
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 broscribe-dsp = { workspace = true, features = ["fixtures"] }
+broscribe-models = { workspace = true, features = ["test-support"] }
+broscribe-platform = { workspace = true, features = ["test-support"] }
 proptest = "=1.12.0"
 
 [lints]

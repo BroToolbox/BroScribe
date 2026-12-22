@@ -3,6 +3,7 @@
 
 pub mod adapters;
 pub mod execution;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fakes;
 pub mod http;
 pub mod llm;
@@ -18,8 +19,8 @@ pub mod webrtc_vad;
 pub mod whisper;
 
 pub use adapters::{
-    Asr, AsrOutput, AsrToken, DiarSegment, Diarizer, ModelProvider, ModelSet, SpeakerEmbedder,
-    SpeechModels, SpeechSegment, Vad,
+    Asr, AsrOutput, AsrToken, DiarSegment, Diarizer, EphemeralModels, ModelProvider, ModelSet,
+    SpeakerEmbedder, SpeechModels, SpeechSegment, Vad,
 };
 pub use execution::{ExecutionContext, TRUST_STORE_UNAVAILABLE, TlsState};
 pub use pull::{MIRROR_ENV, PullOptions, PullOutcome, pull};
@@ -30,9 +31,9 @@ pub use registry::{
 };
 pub use sherpa::SherpaProvider;
 pub use store::{Health, ModelStore, OrphanedModel, VerifiedMarker};
-pub use text_embedding::{
-    FakeTextEmbedder, HttpEmbedder, RTEN_RUNTIME, RtenTextEmbedder, TextEmbedder,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use text_embedding::FakeTextEmbedder;
+pub use text_embedding::{HttpEmbedder, RTEN_RUNTIME, RtenTextEmbedder, TextEmbedder};
 pub use webrtc_vad::WebRtcVad;
 pub use whisper::WhisperAsr;
 

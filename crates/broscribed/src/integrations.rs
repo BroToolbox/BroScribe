@@ -189,6 +189,9 @@ pub struct AccountMaintenance {
     secrets: Arc<dyn SecretStore>,
     browser: Arc<dyn BrowserLauncher>,
     service: Mutex<Option<Arc<dyn AccountService>>>,
+    /// Cached configuration-free service used for native calendars when
+    /// `config.toml` failed to load, avoiding rebuilding it every 30 s.
+    fallback_service: Mutex<Option<Arc<dyn AccountService>>>,
     notifications: Arc<Mutex<Vec<NotificationRequest>>>,
     now: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
     /// Failed automatic calendar syncs per account, for exponential backoff.
@@ -314,6 +317,7 @@ impl AccountMaintenance {
             secrets,
             browser,
             service: Mutex::new(None),
+            fallback_service: Mutex::new(None),
             notifications: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(chrono::Utc::now),
             sync_failures: Mutex::new(std::collections::HashMap::new()),
@@ -350,7 +354,7 @@ impl AccountMaintenance {
         )
         .map_err(public_error)?;
         let service = match &self.trust_store {
-            Some(store) => service.with_trust_store(store.as_ref()),
+            Some(store) => service.with_shared_trust_store(store.clone()),
             None => service,
         };
         let service = match &self.system_calendar {
@@ -367,7 +371,13 @@ impl AccountMaintenance {
         if let Some(service) = lock(&self.service).clone() {
             return Ok(service);
         }
-        Ok(Arc::new(self.integrations(IntegrationsConfig::default())?))
+        if let Some(service) = lock(&self.fallback_service).clone() {
+            return Ok(service);
+        }
+        let service: Arc<dyn AccountService> =
+            Arc::new(self.integrations(IntegrationsConfig::default())?);
+        let mut fallback = lock(&self.fallback_service);
+        Ok(fallback.get_or_insert(service).clone())
     }
 }
 impl IntegrationMaintenance for AccountMaintenance {
@@ -476,16 +486,24 @@ impl IntegrationMaintenance for AccountMaintenance {
                 None,
             ));
         }
-        let accounts = match service.list_accounts() {
-            Ok(accounts) => accounts,
+        let (accounts, listed_accounts) = match service.list_accounts() {
+            Ok(accounts) => (accounts, true),
             Err(error) if selected == Some(IntegrationId::MicrosoftGraph) => {
                 return Err(public_error(error));
             }
             Err(error) => {
                 tracing::warn!(code = error.code(), "account registry sync unavailable");
-                Vec::new()
+                (Vec::new(), false)
             }
         };
+        if selected.is_none() && listed_accounts {
+            let live_accounts: std::collections::HashSet<&AccountRef> =
+                accounts.iter().map(|a| &a.account).collect();
+            lock(&self.sync_failures).retain(|ctx, _| match ctx {
+                SyncContext::Provider(_) => true,
+                SyncContext::Account(account) => live_accounts.contains(account),
+            });
+        }
         for account in accounts {
             let id = broscribe_integrations::integration_id(account.account.integration);
             if selected.is_some_and(|selected| selected != id) {
@@ -815,9 +833,9 @@ impl Daemon {
 pub(crate) async fn run(shared: Arc<Shared>) {
     loop {
         let s = shared.clone();
-        let notifications = tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             let service = lock(&s.integrations).clone();
-            service
+            let result = service
                 .map(|service| {
                     // A failed sync never stops token refreshes.
                     if let Err(error) = service.sync(None, false) {
@@ -825,25 +843,34 @@ pub(crate) async fn run(shared: Arc<Shared>) {
                     }
                     service.keep_alive()
                 })
-                .transpose()
+                .transpose();
+            s.reconcile_integration_prompts();
+            match result {
+                Ok(Some(notifications)) => {
+                    for notification in notifications {
+                        s.notify(notification);
+                    }
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            }
         })
         .await;
-        shared.reconcile_integration_prompts();
-        // The live calendar authority query stays off the async runtime.
-        let s = shared.clone();
-        match tokio::task::spawn_blocking(move || snapshot_calendar(&s)).await {
-            Ok(Err(error)) => tracing::warn!(code = error.code, "caching recording calendar prior"),
-            Err(error) => tracing::warn!(%error, "caching recording calendar prior"),
-            Ok(Ok(())) => {}
-        }
-        match notifications {
-            Ok(Ok(Some(notifications))) => {
-                for notification in notifications {
-                    shared.notify(notification);
+        // The live calendar authority query stays off the async runtime and
+        // only matters while a recording session is active.
+        if shared.is_recording() {
+            let s = shared.clone();
+            match tokio::task::spawn_blocking(move || snapshot_calendar(&s)).await {
+                Ok(Err(error)) => {
+                    tracing::warn!(code = error.code, "caching recording calendar prior")
                 }
+                Err(error) => tracing::warn!(%error, "caching recording calendar prior"),
+                Ok(Ok(())) => {}
             }
-            Ok(Err(error)) => tracing::warn!(code = error.code, "integration maintenance failed"),
-            _ => {}
+        }
+        if let Ok(Err(error)) = outcome {
+            tracing::warn!(code = error.code, "integration maintenance failed");
         }
         tokio::select! {
             () = shared.shutdown.wait() => return,
@@ -871,7 +898,7 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
             None
         })
         .unwrap_or_default();
-    let invitees = crate::daemon::config_or_default(&shared.cfg.data_dir)
+    let invitees = crate::daemon::config_or_default_shared(&shared.cfg.data_dir)
         .calendar
         .invitees_for_suggestions();
     let mut session = lock(&shared.session);

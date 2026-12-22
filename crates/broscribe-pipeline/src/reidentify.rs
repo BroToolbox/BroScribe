@@ -95,6 +95,7 @@ pub fn run(
         checked_pending_unconfirms: false,
         changed: Vec::new(),
         publications: Vec::new(),
+        cached_config: None,
     };
     loop {
         match lib.write(|tx| state.step(tx, lease, data_dir))? {
@@ -148,9 +149,59 @@ struct Run<'l> {
     checked_pending_unconfirms: bool,
     changed: Vec<MeetingId>,
     publications: Vec<TranscriptRevision>,
+    /// Exact-bytes cache of `Config::load_effective` so a 40-meeting pass skips
+    /// repeated TOML parsing while noticing every edit to config or models.toml.
+    cached_config: Option<CachedEffectiveConfig>,
+}
+
+struct CachedEffectiveConfig {
+    config_bytes: Option<Vec<u8>>,
+    models_bytes: Option<Vec<u8>>,
+    config: broscribe_core::config::Config,
 }
 
 impl Run<'_> {
+    fn load_effective_config(&mut self, data_dir: &Path) -> Result<broscribe_core::config::Config> {
+        let config_path = data_dir.join(broscribe_core::config::CONFIG_FILE);
+        let models_path = data_dir.join("models.toml");
+        let read_optional = |path: &Path| -> Option<Option<Vec<u8>>> {
+            match std::fs::read(path) {
+                Ok(bytes) => Some(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                Err(_) => None,
+            }
+        };
+        let (Some(config_bytes), Some(models_bytes)) =
+            (read_optional(&config_path), read_optional(&models_path))
+        else {
+            self.cached_config = None;
+            return Ok(broscribe_core::config::Config::load_effective(data_dir)?.0);
+        };
+        if let Some(cached) = &self.cached_config
+            && cached.config_bytes == config_bytes
+            && cached.models_bytes == models_bytes
+        {
+            return Ok(cached.config.clone());
+        }
+        let config = match broscribe_core::config::Config::load_effective_from_bytes(
+            data_dir,
+            config_bytes.as_deref(),
+            Some(models_bytes.as_deref()),
+        ) {
+            Ok((config, _)) => config,
+            Err(error) => {
+                self.cached_config = None;
+                return Err(error);
+            }
+        };
+        self.cached_config = Some(CachedEffectiveConfig {
+            config_bytes,
+            models_bytes,
+            config: config.clone(),
+        });
+        Ok(config)
+    }
+
     /// One short write: reads the job's input, does one thing and saves it.
     fn step(&mut self, tx: &mut WriteTx<'_>, lease: &LeaseHandle, data_dir: &Path) -> Result<Step> {
         let lib = tx.library().clone();
@@ -224,7 +275,7 @@ impl Run<'_> {
             return Ok(Step::Continue(None));
         }
 
-        let config = broscribe_core::config::Config::load_effective(data_dir)?.0;
+        let config = self.load_effective_config(data_dir)?;
         if input.model != config.profile.speaker_embedding {
             input.pass = None;
             input.source_meetings.clear();
@@ -270,7 +321,10 @@ impl Run<'_> {
             (Some(_), Some(m)) => (m, Origin::Source),
             (Some(pass), None) if !pass.swept => {
                 let next = match &pass.cursor {
-                    Some(c) => self.ids.iter().find(|id| *id > c),
+                    Some(c) => {
+                        let idx = self.ids.partition_point(|id| id <= c);
+                        self.ids.get(idx)
+                    }
                     None => self.ids.first(),
                 }
                 .cloned();

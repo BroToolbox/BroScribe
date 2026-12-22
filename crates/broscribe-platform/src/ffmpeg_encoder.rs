@@ -221,12 +221,9 @@ fn work_dir(path: &Path) -> Result<tempfile::TempDir> {
 
 fn drain_stderr(child: &mut Child) -> std::thread::JoinHandle<Vec<u8>> {
     let stderr = child.stderr.take();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_end(&mut buf);
-        }
-        buf
+    std::thread::spawn(move || match stderr {
+        Some(stderr) => crate::ffmpeg_decoder::drain_tail(stderr, 16 * 1024),
+        None => Vec::new(),
     })
 }
 
