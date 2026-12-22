@@ -163,7 +163,7 @@ impl Alignment {
 }
 
 /// Measures the system → mic lag per window and fits offset + drift,
-/// parallelizing across up to 4 workers when there are enough windows.
+/// parallelizing across up to 12 workers when there are enough windows.
 ///
 /// `None` when no window has system sound that correlates with the mic.
 pub fn estimate_alignment(

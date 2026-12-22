@@ -1135,8 +1135,10 @@ impl Library {
     /// Loads only the person profiles referenced by `meeting` (speakers,
     /// suggestions, line attributions, participants and live attributions),
     /// avoiding reading every `people/*/person.md` in large libraries when no
-    /// name-based cross-library filter is active. Missing profiles are skipped;
-    /// unreadable existing profiles still surface as errors.
+    /// name-based cross-library filter is active. Matches [`Self::list_people`]
+    /// semantics: checks that `person.md` is a regular file and logs/skips
+    /// unreadable or malformed profiles so one broken profile never blocks a
+    /// readable transcript.
     pub fn people_lookup_for_meeting(&self, meeting: &Meeting) -> Result<PeopleLookup> {
         let mut ids: BTreeSet<&PersonId> = BTreeSet::new();
         for s in &meeting.speakers {
@@ -1162,10 +1164,15 @@ impl Library {
         }
         let mut people = Vec::with_capacity(ids.len());
         for pid in ids {
-            match self.load_person(pid) {
-                Ok(person) => people.push(person),
-                Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
+            let path = self.person_dir(pid).join(paths::PERSON_MD);
+            let person = canonical_file_present(&path)
+                .and_then(|present| present.then(|| self.load_person(pid)).transpose());
+            match person {
+                Ok(Some(person)) => people.push(person),
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::warn!(person = pid.as_str(), "skipping unreadable person file");
+                }
             }
         }
         Ok(PeopleLookup::new(people))
@@ -4146,5 +4153,44 @@ mod tests {
         assert_eq!(notes0, "keep zero notes");
         assert_eq!(loaded2.hue, Some(3));
         assert_eq!(notes2, "notes two");
+    }
+
+    #[test]
+    fn people_lookup_for_meeting_skips_malformed_and_non_regular_person_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let good = ana();
+        let bad_id = PersonId::parse("p-b2b2b2").unwrap();
+        let dir_id = PersonId::parse("p-c3c3c3").unwrap();
+        let mut meeting = sample_meeting();
+        meeting.speakers[0].person_id = Some(good.id.clone());
+        meeting.speakers[1].person_id = Some(bad_id.clone());
+        meeting.participants.push(schema::Participant {
+            name: None,
+            email: None,
+            is_self: false,
+            person_id: Some(dir_id.clone()),
+            evidence: Vec::new(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&good)?;
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+
+        // Malformed frontmatter for `bad_id`, directory in place of `person.md`
+        // for `dir_id`: neither may fail a readable transcript lookup.
+        let bad_dir = lib.person_dir(&bad_id);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(paths::PERSON_MD), b"---\nnot valid: [yaml").unwrap();
+        fs::create_dir_all(lib.person_dir(&dir_id).join(paths::PERSON_MD)).unwrap();
+
+        let targeted = lib.people_lookup_for_meeting(&meeting).unwrap();
+        let full = lib.people_lookup().unwrap();
+        assert_eq!(targeted.display_name(&good.id), full.display_name(&good.id));
+        assert_eq!(targeted.display_name(&good.id), Some("Ana Example"));
+        assert_eq!(targeted.display_name(&bad_id), None);
+        assert_eq!(targeted.display_name(&dir_id), None);
     }
 }

@@ -4374,15 +4374,22 @@ fn voice_reviews_from_queue(queue: ReviewQueue) -> BTreeMap<MeetingId, MeetingVo
 
 /// Per-meeting Review placements from an already-open index snapshot, reusing
 /// an 8-entry LRU cache keyed on `(lib_root, IndexRevision, review config)`
-/// whenever `pending` is empty and no disk probe ran. Shared across library
-/// search (`MeetingVoices`), meeting views (`meeting_voice_review`) and
-/// library-wide badge counts (`library_review_speaker_counts`).
+/// whenever no full rebuild is pending, `pending` is empty and no disk probe
+/// ran. Shared across library search (`MeetingVoices`), meeting views
+/// (`meeting_voice_review`) and library-wide badge counts
+/// (`library_review_speaker_counts`).
 pub(crate) fn indexed_meeting_voice_reviews(
     lib: &Library,
     index: &Index,
     config: &Config,
-    pending: &BTreeSet<MeetingId>,
+    pending_state: &crate::index::PendingReviewState,
 ) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
+    if pending_state.rebuild {
+        return Ok(std::sync::Arc::new(voice_reviews_from_queue(
+            configured_review_queue(lib, config)?,
+        )));
+    }
+    let pending = &pending_state.meetings;
     let cache_key = if pending.is_empty() {
         let model = &config.profile.speaker_embedding;
         Some(MeetingVoiceReviewsCacheKey {
@@ -4448,7 +4455,7 @@ fn indexed_voice_reviews(
         .read_snapshot(|| {
             let pending_state = Index::pending_review_state(lib.root())?;
             if !pending_state.rebuild && index.review_evidence_ready()? {
-                indexed_meeting_voice_reviews(lib, &index, config, &pending_state.meetings)
+                indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
             } else {
                 Ok(std::sync::Arc::new(voice_reviews_from_queue(
                     configured_review_queue(lib, config)?,
@@ -4470,7 +4477,7 @@ fn display_name_for(person: &Person) -> Option<String> {
 
 /// File-backed fallback naming queue when no SQLite index exists yet, applying
 /// the same candidate, placement, and recurring-voice promotion rules as
-/// [`indexed_naming_queue`].
+/// [`indexed_voice_reviews`].
 fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
     let min = config.review_min_speech_s();
     let people: HashMap<PersonId, Person> = lib

@@ -12,8 +12,20 @@ pub fn frame_len(rate: u32) -> usize {
     (rate as usize / 100).max(1)
 }
 
-/// Mean-square energy of `samples` using 16 independent FMA accumulators so
-/// LLVM saturates 4-wide NEON/AVX2 execution units.
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+/// Mean-square energy of `samples` using 16 independent accumulators so LLVM
+/// vectorizes cleanly on NEON, SSE2 and AVX2/FMA targets.
 #[inline]
 pub(crate) fn mean_square(samples: &[f32]) -> f32 {
     if samples.is_empty() {
@@ -23,7 +35,7 @@ pub(crate) fn mean_square(samples: &[f32]) -> f32 {
     let (chunks, rem) = samples.as_chunks::<16>();
     for c in chunks {
         for lane in 0..16 {
-            acc[lane] = c[lane].mul_add(c[lane], acc[lane]);
+            acc[lane] = fmadd(c[lane], c[lane], acc[lane]);
         }
     }
     let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
@@ -31,7 +43,7 @@ pub(crate) fn mean_square(samples: &[f32]) -> f32 {
         ((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15]));
     let mut sum = s0 + s1;
     for &v in rem {
-        sum = v.mul_add(v, sum);
+        sum = fmadd(v, v, sum);
     }
     sum / samples.len() as f32
 }

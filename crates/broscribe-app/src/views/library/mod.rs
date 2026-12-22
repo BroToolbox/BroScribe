@@ -966,6 +966,7 @@ impl LibraryView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 let waiting_for_list = !this.has_meetings() && this.view_focus.is_focused(window);
                 this.sync_with_window(Some(window), None, cx);
+                this.sync_missing_models(cx);
                 if waiting_for_list && this.has_meetings() && this.view_focus.is_focused(window) {
                     this.focus_list(window, cx);
                 }
@@ -1156,11 +1157,13 @@ impl LibraryView {
     }
 
     fn sync_missing_models(&mut self, cx: &mut Context<Self>) {
-        let catalog = self.state.read(cx).model_catalog().read(cx);
+        let state = self.state.read(cx);
+        let profile = &state.config().profile;
+        let catalog = state.model_catalog().read(cx);
         if !catalog.loaded() {
             return;
         }
-        let next = if catalog.error().is_some() {
+        let next = if catalog.error().is_some() || !catalog.list_matches_profile(profile) {
             None
         } else {
             let missing = catalog.list().missing_profile_models();
@@ -5636,5 +5639,57 @@ mod tests {
             "library-waiting-list",
             &["Recording controls"],
         );
+    }
+
+    #[gpui::test]
+    fn missing_models_banner_clears_when_profile_changes_before_catalog_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic call"]);
+        let (view, visual) = crate::ui::kit::root_window(cx, 900., 560., |window, cx| {
+            cx.new(|cx| LibraryView::new(state.clone(), window, cx))
+        });
+        visual.run_until_parked();
+        let (asr, fp) = state.read_with(visual, |s, _| {
+            (
+                s.config().profile.asr.clone(),
+                s.config().profile.speech_profile_fingerprint(),
+            )
+        });
+        let list = crate::model_catalog::parse_models_list(&serde_json::json!({
+            "profile_models": [asr],
+            "speech_profile_fingerprint": fp,
+            "models": [{
+                "id": asr,
+                "roles": ["asr"],
+                "runtime": "sherpa-onnx",
+                "license": "Apache-2.0",
+                "bytes": 123_456,
+                "state": "missing",
+                "active_for": ["asr"],
+            }]
+        }));
+        state.update(visual, |state, cx| {
+            state.model_catalog().update(cx, |catalog, cx| {
+                catalog.set_list_for_tests(list, cx);
+            });
+        });
+        view.read_with(visual, |v, _| {
+            assert_eq!(v.missing_models, Some((1, 123_456)));
+        });
+
+        // Switching the active profile before the refreshed catalog returns
+        // must clear the stale missing-models banner immediately.
+        state.update(visual, |state, cx| {
+            let mut next = state.config().clone();
+            next.profile.asr = "whisper-base".into();
+            state.set_config(next, cx);
+        });
+        view.read_with(visual, |v, _| {
+            assert_eq!(
+                v.missing_models, None,
+                "stale profile banner must clear until catalog matches active profile"
+            );
+        });
     }
 }

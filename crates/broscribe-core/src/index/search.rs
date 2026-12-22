@@ -590,10 +590,14 @@ impl MeetingVoices {
                 Ok(Self::default())
             };
         }
-        let pending = Index::pending_review_meetings(&index.lib_root)?;
+        let pending_state = Index::pending_review_state(&index.lib_root)?;
         let lib = Library::open_existing(&index.lib_root)?;
-        let reviews =
-            crate::ops::indexed_meeting_voice_reviews(&lib, index, &index.review_config, &pending)?;
+        let reviews = crate::ops::indexed_meeting_voice_reviews(
+            &lib,
+            index,
+            &index.review_config,
+            &pending_state,
+        )?;
         let actionable_ids = if q.needs_names.is_some() {
             let ids: Vec<_> = reviews
                 .iter()

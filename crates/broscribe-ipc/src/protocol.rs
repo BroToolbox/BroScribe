@@ -840,25 +840,23 @@ impl Request {
     pub fn parse(line: &str) -> Result<Self, ParseError> {
         let trimmed = line.trim_end();
         let no_id = |error| ParseError { id: None, error };
-        // Fast zero-DOM path: peek envelope header (`v`, `id`) skipping all
-        // other fields with `IgnoredAny`, then stream `Call` directly while
-        // filtering out `"v"` and `"id"` without allocating a `Value` tree.
+        // Fast zero-DOM path for object-shaped envelopes: peek (`v`, `id`)
+        // skipping all other fields with `IgnoredAny`, then stream `Call`
+        // directly without allocating a `Value` tree. Any non-object input or
+        // deserialize failure falls through to the canonical `Value` path so
+        // error classification, ID echo, duplicate-key last-value semantics
+        // and error wording remain identical.
         #[derive(Deserialize)]
         struct RequestHeader {
             v: u64,
             id: String,
         }
-        if let Ok(header) = serde_json::from_str::<RequestHeader>(trimmed) {
-            let id = RequestId::parse(&header.id).map_err(no_id)?;
-            let with_id = |error| ParseError {
-                id: Some(id.clone()),
-                error,
-            };
-            if header.v != u64::from(PROTOCOL_VERSION) {
-                return Err(with_id(unsupported_version(header.v)));
-            }
-            let call = deserialize_call_skipping_envelope(trimmed)
-                .map_err(|e| with_id(IpcError::new(IpcError::INVALID_REQUEST, e.to_string())))?;
+        if trimmed.trim_start().starts_with('{')
+            && let Ok(header) = serde_json::from_str::<RequestHeader>(trimmed)
+            && header.v == u64::from(PROTOCOL_VERSION)
+            && let Ok(id) = RequestId::parse(&header.id)
+            && let Ok(call) = deserialize_call_skipping_envelope(trimmed)
+        {
             return Ok(Self { id, call });
         }
 
@@ -1834,22 +1832,26 @@ impl ServerMessage {
         struct WireDictation {
             dictation_event: crate::dictation::DictationEvent,
         }
-        if let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed) {
+        if trimmed.trim_start().starts_with('{')
+            && let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed)
+        {
             if header.dictation_event {
-                check_version_u64(header.v)?;
-                let wire: WireDictation = serde_json::from_str(trimmed)
-                    .map_err(|_| IpcError::protocol("invalid private dictation event"))?;
-                return Ok(Self::Dictation(wire.dictation_event));
+                if header.v == Some(u64::from(PROTOCOL_VERSION))
+                    && let Ok(wire) = serde_json::from_str::<WireDictation>(trimmed)
+                {
+                    return Ok(Self::Dictation(wire.dictation_event));
+                }
+            } else if header.event {
+                if header.v == Some(u64::from(PROTOCOL_VERSION))
+                    && let Ok(event) = serde_json::from_str::<Event>(trimmed)
+                {
+                    return Ok(Self::Event(event));
+                }
+            } else if let Ok(wire) = serde_json::from_str::<WireResponse>(trimmed)
+                && let Ok(response) = Response::from_wire(wire)
+            {
+                return Ok(Self::Response(response));
             }
-            if header.event {
-                check_version_u64(header.v)?;
-                let event: Event = serde_json::from_str(trimmed)
-                    .map_err(|e| IpcError::protocol(format!("invalid event: {e}")))?;
-                return Ok(Self::Event(event));
-            }
-            let wire: WireResponse = serde_json::from_str(trimmed)
-                .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
-            return Response::from_wire(wire).map(Self::Response);
         }
 
         // Slow fallback for malformed JSON, non-objects, or non-integer `v`.
@@ -1879,17 +1881,6 @@ impl ServerMessage {
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     let _ = serde::de::IgnoredAny::deserialize(d)?;
     Ok(true)
-}
-
-fn check_version_u64(v: Option<u64>) -> Result<(), IpcError> {
-    match v {
-        Some(n) if n == u64::from(PROTOCOL_VERSION) => Ok(()),
-        Some(n) => Err(unsupported_version(n)),
-        None => Err(IpcError::new(
-            IpcError::INVALID_REQUEST,
-            "missing protocol version \"v\"",
-        )),
-    }
 }
 
 /// Deserializes a top-level [`Call`] directly from JSON while skipping the
@@ -2931,9 +2922,78 @@ mod extension_tests {
 
     #[test]
     fn positional_json_arrays_are_rejected() {
-        let line = format!("[{PROTOCOL_VERSION},\"r-1\",true,{{}},null]");
-        assert!(ServerMessage::parse(&line).is_err());
-        assert!(Request::parse(&line).is_err());
+        let cases = [
+            format!("[{PROTOCOL_VERSION},\"r-1\",true,{{}},null]"),
+            format!("[{PROTOCOL_VERSION},\"x\"]"),
+            format!("[{},\"x\"]", PROTOCOL_VERSION - 1),
+            format!("[{PROTOCOL_VERSION},\"r-1\",\"ping\",{{}}]"),
+        ];
+        for line in &cases {
+            let s_err = ServerMessage::parse(line).unwrap_err();
+            assert_eq!(s_err.code, IpcError::PROTOCOL, "server {line}");
+            let r_err = Request::parse(line).unwrap_err();
+            assert_eq!(r_err.error.code, IpcError::PROTOCOL, "request {line}");
+        }
+    }
+
+    #[test]
+    fn fast_paths_preserve_canonical_duplicate_key_and_error_parity() {
+        // Duplicate non-envelope keys: serde_json::Value collapses duplicates to
+        // the last occurrence; fast-path fallback must match canonical parsing.
+        let dup_event = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"me_dbfs":-3.5}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&dup_event).unwrap(),
+            ServerMessage::Event(Event::Meters {
+                me_dbfs: -3.5,
+                others_dbfs: -2.0,
+            })
+        );
+        let dup_req = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","method":"status"}}"#
+        );
+        assert_eq!(
+            Request::parse(&dup_req).unwrap(),
+            Request {
+                id: RequestId::parse("r-0123456789abcdef").unwrap(),
+                call: Call::Status,
+            }
+        );
+
+        // Version mismatch must return `unsupported_version`, not generic `protocol`.
+        let old_ev = format!(
+            r#"{{"v":{},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0}}"#,
+            PROTOCOL_VERSION - 1
+        );
+        assert_eq!(
+            ServerMessage::parse(&old_ev).unwrap_err().code,
+            IpcError::UNSUPPORTED_VERSION
+        );
+        let old_req = format!(
+            r#"{{"v":{},"id":"r-0123456789abcdef","method":"ping"}}"#,
+            PROTOCOL_VERSION - 1
+        );
+        assert_eq!(
+            Request::parse(&old_req).unwrap_err().error.code,
+            IpcError::UNSUPPORTED_VERSION
+        );
+
+        // Malformed payloads with valid envelope preserve canonical error codes.
+        let bad_ev = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":"not-a-number","others_dbfs":-2.0}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&bad_ev).unwrap_err().code,
+            IpcError::PROTOCOL
+        );
+        let bad_req = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"stop","params":"bad"}}"#
+        );
+        assert_eq!(
+            Request::parse(&bad_req).unwrap_err().error.code,
+            IpcError::INVALID_REQUEST
+        );
     }
 
     #[test]

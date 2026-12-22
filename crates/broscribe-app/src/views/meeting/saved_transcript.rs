@@ -1754,12 +1754,7 @@ impl MeetingView {
     }
 
     fn reveal_item(&self, item: usize) {
-        let list = self.place_transcript();
-        if self.transcript_hinted_width.is_some() {
-            list.scroll_to_reveal_item(item);
-        } else {
-            kit::show_list_item(list, item);
-        }
+        kit::show_list_item(self.place_transcript(), item);
     }
 
     pub(super) fn reveal_transcript_line(&self, ix: usize) {
@@ -1787,11 +1782,18 @@ impl MeetingView {
         cx.notify();
     }
 
-    fn transcript_row_outside(&self, ix: usize) -> bool {
+    pub(super) fn transcript_row_outside(&self, ix: usize) -> bool {
         if self.transcript_list.viewport_bounds().size.height <= gpui::Pixels::ZERO {
             return false;
         }
         let item = self.transcript_item(ix);
+        let top = self.transcript_list.logical_scroll_top();
+        if top.item_ix == item
+            && top.offset_in_item <= gpui::Pixels::ZERO
+            && self.transcript_list.item_is_above_viewport(item).is_none()
+        {
+            return false;
+        }
         self.transcript_list.item_is_above_viewport(item) != Some(false)
             || self.transcript_list.item_is_below_viewport(item) != Some(false)
     }
@@ -3594,12 +3596,7 @@ impl MeetingView {
 
     pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
         let menu = self.transcript_menu.as_ref().map(|open| open.render());
-        let away = self.playback.playing
-            && self
-                .playback
-                .current_line
-                .and_then(|ix| self.transcript_row(ix))
-                .is_some_and(|row| self.transcript_row_outside(row));
+        let away = self.playback_away;
         let stacked = self.stacked;
         let selected_item = self
             .active_transcript_row()

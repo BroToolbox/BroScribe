@@ -2846,6 +2846,7 @@ pub struct MeetingView {
     transcript_hinted_width: Option<gpui::Pixels>,
     transcript_row_builds: saved_transcript::RowBuildCount,
     following_transcript: bool,
+    playback_away: bool,
     detail_focus: gpui::FocusHandle,
     transcript_cursor: Option<usize>,
     transcript_menu: Option<kit::RowPopup>,
@@ -3043,15 +3044,15 @@ impl MeetingView {
                 &state.read(cx).model_catalog().clone(),
                 |this, catalog, cx| {
                     let catalog = catalog.read(cx);
-                    if !catalog.loaded() {
+                    if !catalog.loaded() || catalog.error().is_some() {
                         return;
                     }
                     if let Some((model, result @ None)) = &mut this.word_tip_model {
-                        let accepts_words =
-                            catalog.error().is_none()
-                                && catalog.list().rows.iter().any(|row| {
-                                    row.id == *model && row.accepts_hotwords == Some(true)
-                                });
+                        let accepts_words = catalog
+                            .list()
+                            .rows
+                            .iter()
+                            .any(|row| row.id == *model && row.accepts_hotwords == Some(true));
                         *result = Some(accepts_words);
                         cx.notify();
                     }
@@ -3186,6 +3187,7 @@ impl MeetingView {
             transcript_hinted_width: None,
             transcript_row_builds: saved_transcript::RowBuildCount::default(),
             following_transcript: true,
+            playback_away: false,
             transcript_menu: None,
             transcript_copy_status: None,
             transcript_text_edit: None,
@@ -7061,6 +7063,15 @@ impl MeetingView {
     }
 
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Snapshot whether the currently playing line is outside the viewport
+        // before any `set_stacked`, `rem` resplice, or uniform height re-hint
+        // demotes measured rows back to unmeasured for this frame.
+        self.playback_away = self.playback.playing
+            && self
+                .playback
+                .current_line
+                .and_then(|ix| self.transcript_row(ix))
+                .is_some_and(|row| self.transcript_row_outside(row));
         let rem = window.rem_size();
         let size = self.content_size.unwrap_or_else(|| window.viewport_size());
         let width = size.width;
@@ -7073,11 +7084,18 @@ impl MeetingView {
         let Some(data) = self.data.as_ref() else {
             return;
         };
-        if self.transcript_rem != window.rem_size() {
-            self.transcript_rem = window.rem_size();
-            self.transcript_list
-                .remeasure_items(0..self.transcript_list.item_count());
+        if self.transcript_rem != rem {
+            self.transcript_rem = rem;
+            let scroll = self.transcript_list.logical_scroll_top();
+            let count = self.transcript_list.item_count();
+            let handles = self
+                .stacked
+                .then(|| Some(self.page_start_focus.clone()))
+                .into_iter()
+                .chain(self.transcript_rows.iter().cloned().map(Some));
+            self.transcript_list.splice_focusable(0..count, handles);
             self.hint_transcript_row_heights();
+            self.place_transcript().scroll_to(scroll);
             self.transcript_hinted_width = None;
         } else {
             // GPUI clears `size_hint` on first layout and width changes; re-seed
@@ -7116,15 +7134,17 @@ impl MeetingView {
                 _ => {
                     let asr = asr.clone();
                     let catalog = state.model_catalog().clone();
-                    let loaded = catalog.read(cx).loaded();
-                    if loaded {
-                        let accepts_words = catalog.read(cx).error().is_none()
-                            && catalog
-                                .read(cx)
-                                .list()
-                                .rows
-                                .iter()
-                                .any(|row| row.id == asr && row.accepts_hotwords == Some(true));
+                    let (loaded, has_error) = {
+                        let catalog = catalog.read(cx);
+                        (catalog.loaded(), catalog.error().is_some())
+                    };
+                    if loaded && !has_error {
+                        let accepts_words = catalog
+                            .read(cx)
+                            .list()
+                            .rows
+                            .iter()
+                            .any(|row| row.id == asr && row.accepts_hotwords == Some(true));
                         self.word_tip_model = Some((asr, Some(accepts_words)));
                         if accepts_words {
                             self.setup_tips[0] =
@@ -7133,7 +7153,13 @@ impl MeetingView {
                     } else {
                         self.word_tip_model = Some((asr, None));
                         cx.spawn(async move |_, cx| {
-                            catalog.update(cx, |catalog, cx| catalog.ensure_loaded(cx));
+                            catalog.update(cx, |catalog, cx| {
+                                if has_error {
+                                    catalog.schedule_refresh(cx);
+                                } else {
+                                    catalog.ensure_loaded(cx);
+                                }
+                            });
                         })
                         .detach();
                     }
@@ -12796,6 +12822,119 @@ mod tests {
     }
 
     #[gpui::test]
+    fn saved_transcript_virtualized_reveal_tall_rows_and_resize_no_away_flash(
+        cx: &mut TestAppContext,
+    ) {
+        let long_turn = "A deliberately long synthetic paragraph that wraps across many lines \
+            in a narrow or medium viewport so that each transcript row measures substantially \
+            taller than the uniform 4.5-rem height estimate used for unmeasured rows. "
+            .repeat(6);
+        let (handle, _, _, _, _dir) = open_edited(cx, move |m, _| {
+            m.duration_s = 3600.;
+            m.segments = (0..400)
+                .map(|ix| {
+                    let text = if ix == 260 {
+                        format!("{long_turn} UNIQUE_DEEP_NEEDLE")
+                    } else {
+                        long_turn.clone()
+                    };
+                    seg(ix, ix % 3 + 1, f64::from(ix) * 9.0, &text)
+                })
+                .collect();
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(640.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // 1) Jumping from the top to a deep unmeasured row with tall wrapping
+        // preceding rows must land the target inside the viewport on layout.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(260, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert!(
+                    !view.transcript_row_outside(260),
+                    "deep tall row 260 landed outside viewport"
+                );
+                let bounds = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(260))
+                    .expect("row 260 measured");
+                assert!(
+                    bounds.size.height > px(120.),
+                    "expected multi-line tall row, got {:?}",
+                    bounds.size.height
+                );
+            })
+            .unwrap();
+
+        // 2) While playing on the visible line 260, resizing the viewport width
+        // and rem size must NOT flash "Back to current" (`transcript-back-current`)
+        // on the frame that re-seeds uniform row height hints, and a jump right
+        // after resize must still land inside the viewport.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = true;
+                view.playback.loaded = true;
+                view.set_position(260.0 * 9.0 + 1.0, true, window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        visual.simulate_resize(gpui::size(px(720.), px(640.)));
+        let tree_after_resize_1 = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_resize_1
+                .all("transcript-back-current")
+                .is_empty(),
+            "Back to current flashed on resize frame 1"
+        );
+        // Trigger the follow-up frame where `prepare_render` sees the settled
+        // new viewport width and re-seeds `hint_transcript_row_heights()`.
+        handle.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        let tree_after_resize_2 = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_resize_2
+                .all("transcript-back-current")
+                .is_empty(),
+            "Back to current flashed on re-hint frame after width resize"
+        );
+
+        // Changing rem size must also keep Back to current hidden and update
+        // the list cleanly.
+        visual.update(|window, _| window.set_rem_size(px(18.)));
+        let tree_after_rem = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_rem.all("transcript-back-current").is_empty(),
+            "Back to current flashed on rem size change"
+        );
+
+        // Jumping immediately after width/rem changes to an unmeasured row both
+        // downward (340) and upward (80) must land inside the viewport.
+        for target in [340usize, 80usize] {
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.select_transcript_row(target, window, cx);
+                })
+                .unwrap();
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            handle
+                .update(&mut visual, |view, _, _| {
+                    assert!(
+                        !view.transcript_row_outside(target),
+                        "row {target} landed outside viewport after resize/rem change"
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn saved_transcript_follow_leaves_reading_position_and_returns_to_playing_line(
         cx: &mut TestAppContext,
     ) {
@@ -12815,9 +12954,10 @@ mod tests {
             .update(&mut visual, |view, _, _| view.transcript_list.clone())
             .unwrap();
         visual.update(crate::ui::a11y_tree::draw_and_read);
+        let away_delta = list.viewport_bounds().size.height + px(200.);
         visual.simulate_event(ScrollEvent {
             position: list.viewport_bounds().center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(500.))),
+            delta: ScrollDelta::Pixels(point(px(0.), away_delta)),
             ..Default::default()
         });
         let reading = list.logical_scroll_top().item_ix;
@@ -14647,6 +14787,70 @@ mod tests {
             })
             .unwrap();
         assert!(tree.all("setup-words-tip").is_empty());
+    }
+
+    #[gpui::test]
+    fn setup_word_tip_recovers_after_transient_catalog_error(cx: &mut TestAppContext) {
+        let (window, app, _, _, _dir) = open_edited(cx, |meeting, _| {
+            meeting.processing.status = ProcessingStatus::Done;
+        });
+        let asr = app.read_with(cx, |state, _| state.config().profile.asr.clone());
+        app.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config
+                .setup
+                .completed_steps
+                .push(super::super::setup::ASSISTANT_DONE.into());
+            state.set_config(config, cx);
+            state.model_catalog().update(cx, |catalog, cx| {
+                catalog.set_error_for_tests("transient failure".into(), cx);
+            });
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.set_tab(MeetingTab::Transcript, cx);
+                cx.notify();
+            })
+            .unwrap();
+        let tree = cx
+            .update_window(window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap();
+        assert!(tree.all("setup-words-tip").is_empty());
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(
+                    view.word_tip_model,
+                    Some((asr.clone(), None)),
+                    "transient catalog error must not latch word_tip_model to Some(false)"
+                );
+            })
+            .unwrap();
+
+        let list = crate::model_catalog::parse_models_list(&serde_json::json!({
+            "models": [{
+                "id": asr,
+                "roles": ["asr"],
+                "runtime": "sherpa-onnx",
+                "license": "Apache-2.0",
+                "bytes": 1000,
+                "state": "installed",
+                "active_for": ["asr"],
+                "accepts_hotwords": true,
+            }]
+        }));
+        app.update(cx, |state, cx| {
+            state.model_catalog().update(cx, |catalog, cx| {
+                catalog.set_list_for_tests(list, cx);
+            });
+        });
+        let tree = cx
+            .update_window(window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap();
+        assert_eq!(tree.read(tree.find("setup-words-tip")).0, "Note");
     }
 
     /// MTG-53 and INS-01 in the accessibility tree GPUI builds (every node,

@@ -1261,7 +1261,7 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
     let mb_dir = lib.meeting_dir(&mid(MB)).unwrap();
     let bogus_dir = lib.root().join("2026/01/backup");
 
-    let items = lib
+    let (items, fatal) = lib
         .write(|tx| {
             auto_group_meetings_batch(
                 tx,
@@ -1277,6 +1277,7 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
         })
         .unwrap();
 
+    assert!(fatal.is_none());
     assert_eq!(items.len(), 3);
     match &items[0] {
         AutoGroupBatchItem::Ok(outcome, revision) => {
@@ -1310,4 +1311,73 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
             .speaker_groups
             .is_empty()
     );
+}
+
+#[test]
+fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_on_fatal() {
+    let ids = [
+        "m-100001", "m-100002", "m-100003", "m-100004", "m-100005", "m-100006",
+    ];
+    let meetings: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            meeting(
+                id,
+                i as u32 + 1,
+                vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))],
+            )
+        })
+        .collect();
+    let (_tmp, lib) = setup(people(), meetings);
+    let entries: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let m = mid(id);
+            (Some(lib.meeting_dir(&m).unwrap()), m)
+        })
+        .collect();
+
+    // First turn yields after the 4-write cap so waiting writers are not starved.
+    let (first_turn, fatal) = lib
+        .write(|tx| auto_group_meetings_batch(tx, &entries, MODEL, Some(&auto_thresholds()), true))
+        .unwrap();
+    assert!(fatal.is_none());
+    assert_eq!(first_turn.len(), 4);
+
+    // Second turn with `continue_on_error = false` commits entry 4 then hits a
+    // bogus hint on entry 5: it must return the committed entry's publication
+    // alongside the fatal error so callers still run follow-up.
+    let mut rest = vec![
+        entries[4].clone(),
+        (
+            Some(lib.root().join("2026/01/backup")),
+            entries[5].1.clone(),
+        ),
+    ];
+    let (second_turn, fatal) = lib
+        .write(|tx| auto_group_meetings_batch(tx, &rest, MODEL, Some(&auto_thresholds()), false))
+        .unwrap();
+    assert_eq!(second_turn.len(), 1);
+    match &second_turn[0] {
+        AutoGroupBatchItem::Ok(outcome, revision) => {
+            assert_eq!(outcome.meeting_id, entries[4].1);
+            assert_eq!(outcome.groups_added, 1);
+            assert!(revision.is_some());
+        }
+        AutoGroupBatchItem::SkippedError { error, .. } => {
+            panic!("entry 4 should commit before entry 5 fails: {error}")
+        }
+    }
+    assert_eq!(fatal.expect("fatal error").code(), "invalid_input");
+
+    // Draining the last valid entry completes cleanly.
+    rest[1].0 = Some(lib.meeting_dir(&entries[5].1).unwrap());
+    let (last_turn, fatal) = lib
+        .write(|tx| {
+            auto_group_meetings_batch(tx, &rest[1..], MODEL, Some(&auto_thresholds()), false)
+        })
+        .unwrap();
+    assert!(fatal.is_none());
+    assert_eq!(last_turn.len(), 1);
 }

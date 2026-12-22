@@ -461,6 +461,9 @@ impl WorkerModels {
         {
             return Ok(Some(Arc::clone(cached_samples)));
         }
+        // Drop any previously cached track before decoding its replacement so
+        // peak PCM memory never holds two full tracks concurrently.
+        self.decoded_track = None;
         let samples = Arc::new(crate::audio::decode_meeting_track(
             lib, decoders, meeting, source,
         )?);
@@ -3314,9 +3317,14 @@ mod tests {
 
     #[test]
     fn worker_models_reuses_decoded_confirmation_track_and_invalidates_on_change() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Mutex, Weak};
 
-        struct CountingDecoder(Arc<AtomicUsize>);
+        struct CountingDecoder {
+            calls: Arc<AtomicUsize>,
+            dropped_before_decode: Arc<AtomicBool>,
+            watched: Arc<Mutex<Option<Weak<Vec<f32>>>>>,
+        }
         impl broscribe_platform::MediaDecoder for CountingDecoder {
             fn name(&self) -> &str {
                 "counting-wav"
@@ -3332,7 +3340,13 @@ mod tests {
                 path: &Path,
                 sink: &mut dyn broscribe_platform::PcmSink,
             ) -> broscribe_platform::Result<broscribe_platform::MediaInfo> {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 2
+                    && let Some(weak) = self.watched.lock().unwrap().as_ref()
+                {
+                    self.dropped_before_decode
+                        .store(weak.upgrade().is_none(), Ordering::Relaxed);
+                }
                 broscribe_platform::symphonia_decoder::SymphoniaDecoder.decode(path, sink)
             }
         }
@@ -3345,8 +3359,13 @@ mod tests {
         let source = crate::audio::meeting_tracks(&meeting).pop().unwrap();
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let decoders =
-            broscribe_platform::DecoderChain::new(vec![Box::new(CountingDecoder(calls.clone()))]);
+        let dropped_before_decode = Arc::new(AtomicBool::new(false));
+        let watched = Arc::new(Mutex::new(None));
+        let decoders = broscribe_platform::DecoderChain::new(vec![Box::new(CountingDecoder {
+            calls: calls.clone(),
+            dropped_before_decode: dropped_before_decode.clone(),
+            watched: watched.clone(),
+        })]);
         let mut wm = WorkerModels::default();
 
         let first = wm
@@ -3363,8 +3382,13 @@ mod tests {
             "second read must hit cache"
         );
         assert!(Arc::ptr_eq(&first, &second));
+        let first_len = first.len();
+        *watched.lock().unwrap() = Some(Arc::downgrade(&first));
+        drop(first);
+        drop(second);
 
-        // Replacing the audio file on disk (new file version) must invalidate the cache.
+        // Replacing the audio file on disk (new file version) must drop the old
+        // cached PCM buffer BEFORE decoding the replacement track.
         let replacement = fx.wav("replacement.wav", &[(Some(0), 2.0)]);
         let target =
             crate::confirm::resolve_confirmation_track_path(&fx.lib, &meeting, &source).unwrap();
@@ -3378,7 +3402,11 @@ mod tests {
             2,
             "replaced audio must re-decode"
         );
-        assert_ne!(first.len(), third.len());
+        assert!(
+            dropped_before_decode.load(Ordering::Relaxed),
+            "cached PCM must be dropped before decoding its replacement"
+        );
+        assert_ne!(first_len, third.len());
 
         // `drop_all` must drop the cached PCM track.
         wm.drop_all();

@@ -45,7 +45,12 @@ fn build_apm(rate: u32, stream_delay_ms: i32, aligned_known: bool) -> (AudioProc
     if aligned_known && (0..=500).contains(&stream_delay_ms) {
         aec3.delay.use_external_delay_estimator = true;
         aec3.delay.down_sampling_factor = 8;
-        if (0..=120).contains(&stream_delay_ms) {
+        // With `num_filters = 0` and default `refined.length_blocks = 13`,
+        // sonora-aec3's RenderDelayBuffer allocates 47 blocks (188 ms; 33-block
+        // max delay, with residual echo reading offset `delay + 14`). Keeping
+        // `stream_delay_ms <= 112` (28 blocks + up to 2 render-ahead blocks =
+        // 30; `30 + 14 = 44 < 47`) leaves 3+ blocks (12 ms) of ring margin.
+        if (0..=112).contains(&stream_delay_ms) {
             aec3.delay.num_filters = 0;
         }
     }

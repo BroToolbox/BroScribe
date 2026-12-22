@@ -1644,32 +1644,34 @@ fn run_indexed_checks(
                 &mut unreadable_meeting_ids,
                 &mut checks,
             )?;
-            if include_clips {
-                let target = if checks.alerts.len() > before_alerts {
-                    checks.alerts.get_mut(before_alerts)
-                } else if checks.kept.len() > before_kept {
-                    checks.kept.get_mut(before_kept)
-                } else {
-                    None
-                };
-                // Skip reading canonical `meeting.json` when the indexed evidence
-                // is already modern (`grouping_revision.is_some()`) and has no
-                // recording (`recording_sha256.is_none()`), because
-                // `occurrence_sample` always returns `None` without a recording.
-                if let Some(alert) = target
-                    && (evidence.recording_sha256.is_some() || evidence.grouping_revision.is_none())
-                    && let Ok((_, meeting)) = files.find(&evidence.meeting)
-                    && let Some(speaker) = meeting.speaker(evidence.speaker)
-                    && let Some(current) = CheckEvidence::of(meeting, speaker)
-                    && current.person == evidence.person
-                    && current.namespace == evidence.namespace
-                    && current.centroid == evidence.centroid
-                {
-                    record_speaker_rejections(
-                        &mut speaker_rejections,
-                        &mut fresh_rejections,
-                        &current,
-                    );
+            let target = if checks.alerts.len() > before_alerts {
+                checks.alerts.get_mut(before_alerts)
+            } else if checks.kept.len() > before_kept {
+                checks.kept.get_mut(before_kept)
+            } else {
+                None
+            };
+            // Always refresh rejections from canonical `meeting.json` for
+            // legacy rows (`grouping_revision.is_none()`) so plain-text and
+            // `--json` runs never disagree on sample outliers; skip clip
+            // hydration on modern rows when clips are omitted or no recording
+            // exists (`occurrence_sample` is always `None` without a recording).
+            let needs_hydration = if include_clips {
+                evidence.recording_sha256.is_some() || evidence.grouping_revision.is_none()
+            } else {
+                evidence.grouping_revision.is_none()
+            };
+            if let Some(alert) = target
+                && needs_hydration
+                && let Ok((_, meeting)) = files.find(&evidence.meeting)
+                && let Some(speaker) = meeting.speaker(evidence.speaker)
+                && let Some(current) = CheckEvidence::of(meeting, speaker)
+                && current.person == evidence.person
+                && current.namespace == evidence.namespace
+                && current.centroid == evidence.centroid
+            {
+                record_speaker_rejections(&mut speaker_rejections, &mut fresh_rejections, &current);
+                if include_clips {
                     alert.occurrence_sample = occurrence_sample(meeting, speaker);
                 }
             }

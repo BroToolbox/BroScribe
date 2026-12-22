@@ -8073,6 +8073,20 @@ fn pending_rebuild_fallback_discovers_restored_meeting_absent_from_sqlite() {
         .collect();
     let fallback_count = review_count(&lib, &config).unwrap();
     let fallback_voices = voices_needing_names(&lib, &config).unwrap();
+    let pending_state = Index::pending_review_state(lib.root()).unwrap();
+    let index = Index::open(lib.root()).unwrap();
+    let indexed_fallback =
+        indexed_meeting_voice_reviews(&lib, &index, &config, &pending_state).unwrap();
+    assert!(
+        indexed_fallback.contains_key(&mid(MB)),
+        "indexed_meeting_voice_reviews must fall back to disk while pending.rebuild is set"
+    );
+    assert_eq!(
+        indexed_fallback[&mid(MB)].needs_names,
+        vec![sid(10), sid(2)],
+        "fallback per-meeting speakers must exclude backup S9 and sort S10 before S2"
+    );
+    drop(index);
     assert_eq!(
         fallback_keys,
         vec![(mid(MB), sid(10)), (mid(MB), sid(2)), (mid(MA), sid(1))],

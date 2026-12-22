@@ -1269,6 +1269,27 @@ mod tests {
             assert!(out.tokens.is_empty());
             assert!(!asr.accepts_hotwords());
         }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
+        fn transcribe_batch_matches_single_stream_transcribe() {
+            let p = provider(&["parakeet-tdt-0.6b-v3"]);
+            let asr = p.load_asr("parakeet-tdt-0.6b-v3").unwrap();
+            let clip = en_wav(&p);
+            let mid = clip.len() / 2;
+            let slices: Vec<(&[f32], Option<&str>)> = vec![
+                (&clip[..mid], Some("en")),
+                (&clip[mid..], Some("en")),
+                (&clip[..], None),
+            ];
+            let batched = asr.transcribe_batch(&slices).unwrap();
+            assert_eq!(batched.len(), slices.len());
+            for (batch_out, &(audio, lang)) in batched.iter().zip(&slices) {
+                let single_out = asr.transcribe_with(audio, lang).unwrap();
+                assert_eq!(batch_out.text, single_out.text);
+                assert_eq!(batch_out.tokens.len(), single_out.tokens.len());
+            }
+        }
     }
 }
 

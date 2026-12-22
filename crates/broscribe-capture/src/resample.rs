@@ -577,6 +577,20 @@ impl Resampler {
     }
 }
 
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    // Only emit hardware FMA when supported; baseline x86_64 builds without
+    // `+fma` otherwise lower `mul_add` to scalar `fmaf` calls.
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
 #[inline]
 fn dot_padded(samples: &[f32], weights: &[f32]) -> f32 {
     let (s_chunks, _) = samples.as_chunks::<16>();
@@ -584,7 +598,7 @@ fn dot_padded(samples: &[f32], weights: &[f32]) -> f32 {
     let mut acc = [0.0f32; 16];
     for (sc, wc) in s_chunks.iter().zip(w_chunks) {
         for lane in 0..16 {
-            acc[lane] = sc[lane].mul_add(wc[lane], acc[lane]);
+            acc[lane] = fmadd(sc[lane], wc[lane], acc[lane]);
         }
     }
     let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
@@ -593,8 +607,8 @@ fn dot_padded(samples: &[f32], weights: &[f32]) -> f32 {
     s0 + s1
 }
 
-/// Expressed as two independent [`dot_padded`] passes so LLVM emits 4-wide FMA
-/// instead of degrading to 2-lane SLP on dual-accumulator loops.
+/// Expressed as two independent [`dot_padded`] passes so LLVM vectorizes
+/// cleanly instead of degrading to 2-lane SLP on dual-accumulator loops.
 #[inline]
 fn dot_lerp_padded(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
     let s0 = dot_padded(samples, w0);
@@ -610,11 +624,11 @@ fn dot(samples: &[f32], weights: &[f32]) -> f32 {
     let mut acc = [0.0f32; 16];
     for (sc, wc) in s_chunks.iter().zip(w_chunks) {
         for lane in 0..16 {
-            acc[lane] = sc[lane].mul_add(wc[lane], acc[lane]);
+            acc[lane] = fmadd(sc[lane], wc[lane], acc[lane]);
         }
     }
     for (lane, (&s, &w)) in s_rem.iter().zip(w_rem).enumerate() {
-        acc[lane] = s.mul_add(w, acc[lane]);
+        acc[lane] = fmadd(s, w, acc[lane]);
     }
     let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
     let s1 =

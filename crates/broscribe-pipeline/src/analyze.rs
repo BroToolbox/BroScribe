@@ -208,6 +208,13 @@ pub(crate) fn transcribe_regions(
         .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
         .collect();
     let outputs = asr.transcribe_batch(&inputs)?;
+    if outputs.len() != pieces.len() {
+        return Err(Error::Inference(format!(
+            "ASR batch returned {} result(s) for {} input piece(s)",
+            outputs.len(),
+            pieces.len()
+        )));
+    }
     Ok(pieces
         .into_iter()
         .zip(outputs)
@@ -1310,6 +1317,59 @@ mod multitrack_turn_tests {
             stored_clean_turns(&meeting, s1),
             vec![(0.0, 2.0), (4.0, 6.0)]
         );
+    }
+
+    #[test]
+    fn transcribe_regions_rejects_mismatched_batch_output_count() {
+        use broscribe_models::{Asr, AsrOutput, SpeechSegment, Vad};
+
+        struct TwoSegmentVad;
+        impl Vad for TwoSegmentVad {
+            fn segments(&mut self, _pcm_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+                Ok(vec![
+                    SpeechSegment {
+                        start_s: 0.0,
+                        end_s: 1.0,
+                    },
+                    SpeechSegment {
+                        start_s: 2.0,
+                        end_s: 3.0,
+                    },
+                ])
+            }
+        }
+
+        struct ShortBatchAsr;
+        impl Asr for ShortBatchAsr {
+            fn accepts_hotwords(&self) -> bool {
+                false
+            }
+
+            fn transcribe(&self, _pcm_16k: &[f32]) -> Result<AsrOutput> {
+                Ok(AsrOutput {
+                    text: "ok".into(),
+                    tokens: Vec::new(),
+                })
+            }
+
+            fn transcribe_batch(
+                &self,
+                inputs: &[(&[f32], Option<&str>)],
+            ) -> Result<Vec<AsrOutput>> {
+                assert_eq!(inputs.len(), 2);
+                Ok(vec![AsrOutput {
+                    text: "only one".into(),
+                    tokens: Vec::new(),
+                }])
+            }
+        }
+
+        let pcm = vec![0.0f32; 4 * TARGET_RATE as usize];
+        let mut vad = TwoSegmentVad;
+        let asr = ShortBatchAsr;
+        let err = transcribe_regions(&pcm, &mut vad, &asr, &[]).unwrap_err();
+        assert_eq!(err.code(), "inference");
+        assert!(err.to_string().contains("1 result(s) for 2 input piece(s)"));
     }
 }
 

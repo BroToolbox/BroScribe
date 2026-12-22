@@ -142,6 +142,7 @@ pub(crate) struct Correlator {
     plans: Option<Arc<Plans>>,
     cross: Vec<Complex32>,
     accum: Vec<Complex32>,
+    window: Vec<f32>,
     scratch: Vec<Complex32>,
 }
 
@@ -151,7 +152,22 @@ impl Correlator {
             plans: None,
             cross: Vec::new(),
             accum: Vec::new(),
+            window: Vec::new(),
             scratch: Vec::new(),
+        }
+    }
+
+    /// Ensures a periodic Hann window of length `len` is cached for Welch blocks.
+    fn ensure_hann_window(&mut self, len: usize) {
+        if self.window.len() == len {
+            return;
+        }
+        self.window.clear();
+        self.window.reserve(len);
+        let scale = std::f64::consts::TAU / len as f64;
+        for i in 0..len {
+            self.window
+                .push((0.5 * (1.0 - (scale * i as f64).cos())) as f32);
         }
     }
 
@@ -183,10 +199,13 @@ impl Correlator {
     }
 
     /// Block-averaged (Welch) GCC-PHAT for long alignment windows (`len > block_len`).
-    /// Accumulates unwhitened cross-spectra over fixed-size blocks (`N = 65,536`
-    /// at 16 kHz / 0.5 s max lag, fitting inside L2 cache) before applying one
-    /// PHAT whitening pass and one inverse real FFT. Falls back directly to
-    /// exact single-block [`Self::correlate`] when `len <= block_len`.
+    /// Accumulates Hann-windowed unwhitened cross-spectra over 50%-overlapping
+    /// fixed-size blocks (`N = 65,536` at 16 kHz / 0.5 s max lag, fitting inside
+    /// L2 cache) before applying one PHAT whitening pass and one inverse real
+    /// FFT. Tapering each block suppresses rectangular block-edge discontinuities
+    /// that otherwise create spurious lag-0 peaks on unrelated tonal signals.
+    /// Falls back directly to exact single-block [`Self::correlate`] when
+    /// `len <= block_len`.
     pub(crate) fn correlate_welch(
         &mut self,
         reference: &[f32],
@@ -204,6 +223,7 @@ impl Correlator {
         let n = block_len.saturating_mul(2).next_power_of_two().max(4);
         let half = n / 2;
         self.ensure_plans(n);
+        self.ensure_hann_window(block_len);
         let zero = Complex32::new(0.0, 0.0);
         if self.cross.len() != n {
             self.cross.resize(n, zero);
@@ -212,9 +232,10 @@ impl Correlator {
         self.accum.resize(half + 1, zero);
         let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
 
-        // 25% overlap (`hop = 3/4 * block_len >= 3 * max_lag`) ensures any
-        // echo burst up to `max_lag` long lies wholly inside at least one block.
-        let hop = (block_len / 4) * 3;
+        // 50% overlap (`hop = block_len / 2`, standard Hann COLA) weights every
+        // interior sample uniformly and guarantees any echo burst up to
+        // `max_lag` long sits away from block edges in at least one block.
+        let hop = block_len / 2;
         let mut any_block = false;
         let mut pos = 0usize;
         loop {
@@ -224,10 +245,17 @@ impl Correlator {
             let s_blk = &signal[start..end];
             let mut r_nz = false;
             let mut s_nz = false;
-            for ((dst, &r), &s) in self.cross[..block_len].iter_mut().zip(r_blk).zip(s_blk) {
-                r_nz |= r != 0.0;
-                s_nz |= s != 0.0;
-                *dst = Complex32::new(r, s);
+            for (((dst, &r), &s), &w) in self.cross[..block_len]
+                .iter_mut()
+                .zip(r_blk)
+                .zip(s_blk)
+                .zip(&self.window)
+            {
+                let rw = r * w;
+                let sw = s * w;
+                r_nz |= rw != 0.0;
+                s_nz |= sw != 0.0;
+                *dst = Complex32::new(rw, sw);
             }
             if r_nz && s_nz {
                 any_block = true;
@@ -582,9 +610,23 @@ pub(crate) fn sinc_table() -> &'static SincTable {
     &SINC_TABLE
 }
 
-/// 16-lane unrolled FMA dot product over `SINC_TAPS = 32` (`2 × 16` lanes):
-/// keeps one weight row live in 8 NEON/4 AVX2 registers with zero spills and
-/// avoids LLVM's 2-lane SLP degradation on dual-accumulator loops.
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    // Only emit fused multiply-add when the target has hardware FMA; baseline
+    // x86_64 builds without `+fma` otherwise lower `mul_add` to scalar `fmaf`.
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+/// 16-lane unrolled dot product over `SINC_TAPS = 32` (`2 × 16` lanes):
+/// keeps one weight row live in SIMD registers with zero spills and avoids
+/// LLVM's 2-lane SLP degradation on dual-accumulator loops.
 #[inline(always)]
 fn dot_32(src: &[f32; SINC_TAPS], w: &[f32; SINC_TAPS]) -> f32 {
     let mut acc = [0.0f32; 16];
@@ -592,7 +634,7 @@ fn dot_32(src: &[f32; SINC_TAPS], w: &[f32; SINC_TAPS]) -> f32 {
         acc[lane] = src[lane] * w[lane];
     }
     for lane in 0..16 {
-        acc[lane] = src[16 + lane].mul_add(w[16 + lane], acc[lane]);
+        acc[lane] = fmadd(src[16 + lane], w[16 + lane], acc[lane]);
     }
     let s0 = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
     let s1 =
@@ -601,7 +643,7 @@ fn dot_32(src: &[f32; SINC_TAPS], w: &[f32; SINC_TAPS]) -> f32 {
 }
 
 /// Dual windowed-sinc dot product over `SINC_TAPS = 32` expressed as two
-/// independent [`dot_32`] calls so LLVM vectorizes to 4-wide FMA instructions.
+/// independent [`dot_32`] calls so LLVM vectorizes cleanly across NEON/SSE2/AVX2.
 #[inline(always)]
 fn dot_lerp_32(
     src: &[f32; SINC_TAPS],
@@ -611,7 +653,7 @@ fn dot_lerp_32(
 ) -> f32 {
     let a0 = dot_32(src, w0);
     let a1 = dot_32(src, w1);
-    (a1 - a0).mul_add(alpha, a0)
+    fmadd(a1 - a0, alpha, a0)
 }
 
 /// 8-output windowed-sinc interpolation over a contiguous interior window
@@ -636,8 +678,8 @@ fn dot_lerp_32_x8(
     for (k, (slot, &v0)) in out.iter_mut().zip(&a0).enumerate() {
         let s: &[f32; SINC_TAPS] = x[k..k + SINC_TAPS].try_into().unwrap();
         let v1 = dot_32(s, w1);
-        let alpha = (k as f32).mul_add(d_alpha, alpha0);
-        *slot = (v1 - v0).mul_add(alpha, v0);
+        let alpha = fmadd(k as f32, d_alpha, alpha0);
+        *slot = fmadd(v1 - v0, alpha, v0);
     }
 }
 
@@ -997,6 +1039,73 @@ mod tests {
             .expect("welch peak");
         assert!((w.lag - delay as f64).abs() < 0.05, "{w:?}");
         assert!(w.peak > 0.3, "{w:?}");
+    }
+
+    #[test]
+    fn welch_gcc_phat_matches_exact_on_tone_echo_and_speakerphone_fixtures() {
+        let rate = 16_000usize;
+        let max_lag = rate / 2; // 500 ms -> block_len = 32_768 (2.048 s)
+        let tone = |hz: f32, n: usize| {
+            0.5 * (2.0 * std::f32::consts::PI * hz * n as f32 / rate as f32).sin()
+        };
+        let mut corr = Correlator::new();
+
+        // 1) Independent tones (220 Hz system, 330 Hz mic after 1 s offset):
+        // Welch must remain low-peak just like exact GCC-PHAT.
+        let len = 6 * rate;
+        let sys_tone: Vec<f32> = (0..len).map(|n| tone(220.0, n)).collect();
+        let mut mic_indep = vec![0.0f32; len];
+        for (n, m) in mic_indep.iter_mut().enumerate().skip(rate) {
+            *m = tone(330.0, n);
+        }
+        let exact_indep = corr.correlate(&sys_tone, &mic_indep, max_lag);
+        let welch_indep = corr.correlate_welch(&sys_tone, &mic_indep, max_lag);
+        if let Some(w) = welch_indep {
+            assert!(
+                w.peak < 0.05,
+                "spurious Welch peak on independent tones: {w:?} (exact: {exact_indep:?})"
+            );
+        }
+
+        // 2) Delayed 220 Hz pure tone at 36 ms: a single sinusoid occupies one
+        // narrow spectral bin, so neither exact GCC-PHAT nor Hann-windowed Welch
+        // claims a broadband alignment lock above `min_peak = 0.05` (real echo
+        // handling still cancels it via AEC render lead + amplitude correlation).
+        let delay = 36 * rate / 1_000;
+        let mut mic_echo = vec![0.0f32; len];
+        for (m, s) in mic_echo[delay..].iter_mut().zip(&sys_tone) {
+            *m = 0.5 * s;
+        }
+        let exact_echo = corr
+            .correlate(&sys_tone, &mic_echo, max_lag)
+            .expect("exact tone echo");
+        let welch_echo = corr
+            .correlate_welch(&sys_tone, &mic_echo, max_lag)
+            .expect("welch tone echo");
+        assert!(
+            exact_echo.peak < 0.05 && welch_echo.peak < 0.05,
+            "narrowband single tone should not exceed min_peak: exact={exact_echo:?} welch={welch_echo:?}"
+        );
+
+        // 3) 30 s realistic laptop speakerphone scene (far + near speech + room
+        // impulse response + drift): Welch lag must closely match exact GCC-PHAT
+        // and stay well above the `min_peak = 0.05` alignment threshold.
+        let spec = crate::synth::EchoSceneSpec::laptop(30.0);
+        let scene = crate::synth::echo_scene(&spec);
+        let exact_scene = corr
+            .correlate(&scene.system, &scene.mic, max_lag)
+            .expect("exact speakerphone peak");
+        let welch_scene = corr
+            .correlate_welch(&scene.system, &scene.mic, max_lag)
+            .expect("welch speakerphone peak");
+        assert!(
+            (welch_scene.lag - exact_scene.lag).abs() < 1.0,
+            "speakerphone lag drift: welch={welch_scene:?} vs exact={exact_scene:?}"
+        );
+        assert!(
+            welch_scene.peak > 0.05 && exact_scene.peak > 0.05,
+            "speakerphone peak too low: welch={welch_scene:?} vs exact={exact_scene:?}"
+        );
     }
 
     /// Non-default timing harness:

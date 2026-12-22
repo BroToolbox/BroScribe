@@ -2123,8 +2123,9 @@ fn write_separations(out: &mut dyn Write, separated: &[ops::Separation]) -> std:
 }
 
 /// `speakers merge --auto (--all | <meeting>…)`: automatic grouping of
-/// existing meetings, each in its own write (design §6.4). Meetings not done
-/// or busy are skipped; a second run adds nothing.
+/// existing meetings in bounded batch write turns (design §6.4), yielding the
+/// library lock between turns so waiting writers are never starved. Meetings
+/// not done or busy are skipped; a second run adds nothing.
 fn merge_auto(
     ctx: &mut Ctx<'_>,
     lib: &broscribe_core::Library,
@@ -2164,56 +2165,95 @@ fn merge_auto(
                        outcomes: &mut Vec<Value>,
                        publications: &mut Vec<broscribe_core::publication::TranscriptRevision>|
      -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let items = if all {
-            lib.write_batch_turn(|tx| {
-                ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), true)
-            })?
-        } else {
-            lib.write(|tx| {
-                ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), false)
-            })?
-        };
-        batch.clear();
-        for item in items {
-            match item {
-                ops::AutoGroupBatchItem::Ok(outcome, publication) => {
-                    if (outcome.groups_added > 0
-                        || outcome.speakers_after != outcome.speakers_before)
-                        && let Some(publication) = publication
-                    {
-                        publications.push(publication);
+        while !batch.is_empty() {
+            let turn = if all {
+                lib.write_batch_turn(|tx| {
+                    ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), true)
+                })
+            } else {
+                lib.write(|tx| {
+                    ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), false)
+                })
+            };
+            let (items, fatal) = match turn {
+                Ok(pair) => pair,
+                Err(error) if all => {
+                    // Preserve `--all` continuation semantics when batch lock
+                    // admission or queue snapshot fails so subsequent batches
+                    // still run and earlier committed publications get follow-up.
+                    let msg = error.to_string();
+                    for (_, meeting_id) in batch.drain(..) {
+                        outcomes.push(json!({ "meeting_id": meeting_id, "skipped": msg }));
                     }
-                    outcomes.push(to_value(&outcome)?);
+                    return Ok(());
                 }
-                ops::AutoGroupBatchItem::SkippedError { meeting_id, error } => {
-                    outcomes
-                        .push(json!({ "meeting_id": meeting_id, "skipped": error.to_string() }));
+                Err(error) => return Err(error),
+            };
+            let processed = items.len();
+            batch.drain(..processed);
+            for item in items {
+                match item {
+                    ops::AutoGroupBatchItem::Ok(outcome, publication) => {
+                        if (outcome.groups_added > 0
+                            || outcome.speakers_after != outcome.speakers_before)
+                            && let Some(publication) = publication
+                        {
+                            publications.push(publication);
+                        }
+                        outcomes.push(to_value(&outcome)?);
+                    }
+                    ops::AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+                        outcomes.push(
+                            json!({ "meeting_id": meeting_id, "skipped": error.to_string() }),
+                        );
+                    }
                 }
+            }
+            if let Some(error) = fatal {
+                return Err(error);
+            }
+            if processed == 0 {
+                break;
             }
         }
         Ok(())
     };
+    let mut run_error = None;
     for entry in ids {
         match entry {
             Ok(pair) => {
                 pending_batch.push(pair);
-                if pending_batch.len() >= AUTO_GROUP_BATCH {
-                    flush_batch(&mut pending_batch, &mut outcomes, &mut publications)?;
+                if pending_batch.len() >= AUTO_GROUP_BATCH
+                    && let Err(e) =
+                        flush_batch(&mut pending_batch, &mut outcomes, &mut publications)
+                {
+                    run_error = Some(e);
+                    break;
                 }
             }
             // Only with --all: an unreadable meeting folder is reported, not fatal.
             Err(e) => {
-                flush_batch(&mut pending_batch, &mut outcomes, &mut publications)?;
+                if let Err(err) = flush_batch(&mut pending_batch, &mut outcomes, &mut publications)
+                {
+                    run_error = Some(err);
+                    break;
+                }
                 outcomes.push(json!({ "path_error": e }));
             }
         }
     }
-    flush_batch(&mut pending_batch, &mut outcomes, &mut publications)?;
+    if run_error.is_none()
+        && let Err(e) = flush_batch(&mut pending_batch, &mut outcomes, &mut publications)
+    {
+        run_error = Some(e);
+    }
+    // Always run search-vector & retention follow-up for any meetings already
+    // committed before an error stopped a later batch.
     if !publications.is_empty() {
         super::after_identity(ctx, lib, config, &publications);
+    }
+    if let Some(e) = run_error {
+        return Err(e);
     }
     let groups_added: u64 = outcomes
         .iter()
@@ -2321,5 +2361,115 @@ mod tests {
         );
         assert_ne!(code, 0);
         assert_eq!(again["error"]["code"], "undo_unavailable");
+    }
+
+    #[test]
+    fn speakers_merge_auto_all_batches_continue_past_errors_and_preserve_follow_up() {
+        use broscribe_core::config::Config;
+        use broscribe_core::index::Index;
+        use broscribe_core::schema::{
+            Centroid, Meeting, ProcessingStatus, Segment, Source, Speaker,
+        };
+        use broscribe_core::{MeetingId, SpeakerId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        config.identity.entry(model.clone()).or_default().auto_merge = Some(0.8);
+        config.save(&tmp.path().join("data")).unwrap();
+
+        let make_meeting = |idx: u32, groupable: bool| {
+            let id = MeetingId::parse(&format!("m-{idx:06x}")).unwrap();
+            let mut m = Meeting::new(id, Source::Import, broscribe_core::schema::now());
+            m.processing.status = ProcessingStatus::Done;
+            m.title = Some(format!("Batch meeting {idx}"));
+            let s1 = SpeakerId::new(1).unwrap();
+            let s2 = SpeakerId::new(2).unwrap();
+            let mut spk1 = Speaker::new(s1, "t0");
+            spk1.talk_s = 10.0;
+            spk1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+            m.speakers.push(spk1);
+            if groupable {
+                let mut spk2 = Speaker::new(s2, "t0");
+                spk2.talk_s = 10.0;
+                spk2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+                m.speakers.push(spk2);
+            }
+            m.segments.push(Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 0.0,
+                end: 2.0,
+                text: "hello".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            m
+        };
+
+        // 35 meetings span two 32-meeting batches: m-000001..m-000005 are
+        // groupable (exercising the 4-write turn budget in batch 1) and
+        // m-000023 is groupable in batch 2 after a corrupt folder in between.
+        let mut all_meetings = Vec::new();
+        for idx in 1..=35u32 {
+            let groupable = idx <= 5 || idx == 35;
+            all_meetings.push(make_meeting(idx, groupable));
+        }
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            for m in &all_meetings {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Corrupt one meeting in batch 1's directory enumeration so `--all`
+        // emits a path_error and still flushes both surrounding batches.
+        let corrupt_dir = lib.meeting_dir(&all_meetings[32].id).unwrap();
+        std::fs::write(corrupt_dir.join("meeting.json"), b"{not json").unwrap();
+
+        let (code, value) = run(tmp.path(), &["speakers", "merge", "--auto", "--all"]);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["groups_added"], 6, "{value}");
+        let rows = value["meetings"].as_array().unwrap();
+        assert_eq!(rows.len(), 35, "{value}");
+        assert!(rows.iter().any(|row| row["path_error"].is_string()));
+        for idx in [0usize, 1, 2, 3, 4, 34] {
+            let loaded = lib.load_meeting(&all_meetings[idx].id).unwrap();
+            assert_eq!(loaded.speaker_groups.len(), 1, "idx {idx}");
+        }
+
+        // Targeted mode without `--all` stops on an error after committing an
+        // earlier meeting, returning non-zero while keeping the committed merge.
+        let m_extra = make_meeting(99, true);
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            tx.create_meeting_dir(&m_extra)?;
+            tx.save_meeting(&m_extra)?;
+            index.upsert_meeting(tx, &m_extra)
+        })
+        .unwrap();
+        let (code, err) = run(
+            tmp.path(),
+            &[
+                "speakers",
+                "merge",
+                "--auto",
+                m_extra.id.as_str(),
+                "m-ffffff",
+            ],
+        );
+        assert_ne!(code, 0, "{err}");
+        assert_eq!(err["error"]["code"], "not_found", "{err}");
+        assert_eq!(
+            lib.load_meeting(&m_extra.id).unwrap().speaker_groups.len(),
+            1
+        );
     }
 }

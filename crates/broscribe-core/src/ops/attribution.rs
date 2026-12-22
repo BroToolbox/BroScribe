@@ -543,6 +543,7 @@ type SpeakerSpan = (f64, f64, Option<SpeakerId>);
 struct TrackSpeakerIntervals {
     entries: Vec<SpeakerSpan>,
     prefix_max_end: Vec<f64>,
+    has_nan_start: bool,
 }
 
 /// Per-meeting segment lookup for batch line-confirmation checks: indexes
@@ -576,7 +577,11 @@ impl<'a> SegmentLookup<'a> {
             entries.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut prefix_max_end = Vec::with_capacity(entries.len());
             let mut max_end = f64::NEG_INFINITY;
-            for &(_, end, _) in &entries {
+            let mut has_nan_start = false;
+            for &(start, end, _) in &entries {
+                if start.is_nan() {
+                    has_nan_start = true;
+                }
                 if end.is_nan() {
                     max_end = f64::INFINITY;
                 } else if end > max_end {
@@ -589,6 +594,7 @@ impl<'a> SegmentLookup<'a> {
                 TrackSpeakerIntervals {
                     entries,
                     prefix_max_end,
+                    has_nan_start,
                 },
             );
         }
@@ -616,11 +622,12 @@ impl<'a> SegmentLookup<'a> {
         let Some(TrackSpeakerIntervals {
             entries,
             prefix_max_end,
+            has_nan_start,
         }) = self.by_track.get(target.track.as_str())
         else {
             return Some(speaker);
         };
-        let clean = if target.start.is_finite() && target.end.is_finite() {
+        let clean = if !*has_nan_start && target.start.is_finite() && target.end.is_finite() {
             let hi = entries.partition_point(|&(start, _, _)| start < target.end);
             let lo = prefix_max_end[..hi].partition_point(|&m| m <= target.start);
             entries[lo..hi].iter().all(|&(start, end, other_speaker)| {
