@@ -1572,4 +1572,111 @@ pub(crate) mod unreadable_lookup_tests {
             "cached samples must invalidate when the source meeting invalidates reader evidence"
         );
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn reader_evidence_sample_loading_and_cache_hits_avoid_per_source_library_scans() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength, Voiceprint,
+            VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
+        };
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Multi-Meeting Caption Speaker");
+        let mut vps = Voiceprints::empty(person.id.clone());
+        let mut meetings = Vec::new();
+        for i in 0..3usize {
+            let mut m = Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                Source::Import,
+                broscribe_core::schema::now(),
+            );
+            m.segments.push(Segment {
+                id: 1,
+                track: "system".into(),
+                start: 0.0,
+                end: 5.0,
+                text: format!("caption line {i}"),
+                original_text: None,
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            sp.talk_s = 5.0;
+            sp.assignment = Assignment::Auto;
+            sp.auto_source = Some(AutoNameSource::Captions);
+            sp.person_id = Some(person.id.clone());
+            m.speakers.push(sp);
+            vps.embeddings.push(Voiceprint {
+                id: format!("vp-cap-{i}"),
+                model: "test-embed".into(),
+                dim: 4,
+                vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+                strength: Strength::Weak,
+                source: VoiceprintSource {
+                    kind: VoiceprintKind::Captions,
+                    meeting_id: Some(m.id.clone()),
+                    sha256: None,
+                    start: 0.0,
+                    end: 5.0,
+                    ranges: vec![[0.0, 5.0]],
+                    speaker_id: Some(SpeakerId::new(1).unwrap()),
+                    speaker_track: Some("system".into()),
+                    speaker_namespace: m.speaker_namespace.clone(),
+                    line: None,
+                },
+                device: None,
+                created_at: broscribe_core::schema::now(),
+            });
+            meetings.push(m);
+        }
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_voiceprints(&vps)?;
+            for m in &meetings {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Untracked `load_person_samples`: exactly 1 folder scan across all 3 sources.
+        broscribe_core::library::reset_read_counters();
+        let plain = ops::load_person_samples(lib, "test-embed").unwrap();
+        assert_eq!(plain.all().len(), 1);
+        assert_eq!(
+            broscribe_core::library::scan_meeting_folders_count(),
+            1,
+            "untracked load_person_samples must scan meeting folders at most once"
+        );
+
+        // Tracked cold load via `CachedPeopleSamples`: still exactly 1 folder scan.
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        broscribe_core::library::reset_read_counters();
+        assert_eq!(cache.get_or_reload(lib).unwrap().all().len(), 1);
+        assert_eq!(
+            broscribe_core::library::scan_meeting_folders_count(),
+            1,
+            "cold CachedPeopleSamples load must scan meeting folders at most once"
+        );
+
+        // Tracked cache hit across all 3 reader sources: at most 1 folder scan and
+        // ZERO meeting.json parses.
+        broscribe_core::library::reset_read_counters();
+        assert_eq!(cache.get_or_reload(lib).unwrap().all().len(), 1);
+        assert_eq!(
+            broscribe_core::library::scan_meeting_folders_count(),
+            1,
+            "cache hit across 3 reader sources must scan meeting folders at most once"
+        );
+        assert_eq!(
+            broscribe_core::library::meeting_reads(),
+            0,
+            "cache hit must validate reader sources via FileVersion with zero meeting.json parses"
+        );
+    }
 }

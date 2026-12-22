@@ -1191,16 +1191,20 @@ impl Library {
             }
         }
         fn visit_placeholder_people(text: &str, ids: &mut BTreeSet<PersonId>) {
+            // Mirror `render::map_placeholders` brace stepping: on a non-match
+            // advance one byte past the opening `{` so malformed outer braces
+            // (e.g. `{{{p-xxxxxx}}}` or `{{foo {{p-xxxxxx}}}}`) still discover
+            // valid inner person placeholders.
             let mut rest = text;
             while let Some(start) = rest.find("{{") {
                 let after = &rest[start + 2..];
-                if let Some(end) = after.find("}}") {
-                    if let Ok(pid) = PersonId::parse(&after[..end]) {
-                        ids.insert(pid);
-                    }
+                if let Some(end) = after.find("}}")
+                    && let Ok(pid) = PersonId::parse(&after[..end])
+                {
+                    ids.insert(pid);
                     rest = &after[end + 2..];
                 } else {
-                    break;
+                    rest = &rest[start + 1..];
                 }
             }
         }
@@ -1476,6 +1480,17 @@ impl TolerantMeetingLookup<'_> {
     /// Like [`Self::load_without_words`], also returning the verified folder path.
     pub fn find_without_words(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.or_skipped(self.lookup.find_without_words(id))
+    }
+
+    /// Candidate folders on disk whose name matches `id`, from the single scan
+    /// that built this lookup (zero extra directory walks or JSON parses).
+    pub(crate) fn candidate_dirs(&self, id: &MeetingId) -> impl Iterator<Item = &Path> {
+        self.lookup.candidate_dirs(id)
+    }
+
+    /// Whether any year or month branch could not be scanned when building this lookup.
+    pub(crate) fn has_skipped_error(&self) -> bool {
+        self.skipped_error.is_some()
     }
 
     /// Returns the verified folder path for `id`.
@@ -4391,8 +4406,9 @@ mod tests {
         })
         .unwrap();
         meeting.enrichment.as_mut().unwrap().summary =
-            format!("Follow up with {{{{{}}}}}", p_inline_enr.id);
-        meeting.template_results[0].markdown = format!("Owner: {{{{{}}}}}", p_inline_tpl.id);
+            format!("Follow up with {{{{{{{}}}}}}}", p_inline_enr.id);
+        meeting.template_results[0].markdown =
+            format!("Owner: {{{{unmatched {{{{{}}}}}}}", p_inline_tpl.id);
         let lookup2 = lib.people_lookup_for_meeting(&meeting).unwrap();
         assert_eq!(
             lookup2.display_name(&p_inline_enr.id),

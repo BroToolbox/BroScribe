@@ -1231,6 +1231,10 @@ enum CaptureWalRecord {
         track: String,
         seq: u64,
     },
+    AddDropped {
+        track: String,
+        frames: u64,
+    },
 }
 
 /// Applies a verified `session.wal` onto `manifest` when its authenticated
@@ -1284,20 +1288,20 @@ fn load_capture_wal(
     }
     for payload in verified.entries {
         let Ok(record) = serde_json::from_slice::<CaptureWalRecord>(payload) else {
-            break;
+            return Ok(None);
         };
         match record {
-            CaptureWalRecord::Header { .. } => break,
+            CaptureWalRecord::Header { .. } => return Ok(None),
             CaptureWalRecord::OpenChunk { track, entry } => {
                 let Some(t) = capture_track_mut(manifest, &track) else {
-                    break;
+                    return Ok(None);
                 };
                 if entry.frames.is_some()
                     || entry.mark.is_some()
                     || !t.segments.iter().any(|s| s.index == entry.segment)
                     || t.chunks.last().is_some_and(|c| c.seq >= entry.seq)
                 {
-                    break;
+                    return Ok(None);
                 }
                 t.chunks.push(entry);
             }
@@ -1309,13 +1313,13 @@ fn load_capture_wal(
                 checkpoint_mark,
             } => {
                 let Some(t) = capture_track_mut(manifest, &track) else {
-                    break;
+                    return Ok(None);
                 };
                 let Some(chunk) = t.chunks.iter_mut().rev().find(|c| c.seq == seq) else {
-                    break;
+                    return Ok(None);
                 };
                 if chunk.frames.is_some() {
-                    break;
+                    return Ok(None);
                 }
                 chunk.frames = Some(frames);
                 chunk.mark = mark;
@@ -1325,15 +1329,20 @@ fn load_capture_wal(
             }
             CaptureWalRecord::RemoveEmptyChunk { track, seq } => {
                 let Some(t) = capture_track_mut(manifest, &track) else {
-                    break;
+                    return Ok(None);
                 };
                 let Some(pos) = t.chunks.iter().rposition(|c| c.seq == seq) else {
-                    break;
+                    return Ok(None);
                 };
                 if t.chunks[pos].frames.is_some() {
-                    break;
+                    return Ok(None);
                 }
                 t.chunks.remove(pos);
+            }
+            CaptureWalRecord::AddDropped { track, frames } => {
+                if frames == 0 || capture_track_mut(manifest, &track).is_none() {
+                    return Ok(None);
+                }
             }
         }
     }

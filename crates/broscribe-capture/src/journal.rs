@@ -450,6 +450,10 @@ enum WalRecord {
         track: Track,
         seq: u64,
     },
+    AddDropped {
+        track: Track,
+        frames: u64,
+    },
 }
 
 enum WalOutcome {
@@ -675,6 +679,17 @@ fn apply_wal_if_matching(
                 }
                 journal.chunks.remove(pos);
             }
+            WalRecord::AddDropped { track, frames } => {
+                if frames == 0 {
+                    return Err(Error::Schema(format!(
+                        "{}: add_dropped with zero frames for {}",
+                        wal_path.display(),
+                        track.as_str()
+                    )));
+                }
+                let journal = manifest.track_mut(track);
+                journal.dropped_frames = journal.dropped_frames.saturating_add(frames);
+            }
         }
     }
     Ok(WalOutcome::Matched(mark))
@@ -699,13 +714,22 @@ fn load_manifest_with_wal(dir: &Path) -> Result<(SessionManifest, Option<(Mark, 
                 return Ok((manifest, Some((mark, true))));
             }
             outcome @ (WalOutcome::None | WalOutcome::StaleOwned(_)) => {
-                // Retry if a concurrent compaction replaced `session.json` and
-                // rotated/unlinked `session.wal` between our two reads.
-                if attempt < 3
-                    && let Ok(after) = fs::read(&path)
-                    && after != bytes
-                {
-                    continue;
+                // Re-read `session.json` to prove no concurrent compaction
+                // replaced the manifest and rotated/unlinked `session.wal`
+                // between our two reads. Propagate read errors and fail if
+                // consistency still cannot be established after retries.
+                let after = fs::read(&path).map_err(|e| Error::io_at(&path, e))?;
+                if after != bytes {
+                    if attempt < 3 {
+                        continue;
+                    }
+                    return Err(Error::io_at(
+                        &path,
+                        std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "journal manifest changed concurrently while reading WAL",
+                        ),
+                    ));
                 }
                 let wal_info = match outcome {
                     WalOutcome::StaleOwned(mark) => Some((mark, false)),
@@ -911,6 +935,11 @@ fn recover_manifest(
         if let Some((mark, matched)) = wal_info {
             if matched {
                 write_manifest(dir, &manifest)?;
+            } else {
+                // Ensure the stopped `session.json` directory entry is durable
+                // on disk (e.g. after a failed post-rename `sync_dir` in
+                // `finish()`) before unlinking its fallback `session.wal`.
+                broscribe_core::fsutil::sync_dir(dir)?;
             }
             if let Ok(Some(store)) = broscribe_core::cleanup::StoreRoot::open(dir) {
                 let _ = store.remove_file(&dir.join(WAL_FILE), &mark);
@@ -1716,10 +1745,19 @@ impl JournalWriter {
             sample_rate,
             started_ns: host_ns,
         });
+        let prev_after_gap = self.next_after_gap[track.index()];
+        let prev_expected = self.expected_ns[track.index()];
         // A new segment is always a new run on the timeline.
         self.next_after_gap[track.index()] = false;
         self.expected_ns[track.index()] = None;
-        self.save()
+        if let Err(err) = self.write_or_restore(|m| {
+            m.track_mut(track).segments.pop();
+        }) {
+            self.next_after_gap[track.index()] = prev_after_gap;
+            self.expected_ns[track.index()] = prev_expected;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// The current segment of `track`.
@@ -1837,7 +1875,16 @@ impl JournalWriter {
 
     /// Frames lost before reaching the journal.
     pub fn add_dropped(&mut self, track: Track, frames: u64) {
-        self.manifest.track_mut(track).dropped_frames += frames;
+        if frames == 0 {
+            return;
+        }
+        self.manifest.track_mut(track).dropped_frames = self
+            .manifest
+            .track_mut(track)
+            .dropped_frames
+            .saturating_add(frames);
+        self.pending_wal_ops
+            .push(WalRecord::AddDropped { track, frames });
         self.next_after_gap[track.index()] = true;
     }
 
@@ -3417,6 +3464,91 @@ mod tests {
             "RemoveEmptyChunk targeting a closed chunk must be rejected"
         );
 
+        // Helper to craft a short hash-chained WAL bound to `manifest_bytes`.
+        let write_wal_ops = |ops: &[WalRecord]| {
+            let mut buf = Vec::new();
+            let mut sc = Vec::new();
+            let mut ch = None;
+            let base = broscribe_core::schema::sha256_hex(&manifest_bytes);
+            append_chained_wal_line(
+                &mut buf,
+                &mut sc,
+                &mut ch,
+                &WalRecord::Header {
+                    session_id: "s1".into(),
+                    base_sha256: base,
+                },
+                &wal_path,
+            )
+            .unwrap();
+            for op in ops {
+                append_chained_wal_line(&mut buf, &mut sc, &mut ch, op, &wal_path).unwrap();
+            }
+            fs::write(&wal_path, &buf).unwrap();
+        };
+
+        // Duplicate CloseChunk on an already-closed chunk must be rejected.
+        write_wal_ops(&[
+            WalRecord::CloseChunk {
+                track: Track::Mic,
+                seq: 0,
+                frames: 100,
+                mark: None,
+                checkpoint_mark: None,
+            },
+            WalRecord::CloseChunk {
+                track: Track::Mic,
+                seq: 0,
+                frames: 50,
+                mark: None,
+                checkpoint_mark: None,
+            },
+        ]);
+        assert!(
+            matches!(load_manifest(&dir), Err(Error::Schema(_))),
+            "duplicate CloseChunk must be rejected"
+        );
+
+        // OpenChunk naming an unknown segment index must be rejected.
+        write_wal_ops(&[WalRecord::OpenChunk {
+            track: Track::Mic,
+            entry: ChunkEntry {
+                seq: 1,
+                segment: 99,
+                host_start_ns: 1_000_000_000,
+                frames: None,
+                after_gap: false,
+                recovered: false,
+                owned: true,
+                file_id: None,
+                mark: None,
+            },
+        }]);
+        assert!(
+            matches!(load_manifest(&dir), Err(Error::Schema(_))),
+            "OpenChunk for unknown segment must be rejected"
+        );
+
+        // OpenChunk with duplicate/non-monotonic seq (seq 0 already in base) must be rejected.
+        write_wal_ops(&[WalRecord::OpenChunk {
+            track: Track::Mic,
+            entry: ChunkEntry {
+                seq: 0,
+                segment: 0,
+                host_start_ns: 1_000_000_000,
+                frames: None,
+                after_gap: false,
+                recovered: false,
+                owned: true,
+                file_id: None,
+                mark: None,
+            },
+        }]);
+        assert!(
+            matches!(load_manifest(&dir), Err(Error::Schema(_))),
+            "OpenChunk with non-monotonic seq must be rejected"
+        );
+
         // Restore valid WAL with corrupt tail and verify recover() succeeds cleanly.
         fs::write(&wal_path, &with_corrupt).unwrap();
         let recovered = recover(&dir).unwrap();
@@ -3461,5 +3593,44 @@ mod tests {
         );
         let finished = w.finish(3_000_000_000, "user").unwrap();
         assert_eq!(finished.mic.chunks.len(), 3);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn failed_finish_dir_sync_retains_wal_and_recovery_cleans_up_after_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.defer_close_writes(Duration::from_secs(60));
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(100, 0.0)).unwrap();
+        w.add_dropped(Track::Mic, 12);
+        w.append(Track::Mic, 1_000_000_000, &ramp(100, 100.0))
+            .unwrap();
+        let dir = w.dir().to_owned();
+        let wal_path = dir.join(WAL_FILE);
+        assert!(wal_path.is_file());
+        // WAL replay preserves dropped_frames across WAL-only turnovers.
+        assert_eq!(load_manifest(&dir).unwrap().mic.dropped_frames, 12);
+
+        // Fail post-rename dir sync during finish(): stopped session.json is
+        // visible on disk while session.wal stays retained until recovery syncs.
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(MANIFEST_FILE));
+        let err = w.finish(2_000_000_000, "user");
+        assert!(err.is_err());
+        assert!(
+            wal_path.is_file(),
+            "finish() must retain session.wal when post-rename dir sync fails"
+        );
+
+        // Subsequent recovery sees the stopped manifest + stale owned WAL,
+        // syncs the directory, and removes the verified WAL cleanly.
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(recovered.state, SessionState::Stopped);
+        assert_eq!(recovered.mic.chunks.len(), 2);
+        assert_eq!(recovered.mic.dropped_frames, 12);
+        assert!(
+            !wal_path.exists(),
+            "recovery must unlink stale session.wal after syncing the stopped manifest dir"
+        );
     }
 }

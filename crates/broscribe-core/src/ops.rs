@@ -816,17 +816,13 @@ pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Re
     Ok(())
 }
 
-/// Observed on-disk state of a source meeting consulted while validating
-/// `Captions` / `UiActivity` voiceprints.
+/// Observed on-disk candidate snapshot of a source meeting consulted while
+/// validating `Captions` / `UiActivity` voiceprints.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReaderSourceState {
-    /// No readable canonical meeting existed for this ID when checked.
-    Absent,
-    /// Canonical meeting existed at `dir` with this `meeting.json` version.
-    Present {
-        dir: PathBuf,
-        version: crate::cleanup::FileVersion,
-    },
+pub struct ReaderSourceSnapshot {
+    /// Every candidate folder matching the meeting ID and the `meeting.json`
+    /// file version observed there (`None` if no regular `meeting.json`).
+    candidates: Vec<(PathBuf, Option<crate::cleanup::FileVersion>)>,
 }
 
 fn regular_file_version(path: &Path) -> Option<crate::cleanup::FileVersion> {
@@ -837,36 +833,48 @@ fn regular_file_version(path: &Path) -> Option<crate::cleanup::FileVersion> {
     crate::cleanup::FileVersion::from_file(&file).ok()
 }
 
+fn snapshot_candidate_dirs<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> ReaderSourceSnapshot {
+    let candidates = dirs
+        .into_iter()
+        .map(|dir| {
+            let ver = regular_file_version(&dir.join(paths::MEETING_JSON));
+            (dir.to_path_buf(), ver)
+        })
+        .collect();
+    ReaderSourceSnapshot { candidates }
+}
+
 /// [`PeopleSamples`] paired with bracketed source-meeting stamps for any
 /// reader-derived (`Captions`/`UiActivity`) voiceprints so cross-batch caches
-/// invalidate whenever a referenced source meeting is edited, restored, or
-/// removed even if `people/*/voiceprints.json` is unchanged.
+/// invalidate whenever a referenced source meeting is edited, restored,
+/// duplicated, or removed even if `people/*/voiceprints.json` is unchanged.
 pub struct TrackedPeopleSamples {
     pub samples: PeopleSamples,
-    pub reader_sources: Vec<(MeetingId, ReaderSourceState)>,
+    pub reader_sources: Vec<(MeetingId, ReaderSourceSnapshot)>,
     pub cacheable: bool,
 }
 
 impl TrackedPeopleSamples {
     /// Checks whether every recorded reader-evidence source meeting still has
-    /// the exact same on-disk presence and `meeting.json` file version.
+    /// the exact same candidate folders and `meeting.json` file versions,
+    /// using at most one directory scan total and zero `meeting.json` parses.
     pub fn reader_sources_current(&self, lib: &Library) -> bool {
         if !self.cacheable {
             return false;
         }
+        if self.reader_sources.is_empty() {
+            return true;
+        }
+        let Ok(lookup) = lib.meeting_lookup_tolerant() else {
+            return false;
+        };
+        if lookup.has_skipped_error() {
+            return false;
+        }
         for (meeting_id, expected) in &self.reader_sources {
-            match (expected, lib.meeting_dir(meeting_id)) {
-                (ReaderSourceState::Absent, Err(Error::NotFound(_))) => {}
-                (ReaderSourceState::Present { dir, version }, Ok(cur_dir)) if cur_dir == *dir => {
-                    let path = cur_dir.join(paths::MEETING_JSON);
-                    let Some(cur_ver) = regular_file_version(&path) else {
-                        return false;
-                    };
-                    if cur_ver != *version {
-                        return false;
-                    }
-                }
-                _ => return false,
+            let current = snapshot_candidate_dirs(lookup.candidate_dirs(meeting_id));
+            if current != *expected {
+                return false;
             }
         }
         true
@@ -881,12 +889,22 @@ impl TrackedPeopleSamples {
 /// and skipped so one misplaced file cannot block identification for the rest
 /// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
-    load_person_samples_tracked(lib, model).map(|tracked| tracked.samples)
+    load_person_samples_inner(lib, model, false).map(|tracked| tracked.samples)
 }
 
 /// Like [`load_person_samples`], also returning bracketed source-meeting stamps
-/// for any `Captions`/`UiActivity` voiceprints checked during the load.
+/// for any `Captions`/`UiActivity` voiceprints checked during the load using
+/// the same single directory scan and at most one `meeting.json` parse per
+/// distinct source meeting.
 pub fn load_person_samples_tracked(lib: &Library, model: &str) -> Result<TrackedPeopleSamples> {
+    load_person_samples_inner(lib, model, true)
+}
+
+fn load_person_samples_inner(
+    lib: &Library,
+    model: &str,
+    track_sources: bool,
+) -> Result<TrackedPeopleSamples> {
     struct LoadedProfile {
         person_id: PersonId,
         vps: Voiceprints,
@@ -932,46 +950,50 @@ pub fn load_person_samples_tracked(lib: &Library, model: &str) -> Result<Tracked
     // dropped immediately before loading the next meeting, keeping RAM bounded.
     let mut allowed_reader: std::collections::HashSet<(usize, usize)> =
         std::collections::HashSet::new();
-    let mut reader_sources: Vec<(MeetingId, ReaderSourceState)> =
-        Vec::with_capacity(reader_checks.len());
-    let mut cacheable = true;
+    let mut reader_sources: Vec<(MeetingId, ReaderSourceSnapshot)> = if track_sources {
+        Vec::with_capacity(reader_checks.len())
+    } else {
+        Vec::new()
+    };
+    let mut cacheable = track_sources;
     if !reader_checks.is_empty() {
         let lookup = lib.meeting_lookup_tolerant().ok();
-        if lookup.is_none() {
+        if lookup.as_ref().is_none_or(|l| l.has_skipped_error()) {
             cacheable = false;
         }
-        let stamp_meeting = |meeting_id: &MeetingId| -> Option<ReaderSourceState> {
-            match lib.meeting_dir(meeting_id) {
-                Err(Error::NotFound(_)) => Some(ReaderSourceState::Absent),
-                Ok(dir) => {
-                    let path = dir.join(paths::MEETING_JSON);
-                    let ver = regular_file_version(&path)?;
-                    Some(ReaderSourceState::Present { dir, version: ver })
-                }
-                Err(_) => None,
-            }
-        };
         for (meeting_id, refs) in reader_checks {
-            let before = stamp_meeting(&meeting_id);
-            let loaded = lookup
-                .as_ref()
-                .and_then(|l| l.load_without_words(&meeting_id).ok());
-            let after = stamp_meeting(&meeting_id);
-            match (before, after) {
-                (Some(b), Some(a)) if b == a => {
-                    // Only cache `Absent` when the meeting genuinely wasn't
-                    // present (not when a present file failed to parse).
-                    if loaded.is_none() && !matches!(b, ReaderSourceState::Absent) {
-                        cacheable = false;
-                    } else {
+            let before = track_sources
+                .then(|| {
+                    lookup
+                        .as_ref()
+                        .map(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)))
+                })
+                .flatten();
+            let found = lookup.as_ref().map(|l| l.find_without_words(&meeting_id));
+            if track_sources {
+                let after = lookup
+                    .as_ref()
+                    .map(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)));
+                match (before, after, &found) {
+                    (Some(b), Some(a), Some(Ok((dir, _))))
+                        if b == a
+                            && b.candidates
+                                .iter()
+                                .any(|(cand, ver)| cand == dir && ver.is_some()) =>
+                    {
                         reader_sources.push((meeting_id.clone(), b));
                     }
-                }
-                _ => {
-                    cacheable = false;
+                    (Some(b), Some(a), Some(Err(Error::NotFound(_))))
+                        if b == a && b.candidates.iter().all(|(_, ver)| ver.is_none()) =>
+                    {
+                        reader_sources.push((meeting_id.clone(), b));
+                    }
+                    _ => {
+                        cacheable = false;
+                    }
                 }
             }
-            let Some(meeting) = loaded else {
+            let Some(Ok((_, meeting))) = found else {
                 continue;
             };
             let evidence = UserSpeakerEvidence::of(&meeting);

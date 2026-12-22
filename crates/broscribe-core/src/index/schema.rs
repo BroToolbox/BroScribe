@@ -819,6 +819,8 @@ pub(super) fn clear(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM manual_actions_fts", [])
         .map_err(db)?;
     conn.execute("DELETE FROM manual_actions", []).map_err(db)?;
+    conn.execute("DELETE FROM meta WHERE key = ?1", [MANUAL_ACTIONS_DIGEST])
+        .map_err(db)?;
     for table in DATA_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])
             .map_err(db)?;

@@ -110,7 +110,7 @@ pub struct VerifiedWalPrefix<'a> {
 pub fn verify_wal_prefix(wal_bytes: &[u8]) -> Option<VerifiedWalPrefix<'_>> {
     let last_nl = wal_bytes.iter().rposition(|&b| b == b'\n')?;
     let mut truncated = last_nl + 1 < wal_bytes.len();
-    let mut lines = wal_bytes[..=last_nl].split(|&b| b == b'\n');
+    let mut lines = wal_bytes[..last_nl].split(|&b| b == b'\n');
     let first = lines.next()?;
     let (header_hex, header_json) = split_wal_line(first)?;
     if wal_chain_hash(None, header_json) != header_hex {
@@ -119,10 +119,6 @@ pub fn verify_wal_prefix(wal_bytes: &[u8]) -> Option<VerifiedWalPrefix<'_>> {
     let mut prev = header_hex;
     let mut entries = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            // Only the trailing slice after the final `\n` is expected empty.
-            continue;
-        }
         let Some((hex, payload)) = split_wal_line(line) else {
             truncated = true;
             break;
