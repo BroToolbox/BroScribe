@@ -84,6 +84,18 @@ fn reconcile_selected_speakers(
         .iter()
         .map(|record| (record.decision, record))
         .collect();
+    let mut forgotten_by_track: std::collections::HashMap<&str, Vec<(f64, f64)>> =
+        std::collections::HashMap::new();
+    for record in &meeting.live_attributions {
+        if record.outcome == LiveOutcome::Forgotten
+            && let (Some(a), Some(b)) = (record.from_s, record.to_s)
+        {
+            forgotten_by_track
+                .entry(record.range.track.as_str())
+                .or_default()
+                .push((a, b));
+        }
+    }
     let proven = caption_proven(lib, meeting)?;
     let mut updates = Vec::new();
     let required_lines = settings.promotion_min_lines();
@@ -129,20 +141,21 @@ fn reconcile_selected_speakers(
                         .unwrap_or(NEVER_FORGOTTEN)
                         == fence
                 });
-                let withdrawn_claim = meeting
-                    .segments
-                    .iter()
-                    .filter(|segment| segment.speaker.is_some_and(|id| group.contains(&id)))
-                    .any(|segment| {
-                        records.values().any(|record| {
-                            record.outcome == LiveOutcome::Forgotten
-                                && record.range.track == segment.track
-                                && record.from_s.zip(record.to_s).is_some_and(|(a, b)| {
-                                    b.min(segment.end) - a.max(segment.start)
-                                        > live_identity::ROUNDING_S
+                let withdrawn_claim = !forgotten_by_track.is_empty()
+                    && meeting
+                        .segments
+                        .iter()
+                        .filter(|segment| segment.speaker.is_some_and(|id| group.contains(&id)))
+                        .any(|segment| {
+                            forgotten_by_track
+                                .get(segment.track.as_str())
+                                .is_some_and(|ranges| {
+                                    ranges.iter().any(|&(a, b)| {
+                                        b.min(segment.end) - a.max(segment.start)
+                                            > live_identity::ROUNDING_S
+                                    })
                                 })
-                        })
-                    });
+                        });
                 if current && !withdrawn_claim && most_on_one_speaker >= required_lines {
                     speaker.live_promotion = Some(LivePromotion {
                         person_id: person.clone(),

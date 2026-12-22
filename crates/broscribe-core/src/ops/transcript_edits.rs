@@ -639,9 +639,18 @@ fn apply_transcript_text_edits_inner(
             }
         }
     }
+    let mut preflight_line_fps: std::collections::HashMap<PersonId, Vec<SegmentFingerprint>> =
+        std::collections::HashMap::with_capacity(affected_people.len());
     for person in &affected_people {
         let prints = lib.load_voiceprints(person)?;
         validate_voiceprints_owner(person, &prints)?;
+        let fps: Vec<SegmentFingerprint> = prints
+            .embeddings
+            .iter()
+            .filter(|vp| vp.source.meeting_id.as_ref() == Some(meeting_id))
+            .filter_map(|vp| vp.source.line.clone())
+            .collect();
+        preflight_line_fps.insert(person.clone(), fps);
         let _ = live_identity::forget_fence(&lib, person.as_str())?;
         if let Some(capture) = &mut tx.review_edit {
             capture.person(&lib, person)?;
@@ -685,12 +694,16 @@ fn apply_transcript_text_edits_inner(
                             new_fp.clone(),
                         ));
                         // Editing text preserves the name, but cannot renew voice consent.
-                        if line_has_voice_sample(
-                            &lib,
-                            meeting_id,
-                            std::slice::from_ref(&old_fp),
-                            &up.person_id,
-                        )? {
+                        let has_sample = match preflight_line_fps.get(&up.person_id) {
+                            Some(fps) => fps.contains(&old_fp),
+                            None => line_has_voice_sample(
+                                &lib,
+                                meeting_id,
+                                std::slice::from_ref(&old_fp),
+                                &up.person_id,
+                            )?,
+                        };
+                        if has_sample {
                             rekeyed_utterances.push(up.clone());
                         }
                     }

@@ -2052,23 +2052,31 @@ impl WriteTx<'_> {
             fsutil::write_atomic(&md_path, md.as_bytes())?;
             if !to_write.is_empty() {
                 fsutil::create_dir_durable(&templates)?;
-            }
-            for (path, result, before, keep_conflict) in to_write {
-                let text = crate::render::render_template_file(meeting, result, &people);
-                match fsutil::write_atomic_checked(&path, text.as_bytes(), || {
-                    ledger::check_file_write(&path, before.as_ref())
-                }) {
-                    Ok(()) => files.record_mark(
-                        &owner,
-                        &path,
-                        ledger::Kind::Record,
-                        ledger::full_bytes_mark(text.as_bytes()),
-                    )?,
-                    Err(Error::AlreadyExists(_)) if keep_conflict => {
-                        let reason = kept_reason(&path)?;
-                        kept.push(crate::cleanup::LeftItem { path, reason });
+                let window_rev = crate::index::meeting_window_revision(meeting);
+                let attr_rev = crate::ops::attribution_revision(meeting);
+                for (path, result, before, keep_conflict) in to_write {
+                    let text = crate::render::render_template_file_with_revisions(
+                        meeting,
+                        result,
+                        &people,
+                        &window_rev,
+                        &attr_rev,
+                    );
+                    match fsutil::write_atomic_checked(&path, text.as_bytes(), || {
+                        ledger::check_file_write(&path, before.as_ref())
+                    }) {
+                        Ok(()) => files.record_mark(
+                            &owner,
+                            &path,
+                            ledger::Kind::Record,
+                            ledger::full_bytes_mark(text.as_bytes()),
+                        )?,
+                        Err(Error::AlreadyExists(_)) if keep_conflict => {
+                            let reason = kept_reason(&path)?;
+                            kept.push(crate::cleanup::LeftItem { path, reason });
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }
             ledger::list_meeting_files(&self.lib.root, &dir, meeting)?;

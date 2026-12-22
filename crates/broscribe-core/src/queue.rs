@@ -2428,7 +2428,12 @@ impl Queue {
                 });
                 continue;
             }
-            if let Some(protection) = references.protection(&dir) {
+            // Folders containing only queue metadata (`job.json`, `hints.json`,
+            // `meeting-id`) cannot hold any audio or recording referenced by a
+            // meeting; skip the O(N) full-library `RecordingReferences` scan.
+            if dir_holds_non_metadata(&dir)
+                && let Some(protection) = references.protection(&dir)
+            {
                 let reason = protection.message();
                 tracing::info!(job = %job.id, reason, "kept finished job folder");
                 out.kept.push(KeptJobFolder {

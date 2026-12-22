@@ -3149,3 +3149,238 @@ fn numbered_mic_fts_matches_literal_and_legacy_alias_and_excludes_named() {
         .is_empty()
     );
 }
+
+#[test]
+fn v18_to_v19_migration_backfills_fts_rowids_and_due_indexes() {
+    let (_tmp, lib) = setup();
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    m1.enrichment = Some(crate::schema::Enrichment {
+        provider: "fake".into(),
+        model: Some("fake".into()),
+        requested_model: None,
+        model_reported: true,
+        created_at: ts("2026-11-10T12:00:00Z"),
+        stale: false,
+        revision: "rev-v18".into(),
+        attribution_revision: String::new(),
+        line_people: Default::default(),
+        summary: "v18 migration summary".into(),
+        topics: Vec::new(),
+        keywords: Vec::new(),
+        tags: Vec::new(),
+        decisions: Vec::new(),
+        actions: vec![crate::schema::Action {
+            id: "a-v18".into(),
+            text: "v18 action".into(),
+            owner_speaker: Some(SpeakerId::new(1).unwrap()),
+            owner_name: None,
+            original_owner: None,
+            due_user_set: true,
+            due: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap()),
+            at_s: 1.0,
+            status: crate::schema::ActionStatus::Open,
+            status_source: Default::default(),
+            status_updated_at: None,
+            stale: false,
+        }],
+        instructions: None,
+        template_id: None,
+        template_name: None,
+    });
+    lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    rebuild(&lib);
+
+    // Simulate a v18 database before upgrade.
+    let conn = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
+    conn.execute_batch(
+        "DROP TABLE meeting_fts_rowids;
+         DROP INDEX actions_status_due;
+         DROP INDEX manual_actions_status_due;
+         CREATE INDEX actions_status ON actions(status);
+         UPDATE meta SET value = '18' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening for write upgrades to v19 in place.
+    let mut idx = Index::open(lib.root()).unwrap();
+    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
+    let conn = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
+    let idx_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master
+             WHERE type = 'index' AND name IN ('actions_status_due', 'manual_actions_status_due')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 2);
+    let map_count: i64 = conn
+        .query_row("SELECT count(*) FROM meeting_fts_rowids", [], |r| r.get(0))
+        .unwrap();
+    assert!(map_count >= 2, "expected backfilled FTS rowid rows");
+    drop(conn);
+
+    // Incremental update must delete old FTS entries via `meeting_fts_rowids`.
+    m1.enrichment.as_mut().unwrap().summary = "v19 updated summary".into();
+    lib.write(|tx| {
+        tx.save_meeting(&m1)?;
+        idx.upsert_meeting(tx, &m1)
+    })
+    .unwrap();
+    let ro = reader(&lib);
+    assert!(
+        ro.search_meetings(&SearchQuery {
+            text: Some("v18 migration".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+    let due = ro
+        .open_actions_due_on(chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap())
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].action_id, "a-v18");
+}
+
+#[test]
+fn pending_windows_and_prune_vectors_ordered_diff_preserve_duplicates_and_models() {
+    let (_tmp, lib) = setup();
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    let mut m2 = lib.load_meeting(&mid(M2)).unwrap();
+    // Share identical text across two windows to verify duplicate-hash handling.
+    m1.segments[0].text = "shared window phrase".into();
+    m2.segments[0].text = "shared window phrase".into();
+    lib.write(|tx| {
+        tx.save_meeting(&m1)?;
+        tx.save_meeting(&m2)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    let ro = reader(&lib);
+    let all = ro.pending_windows("m-a", None).unwrap();
+    assert!(all.len() >= 2);
+    let mut vc = VectorCache::open(lib.root()).unwrap();
+    let entries: Vec<(String, Vec<f32>)> = all
+        .iter()
+        .map(|w| (w.text_sha256.clone(), vec![1.0, 0.0, 0.0, 0.0]))
+        .collect();
+    lib.write(|tx| vc.insert_owned(tx, "m-a", entries.clone()))
+        .unwrap();
+    // Reopen reader so `vectors.sqlite` is attached.
+    let ro = reader(&lib);
+    assert!(ro.pending_windows("m-a", None).unwrap().is_empty());
+    // Different model still sees all windows pending.
+    assert_eq!(ro.pending_windows("m-b", None).unwrap().len(), all.len());
+
+    // Insert stale entry and verify covering-index EXCEPT prune removes only stale.
+    let stale_hash = crate::schema::sha256_hex(b"no-such-window");
+    lib.write(|tx| {
+        vc.insert(tx, "m-a", &[(stale_hash.clone(), vec![0.0, 1.0, 0.0, 0.0])])?;
+        let mut idx = Index::open(tx.root())?;
+        assert_eq!(idx.prune_vectors(tx)?, 1);
+        assert_eq!(idx.prune_vectors(tx)?, 0);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(vc.count(Some("m-a")).unwrap(), all.len());
+}
+
+#[test]
+fn frequent_and_rare_person_listings_and_best_meeting_hits_match_paged_search() {
+    let (_tmp, lib) = setup();
+    let ana = pid(ANA);
+    let bruno = pid(BRUNO);
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    let s1 = SpeakerId::new(1).unwrap();
+    let s3 = SpeakerId::new(3).unwrap();
+    // Give `ana` >= 260 utterances (crosses the 257 adaptive threshold) and
+    // give `bruno` only 2 utterances in M1 (plus 1 in M2 = 3 total, sparse).
+    m1.segments.clear();
+    for i in 0..270u32 {
+        m1.segments.push(crate::schema::Segment {
+            id: i + 1,
+            start: f64::from(i) * 2.0,
+            end: f64::from(i) * 2.0 + 1.5,
+            track: "mic".into(),
+            speaker: Some(if i < 2 { s3 } else { s1 }),
+            text: format!("quarterly budget review segment {i}"),
+            words: Vec::new(),
+            original_text: None,
+            speech_overlap: Vec::new(),
+        });
+    }
+    lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    rebuild(&lib);
+
+    let ro = reader(&lib);
+    let p1 = ro
+        .search_page(
+            &SearchQuery {
+                person: Some(ana.to_string()),
+                ..Default::default()
+            },
+            &CursorRequest {
+                page_size: 20,
+                after: None,
+                anchor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p1.items.len(), 20);
+    assert!(p1.next_cursor.is_some());
+    let p2 = ro
+        .search_page(
+            &SearchQuery {
+                person: Some(ana.to_string()),
+                ..Default::default()
+            },
+            &CursorRequest {
+                page_size: 20,
+                after: p1.next_cursor.clone(),
+                anchor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p2.items.len(), 20);
+    assert_ne!(p1.items.last().unwrap().segment_id, p2.items[0].segment_id);
+
+    let rare = ro
+        .search_page(
+            &SearchQuery {
+                person: Some(bruno.to_string()),
+                ..Default::default()
+            },
+            &CursorRequest {
+                page_size: 20,
+                after: None,
+                anchor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(rare.items.len(), 3);
+    assert_eq!(rare.items[0].meeting_id, mid(M2));
+    assert_eq!(rare.items[1].meeting_id, mid(M1));
+    assert_eq!(rare.items[2].meeting_id, mid(M1));
+
+    // `search_best_meeting_hits` returns at most one top hit per distinct
+    // meeting and respects `exclude`.
+    let q = SearchQuery {
+        text: Some("quarterly budget".into()),
+        ..Default::default()
+    };
+    let all_best = ro
+        .search_best_meeting_hits(&q, &std::collections::HashSet::new(), 10)
+        .unwrap();
+    assert_eq!(all_best.len(), 1);
+    assert_eq!(all_best[0].0.meeting_id, mid(M1));
+
+    let excluded = std::collections::HashSet::from([mid(M1)]);
+    assert!(
+        ro.search_best_meeting_hits(&q, &excluded, 10)
+            .unwrap()
+            .is_empty()
+    );
+}

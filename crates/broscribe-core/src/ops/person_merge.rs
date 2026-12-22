@@ -759,13 +759,24 @@ pub fn merge_people(
 
         let names = person_names(&lib)?;
         let mut kept_templates = Vec::new();
+        // Record every affected meeting's repair mark in a single durable batch
+        // before publishing so saving M meetings does 1 journal write instead
+        // of M quadratic rewrites, then commit all index updates in one SQLite
+        // transaction.
+        let index_items: Vec<_> = meetings
+            .iter()
+            .map(|m| crate::index::IndexItem::Meeting(m.id.clone()))
+            .collect();
+        tx.index_changed_batch(&index_items)?;
+        let mut saved_meetings = Vec::with_capacity(meetings.len());
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);
             super::guard_automatic_names(&mut meeting);
             meeting.updated_at = schema::now();
             tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
-            index.upsert_meeting(tx, &meeting)?;
+            saved_meetings.push(meeting);
         }
+        index.upsert_meetings_batch(tx, &saved_meetings)?;
         crate::library::publish_kept_templates(&lib, &kept_templates);
         live_identity::replace_person_in_sidecars(
             tx,

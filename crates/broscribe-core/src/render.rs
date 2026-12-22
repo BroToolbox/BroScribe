@@ -966,6 +966,31 @@ pub fn render_template_file(
     render_template_file_as(meeting, result, people, NameStyle::Markdown)
 }
 
+pub(crate) fn render_template_file_with_revisions(
+    meeting: &Meeting,
+    result: &TemplateResult,
+    people: &PeopleLookup,
+    window_rev: &str,
+    attr_rev: &str,
+) -> String {
+    let mut out = format!(
+        "# {}\n\n",
+        NameStyle::Markdown.apply(result.template_name.trim())
+    );
+    if crate::ops::generated_is_stale_with(result, window_rev, attr_rev) {
+        out.push_str("> This result predates changes to the transcript.\n\n");
+    }
+    out.push_str(&substitute_speakers_as(
+        meeting,
+        &result.line_people,
+        result.markdown.trim(),
+        people,
+        NameStyle::Markdown,
+    ));
+    out.push('\n');
+    out
+}
+
 pub(crate) fn render_template_file_as(
     meeting: &Meeting,
     result: &TemplateResult,

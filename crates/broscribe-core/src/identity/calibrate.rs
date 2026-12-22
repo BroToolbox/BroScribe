@@ -204,7 +204,73 @@ fn fit_auto(tops: &[Top]) -> Option<Candidate> {
 
     let mut zero_wrong: Option<Candidate> = None;
     let mut tolerated: Option<Candidate> = None;
-    for &margin in &margins {
+
+    // For margins strictly above the largest lead of any positive-duration
+    // wrong trial, `wrong_s` is identically zero for every score. Rather than
+    // sweeping O(M × N) across clean data, solve that entire suffix in O(N).
+    let max_wrong_lead = tops
+        .iter()
+        .filter(|t| !t.correct && t.talk_s > 0.0)
+        .map(|t| t.lead)
+        .fold(f32::NEG_INFINITY, |acc, lead| {
+            if lead.total_cmp(&acc).is_gt() {
+                lead
+            } else {
+                acc
+            }
+        });
+    let zero_wrong_start = margins.partition_point(|&m| m.total_cmp(&max_wrong_lead).is_le());
+
+    if let Some(&m0) = margins.get(zero_wrong_start) {
+        let mut total_correct_s = 0.0f64;
+        let mut min_pos_talk = f64::INFINITY;
+        let mut best_auto_name = f32::INFINITY;
+        let mut min_lead = f32::INFINITY;
+        let mut i = 0;
+        while i < by_score.len() {
+            let auto_name = by_score[i].score;
+            let before = total_correct_s;
+            while i < by_score.len() && by_score[i].score >= auto_name {
+                let t = by_score[i];
+                if t.lead >= m0 && t.correct {
+                    total_correct_s += t.talk_s;
+                    if t.talk_s > 0.0 {
+                        if t.talk_s < min_pos_talk {
+                            min_pos_talk = t.talk_s;
+                        }
+                        if t.lead.total_cmp(&min_lead).is_lt() {
+                            min_lead = t.lead;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if total_correct_s > before {
+                best_auto_name = auto_name;
+            }
+        }
+        // Fast path is exact whenever dropping any positive-talk trial strictly
+        // decreases `total_correct_s` (no extreme >1e12 f64 absorption).
+        if total_correct_s > 0.0 && min_pos_talk > total_correct_s * 1e-12 {
+            // Highest margin in `margins[zero_wrong_start..]` <= `min_lead`
+            // includes the exact same set of positive-talk correct trials.
+            let hi =
+                margins[zero_wrong_start..].partition_point(|&m| m.total_cmp(&min_lead).is_le());
+            let best_margin = margins[zero_wrong_start + hi.saturating_sub(1)];
+            let c = Candidate {
+                auto_name: best_auto_name,
+                margin: best_margin,
+                correct_s: total_correct_s,
+                wrong_s: 0.0,
+            };
+            zero_wrong = Some(c);
+        } else if total_correct_s > 0.0 {
+            // Extreme floating-point dynamic range: fall back to exact sweep.
+            return fit_auto_exact(&margins, &by_score);
+        }
+    }
+
+    for &margin in &margins[..zero_wrong_start] {
         let (mut correct_s, mut wrong_s) = (0.0, 0.0);
         let mut i = 0;
         // Sweep auto_name down through the observed scores.
@@ -223,6 +289,52 @@ fn fit_auto(tops: &[Top]) -> Option<Candidate> {
             }
             // `wrong_s` is monotonically non-decreasing as `auto_name` drops,
             // and any `zero_wrong` candidate always beats `tolerated`.
+            if wrong_s > 0.0 && zero_wrong.is_some() {
+                break;
+            }
+            if correct_s <= 0.0 {
+                continue;
+            }
+            let c = Candidate {
+                auto_name,
+                margin,
+                correct_s,
+                wrong_s,
+            };
+            let slot = if wrong_s <= 0.0 {
+                &mut zero_wrong
+            } else if wrong_s <= WRONG_TOLERANCE * (correct_s + wrong_s) {
+                &mut tolerated
+            } else {
+                continue;
+            };
+            if slot.as_ref().is_none_or(|b| c.better_than(b)) {
+                *slot = Some(c);
+            }
+        }
+    }
+    zero_wrong.or(tolerated)
+}
+
+fn fit_auto_exact(margins: &[f32], by_score: &[&Top]) -> Option<Candidate> {
+    let mut zero_wrong: Option<Candidate> = None;
+    let mut tolerated: Option<Candidate> = None;
+    for &margin in margins {
+        let (mut correct_s, mut wrong_s) = (0.0, 0.0);
+        let mut i = 0;
+        while i < by_score.len() {
+            let auto_name = by_score[i].score;
+            while i < by_score.len() && by_score[i].score >= auto_name {
+                let t = by_score[i];
+                if t.lead >= margin {
+                    if t.correct {
+                        correct_s += t.talk_s;
+                    } else {
+                        wrong_s += t.talk_s;
+                    }
+                }
+                i += 1;
+            }
             if wrong_s > 0.0 && zero_wrong.is_some() {
                 break;
             }
@@ -788,5 +900,73 @@ mod tests {
                 people: 1
             }
         );
+    }
+
+    #[test]
+    fn fit_auto_matches_exact_across_clean_mixed_ties_and_infinite_leads() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..60usize {
+            let n = 5 + (next_u64() as usize % 60);
+            let all_clean = case % 3 == 0;
+            let mut tops = Vec::with_capacity(n);
+            for i in 0..n {
+                let score = if case % 5 == 0 {
+                    0.5 + ((i % 4) as f32) * 0.1
+                } else {
+                    0.4 + (next_u64() as f32 / u64::MAX as f32) * 0.59
+                };
+                let lead = match case % 7 {
+                    0 if i % 2 == 0 => f32::INFINITY,
+                    _ => (next_u64() as f32 / u64::MAX as f32) * 0.35,
+                };
+                let correct = all_clean || (next_u64() % 5 != 0);
+                let talk_s = if case % 4 == 0 && i % 6 == 0 {
+                    0.0
+                } else {
+                    1.0 + (next_u64() % 30) as f64
+                };
+                tops.push(Top {
+                    score,
+                    lead,
+                    correct,
+                    impostor: false,
+                    talk_s,
+                });
+            }
+            let mut margins: Vec<f32> = tops
+                .iter()
+                .map(|t| t.lead)
+                .filter(|l| l.is_finite() && *l > 0.0)
+                .collect();
+            margins.push(0.0);
+            margins.sort_by(f32::total_cmp);
+            margins.dedup();
+            let mut by_score: Vec<&Top> = tops.iter().collect();
+            by_score.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+            let got = fit_auto(&tops);
+            let want = fit_auto_exact(&margins, &by_score);
+            assert_eq!(
+                got.map(|c| (
+                    c.auto_name.to_bits(),
+                    c.margin.to_bits(),
+                    c.correct_s.to_bits(),
+                    c.wrong_s.to_bits()
+                )),
+                want.map(|c| (
+                    c.auto_name.to_bits(),
+                    c.margin.to_bits(),
+                    c.correct_s.to_bits(),
+                    c.wrong_s.to_bits()
+                )),
+                "case {case} diverged"
+            );
+        }
     }
 }
