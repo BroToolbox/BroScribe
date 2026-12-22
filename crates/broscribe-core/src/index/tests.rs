@@ -907,7 +907,8 @@ fn downgrade_to_v9(lib: &Library) {
     downgrade_to_v11(lib);
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
-        "ALTER TABLE speakers DROP COLUMN review_evidence;
+        "DROP INDEX IF EXISTS speakers_dismissed;
+         ALTER TABLE speakers DROP COLUMN review_evidence;
          ALTER TABLE speakers DROP COLUMN check_evidence;
          ALTER TABLE meetings DROP COLUMN has_live_review;
          ALTER TABLE meetings DROP COLUMN has_live_naming;
@@ -923,6 +924,7 @@ fn downgrade_to_v11(lib: &Library) {
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
         "DROP INDEX meetings_started;
+         DROP INDEX IF EXISTS meetings_status_started;
          ALTER TABLE meetings DROP COLUMN started_unix;
          ALTER TABLE meetings ADD COLUMN started_unix INTEGER NOT NULL DEFAULT 0;
          UPDATE meetings SET started_unix = unixepoch(substr(started_at, 1, 19) || substr(started_at, -6));
@@ -1003,7 +1005,7 @@ fn read_only_version_8_index_lists_people_with_derived_hues() {
         review_config: crate::config::Config::default(),
         enrichment_name_style: crate::render::NameStyle::Raw,
         read_only: true,
-        vectors: false,
+        vectors: Cell::new(Some(false)),
         version,
     };
     let people = index.list_people().unwrap();
@@ -2470,7 +2472,7 @@ fn read_only_version_13_index_reads_and_searches_people_without_crm() {
         review_config: crate::config::Config::default(),
         enrichment_name_style: crate::render::NameStyle::Raw,
         read_only: true,
-        vectors: false,
+        vectors: Cell::new(Some(false)),
         version,
     };
     let people = index.list_people().unwrap();
@@ -2639,4 +2641,247 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
             .unwrap(),
         expected
     );
+}
+
+#[test]
+fn v16_migration_creates_secondary_indexes_and_snapshot_attaches_vectors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut m1 = Meeting::new(mid("m-000017"), Source::Import, ts("2026-06-01T10:00:00Z"));
+    m1.segments
+        .push(seg(1, Some(1), 0.0, "quarterly roadmap review"));
+    m1.tags = vec!["roadmap".into()];
+    let mut m2 = Meeting::new(mid("m-000018"), Source::Import, ts("2026-06-02T10:00:00Z"));
+    m2.segments
+        .push(seg(1, Some(1), 0.0, "design system tokens"));
+    m2.tags = vec!["design".into()];
+    lib.write(|tx| {
+        tx.create_meeting_dir(&m1)?;
+        tx.save_meeting(&m1)?;
+        tx.create_meeting_dir(&m2)?;
+        tx.save_meeting(&m2)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    // Simulate a pre-v17 database missing the new secondary indexes.
+    let at = Index::path(lib.root());
+    Connection::open(&at)
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX IF EXISTS meetings_source;
+             DROP INDEX IF EXISTS meetings_status_started;
+             DROP INDEX IF EXISTS speakers_assignment_talk;
+             DROP INDEX IF EXISTS speakers_dismissed;
+             DROP INDEX IF EXISTS enrichments_provider_model;
+             DROP INDEX IF EXISTS manual_actions_status_created;
+             DROP INDEX IF EXISTS manual_actions_owner;
+             DROP INDEX IF EXISTS manual_actions_meeting;
+             UPDATE meta SET value = '16' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+
+    let upgraded = Index::open(lib.root()).unwrap();
+    assert_eq!(upgraded.version, INDEX_SCHEMA_VERSION);
+    let idx_count: i64 = Connection::open(&at)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                'meetings_source', 'meetings_status_started', 'speakers_assignment_talk',
+                'speakers_dismissed', 'enrichments_provider_model',
+                'manual_actions_status_created', 'manual_actions_owner', 'manual_actions_meeting'
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 8);
+
+    // Populate vectors and verify public `read_snapshot` attaches them before
+    // opening the transaction, and that join-free vs filtered semantic search agree.
+    let windows = reader(&lib).pending_windows("test-model", None).unwrap();
+    assert_eq!(windows.len(), 2);
+    let mut cache = VectorCache::open(lib.root()).unwrap();
+    let entries: Vec<(String, Vec<f32>)> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let v = if i == 0 {
+                vec![1.0, 0.0]
+            } else {
+                vec![0.0, 1.0]
+            };
+            (w.text_sha256.clone(), v)
+        })
+        .collect();
+    lib.write(|tx| cache.insert(tx, "test-model", &entries))
+        .unwrap();
+    drop(cache);
+
+    // Fresh read-only index calling `read_snapshot` directly must see vectors.
+    let fresh = Index::open_readonly(lib.root()).unwrap();
+    let pending_inside = fresh
+        .read_snapshot(|| fresh.pending_windows("test-model", None))
+        .unwrap();
+    assert!(pending_inside.is_empty());
+
+    let query_vec = QueryVector {
+        model: "test-model".into(),
+        vector: vec![1.0, 0.0],
+    };
+    let unfiltered = fresh
+        .search(&SearchQuery {
+            mode: SearchMode::Semantic,
+            text: Some("roadmap".into()),
+            query_vector: Some(query_vec.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let filtered = fresh
+        .search(&SearchQuery {
+            mode: SearchMode::Semantic,
+            text: Some("roadmap".into()),
+            query_vector: Some(query_vec),
+            since: Some(ts("2020-01-01T00:00:00Z")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unfiltered.len(), 2);
+    assert_eq!(
+        unfiltered
+            .iter()
+            .map(|h| (&h.meeting_id, h.segment_id))
+            .collect::<Vec<_>>(),
+        filtered
+            .iter()
+            .map(|h| (&h.meeting_id, h.segment_id))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn meeting_voices_cache_invalidates_on_revision_and_config_change() {
+    use crate::config::Config;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut m = Meeting::new(mid("m-000019"), Source::Import, ts("2026-06-03T10:00:00Z"));
+    m.processing.status = crate::schema::ProcessingStatus::Done;
+    m.segments
+        .push(seg(1, Some(1), 0.0, "speaker naming review test"));
+    m.speakers
+        .push(speaker(1, None, Assignment::None, 12.0, None));
+    lib.write(|tx| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    // 1. Default config (min_speech_s = 3.0) counts the 12 s speaker as unnamed.
+    let q = SearchQuery {
+        meeting: Some(m.id.clone()),
+        ..Default::default()
+    };
+    let rows_default = reader(&lib).search_meetings(&q).unwrap();
+    assert_eq!(rows_default[0].row.unnamed_voice_count, Some(1));
+
+    // 2. Raising review min_speech_s above 12 s must invalidate the cache.
+    let mut high_min = Config::default();
+    high_min.set_review_min_speech_s(30.0).unwrap();
+    let rows_high = reader(&lib)
+        .with_review_config(&high_min)
+        .search_meetings(&q)
+        .unwrap();
+    assert_eq!(rows_high[0].row.unnamed_voice_count, Some(0));
+
+    // 3. Updating the meeting & index revision must invalidate the default-config cache.
+    let p = Person::new(lib.new_person_id(), "Casey");
+    m.speakers[0].person_id = Some(p.id.clone());
+    m.speakers[0].assignment = Assignment::Confirmed;
+    lib.write(|tx| {
+        tx.save_person(&p)?;
+        tx.save_meeting(&m)?;
+        let mut idx = Index::open(tx.root())?;
+        idx.upsert_person(tx, &p)?;
+        idx.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let rows_after = reader(&lib).search_meetings(&q).unwrap();
+    assert_eq!(rows_after[0].row.unnamed_voice_count, Some(0));
+}
+
+#[test]
+fn bulk_rebuild_preserves_every_schema_index_and_matches_incremental_meetings_fts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let p1 = Person::new(pid("p-000001"), "Zoe Example");
+    let p2 = Person::new(pid("p-000002"), "Alex Example");
+    let mut m = Meeting::new(mid("m-000020"), Source::Import, ts("2026-06-04T10:00:00Z"));
+    m.title = Some("Architecture Sync".into());
+    m.tags = vec!["Alpha".into(), "alpha".into(), "Beta".into()];
+    m.participants.push(Participant {
+        name: Some("Guest One".into()),
+        email: Some("guest@example.com".into()),
+        person_id: Some(p1.id.clone()),
+        is_self: false,
+        ..Participant::default()
+    });
+    m.speakers.push(speaker(
+        1,
+        Some(p2.id.as_str()),
+        Assignment::Confirmed,
+        20.0,
+        None,
+    ));
+    m.segments
+        .push(seg(1, Some(1), 0.0, "bulk rebuild parity check"));
+    lib.write(|tx| {
+        tx.save_person(&p1)?;
+        tx.save_person(&p2)?;
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)
+    })
+    .unwrap();
+
+    // Capture fresh schema index definitions from an empty Index::open.
+    let fresh_tmp = tempfile::tempdir().unwrap();
+    let fresh_lib = Library::open(fresh_tmp.path()).unwrap();
+    let _fresh = Index::open(fresh_lib.root()).unwrap();
+    let index_names = |path: &std::path::Path| -> Vec<(String, String)> {
+        let conn = Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, sql FROM sqlite_master
+                 WHERE type = 'index' AND sql IS NOT NULL
+                 ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let expected_indexes = index_names(&Index::path(fresh_lib.root()));
+
+    // Rebuild and verify every index matches fresh schema::create identically.
+    rebuild(&lib);
+    assert_eq!(index_names(&Index::path(lib.root())), expected_indexes);
+
+    let read_fts = || -> (String, String, String) {
+        let conn = Connection::open(Index::path(lib.root())).unwrap();
+        conn.query_row(
+            "SELECT title, tags, participants FROM meetings_fts WHERE meeting_id = ?1",
+            [m.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let bulk_fts = read_fts();
+
+    // Incremental upsert must produce the exact same meetings_fts row.
+    lib.write(|tx| Index::open(tx.root())?.upsert_meeting(tx, &m))
+        .unwrap();
+    let incremental_fts = read_fts();
+    assert_eq!(bulk_fts, incremental_fts);
 }

@@ -3,7 +3,8 @@
 //! both its times and the containing directory's modification time before
 //! reusing a parsed value. Mutations read through Library directly.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,7 +21,7 @@ use super::identity_checks::{KEPT_FILE, Kept};
 struct Stamp {
     len: u64,
     modified: SystemTime,
-    created: SystemTime,
+    created: Option<SystemTime>,
     directory_modified: SystemTime,
 }
 
@@ -32,9 +33,11 @@ impl Stamp {
 
     fn from_metadata(path: &Path, metadata: &fs::Metadata) -> Option<Self> {
         let modified = metadata.modified().ok()?;
-        let created = metadata.created().ok()?;
-        // Coarse or unavailable file times cannot distinguish fast writes.
-        if [modified, created].into_iter().all(|time| {
+        let created = metadata.created().ok();
+        // Coarse or unavailable file times cannot distinguish fast writes;
+        // tolerate filesystems without creation time (`btime`, e.g. Linux)
+        // as long as `modified` has sub-second precision.
+        if [Some(modified), created].into_iter().flatten().all(|time| {
             time.duration_since(UNIX_EPOCH)
                 .is_ok_and(|time| time.subsec_nanos() == 0)
         }) {
@@ -49,24 +52,6 @@ impl Stamp {
     }
 }
 
-struct Entry {
-    path: PathBuf,
-    stamp: Stamp,
-    prints: Arc<Voiceprints>,
-}
-
-struct KeptEntry {
-    path: PathBuf,
-    stamp: Stamp,
-    kept: Arc<Kept>,
-}
-
-struct PersonNameEntry {
-    path: PathBuf,
-    stamp: Stamp,
-    name: Arc<str>,
-}
-
 pub(super) struct CachedIdentityProfile {
     pub samples: Vec<(Voiceprint, Vec<f32>)>,
     /// Indices into `samples` whose own independent-recording median scored
@@ -76,135 +61,147 @@ pub(super) struct CachedIdentityProfile {
 }
 
 struct IdentityProfileEntry {
-    path: PathBuf,
-    model: String,
     below_bits: Option<u32>,
     stamp: Stamp,
     profile: Arc<CachedIdentityProfile>,
 }
 
-const MAX_CACHED_PROFILES: usize = 512;
-static CACHE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
-static KEPT_CACHE: Mutex<VecDeque<KeptEntry>> = Mutex::new(VecDeque::new());
-static PERSON_NAME_CACHE: Mutex<VecDeque<PersonNameEntry>> = Mutex::new(VecDeque::new());
-static IDENTITY_PROFILE_CACHE: Mutex<VecDeque<IdentityProfileEntry>> = Mutex::new(VecDeque::new());
+const MAX_CACHED_PROFILES: usize = 1024;
 
-pub(super) fn read(lib: &Library, person: &PersonId) -> Result<Arc<Voiceprints>> {
-    let path = lib.person_dir(person).join(paths::VOICEPRINTS_JSON);
-    let metadata = fs::metadata(&path);
-    let stamp = metadata
-        .as_ref()
-        .ok()
-        .and_then(|metadata| Stamp::from_metadata(&path, metadata));
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(position) = cache.iter().position(|entry| entry.path == path) {
-        let entry = cache
-            .remove(position)
-            .expect("position came from this cache");
-        if stamp.as_ref() == Some(&entry.stamp) {
-            let prints = Arc::clone(&entry.prints);
-            cache.push_back(entry);
-            return Ok(prints);
-        }
-    }
-    if metadata.is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-        return Ok(Arc::new(Voiceprints::empty(person.clone())));
-    }
-    let prints = Arc::new(lib.load_voiceprints(person)?);
-    if let Some(stamp) = stamp.filter(|stamp| Some(stamp) == Stamp::of(&path).as_ref()) {
-        if cache.len() == MAX_CACHED_PROFILES {
-            cache.pop_front();
-        }
-        cache.push_back(Entry {
-            path,
-            stamp,
-            prints: Arc::clone(&prints),
-        });
-    }
-    Ok(prints)
+/// Bounded cache with O(1) lookups and linear eviction over at most
+/// [`MAX_CACHED_PROFILES`] entries when full.
+struct LruMap<K, V> {
+    tick: u64,
+    entries: Option<HashMap<K, (u64, V)>>,
 }
 
-pub(super) fn read_person_name(lib: &Library, person: &PersonId) -> Result<Arc<str>> {
-    let path = lib.person_dir(person).join(paths::PERSON_MD);
+impl<K: Eq + Hash, V> LruMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: None,
+        }
+    }
+
+    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let map = self.entries.as_mut()?;
+        let (tick, value) = map.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        *tick = self.tick;
+        Some(value)
+    }
+
+    fn remove<Q>(&mut self, key: &Q)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some(map) = self.entries.as_mut() {
+            map.remove(key);
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let map = self.entries.get_or_insert_with(HashMap::new);
+        if map.len() >= MAX_CACHED_PROFILES && !map.contains_key(&key) {
+            // Evict least-recently-used key when full.
+            let mut oldest_tick = u64::MAX;
+            for &(tick, _) in map.values() {
+                if tick < oldest_tick {
+                    oldest_tick = tick;
+                }
+            }
+            let mut evicted = false;
+            map.retain(|_, (tick, _)| {
+                if !evicted && *tick == oldest_tick {
+                    evicted = true;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.tick = self.tick.wrapping_add(1);
+        map.insert(key, (self.tick, value));
+    }
+}
+
+static CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<Voiceprints>)>> = Mutex::new(LruMap::new());
+static KEPT_CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<Kept>)>> = Mutex::new(LruMap::new());
+static PERSON_NAME_CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<str>)>> = Mutex::new(LruMap::new());
+static IDENTITY_PROFILE_CACHE: Mutex<LruMap<(PathBuf, String), IdentityProfileEntry>> =
+    Mutex::new(LruMap::new());
+
+fn read_cached<T: ?Sized>(
+    store: &Mutex<LruMap<PathBuf, (Stamp, Arc<T>)>>,
+    path: PathBuf,
+    missing: Option<impl FnOnce() -> Arc<T>>,
+    load: impl FnOnce(&Path) -> Result<Arc<T>>,
+) -> Result<Arc<T>> {
     let metadata = fs::metadata(&path);
     let stamp = metadata
         .as_ref()
         .ok()
         .and_then(|metadata| Stamp::from_metadata(&path, metadata));
     {
-        let mut cache = PERSON_NAME_CACHE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(position) = cache.iter().position(|entry| entry.path == path) {
-            let entry = cache
-                .remove(position)
-                .expect("position came from this cache");
-            if stamp.as_ref() == Some(&entry.stamp) {
-                let name = Arc::clone(&entry.name);
-                cache.push_back(entry);
-                return Ok(name);
+        let mut cache = store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((cached_stamp, value)) = cache.get_mut(&path) {
+            if stamp.as_ref() == Some(cached_stamp) {
+                return Ok(Arc::clone(value));
             }
+            cache.remove(&path);
         }
     }
-    let loaded = lib.load_person(person)?;
-    let name: Arc<str> = Arc::from(super::review_person_name(&loaded));
+    if let Some(default) = missing
+        && metadata.is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    {
+        return Ok(default());
+    }
+    let value = load(&path)?;
     if let Some(stamp) = stamp.filter(|stamp| Some(stamp) == Stamp::of(&path).as_ref()) {
-        let mut cache = PERSON_NAME_CACHE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(position) = cache.iter().position(|entry| entry.path == path) {
-            cache.remove(position);
-        }
-        if cache.len() == MAX_CACHED_PROFILES {
-            cache.pop_front();
-        }
-        cache.push_back(PersonNameEntry {
-            path,
-            stamp,
-            name: Arc::clone(&name),
-        });
+        let mut cache = store.lock().unwrap_or_else(|error| error.into_inner());
+        cache.insert(path, (stamp, Arc::clone(&value)));
     }
-    Ok(name)
+    Ok(value)
+}
+
+pub(super) fn read(lib: &Library, person: &PersonId) -> Result<Arc<Voiceprints>> {
+    read_cached(
+        &CACHE,
+        lib.person_dir(person).join(paths::VOICEPRINTS_JSON),
+        Some(|| Arc::new(Voiceprints::empty(person.clone()))),
+        |_| Ok(Arc::new(lib.load_voiceprints(person)?)),
+    )
+}
+
+pub(super) fn read_person_name(lib: &Library, person: &PersonId) -> Result<Arc<str>> {
+    read_cached(
+        &PERSON_NAME_CACHE,
+        lib.person_dir(person).join(paths::PERSON_MD),
+        None::<fn() -> Arc<str>>,
+        |_| {
+            Ok(Arc::from(super::review_person_name(
+                &lib.load_person(person)?,
+            )))
+        },
+    )
 }
 
 pub(super) fn read_kept(lib: &Library, person: &PersonId) -> Result<Arc<Kept>> {
-    let path = lib.person_dir(person).join(KEPT_FILE);
-    let metadata = fs::metadata(&path);
-    let stamp = metadata
-        .as_ref()
-        .ok()
-        .and_then(|metadata| Stamp::from_metadata(&path, metadata));
-    let mut cache = KEPT_CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(position) = cache.iter().position(|entry| entry.path == path) {
-        let entry = cache
-            .remove(position)
-            .expect("position came from this cache");
-        if stamp.as_ref() == Some(&entry.stamp) {
-            let kept = Arc::clone(&entry.kept);
-            cache.push_back(entry);
-            return Ok(kept);
-        }
-    }
-    if metadata.is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-        return Ok(Arc::new(Kept::new()));
-    }
-    let kept: Kept = match fsutil::read_json(&path) {
-        Ok(kept) => kept,
-        Err(Error::NotFound(_)) => return Ok(Arc::new(Kept::new())),
-        Err(error) => return Err(error),
-    };
-    let kept = Arc::new(kept);
-    if let Some(stamp) = stamp.filter(|stamp| Some(stamp) == Stamp::of(&path).as_ref()) {
-        if cache.len() == MAX_CACHED_PROFILES {
-            cache.pop_front();
-        }
-        cache.push_back(KeptEntry {
-            path,
-            stamp,
-            kept: Arc::clone(&kept),
-        });
-    }
-    Ok(kept)
+    read_cached(
+        &KEPT_CACHE,
+        lib.person_dir(person).join(KEPT_FILE),
+        Some(|| Arc::new(Kept::new())),
+        |path| match fsutil::read_json(path) {
+            Ok(kept) => Ok(Arc::new(kept)),
+            Err(Error::NotFound(_)) => Ok(Arc::new(Kept::new())),
+            Err(error) => Err(error),
+        },
+    )
 }
 
 pub(super) fn read_identity_profile(
@@ -216,6 +213,7 @@ pub(super) fn read_identity_profile(
 ) -> Result<Arc<CachedIdentityProfile>> {
     let path = lib.person_dir(person).join(paths::VOICEPRINTS_JSON);
     let below_bits = below.map(f32::to_bits);
+    let key = (path.clone(), model.to_owned());
     let metadata = fs::metadata(&path);
     let stamp = metadata
         .as_ref()
@@ -225,26 +223,14 @@ pub(super) fn read_identity_profile(
         let mut cache = IDENTITY_PROFILE_CACHE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let position = cache
-            .iter()
-            .position(|entry| {
-                entry.path == path && entry.model == model && entry.below_bits == below_bits
-            })
-            .or_else(|| {
-                below_bits.is_none().then(|| {
-                    cache
-                        .iter()
-                        .position(|entry| entry.path == path && entry.model == model)
-                })?
-            });
-        if let Some(position) = position {
-            let entry = cache
-                .remove(position)
-                .expect("position came from this cache");
-            if stamp.as_ref() == Some(&entry.stamp) {
-                let profile = Arc::clone(&entry.profile);
-                cache.push_back(entry);
-                return Ok(profile);
+        if let Some(entry) = cache.get_mut(&key) {
+            if stamp.as_ref() == Some(&entry.stamp)
+                && (entry.below_bits == below_bits || below_bits.is_none())
+            {
+                return Ok(Arc::clone(&entry.profile));
+            }
+            if stamp.as_ref() != Some(&entry.stamp) {
+                cache.remove(&key);
             }
         }
     }
@@ -261,24 +247,20 @@ pub(super) fn read_identity_profile(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let existing_richer = below_bits.is_none()
-            && cache.iter().any(|entry| {
-                entry.path == path
-                    && entry.model == model
-                    && entry.below_bits.is_some()
-                    && entry.stamp == stamp
-            });
+            && cache
+                .entries
+                .as_ref()
+                .and_then(|map| map.get(&key))
+                .is_some_and(|(_, entry)| entry.below_bits.is_some() && entry.stamp == stamp);
         if !existing_richer {
-            cache.retain(|entry| !(entry.path == path && entry.model == model));
-            if cache.len() == MAX_CACHED_PROFILES {
-                cache.pop_front();
-            }
-            cache.push_back(IdentityProfileEntry {
-                path,
-                model: model.to_owned(),
-                below_bits,
-                stamp,
-                profile: Arc::clone(&profile),
-            });
+            cache.insert(
+                key,
+                IdentityProfileEntry {
+                    below_bits,
+                    stamp,
+                    profile: Arc::clone(&profile),
+                },
+            );
         }
     }
     Ok(profile)
@@ -411,10 +393,11 @@ mod tests {
             let cache = IDENTITY_PROFILE_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entries = cache
-                .iter()
-                .filter(|e| e.path == vp_path && e.model == "synthetic-model-2")
-                .count();
+            let entries = cache.entries.as_ref().map_or(0, |map| {
+                map.keys()
+                    .filter(|(p, m)| *p == vp_path && m == "synthetic-model-2")
+                    .count()
+            });
             assert_eq!(entries, 1);
         }
     }

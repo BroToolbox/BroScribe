@@ -179,7 +179,8 @@ impl AgentsLock {
     }
 }
 
-const POLL: Duration = Duration::from_millis(50);
+const INITIAL_POLL: Duration = Duration::from_millis(1);
+const MAX_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
     OpenOptions::new()
@@ -208,6 +209,7 @@ fn lock_until(
     deadline: Instant,
     try_lock: impl Fn() -> std::result::Result<(), TryLockError>,
 ) -> Result<()> {
+    let mut poll = INITIAL_POLL;
     loop {
         match try_lock() {
             Ok(()) => return Ok(()),
@@ -216,7 +218,8 @@ fn lock_until(
                 if now >= deadline {
                     return Err(Error::LibraryBusy(busy.display().to_string()));
                 }
-                std::thread::sleep(POLL.min(deadline - now));
+                std::thread::sleep(poll.min(deadline - now));
+                poll = (poll * 2).min(MAX_POLL);
             }
             Err(TryLockError::Error(e)) => return Err(Error::io_at(path, e)),
         }

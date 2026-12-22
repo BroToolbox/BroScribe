@@ -58,6 +58,11 @@ pub fn meeting_reads() -> usize {
     MEETING_READS.get()
 }
 
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub(crate) fn add_meeting_reads(n: usize) {
+    MEETING_READS.set(MEETING_READS.get() + n);
+}
+
 #[doc(hidden)]
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn scan_meeting_folders_count() -> usize {
@@ -589,9 +594,12 @@ impl Library {
         Ok(out)
     }
 
-    /// The folder of meeting `id` (matched by the short ID suffix, verified
-    /// against `meeting.json`).
-    pub fn meeting_dir(&self, id: &MeetingId) -> Result<PathBuf> {
+    fn find_meeting_with<T>(
+        &self,
+        id: &MeetingId,
+        load: impl Fn(&Path) -> Result<Option<Meeting>>,
+        extract: impl FnOnce(PathBuf, Meeting) -> T,
+    ) -> Result<T> {
         let suffix = format!("-{}", id.short_hex());
         let mut skipped = Vec::new();
         for dir in self.scan_meeting_folders(&mut skipped)? {
@@ -600,16 +608,26 @@ impl Library {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(&suffix));
             if matches_name
-                && let Some(meeting) = self.load_meeting_candidate(&dir)?
+                && let Some(meeting) = load(&dir)?
                 && meeting.id == *id
             {
-                return Ok(dir);
+                return Ok(extract(dir, meeting));
             }
         }
         Err(skipped
             .into_iter()
             .next()
             .unwrap_or_else(|| Error::NotFound(format!("meeting {id}"))))
+    }
+
+    /// The folder of meeting `id` (matched by the short ID suffix, verified
+    /// against `meeting.json`).
+    pub fn meeting_dir(&self, id: &MeetingId) -> Result<PathBuf> {
+        self.find_meeting_with(
+            id,
+            |d| self.load_meeting_candidate_without_segments(d),
+            |d, _| d,
+        )
     }
 
     pub fn meeting_exists(&self, id: &MeetingId) -> Result<bool> {
@@ -636,20 +654,70 @@ impl Library {
     }
 
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
-        self.load_meeting_at(&self.meeting_dir(id)?)
+        self.find_meeting_with(id, |d| self.load_meeting_candidate(d), |_, m| m)
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments[*].words`, for
+    /// read-only consumers that never inspect word timestamps or save back.
+    /// Scans candidate folders and returns the verified record in a single read.
+    pub fn load_meeting_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_without_words(id).map(|(_, m)| m)
+    }
+
+    /// Like [`Self::load_meeting_without_words`], also returning the meeting's
+    /// folder from the same single read.
+    pub fn find_meeting_without_words(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_meeting_with(
+            id,
+            |d| self.load_meeting_candidate_without_words(d),
+            |d, m| (d, m),
+        )
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments` (validates every
+    /// segment, word, and overlap entry while discarding allocations). Never
+    /// save the returned [`Meeting`] back to disk.
+    pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_with(
+            id,
+            |d| self.load_meeting_candidate_without_segments(d),
+            |_, m| m,
+        )
+    }
+
+    fn load_meeting_candidate_with(
+        dir: &Path,
+        load: impl FnOnce(&Path) -> Result<Meeting>,
+    ) -> Result<Option<Meeting>> {
+        if !canonical_file_present(&dir.join(paths::MEETING_JSON))? {
+            return Ok(None);
+        }
+        match load(dir) {
+            Ok(meeting) => Ok(Some(meeting)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Reads a canonical meeting when present. An unpublished folder
     /// returns `None`; a failure to inspect or read the record is an error.
     pub fn load_meeting_candidate(&self, dir: &Path) -> Result<Option<Meeting>> {
-        if !canonical_file_present(&dir.join(paths::MEETING_JSON))? {
-            return Ok(None);
-        }
-        match self.load_meeting_at(dir) {
-            Ok(meeting) => Ok(Some(meeting)),
-            Err(Error::NotFound(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Self::load_meeting_candidate_with(dir, |d| self.load_meeting_at(d))
+    }
+
+    /// Reads a canonical meeting when present, skipping word-level timestamps.
+    /// Read-only callers that never persist the returned [`Meeting`] avoid
+    /// allocating millions of [`schema::Word`] entries while preserving full
+    /// JSON and schema validation.
+    pub fn load_meeting_candidate_without_words(&self, dir: &Path) -> Result<Option<Meeting>> {
+        Self::load_meeting_candidate_with(dir, |d| self.load_meeting_without_words_at(d))
+    }
+
+    /// Reads a canonical meeting when present, validating and discarding
+    /// `segments` (including `words` and `speech_overlap`) to avoid allocating
+    /// transcript text when only metadata or identity references are inspected.
+    fn load_meeting_candidate_without_segments(&self, dir: &Path) -> Result<Option<Meeting>> {
+        Self::load_meeting_candidate_with(dir, |d| self.load_meeting_without_segments_at(d))
     }
 
     /// Reads `meeting.json`, migrated in memory to the current schema;
@@ -662,6 +730,24 @@ impl Library {
         let mut meeting =
             schema::migrate_meeting(fsutil::read_json(&dir.join(paths::MEETING_JSON))?)?;
         crate::ops::sanitize_overlay(&mut meeting);
+        Ok(meeting)
+    }
+
+    /// [`Self::load_meeting_at`] without retaining `segments[*].words`.
+    /// Validates every word entry while discarding allocations; never save the
+    /// returned [`Meeting`] back to disk.
+    pub fn load_meeting_without_words_at(&self, dir: &Path) -> Result<Meeting> {
+        let mut meeting = schema::with_skip_segment_words(|| self.load_meeting_at(dir))?;
+        meeting.words_stripped = true;
+        Ok(meeting)
+    }
+
+    /// [`Self::load_meeting_at`] without retaining `segments` (validates every
+    /// segment, word, and overlap entry while discarding allocations). Never
+    /// save the returned [`Meeting`] back to disk.
+    pub fn load_meeting_without_segments_at(&self, dir: &Path) -> Result<Meeting> {
+        let mut meeting = schema::with_skip_segments(|| self.load_meeting_at(dir))?;
+        meeting.words_stripped = true;
         Ok(meeting)
     }
 
@@ -816,7 +902,13 @@ impl Library {
     pub fn list_people(&self) -> Result<Vec<Person>> {
         let (people, skipped) = self.list_people_with_skipped()?;
         for s in &skipped {
-            tracing::warn!(path = %s.path.display(), "skipping unreadable person file");
+            let person = s
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            tracing::warn!(person, "skipping unreadable person file");
         }
         Ok(people)
     }
@@ -935,6 +1027,25 @@ impl Library {
         Ok(PeopleLookup::new(self.list_people()?))
     }
 
+    /// Prepares library-wide checks once for batch [`Self::preflight_meeting_record_update_with`]
+    /// calls so planning across many meetings avoids reloading every `person.md`,
+    /// reading the pending merge file, and canonicalizing the store root per meeting.
+    pub(crate) fn prepare_meeting_update_preflight(&self) -> MeetingUpdatePreflight {
+        let pending_source =
+            crate::ops::pending_meeting_write_source(self).map_err(|e| StoredError::from_error(&e));
+        let people_ok = self
+            .people_lookup()
+            .map(|_| ())
+            .map_err(|e| StoredError::from_error(&e));
+        let store =
+            crate::cleanup::StoreRoot::open(self.root()).map_err(|e| StoredError::from_error(&e));
+        MeetingUpdatePreflight {
+            pending_source,
+            people_ok,
+            store,
+        }
+    }
+
     /// Records predictable blockers to updating `meeting`'s canonical record.
     pub fn preflight_meeting_record_update(
         &self,
@@ -942,21 +1053,40 @@ impl Library {
         meeting: &Meeting,
         removal: &mut crate::cleanup::Removal,
     ) {
+        let preflight = self.prepare_meeting_update_preflight();
+        self.preflight_meeting_record_update_with(dir, meeting, removal, &preflight);
+    }
+
+    /// [`Self::preflight_meeting_record_update`] reusing hoisted library-wide checks.
+    pub(crate) fn preflight_meeting_record_update_with(
+        &self,
+        dir: &Path,
+        meeting: &Meeting,
+        removal: &mut crate::cleanup::Removal,
+        preflight: &MeetingUpdatePreflight,
+    ) {
         removal.prepare_meeting_index(meeting.id.clone());
         let record = dir.join(paths::MEETING_JSON);
-        if let Err(error) = crate::ops::check_meeting_write(self, meeting)
+        let merge_check = match &preflight.pending_source {
+            Ok(source) => crate::ops::check_meeting_write_against(source.as_ref(), meeting),
+            Err(stored) => Err(stored.to_error()),
+        };
+        if let Err(error) = merge_check
             .and_then(|()| {
                 crate::ops::check_overlay(meeting, None).map_err(|e| {
                     Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
                 })
             })
-            .and_then(|()| self.people_lookup().map(|_| ()))
+            .and_then(|()| match &preflight.people_ok {
+                Ok(()) => Ok(()),
+                Err(stored) => Err(stored.to_error()),
+            })
         {
             removal.failed(&error, &record);
         }
-        match crate::cleanup::StoreRoot::open(self.root()) {
+        match &preflight.store {
             Ok(Some(store)) => {
-                if let Err((path, reason)) = check_record_outputs(&store, dir) {
+                if let Err((path, reason)) = check_record_outputs(store, dir) {
                     removal.doubt(path, reason);
                 } else if !matches!(removal.target(), crate::cleanup::Target::Recording(_)) {
                     // Person and voice removal still rewrite meetings after unlinking.
@@ -975,7 +1105,7 @@ impl Library {
                 }
             }
             Ok(None) => removal.doubt(&record, crate::cleanup::Doubt::NotUpdated),
-            Err(error) => removal.failed(&error, &record),
+            Err(stored) => removal.failed(&stored.to_error(), &record),
         }
     }
 
@@ -1036,11 +1166,25 @@ impl MeetingLookup<'_> {
 
     /// [`Self::load`] with the folder the meeting was read from.
     pub fn find(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_with(id, |dir| self.lib.load_meeting_at(dir))
+    }
+
+    /// [`Self::find`] without deserializing `segments[*].words`, for read-only
+    /// consumers (index repair, review snapshots).
+    pub fn find_without_words(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_with(id, |dir| self.lib.load_meeting_without_words_at(dir))
+    }
+
+    fn find_with(
+        &self,
+        id: &MeetingId,
+        load: impl Fn(&Path) -> Result<Meeting>,
+    ) -> Result<(PathBuf, Meeting)> {
         for dir in self.candidate_dirs(id) {
             if !canonical_file_present(&dir.join(paths::MEETING_JSON))? {
                 continue;
             }
-            let meeting = self.lib.load_meeting_at(dir)?;
+            let meeting = load(dir)?;
             if meeting.id == *id {
                 return Ok((dir.to_owned(), meeting));
             }
@@ -1085,23 +1229,33 @@ pub struct TolerantMeetingLookup<'a> {
 }
 
 impl TolerantMeetingLookup<'_> {
-    /// Resolves `id` to `(folder, meeting)` in O(1) folder lookup, returning
-    /// the preserved scan error when no accessible candidate matched and a
-    /// branch was skipped during scanning.
-    pub fn find(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
-        match self.lookup.find(id) {
-            Ok(found) => Ok(found),
+    fn or_skipped<T>(&self, res: Result<T>) -> Result<T> {
+        match res {
             Err(Error::NotFound(msg)) => match &self.skipped_error {
                 Some(error) => Err(error.to_error()),
                 None => Err(Error::NotFound(msg)),
             },
-            Err(error) => Err(error),
+            other => other,
         }
+    }
+
+    /// Resolves `id` to `(folder, meeting)` in O(1) folder lookup, returning
+    /// the preserved scan error when no accessible candidate matched and a
+    /// branch was skipped during scanning.
+    pub fn find(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.or_skipped(self.lookup.find(id))
     }
 
     /// Loads `id` from this lookup.
     pub fn load(&self, id: &MeetingId) -> Result<Meeting> {
         Ok(self.find(id)?.1)
+    }
+
+    /// Loads `id` without deserializing `segments[*].words`, for read-only
+    /// views (Today, People) that never inspect word-level timestamps.
+    pub fn load_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.or_skipped(self.lookup.find_without_words(id))
+            .map(|(_, meeting)| meeting)
     }
 
     /// Returns the verified folder path for `id`.
@@ -1582,6 +1736,12 @@ impl WriteTx<'_> {
         out_kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
         published: &mut bool,
     ) -> Result<()> {
+        if meeting.words_stripped {
+            return Err(Error::Internal(format!(
+                "{}: cannot save a meeting loaded without words",
+                meeting.id
+            )));
+        }
         crate::ops::check_meeting_write(self.lib, meeting)?;
         crate::ops::check_overlay(meeting, None).map_err(|e| {
             Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
@@ -1968,10 +2128,14 @@ impl WriteTx<'_> {
     }
 }
 
-/// Case folding for name and e-mail matching.
-fn fold(s: &str) -> String {
-    s.trim().to_lowercase()
+/// Hoisted library-wide checks shared across a batch of meeting record preflights.
+pub(crate) struct MeetingUpdatePreflight {
+    pending_source: std::result::Result<Option<PersonId>, StoredError>,
+    people_ok: std::result::Result<(), StoredError>,
+    store: std::result::Result<Option<crate::cleanup::StoreRoot>, StoredError>,
 }
+
+use crate::fold;
 
 fn is_digits(path: &Path, len: usize) -> bool {
     path.file_name()
@@ -3479,5 +3643,61 @@ mod tests {
         assert_eq!(err.code(), cleanup::RECOVERY_UNWRITABLE, "{err}");
         assert!(wav.is_file());
         assert!(Index::health(lib.root()).unwrap().is_current());
+    }
+
+    #[test]
+    fn word_stripped_meeting_cannot_be_saved_and_validates_words() {
+        use crate::schema::{Segment, Source, Word};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut meeting =
+            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
+        meeting.segments.push(Segment {
+            id: 1,
+            track: "mic".into(),
+            speaker: None,
+            start: 0.0,
+            end: 1.0,
+            text: "hello \"world\"".into(),
+            original_text: None,
+            words: vec![
+                Word {
+                    text: "hello".into(),
+                    start: 0.0,
+                    end: 0.4,
+                },
+                Word {
+                    text: "\"world\"".into(),
+                    start: 0.5,
+                    end: 1.0,
+                },
+            ],
+            speech_overlap: Vec::new(),
+        });
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                Ok(dir)
+            })
+            .unwrap();
+
+        let stripped = lib.load_meeting_without_words(&meeting.id).unwrap();
+        assert!(stripped.segments[0].words.is_empty());
+        let err = lib.write(|tx| tx.save_meeting(&stripped)).unwrap_err();
+        assert_eq!(err.code(), "internal");
+
+        // Malformed `words` must still be rejected by word-skipping loads.
+        let json_path = dir.join(paths::MEETING_JSON);
+        let original = fs::read_to_string(&json_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+        value["segments"][0]["words"] = serde_json::json!(42);
+        fs::write(&json_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(lib.load_meeting_without_words_at(&dir).is_err());
+
+        value["segments"][0]["words"] = serde_json::json!([{}]);
+        fs::write(&json_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(lib.load_meeting_without_words_at(&dir).is_err());
     }
 }

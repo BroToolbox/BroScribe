@@ -1462,6 +1462,76 @@ pub fn bytes_mark(bytes: &[u8]) -> Mark {
     }
 }
 
+/// Streaming builder for [`Mark::File`] that computes the exact same hash as
+/// [`bytes_mark`] in constant memory (`2 * MARK_SPAN` bytes).
+#[derive(Default)]
+pub struct FileMarkBuilder {
+    len: u64,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    tail_pos: usize,
+}
+
+impl FileMarkBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let span = MARK_SPAN as usize;
+        self.len = self
+            .len
+            .checked_add(bytes.len() as u64)
+            .expect("file length overflows u64");
+        if self.head.len() < span {
+            let take = (span - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= span {
+            let recent = &bytes[bytes.len() - span..];
+            self.tail.clear();
+            self.tail.extend_from_slice(recent);
+            self.tail_pos = 0;
+            return;
+        }
+        if self.tail.len() < span {
+            let take = (span - self.tail.len()).min(bytes.len());
+            self.tail.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        if !bytes.is_empty() {
+            let first = (span - self.tail_pos).min(bytes.len());
+            self.tail[self.tail_pos..self.tail_pos + first].copy_from_slice(&bytes[..first]);
+            let rem = bytes.len() - first;
+            if rem > 0 {
+                self.tail[..rem].copy_from_slice(&bytes[first..]);
+            }
+            self.tail_pos = (self.tail_pos + bytes.len()) % span;
+        }
+    }
+
+    pub fn finish(self) -> Mark {
+        let mut marked = Vec::with_capacity(8 + self.head.len() + self.tail.len());
+        marked.extend_from_slice(&self.len.to_le_bytes());
+        marked.extend_from_slice(&self.head);
+        if !self.tail.is_empty() {
+            marked.extend_from_slice(&self.tail[self.tail_pos..]);
+            marked.extend_from_slice(&self.tail[..self.tail_pos]);
+        }
+        Mark::File {
+            len: self.len,
+            sha256: crate::schema::sha256_hex(&marked),
+        }
+    }
+}
+
 /// Marks the file from its open handle, with its cursor at the start.
 pub fn opened_file_mark(path: &Path, file: &mut fs::File) -> Result<Mark> {
     let len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
@@ -1517,6 +1587,70 @@ pub fn full_file_mark(path: &Path) -> Result<Mark> {
 pub fn full_handle_mark(path: &Path, file: &mut fs::File) -> Result<Mark> {
     file.rewind().map_err(|e| Error::io_at(path, e))?;
     full_opened_file_mark(path, file)
+}
+
+/// Verifies `file` against `prev`, appends `appended`, flushes data with
+/// [`fsutil::sync_file_data`], and returns the updated full-content mark in a
+/// single read pass (avoiding re-reading the file a second time after append).
+/// Returns `Ok(None)` if `file` no longer matches `prev`.
+pub fn verify_and_append_full_mark(
+    path: &Path,
+    file: &mut fs::File,
+    prev: &Mark,
+    appended: &[u8],
+) -> Result<Option<Mark>> {
+    use std::io::Write as _;
+    let Mark::FullFile {
+        len: prev_len,
+        sha256: prev_sha,
+    } = prev
+    else {
+        if !prev.matches_handle(path, file)? {
+            return Ok(None);
+        }
+        file.write_all(appended)
+            .map_err(|e| Error::io_at(path, e))?;
+        fsutil::sync_file_data(file).map_err(|e| Error::io_at(path, e))?;
+        return full_handle_mark(path, file).map(Some);
+    };
+    use sha2::{Digest as _, Sha256};
+    let old_len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
+    if old_len != *prev_len {
+        return Ok(None);
+    }
+    let Some(new_len) = old_len.checked_add(appended.len() as u64) else {
+        return Err(Error::io_at(
+            path,
+            std::io::Error::other("file length overflow"),
+        ));
+    };
+    file.rewind().map_err(|e| Error::io_at(path, e))?;
+    let mut old_hasher = Sha256::new();
+    old_hasher.update(old_len.to_le_bytes());
+    let mut new_hasher = Sha256::new();
+    new_hasher.update(new_len.to_le_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    let mut seen = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| Error::io_at(path, e))?;
+        if n == 0 {
+            break;
+        }
+        seen = seen.saturating_add(n as u64);
+        old_hasher.update(&buf[..n]);
+        new_hasher.update(&buf[..n]);
+    }
+    if seen != old_len || crate::schema::hex(&old_hasher.finalize()) != *prev_sha {
+        return Ok(None);
+    }
+    file.write_all(appended)
+        .map_err(|e| Error::io_at(path, e))?;
+    fsutil::sync_file_data(file).map_err(|e| Error::io_at(path, e))?;
+    new_hasher.update(appended);
+    Ok(Some(Mark::FullFile {
+        len: new_len,
+        sha256: crate::schema::hex(&new_hasher.finalize()),
+    }))
 }
 
 /// Full-content mark of an open file whose cursor is at the start.

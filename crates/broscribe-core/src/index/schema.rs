@@ -10,7 +10,7 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 16;
+pub const INDEX_SCHEMA_VERSION: u32 = 17;
 pub(super) const IMPORT_KIND_VERSION: u32 = 16;
 pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
@@ -56,6 +56,8 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 /// - 14 → 15 adds manual actions and their full-text index.
 /// - 15 → 16 adds the import kind. A previous version can rebuild an
 ///   index of other audio, so derive the column from the canonical files.
+/// - 16 → 17 adds secondary indexes on meetings, speakers, enrichments and
+///   manual_actions; no backfill or rebuild is needed.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -89,8 +91,6 @@ CREATE TABLE meetings(
     review_audio TEXT,
     provisional_session_id TEXT
 );
-CREATE INDEX meetings_started ON meetings(started_unix);
-CREATE INDEX meetings_app ON meetings(app_fold);
 CREATE TABLE speakers(
     meeting_id TEXT NOT NULL,
     speaker_id TEXT NOT NULL,
@@ -106,7 +106,6 @@ CREATE TABLE speakers(
     check_evidence TEXT,
     PRIMARY KEY(meeting_id, speaker_id)
 ) WITHOUT ROWID;
-CREATE INDEX speakers_person ON speakers(person_id);
 CREATE TABLE people(
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -141,15 +140,12 @@ CREATE TABLE participants(
     person_id TEXT,
     is_self INTEGER NOT NULL
 );
-CREATE INDEX participants_meeting ON participants(meeting_id);
-CREATE INDEX participants_person ON participants(person_id);
 CREATE TABLE tags(
     meeting_id TEXT NOT NULL,
     tag TEXT NOT NULL,
     tag_fold TEXT NOT NULL,
     PRIMARY KEY(meeting_id, tag_fold)
 ) WITHOUT ROWID;
-CREATE INDEX tags_tag ON tags(tag_fold);
 CREATE TABLE windows(
     id TEXT PRIMARY KEY,
     meeting_id TEXT NOT NULL,
@@ -161,9 +157,6 @@ CREATE TABLE windows(
     end_s REAL NOT NULL,
     text_sha256 TEXT NOT NULL
 ) WITHOUT ROWID;
-CREATE INDEX windows_meeting ON windows(meeting_id, start_s);
-CREATE INDEX windows_person ON windows(person_id);
-CREATE INDEX windows_text ON windows(text_sha256);
 CREATE TABLE utterances(
     id INTEGER PRIMARY KEY,
     meeting_id TEXT NOT NULL,
@@ -175,9 +168,6 @@ CREATE TABLE utterances(
     text TEXT NOT NULL,
     window_id TEXT NOT NULL
 );
-CREATE INDEX utterances_meeting ON utterances(meeting_id, start_s);
-CREATE INDEX utterances_person ON utterances(person_id);
-CREATE INDEX utterances_window ON utterances(window_id);
 CREATE VIRTUAL TABLE utterances_fts USING fts5(
     text,
     content='utterances',
@@ -208,14 +198,12 @@ CREATE TABLE topics(
     topic_fold TEXT NOT NULL,
     UNIQUE(meeting_id, topic_fold)
 );
-CREATE INDEX topics_topic ON topics(topic_fold);
 CREATE TABLE keywords(
     meeting_id TEXT NOT NULL,
     keyword TEXT NOT NULL,
     keyword_fold TEXT NOT NULL,
     UNIQUE(meeting_id, keyword_fold)
 );
-CREATE INDEX keywords_keyword ON keywords(keyword_fold);
 CREATE TABLE decisions(
     meeting_id TEXT NOT NULL,
     decision_id TEXT NOT NULL,
@@ -242,7 +230,6 @@ CREATE TABLE actions(
     stale INTEGER NOT NULL,
     PRIMARY KEY(meeting_id, action_id)
 ) WITHOUT ROWID;
-CREATE INDEX actions_status ON actions(status);
 CREATE VIRTUAL TABLE enrichment_fts USING fts5(
     meeting_id UNINDEXED,
     kind UNINDEXED,
@@ -265,7 +252,6 @@ CREATE TABLE person_meetings(
     relation TEXT NOT NULL,
     PRIMARY KEY(person_id, meeting_id, relation)
 ) WITHOUT ROWID;
-CREATE INDEX person_meetings_meeting ON person_meetings(meeting_id);
 ";
 
 /// Plain tables emptied by a rebuild (the FTS tables are reset separately).
@@ -287,6 +273,74 @@ const DATA_TABLES: &[&str] = &[
     "template_results",
     "person_meetings",
 ];
+
+/// Non-PK secondary indexes on meeting-derived tables. Created in [`create`],
+/// [`migrate`], and [`ensure_secondary_indexes`], and dropped/rebuilt around
+/// full-rebuild bulk inserts so every definition lives in one place.
+const MEETING_INDEXES: &[(&str, &str)] = &[
+    ("meetings_started", "meetings(started_unix)"),
+    ("meetings_app", "meetings(app_fold)"),
+    ("meetings_source", "meetings(source)"),
+    (
+        "meetings_status_started",
+        "meetings(processing_status, started_unix DESC)",
+    ),
+    ("speakers_person", "speakers(person_id)"),
+    (
+        "speakers_assignment_talk",
+        "speakers(assignment, talk_s DESC)",
+    ),
+    (
+        "speakers_dismissed",
+        "speakers(meeting_id) WHERE json_extract(review_evidence, '$[0].dismissed') = 1",
+    ),
+    ("participants_meeting", "participants(meeting_id)"),
+    ("participants_person", "participants(person_id)"),
+    ("tags_tag", "tags(tag_fold)"),
+    ("windows_meeting", "windows(meeting_id, start_s)"),
+    ("windows_person", "windows(person_id)"),
+    ("windows_text", "windows(text_sha256)"),
+    ("utterances_meeting", "utterances(meeting_id, start_s)"),
+    ("utterances_person", "utterances(person_id)"),
+    ("utterances_window", "utterances(window_id)"),
+    ("enrichments_provider_model", "enrichments(provider, model)"),
+    ("topics_topic", "topics(topic_fold)"),
+    ("keywords_keyword", "keywords(keyword_fold)"),
+    ("actions_status", "actions(status)"),
+    ("person_meetings_meeting", "person_meetings(meeting_id)"),
+];
+
+/// Secondary indexes on `manual_actions`, applied idempotently on create,
+/// migrate, and same-version rebuilds.
+const MANUAL_ACTION_INDEXES: &[(&str, &str)] = &[
+    (
+        "manual_actions_status_created",
+        "manual_actions(status, created_key DESC)",
+    ),
+    ("manual_actions_owner", "manual_actions(owner_person_id)"),
+    ("manual_actions_meeting", "manual_actions(meeting_id)"),
+];
+
+fn create_indexes(conn: &Connection, indexes: &[(&str, &str)]) -> rusqlite::Result<()> {
+    for &(name, def) in indexes {
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {def};"))?;
+    }
+    Ok(())
+}
+
+/// Drops meeting-derived secondary indexes before bulk rebuild inserts.
+pub(super) fn drop_bulk_indexes(conn: &Connection) -> Result<()> {
+    for &(name, _) in MEETING_INDEXES {
+        conn.execute_batch(&format!("DROP INDEX IF EXISTS {name};"))
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
+/// Recreates meeting-derived secondary indexes after bulk rebuild inserts.
+pub(super) fn create_bulk_indexes(conn: &Connection) -> Result<()> {
+    create_indexes(conn, MEETING_INDEXES).map_err(db)
+}
 
 /// The stored schema version: `None` for an empty database, `Some(0)` for
 /// tables without a readable version.
@@ -336,6 +390,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS manual_actions_fts USING fts5(
 pub(super) fn create(conn: &Connection) -> Result<()> {
     conn.execute_batch(DDL).map_err(db)?;
     conn.execute_batch(MANUAL_TABLES).map_err(db)?;
+    ensure_secondary_indexes(conn)?;
     conn.execute(
         "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -364,8 +419,8 @@ pub(super) fn renew_identity(conn: &Connection) -> rusqlite::Result<()> {
     next_revision(conn)
 }
 
-/// Gives an index written before identities existed one (writers only).
-pub(super) fn ensure_identity(conn: &Connection) -> Result<()> {
+/// Whether an index already has its identity recorded in `meta`.
+pub(super) fn has_identity(conn: &Connection) -> Result<bool> {
     let present: i64 = conn
         .query_row(
             "SELECT count(*) FROM meta WHERE key = 'instance'",
@@ -373,7 +428,12 @@ pub(super) fn ensure_identity(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )
         .map_err(db)?;
-    if present == 0 {
+    Ok(present > 0)
+}
+
+/// Gives an index written before identities existed one (writers only).
+pub(super) fn ensure_identity(conn: &Connection) -> Result<()> {
+    if !has_identity(conn)? {
         renew_identity(conn).map_err(db)?;
     }
     Ok(())
@@ -510,6 +570,7 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
         register_start_key(conn)?;
         conn.execute_batch(
             "DROP INDEX meetings_started;
+             DROP INDEX IF EXISTS meetings_status_started;
              ALTER TABLE meetings DROP COLUMN started_unix;
              ALTER TABLE meetings ADD COLUMN started_unix TEXT NOT NULL DEFAULT '';
              UPDATE meetings SET started_unix = meeting_start_key(started_at);
@@ -566,6 +627,8 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
             [IMPORT_KIND_BACKFILL],
         )?;
     }
+    create_indexes(conn, MEETING_INDEXES)?;
+    create_indexes(conn, MANUAL_ACTION_INDEXES)?;
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -691,6 +754,12 @@ pub(super) fn drop_all(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ensures every meeting and manual-action secondary index exists.
+pub(super) fn ensure_secondary_indexes(conn: &Connection) -> Result<()> {
+    create_indexes(conn, MEETING_INDEXES).map_err(db)?;
+    create_indexes(conn, MANUAL_ACTION_INDEXES).map_err(db)
 }
 
 /// Deletes every row, FTS included. `utterances_fts` is external-content, so

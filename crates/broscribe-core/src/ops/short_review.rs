@@ -24,11 +24,19 @@ pub struct ShortReviewTarget {
 }
 
 pub(super) fn revision(meeting: &Meeting, id: SpeakerId) -> Result<String> {
+    revision_with_evidence(meeting, id, &super::UserSpeakerEvidence::of(meeting))
+}
+
+pub(super) fn revision_with_evidence(
+    meeting: &Meeting,
+    id: SpeakerId,
+    evidence: &super::UserSpeakerEvidence,
+) -> Result<String> {
     // The kept speaker and its members are the only flags this action can change.
     super::identity_review::review_revision(&(
         &meeting.id,
         &meeting.speaker_namespace,
-        super::UserSpeakerEvidence::of(meeting).lines(id),
+        evidence.lines(id),
         shown_group(meeting, id)
             .into_iter()
             .map(|member| meeting.speaker(member))
@@ -132,8 +140,9 @@ impl ShortReviewPreview {
 }
 
 pub fn preview_short_reviews(lib: &Library, config: &Config) -> Result<ShortReviewPreview> {
-    let queue = configured_review_queue(lib, config)?;
-    Ok(ShortReviewPreview::read(lib, config, &queue)?
+    let mut files = ReviewFiles::new(lib);
+    let queue = super::configured_review_queue_using(lib, config, &mut files)?;
+    Ok(ShortReviewPreview::read_using(config, &queue, &mut files)?
         .confirmation()
         .label)
 }
@@ -253,31 +262,43 @@ pub fn dismiss_short_reviews(
             "A short review preview lists an occurrence twice.".into(),
         ));
     }
+    let mut admitted_queue: Option<ReviewQueue> = None;
     let current = confirmation::admit(Some(preview), || {
         let lib = tx.library();
-        let queue = configured_review_queue(lib, config)?;
-        let current = ShortReviewPreview::read_scoped(
-            config,
-            &queue,
-            &mut ReviewFiles::new(lib),
-            Some(&scope),
-        )?;
+        let mut files = ReviewFiles::new(lib);
+        let queue = super::configured_review_queue_using(lib, config, &mut files)?;
+        let current = ShortReviewPreview::read_scoped(config, &queue, &mut files, Some(&scope))?;
+        admitted_queue = Some(queue);
         Ok(current.confirmation())
     })?;
     let mut index = Index::open(tx.root())?;
-    apply(tx, config, &current.token, |tx, meeting| {
+    apply_with_queue(tx, config, &current.token, admitted_queue, |tx, meeting| {
         tx.save_meeting(meeting)?;
         index.upsert_meeting(tx, meeting)
     })
 }
 
+#[cfg(test)]
 pub(super) fn apply(
     tx: &mut WriteTx<'_>,
     config: &Config,
     preview: &ShortReviewPreview,
+    save: impl FnMut(&mut WriteTx<'_>, &Meeting) -> Result<()>,
+) -> Result<(ShortReviewOutcome, BulkDismiss)> {
+    apply_with_queue(tx, config, preview, None, save)
+}
+
+fn apply_with_queue(
+    tx: &mut WriteTx<'_>,
+    config: &Config,
+    preview: &ShortReviewPreview,
+    queue: Option<ReviewQueue>,
     mut save: impl FnMut(&mut WriteTx<'_>, &Meeting) -> Result<()>,
 ) -> Result<(ShortReviewOutcome, BulkDismiss)> {
-    let current = configured_review_queue(tx.library(), config)?;
+    let current = match queue {
+        Some(queue) => queue,
+        None => configured_review_queue(tx.library(), config)?,
+    };
     let current = short_revisions(&current);
     let holds = preview
         .recordings
@@ -315,7 +336,8 @@ pub(super) fn apply(
                 if is_current(&current, target) {
                     true
                 } else {
-                    let meeting = current_meeting.get_or_insert_with(|| lookup.load(id).ok());
+                    let meeting = current_meeting
+                        .get_or_insert_with(|| lookup.find_without_words(id).ok().map(|(_, m)| m));
                     let reason = if meeting
                         .as_ref()
                         .and_then(|meeting| meeting.speaker(target.speaker_id))

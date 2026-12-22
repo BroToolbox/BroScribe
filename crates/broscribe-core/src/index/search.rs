@@ -2,7 +2,9 @@
 //! people, and the windows still missing a vector.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, FixedOffset};
 use rusqlite::functions::FunctionFlags;
@@ -542,69 +544,32 @@ fn meeting_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingRaw> {
     ))
 }
 
-/// The hit of a meeting row, with its tags read through `tags`
-/// ([`Index::tags_stmt`]).
-fn meeting_hit(
-    conn: &Connection,
-    tags: &mut rusqlite::Statement<'_>,
-    details: &mut MeetingDetailStatements<'_>,
-    raw: MeetingRaw,
-) -> Result<MeetingHit> {
-    let (
-        id,
-        title,
-        started,
-        duration_s,
-        source,
-        app,
-        snippet,
-        processing_status,
-        participant_count,
-        metadata_match,
-        people,
-    ) = raw;
-    let tags = tags
-        .query_map([&id], |r| r.get(0))
-        .map_err(db)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db)?;
-    let MeetingDetails {
-        row,
-        provisional_session_id,
-        ..
-    } = details.read(&id)?;
-    Ok(MeetingHit {
-        meeting_id: meeting_id(&id)?,
-        title,
-        started_at: timestamp(&started)?,
-        duration_s,
-        source: parse_enum(source)?,
-        app,
-        tags,
-        snippet,
-        processing_status: parse_enum(processing_status)?,
-        participant_count,
-        row,
-        provisional_session_id,
-        metadata_match: metadata_match.map(parse_enum).transpose()?,
-        matched_person: people
-            .and_then(|people| people.contains('\u{1f}').then_some(people))
-            .map(|people| matched_person(conn, &id, &people))
-            .transpose()?
-            .flatten(),
-    })
-}
-
 #[derive(Clone, Copy, Default)]
 struct VoiceCounts {
     actionable: u32,
     short: u32,
 }
 
+#[derive(PartialEq, Eq)]
+struct MeetingVoicesCacheKey {
+    lib_root: PathBuf,
+    revision: IndexRevision,
+    min_speech_bits: u64,
+    speaker_model: String,
+    auto_name_bits: Option<u32>,
+}
+
+struct CachedMeetingVoices {
+    key: MeetingVoicesCacheKey,
+    counts: Arc<BTreeMap<String, VoiceCounts>>,
+}
+
+static MEETING_VOICES_CACHE: Mutex<VecDeque<CachedMeetingVoices>> = Mutex::new(VecDeque::new());
+
 #[derive(Default)]
 struct MeetingVoices {
     /// Absent when a legacy snapshot still needs Review evidence backfilled.
-    counts: Option<BTreeMap<String, VoiceCounts>>,
+    counts: Option<Arc<BTreeMap<String, VoiceCounts>>>,
     /// JSON array so any number of IDs fits in one bound SQL parameter.
     actionable_ids: Option<String>,
 }
@@ -620,22 +585,81 @@ impl MeetingVoices {
                 Ok(Self::default())
             };
         }
-        let lib = Library::open_existing(&index.lib_root)?;
-        let queue = crate::ops::indexed_meeting_naming_queue(&lib, index, &index.review_config)?;
-        let mut counts = BTreeMap::<_, VoiceCounts>::new();
-        for entry in queue.entries {
-            if entry.needs_name() {
-                counts
-                    .entry(entry.item.meeting_id.to_string())
-                    .or_default()
-                    .actionable += 1;
-            } else if entry.too_short {
-                counts
-                    .entry(entry.item.meeting_id.to_string())
-                    .or_default()
-                    .short += 1;
+        let pending = Index::pending_review_meetings(&index.lib_root)?;
+        let cache_key = if pending.is_empty() {
+            let model = &index.review_config.profile.speaker_embedding;
+            Some(MeetingVoicesCacheKey {
+                lib_root: index.lib_root.clone(),
+                revision: index.read_revision()?,
+                min_speech_bits: index.review_config.review_min_speech_s().to_bits(),
+                speaker_model: model.clone(),
+                auto_name_bits: index
+                    .review_config
+                    .thresholds(model)
+                    .and_then(|t| t.auto_name)
+                    .map(f32::to_bits),
+            })
+        } else {
+            None
+        };
+        let counts = if let Some(key) = &cache_key {
+            let mut cache = MEETING_VOICES_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache.iter().position(|entry| entry.key == *key) {
+                let entry = cache.remove(pos).expect("position came from cache");
+                let hit = Arc::clone(&entry.counts);
+                cache.push_back(entry);
+                Some(hit)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        let counts = match counts {
+            Some(counts) => counts,
+            None => {
+                let lib = Library::open_existing(&index.lib_root)?;
+                let (queue, used_disk_probe) = crate::ops::indexed_meeting_naming_queue_tracked(
+                    &lib,
+                    index,
+                    &index.review_config,
+                    &pending,
+                )?;
+                let mut map = BTreeMap::<_, VoiceCounts>::new();
+                for entry in queue.entries {
+                    if entry.needs_name() {
+                        map.entry(entry.item.meeting_id.to_string())
+                            .or_default()
+                            .actionable += 1;
+                    } else if entry.too_short {
+                        map.entry(entry.item.meeting_id.to_string())
+                            .or_default()
+                            .short += 1;
+                    }
+                }
+                let counts = Arc::new(map);
+                if let Some(key) = cache_key
+                    && !used_disk_probe
+                {
+                    let mut cache = MEETING_VOICES_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+                        cache.remove(pos);
+                    }
+                    if cache.len() == 8 {
+                        cache.pop_front();
+                    }
+                    cache.push_back(CachedMeetingVoices {
+                        key,
+                        counts: Arc::clone(&counts),
+                    });
+                }
+                counts
+            }
+        };
         let actionable_ids = if q.needs_names.is_some() {
             let ids: Vec<_> = counts
                 .iter()
@@ -659,138 +683,10 @@ impl MeetingVoices {
     }
 }
 
-struct MeetingDetailStatements<'a> {
-    facts: rusqlite::Statement<'a>,
-    participants: rusqlite::Statement<'a>,
-    voices: &'a MeetingVoices,
-    fallback: Option<&'a Library>,
-    lookup: std::cell::OnceCell<Option<crate::library::TolerantMeetingLookup<'a>>>,
-}
-
 struct MeetingDetails {
     row: MeetingRowDetails,
     status: ProcessingStatus,
     provisional_session_id: Option<String>,
-}
-
-impl<'a> MeetingDetailStatements<'a> {
-    fn new(
-        index: &'a Index,
-        voices: &'a MeetingVoices,
-        fallback: Option<&'a Library>,
-    ) -> Result<Self> {
-        let provisional = if voices.counts.is_some() {
-            "m.provisional_session_id"
-        } else {
-            "NULL"
-        };
-        let hue = if index.version >= PERSON_HUES_VERSION {
-            "p.hue"
-        } else {
-            "0"
-        };
-        let name = display_name_sql("p");
-        let kind = if index.version >= super::schema::IMPORT_KIND_VERSION {
-            "m.import_kind"
-        } else {
-            "'meeting'"
-        };
-        let attendees = if index.version >= RELATIONS_VERSION
-            && !super::schema::relations_rebuild_required(&index.conn)?
-        {
-            "SELECT DISTINCT person_id FROM person_meetings WHERE meeting_id = ?1
-             AND relation IN ('participant', 'speaker', 'line')"
-        } else {
-            "SELECT person_id FROM participants WHERE meeting_id = ?1
-             UNION
-             SELECT person_id FROM speakers WHERE meeting_id = ?1 AND assignment IN ('confirmed', 'auto')
-             UNION
-             SELECT person_id FROM utterances WHERE meeting_id = ?1"
-        };
-        Ok(Self {
-            facts: index
-                .conn
-                .prepare(&format!(
-                    "SELECT {HAS_SUMMARY}, m.processing_status, {provisional},
-                            CASE WHEN m.source = 'import' THEN {kind} END
-                     FROM meetings m WHERE m.id = ?1"
-                ))
-                .map_err(db)?,
-            participants: index
-                .conn
-                .prepare(&format!(
-                    "WITH attendees AS ({attendees})
-                 SELECT p.id, {name}, p.is_self, {hue}, count(*) OVER ()
-                 FROM attendees a JOIN people p ON p.id = a.person_id
-                 WHERE {name} IS NOT NULL
-                 ORDER BY p.is_self DESC, p.name_fold, p.id LIMIT {ROW_PARTICIPANT_LIMIT}"
-                ))
-                .map_err(db)?,
-            voices,
-            fallback,
-            lookup: std::cell::OnceCell::new(),
-        })
-    }
-
-    fn read(&mut self, id: &str) -> Result<MeetingDetails> {
-        let (has_summary, status, provisional_session_id, kind) = self
-            .facts
-            .query_row([id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .map_err(db)?;
-        // Only imported rows need a file lookup until the kind is indexed.
-        let import_kind = match (kind, self.fallback) {
-            (None, _) => ImportKind::Meeting,
-            (Some(kind), None) => parse_enum(kind)?,
-            (Some(_), Some(lib)) => {
-                let id = meeting_id(id)?;
-                self.lookup
-                    .get_or_init(|| lib.meeting_lookup_tolerant().ok())
-                    .as_ref()
-                    .and_then(|lookup| lookup.load(&id).ok())
-                    .map_or(ImportKind::Meeting, |m| m.import_kind)
-            }
-        };
-        let voices = self.voices.count(id);
-        let mut participants = Vec::new();
-        let mut people_count = 0;
-        let mut rows = self.participants.query([id]).map_err(db)?;
-        while let Some(row) = rows.next().map_err(db)? {
-            let id: String = row.get(0).map_err(db)?;
-            let person_id = PersonId::parse(&id).map_err(|e| bad_row("person ID", e))?;
-            let stored_hue: u8 = row.get(3).map_err(db)?;
-            let hue = if (1..=crate::schema::PERSON_HUES).contains(&stored_hue) {
-                stored_hue
-            } else {
-                crate::schema::derived_hue(&person_id)
-            };
-            participants.push(MeetingParticipant {
-                person_id,
-                display_name: row.get(1).map_err(db)?,
-                is_self: row.get(2).map_err(db)?,
-                hue,
-            });
-            people_count = row.get(4).map_err(db)?;
-        }
-        Ok(MeetingDetails {
-            row: MeetingRowDetails {
-                import_kind,
-                participants,
-                people_count,
-                unnamed_voice_count: voices.map(|count| count.actionable),
-                short_voice_count: voices.map(|count| count.short),
-                has_summary,
-            },
-            status: parse_enum(status)?,
-            provisional_session_id,
-        })
-    }
 }
 
 fn matched_person(conn: &Connection, meeting: &str, people: &str) -> Result<Option<String>> {
@@ -955,7 +851,7 @@ fn text_match(q: &SearchQuery) -> std::result::Result<Option<String>, ()> {
     }
 }
 
-fn bad_row(what: &str, e: impl std::fmt::Display) -> Error {
+pub(super) fn bad_row(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Schema(format!("index row holds an invalid {what}: {e}"))
 }
 
@@ -976,11 +872,11 @@ fn speaker_id(s: &str) -> Result<SpeakerId> {
     SpeakerId::parse(s).map_err(|e| bad_row("speaker ID", e))
 }
 
-fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
+pub(super) fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(s).map_err(|e| bad_row("timestamp", e))
 }
 
-fn parse_enum<T: DeserializeOwned>(s: String) -> Result<T> {
+pub(super) fn parse_enum<T: DeserializeOwned>(s: String) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(s)).map_err(|e| bad_row("value", e))
 }
 
@@ -995,8 +891,9 @@ struct Fused {
     keyword_rank: Option<usize>,
     semantic_rank: Option<usize>,
     cosine: Option<f32>,
-    /// The best keyword segment of the window, when it has one.
-    hit: Option<SearchHit>,
+    /// Rowid of the best keyword utterance in this window, hydrated lazily
+    /// only for rows actually returned on the requested page.
+    keyword_uid: Option<i64>,
 }
 
 impl Fused {
@@ -1039,13 +936,13 @@ impl FusedKey {
     }
 }
 
-/// Reciprocal-rank fusion of the keyword leg (segment hits with their
-/// window, best first) and the semantic leg (windows by cosine) at window
+/// Reciprocal-rank fusion of the keyword leg (lightweight `(uid, window_id)`
+/// pairs, best first) and the semantic leg (windows by cosine) at window
 /// level, best first.
-fn fuse(keyword: Vec<(SearchHit, String)>, semantic: Vec<(String, f32)>) -> Vec<(FusedKey, Fused)> {
+fn fuse(keyword: Vec<(i64, String)>, semantic: Vec<(String, f32)>) -> Vec<(FusedKey, Fused)> {
     let mut windows: HashMap<String, Fused> = HashMap::new();
     let mut rank = 0;
-    for (hit, window) in keyword {
+    for (uid, window) in keyword {
         let entry = windows.entry(window).or_default();
         if entry.keyword_rank.is_some() {
             continue; // a better segment of this window ranked already
@@ -1053,7 +950,7 @@ fn fuse(keyword: Vec<(SearchHit, String)>, semantic: Vec<(String, f32)>) -> Vec<
         rank += 1;
         entry.keyword_rank = Some(rank);
         entry.score += 1.0 / (RRF_K + rank as f64);
-        entry.hit = Some(hit);
+        entry.keyword_uid = Some(uid);
     }
     for (i, (window, cosine)) in semantic.into_iter().enumerate() {
         let entry = windows.entry(window).or_default();
@@ -1218,7 +1115,10 @@ impl Index {
     /// Filters apply to both legs. Without text, every mode lists utterances
     /// newest meeting first in transcript order.
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
-        self.read_snapshot(|| {
+        if q.mode != SearchMode::Keyword && q.text.is_some() && q.query_vector.is_some() {
+            let _ = self.ensure_vectors();
+        }
+        self.read_snapshot_without_vectors(|| {
             let voices = MeetingVoices::read(self, q)?;
             let mut hits = self.search_in_snapshot(q, &voices)?;
             self.fill_search_details(hits.iter_mut(), &voices)?;
@@ -1235,19 +1135,16 @@ impl Index {
             let Ok(text) = text_match(q) else {
                 return Ok(Vec::new());
             };
-            return Ok(self
-                .keyword_hits(q, text.as_deref(), q.limit, voices)?
-                .into_iter()
-                .map(|(h, _)| h)
-                .collect());
+            return self.keyword_hits(q, text.as_deref(), q.limit, voices);
         }
-        let mut ranked = self.fused_ranking(q, voices)?;
+        let fts_text = text_match(q).ok().flatten();
+        let mut ranked = self.fused_ranking(q, fts_text.as_deref(), voices)?;
         if let Some(limit) = q.limit {
             ranked.truncate(limit);
         }
         let mut out = Vec::with_capacity(ranked.len());
         for (key, fused) in ranked {
-            out.extend(self.fused_hit(q, &key.window, fused)?);
+            out.extend(self.fused_hit(q, fts_text.as_deref(), &key.window, fused)?);
         }
         Ok(out)
     }
@@ -1259,7 +1156,10 @@ impl Index {
     pub fn search_page(&self, q: &SearchQuery, page: &CursorRequest) -> Result<Page<SearchHit>> {
         unpaged_limit(q.limit)?;
         let fused = q.mode != SearchMode::Keyword && q.text.is_some();
-        self.read_snapshot(|| {
+        if fused && q.query_vector.is_some() {
+            let _ = self.ensure_vectors();
+        }
+        self.read_snapshot_without_vectors(|| {
             let voices = MeetingVoices::read(self, q)?;
             self.read_page(
                 PageKind::Search,
@@ -1298,16 +1198,22 @@ impl Index {
         hits: impl Iterator<Item = &'a mut SearchHit>,
         voices: &MeetingVoices,
     ) -> Result<()> {
-        let fallback = self.import_kind_fallback()?;
-        let mut details = MeetingDetailStatements::new(self, voices, fallback.as_ref())?;
-        let mut cache = HashMap::new();
-        for hit in hits {
-            let details = match cache.entry(hit.meeting_id.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(details.read(hit.meeting_id.as_str())?)
-                }
-            };
+        let mut hits: Vec<&mut SearchHit> = hits.collect();
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = hits.iter().map(|h| h.meeting_id.as_str()).collect();
+        let ids_json = serde_json::to_string(&ids).map_err(|e| Error::Internal(e.to_string()))?;
+        let details_by_meeting = self.batch_meeting_details(&ids_json, voices, false)?;
+        for hit in &mut hits {
+            let details = details_by_meeting
+                .get(hit.meeting_id.as_str())
+                .ok_or_else(|| {
+                    Error::Internal(format!(
+                        "index: meeting {} left its snapshot",
+                        hit.meeting_id
+                    ))
+                })?;
             if !details.row.import_kind.is_meeting() {
                 hit.speaker_name.clear();
                 hit.speaker_display_name = None;
@@ -1389,49 +1295,68 @@ impl Index {
                 .collect();
         };
 
-        // bm25 is ranked inside a materialized CTE: the keyset condition
-        // then compares plain values, never the FTS function itself.
+        // On page 1 (`after.is_none()`), query directly without materialising
+        // every match so SQLite can stream into a top-K heap; on later pages,
+        // materialise once so the keyset predicate compares plain `score` values.
         let meetings = self.dated_meetings();
-        let mut sql = Sql::new(format!(
-            "WITH hits AS MATERIALIZED (
-                 SELECT u.id AS uid, bm25(utterances_fts) AS score, m.started_unix AS started,
-                        m.id AS mid, u.start_s AS st, u.segment_id AS seg
+        let mut sql = if after.is_none() {
+            let mut sql = Sql::new(format!(
+                "SELECT u.id, bm25(utterances_fts), m.started_unix, m.id, u.start_s, u.segment_id
                  FROM utterances_fts
                  JOIN utterances u ON u.id = utterances_fts.rowid
                  JOIN {meetings} m ON m.id = u.meeting_id
                  WHERE 1 = 1",
-        ));
-        let n = sql.bind(text.clone());
-        sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
-        sql.person_filter(q, "u");
-        sql.meeting_filters(q, voices)?;
-        sql.push(") SELECT uid, score, started, mid, st, seg FROM hits WHERE 1 = 1");
-        match after {
-            None => {}
-            Some(PageKey::RankedUtterance {
-                score,
-                started,
-                meeting,
-                start,
-                segment,
-                row,
-            }) => {
-                let condition = after_sql(
-                    vec![
-                        ("score", Dir::Asc, real(*score)),
-                        ("started", Dir::Desc, Value::Text(started.clone())),
-                        ("mid", Dir::Asc, Value::Text(meeting.as_str().to_owned())),
-                        ("st", Dir::Asc, real(*start)),
-                        ("seg", Dir::Asc, Value::Integer(*segment)),
-                        ("uid", Dir::Asc, Value::Integer(*row)),
-                    ],
-                    |v| sql.bind(v),
-                );
-                sql.push(&format!(" AND {condition}"));
+            ));
+            let n = sql.bind(text.clone());
+            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.person_filter(q, "u");
+            sql.meeting_filters(q, voices)?;
+            sql.push(
+                " ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id",
+            );
+            sql
+        } else {
+            let mut sql = Sql::new(format!(
+                "WITH hits AS MATERIALIZED (
+                     SELECT u.id AS uid, bm25(utterances_fts) AS score, m.started_unix AS started,
+                            m.id AS mid, u.start_s AS st, u.segment_id AS seg
+                     FROM utterances_fts
+                     JOIN utterances u ON u.id = utterances_fts.rowid
+                     JOIN {meetings} m ON m.id = u.meeting_id
+                     WHERE 1 = 1",
+            ));
+            let n = sql.bind(text.clone());
+            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.person_filter(q, "u");
+            sql.meeting_filters(q, voices)?;
+            sql.push(") SELECT uid, score, started, mid, st, seg FROM hits WHERE 1 = 1");
+            match after {
+                Some(PageKey::RankedUtterance {
+                    score,
+                    started,
+                    meeting,
+                    start,
+                    segment,
+                    row,
+                }) => {
+                    let condition = after_sql(
+                        vec![
+                            ("score", Dir::Asc, real(*score)),
+                            ("started", Dir::Desc, Value::Text(started.clone())),
+                            ("mid", Dir::Asc, Value::Text(meeting.as_str().to_owned())),
+                            ("st", Dir::Asc, real(*start)),
+                            ("seg", Dir::Asc, Value::Integer(*segment)),
+                            ("uid", Dir::Asc, Value::Integer(*row)),
+                        ],
+                        |v| sql.bind(v),
+                    );
+                    sql.push(&format!(" AND {condition}"));
+                }
+                _ => return Err(invalid_key()),
             }
-            Some(_) => return Err(invalid_key()),
-        }
-        sql.push(" ORDER BY score, started DESC, mid, st, seg, uid");
+            sql.push(" ORDER BY score, started DESC, mid, st, seg, uid");
+            sql
+        };
         sql.limit(Some(take));
         type Key = (i64, f64, String, String, f64, i64);
         let keys: Vec<Key> = {
@@ -1450,26 +1375,12 @@ impl Index {
             .collect::<rusqlite::Result<_>>()
             .map_err(db)?
         };
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "{}snippet(utterances_fts, 0, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
-                 FROM utterances_fts JOIN utterances u ON u.id = utterances_fts.rowid{}
-                 WHERE utterances_fts MATCH ?1 AND utterances_fts.rowid = ?2",
-                hit_columns(labels),
-                hit_joins(labels, "meetings"),
-            ))
-            .map_err(db)?;
+        let mut stmt = self.prepare_snippet_stmt()?;
         let mut out = Vec::with_capacity(keys.len());
         for (uid, score, started, mid, start, segment) in keys {
-            let raw = stmt
-                .query_row(params![text, uid], raw_hit)
-                .optional()
-                .map_err(db)?
-                .ok_or_else(|| {
-                    Error::Internal("index: a ranked utterance left its snapshot".into())
-                })?;
-            let (hit, _) = to_hit(raw)?;
+            let hit = Self::query_snippet_hit(&mut stmt, &text, uid)?.ok_or_else(|| {
+                Error::Internal("index: a ranked utterance left its snapshot".into())
+            })?;
             let key = PageKey::RankedUtterance {
                 score: score.to_bits(),
                 started,
@@ -1507,8 +1418,9 @@ impl Index {
             }),
             Some(_) => return Err(invalid_key()),
         };
+        let fts_text = text_match(q).ok().flatten();
         let mut out = Vec::new();
-        for (key, fused) in self.fused_ranking(q, voices)? {
+        for (key, fused) in self.fused_ranking(q, fts_text.as_deref(), voices)? {
             if out.len() == take {
                 break;
             }
@@ -1518,7 +1430,7 @@ impl Index {
             {
                 continue;
             }
-            if let Some(hit) = self.fused_hit(q, &key.window, fused)? {
+            if let Some(hit) = self.fused_hit(q, fts_text.as_deref(), &key.window, fused)? {
                 out.push((hit, key.page_key()));
             }
         }
@@ -1529,6 +1441,7 @@ impl Index {
     fn fused_ranking(
         &self,
         q: &SearchQuery,
+        fts_text: Option<&str>,
         voices: &MeetingVoices,
     ) -> Result<Vec<(FusedKey, Fused)>> {
         let semantic = match (&q.query_vector, q.mode) {
@@ -1540,24 +1453,127 @@ impl Index {
             }
             (None, _) => Vec::new(),
         };
-        let keyword = match (q.mode, text_match(q)) {
-            (SearchMode::Hybrid, Ok(Some(text))) => {
-                self.keyword_hits(q, Some(&text), Some(KEYWORD_CANDIDATES), voices)?
+        let keyword = match (q.mode, fts_text) {
+            (SearchMode::Hybrid, Some(text)) => {
+                self.keyword_window_ids(q, text, KEYWORD_CANDIDATES, voices)?
             }
             _ => Vec::new(),
         };
         Ok(fuse(keyword, semantic))
     }
 
-    /// Keyword (or, without text, listing) hits with their window IDs.
+    /// Lightweight `(utterance_id, window_id)` ranking for the hybrid keyword
+    /// leg, avoiding `snippet()` and 4-table JOINs for candidates discarded
+    /// after reciprocal-rank fusion.
+    fn keyword_window_ids(
+        &self,
+        q: &SearchQuery,
+        text: &str,
+        limit: usize,
+        voices: &MeetingVoices,
+    ) -> Result<Vec<(i64, String)>> {
+        let meetings = self.dated_meetings();
+        let mut sql = Sql::new(format!(
+            "SELECT u.id, u.window_id
+             FROM utterances_fts
+             JOIN utterances u ON u.id = utterances_fts.rowid
+             JOIN {meetings} m ON m.id = u.meeting_id
+             WHERE 1 = 1"
+        ));
+        let n = sql.bind(text.to_owned());
+        sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+        sql.person_filter(q, "u");
+        sql.meeting_filters(q, voices)?;
+        sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
+        sql.limit(Some(limit));
+        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+        stmt.query_map(params_from_iter(sql.params.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(db)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db)
+    }
+
+    /// Prepares the cached statement that hydrates one utterance row with its FTS snippet.
+    fn prepare_snippet_stmt(&self) -> Result<rusqlite::CachedStatement<'_>> {
+        let labels = self.version >= LABELS_VERSION;
+        self.conn
+            .prepare_cached(&format!(
+                "{}snippet(utterances_fts, 0, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
+                 FROM utterances_fts JOIN utterances u ON u.id = utterances_fts.rowid{}
+                 WHERE utterances_fts MATCH ?1 AND utterances_fts.rowid = ?2",
+                hit_columns(labels),
+                hit_joins(labels, "meetings"),
+            ))
+            .map_err(db)
+    }
+
+    fn query_snippet_hit(
+        stmt: &mut rusqlite::CachedStatement<'_>,
+        text: &str,
+        uid: i64,
+    ) -> Result<Option<SearchHit>> {
+        let raw = stmt
+            .query_row(params![text, uid], raw_hit)
+            .optional()
+            .map_err(db)?;
+        raw.map(|r| to_hit(r).map(|(h, _)| h)).transpose()
+    }
+
+    /// Hydrates a single utterance row with its FTS snippet.
+    fn snippet_hit(&self, text: &str, uid: i64) -> Result<Option<SearchHit>> {
+        let mut stmt = self.prepare_snippet_stmt()?;
+        Self::query_snippet_hit(&mut stmt, text, uid)
+    }
+
+    /// Keyword (or, without text, listing) hits.
     fn keyword_hits(
         &self,
         q: &SearchQuery,
         text: Option<&str>,
         limit: Option<usize>,
         voices: &MeetingVoices,
-    ) -> Result<Vec<(SearchHit, String)>> {
+    ) -> Result<Vec<SearchHit>> {
         let labels = self.version >= LABELS_VERSION;
+        // Defer snippet() and display-name joins until after bm25 ranking + LIMIT
+        // when searching with text and a limit, matching `keyword_page_rows`.
+        if let (Some(text), Some(limit)) = (text, limit) {
+            let meetings = self.dated_meetings();
+            let mut sql = Sql::new(format!(
+                "SELECT u.id
+                 FROM utterances_fts
+                 JOIN utterances u ON u.id = utterances_fts.rowid
+                 JOIN {meetings} m ON m.id = u.meeting_id
+                 WHERE 1 = 1"
+            ));
+            let n = sql.bind(text.to_owned());
+            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.person_filter(q, "u");
+            sql.meeting_filters(q, voices)?;
+            sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
+            sql.limit(Some(limit));
+
+            let ids: Vec<i64> = {
+                let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+                stmt.query_map(params_from_iter(sql.params.iter()), |r| r.get(0))
+                    .map_err(db)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(db)?
+            };
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut stmt = self.prepare_snippet_stmt()?;
+            let mut out = Vec::with_capacity(ids.len());
+            for uid in ids {
+                if let Some(hit) = Self::query_snippet_hit(&mut stmt, text, uid)? {
+                    out.push(hit);
+                }
+            }
+            return Ok(out);
+        }
+
         let mut sql = Sql::new(hit_columns(labels));
         if text.is_some() {
             sql.push(&format!(
@@ -1588,7 +1604,9 @@ impl Index {
             .map_err(db)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db)?;
-        rows.into_iter().map(to_hit).collect()
+        rows.into_iter()
+            .map(|r| to_hit(r).map(|(h, _)| h))
+            .collect()
     }
 
     /// Windows passing the filters whose cached vector for the query's model
@@ -1600,7 +1618,7 @@ impl Index {
         v: &QueryVector,
         voices: &MeetingVoices,
     ) -> Result<Vec<(String, f32)>> {
-        if !self.vectors {
+        if !self.ensure_vectors() {
             return Ok(Vec::new());
         }
         let mut query = v.vector.clone();
@@ -1609,42 +1627,212 @@ impl Index {
             return Ok(Vec::new());
         }
         let meetings = self.dated_meetings();
-        let mut sql = Sql::new(format!(
-            "SELECT w.id, v.vector FROM windows w
-             JOIN {meetings} m ON m.id = w.meeting_id
-             JOIN vec.vectors v ON v.model = ?1 AND v.text_sha256 = w.text_sha256
-             WHERE 1 = 1",
-        ));
-        sql.bind(v.model.clone());
-        sql.person_filter(q, "w");
-        sql.meeting_filters(q, voices)?;
 
-        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-        let mut rows = stmt
-            .query(params_from_iter(sql.params.iter()))
-            .map_err(db)?;
-        let mut scored: Vec<(String, f32)> = Vec::new();
-        while let Some(row) = rows.next().map_err(db)? {
-            let blob = row
-                .get_ref(1)
-                .map_err(db)?
-                .as_blob()
-                .map_err(|e| bad_row("vector", e))?;
-            if let Some(score) = dot_blob(blob, &query) {
-                scored.push((row.get(0).map_err(db)?, score));
+        // Max-heap ordered worst-first so `peek()` is the lowest-ranked entry
+        // currently in the top-K, avoiding allocating `window_id` for the ~99.9%
+        // of rows that cannot enter the top `SEMANTIC_CANDIDATES`.
+        struct WorstFirst {
+            score: f32,
+            id: String,
+        }
+        impl PartialEq for WorstFirst {
+            fn eq(&self, other: &Self) -> bool {
+                self.score.total_cmp(&other.score) == Ordering::Equal && self.id == other.id
             }
         }
+        impl Eq for WorstFirst {}
+        impl PartialOrd for WorstFirst {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for WorstFirst {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .score
+                    .total_cmp(&self.score)
+                    .then_with(|| self.id.cmp(&other.id))
+            }
+        }
+
+        fn push_top_k(
+            heap: &mut BinaryHeap<WorstFirst>,
+            score: f32,
+            row: &rusqlite::Row<'_>,
+        ) -> Result<bool> {
+            if heap.len() < SEMANTIC_CANDIDATES {
+                heap.push(WorstFirst {
+                    score,
+                    id: row.get(0).map_err(db)?,
+                });
+                return Ok(true);
+            }
+            let Some(worst) = heap.peek() else {
+                return Ok(true);
+            };
+            match score.total_cmp(&worst.score) {
+                Ordering::Less => Ok(false),
+                Ordering::Greater => {
+                    let id: String = row.get(0).map_err(db)?;
+                    heap.pop();
+                    heap.push(WorstFirst { score, id });
+                    Ok(true)
+                }
+                Ordering::Equal => {
+                    let id_ref = row
+                        .get_ref(0)
+                        .map_err(db)?
+                        .as_str()
+                        .map_err(|e| bad_row("window ID", e))?;
+                    if id_ref < worst.id.as_str() {
+                        let id = id_ref.to_owned();
+                        heap.pop();
+                        heap.push(WorstFirst { score, id });
+                    }
+                    Ok(true)
+                }
+            }
+        }
+
+        let mut heap: BinaryHeap<WorstFirst> = BinaryHeap::with_capacity(SEMANTIC_CANDIDATES + 1);
+
+        // When selective meeting or person filters are active, force SQLite
+        // to prune meetings/windows BEFORE probing the large `vec.vectors` table.
+        // Without filters, scan `vec.vectors` sequentially with zero SQLite JOINs
+        // and only probe `windows` (via `windows_text`) for the ~K * ln(N/K)
+        // vectors whose cosine score can enter the top-K heap.
+        let has_meeting_filter = q.since.is_some()
+            || q.until.is_some()
+            || q.meeting.is_some()
+            || q.tag.is_some()
+            || q.topic.is_some()
+            || q.app.is_some()
+            || q.source.is_some()
+            || q.needs_names.is_some()
+            || q.has_summary.is_some();
+
+        if !has_meeting_filter && q.person.is_none() {
+            let mut vec_stmt = self
+                .conn
+                .prepare("SELECT text_sha256, vector FROM vec.vectors WHERE model = ?1")
+                .map_err(db)?;
+            let mut win_stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT w.id FROM windows w
+                     JOIN {meetings} m ON m.id = w.meeting_id
+                     WHERE w.text_sha256 = ?1"
+                ))
+                .map_err(db)?;
+            let mut rows = vec_stmt.query([v.model.as_str()]).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                let blob = row
+                    .get_ref(1)
+                    .map_err(db)?
+                    .as_blob()
+                    .map_err(|e| bad_row("vector", e))?;
+                let Some(score) = dot_blob(blob, &query) else {
+                    continue;
+                };
+                if heap.len() == SEMANTIC_CANDIDATES
+                    && heap
+                        .peek()
+                        .is_some_and(|w| score.total_cmp(&w.score) == Ordering::Less)
+                {
+                    continue;
+                }
+                let hash = row
+                    .get_ref(0)
+                    .map_err(db)?
+                    .as_str()
+                    .map_err(|e| bad_row("text_sha256", e))?;
+                let mut win_rows = win_stmt.query([hash]).map_err(db)?;
+                while let Some(wrow) = win_rows.next().map_err(db)? {
+                    if !push_top_k(&mut heap, score, wrow)? {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let from = if has_meeting_filter {
+                // Prune meetings/windows first and sort candidates by text_sha256
+                // so probes into the large `vec.vectors(model, text_sha256)` B-tree
+                // sweep monotonically instead of seeking randomly across pages.
+                format!("{meetings} m CROSS JOIN windows w ON w.meeting_id = m.id")
+            } else {
+                format!("windows w CROSS JOIN {meetings} m ON m.id = w.meeting_id")
+            };
+            let sql = {
+                let mut s = Sql::new(format!(
+                    "WITH cand AS MATERIALIZED (
+                         SELECT w.id, w.text_sha256 FROM {from}
+                         WHERE 1 = 1"
+                ));
+                s.bind(v.model.clone());
+                s.person_filter(q, "w");
+                s.meeting_filters(q, voices)?;
+                s.push(
+                    " ORDER BY w.text_sha256
+                     )
+                     SELECT c.id, c.text_sha256, v.vector FROM cand c
+                     CROSS JOIN vec.vectors v ON v.model = ?1 AND v.text_sha256 = c.text_sha256",
+                );
+                s
+            };
+
+            let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+            let mut rows = stmt
+                .query(params_from_iter(sql.params.iter()))
+                .map_err(db)?;
+            // `cand` is ordered by `text_sha256`, so consecutive rows sharing the
+            // same text hash reuse the last dot product instead of rescanning the blob.
+            let mut last_hash = String::new();
+            let mut last_score: Option<f32> = None;
+            while let Some(row) = rows.next().map_err(db)? {
+                let hash = row
+                    .get_ref(1)
+                    .map_err(db)?
+                    .as_str()
+                    .map_err(|e| bad_row("text_sha256", e))?;
+                let score = if !last_hash.is_empty() && hash == last_hash {
+                    let Some(s) = last_score else {
+                        continue;
+                    };
+                    s
+                } else {
+                    let blob = row
+                        .get_ref(2)
+                        .map_err(db)?
+                        .as_blob()
+                        .map_err(|e| bad_row("vector", e))?;
+                    last_hash.clear();
+                    last_hash.push_str(hash);
+                    last_score = dot_blob(blob, &query);
+                    let Some(s) = last_score else {
+                        continue;
+                    };
+                    s
+                };
+                push_top_k(&mut heap, score, row)?;
+            }
+        }
+        let mut scored: Vec<(String, f32)> = heap.into_iter().map(|w| (w.id, w.score)).collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(SEMANTIC_CANDIDATES);
         Ok(scored)
     }
 
     /// The hit a fused window is shown as: its best keyword segment, else
     /// its longest segment; scored by cosine (semantic) or fused RRF score.
-    fn fused_hit(&self, q: &SearchQuery, window: &str, fused: Fused) -> Result<Option<SearchHit>> {
-        let hit = match fused.hit {
-            Some(hit) => Some(hit),
-            None => self.longest_segment(window)?,
+    fn fused_hit(
+        &self,
+        q: &SearchQuery,
+        fts_text: Option<&str>,
+        window: &str,
+        fused: Fused,
+    ) -> Result<Option<SearchHit>> {
+        let hit = match (fused.keyword_uid, fts_text) {
+            (Some(uid), Some(text)) => self.snippet_hit(text, uid)?,
+            _ => self.longest_segment(window)?,
         };
         Ok(hit.map(|mut hit| {
             hit.score = Some(match q.mode {
@@ -1666,17 +1854,14 @@ impl Index {
             hit_columns(labels),
             hit_joins(labels, "meetings"),
         );
-        let raw = self
-            .conn
-            .query_row(&sql, [window], raw_hit)
-            .optional()
-            .map_err(db)?;
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(db)?;
+        let raw = stmt.query_row([window], raw_hit).optional().map_err(db)?;
         raw.map(|r| to_hit(r).map(|(h, _)| h)).transpose()
     }
 
     /// Whether the attached vector cache holds any vector of `model`.
     pub fn has_vectors(&self, model: &str) -> Result<bool> {
-        if !self.vectors {
+        if !self.ensure_vectors() {
             return Ok(false);
         }
         self.conn
@@ -1721,7 +1906,7 @@ impl Index {
             let n = sql.bind(id.as_str().to_owned());
             sql.push(&format!(" AND w.meeting_id = ?{n}"));
         }
-        if self.vectors {
+        if self.ensure_vectors() {
             let n = sql.bind(model.to_owned());
             sql.push(&format!(
                 " AND NOT EXISTS (SELECT 1 FROM vec.vectors v
@@ -1730,38 +1915,54 @@ impl Index {
         }
         sql.push(" ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id");
 
-        type Raw = (String, String, String, String);
-        let rows: Vec<Raw> = {
-            let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-            stmt.query_map(params_from_iter(sql.params.iter()), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?
-        };
-
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut i = 0;
-        while i < rows.len() {
-            let (meeting, window, hash, _) = &rows[i];
-            let mut j = i;
-            while j < rows.len() && rows[j].1 == *window {
-                j += 1;
+        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+        let mut rows = stmt
+            .query(params_from_iter(sql.params.iter()))
+            .map_err(db)?;
+        let mut cur_meeting = String::new();
+        let mut cur_window = String::new();
+        let mut cur_hash = String::new();
+        let mut cur_texts: Vec<String> = Vec::new();
+        let flush_window = |meeting: &str,
+                            hash: &str,
+                            texts: &mut Vec<String>,
+                            seen: &mut HashSet<String>,
+                            out: &mut Vec<PendingWindow>|
+         -> Result<()> {
+            if texts.is_empty() {
+                return Ok(());
             }
-            let text = window_text(rows[i..j].iter().map(|r| r.3.as_str()));
+            let text = window_text(texts.iter().map(String::as_str));
+            texts.clear();
             // A window whose utterances no longer give its hash (duplicate
             // segment IDs) is skipped rather than cached under a wrong key.
-            if sha256_hex(text.as_bytes()) == *hash && seen.insert(hash.clone()) {
+            if sha256_hex(text.as_bytes()) == hash && seen.insert(hash.to_owned()) {
                 out.push(PendingWindow {
                     meeting_id: meeting_id(meeting)?,
-                    text_sha256: hash.clone(),
+                    text_sha256: hash.to_owned(),
                     text,
                 });
             }
-            i = j;
+            Ok(())
+        };
+        while let Some(row) = rows.next().map_err(db)? {
+            let win_ref = row
+                .get_ref(1)
+                .map_err(db)?
+                .as_str()
+                .map_err(|e| bad_row("window ID", e))?;
+            if cur_texts.is_empty() || cur_window != win_ref {
+                flush_window(&cur_meeting, &cur_hash, &mut cur_texts, &mut seen, &mut out)?;
+                cur_meeting = row.get(0).map_err(db)?;
+                cur_window.clear();
+                cur_window.push_str(win_ref);
+                cur_hash = row.get(2).map_err(db)?;
+            }
+            cur_texts.push(row.get(3).map_err(db)?);
         }
+        flush_window(&cur_meeting, &cur_hash, &mut cur_texts, &mut seen, &mut out)?;
         Ok(out)
     }
 
@@ -1927,7 +2128,7 @@ impl Index {
                 },
             )
             .map_err(db)?;
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             let revision = self.read_revision()?;
             if let Some(after) = after {
                 if after.revision != revision {
@@ -1967,7 +2168,7 @@ impl Index {
 
     /// Total indexed meetings, matching an unfiltered [`Index::search_meetings_page`].
     pub fn meeting_count(&self) -> Result<usize> {
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             let count: i64 = self
                 .conn
                 .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
@@ -1981,7 +2182,7 @@ impl Index {
     /// speakers, participants (linked person, name or e-mail) and people a
     /// line is attributed to.
     pub fn search_meetings(&self, q: &SearchQuery) -> Result<Vec<MeetingHit>> {
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             let voices = MeetingVoices::read(self, q)?;
             self.search_meetings_in_snapshot(q, &voices, None)
         })
@@ -1998,7 +2199,7 @@ impl Index {
             return Ok(Vec::new());
         }
         let ids = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             let voices = MeetingVoices::read(self, q)?;
             self.search_meetings_in_snapshot(q, &voices, Some(ids))
         })
@@ -2050,12 +2251,7 @@ impl Index {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(db)?
         };
-        let mut tags = self.tags_stmt()?;
-        let fallback = self.import_kind_fallback()?;
-        let mut details = MeetingDetailStatements::new(self, voices, fallback.as_ref())?;
-        rows.into_iter()
-            .map(|raw| meeting_hit(&self.conn, &mut tags, &mut details, raw))
-            .collect()
+        self.hydrate_meeting_hits(rows, voices)
     }
 
     /// One page of [`Index::search_meetings`]: the same meetings in the same
@@ -2079,7 +2275,7 @@ impl Index {
         let mut cached: Option<(IndexRevision, MeetingVoices)> = None;
         move |page| {
             unpaged_limit(q.limit)?;
-            self.read_snapshot(|| {
+            self.read_snapshot_without_vectors(|| {
                 let revision = self.read_revision()?;
                 let voices = match &mut cached {
                     Some((previous, voices)) if *previous == revision => &*voices,
@@ -2116,9 +2312,6 @@ impl Index {
         let Ok(text) = text_match(q) else {
             return Ok(Vec::new());
         };
-        let mut tags = self.tags_stmt()?;
-        let fallback = self.import_kind_fallback()?;
-        let mut details = MeetingDetailStatements::new(self, voices, fallback.as_ref())?;
         let meetings = self.dated_meetings();
         let Some(text) = text else {
             let mut sql = Sql::new(format!(
@@ -2146,26 +2339,30 @@ impl Index {
             }
             sql.push(q.meeting_order.date_order());
             sql.limit(Some(take));
-            let rows: Vec<(MeetingRaw, String)> = {
+            let mut raw_rows = Vec::new();
+            let mut started_keys = Vec::new();
+            {
                 let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-                stmt.query_map(params_from_iter(sql.params.iter()), |r| {
-                    Ok((meeting_raw(r)?, r.get(11)?))
-                })
-                .map_err(db)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(db)?
-            };
-            return rows
+                let mut rows = stmt
+                    .query(params_from_iter(sql.params.iter()))
+                    .map_err(db)?;
+                while let Some(r) = rows.next().map_err(db)? {
+                    raw_rows.push(meeting_raw(r).map_err(db)?);
+                    started_keys.push(r.get::<_, String>(11).map_err(db)?);
+                }
+            }
+            let hits = self.hydrate_meeting_hits(raw_rows, voices)?;
+            return Ok(hits
                 .into_iter()
-                .map(|(raw, started)| {
-                    let hit = meeting_hit(&self.conn, &mut tags, &mut details, raw)?;
+                .zip(started_keys)
+                .map(|(hit, started)| {
                     let key = PageKey::Meeting {
                         started,
                         id: hit.meeting_id.clone(),
                     };
-                    Ok((hit, key))
+                    (hit, key)
                 })
-                .collect();
+                .collect());
         };
 
         // bm25 is ranked inside a materialized CTE: the keyset condition
@@ -2223,7 +2420,8 @@ impl Index {
                  WHERE meetings_fts MATCH ?1 AND meetings_fts.rowid = ?2"
             ))
             .map_err(db)?;
-        let mut out = Vec::with_capacity(keys.len());
+        let mut raw_rows = Vec::with_capacity(keys.len());
+        let mut page_keys = Vec::with_capacity(keys.len());
         for (row, score, started, mid) in keys {
             let raw = stmt
                 .query_row(params![text, row], meeting_raw)
@@ -2232,21 +2430,255 @@ impl Index {
                 .ok_or_else(|| {
                     Error::Internal("index: a ranked meeting left its snapshot".into())
                 })?;
-            let key = PageKey::RankedMeeting {
+            raw_rows.push(raw);
+            page_keys.push(PageKey::RankedMeeting {
                 score: score.to_bits(),
                 started,
                 id: meeting_id(&mid)?,
                 row,
+            });
+        }
+        let hits = self.hydrate_meeting_hits(raw_rows, voices)?;
+        Ok(hits.into_iter().zip(page_keys).collect())
+    }
+
+    /// Batch-loads summary/status/import-kind facts and top-N participants for
+    /// all distinct meeting IDs in `ids_json` using 2 SQL queries instead of
+    /// 2*N per-meeting queries. Shared by [`Self::hydrate_meeting_hits`] and
+    /// [`Self::fill_search_details`].
+    fn batch_meeting_details(
+        &self,
+        ids_json: &str,
+        voices: &MeetingVoices,
+        include_provisional: bool,
+    ) -> Result<HashMap<String, MeetingDetails>> {
+        let provisional = if include_provisional && voices.counts.is_some() {
+            "m.provisional_session_id"
+        } else {
+            "NULL"
+        };
+        let kind = if self.version >= super::schema::IMPORT_KIND_VERSION {
+            "m.import_kind"
+        } else {
+            "'meeting'"
+        };
+        let mut facts_by_meeting: HashMap<String, (bool, String, Option<String>, Option<String>)> =
+            HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT m.id, {HAS_SUMMARY}, m.processing_status, {provisional},
+                            CASE WHEN m.source = 'import' THEN {kind} END
+                     FROM meetings m
+                     JOIN (SELECT DISTINCT value AS meeting_id FROM json_each(?1)) ids
+                       ON ids.meeting_id = m.id"
+                ))
+                .map_err(db)?;
+            let mut qrows = stmt.query([ids_json]).map_err(db)?;
+            while let Some(r) = qrows.next().map_err(db)? {
+                let mid: String = r.get(0).map_err(db)?;
+                facts_by_meeting.insert(
+                    mid,
+                    (
+                        r.get(1).map_err(db)?,
+                        r.get(2).map_err(db)?,
+                        r.get(3).map_err(db)?,
+                        r.get(4).map_err(db)?,
+                    ),
+                );
+            }
+        }
+
+        let hue = if self.version >= PERSON_HUES_VERSION {
+            "p.hue"
+        } else {
+            "0"
+        };
+        let name = display_name_sql("p");
+        let attendees = if self.version >= RELATIONS_VERSION
+            && !super::schema::relations_rebuild_required(&self.conn)?
+        {
+            "SELECT DISTINCT pm.meeting_id, pm.person_id
+             FROM person_meetings pm
+             JOIN target_ids t ON t.meeting_id = pm.meeting_id
+             WHERE pm.relation IN ('participant', 'speaker', 'line')"
+        } else {
+            "SELECT pt.meeting_id, pt.person_id FROM participants pt
+             JOIN target_ids t ON t.meeting_id = pt.meeting_id
+             UNION
+             SELECT sp.meeting_id, sp.person_id FROM speakers sp
+             JOIN target_ids t ON t.meeting_id = sp.meeting_id
+             WHERE sp.assignment IN ('confirmed', 'auto')
+             UNION
+             SELECT u.meeting_id, u.person_id FROM utterances u
+             JOIN target_ids t ON t.meeting_id = u.meeting_id"
+        };
+        let mut people_by_meeting: HashMap<String, (Vec<MeetingParticipant>, u32)> =
+            HashMap::with_capacity(facts_by_meeting.len());
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(&format!(
+                    "WITH target_ids AS (SELECT DISTINCT value AS meeting_id FROM json_each(?1)),
+                     attendees AS ({attendees}),
+                     ranked AS (
+                         SELECT a.meeting_id, p.id, {name} AS display_name, p.is_self, {hue} AS hue,
+                                count(*) OVER (PARTITION BY a.meeting_id) AS total_people,
+                                row_number() OVER (
+                                    PARTITION BY a.meeting_id
+                                    ORDER BY p.is_self DESC, p.name_fold, p.id
+                                ) AS rn
+                         FROM attendees a
+                         JOIN people p ON p.id = a.person_id
+                         WHERE {name} IS NOT NULL
+                     )
+                     SELECT meeting_id, id, display_name, is_self, hue, total_people
+                     FROM ranked
+                     WHERE rn <= {ROW_PARTICIPANT_LIMIT}
+                     ORDER BY meeting_id, rn"
+                ))
+                .map_err(db)?;
+            let mut qrows = stmt.query([ids_json]).map_err(db)?;
+            while let Some(r) = qrows.next().map_err(db)? {
+                let mid: String = r.get(0).map_err(db)?;
+                let pid_str: String = r.get(1).map_err(db)?;
+                let person_id = PersonId::parse(&pid_str).map_err(|e| bad_row("person ID", e))?;
+                let stored_hue: u8 = r.get(4).map_err(db)?;
+                let hue = if (1..=crate::schema::PERSON_HUES).contains(&stored_hue) {
+                    stored_hue
+                } else {
+                    crate::schema::derived_hue(&person_id)
+                };
+                let total: u32 = r.get(5).map_err(db)?;
+                let entry = people_by_meeting
+                    .entry(mid)
+                    .or_insert_with(|| (Vec::new(), 0));
+                entry.0.push(MeetingParticipant {
+                    person_id,
+                    display_name: r.get(2).map_err(db)?,
+                    is_self: r.get(3).map_err(db)?,
+                    hue,
+                });
+                entry.1 = total;
+            }
+        }
+
+        let fallback = self.import_kind_fallback()?;
+        let lookup = std::cell::OnceCell::new();
+        let mut out = HashMap::with_capacity(facts_by_meeting.len());
+        for (id, (has_summary, status, provisional_session_id, kind)) in facts_by_meeting {
+            let import_kind = match (kind, fallback.as_ref()) {
+                (None, _) => ImportKind::Meeting,
+                (Some(kind), None) => parse_enum(kind)?,
+                (Some(_), Some(lib)) => {
+                    let mid = meeting_id(&id)?;
+                    lookup
+                        .get_or_init(|| lib.meeting_lookup_tolerant().ok())
+                        .as_ref()
+                        .and_then(|lookup| lookup.load_without_words(&mid).ok())
+                        .map_or(ImportKind::Meeting, |m| m.import_kind)
+                }
             };
-            out.push((meeting_hit(&self.conn, &mut tags, &mut details, raw)?, key));
+            let voice = voices.count(&id);
+            let (participants, people_count) = people_by_meeting.remove(&id).unwrap_or_default();
+            out.insert(
+                id,
+                MeetingDetails {
+                    row: MeetingRowDetails {
+                        import_kind,
+                        participants,
+                        people_count,
+                        unnamed_voice_count: voice.map(|c| c.actionable),
+                        short_voice_count: voice.map(|c| c.short),
+                        has_summary,
+                    },
+                    status: parse_enum(status)?,
+                    provisional_session_id,
+                },
+            );
         }
         Ok(out)
     }
 
-    fn tags_stmt(&self) -> Result<rusqlite::Statement<'_>> {
-        self.conn
-            .prepare("SELECT tag FROM tags WHERE meeting_id = ?1 ORDER BY tag_fold")
-            .map_err(db)
+    /// Hydrates a batch of [`MeetingRaw`] rows into [`MeetingHit`]s using 3
+    /// batched SQL queries (tags, facts, top-N participants) instead of 3*N
+    /// per-row queries.
+    fn hydrate_meeting_hits(
+        &self,
+        rows: Vec<MeetingRaw>,
+        voices: &MeetingVoices,
+    ) -> Result<Vec<MeetingHit>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        let ids_json = serde_json::to_string(&ids).map_err(|e| Error::Internal(e.to_string()))?;
+
+        // 1. Batch tags for all meetings on this page.
+        let mut tags_by_meeting: HashMap<String, Vec<String>> = HashMap::with_capacity(rows.len());
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT t.meeting_id, t.tag FROM tags t
+                     JOIN (SELECT DISTINCT value AS meeting_id FROM json_each(?1)) ids
+                       ON ids.meeting_id = t.meeting_id
+                     ORDER BY t.meeting_id, t.tag_fold",
+                )
+                .map_err(db)?;
+            let mut qrows = stmt.query([&ids_json]).map_err(db)?;
+            while let Some(r) = qrows.next().map_err(db)? {
+                let mid: String = r.get(0).map_err(db)?;
+                let tag: String = r.get(1).map_err(db)?;
+                tags_by_meeting.entry(mid).or_default().push(tag);
+            }
+        }
+
+        // 2 & 3. Batch facts and top-N participants via shared helper.
+        let mut details_by_meeting = self.batch_meeting_details(&ids_json, voices, true)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let (
+                id,
+                title,
+                started,
+                duration_s,
+                source,
+                app,
+                snippet,
+                processing_status,
+                participant_count,
+                metadata_match,
+                people,
+            ) = raw;
+            let tags = tags_by_meeting.remove(&id).unwrap_or_default();
+            let details = details_by_meeting
+                .remove(&id)
+                .ok_or_else(|| Error::Internal(format!("index: meeting {id} left its snapshot")))?;
+            out.push(MeetingHit {
+                meeting_id: meeting_id(&id)?,
+                title,
+                started_at: timestamp(&started)?,
+                duration_s,
+                source: parse_enum(source)?,
+                app,
+                tags,
+                snippet,
+                processing_status: parse_enum(processing_status)?,
+                participant_count,
+                row: details.row,
+                provisional_session_id: details.provisional_session_id,
+                metadata_match: metadata_match.map(parse_enum).transpose()?,
+                matched_person: people
+                    .and_then(|people| people.contains('\u{1f}').then_some(people))
+                    .map(|people| matched_person(&self.conn, &id, &people))
+                    .transpose()?
+                    .flatten(),
+            });
+        }
+        Ok(out)
     }
 
     /// Indexed review candidates, most talk time first. Trusted automatic
@@ -2335,23 +2767,7 @@ impl Index {
         &self,
         pending: &BTreeSet<MeetingId>,
     ) -> Result<Vec<CheckEvidence>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT meeting_id, check_evidence FROM speakers WHERE check_evidence IS NOT NULL",
-            )
-            .map_err(db)?;
-        let mut rows = stmt.query([]).map_err(db)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(db)? {
-            if !pending.is_empty()
-                && pending.contains(&meeting_id(&row.get::<_, String>(0).map_err(db)?)?)
-            {
-                continue;
-            }
-            out.push(projection_from_json(&row.get::<_, String>(1).map_err(db)?)?);
-        }
-        Ok(out)
+        self.identity_check_evidence_filtered(None, pending)
     }
 
     pub(crate) fn identity_check_evidence_for_person(
@@ -2359,14 +2775,28 @@ impl Index {
         person: &PersonId,
         pending: &BTreeSet<MeetingId>,
     ) -> Result<Vec<CheckEvidence>> {
+        self.identity_check_evidence_filtered(Some(person), pending)
+    }
+
+    fn identity_check_evidence_filtered(
+        &self,
+        person: Option<&PersonId>,
+        pending: &BTreeSet<MeetingId>,
+    ) -> Result<Vec<CheckEvidence>> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(if person.is_some() {
                 "SELECT meeting_id, check_evidence FROM speakers
-                 WHERE person_id = ?1 AND check_evidence IS NOT NULL",
-            )
+                 WHERE person_id = ?1 AND check_evidence IS NOT NULL"
+            } else {
+                "SELECT meeting_id, check_evidence FROM speakers WHERE check_evidence IS NOT NULL"
+            })
             .map_err(db)?;
-        let mut rows = stmt.query([person.as_str()]).map_err(db)?;
+        let mut rows = match person {
+            Some(p) => stmt.query([p.as_str()]),
+            None => stmt.query([]),
+        }
+        .map_err(db)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(db)? {
             if !pending.is_empty()
@@ -2521,20 +2951,11 @@ impl Index {
 
     /// Every indexed person by name, with meeting count and talk time.
     pub fn list_people(&self) -> Result<Vec<PersonSummary>> {
-        self.read_snapshot(|| self.list_people_in_snapshot())
+        self.read_snapshot_without_vectors(|| self.list_people_in_snapshot())
     }
 
     fn list_people_in_snapshot(&self) -> Result<Vec<PersonSummary>> {
-        type Raw = (
-            String,
-            String,
-            bool,
-            i64,
-            f64,
-            i64,
-            Option<String>,
-            Option<String>,
-        );
+        type Raw = (String, String, bool, i64, Option<String>, Option<String>);
         let hue = if self.version >= PERSON_HUES_VERSION {
             "p.hue"
         } else {
@@ -2549,12 +2970,7 @@ impl Index {
             let mut stmt = self
                 .conn
                 .prepare(&format!(
-                    "SELECT p.id, p.name, p.is_self,
-                            (SELECT count(DISTINCT s.meeting_id) FROM speakers s
-                             WHERE s.person_id = p.id AND s.assignment IN ('confirmed', 'auto')),
-                            (SELECT coalesce(sum(s.talk_s), 0.0) FROM speakers s
-                             WHERE s.person_id = p.id AND s.assignment IN ('confirmed', 'auto')),
-                            {hue}, {company}, {role}
+                    "SELECT p.id, p.name, p.is_self, {hue}, {company}, {role}
                      FROM people p ORDER BY p.name_fold, p.id",
                 ))
                 .map_err(db)?;
@@ -2566,52 +2982,122 @@ impl Index {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
                 ))
             })
             .map_err(db)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db)?
         };
-        let mut aliases = self
-            .conn
-            .prepare("SELECT alias FROM person_aliases WHERE person_id = ?1 ORDER BY rowid")
-            .map_err(db)?;
-        let mut emails = self
-            .conn
-            .prepare("SELECT email FROM person_emails WHERE person_id = ?1 ORDER BY rowid")
-            .map_err(db)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stats: HashMap<String, (i64, f64)> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT person_id, count(DISTINCT meeting_id), coalesce(sum(talk_s), 0.0)
+                     FROM speakers
+                     WHERE person_id IS NOT NULL AND assignment IN ('confirmed', 'auto')
+                     GROUP BY person_id",
+                )
+                .map_err(db)?;
+            let mut stat_rows = stmt.query([]).map_err(db)?;
+            while let Some(row) = stat_rows.next().map_err(db)? {
+                stats.insert(
+                    row.get(0).map_err(db)?,
+                    (row.get(1).map_err(db)?, row.get(2).map_err(db)?),
+                );
+            }
+        }
+        let grouped = |sql: &str| -> Result<HashMap<String, Vec<String>>> {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut stmt = self.conn.prepare(sql).map_err(db)?;
+            let mut rows = stmt.query([]).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                map.entry(row.get(0).map_err(db)?)
+                    .or_default()
+                    .push(row.get(1).map_err(db)?);
+            }
+            Ok(map)
+        };
+        let mut aliases_by_person =
+            grouped("SELECT person_id, alias FROM person_aliases ORDER BY rowid")?;
+        let mut emails_by_person =
+            grouped("SELECT person_id, email FROM person_emails ORDER BY rowid")?;
         rows.into_iter()
-            .map(
-                |(id, name, is_self, meetings, talk_s, hue, company, role)| {
-                    let aliases = aliases
-                        .query_map([&id], |r| r.get(0))
-                        .map_err(db)?
-                        .collect::<rusqlite::Result<_>>()
-                        .map_err(db)?;
-                    let emails = emails
-                        .query_map([&id], |r| r.get(0))
-                        .map_err(db)?
-                        .collect::<rusqlite::Result<_>>()
-                        .map_err(db)?;
-                    let id = PersonId::parse(&id).map_err(|e| bad_row("person ID", e))?;
-                    let hue = person_hue(&id, hue);
-                    Ok(PersonSummary {
-                        id,
-                        name,
-                        is_self,
-                        aliases,
-                        emails,
-                        company,
-                        role,
-                        hue,
-                        meetings: as_u32(meetings)?,
-                        talk_s,
-                    })
-                },
-            )
+            .map(|(id_str, name, is_self, hue, company, role)| {
+                let (meetings, talk_s) = stats.get(&id_str).copied().unwrap_or((0, 0.0));
+                let aliases = aliases_by_person.remove(&id_str).unwrap_or_default();
+                let emails = emails_by_person.remove(&id_str).unwrap_or_default();
+                let id = PersonId::parse(&id_str).map_err(|e| bad_row("person ID", e))?;
+                let hue = person_hue(&id, hue);
+                Ok(PersonSummary {
+                    id,
+                    name,
+                    is_self,
+                    aliases,
+                    emails,
+                    company,
+                    role,
+                    hue,
+                    meetings: as_u32(meetings)?,
+                    talk_s,
+                })
+            })
             .collect()
+    }
+
+    /// Adjacent indexed meetings in [`Index::meeting_ids`] order (`started_unix DESC, id ASC`):
+    /// `[older, newer]`, using two indexed `LIMIT 1` lookups instead of loading all IDs.
+    pub fn meeting_neighbours(&self, id: &MeetingId) -> Result<[Option<MeetingId>; 2]> {
+        self.read_snapshot_without_vectors(|| {
+            let meetings = self.dated_meetings();
+            let started: Option<String> = self
+                .conn
+                .query_row(
+                    &format!("SELECT started_unix FROM {meetings} WHERE id = ?1"),
+                    [id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            let Some(started) = started else {
+                return Ok([None, None]);
+            };
+            let older: Option<String> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT id FROM {meetings}
+                         WHERE started_unix < ?1 OR (started_unix = ?1 AND id > ?2)
+                         ORDER BY started_unix DESC, id ASC
+                         LIMIT 1"
+                    ),
+                    params![&started, id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            let newer: Option<String> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT id FROM {meetings}
+                         WHERE started_unix > ?1 OR (started_unix = ?1 AND id < ?2)
+                         ORDER BY started_unix ASC, id DESC
+                         LIMIT 1"
+                    ),
+                    params![&started, id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            Ok([
+                older.as_deref().map(meeting_id).transpose()?,
+                newer.as_deref().map(meeting_id).transpose()?,
+            ])
+        })
     }
 
     /// Every indexed meeting, newest first.
@@ -2644,7 +3130,7 @@ impl Index {
     /// [`super::IndexDatabase::Outdated`] and asks for the rebuild). An empty
     /// answer is then never passed off as current.
     pub fn person_meeting_candidates(&self, id: &PersonId) -> Result<Vec<PersonMeetingCandidate>> {
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             if self.version < RELATIONS_VERSION
                 || super::schema::relations_rebuild_required(&self.conn)?
             {

@@ -9,6 +9,8 @@
 //! merging a pending speaker into a dismissed group brings the group back
 //! to the queue and unmerging leaves each speaker's own flag.
 
+use std::collections::{BTreeSet, HashMap};
+
 use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
 
@@ -90,120 +92,196 @@ fn rank_samples((a, b): (f64, f64), (c, d): (f64, f64)) -> std::cmp::Ordering {
 /// only short lines still gets them. Without a transcript, use saved clean
 /// diarization ranges as clips with empty text.
 pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
-    voice_lines(meeting, shown, false)
+    MeetingSampleClips::new(meeting).sample_clips(shown)
 }
 
-/// [`sample_clips`] without falling back to overlapped lines or diarization ranges.
-pub(super) fn clean_sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
-    voice_lines(meeting, shown, true)
+/// Meeting-scoped projection of effective speaker IDs, line attribution, first
+/// segments, and sorted speech intervals so multi-speaker callers (such as
+/// building every speaker row of a meeting) compute attribution and interval
+/// sorting once in O(N log N) instead of O(S * N log N).
+pub struct MeetingSampleClips<'a> {
+    meeting: &'a Meeting,
+    effective_by_raw: HashMap<SpeakerId, SpeakerId>,
+    first_segments: HashMap<SpeakerId, &'a Segment>,
+    own_segments: HashMap<SpeakerId, Vec<&'a Segment>>,
+    all_intervals: Vec<(f64, f64, Option<SpeakerId>)>,
+    prefix_max_end: Vec<f64>,
 }
 
-fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<SampleClip> {
-    let shown = effective_speaker(meeting, shown);
-    let Some(speaker) = meeting.speaker(shown) else {
-        return Vec::new();
-    };
-    if first_speaker_segment(meeting, shown).is_none() {
-        if clean_only {
+impl<'a> MeetingSampleClips<'a> {
+    pub fn new(meeting: &'a Meeting) -> Self {
+        let mut effective_by_raw = HashMap::with_capacity(meeting.speakers.len());
+        for group in &meeting.speaker_groups {
+            for &member in &group.members {
+                effective_by_raw.entry(member).or_insert(group.kept);
+            }
+        }
+        let resolve = |id: SpeakerId| effective_by_raw.get(&id).copied().unwrap_or(id);
+
+        let mut named_by_shown: HashMap<SpeakerId, Option<&crate::PersonId>> =
+            HashMap::with_capacity(meeting.speakers.len());
+        for s in &meeting.speakers {
+            named_by_shown
+                .entry(s.id)
+                .or_insert_with(|| s.named_person());
+        }
+
+        let attribution = effective_attribution(meeting);
+        let mut first_segments: HashMap<SpeakerId, &'a Segment> = HashMap::new();
+        let mut own_segments: HashMap<SpeakerId, Vec<&'a Segment>> = HashMap::new();
+        let clean_speech_count: usize = meeting.speakers.iter().map(|s| s.clean_speech.len()).sum();
+        let mut all_intervals: Vec<(f64, f64, Option<SpeakerId>)> =
+            Vec::with_capacity(meeting.segments.len() + clean_speech_count);
+
+        for (segment, attr) in meeting.segments.iter().zip(&attribution) {
+            let shown = segment.speaker.map(resolve);
+            if let Some(shown_id) = shown {
+                first_segments.entry(shown_id).or_insert(segment);
+            }
+            if segment.start.is_finite() && segment.end.is_finite() && segment.end > segment.start {
+                all_intervals.push((segment.start, segment.end, shown));
+                if let Some(shown_id) = shown
+                    && segment.start >= 0.0
+                    && let Some(&named) = named_by_shown.get(&shown_id)
+                    && attr.line_person().is_none_or(|p| Some(p) == named)
+                {
+                    own_segments.entry(shown_id).or_default().push(segment);
+                }
+            }
+        }
+
+        for speaker in &meeting.speakers {
+            let shown = Some(resolve(speaker.id));
+            for &[a, b] in &speaker.clean_speech {
+                if a.is_finite() && b.is_finite() && b > a {
+                    all_intervals.push((a, b, shown));
+                }
+            }
+        }
+
+        all_intervals.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut prefix_max_end = Vec::with_capacity(all_intervals.len());
+        let mut running_max = f64::NEG_INFINITY;
+        for &(_, end, _) in &all_intervals {
+            running_max = running_max.max(end);
+            prefix_max_end.push(running_max);
+        }
+
+        Self {
+            meeting,
+            effective_by_raw,
+            first_segments,
+            own_segments,
+            all_intervals,
+            prefix_max_end,
+        }
+    }
+
+    fn effective(&self, id: SpeakerId) -> SpeakerId {
+        self.effective_by_raw.get(&id).copied().unwrap_or(id)
+    }
+
+    /// Equivalent to [`first_speaker_segment`], answered in O(1).
+    pub fn first_segment(&self, id: SpeakerId) -> Option<&'a Segment> {
+        self.first_segments.get(&self.effective(id)).copied()
+    }
+
+    /// Equivalent to [`sample_clips`], reusing the meeting-wide projection.
+    pub fn sample_clips(&self, shown: SpeakerId) -> Vec<SampleClip> {
+        self.clips_inner(shown, false)
+    }
+
+    /// Equivalent to [`clean_sample_clips`], reusing the meeting-wide projection.
+    pub fn clean_sample_clips(&self, shown: SpeakerId) -> Vec<SampleClip> {
+        self.clips_inner(shown, true)
+    }
+
+    fn clips_inner(&self, shown: SpeakerId, clean_only: bool) -> Vec<SampleClip> {
+        let shown = self.effective(shown);
+        if self.meeting.speaker(shown).is_none() {
             return Vec::new();
         }
-        let mut ranges: Vec<_> = diarized_sample_ranges(meeting, shown).collect();
-        ranges.sort_by(|&a, &b| rank_samples(a, b));
-        ranges.dedup();
-        return ranges
-            .into_iter()
-            .take(MAX_SAMPLES)
-            .map(|(start, end)| SampleClip {
-                start,
-                end,
-                text: String::new(),
+        if !self.first_segments.contains_key(&shown) {
+            if clean_only {
+                return Vec::new();
+            }
+            let mut ranges: Vec<_> = diarized_sample_ranges(self.meeting, shown).collect();
+            ranges.sort_by(|&a, &b| rank_samples(a, b));
+            ranges.dedup();
+            return ranges
+                .into_iter()
+                .take(MAX_SAMPLES)
+                .map(|(start, end)| SampleClip {
+                    start,
+                    end,
+                    text: String::new(),
+                })
+                .collect();
+        }
+        let own = self
+            .own_segments
+            .get(&shown)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let clear: Vec<&Segment> = own
+            .iter()
+            .copied()
+            .filter(|s| {
+                let (a, b) = capped(s);
+                self.covered_others(shown, a, b) <= MAX_OVERLAP_SHARE * (b - a)
             })
             .collect();
+        let mut picked = if clear.is_empty() && !clean_only {
+            own.to_vec()
+        } else {
+            clear
+        };
+        picked.sort_by(|x, y| rank_samples(capped(x), capped(y)));
+        picked.truncate(MAX_SAMPLES);
+        picked
+            .into_iter()
+            .map(|s| {
+                let (start, end) = capped(s);
+                SampleClip {
+                    start,
+                    end,
+                    text: s.text.clone(),
+                }
+            })
+            .collect()
     }
-    let named = speaker.named_person();
-    let attribution = effective_attribution(meeting);
-    let shown_of = |s: &Segment| s.speaker.map(|id| effective_speaker(meeting, id));
-    let own: Vec<&Segment> = meeting
-        .segments
-        .iter()
-        .zip(&attribution)
-        .filter(|(s, _)| shown_of(s) == Some(shown))
-        .filter(|(_, a)| a.line_person().is_none_or(|p| Some(p) == named))
-        .map(|(s, _)| s)
-        .filter(|s| s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end > s.start)
-        .collect();
-    // Competing speech: every other line, and the speech diarization saved
-    // for other speakers, which can have no transcript line at all.
-    let others = merged(
-        meeting
-            .segments
-            .iter()
-            .filter(|s| shown_of(s) != Some(shown))
-            .map(|s| (s.start, s.end))
-            .chain(
-                meeting
-                    .speakers
-                    .iter()
-                    .filter(|s| effective_speaker(meeting, s.id) != shown)
-                    .flat_map(|s| s.clean_speech.iter().map(|&[a, b]| (a, b))),
-            )
-            .collect(),
-    );
-    let clear: Vec<&Segment> = own
-        .iter()
-        .copied()
-        .filter(|s| {
-            let (a, b) = capped(s);
-            covered(&others, a, b) <= MAX_OVERLAP_SHARE * (b - a)
-        })
-        .collect();
-    let mut picked = if clear.is_empty() && !clean_only {
-        own
-    } else {
-        clear
-    };
-    picked.sort_by(|x, y| rank_samples(capped(x), capped(y)));
-    picked.truncate(MAX_SAMPLES);
-    picked
-        .into_iter()
-        .map(|s| {
-            let (start, end) = capped(s);
-            SampleClip {
-                start,
-                end,
-                text: s.text.clone(),
+
+    /// Exact union coverage of `[a, b]` by intervals belonging to any speaker
+    /// other than `Some(shown)`, avoiding per-speaker allocation and resorting
+    /// by narrowing the scan with the prefix-max-end interval index.
+    fn covered_others(&self, shown: SpeakerId, a: f64, b: f64) -> f64 {
+        let hi = self.all_intervals.partition_point(|&(c, _, _)| c < b);
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m <= a);
+        let mut total = 0.0_f64;
+        let mut current: Option<(f64, f64)> = None;
+        for &(c, d, owner) in &self.all_intervals[lo..hi] {
+            if owner == Some(shown) || d <= a {
+                continue;
             }
-        })
-        .collect()
+            match current {
+                Some((sc, sd)) if c <= sd => current = Some((sc, sd.max(d))),
+                Some((sc, sd)) => {
+                    total += sd.min(b) - sc.max(a);
+                    current = Some((c, d));
+                }
+                None => current = Some((c, d)),
+            }
+        }
+        if let Some((sc, sd)) = current {
+            total += sd.min(b) - sc.max(a);
+        }
+        total
+    }
 }
 
 /// `segment`'s range cut to [`MAX_SAMPLE_S`] from its start.
 fn capped(segment: &Segment) -> (f64, f64) {
     (segment.start, segment.end.min(segment.start + MAX_SAMPLE_S))
-}
-
-/// The union of the valid `ranges`, as disjoint intervals in order.
-pub(super) fn merged(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    ranges.retain(|&(c, d)| c.is_finite() && d.is_finite() && d > c);
-    ranges.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut union: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
-    for (c, d) in ranges {
-        match union.last_mut() {
-            Some(last) if c <= last.1 => last.1 = last.1.max(d),
-            _ => union.push((c, d)),
-        }
-    }
-    union
-}
-
-/// Seconds of `[a, b]` that `union` ([`merged`]) covers.
-fn covered(union: &[(f64, f64)], a: f64, b: f64) -> f64 {
-    let first = union.partition_point(|&(_, d)| d <= a);
-    union[first..]
-        .iter()
-        .take_while(|&&(c, _)| c < b)
-        .map(|&(c, d)| d.min(b) - c.max(a))
-        .sum()
 }
 
 // ---- "Can't tell" ----
@@ -398,7 +476,7 @@ pub struct DismissedRow {
 pub fn dismissed_speakers(lib: &Library) -> Result<Vec<DismissedRow>> {
     let mut out = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let Ok(meeting) = lib.load_meeting_at(&dir) else {
+        let Ok(meeting) = lib.load_meeting_without_words_at(&dir) else {
             continue;
         };
         collect_dismissed(&meeting, &mut out);
@@ -407,18 +485,29 @@ pub fn dismissed_speakers(lib: &Library) -> Result<Vec<DismissedRow>> {
     Ok(out)
 }
 
+fn dismissed_candidate_meetings(lib: &Library) -> Result<Option<BTreeSet<MeetingId>>> {
+    let pending = Index::pending_review_state(lib.root())?;
+    if pending.rebuild {
+        return Ok(None);
+    }
+    let index = match Index::open_unmigrated(lib.root()) {
+        Ok(index) if index.review_evidence_ready()? => index,
+        _ => return Ok(None),
+    };
+    let mut candidates = pending.meetings;
+    candidates.extend(index.dismissed_meeting_ids()?);
+    Ok(Some(candidates))
+}
+
 /// The dismissed section of a detailed Review snapshot.
 pub fn dismissed_speakers_using(
     lib: &Library,
     files: &mut ReviewFiles<'_>,
 ) -> Result<Vec<DismissedRow>> {
-    let index = match Index::open_unmigrated(lib.root()) {
-        Ok(index) if index.review_evidence_ready()? => index,
-        _ => return dismissed_speakers(lib),
+    let Some(candidates) = dismissed_candidate_meetings(lib)? else {
+        return dismissed_speakers(lib);
     };
     let mut rows = Vec::new();
-    let mut candidates = Index::pending_review_meetings(lib.root())?;
-    candidates.extend(index.dismissed_meeting_ids()?);
     for id in candidates {
         if let Ok((_, meeting)) = files.find(&id) {
             collect_dismissed(meeting, &mut rows);
@@ -426,6 +515,23 @@ pub fn dismissed_speakers_using(
     }
     sort_dismissed(&mut rows);
     Ok(rows)
+}
+
+/// Count of shown speakers dismissed from review, using the index's partial
+/// dismissed-speakers index and `files` without cloning sample text.
+pub fn dismissed_speakers_count_using(lib: &Library, files: &mut ReviewFiles<'_>) -> Result<usize> {
+    let Some(candidates) = dismissed_candidate_meetings(lib)? else {
+        return review_dismissed_count(lib);
+    };
+    let mut total = 0usize;
+    for id in candidates {
+        if let Ok((_, meeting)) = files.find(&id) {
+            total += effective_speakers(meeting)
+                .filter(|s| review_dismissed_at(meeting, s.id).is_some())
+                .count();
+        }
+    }
+    Ok(total)
 }
 
 fn collect_dismissed(meeting: &Meeting, out: &mut Vec<DismissedRow>) {
@@ -465,7 +571,206 @@ fn sort_dismissed(out: &mut [DismissedRow]) {
     });
 }
 
-/// How many shown speakers are dismissed from review ([`dismissed_speakers`]).
+/// How many shown speakers are dismissed from review ([`dismissed_speakers`]),
+/// read canonically from the meeting files (skipping segments). Hot UI paths
+/// should call [`dismissed_speakers_count_using`] instead to leverage the
+/// index when no rebuild is pending.
 pub fn review_dismissed_count(lib: &Library) -> Result<usize> {
-    Ok(dismissed_speakers(lib)?.len())
+    let mut total = 0usize;
+    for dir in lib.list_meeting_dirs()? {
+        if let Ok(meeting) = lib.load_meeting_without_segments_at(&dir) {
+            total += effective_speakers(&meeting)
+                .filter(|s| review_dismissed_at(&meeting, s.id).is_some())
+                .count();
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SpeakerId;
+    use crate::schema::{
+        Assignment, GroupOrigin, Meeting, Segment, Source, Speaker, SpeakerGroup, UtterancePerson,
+        now, sha256_hex,
+    };
+
+    #[test]
+    fn meeting_sample_clips_matches_first_group_and_first_speaker_semantics() {
+        let alice = crate::PersonId::parse("p-000001").unwrap();
+        let bob = crate::PersonId::parse("p-000002").unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let s3 = SpeakerId::new(3).unwrap();
+        let mut s1_first = Speaker::new(s1, "system");
+        s1_first.assignment = Assignment::Confirmed;
+        s1_first.person_id = Some(alice.clone());
+        let mut s1_dup = Speaker::new(s1, "system");
+        s1_dup.assignment = Assignment::Confirmed;
+        s1_dup.person_id = Some(bob);
+
+        let mut meeting = Meeting::new(
+            crate::MeetingId::parse("m-000001").unwrap(),
+            Source::Recording,
+            now(),
+        );
+        meeting.duration_s = 30.0;
+        meeting.speakers = vec![s1_first, s1_dup, Speaker::new(s2, "system")];
+        meeting.speaker_groups = vec![
+            SpeakerGroup::new(s1, [s2], GroupOrigin::User),
+            SpeakerGroup::new(s3, [s2], GroupOrigin::User),
+        ];
+        let text = "hello from grouped speaker";
+        meeting.segments = vec![Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: Some(s2),
+            start: 1.0,
+            end: 5.0,
+            text: text.into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        }];
+        // Line correction pointing at Alice: must match `s1_first` (first-match
+        // semantics in `Meeting::speaker`), not `s1_dup` (Bob).
+        meeting.utterance_people.push(UtterancePerson {
+            track: "system".into(),
+            start: 1.0,
+            end: 5.0,
+            text_sha256: sha256_hex(text.as_bytes()),
+            person_id: alice,
+            at: now(),
+            live_decision: None,
+        });
+
+        let clips = MeetingSampleClips::new(&meeting);
+        assert_eq!(clips.sample_clips(s1), sample_clips(&meeting, s1));
+        assert_eq!(clips.sample_clips(s1).len(), 1);
+    }
+
+    #[test]
+    fn restored_canonical_meeting_overrides_stale_index_dismissal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let mut speaker = Speaker::new(s1, "system");
+        speaker.talk_s = 20.0;
+        speaker.review_dismissed_at = Some(now());
+
+        let mut meeting = Meeting::new(
+            crate::MeetingId::parse("m-000010").unwrap(),
+            Source::Recording,
+            now(),
+        );
+        meeting.processing.status = crate::schema::ProcessingStatus::Done;
+        meeting.duration_s = 30.0;
+        meeting.speakers = vec![speaker];
+        meeting.segments = vec![Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: Some(s1),
+            start: 1.0,
+            end: 21.0,
+            text: "restored line".into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        }];
+
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let dir = lib.meeting_dir(&meeting.id).unwrap();
+        assert!(crate::ops::review_queue(&lib, None).unwrap().is_empty());
+        assert_eq!(review_dismissed_count(&lib).unwrap(), 1);
+
+        // Externally restore canonical meeting.json with dismissal cleared
+        // without touching SQLite or pending.json.
+        meeting.speakers[0].review_dismissed_at = None;
+        let json = serde_json::to_vec_pretty(&meeting).unwrap();
+        std::fs::write(dir.join(crate::paths::MEETING_JSON), json).unwrap();
+
+        let entries = crate::ops::review_queue(&lib, None).unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "restored speaker must resurface in Review"
+        );
+        assert_eq!(entries[0].item.speaker_id, s1);
+        assert_eq!(
+            review_dismissed_count(&lib).unwrap(),
+            0,
+            "canonical count must reflect restored file"
+        );
+    }
+
+    #[test]
+    fn pending_global_rebuild_falls_back_to_canonical_files_for_dismissed_speakers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let mut speaker = Speaker::new(s1, "system");
+        speaker.talk_s = 20.0;
+
+        let mut meeting = Meeting::new(
+            crate::MeetingId::parse("m-000011").unwrap(),
+            Source::Recording,
+            now(),
+        );
+        meeting.processing.status = crate::schema::ProcessingStatus::Done;
+        meeting.duration_s = 30.0;
+        meeting.speakers = vec![speaker];
+        meeting.segments = vec![Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: Some(s1),
+            start: 1.0,
+            end: 21.0,
+            text: "speaker line".into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        }];
+
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let dir = lib.meeting_dir(&meeting.id).unwrap();
+        assert_eq!(
+            dismissed_speakers_count_using(&lib, &mut ReviewFiles::new(&lib)).unwrap(),
+            0
+        );
+
+        // Dismiss on disk without updating SQLite, and mark a global pending
+        // rebuild (empty `meetings` list, `rebuild: true`).
+        meeting.speakers[0].review_dismissed_at = Some(now());
+        std::fs::write(
+            dir.join(crate::paths::MEETING_JSON),
+            serde_json::to_vec_pretty(&meeting).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            lib.root().join(".index").join("pending.json"),
+            br#"{"rebuild":true}"#,
+        )
+        .unwrap();
+
+        let rows = dismissed_speakers_using(&lib, &mut ReviewFiles::new(&lib)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].speaker_id, s1);
+        assert_eq!(
+            dismissed_speakers_count_using(&lib, &mut ReviewFiles::new(&lib)).unwrap(),
+            1
+        );
+    }
 }

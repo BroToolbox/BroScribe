@@ -15,12 +15,42 @@ pub use calibrate::{
     UnenrolledReport, evaluate, fit_merge, fit_thresholds, split_by_date,
 };
 pub use groups::{auto_groups, merge_input, proven_person};
-pub(crate) use score::group_centroid;
 pub use score::{
     MAX_CONFIRMED, MAX_WEAK, MergeConstraints, MergeGroup, MergeInput, NameKind, PersonSamples,
     Ranked, Resolution, WEAK_WEIGHT, cap_samples, cap_weak, compatible, kept_speaker,
     merge_clusters, merge_clusters_with, rank, resolve, resolve_ranked, resolve_voice, score,
 };
+pub(crate) use score::{
+    SamplePoolEntry, group_centroid, rank_entries, resolve_voice_entries, resolve_voice_with_ranked,
+};
+
+/// 4-lane `f64` dot product (shared between [`cosine`] and pre-normed callers
+/// so floating-point accumulation order is bit-for-bit identical).
+#[inline]
+pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut dot = [0.0f64; 4];
+    let n4 = (a.len() / 4) * 4;
+    let mut i = 0;
+    while i < n4 {
+        for lane in 0..4 {
+            dot[lane] += f64::from(a[i + lane]) * f64::from(b[i + lane]);
+        }
+        i += 4;
+    }
+    let mut sum = (dot[0] + dot[1]) + (dot[2] + dot[3]);
+    while i < a.len() {
+        sum += f64::from(a[i]) * f64::from(b[i]);
+        i += 1;
+    }
+    sum
+}
+
+/// 4-lane `f64` squared L2 norm matching [`dot_f64`]'s exact accumulation order.
+#[inline]
+pub(crate) fn norm_sq_f64(v: &[f32]) -> f64 {
+    dot_f64(v, v)
+}
 
 /// Cosine similarity. Returns 0 for vectors of different lengths, empty
 /// vectors or a zero vector.
@@ -28,17 +58,12 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        let (x, y) = (f64::from(x), f64::from(y));
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na == 0.0 || nb == 0.0 {
+    let na_sum = norm_sq_f64(a);
+    let nb_sum = norm_sq_f64(b);
+    if na_sum == 0.0 || nb_sum == 0.0 {
         return 0.0;
     }
-    (dot / (na.sqrt() * nb.sqrt())) as f32
+    (dot_f64(a, b) / (na_sum.sqrt() * nb_sum.sqrt())) as f32
 }
 
 /// Whether `v` is a usable embedding: non-empty and every value finite. A

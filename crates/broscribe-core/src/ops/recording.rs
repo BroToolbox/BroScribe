@@ -1,5 +1,7 @@
 //! Shared playback file lookup and cache jobs.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -678,114 +680,169 @@ const REFERENCE_MEETINGS: usize = 10;
 ///
 /// Capped to [`super::MAX_SAMPLE_S`]. Reads the library, the index and
 /// audio paths on disk, so call on a background executor.
+/// Operation-scoped resolver for [`reference_clip`] that shares one read-only
+/// index connection, one directory lookup, and word-stripped meeting loads
+/// across multiple people.
+pub struct ReferenceClipResolver<'a> {
+    lib: &'a Library,
+    cache_dir: &'a Path,
+    index: OnceCell<Option<crate::index::Index>>,
+    lookup: OnceCell<Option<crate::library::TolerantMeetingLookup<'a>>>,
+    meetings: HashMap<MeetingId, Option<CachedReferenceMeeting>>,
+}
+
+struct CachedReferenceMeeting {
+    meeting_id: MeetingId,
+    sha256: String,
+    clips_by_person: HashMap<PersonId, super::review::SampleClip>,
+}
+
+impl<'a> ReferenceClipResolver<'a> {
+    pub fn new(lib: &'a Library, cache_dir: &'a Path) -> Self {
+        Self {
+            lib,
+            cache_dir,
+            index: OnceCell::new(),
+            lookup: OnceCell::new(),
+            meetings: HashMap::new(),
+        }
+    }
+
+    pub fn clip(&mut self, person: &PersonId, exclude_meetings: &[MeetingId]) -> Option<Clip> {
+        // No retained sample still leaves the meetings the index knows. Ignore a
+        // misplaced voiceprints file whose embedded owner belongs to another profile.
+        let prints = self
+            .lib
+            .load_voiceprints(person)
+            .ok()
+            .filter(|vps| vps.person_id == *person)
+            .unwrap_or_else(|| schema::Voiceprints::empty(person.clone()));
+        // Newest first by when each sample was saved: a profile merge appends
+        // the other profile's older samples after the newer ones.
+        let mut newest: Vec<&schema::Voiceprint> = prints.embeddings.iter().collect();
+        newest.sort_by_key(|print| std::cmp::Reverse(print.created_at));
+        // Never a meeting under review: setup can enroll someone from a stretch
+        // of a meeting, and that stretch must not be compared with itself.
+        let outside = |print: &&&schema::Voiceprint| {
+            print
+                .source
+                .meeting_id
+                .as_ref()
+                .is_none_or(|id| !exclude_meetings.contains(id))
+        };
+        let enrollment = newest
+            .iter()
+            .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
+            .filter(outside)
+            .filter_map(|print| clip_of(person, &print.source))
+            .find(|clip| {
+                matches!(
+                    locate_clip(self.lib, self.cache_dir, &clip.source),
+                    Ok(ClipFiles::Found { .. })
+                )
+            });
+        if let Some(clip) = enrollment {
+            return Some(Clip {
+                end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
+                ..clip
+            });
+        }
+        // Meetings where someone confirmed this voice with the recording kept:
+        // retained samples are chosen by voice spread, not date, so with
+        // retention they can all point at deleted audio. Read-only and never
+        // migrated; a missing or older index falls through to the samples.
+        let indexed = self
+            .index
+            .get_or_init(|| crate::index::Index::open_unmigrated(self.lib.root()).ok())
+            .as_ref()
+            .and_then(|index| {
+                index
+                    .confirmed_audio_meetings(person, exclude_meetings, REFERENCE_MEETINGS)
+                    .ok()
+            })
+            .unwrap_or_default();
+        for id in &indexed {
+            if let Some(clip) = self.meeting_reference(person, id) {
+                return Some(clip);
+            }
+        }
+        // Meetings where someone confirmed this voice, newest sample first: an
+        // automatic name alone never makes a meeting a source, and a line
+        // correction names one line, not a speaker.
+        let mut meetings: Vec<&MeetingId> = Vec::new();
+        for print in &newest {
+            if let Some(id) = print.source.meeting_id.as_ref().filter(|id| {
+                print.strength == schema::Strength::Confirmed
+                    && print.source.line.is_none()
+                    && !exclude_meetings.contains(id)
+                    && !indexed.contains(id)
+                    && !meetings.contains(id)
+            }) {
+                meetings.push(id);
+            }
+        }
+        meetings
+            .into_iter()
+            .take(REFERENCE_MEETINGS)
+            .find_map(|id| self.meeting_reference(person, id))
+    }
+
+    fn meeting_reference(&mut self, person: &PersonId, id: &MeetingId) -> Option<Clip> {
+        let lib = self.lib;
+        let cache_dir = self.cache_dir;
+        let lookup = &self.lookup;
+        let cached = self.meetings.entry(id.clone()).or_insert_with(|| {
+            let meeting = match lookup.get_or_init(|| lib.meeting_lookup_tolerant().ok()) {
+                Some(lookup) => lookup.load_without_words(id).ok()?,
+                None => lib.load_meeting_without_words(id).ok()?,
+            };
+            let sha256 = meeting.recording.as_ref()?.sha256.clone();
+            if !matches!(
+                locate_meeting_clip(lib, cache_dir, &meeting, Some(&sha256)),
+                Ok(ClipFiles::Found { .. })
+            ) {
+                return None;
+            }
+            // Build one shared interval projection per referenced meeting,
+            // precompute the first clean clip per confirmed person, and drop
+            // the meeting immediately instead of retaining it across people.
+            let clips = super::review::MeetingSampleClips::new(&meeting);
+            let mut clips_by_person = HashMap::new();
+            for s in super::effective_speakers(&meeting) {
+                if s.assignment == Assignment::Confirmed
+                    && let Some(person_id) = &s.person_id
+                    && !clips_by_person.contains_key(person_id)
+                    && let Some(line) = clips.clean_sample_clips(s.id).into_iter().next()
+                {
+                    clips_by_person.insert(person_id.clone(), line);
+                }
+            }
+            Some(CachedReferenceMeeting {
+                meeting_id: meeting.id,
+                sha256,
+                clips_by_person,
+            })
+        });
+        let cached = cached.as_ref()?;
+        let line = cached.clips_by_person.get(person)?;
+        Some(Clip {
+            source: ClipSource::Meeting {
+                meeting_id: cached.meeting_id.clone(),
+                sha256: Some(cached.sha256.clone()),
+            },
+            start_s: line.start,
+            end_s: line.end,
+        })
+    }
+}
+
 pub fn reference_clip(
     lib: &Library,
     cache_dir: &Path,
     person: &PersonId,
     exclude_meetings: &[MeetingId],
 ) -> Option<Clip> {
-    // No retained sample still leaves the meetings the index knows.
-    let prints = lib
-        .load_voiceprints(person)
-        .unwrap_or_else(|_| schema::Voiceprints::empty(person.clone()));
-    // Newest first by when each sample was saved: a profile merge appends
-    // the other profile's older samples after the newer ones.
-    let mut newest: Vec<&schema::Voiceprint> = prints.embeddings.iter().collect();
-    newest.sort_by_key(|print| std::cmp::Reverse(print.created_at));
-    // Never a meeting under review: setup can enroll someone from a stretch
-    // of a meeting, and that stretch must not be compared with itself.
-    let outside = |print: &&&schema::Voiceprint| {
-        print
-            .source
-            .meeting_id
-            .as_ref()
-            .is_none_or(|id| !exclude_meetings.contains(id))
-    };
-    let enrollment = newest
-        .iter()
-        .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
-        .filter(outside)
-        .filter_map(|print| clip_of(person, &print.source))
-        .find(|clip| {
-            matches!(
-                locate_clip(lib, cache_dir, &clip.source),
-                Ok(ClipFiles::Found { .. })
-            )
-        });
-    if let Some(clip) = enrollment {
-        return Some(Clip {
-            end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
-            ..clip
-        });
-    }
-    // Meetings where someone confirmed this voice with the recording kept:
-    // retained samples are chosen by voice spread, not date, so with
-    // retention they can all point at deleted audio. Read-only and never
-    // migrated; a missing or older index falls through to the samples.
-    let indexed = crate::index::Index::open_unmigrated(lib.root())
-        .and_then(|index| {
-            index.confirmed_audio_meetings(person, exclude_meetings, REFERENCE_MEETINGS)
-        })
-        .unwrap_or_default();
-    if let Some(clip) = indexed
-        .iter()
-        .find_map(|id| meeting_reference(lib, cache_dir, person, id))
-    {
-        return Some(clip);
-    }
-    // Meetings where someone confirmed this voice, newest sample first: an
-    // automatic name alone never makes a meeting a source, and a line
-    // correction names one line, not a speaker.
-    let mut meetings: Vec<&MeetingId> = Vec::new();
-    for print in &newest {
-        if let Some(id) = print.source.meeting_id.as_ref().filter(|id| {
-            print.strength == schema::Strength::Confirmed
-                && print.source.line.is_none()
-                && !exclude_meetings.contains(id)
-                && !indexed.contains(id)
-                && !meetings.contains(id)
-        }) {
-            meetings.push(id);
-        }
-    }
-    meetings
-        .into_iter()
-        .take(REFERENCE_MEETINGS)
-        .find_map(|id| meeting_reference(lib, cache_dir, person, id))
-}
-
-/// The first clean line of a shown speaker confirmed as `person` in meeting
-/// `id`, when its recording is available (checked first, so a deleted
-/// recording costs no overlap work).
-fn meeting_reference(
-    lib: &Library,
-    cache_dir: &Path,
-    person: &PersonId,
-    id: &MeetingId,
-) -> Option<Clip> {
-    let meeting = lib.load_meeting(id).ok()?;
-    let sha256 = meeting.recording.as_ref()?.sha256.clone();
-    if !matches!(
-        locate_meeting_clip(lib, cache_dir, &meeting, Some(&sha256)),
-        Ok(ClipFiles::Found { .. })
-    ) {
-        return None;
-    }
-    let line = super::effective_speakers(&meeting)
-        .filter(|s| s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(person))
-        .find_map(|s| {
-            super::review::clean_sample_clips(&meeting, s.id)
-                .into_iter()
-                .next()
-        })?;
-    Some(Clip {
-        source: ClipSource::Meeting {
-            meeting_id: meeting.id.clone(),
-            sha256: Some(sha256),
-        },
-        start_s: line.start,
-        end_s: line.end,
-    })
+    ReferenceClipResolver::new(lib, cache_dir).clip(person, exclude_meetings)
 }
 
 fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> {

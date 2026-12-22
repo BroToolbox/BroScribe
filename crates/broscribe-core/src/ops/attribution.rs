@@ -167,6 +167,18 @@ pub fn attribution_revision(meeting: &Meeting) -> String {
     hex(&h.finalize())
 }
 
+/// [`generated_is_stale`] reusing caller-computed `window_rev` and `attr_rev`
+/// to avoid re-running windowing and SHA-256 per generated item during indexing.
+pub(crate) fn generated_is_stale_with(
+    g: &dyn GeneratedContent,
+    window_rev: &str,
+    attr_rev: &str,
+) -> bool {
+    g.marked_stale()
+        || (!g.revision().is_empty() && g.revision() != window_rev)
+        || g.attribution_revision() != attr_rev
+}
+
 /// Whether one piece of generated content (the enrichment or a template
 /// result) no longer matches the meeting's transcript: marked stale, or
 /// produced for another window or attribution revision.
@@ -195,9 +207,7 @@ pub fn mark_generated_stale(meeting: &mut Meeting) -> bool {
     let window = meeting_window_revision(meeting);
     let attribution = attribution_revision(meeting);
     for g in meeting.generated_mut() {
-        let stale = g.marked_stale()
-            || (!g.revision().is_empty() && g.revision() != window)
-            || g.attribution_revision() != attribution;
+        let stale = generated_is_stale_with(g, &window, &attribution);
         g.set_stale(stale);
     }
     meeting.enrichment.as_ref().is_some_and(|e| e.stale)

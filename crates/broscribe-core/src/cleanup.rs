@@ -441,6 +441,10 @@ pub const RECORDING_LOCATIONS: &[ListedLocation] = &[
             ("broscribe-capture/src/journal.rs", "fn close("),
             ("broscribe-capture/src/journal.rs", "fn recover_manifest("),
             ("broscribe-capture/src/journal.rs", "pub fn read_chunk("),
+            (
+                "broscribe-capture/src/journal.rs",
+                "pub fn read_chunk_into(",
+            ),
             // Final processing checks the marked path before planning its timelines.
             (
                 "broscribe-pipeline/src/record.rs",
@@ -1379,7 +1383,7 @@ pub fn top_level_strings(bytes: &[u8]) -> Vec<(String, String)> {
         i
     };
     // A complete JSON string starting at `i`: its value and the index after it.
-    let string = |i: usize| -> Option<(String, usize)> {
+    let string_end = |i: usize| -> Option<usize> {
         if bytes.get(i) != Some(&b'"') {
             return None;
         }
@@ -1387,13 +1391,42 @@ pub fn top_level_strings(bytes: &[u8]) -> Vec<(String, String)> {
         loop {
             match bytes.get(j)? {
                 b'\\' => j += 2,
-                b'"' => break,
+                b'"' => return Some(j),
                 _ => j += 1,
             }
         }
+    };
+    let string = |i: usize| -> Option<(String, usize)> {
+        let j = string_end(i)?;
         // inspected: a parse result; a malformed string ends the reading
         let value = serde_json::from_slice::<String>(bytes.get(i..=j)?).ok()?;
         Some((value, j + 1))
+    };
+    // Validates a JSON string (including UTF-8 and UTF-16 surrogate pairs)
+    // without allocating a `String` for unescaped strings when skipping values.
+    struct ValidatedJsonStr;
+    impl<'de> serde::de::Deserialize<'de> for ValidatedJsonStr {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Visitor;
+            impl serde::de::Visitor<'_> for Visitor {
+                type Value = ValidatedJsonStr;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a valid JSON string")
+                }
+                fn visit_str<E: serde::de::Error>(
+                    self,
+                    _v: &str,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(ValidatedJsonStr)
+                }
+            }
+            d.deserialize_str(Visitor)
+        }
+    }
+    let skip_string = |i: usize| -> Option<usize> {
+        let j = string_end(i)?;
+        serde_json::from_slice::<ValidatedJsonStr>(bytes.get(i..=j)?).ok()?;
+        Some(j + 1)
     };
     // The index after a complete value of another type starting at `i`.
     let other = |i: usize| -> Option<usize> {
@@ -1401,7 +1434,7 @@ pub fn top_level_strings(bytes: &[u8]) -> Vec<(String, String)> {
         let mut j = i;
         loop {
             match *bytes.get(j)? {
-                b'"' => j = string(j)?.1,
+                b'"' => j = skip_string(j)?,
                 b'{' | b'[' => {
                     depth += 1;
                     j += 1;
@@ -2330,5 +2363,25 @@ mod tests {
         assert!(is_file(&dir.join("audio.wav")).unwrap());
         assert!(!is_file(&tmp.path().join("missing")).unwrap());
         assert!(is_dir(&dir).unwrap() && !is_file(&dir).unwrap());
+    }
+
+    #[test]
+    fn damaged_meeting_owner_fields_rejects_malformed_skipped_strings() {
+        // Unpaired UTF-16 surrogate inside a skipped array must stop scanning
+        // before a later `"source":"import"` field so ownership stays conservative.
+        assert_eq!(
+            damaged_meeting_owner_fields(br#"{"x":["\uD800"],"source":"import"}"#),
+            DamagedMeetingOwner::Unknown
+        );
+        // Invalid raw UTF-8 inside a skipped string must likewise stop scanning.
+        assert_eq!(
+            damaged_meeting_owner_fields(b"{\"x\":[\"\xFF\"],\"source\":\"import\"}"),
+            DamagedMeetingOwner::Unknown
+        );
+        // Valid escaped strings (including paired surrogates) still skip cleanly.
+        assert_eq!(
+            damaged_meeting_owner_fields(br#"{"x":["ok \u0041 \uD83D\uDE00"],"source":"import"}"#),
+            DamagedMeetingOwner::Other
+        );
     }
 }

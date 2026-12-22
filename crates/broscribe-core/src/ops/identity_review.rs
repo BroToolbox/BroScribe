@@ -1,9 +1,10 @@
 //! Cross-meeting identity decisions. Suggestions are derived locally; only
 //! explicit decisions are saved in the library.
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     NameOutcome, ReviewEntry, ReviewFiles, SpeakerFence, effective_rejections, effective_talk_s,
@@ -70,9 +71,29 @@ pub struct IdentityGroup {
 
 struct Candidate {
     occurrence: IdentityOccurrence,
-    vector: Option<Vec<f32>>,
+    /// Original embedding vector and its precomputed `f64` L2 norm (using the
+    /// exact 4-lane accumulation order of `identity::cosine`), eliminating
+    /// O(C²) redundant norm recomputation while remaining bit-for-bit identical
+    /// to `identity::cosine` (including threshold boundaries and subnormals).
+    vector: Option<(Vec<f32>, f64)>,
     separated: Vec<SpeakerId>,
     talk_s: f64,
+}
+
+fn vector_with_norm(v: Vec<f32>) -> Option<(Vec<f32>, f64)> {
+    if v.is_empty() {
+        return None;
+    }
+    let na_sum = crate::identity::norm_sq_f64(&v);
+    (na_sum != 0.0).then(|| (v, na_sum.sqrt()))
+}
+
+#[inline]
+fn cosine_with_norms(a: &[f32], na: f64, b: &[f32], nb: f64) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    (crate::identity::dot_f64(a, b) / (na * nb)) as f32
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,16 +105,33 @@ pub(crate) struct GroupEvidence {
 
 impl GroupEvidence {
     pub(crate) fn for_index(meeting: &Meeting, id: SpeakerId) -> Result<Option<Self>> {
-        if meeting.speaker(id).is_none_or(|s| s.centroid.is_none()) {
+        Self::for_index_with_evidence(meeting, id, &super::UserSpeakerEvidence::of(meeting))
+    }
+
+    pub(crate) fn for_index_with_evidence(
+        meeting: &Meeting,
+        id: SpeakerId,
+        evidence: &super::UserSpeakerEvidence,
+    ) -> Result<Option<Self>> {
+        if meeting.processing.status != ProcessingStatus::Done {
             return Ok(None);
         }
-        Ok(group_evidence(meeting, id)?.filter(|e| e.centroid.is_some()))
+        let Some(speaker) = meeting.speaker(id) else {
+            return Ok(None);
+        };
+        if speaker.assignment == Assignment::Confirmed
+            || speaker.centroid.is_none()
+            || review_dismissed(meeting, id)
+            || is_grouped_member(meeting, id)
+        {
+            return Ok(None);
+        }
+        Ok(group_evidence_with(meeting, id, evidence)?.filter(|e| e.centroid.is_some()))
     }
 
     fn candidate(self, model: &str, talk_s: f64) -> Result<Candidate> {
         let vector = match self.centroid.filter(|c| c.model == model) {
-            Some(c) => identity::usable_vector(&c.vector_b64, c.dim)?
-                .filter(|v| v.iter().any(|x| *x != 0.0)),
+            Some(c) => identity::usable_vector(&c.vector_b64, c.dim)?.and_then(vector_with_norm),
             None => None,
         };
         Ok(Candidate {
@@ -105,7 +143,11 @@ impl GroupEvidence {
     }
 }
 
-fn group_evidence(meeting: &Meeting, speaker_id: SpeakerId) -> Result<Option<GroupEvidence>> {
+fn group_evidence_with(
+    meeting: &Meeting,
+    speaker_id: SpeakerId,
+    evidence: &super::UserSpeakerEvidence,
+) -> Result<Option<GroupEvidence>> {
     let Some(speaker) = meeting.speaker(speaker_id) else {
         return Ok(None);
     };
@@ -113,7 +155,6 @@ fn group_evidence(meeting: &Meeting, speaker_id: SpeakerId) -> Result<Option<Gro
         return Ok(None);
     }
     let group = group_of(meeting, speaker_id);
-    let evidence = super::UserSpeakerEvidence::of(meeting);
     let lines = evidence.lines(speaker_id);
     let members: Vec<_> = group
         .into_iter()
@@ -171,8 +212,13 @@ fn group_evidence(meeting: &Meeting, speaker_id: SpeakerId) -> Result<Option<Gro
     }))
 }
 
-fn candidate(meeting: &Meeting, speaker_id: SpeakerId, model: &str) -> Result<Option<Candidate>> {
-    group_evidence(meeting, speaker_id)?
+fn candidate_with(
+    meeting: &Meeting,
+    speaker_id: SpeakerId,
+    model: &str,
+    evidence: &super::UserSpeakerEvidence,
+) -> Result<Option<Candidate>> {
+    group_evidence_with(meeting, speaker_id, evidence)?
         .map(|e| e.candidate(model, effective_talk_s(meeting, speaker_id)))
         .transpose()
 }
@@ -184,8 +230,8 @@ fn similar(a: &Candidate, b: &Candidate, min: f32) -> bool {
     {
         return false;
     }
-    matches!((&a.vector, &b.vector), (Some(a), Some(b))
-        if a.len() == b.len() && identity::cosine(a, b) >= min)
+    matches!((&a.vector, &b.vector), (Some((av, na)), Some((bv, nb)))
+        if av.len() == bv.len() && cosine_with_norms(av, *na, bv, *nb) >= min)
 }
 
 /// Complete-link groups (every member matches every other member) prevent
@@ -208,6 +254,8 @@ pub(super) fn identity_groups_using(
     files: &mut ReviewFiles<'_>,
 ) -> Result<Vec<IdentityGroup>> {
     let mut candidates = Vec::new();
+    let mut evidence_by_meeting: HashMap<MeetingId, super::UserSpeakerEvidence> = HashMap::new();
+    let mut settled_people: HashMap<PersonId, bool> = HashMap::new();
     for item in entries
         .iter()
         .filter(|e| !e.without_transcript)
@@ -216,10 +264,13 @@ pub(super) fn identity_groups_using(
         let Ok((_, meeting)) = files.find(&item.meeting_id) else {
             continue;
         };
-        let Some(candidate) = candidate(meeting, item.speaker_id, model)? else {
+        let evidence = evidence_by_meeting
+            .entry(meeting.id.clone())
+            .or_insert_with(|| super::UserSpeakerEvidence::of(meeting));
+        let Some(candidate) = candidate_with(meeting, item.speaker_id, model, evidence)? else {
             continue;
         };
-        if settled_auto_name(lib, meeting, item.speaker_id) {
+        if settled_auto_name_cached(lib, meeting, item.speaker_id, &mut settled_people) {
             continue;
         }
         candidates.push(candidate);
@@ -227,16 +278,27 @@ pub(super) fn identity_groups_using(
     group_candidates(candidates, thresholds)
 }
 
-/// A pending index write can leave a newly trusted automatic name in the
-/// candidate list. Keep the occurrence visible, but exclude it from groups.
-pub(super) fn settled_auto_name(lib: &Library, meeting: &Meeting, id: SpeakerId) -> bool {
+fn settled_auto_name_cached(
+    lib: &Library,
+    meeting: &Meeting,
+    id: SpeakerId,
+    cache: &mut HashMap<PersonId, bool>,
+) -> bool {
     meeting.speaker(id).is_some_and(|speaker| {
         speaker.assignment == Assignment::Auto
             && speaker.person_id.as_ref().is_some_and(|person| {
-                lib.load_person(person)
-                    .is_ok_and(|person| !person.needs_review)
+                *cache.entry(person.clone()).or_insert_with(|| {
+                    lib.load_person(person)
+                        .is_ok_and(|person| !person.needs_review)
+                })
             })
     })
+}
+
+/// A pending index write can leave a newly trusted automatic name in the
+/// candidate list. Keep the occurrence visible, but exclude it from groups.
+pub(super) fn settled_auto_name(lib: &Library, meeting: &Meeting, id: SpeakerId) -> bool {
+    settled_auto_name_cached(lib, meeting, id, &mut HashMap::new())
 }
 
 pub(super) fn indexed_groups(
@@ -252,7 +314,7 @@ pub(super) fn indexed_groups(
 }
 
 struct ClusterLayout {
-    key: String,
+    key: [u8; 32],
     groups: Vec<Vec<usize>>,
 }
 
@@ -267,15 +329,40 @@ thread_local! {
     pub(crate) static CLUSTER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn cluster_layout_key(candidates: &[(usize, &Candidate)], min: f32) -> [u8; 32] {
+    // Stream raw length-prefixed bytes directly into SHA-256 instead of
+    // JSON-serialising megabytes of float vectors on every call.
+    let mut h = Sha256::new();
+    h.update(min.to_le_bytes());
+    h.update((candidates.len() as u64).to_le_bytes());
+    for (_, c) in candidates {
+        let mid = c.occurrence.meeting_id.as_str().as_bytes();
+        h.update((mid.len() as u64).to_le_bytes());
+        h.update(mid);
+        h.update(c.occurrence.speaker_id.number().to_le_bytes());
+        match &c.vector {
+            Some((v, _)) => {
+                h.update([1u8]);
+                h.update((v.len() as u64).to_le_bytes());
+                for x in v {
+                    h.update(x.to_le_bytes());
+                }
+            }
+            None => h.update([0u8]),
+        }
+        h.update((c.separated.len() as u64).to_le_bytes());
+        for s in &c.separated {
+            h.update(s.number().to_le_bytes());
+        }
+    }
+    h.finalize().into()
+}
+
 fn cluster_layout(candidates: &[(usize, &Candidate)], min: f32) -> Result<Vec<Vec<usize>>> {
     if candidates.len() < 2 {
         return Ok((0..candidates.len()).map(|i| vec![i]).collect());
     }
-    let inputs: Vec<_> = candidates
-        .iter()
-        .map(|(_, c)| (c.occurrence.key(), &c.vector, &c.separated))
-        .collect();
-    let key = review_revision(&(min, inputs))?;
+    let key = cluster_layout_key(candidates, min);
     let mut cache = CLUSTER_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cached) = cache.iter().find(|cached| cached.key == key) {
         return Ok(cached.groups.clone());
@@ -484,4 +571,41 @@ pub fn identify_batch(
             .map(|(occurrence, _)| occurrence.clone())
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cosine_with_norms_matches_identity_cosine_at_boundary_and_subnormals() {
+        // Exact threshold boundary pair where rounding normalized f32 components
+        // would drop below 0.90f32 whereas `identity::cosine` evaluates to 0.90f32.
+        let a = vec![1.0f32, 3.0];
+        let b = vec![-0.128_916_58f32, 0.991_655_47];
+        let (av, na) = vector_with_norm(a.clone()).expect("norm a");
+        let (bv, nb) = vector_with_norm(b.clone()).expect("norm b");
+        let fast = cosine_with_norms(&av, na, &bv, nb);
+        let reference = identity::cosine(&a, &b);
+        assert_eq!(fast.to_bits(), reference.to_bits());
+        assert!(fast >= 0.90f32, "expected >= 0.90, got {fast}");
+
+        // Tiny subnormal embeddings where `(1.0 / norm) as f32` would overflow
+        // to +Inf and poison 0.0 components into NaN.
+        let tiny = vec![1e-40f32, 0.0, 2e-40, 0.0, 3e-40];
+        let (tv, nt) = vector_with_norm(tiny.clone()).expect("subnormal norm");
+        let fast_tiny = cosine_with_norms(&tv, nt, &tv, nt);
+        let ref_tiny = identity::cosine(&tiny, &tiny);
+        assert_eq!(fast_tiny.to_bits(), ref_tiny.to_bits());
+        assert!((fast_tiny - 1.0).abs() < 1e-6);
+
+        // Very large finite embeddings and zero vectors.
+        let huge = vec![1e38f32, -1e38, 0.0, 1e38];
+        let (hv, nh) = vector_with_norm(huge.clone()).expect("huge norm");
+        assert_eq!(
+            cosine_with_norms(&hv, nh, &hv, nh).to_bits(),
+            identity::cosine(&huge, &huge).to_bits()
+        );
+        assert!(vector_with_norm(vec![0.0; 4]).is_none());
+    }
 }

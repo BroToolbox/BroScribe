@@ -104,7 +104,7 @@ impl RecordingReferences {
                 _ => root.to_owned(),
             }));
         for dir in folders {
-            let meeting = match lib.load_meeting_candidate(&dir) {
+            let meeting = match lib.load_meeting_candidate_without_words(&dir) {
                 Ok(Some(meeting)) => meeting,
                 Ok(None) if !cleanup::present_or_unknown(&dir.join(crate::paths::MEETING_JSON)) => {
                     continue;

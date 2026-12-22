@@ -622,6 +622,4 @@ fn order(meeting: &Meeting) -> Vec<usize> {
     order
 }
 
-fn fold(s: &str) -> String {
-    s.trim().to_lowercase()
-}
+use crate::fold;

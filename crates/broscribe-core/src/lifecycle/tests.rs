@@ -5966,3 +5966,32 @@ fn p3a_tolerant_meeting_lookup_isolates_inaccessible_branch() {
         );
     }
 }
+
+#[test]
+fn remember_delete_refusal_checked_rejects_under_writer_lock_without_mutating_pending() {
+    let fx = Fx::new();
+    let m = meeting("m-009911", Handling::Copy, "audio.m4a");
+    fx.save(&m);
+    let ledger_path =
+        ledger::Store::library(fx.lib.root()).file(&ledger::Owner::Meeting(m.id.clone()));
+    fs::write(&ledger_path, b"{ damaged ledger").unwrap();
+
+    let target = cleanup::Target::Meeting(m.id.clone());
+    assert!(
+        cleanup::pending_entry(fx.lib.root(), &target)
+            .unwrap()
+            .is_none()
+    );
+
+    let err = remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &m.id, || {
+        Err(Error::InvalidInput("mismatched library".into()))
+    })
+    .expect_err("rejecting admission callback must fail under writer lock");
+    assert_eq!(err.code(), "invalid_input");
+    assert!(
+        cleanup::pending_entry(fx.lib.root(), &target)
+            .unwrap()
+            .is_none(),
+        "rejected admission must leave pending cleanup records unchanged"
+    );
+}

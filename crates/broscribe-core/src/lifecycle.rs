@@ -3097,6 +3097,18 @@ pub fn remember_delete_refusal(
     opts: &DeleteOptions,
     id: &MeetingId,
 ) -> Result<DeleteReport> {
+    remember_delete_refusal_checked(lib, probe, opts, id, || Ok(()))
+}
+
+/// [`remember_delete_refusal`] with a caller-supplied admission check evaluated
+/// under the writer lock before reconciling any saved refusal record.
+pub fn remember_delete_refusal_checked(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    opts: &DeleteOptions,
+    id: &MeetingId,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<DeleteReport> {
     let preview = delete_plan(lib, probe, opts, id)?;
     let target = Target::Meeting(id.clone());
     let saved_refusal = cleanup::pending_entry(lib.root(), &target)?
@@ -3110,7 +3122,7 @@ pub fn remember_delete_refusal(
     {
         return Ok(preview);
     }
-    recheck_delete_preview(lib, probe, opts, id, || Ok(()))
+    recheck_delete_preview(lib, probe, opts, id, check)
 }
 
 fn is_owned_delete_preview(lib: &Library, entry: &cleanup::PendingEntry) -> bool {

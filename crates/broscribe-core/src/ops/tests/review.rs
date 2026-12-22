@@ -62,7 +62,14 @@ fn line(id: u32, speaker: u32, start: f64, end: f64, text: &str) -> Segment {
 }
 
 fn clips(m: &Meeting, n: u32) -> Vec<(f64, f64, String)> {
-    sample_clips(m, sid(n))
+    let direct = sample_clips(m, sid(n));
+    let projected = MeetingSampleClips::new(m);
+    assert_eq!(projected.sample_clips(sid(n)), direct);
+    assert_eq!(
+        projected.first_segment(sid(n)),
+        first_speaker_segment(m, sid(n))
+    );
+    direct
         .into_iter()
         .map(|c| (c.start, c.end, c.text))
         .collect()

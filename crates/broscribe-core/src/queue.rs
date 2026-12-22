@@ -1306,7 +1306,11 @@ impl Queue {
         let mut jobs = Vec::new();
         let mut invalid = Vec::new();
         for entry in entries.into_iter().flatten() {
-            let entry = entry.map_err(|e| Error::io_at(&self.dir, e))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io_at(&self.dir, e)),
+            };
             let Some(id) = entry
                 .file_name()
                 .to_str()
@@ -1616,10 +1620,15 @@ impl Queue {
     /// The job's current record; `not_found` if it does not exist.
     pub fn get(&self, id: &JobId) -> Result<Job> {
         let path = self.job_dir(id).join(JOB_JSON);
-        let mut job: Job = fsutil::read_json(&path).map_err(|e| match e {
-            Error::NotFound(_) => Error::NotFound(format!("job {id}")),
-            e => e,
-        })?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(Error::NotFound(format!("job {id}")));
+            }
+            Err(e) => return Err(Error::io_at(&path, e)),
+        };
+        let mut job: Job = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Schema(format!("{}: {e}", path.display())))?;
         if job.id != *id || JobId::for_key(&job.kind, &job.key) != *id {
             return Err(Error::Schema(format!(
                 "{} has inconsistent job identifiers",
@@ -1644,10 +1653,16 @@ impl Queue {
 
     /// Every readable job of `kind`, oldest first (`(created_at, id)`).
     pub fn list(&self, kind: &str) -> Result<Vec<Job>> {
+        self.list_kinds(&[kind])
+    }
+
+    /// Every readable job whose `kind` is in `kinds`, in a single queue
+    /// snapshot, oldest first (`(created_at, id)`).
+    pub fn list_kinds(&self, kinds: &[&str]) -> Result<Vec<Job>> {
         Ok(self
             .all_jobs()?
             .into_iter()
-            .filter(|j| j.kind == kind)
+            .filter(|j| kinds.contains(&j.kind.as_str()))
             .collect())
     }
 

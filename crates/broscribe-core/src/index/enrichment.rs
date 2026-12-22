@@ -20,15 +20,15 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
-use super::{Index, db, enum_str, fold, fts_query};
+use super::search::{bad_row, parse_enum, timestamp};
+use super::{Index, action_status_str, db, enum_str, fold, fts_query, status_source_str};
 use crate::render::{self, PeopleLookup};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
-use crate::{Error, MeetingId, PersonId, Result, SpeakerId};
+use crate::{MeetingId, PersonId, Result, SpeakerId};
 
 /// Tables holding one meeting's generated-content rows (FTS excluded).
 pub(super) const TABLES: &[&str] = &[
@@ -153,27 +153,46 @@ pub(super) fn delete_rows(conn: &Connection, id: &str) -> Result<()> {
 /// Writes the meeting's enrichment and template-result rows (its `speakers`
 /// rows must already be written) and their FTS entries. Rows are deleted by
 /// the caller first. Only writers call this, and they hold the current
-/// layout.
-pub(super) fn write_rows(conn: &Connection, m: &Meeting) -> Result<()> {
+/// layout. Reuses caller-computed `window_rev` and `attr_rev` to avoid
+/// recomputing windowing and SHA-256 per generated artifact.
+pub(super) fn write_rows(
+    conn: &Connection,
+    m: &Meeting,
+    window_rev: &str,
+    attr_rev: Option<&str>,
+) -> Result<()> {
     let id = m.id.as_str();
-    for r in &m.template_results {
-        conn.execute(
-            "INSERT OR REPLACE INTO template_results(meeting_id, template_id, template_name,
-                                                    stale, revision, markdown)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
+    let computed_attr;
+    let attr = match attr_rev {
+        Some(a) => a,
+        None if !m.template_results.is_empty() || m.enrichment.is_some() => {
+            computed_attr = crate::ops::attribution_revision(m);
+            &computed_attr
+        }
+        None => "",
+    };
+    if !m.template_results.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO template_results(meeting_id, template_id, template_name,
+                                                        stale, revision, markdown)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(db)?;
+        for r in &m.template_results {
+            stmt.execute(params![
                 id,
                 r.template_id,
                 r.template_name,
-                crate::ops::template_is_stale(m, r),
+                crate::ops::generated_is_stale_with(r, window_rev, attr),
                 r.revision,
                 shown_speakers(m, &line_tokens(&r.line_people, &r.markdown)),
-            ],
-        )
-        .map_err(db)?;
+            ])
+            .map_err(db)?;
+        }
     }
     let Some(e) = &m.enrichment else {
-        return refresh_fts(conn, id);
+        return refresh_fts_inner(conn, id, false);
     };
     // Speaker references are stored as the shown speaker (a grouped member's
     // group), whose `speakers` row exists.
@@ -183,48 +202,65 @@ pub(super) fn write_rows(conn: &Connection, m: &Meeting) -> Result<()> {
     let name =
         |n: &Option<String>| line_name_token(lp, n.as_deref()).map(|t| shown_speakers(m, &t));
     let summary = prose(&e.summary);
-    conn.execute(
-        "INSERT INTO enrichments(meeting_id, provider, model, created_at, stale, revision, summary,
-                                 requested_model, model_reported)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO enrichments(meeting_id, provider, model, created_at, stale, revision, summary,
+                                         requested_model, model_reported)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(db)?;
+        stmt.execute(params![
             id,
             e.provider,
             e.model,
             e.created_at.to_rfc3339(),
-            crate::ops::enrichment_is_stale(m),
+            crate::ops::generated_is_stale_with(e, window_rev, attr),
             e.revision,
             summary,
             e.requested_model,
             e.model_reported,
-        ],
-    )
-    .map_err(db)?;
-    for (table, column, labels) in [
-        ("topics", "topic", &e.topics),
-        ("keywords", "keyword", &e.keywords),
-    ] {
-        for label in labels {
-            let folded = fold(label);
-            if folded.is_empty() {
-                continue;
-            }
-            conn.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO {table}(meeting_id, {column}, {column}_fold)
-                     VALUES (?1, ?2, ?3)"
-                ),
-                params![id, label.trim(), folded],
+        ])
+        .map_err(db)?;
+    }
+    if !e.topics.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO topics(meeting_id, topic, topic_fold) VALUES (?1, ?2, ?3)",
             )
             .map_err(db)?;
+        for label in &e.topics {
+            let folded = fold(label);
+            if !folded.is_empty() {
+                stmt.execute(params![id, label.trim(), folded])
+                    .map_err(db)?;
+            }
         }
     }
-    for (ord, d) in e.decisions.iter().enumerate() {
-        conn.execute(
-            "INSERT OR REPLACE INTO decisions(meeting_id, decision_id, ord, text, at_s,
-                                              by_speaker, by_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
+    if !e.keywords.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO keywords(meeting_id, keyword, keyword_fold) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(db)?;
+        for label in &e.keywords {
+            let folded = fold(label);
+            if !folded.is_empty() {
+                stmt.execute(params![id, label.trim(), folded])
+                    .map_err(db)?;
+            }
+        }
+    }
+    if !e.decisions.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO decisions(meeting_id, decision_id, ord, text, at_s,
+                                                  by_speaker, by_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(db)?;
+        for (ord, d) in e.decisions.iter().enumerate() {
+            stmt.execute(params![
                 id,
                 d.id,
                 i64::try_from(ord).unwrap_or(i64::MAX),
@@ -232,18 +268,22 @@ pub(super) fn write_rows(conn: &Connection, m: &Meeting) -> Result<()> {
                 d.at_s,
                 shown(d.by_speaker),
                 name(&d.by_name),
-            ],
-        )
-        .map_err(db)?;
+            ])
+            .map_err(db)?;
+        }
     }
-    for (ord, a) in e.actions.iter().enumerate() {
-        let owner_name = name(&a.owner_name);
-        conn.execute(
-            "INSERT OR REPLACE INTO actions(meeting_id, action_id, ord, text, at_s, owner_speaker,
-                                            owner_name, owner_name_fold, due, status,
-                                            status_source, status_updated_at, stale)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
+    if !e.actions.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO actions(meeting_id, action_id, ord, text, at_s, owner_speaker,
+                                                owner_name, owner_name_fold, due, status,
+                                                status_source, status_updated_at, stale)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )
+            .map_err(db)?;
+        for (ord, a) in e.actions.iter().enumerate() {
+            let owner_name = name(&a.owner_name);
+            stmt.execute(params![
                 id,
                 a.id,
                 i64::try_from(ord).unwrap_or(i64::MAX),
@@ -253,15 +293,15 @@ pub(super) fn write_rows(conn: &Connection, m: &Meeting) -> Result<()> {
                 owner_name,
                 owner_name.as_deref().map(fold),
                 a.due.map(|d| d.format("%Y-%m-%d").to_string()),
-                enum_str(&a.status)?,
-                enum_str(&a.status_source)?,
+                action_status_str(a.status),
+                status_source_str(a.status_source),
                 a.status_updated_at.map(|t| t.to_rfc3339()),
                 a.stale,
-            ],
-        )
-        .map_err(db)?;
+            ])
+            .map_err(db)?;
+        }
     }
-    refresh_fts(conn, id)
+    refresh_fts_inner(conn, id, false)
 }
 
 /// Prose with its `{{S#}}` placeholders rewritten to the shown speaker.
@@ -328,19 +368,27 @@ fn token_people(text: &str, out: &mut Vec<String>) {
 /// enrichment's summary, decisions and actions, and every template result,
 /// with or without an enrichment. Writers only (current layout).
 pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("DELETE FROM enrichment_fts WHERE meeting_id = ?1", [id])
-        .map_err(db)?;
+    refresh_fts_inner(conn, id, true)
+}
+
+fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
+    if delete_existing {
+        conn.prepare_cached("DELETE FROM enrichment_fts WHERE meeting_id = ?1")
+            .map_err(db)?
+            .execute([id])
+            .map_err(db)?;
+    }
     let summary: Option<String> = conn
-        .query_row(
-            "SELECT summary FROM enrichments WHERE meeting_id = ?1",
-            [id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT summary FROM enrichments WHERE meeting_id = ?1")
+        .map_err(db)?
+        .query_row([id], |r| r.get(0))
         .optional()
         .map_err(db)?;
     let templates: Vec<(String, String)> = {
         let mut stmt = conn
-            .prepare("SELECT template_id, markdown FROM template_results WHERE meeting_id = ?1")
+            .prepare_cached(
+                "SELECT template_id, markdown FROM template_results WHERE meeting_id = ?1",
+            )
             .map_err(db)?;
         stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(db)?
@@ -365,7 +413,7 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
             "SELECT action_id, text FROM actions WHERE meeting_id = ?1",
         ),
     ] {
-        let mut stmt = conn.prepare(sql).map_err(db)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
         let items: Vec<(String, String)> = stmt
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(db)?
@@ -380,12 +428,15 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
             rows.push(("template", template, names.substitute(&markdown)));
         }
     }
-    for (kind, item, text) in rows {
-        conn.execute(
-            "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
-            params![id, kind, item, text],
-        )
-        .map_err(db)?;
+    if !rows.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(db)?;
+        for (kind, item, text) in rows {
+            stmt.execute(params![id, kind, item, text]).map_err(db)?;
+        }
     }
     Ok(())
 }
@@ -413,12 +464,14 @@ impl Names {
     ) -> Result<Self> {
         let meeting_id = MeetingId::parse(id).map_err(|e| bad_row("meeting ID", e))?;
         let mut meeting = Meeting::new(meeting_id, Source::Import, crate::schema::now());
-        let track = if labels { "track" } else { "''" };
         let mut stmt = conn
-            .prepare(&format!(
-                "SELECT speaker_id, person_id, assignment, {track} FROM speakers
+            .prepare_cached(if labels {
+                "SELECT speaker_id, person_id, assignment, track FROM speakers
                  WHERE meeting_id = ?1"
-            ))
+            } else {
+                "SELECT speaker_id, person_id, assignment, '' FROM speakers
+                 WHERE meeting_id = ?1"
+            })
             .map_err(db)?;
         let rows: Vec<(String, Option<String>, String, String)> = stmt
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -438,15 +491,15 @@ impl Names {
         }
         if labels {
             meeting.setup = conn
-                .query_row("SELECT setup FROM meetings WHERE id = ?1", [id], |r| {
-                    r.get::<_, Option<String>>(0)
-                })
+                .prepare_cached("SELECT setup FROM meetings WHERE id = ?1")
+                .map_err(db)?
+                .query_row([id], |r| r.get::<_, Option<String>>(0))
                 .optional()
                 .map_err(db)?
                 .flatten();
         }
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, is_self FROM people WHERE id IN (
                      SELECT person_id FROM speakers WHERE meeting_id = ?1)",
             )
@@ -469,7 +522,7 @@ impl Names {
             queries.push("SELECT markdown FROM template_results WHERE meeting_id = ?1");
         }
         for sql in queries {
-            let mut stmt = conn.prepare(sql).map_err(db)?;
+            let mut stmt = conn.prepare_cached(sql).map_err(db)?;
             let texts: Vec<String> = stmt
                 .query_map([id], |r| r.get(0))
                 .map_err(db)?
@@ -891,7 +944,7 @@ impl Index {
 
     /// Action items, newest meeting first, in meeting order within one.
     pub fn list_actions(&self, q: &ActionQuery) -> Result<Vec<ActionItem>> {
-        self.read_snapshot(|| self.list_actions_in_snapshot(q))
+        self.read_snapshot_without_vectors(|| self.list_actions_in_snapshot(q))
     }
 
     fn list_actions_in_snapshot(&self, q: &ActionQuery) -> Result<Vec<ActionItem>> {
@@ -913,7 +966,7 @@ impl Index {
 
     /// Open actions for the entire day, including unassigned manual actions.
     pub fn open_actions_due_on(&self, date: NaiveDate) -> Result<Vec<ActionItem>> {
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             let query = ActionQuery {
                 status: Some(ActionStatus::Open),
                 ..Default::default()
@@ -935,7 +988,7 @@ impl Index {
         owner: PersonId,
         limit: usize,
     ) -> Result<(usize, Vec<ActionItem>)> {
-        self.read_snapshot(|| {
+        self.read_snapshot_without_vectors(|| {
             let query = ActionQuery {
                 status: Some(ActionStatus::Open),
                 owner: Some(owner),
@@ -1130,7 +1183,7 @@ impl Index {
 
     /// Decisions, newest meeting first, in meeting order within one.
     pub fn list_decisions(&self, q: &DecisionQuery) -> Result<Vec<DecisionItem>> {
-        self.read_snapshot(|| self.list_decisions_in_snapshot(q))
+        self.read_snapshot_without_vectors(|| self.list_decisions_in_snapshot(q))
     }
 
     fn list_decisions_in_snapshot(&self, q: &DecisionQuery) -> Result<Vec<DecisionItem>> {
@@ -1210,7 +1263,9 @@ impl Index {
                 _ => {
                     let mut stmt = self
                         .conn
-                        .prepare("SELECT topic FROM topics WHERE meeting_id = ?1 ORDER BY rowid")
+                        .prepare_cached(
+                            "SELECT topic FROM topics WHERE meeting_id = ?1 ORDER BY rowid",
+                        )
                         .map_err(db)?;
                     let t: Vec<String> = stmt
                         .query_map([&id], |r| r.get(0))
@@ -1242,16 +1297,4 @@ fn meeting_names<'a>(
         ));
     }
     Ok(&cache.as_ref().expect("filled above").1)
-}
-
-fn bad_row(what: &str, e: impl std::fmt::Display) -> Error {
-    Error::Schema(format!("index row holds an invalid {what}: {e}"))
-}
-
-fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc3339(s).map_err(|e| bad_row("timestamp", e))
-}
-
-fn parse_enum<T: DeserializeOwned>(s: String) -> Result<T> {
-    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| bad_row("value", e))
 }
