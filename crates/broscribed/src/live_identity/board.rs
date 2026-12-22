@@ -463,12 +463,22 @@ impl PreviewBoard {
         let mut voices: Vec<(u64, u32)> = Vec::new();
         let mut supported = 0u64;
         let mut total = 0u64;
+        // Preselect spans intersecting the turn once before walking each word,
+        // preserving exact span order for equal-support ties.
+        let turn_spans: Vec<_> = self.spans[i]
+            .iter()
+            .filter(|s| s.to > from && s.from < to)
+            .collect();
         for (a, b) in word_units(from, to, words) {
             let len = b - a;
             total += len;
             let mut per: Vec<((u64, u32), u64)> = Vec::new();
             let mut overlapped = 0u64;
-            for s in self.spans[i].iter().filter(|s| s.to > a && s.from < b) {
+            for s in turn_spans
+                .iter()
+                .copied()
+                .filter(|s| s.to > a && s.from < b)
+            {
                 let ov = s.to.min(b) - s.from.max(a);
                 if s.overlap {
                     overlapped += ov;

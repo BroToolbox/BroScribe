@@ -156,7 +156,7 @@ pub fn analyze_ephemeral_models(
     assemble(samples, regions?, label_turns(&diar?), None)
 }
 
-fn assemble(
+pub(crate) fn assemble(
     samples: &[f32],
     asr_regions: Vec<AsrRegion>,
     diar_segments: Vec<Turn>,
@@ -192,21 +192,30 @@ pub(crate) fn transcribe_regions(
     asr: &dyn Asr,
     languages: &[LanguageSpan],
 ) -> Result<Vec<AsrRegion>> {
-    let mut regions = Vec::new();
+    let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
     for seg in vad.segments(samples)? {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
-            for (start, end) in split_even(range, MAX_ASR_S) {
-                let audio = slice_s(samples, start, end);
-                let out = match lang {
-                    Some(l) => asr.transcribe_with(audio, Some(l))?,
-                    None => asr.transcribe(audio)?,
-                };
-                let words = tokens_to_words(&out.tokens, start);
-                regions.push(((start, end), words, out.text));
+            for piece in split_even(range, MAX_ASR_S) {
+                pieces.push((piece, lang));
             }
         }
     }
-    Ok(regions)
+    if pieces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inputs: Vec<(&[f32], Option<&str>)> = pieces
+        .iter()
+        .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
+        .collect();
+    let outputs = asr.transcribe_batch(&inputs)?;
+    Ok(pieces
+        .into_iter()
+        .zip(outputs)
+        .map(|(((start, end), _), out)| {
+            let words = tokens_to_words(&out.tokens, start);
+            ((start, end), words, out.text)
+        })
+        .collect())
 }
 
 /// Cuts `range` at language-span boundaries; pieces outside every span

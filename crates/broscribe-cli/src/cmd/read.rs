@@ -757,7 +757,11 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
     } else {
         lib.load_meeting_without_words(&id)?
     };
-    let people = lib.people_lookup()?;
+    let people = if a.speaker.is_some() {
+        lib.people_lookup()?
+    } else {
+        lib.people_lookup_for_meeting(&m)?
+    };
     let filter = TranscriptFilter {
         who: a
             .speaker
@@ -1071,7 +1075,7 @@ pub(crate) fn speaker_duplicates(
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
     let proven = ops::caption_proven(lib, &m)?;
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_meeting(&m)?;
     let duplicates = ops::duplicate_suggestions(&m, &model, thresholds.as_ref(), &proven)?
         .into_iter()
         .map(|d| DuplicateRow {

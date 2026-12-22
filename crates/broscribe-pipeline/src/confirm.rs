@@ -392,15 +392,17 @@ pub(crate) fn speaker_centroid_turns(
     }))
 }
 
-pub(crate) fn confirmation_samples_in(
-    lib: &Library,
-    decoders: &DecoderChain,
-    embedder: &dyn SpeakerEmbedder,
+pub(crate) struct ConfirmationPlan {
+    pub(crate) turns: Vec<Range>,
+    pub(crate) source: TrackSource,
+}
+
+pub(crate) fn confirmation_plan(
     meeting: &Meeting,
     speaker: SpeakerId,
     person: Option<&PersonId>,
     excluded: &[Range],
-) -> Result<Vec<ConfirmationSample>> {
+) -> Result<Option<ConfirmationPlan>> {
     if meeting.speaker(speaker).is_none() {
         return Err(broscribe_core::Error::NotFound(format!(
             "speaker {speaker} in meeting {}",
@@ -410,24 +412,60 @@ pub(crate) fn confirmation_samples_in(
     let speaker = broscribe_core::ops::effective_speaker(meeting, speaker);
     let turns = confirmation_turns(meeting, speaker, person, excluded);
     if turns.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some(source) = crate::audio::meeting_tracks(meeting).into_iter().find(|s| {
         meeting
             .speaker(speaker)
             .is_some_and(|speaker| speaker.track == s.track)
     }) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &source)? else {
-        return Ok(Vec::new());
-    };
-    let mut samples = embed_confirmation_turns(&audio, embedder, &turns, source.offset_s)?;
+    Ok(Some(ConfirmationPlan { turns, source }))
+}
+
+pub(crate) fn embed_confirmation_plan(
+    audio: &[f32],
+    embedder: &dyn SpeakerEmbedder,
+    meeting: &Meeting,
+    plan: &ConfirmationPlan,
+) -> Result<Vec<ConfirmationSample>> {
+    let mut samples = embed_confirmation_turns(audio, embedder, &plan.turns, plan.source.offset_s)?;
     for sample in &mut samples {
         // `ops::name_speaker` refuses them if the meeting is reanalysed.
         sample.namespace = Some(meeting.speaker_namespace.clone());
     }
     Ok(samples)
+}
+
+pub(crate) fn confirmation_samples_in(
+    lib: &Library,
+    decoders: &DecoderChain,
+    embedder: &dyn SpeakerEmbedder,
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: Option<&PersonId>,
+    excluded: &[Range],
+) -> Result<Vec<ConfirmationSample>> {
+    let Some(plan) = confirmation_plan(meeting, speaker, person, excluded)? else {
+        return Ok(Vec::new());
+    };
+    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &plan.source)? else {
+        return Ok(Vec::new());
+    };
+    embed_confirmation_plan(&audio, embedder, meeting, &plan)
+}
+
+pub(crate) fn resolve_confirmation_track_path(
+    lib: &Library,
+    meeting: &Meeting,
+    source: &TrackSource,
+) -> Result<std::path::PathBuf> {
+    if source.path.is_absolute() {
+        Ok(source.path.clone())
+    } else {
+        Ok(lib.meeting_dir(&meeting.id)?.join(&source.path))
+    }
 }
 
 pub(crate) fn decode_confirmation_track(
@@ -436,11 +474,7 @@ pub(crate) fn decode_confirmation_track(
     meeting: &Meeting,
     source: &TrackSource,
 ) -> Result<Option<Vec<f32>>> {
-    let path = if source.path.is_absolute() {
-        source.path.clone()
-    } else {
-        lib.meeting_dir(&meeting.id)?.join(&source.path)
-    };
+    let path = resolve_confirmation_track_path(lib, meeting, source)?;
     if !path.is_file() {
         return Ok(None);
     }

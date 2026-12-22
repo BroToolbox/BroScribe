@@ -1132,6 +1132,45 @@ impl Library {
         Ok(PeopleLookup::new(self.list_people()?))
     }
 
+    /// Loads only the person profiles referenced by `meeting` (speakers,
+    /// suggestions, line attributions, participants and live attributions),
+    /// avoiding reading every `people/*/person.md` in large libraries when no
+    /// name-based cross-library filter is active. Missing profiles are skipped;
+    /// unreadable existing profiles still surface as errors.
+    pub fn people_lookup_for_meeting(&self, meeting: &Meeting) -> Result<PeopleLookup> {
+        let mut ids: BTreeSet<&PersonId> = BTreeSet::new();
+        for s in &meeting.speakers {
+            if let Some(pid) = &s.person_id {
+                ids.insert(pid);
+            }
+            if let Some(sug) = &s.suggestion {
+                ids.insert(&sug.person_id);
+            }
+        }
+        for u in &meeting.utterance_people {
+            ids.insert(&u.person_id);
+        }
+        for p in &meeting.participants {
+            if let Some(pid) = &p.person_id {
+                ids.insert(pid);
+            }
+        }
+        for r in &meeting.live_attributions {
+            if let Some(pid) = &r.person_id {
+                ids.insert(pid);
+            }
+        }
+        let mut people = Vec::with_capacity(ids.len());
+        for pid in ids {
+            match self.load_person(pid) {
+                Ok(person) => people.push(person),
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(PeopleLookup::new(people))
+    }
+
     /// Prepares library-wide checks once for batch [`Self::preflight_meeting_record_update_with`]
     /// calls so planning across many meetings avoids reloading every `person.md`,
     /// reading the pending merge file, and canonicalizing the store root per meeting.

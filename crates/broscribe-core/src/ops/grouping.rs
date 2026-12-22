@@ -84,7 +84,9 @@ pub fn caption_proven(lib: &Library, meeting: &Meeting) -> Result<BTreeMap<Speak
     caption_proven_with(meeting, |person| lib.load_voiceprints(person))
 }
 
-pub(super) fn caption_proven_with(
+/// [`caption_proven`] with a caller-provided voiceprint loader so batch
+/// callers can cache loaded voiceprints across meetings.
+pub fn caption_proven_with(
     meeting: &Meeting,
     mut load: impl FnMut(&PersonId) -> Result<Voiceprints>,
 ) -> Result<BTreeMap<SpeakerId, PersonId>> {
@@ -911,6 +913,12 @@ pub struct AutoGroupOutcome {
     pub skipped: Option<String>,
 }
 
+enum AutoGroupIndex<'a> {
+    Direct(&'a mut Index),
+    Lazy(&'a mut Option<Index>),
+    Ephemeral,
+}
+
 /// Applies automatic grouping ([`apply_auto_groups`]) to an existing `done`
 /// meeting in this write; meetings not done or busy are skipped, not
 /// errors. Existing groups and `not_same` pairs are respected, so a second
@@ -922,7 +930,17 @@ pub fn auto_group_meeting(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<AutoGroupOutcome> {
-    let (out, _) = auto_group_meeting_inner(tx, Some(index), None, meeting_id, model, thresholds)?;
+    let mut vp_cache = std::collections::HashMap::new();
+    let (out, _) = auto_group_meeting_inner(
+        tx,
+        AutoGroupIndex::Direct(index),
+        None,
+        meeting_id,
+        model,
+        thresholds,
+        None,
+        &mut vp_cache,
+    )?;
     Ok(out)
 }
 
@@ -937,16 +955,85 @@ pub fn auto_group_meeting_if_changed(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
-    auto_group_meeting_inner(tx, None, dir_hint, meeting_id, model, thresholds)
+    let mut vp_cache = std::collections::HashMap::new();
+    auto_group_meeting_inner(
+        tx,
+        AutoGroupIndex::Ephemeral,
+        dir_hint,
+        meeting_id,
+        model,
+        thresholds,
+        None,
+        &mut vp_cache,
+    )
 }
 
+/// Per-entry outcome of [`auto_group_meetings_batch`].
+pub enum AutoGroupBatchItem {
+    Ok(AutoGroupOutcome, Option<TranscriptRevision>),
+    SkippedError { meeting_id: MeetingId, error: Error },
+}
+
+/// Applies [`auto_group_meeting_if_changed`] across a bounded batch of meetings
+/// inside one [`WriteTx`], reusing `tx`'s directory cache, a single preliminary
+/// [`crate::queue::ActiveJobSnapshot`], one voiceprint cache and at most one
+/// SQLite [`Index`] handle. Whenever a meeting actually changes, re-checks
+/// meeting idleness live under the queue claim fence before mutating files.
+pub fn auto_group_meetings_batch(
+    tx: &mut WriteTx<'_>,
+    entries: &[(Option<std::path::PathBuf>, MeetingId)],
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    continue_on_error: bool,
+) -> Result<Vec<AutoGroupBatchItem>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let active_jobs = crate::queue::Queue::open(tx.root())?.active_jobs()?;
+    let mut index: Option<Index> = None;
+    let mut vp_cache: std::collections::HashMap<PersonId, Voiceprints> =
+        std::collections::HashMap::new();
+    let mut results = Vec::with_capacity(entries.len());
+    for (dir_hint, meeting_id) in entries {
+        match auto_group_meeting_inner(
+            tx,
+            AutoGroupIndex::Lazy(&mut index),
+            dir_hint.as_deref(),
+            meeting_id,
+            model,
+            thresholds,
+            Some(&active_jobs),
+            &mut vp_cache,
+        ) {
+            Ok((outcome, publication)) => {
+                if publication.is_some() {
+                    // Weak-sample sync may have updated voiceprints on disk.
+                    vp_cache.clear();
+                }
+                results.push(AutoGroupBatchItem::Ok(outcome, publication));
+            }
+            Err(error) if continue_on_error => {
+                results.push(AutoGroupBatchItem::SkippedError {
+                    meeting_id: meeting_id.clone(),
+                    error,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn auto_group_meeting_inner(
     tx: &mut WriteTx<'_>,
-    index: Option<&mut Index>,
+    index_mode: AutoGroupIndex<'_>,
     dir_hint: Option<&Path>,
     meeting_id: &MeetingId,
     model: &str,
     thresholds: Option<&Thresholds>,
+    active_jobs: Option<&crate::queue::ActiveJobSnapshot>,
+    vp_cache: &mut std::collections::HashMap<PersonId, Voiceprints>,
 ) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
     let lib = tx.library().clone();
     let mut out = AutoGroupOutcome {
@@ -968,9 +1055,14 @@ fn auto_group_meeting_inner(
     out.speakers_before = count_shown(&meeting);
     out.speakers_after = out.speakers_before;
     let editable_err = match meeting.processing.status {
-        ProcessingStatus::Done => crate::queue::Queue::open(tx.root())?
-            .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
-            .err(),
+        ProcessingStatus::Done => match active_jobs {
+            Some(snapshot) => snapshot
+                .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
+                .err(),
+            None => crate::queue::Queue::open(tx.root())?
+                .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
+                .err(),
+        },
         ProcessingStatus::Failed => Some(Error::InvalidInput(format!(
             "{meeting_id} failed processing; reprocess it before changing its speakers"
         ))),
@@ -1003,7 +1095,14 @@ fn auto_group_meeting_inner(
         meeting.speakers.clone(),
         meeting.review_notes.clone(),
     );
-    let proven = caption_proven(&lib, &meeting)?;
+    let proven = caption_proven_with(&meeting, |pid| {
+        if let Some(cached) = vp_cache.get(pid) {
+            return Ok(cached.clone());
+        }
+        let loaded = lib.load_voiceprints(pid)?;
+        vp_cache.insert(pid.clone(), loaded.clone());
+        Ok(loaded)
+    })?;
     let change = apply_auto_groups(&mut meeting, model, thresholds, &proven)?;
     out.groups_added = change.groups_added;
     out.speakers_after = count_shown(&meeting);
@@ -1015,23 +1114,47 @@ fn auto_group_meeting_inner(
     if !changed {
         return Ok((out, None));
     }
-    // Reload the complete meeting (including per-word timings) before saving so
-    // the persisted file keeps all word timestamps intact.
-    let mut full = lib.load_meeting_at(&dir)?;
-    let _ = apply_auto_groups(&mut full, model, thresholds, &proven)?;
-    let renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
-    let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
-    mark_grouping_stale(&mut full);
-    match index {
-        Some(index) => save_and_index(tx, index, &mut full)?,
-        None => {
-            let mut opened = Index::open(tx.root())?;
-            save_and_index(tx, &mut opened, &mut full)?;
+    // Fence against concurrent job claims between the preliminary check and
+    // mutation by re-checking live idleness under the queue claim fence.
+    crate::cleanup::fenced(lib.root(), || {
+        if let Err(err) = crate::queue::Queue::open(lib.root())?
+            .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
+        {
+            return match err {
+                e @ Error::LibraryBusy(_) => {
+                    out.groups_added = 0;
+                    out.speakers_after = out.speakers_before;
+                    out.skipped = Some(e.to_string());
+                    Ok((out, None))
+                }
+                e => Err(e),
+            };
         }
-    }
-    super::sync_weak_samples(tx, &full, &renamed)?;
-    let revision = TranscriptRevision::capture(&full)?;
-    Ok((out, Some(revision)))
+        // Reload the complete meeting (including per-word timings) before saving so
+        // the persisted file keeps all word timestamps intact.
+        let mut full = lib.load_meeting_at(&dir)?;
+        let _ = apply_auto_groups(&mut full, model, thresholds, &proven)?;
+        let renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
+        let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
+        mark_grouping_stale(&mut full);
+        match index_mode {
+            AutoGroupIndex::Direct(idx) => save_and_index(tx, idx, &mut full)?,
+            AutoGroupIndex::Lazy(slot) => {
+                let idx = match slot {
+                    Some(idx) => idx,
+                    None => slot.insert(Index::open(tx.root())?),
+                };
+                save_and_index(tx, idx, &mut full)?;
+            }
+            AutoGroupIndex::Ephemeral => {
+                let mut opened = Index::open(tx.root())?;
+                save_and_index(tx, &mut opened, &mut full)?;
+            }
+        }
+        super::sync_weak_samples(tx, &full, &renamed)?;
+        let revision = TranscriptRevision::capture(&full)?;
+        Ok((out, Some(revision)))
+    })
 }
 
 fn has_rejected_kept(meeting: &Meeting) -> bool {

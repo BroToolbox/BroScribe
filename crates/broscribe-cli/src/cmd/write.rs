@@ -2158,33 +2158,60 @@ fn merge_auto(
     }
     let mut outcomes: Vec<Value> = Vec::new();
     let mut publications = Vec::new();
+    const AUTO_GROUP_BATCH: usize = 32;
+    let mut pending_batch: Vec<(Option<PathBuf>, MeetingId)> = Vec::new();
+    let flush_batch = |batch: &mut Vec<(Option<PathBuf>, MeetingId)>,
+                       outcomes: &mut Vec<Value>,
+                       publications: &mut Vec<broscribe_core::publication::TranscriptRevision>|
+     -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let items = if all {
+            lib.write_batch_turn(|tx| {
+                ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), true)
+            })?
+        } else {
+            lib.write(|tx| {
+                ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), false)
+            })?
+        };
+        batch.clear();
+        for item in items {
+            match item {
+                ops::AutoGroupBatchItem::Ok(outcome, publication) => {
+                    if (outcome.groups_added > 0
+                        || outcome.speakers_after != outcome.speakers_before)
+                        && let Some(publication) = publication
+                    {
+                        publications.push(publication);
+                    }
+                    outcomes.push(to_value(&outcome)?);
+                }
+                ops::AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+                    outcomes
+                        .push(json!({ "meeting_id": meeting_id, "skipped": error.to_string() }));
+                }
+            }
+        }
+        Ok(())
+    };
     for entry in ids {
-        let (dir, id) = match entry {
-            Ok(pair) => pair,
+        match entry {
+            Ok(pair) => {
+                pending_batch.push(pair);
+                if pending_batch.len() >= AUTO_GROUP_BATCH {
+                    flush_batch(&mut pending_batch, &mut outcomes, &mut publications)?;
+                }
+            }
             // Only with --all: an unreadable meeting folder is reported, not fatal.
             Err(e) => {
+                flush_batch(&mut pending_batch, &mut outcomes, &mut publications)?;
                 outcomes.push(json!({ "path_error": e }));
-                continue;
             }
-        };
-        let outcome = lib.write(|tx| {
-            ops::auto_group_meeting_if_changed(tx, dir.as_deref(), &id, &model, thresholds.as_ref())
-        });
-        let (outcome, publication) = match outcome {
-            Ok(o) => o,
-            Err(e) if all => {
-                outcomes.push(json!({ "meeting_id": id, "skipped": e.to_string() }));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        if (outcome.groups_added > 0 || outcome.speakers_after != outcome.speakers_before)
-            && let Some(publication) = publication
-        {
-            publications.push(publication);
         }
-        outcomes.push(to_value(&outcome)?);
     }
+    flush_batch(&mut pending_batch, &mut outcomes, &mut publications)?;
     if !publications.is_empty() {
         super::after_identity(ctx, lib, config, &publications);
     }

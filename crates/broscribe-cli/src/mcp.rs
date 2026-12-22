@@ -3734,7 +3734,11 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     } else {
         lib.load_meeting_without_words(&id)?
     };
-    let people = lib.people_lookup()?;
+    let people = if p.speaker.is_some() {
+        lib.people_lookup()?
+    } else {
+        lib.people_lookup_for_meeting(&meeting)?
+    };
     let filter = TranscriptFilter {
         who: p
             .speaker

@@ -28,11 +28,15 @@ const FEED_CHUNK: usize = 16_000;
 pub const RUNTIME: &str = "onnx";
 const PROVIDER: &str = "cpu";
 
+/// Default intra-op thread count per ONNX/GGML runtime. Because ASR and
+/// diarization run concurrently in two-track and single-track analysis, using
+/// half the available logical cores (clamped to `2..=8`) avoids thread-pool
+/// oversubscription on small machines while scaling on high-core CPUs.
 fn default_threads() -> i64 {
-    std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
-        .unwrap_or(6)
-        .clamp(2, 8) as i64
+        .unwrap_or(8);
+    (cores / 2).clamp(2, 8) as i64
 }
 
 /// Loads registry models from `<data_dir>/models/` through sherpa-onnx, or
@@ -298,6 +302,7 @@ fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
     Ok(SherpaAsr {
         recognizer,
         allow_untimed: false,
+        batch_size: 8,
     })
 }
 
@@ -320,6 +325,7 @@ fn moonshine(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
     Ok(SherpaAsr {
         recognizer,
         allow_untimed: true,
+        batch_size: 1,
     })
 }
 
@@ -584,6 +590,7 @@ pub(crate) fn split_long(
 pub struct SherpaAsr {
     recognizer: so::OfflineRecognizer,
     allow_untimed: bool,
+    batch_size: usize,
 }
 
 impl Asr for SherpaAsr {
@@ -606,6 +613,54 @@ impl Asr for SherpaAsr {
                 self.allow_untimed,
             )?,
         })
+    }
+
+    fn transcribe_batch(&self, items: &[(&[f32], Option<&str>)]) -> Result<Vec<AsrOutput>> {
+        if self.batch_size <= 1 || items.len() <= 1 {
+            return items
+                .iter()
+                .map(|&(samples, _)| self.transcribe(samples))
+                .collect();
+        }
+        let mut outputs: Vec<Option<AsrOutput>> = vec![None; items.len()];
+        let mut non_empty: Vec<usize> = Vec::with_capacity(items.len());
+        for (idx, &(samples, _)) in items.iter().enumerate() {
+            if samples.is_empty() {
+                outputs[idx] = Some(AsrOutput::default());
+            } else {
+                non_empty.push(idx);
+            }
+        }
+        // Sort by sample length so each batched encoder pass pads minimally,
+        // then scatter results back into the original segment order.
+        non_empty.sort_by_key(|&idx| items[idx].0.len());
+        for chunk in non_empty.chunks(self.batch_size) {
+            let streams: Vec<so::OfflineStream> = chunk
+                .iter()
+                .map(|&idx| {
+                    let stream = self.recognizer.create_stream();
+                    stream.accept_waveform(SAMPLE_RATE, items[idx].0);
+                    stream
+                })
+                .collect();
+            let refs: Vec<&so::OfflineStream> = streams.iter().collect();
+            self.recognizer.decode_multiple_streams(&refs);
+            for (&idx, stream) in chunk.iter().zip(&streams) {
+                let result = stream.get_result().ok_or_else(|| {
+                    Error::Inference("speech recognition returned no result".into())
+                })?;
+                outputs[idx] = Some(AsrOutput {
+                    text: result.text.trim().to_owned(),
+                    tokens: tokens_for_result(
+                        &result.tokens,
+                        result.timestamps.as_deref(),
+                        result.durations.as_deref(),
+                        self.allow_untimed,
+                    )?,
+                });
+            }
+        }
+        Ok(outputs.into_iter().map(|o| o.unwrap_or_default()).collect())
     }
 
     /// Hotwords need modified beam search, which this adapter never uses.

@@ -145,49 +145,84 @@ pub(crate) fn analyze_tracks_with(
             models.embedder.model_id()
         )));
     }
-    let broscribe_dsp::EchoResult {
-        mic: echo_mic,
-        report: echo_report,
-    } = broscribe_dsp::process_echo(
-        mic,
-        system,
-        rate,
-        handling.unwrap_or_else(|| EchoHandling::for_setup(setup)),
-        &EchoConfig::default(),
-    )
-    .map_err(|e| Error::Inference(e.to_string()))?;
-    // An untouched mic at the model rate stays borrowed: no whole-track copy.
-    // When resampling is needed, drop the high-rate AEC buffer immediately
-    // before resampling the system track or running inference.
-    let mic: std::borrow::Cow<'_, [f32]> = if rate == TARGET_RATE {
-        echo_mic
-    } else {
-        let resampled = broscribe_capture::resample::resample(
-            &echo_mic,
-            f64::from(rate),
-            f64::from(TARGET_RATE),
-        );
-        drop(echo_mic);
-        std::borrow::Cow::Owned(resampled)
-    };
-    let system = if rate == TARGET_RATE {
-        std::borrow::Cow::Borrowed(system)
-    } else {
-        std::borrow::Cow::Owned(broscribe_capture::resample::resample(
+    let effective_handling = handling.unwrap_or_else(|| EchoHandling::for_setup(setup));
+    let (echo_report, mic, mut mic_analysis, system_analysis) = if setup.is_room() || rate == 0 {
+        let broscribe_dsp::EchoResult {
+            mic: echo_mic,
+            report: echo_report,
+        } = broscribe_dsp::process_echo(
+            mic,
             system,
-            f64::from(rate),
-            f64::from(TARGET_RATE),
-        ))
-    };
-    // A non-room mic is one voice; its speakers are built below from the
-    // scoring embeddings, so its transcription embeds nothing.
-    let mut mic_analysis = if setup.is_room() {
-        analyze::analyze_with_languages(&mic, models, AnalyzeOptions::default(), languages)?
+            rate,
+            effective_handling,
+            &EchoConfig::default(),
+        )
+        .map_err(|e| Error::Inference(e.to_string()))?;
+        // An untouched mic at the model rate stays borrowed: no whole-track copy.
+        // When resampling is needed, drop the high-rate AEC buffer immediately
+        // before resampling the system track or running inference.
+        let mic = resample_to_target(echo_mic, rate);
+        let system = resample_borrowed_to_target(system, rate);
+        let mic_analysis =
+            analyze::analyze_with_languages(&mic, models, AnalyzeOptions::default(), languages)?;
+        let system_analysis =
+            analyze::analyze_with_languages(&system, models, AnalyzeOptions::default(), languages)?;
+        (echo_report, mic, mic_analysis, system_analysis)
     } else {
-        multitrack::one_voice_transcript(&mic, models, languages)?
+        // Non-room recording: the mic holds one voice (no diarization), while
+        // the system track needs diarization. System audio is read-only during
+        // echo cancellation and mic/system ASR, so system diarization runs
+        // concurrently with `process_echo` + mic ASR + system ASR.
+        let system_16k = resample_borrowed_to_target(system, rate);
+        let (front_res, diar_res) = std::thread::scope(|s| {
+            let diarizer = models.diarizer.as_mut();
+            let system_ref: &[f32] = &system_16k;
+            let diar_handle = s.spawn(move || diarizer.diarize(system_ref));
+            let front_res = (|| -> Result<_> {
+                let broscribe_dsp::EchoResult {
+                    mic: echo_mic,
+                    report: echo_report,
+                } = broscribe_dsp::process_echo(
+                    mic,
+                    system,
+                    rate,
+                    effective_handling,
+                    &EchoConfig::default(),
+                )
+                .map_err(|e| Error::Inference(e.to_string()))?;
+                let mic_16k = resample_to_target(echo_mic, rate);
+                // A non-room mic is one voice; its speakers are built below from
+                // the scoring embeddings, so its transcription embeds nothing.
+                let mic_analysis = multitrack::one_voice_transcript_with(
+                    &mic_16k,
+                    models.vad.as_mut(),
+                    models.asr.as_ref(),
+                    languages,
+                )?;
+                let system_regions = analyze::transcribe_regions(
+                    system_ref,
+                    models.vad.as_mut(),
+                    models.asr.as_ref(),
+                    languages,
+                )?;
+                Ok((echo_report, mic_16k, mic_analysis, system_regions))
+            })();
+            let diar_res = match diar_handle.join() {
+                Ok(res) => res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            (front_res, diar_res)
+        });
+        let (echo_report, mic_16k, mic_analysis, system_regions) = front_res?;
+        let system_diar = diar_res?;
+        let system_analysis = analyze::assemble(
+            &system_16k,
+            system_regions,
+            analyze::label_turns(&system_diar),
+            Some(models.embedder.as_ref()),
+        )?;
+        (echo_report, mic_16k, mic_analysis, system_analysis)
     };
-    let system_analysis =
-        analyze::analyze_with_languages(&system, models, AnalyzeOptions::default(), languages)?;
     if setup.is_room() {
         let mut merged = multitrack::empty();
         multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
@@ -389,6 +424,35 @@ pub(crate) fn analyze_tracks_with(
     multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
     multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
     Ok((merged, echo_report))
+}
+
+fn resample_to_target<'a>(
+    samples: std::borrow::Cow<'a, [f32]>,
+    rate: u32,
+) -> std::borrow::Cow<'a, [f32]> {
+    if rate == TARGET_RATE {
+        samples
+    } else {
+        let resampled = broscribe_capture::resample::resample(
+            &samples,
+            f64::from(rate),
+            f64::from(TARGET_RATE),
+        );
+        drop(samples);
+        std::borrow::Cow::Owned(resampled)
+    }
+}
+
+fn resample_borrowed_to_target(samples: &[f32], rate: u32) -> std::borrow::Cow<'_, [f32]> {
+    if rate == TARGET_RATE {
+        std::borrow::Cow::Borrowed(samples)
+    } else {
+        std::borrow::Cow::Owned(broscribe_capture::resample::resample(
+            samples,
+            f64::from(rate),
+            f64::from(TARGET_RATE),
+        ))
+    }
 }
 
 type EmbeddedPart = (crate::ranges::Range, Vec<f32>);
@@ -1163,17 +1227,53 @@ fn publish_pass(
         &system,
         analysis_timeline.sample_rate,
     )?;
-    let (analysis, echo) = analyze_tracks_with(
-        env,
-        &mic,
-        &system,
-        analysis_timeline.sample_rate,
-        setup,
-        session_echo_handling(&manifest.meta),
-        models,
-        languages,
-        &me,
-    )?;
+    // On the first final pass, stream-encode and verify the device-rate
+    // journal concurrently with 16 kHz echo cancellation and ML inference.
+    // Both operate on disjoint inputs (`timeline` vs in-memory `mic`/`system`),
+    // and the commit below still checks discard, Me-evidence and calendar fences
+    // after both finish.
+    let (analysis_res, encode_res) = if !provisional && recording.is_none() {
+        let stage = encoded.expect("final encoding path");
+        std::thread::scope(|s| {
+            let encode_handle =
+                s.spawn(|| encode_final(env.lib, env.decoders, lease, timeline, stage, encoder));
+            let analysis_res = analyze_tracks_with(
+                env,
+                &mic,
+                &system,
+                analysis_timeline.sample_rate,
+                setup,
+                session_echo_handling(&manifest.meta),
+                models,
+                languages,
+                &me,
+            );
+            let encode_res = match encode_handle.join() {
+                Ok(res) => Some(res),
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            (analysis_res, encode_res)
+        })
+    } else {
+        (
+            analyze_tracks_with(
+                env,
+                &mic,
+                &system,
+                analysis_timeline.sample_rate,
+                setup,
+                session_echo_handling(&manifest.meta),
+                models,
+                languages,
+                &me,
+            ),
+            None,
+        )
+    };
+    let (analysis, echo) = analysis_res?;
+    if let Some(encoded_rec) = encode_res {
+        *recording = Some(encoded_rec?);
+    }
     let mut meeting = Meeting::new(
         id.clone(),
         Source::Recording,
@@ -1349,15 +1449,6 @@ fn publish_pass(
             .map_err(|e| Error::Internal(format!("serialize echo report: {e}")))?,
     );
     if !provisional {
-        if recording.is_none() {
-            *recording = Some(encode_final(
-                env,
-                lease,
-                timeline,
-                encoded.expect("final encoding path"),
-                encoder,
-            )?);
-        }
         meeting.recording.clone_from(recording);
     }
     // Inference may have used attendee hotwords: if consent changed while it
@@ -1774,7 +1865,8 @@ fn recording_dir(
 /// Marks the output as soon as the encoder completes, before verification
 /// and the meeting commit.
 fn encode_final(
-    env: &Env<'_>,
+    lib: &Library,
+    decoders: &broscribe_platform::DecoderChain,
     lease: &LeaseHandle,
     timeline: &Timeline,
     stage: &crate::import::StagedAudio,
@@ -1782,11 +1874,9 @@ fn encode_final(
 ) -> Result<schema::Recording> {
     // Written in a private folder; the stage is that very file, marked
     // through its own handle ([`crate::import::StagedAudio::encode`]).
-    let mut report = stage.encode(env.lib, lease, |out| {
-        finalize::encode(timeline, out, encoder)
-    })?;
+    let mut report = stage.encode(lib, lease, |out| finalize::encode(timeline, out, encoder))?;
     report.path.clone_from(&stage.path);
-    finalize::verify(env.decoders, &report)?;
+    finalize::verify(decoders, &report)?;
     let (sha, bytes) = stage.sha256()?;
     Ok(crate::import::recording(
         &stage.path,

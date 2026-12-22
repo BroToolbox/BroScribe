@@ -1237,3 +1237,77 @@ fn auto_group_meeting_if_changed_rejects_noncanonical_backup_copy() {
     assert_eq!(after.title.as_deref(), Some("Canonical edited meeting"));
     assert!(after.speaker_groups.is_empty());
 }
+
+#[test]
+fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
+    let ma = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let mb = meeting(MB, 20, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    let (_tmp, lib) = setup(people(), vec![ma, mb]);
+
+    // Mark MB busy with a queued reprocess job so the batch skips it while still
+    // grouping MA.
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    lib.write(|tx| {
+        queue.enqueue(
+            tx,
+            crate::queue::REPROCESS_KIND,
+            MB,
+            serde_json::json!({ "meeting_id": MB }),
+        )
+    })
+    .unwrap();
+
+    let ma_dir = lib.meeting_dir(&mid(MA)).unwrap();
+    let mb_dir = lib.meeting_dir(&mid(MB)).unwrap();
+    let bogus_dir = lib.root().join("2026/01/backup");
+
+    let items = lib
+        .write(|tx| {
+            auto_group_meetings_batch(
+                tx,
+                &[
+                    (Some(ma_dir.clone()), mid(MA)),
+                    (Some(mb_dir.clone()), mid(MB)),
+                    (Some(bogus_dir.clone()), mid(MA)),
+                ],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+            )
+        })
+        .unwrap();
+
+    assert_eq!(items.len(), 3);
+    match &items[0] {
+        AutoGroupBatchItem::Ok(outcome, revision) => {
+            assert_eq!(outcome.groups_added, 1);
+            assert!(outcome.skipped.is_none());
+            assert!(revision.is_some());
+        }
+        AutoGroupBatchItem::SkippedError { error, .. } => panic!("MA should group: {error}"),
+    }
+    match &items[1] {
+        AutoGroupBatchItem::Ok(outcome, revision) => {
+            assert_eq!(outcome.groups_added, 0);
+            assert!(outcome.skipped.is_some(), "busy MB must be skipped");
+            assert!(revision.is_none());
+        }
+        AutoGroupBatchItem::SkippedError { error, .. } => panic!("MB should skip cleanly: {error}"),
+    }
+    match &items[2] {
+        AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+            assert_eq!(*meeting_id, mid(MA));
+            assert_eq!(error.code(), "invalid_input");
+        }
+        AutoGroupBatchItem::Ok(outcome, _) => {
+            panic!("bogus dir hint must be rejected, got {outcome:?}")
+        }
+    }
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap().speaker_groups.len(), 1);
+    assert!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker_groups
+            .is_empty()
+    );
+}

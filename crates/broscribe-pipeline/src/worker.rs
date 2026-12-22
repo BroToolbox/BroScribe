@@ -80,8 +80,8 @@ use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batche
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
 use crate::confirm::{
-    confirmation_samples_in, decode_confirmation_track, embed_confirmation_turns,
-    speaker_centroid_turns,
+    confirmation_plan, embed_confirmation_plan, embed_confirmation_turns,
+    resolve_confirmation_track_path, speaker_centroid_turns,
 };
 use crate::enrich::{ENRICH_KIND, QueuedRun};
 use crate::import::{
@@ -294,6 +294,14 @@ enum Outcome {
     Busy,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecodedTrackKey {
+    path: PathBuf,
+    version: broscribe_core::cleanup::FileVersion,
+    track_index: usize,
+    sha256: String,
+}
+
 #[derive(Default)]
 pub(crate) struct WorkerModels {
     meeting: Option<(broscribe_core::config::Profile, ModelSet)>,
@@ -303,16 +311,31 @@ pub(crate) struct WorkerModels {
         crate::vectors::LocalTextModelKey,
         std::sync::Arc<crate::vectors::TextModel>,
     )>,
+    /// Single-entry decoded PCM cache reused across consecutive confirmation
+    /// jobs targeting the same track, bracketed by [`broscribe_core::cleanup::FileVersion`]
+    /// so replaced or rewritten audio never hits a stale entry.
+    decoded_track: Option<(DecodedTrackKey, Arc<Vec<f32>>)>,
 }
 
 impl WorkerModels {
-    /// Release all cached model sets before heavy non-ML stages so two
-    /// multi-GB runtimes never coexist in RAM.
-    fn drop_all(&mut self) {
+    /// Release all cached ML runtimes (keeping any confirmation PCM cache intact
+    /// when only switching to the lightweight speaker embedder).
+    fn drop_models(&mut self) {
         self.meeting = None;
         self.speech = None;
         self.embedder = None;
         self.text = None;
+    }
+
+    fn clear_decoded_track(&mut self) {
+        self.decoded_track = None;
+    }
+
+    /// Release all cached model sets and decoded track buffers before heavy
+    /// non-ML stages so two multi-GB runtimes never coexist in RAM.
+    fn drop_all(&mut self) {
+        self.drop_models();
+        self.clear_decoded_track();
     }
 
     pub(crate) fn meeting_for(
@@ -320,6 +343,7 @@ impl WorkerModels {
         provider: &dyn ModelProvider,
         profile: &broscribe_core::config::Profile,
     ) -> Result<&mut ModelSet> {
+        self.clear_decoded_track();
         let reuse = self.meeting.as_ref().is_some_and(|(p, _)| p == profile);
         if !reuse {
             self.drop_all();
@@ -334,6 +358,7 @@ impl WorkerModels {
         provider: &dyn ModelProvider,
         profile: &broscribe_core::config::Profile,
     ) -> Result<&mut SpeechModels> {
+        self.clear_decoded_track();
         let reuse = self.speech.as_ref().is_some_and(|(p, _)| p == profile);
         if !reuse {
             self.drop_all();
@@ -354,6 +379,7 @@ impl WorkerModels {
         secrets: &dyn broscribe_platform::SecretStore,
         execution: &broscribe_models::ExecutionContext,
     ) -> Result<std::sync::Arc<crate::vectors::TextModel>> {
+        self.clear_decoded_track();
         if let Some(spec) = crate::vectors::resolve_local_text_model(config, data_dir) {
             if let Some((cached_key, cached_model)) = &self.text
                 && *cached_key == spec.key
@@ -392,11 +418,68 @@ impl WorkerModels {
         }
         let reuse_cached = self.embedder.as_ref().is_some_and(|(id, _)| id == model_id);
         if !reuse_cached {
-            self.drop_all();
+            self.drop_models();
             let loaded = provider.load_embedder(model_id)?;
             self.embedder = Some((model_id.to_owned(), loaded));
         }
         Ok(self.embedder.as_ref().expect("embedder loaded").1.as_ref())
+    }
+
+    /// Decodes a confirmation track at 16 kHz mono, reusing the last decoded
+    /// track when consecutive confirmation jobs target the same file and track
+    /// and its [`broscribe_core::cleanup::FileVersion`] is unchanged.
+    fn decode_confirmation_track(
+        &mut self,
+        lib: &Library,
+        decoders: &broscribe_platform::DecoderChain,
+        meeting: &Meeting,
+        source: &crate::audio::TrackSource,
+    ) -> Result<Option<Arc<Vec<f32>>>> {
+        let path = resolve_confirmation_track_path(lib, meeting, source)?;
+        if !path.is_file() {
+            if self
+                .decoded_track
+                .as_ref()
+                .is_some_and(|(key, _)| key.path == path)
+            {
+                self.decoded_track = None;
+            }
+            return Ok(None);
+        }
+        let version_of = |p: &Path| {
+            std::fs::File::open(p)
+                .and_then(|file| broscribe_core::cleanup::FileVersion::from_file(&file))
+                .ok()
+        };
+        let before = version_of(&path);
+        if let Some(version) = before
+            && let Some((cached_key, cached_samples)) = &self.decoded_track
+            && cached_key.path == path
+            && cached_key.version == version
+            && cached_key.track_index == source.track_index
+            && cached_key.sha256 == source.sha256
+        {
+            return Ok(Some(Arc::clone(cached_samples)));
+        }
+        let samples = Arc::new(crate::audio::decode_meeting_track(
+            lib, decoders, meeting, source,
+        )?);
+        if let Some(version) = before
+            && version_of(&path) == Some(version)
+        {
+            self.decoded_track = Some((
+                DecodedTrackKey {
+                    path,
+                    version,
+                    track_index: source.track_index,
+                    sha256: source.sha256.clone(),
+                },
+                Arc::clone(&samples),
+            ));
+        } else {
+            self.decoded_track = None;
+        }
+        Ok(Some(samples))
     }
 }
 
@@ -636,6 +719,9 @@ fn dispatch(
         emit(event);
     };
     let emit: EventSink<'_> = &mut observe;
+    if job.kind != CONFIRM_KIND {
+        models.clear_decoded_track();
+    }
     if job.kind == MANIFEST_KIND {
         manifest_jobs(
             env, provider, opts, models, queue, job, tried, emit, summary,
@@ -2162,7 +2248,6 @@ fn confirm_job(
         Some(0.1),
         Some("embedding the speaker's turns".into()),
     ));
-    let embedder = models.embedder_for(provider, &inp.model)?;
     // A merge may have joined removed speech to a new clean turn. Extract
     // only the remaining speech and recheck removals under the commit lock.
     let excluded = if publication.preserve_existing_samples {
@@ -2172,15 +2257,20 @@ fn confirm_job(
     } else {
         Vec::new()
     };
-    let samples = confirmation_samples_in(
-        env.lib,
-        env.decoders,
-        embedder,
-        &meeting,
-        inp.speaker_id,
-        Some(&inp.person_id),
-        &excluded,
-    )?;
+    let samples = if let Some(plan) =
+        confirmation_plan(&meeting, inp.speaker_id, Some(&inp.person_id), &excluded)?
+    {
+        if let Some(audio) =
+            models.decode_confirmation_track(env.lib, env.decoders, &meeting, &plan.source)?
+        {
+            let embedder = models.embedder_for(provider, &inp.model)?;
+            embed_confirmation_plan(&audio, embedder, &meeting, &plan)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
         job,
@@ -2292,7 +2382,8 @@ fn confirm_lines_job(
     };
     lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
-    let Some(audio) = decode_confirmation_track(env.lib, env.decoders, &meeting, &source)? else {
+    let Some(audio) = models.decode_confirmation_track(env.lib, env.decoders, &meeting, &source)?
+    else {
         finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for line confirmation".into(), None));
     };
@@ -2452,7 +2543,8 @@ fn confirm_centroids_job(
         let Some(source) = track_sources.get(&track) else {
             continue;
         };
-        let Some(samples) = decode_confirmation_track(env.lib, env.decoders, &snapshot, source)?
+        let Some(samples) =
+            models.decode_confirmation_track(env.lib, env.decoders, &snapshot, source)?
         else {
             continue;
         };
@@ -3218,6 +3310,87 @@ mod tests {
         assert_eq!(events, [WorkerEvent::idle()]);
         let line = serde_json::to_string(&events[0]).unwrap();
         assert_eq!(line, r#"{"event":"idle"}"#);
+    }
+
+    #[test]
+    fn worker_models_reuses_decoded_confirmation_track_and_invalidates_on_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDecoder(Arc<AtomicUsize>);
+        impl broscribe_platform::MediaDecoder for CountingDecoder {
+            fn name(&self) -> &str {
+                "counting-wav"
+            }
+            fn probe(
+                &self,
+                path: &Path,
+            ) -> broscribe_platform::Result<broscribe_platform::MediaInfo> {
+                broscribe_platform::symphonia_decoder::SymphoniaDecoder.probe(path)
+            }
+            fn decode(
+                &self,
+                path: &Path,
+                sink: &mut dyn broscribe_platform::PcmSink,
+            ) -> broscribe_platform::Result<broscribe_platform::MediaInfo> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                broscribe_platform::symphonia_decoder::SymphoniaDecoder.decode(path, sink)
+            }
+        }
+
+        let fx = Fixture::new();
+        let file = fx.wav("cached.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let mut m = models();
+        let out = import_file(&fx.env(), &mut m, &file, &ImportOptions::default()).unwrap();
+        let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        let source = crate::audio::meeting_tracks(&meeting).pop().unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decoders =
+            broscribe_platform::DecoderChain::new(vec![Box::new(CountingDecoder(calls.clone()))]);
+        let mut wm = WorkerModels::default();
+
+        let first = wm
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .unwrap()
+            .unwrap();
+        let second = wm
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "second read must hit cache"
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Replacing the audio file on disk (new file version) must invalidate the cache.
+        let replacement = fx.wav("replacement.wav", &[(Some(0), 2.0)]);
+        let target =
+            crate::confirm::resolve_confirmation_track_path(&fx.lib, &meeting, &source).unwrap();
+        std::fs::copy(&replacement, &target).unwrap();
+        let third = wm
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "replaced audio must re-decode"
+        );
+        assert_ne!(first.len(), third.len());
+
+        // `drop_all` must drop the cached PCM track.
+        wm.drop_all();
+        let _ = wm
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "drop_all must clear track cache"
+        );
     }
 
     fn queue_name(tx: &mut broscribe_core::WriteTx<'_>, confirm: &ConfirmInput) -> Result<JobId> {

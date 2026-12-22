@@ -550,9 +550,10 @@ fn read_word_list(path: &Path) -> Result<Vec<String>> {
 
 /// Adds the `words` not already in `into` (case-insensitive); returns how many.
 fn merge_words(into: &mut Vec<String>, words: &[String]) -> usize {
+    let mut seen: std::collections::HashSet<String> = into.iter().map(|x| fold(x)).collect();
     let mut added = 0;
     for w in words {
-        if !into.iter().any(|x| fold(x) == fold(w)) {
+        if seen.insert(fold(w)) {
             into.push(w.clone());
             added += 1;
         }

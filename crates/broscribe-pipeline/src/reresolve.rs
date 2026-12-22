@@ -28,7 +28,7 @@
 //! crash cut short is repaired by the next run even though the meeting then
 //! looks unchanged ([`repair_publication`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ use broscribe_core::ops::SpeakerState;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{CONFIRM_KIND, PLAYBACK_KIND, Queue, VECTORS_KIND};
 use broscribe_core::schema::{Assignment, Meeting, Person, ProcessingStatus};
-use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, fsutil, ops};
+use broscribe_core::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, ops};
 use broscribe_readers::alignment::RangeEmbeddings;
 use serde::Serialize;
 
@@ -340,6 +340,7 @@ fn plan_meeting(
     activity_mode: UiSpeakerNaming,
     caption_people: Option<&mut Vec<Person>>,
     kept_captions: &mut Option<PathBuf>,
+    vp_cache: &mut HashMap<PersonId, broscribe_core::schema::Voiceprints>,
 ) -> Result<Option<Planned>> {
     let mut meeting = base.clone();
     crate::live_identity::recheck_meeting(lib, &mut meeting)?;
@@ -366,7 +367,14 @@ fn plan_meeting(
         )?;
         *kept_captions = kept;
     }
-    let proven = ops::caption_proven(lib, &meeting)?;
+    let proven = ops::caption_proven_with(&meeting, |pid| {
+        if let Some(cached) = vp_cache.get(pid) {
+            return Ok(cached.clone());
+        }
+        let loaded = lib.load_voiceprints(pid)?;
+        vp_cache.insert(pid.clone(), loaded.clone());
+        Ok(loaded)
+    })?;
     if !ops::reconcile_auto_groups(&mut meeting, &proven).is_empty() {
         meeting.set_generated_stale();
     }
@@ -517,6 +525,7 @@ pub(crate) fn visit_with_active_jobs(
     }
     evidence.check(lib)?;
     let invitees = lib.invitees_for_suggestions();
+    let mut vp_cache = HashMap::new();
     match plan_meeting(
         lib,
         &dir,
@@ -529,6 +538,7 @@ pub(crate) fn visit_with_active_jobs(
         activity_mode,
         None,
         kept_captions,
+        &mut vp_cache,
     ) {
         Ok(None) => Ok(Visit::Unchanged),
         Ok(Some(_)) => {
@@ -556,6 +566,7 @@ pub(crate) fn visit_with_active_jobs(
                 activity_mode,
                 None,
                 kept_captions,
+                &mut vp_cache,
             ) {
                 Ok(Some(p)) => Ok(Visit::Planned(Box::new(p))),
                 Ok(None) => Ok(Visit::Unchanged),
@@ -805,6 +816,7 @@ fn plan_meetings(
     let mut caption_people = lib.list_people()?;
     let active_jobs = Queue::active_jobs_readonly(lib.root())?;
     let invitees = lib.invitees_for_suggestions();
+    let mut vp_cache = HashMap::new();
     let mut bindings = CaptionBindings::new();
     let mut out = Vec::new();
     let mut dirs = lib.list_meeting_dirs()?;
@@ -849,6 +861,7 @@ fn plan_meetings(
             activity_mode,
             probe_caption_people,
             &mut kept,
+            &mut vp_cache,
         )? {
             None => None,
             Some(_) => {
@@ -869,6 +882,7 @@ fn plan_meetings(
                     activity_mode,
                     Some(&mut caption_people),
                     &mut kept,
+                    &mut vp_cache,
                 )?
             }
         };

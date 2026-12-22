@@ -45,7 +45,12 @@ impl WhisperAsr {
     /// can carry transcript text.
     pub fn load(model_id: &str, model_file: &Path, threads: i32, beam_size: i32) -> Result<Self> {
         whisper_rs::install_logging_hooks();
-        let ctx = WhisperContext::new_with_params(model_file, WhisperContextParameters::default())
+        let mut ctx_params = WhisperContextParameters::default();
+        // Flash attention speeds up encoder/decoder attention on Metal/CPU and
+        // cuts KV-cache memory without changing token-timestamp accuracy (DTW
+        // is not used).
+        ctx_params.flash_attn(true);
+        let ctx = WhisperContext::new_with_params(model_file, ctx_params)
             .map_err(|e| failed(&format!("could not load model {model_id}"), e))?;
         let state = ctx
             .create_state()
