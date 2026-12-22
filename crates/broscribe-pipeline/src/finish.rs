@@ -1679,4 +1679,98 @@ pub(crate) mod unreadable_lookup_tests {
             "cache hit must validate reader sources via FileVersion with zero meeting.json parses"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_people_samples_disables_caching_for_dangling_symlink_source_meeting() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength, Voiceprint,
+            VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
+        };
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Symlink Source Speaker");
+        let mut source_meeting = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        source_meeting.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            start: 0.0,
+            end: 5.0,
+            text: "restored via symlink".into(),
+            original_text: None,
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        sp.talk_s = 5.0;
+        sp.assignment = Assignment::Auto;
+        sp.auto_source = Some(AutoNameSource::Captions);
+        sp.person_id = Some(person.id.clone());
+        source_meeting.speakers.push(sp);
+        let mut vps = Voiceprints::empty(person.id.clone());
+        vps.embeddings.push(Voiceprint {
+            id: "vp-cap-symlink".into(),
+            model: "test-embed".into(),
+            dim: 4,
+            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+            strength: Strength::Weak,
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Captions,
+                meeting_id: Some(source_meeting.id.clone()),
+                sha256: None,
+                start: 0.0,
+                end: 5.0,
+                ranges: vec![[0.0, 5.0]],
+                speaker_id: Some(SpeakerId::new(1).unwrap()),
+                speaker_track: Some("system".into()),
+                speaker_namespace: source_meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            created_at: broscribe_core::schema::now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_voiceprints(&vps)?;
+            tx.create_meeting_dir(&source_meeting)?;
+            tx.save_meeting(&source_meeting)
+        })
+        .unwrap();
+
+        // Replace canonical `meeting.json` with a dangling symlink pointing to a
+        // target that does not exist yet.
+        let meeting_dir = lib.meeting_dir(&source_meeting.id).unwrap();
+        let canonical_json = meeting_dir.join("meeting.json");
+        let target_json = fixture._tmp.path().join("restored-target.json");
+        let saved_bytes = std::fs::read(&canonical_json).unwrap();
+        std::fs::remove_file(&canonical_json).unwrap();
+        symlink(&target_json, &canonical_json).unwrap();
+
+        let tracked = ops::load_person_samples_tracked(lib, "test-embed").unwrap();
+        assert!(
+            !tracked.cacheable,
+            "dangling symlink meeting.json candidate must disable reader-source caching"
+        );
+        assert_eq!(tracked.samples.all().len(), 0);
+
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        assert_eq!(cache.get_or_reload(lib).unwrap().all().len(), 0);
+
+        // Restoring the symlink target makes the source meeting readable again;
+        // the uncacheable snapshot must reload and allow the voiceprint.
+        std::fs::write(&target_json, saved_bytes).unwrap();
+        assert_eq!(
+            cache.get_or_reload(lib).unwrap().all().len(),
+            1,
+            "restoring a dangling meeting.json symlink target must be observed immediately"
+        );
+    }
 }

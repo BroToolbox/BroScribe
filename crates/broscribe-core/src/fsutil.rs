@@ -372,7 +372,16 @@ pub fn sync_file_data(file: &File) -> io::Result<()> {
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
     {
-        let _ = dir;
+        if FAIL_DIR_SYNC_FOR
+            .get()
+            .is_some_and(|want| dir.file_name().and_then(|n| n.to_str()) == Some(want))
+        {
+            FAIL_DIR_SYNC_FOR.set(None);
+            return Err(Error::io_at(
+                dir,
+                io::Error::other("injected directory sync error"),
+            ));
+        }
         Ok(())
     }
     #[cfg(all(unix, not(any(test, all(debug_assertions, feature = "test-no-fsync")))))]

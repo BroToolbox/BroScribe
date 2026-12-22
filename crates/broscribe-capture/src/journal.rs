@@ -3622,8 +3622,20 @@ mod tests {
             "finish() must retain session.wal when post-rename dir sync fails"
         );
 
-        // Subsequent recovery sees the stopped manifest + stale owned WAL,
-        // syncs the directory, and removes the verified WAL cleanly.
+        // If recovery's own directory sync fails, it must return Err and keep
+        // session.wal on disk (proving sync_dir(dir)? runs before unlinking).
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some("s1"));
+        assert!(
+            recover(&dir).is_err(),
+            "recover must propagate directory sync failure before unlinking stale WAL"
+        );
+        assert!(
+            wal_path.is_file(),
+            "stale session.wal must remain on disk if recovery dir sync fails"
+        );
+
+        // Subsequent recovery succeeds cleanly, syncs the directory, and
+        // removes the verified WAL.
         let recovered = recover(&dir).unwrap();
         assert_eq!(recovered.state, SessionState::Stopped);
         assert_eq!(recovered.mic.chunks.len(), 2);

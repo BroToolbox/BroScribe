@@ -821,27 +821,36 @@ pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Re
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderSourceSnapshot {
     /// Every candidate folder matching the meeting ID and the `meeting.json`
-    /// file version observed there (`None` if no regular `meeting.json`).
+    /// file version observed there (`None` only when `meeting.json` is absent).
     candidates: Vec<(PathBuf, Option<crate::cleanup::FileVersion>)>,
 }
 
-fn regular_file_version(path: &Path) -> Option<crate::cleanup::FileVersion> {
-    if !matches!(crate::cleanup::regular_file(path), Ok(true)) {
-        return None;
+/// Returns `Some(None)` only when `path` is strictly `NotFound`,
+/// `Some(Some(version))` for a regular file whose `FileVersion` could be read,
+/// and `None` for symlinks (including dangling symlinks), directories, or
+/// inspection/open errors — ensuring ambiguous candidates never cache.
+fn regular_file_version(path: &Path) -> Option<Option<crate::cleanup::FileVersion>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let file = std::fs::File::open(path).ok()?;
+            let version = crate::cleanup::FileVersion::from_file(&file).ok()?;
+            Some(Some(version))
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        Err(_) => None,
     }
-    let file = std::fs::File::open(path).ok()?;
-    crate::cleanup::FileVersion::from_file(&file).ok()
 }
 
-fn snapshot_candidate_dirs<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> ReaderSourceSnapshot {
-    let candidates = dirs
-        .into_iter()
-        .map(|dir| {
-            let ver = regular_file_version(&dir.join(paths::MEETING_JSON));
-            (dir.to_path_buf(), ver)
-        })
-        .collect();
-    ReaderSourceSnapshot { candidates }
+fn snapshot_candidate_dirs<'a>(
+    dirs: impl IntoIterator<Item = &'a Path>,
+) -> Option<ReaderSourceSnapshot> {
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        let ver = regular_file_version(&dir.join(paths::MEETING_JSON))?;
+        candidates.push((dir.to_path_buf(), ver));
+    }
+    Some(ReaderSourceSnapshot { candidates })
 }
 
 /// [`PeopleSamples`] paired with bracketed source-meeting stamps for any
@@ -872,7 +881,9 @@ impl TrackedPeopleSamples {
             return false;
         }
         for (meeting_id, expected) in &self.reader_sources {
-            let current = snapshot_candidate_dirs(lookup.candidate_dirs(meeting_id));
+            let Some(current) = snapshot_candidate_dirs(lookup.candidate_dirs(meeting_id)) else {
+                return false;
+            };
             if current != *expected {
                 return false;
             }
@@ -966,14 +977,14 @@ fn load_person_samples_inner(
                 .then(|| {
                     lookup
                         .as_ref()
-                        .map(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)))
+                        .and_then(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)))
                 })
                 .flatten();
             let found = lookup.as_ref().map(|l| l.find_without_words(&meeting_id));
             if track_sources {
                 let after = lookup
                     .as_ref()
-                    .map(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)));
+                    .and_then(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)));
                 match (before, after, &found) {
                     (Some(b), Some(a), Some(Ok((dir, _))))
                         if b == a

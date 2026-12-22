@@ -1166,12 +1166,12 @@ fn hash_file_for(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CaptureSegment {
     index: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CaptureChunk {
     seq: u64,
     #[serde(default)]
@@ -1185,7 +1185,42 @@ struct CaptureChunk {
     mark: Option<crate::ledger::Mark>,
 }
 
-#[derive(Default, Deserialize)]
+/// Strict WAL `open_chunk` entry matching `broscribe-capture::journal::ChunkEntry`
+/// (requires `segment` and `host_start_ns` and validates optional field types
+/// before authorizing WAL cleanup).
+#[derive(Deserialize)]
+struct CaptureWalOpenChunk {
+    seq: u64,
+    segment: u32,
+    #[serde(rename = "host_start_ns")]
+    _host_start_ns: u64,
+    #[serde(default)]
+    frames: Option<u64>,
+    #[serde(default, rename = "after_gap")]
+    _after_gap: bool,
+    #[serde(default, rename = "recovered")]
+    _recovered: bool,
+    #[serde(default)]
+    owned: bool,
+    file_id: Option<String>,
+    #[serde(default)]
+    mark: Option<crate::ledger::Mark>,
+}
+
+impl From<CaptureWalOpenChunk> for CaptureChunk {
+    fn from(entry: CaptureWalOpenChunk) -> Self {
+        Self {
+            seq: entry.seq,
+            segment: entry.segment,
+            frames: entry.frames,
+            owned: entry.owned,
+            file_id: entry.file_id,
+            mark: entry.mark,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 struct CaptureTrack {
     #[serde(default)]
     segments: Vec<CaptureSegment>,
@@ -1195,7 +1230,7 @@ struct CaptureTrack {
     chunks: Vec<CaptureChunk>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CaptureManifest {
     #[serde(rename = "version")]
     _version: crate::lifecycle::JournalVersion,
@@ -1216,7 +1251,7 @@ enum CaptureWalRecord {
     },
     OpenChunk {
         track: String,
-        entry: CaptureChunk,
+        entry: CaptureWalOpenChunk,
     },
     CloseChunk {
         track: String,
@@ -1286,6 +1321,7 @@ fn load_capture_wal(
             _ => None,
         }
     }
+    let mut staged = manifest.clone();
     for payload in verified.entries {
         let Ok(record) = serde_json::from_slice::<CaptureWalRecord>(payload) else {
             return Ok(None);
@@ -1293,7 +1329,8 @@ fn load_capture_wal(
         match record {
             CaptureWalRecord::Header { .. } => return Ok(None),
             CaptureWalRecord::OpenChunk { track, entry } => {
-                let Some(t) = capture_track_mut(manifest, &track) else {
+                let entry: CaptureChunk = entry.into();
+                let Some(t) = capture_track_mut(&mut staged, &track) else {
                     return Ok(None);
                 };
                 if entry.frames.is_some()
@@ -1312,7 +1349,7 @@ fn load_capture_wal(
                 mark,
                 checkpoint_mark,
             } => {
-                let Some(t) = capture_track_mut(manifest, &track) else {
+                let Some(t) = capture_track_mut(&mut staged, &track) else {
                     return Ok(None);
                 };
                 let Some(chunk) = t.chunks.iter_mut().rev().find(|c| c.seq == seq) else {
@@ -1328,7 +1365,7 @@ fn load_capture_wal(
                 }
             }
             CaptureWalRecord::RemoveEmptyChunk { track, seq } => {
-                let Some(t) = capture_track_mut(manifest, &track) else {
+                let Some(t) = capture_track_mut(&mut staged, &track) else {
                     return Ok(None);
                 };
                 let Some(pos) = t.chunks.iter().rposition(|c| c.seq == seq) else {
@@ -1340,12 +1377,13 @@ fn load_capture_wal(
                 t.chunks.remove(pos);
             }
             CaptureWalRecord::AddDropped { track, frames } => {
-                if frames == 0 || capture_track_mut(manifest, &track).is_none() {
+                if frames == 0 || capture_track_mut(&mut staged, &track).is_none() {
                     return Ok(None);
                 }
             }
         }
     }
+    *manifest = staged;
     Ok(Some(wal_mark))
 }
 

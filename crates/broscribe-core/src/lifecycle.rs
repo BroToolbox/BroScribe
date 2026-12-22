@@ -138,7 +138,7 @@ pub fn verify_wal_prefix(wal_bytes: &[u8]) -> Option<VerifiedWalPrefix<'_>> {
 }
 
 /// Require a supported format before using any partial manifest for ownership.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "u32")]
 pub(crate) struct JournalVersion;
 
