@@ -53,14 +53,26 @@ pub fn intersect(a: &[Range], b: &[Range]) -> Vec<Range> {
 /// range of `a` starts ends before every later one too.
 pub fn subtract(a: &[Range], b: &[Range]) -> Vec<Range> {
     let b = union(b.iter().copied());
+    subtract_merged(a, &b)
+}
+
+/// Like [`subtract`], taking a pre-sorted, disjoint `merged_b` slice so callers
+/// subtracting the same overlap intervals across many speakers avoid copying
+/// and re-sorting `b` per speaker, jumping directly to the first overlapping
+/// interval with binary search.
+pub fn subtract_merged(a: &[Range], merged_b: &[Range]) -> Vec<Range> {
     let mut out = Vec::new();
-    let mut first = 0;
-    for (start, end) in union(a.iter().copied()) {
-        while first < b.len() && b[first].1 <= start {
+    let merged_a = union(a.iter().copied());
+    let Some(&(first_start, _)) = merged_a.first() else {
+        return out;
+    };
+    let mut first = merged_b.partition_point(|&(_, be)| be <= first_start);
+    for (start, end) in merged_a {
+        while first < merged_b.len() && merged_b[first].1 <= start {
             first += 1;
         }
         let mut cur = start;
-        for &(bs, be) in &b[first..] {
+        for &(bs, be) in &merged_b[first..] {
             if bs >= end {
                 break;
             }

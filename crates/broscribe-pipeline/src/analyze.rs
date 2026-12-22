@@ -113,6 +113,22 @@ pub fn analyze_ephemeral(
     )
 }
 
+/// Same as [`analyze_ephemeral`], using [`broscribe_models::EphemeralModels`]
+/// without loading an unused speaker embedding runtime.
+pub fn analyze_ephemeral_models(
+    samples: &[f32],
+    models: &mut broscribe_models::EphemeralModels,
+    languages: &[LanguageSpan],
+) -> Result<Analysis> {
+    let regions = transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)?;
+    assemble(
+        samples,
+        regions,
+        label_turns(&models.diarizer.diarize(samples)?),
+        None,
+    )
+}
+
 fn assemble(
     samples: &[f32],
     asr_regions: Vec<AsrRegion>,
@@ -603,6 +619,47 @@ fn single_speaker_ranges(turns: &[Turn], speaker: SpeakerId) -> Vec<Range> {
     ranges::subtract(&own, &others)
 }
 
+/// Sample range `(offset, end)` within a clip paired with its speaker embedding.
+pub(crate) type EmbeddedSlice = ((usize, usize), Vec<f32>);
+
+/// Embeds an already bounded sample slice, subdividing only when a model
+/// declares an input limit, without any float-seconds round-trip.
+pub(crate) fn embed_clip_parts(
+    clip: &[f32],
+    embedder: &dyn SpeakerEmbedder,
+) -> Result<Vec<EmbeddedSlice>> {
+    let limit = embedder.max_input_samples().unwrap_or(usize::MAX);
+    if limit == 0 {
+        return Err(Error::Inference(
+            "speaker embedder declares zero input capacity".into(),
+        ));
+    }
+    if clip.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = clip.len().div_ceil(limit);
+    let base = clip.len() / count;
+    let extra = clip.len() % count;
+    let mut out = Vec::with_capacity(count);
+    let mut offset = 0;
+    for part in 0..count {
+        let end = offset + base + usize::from(part < extra);
+        if let Some(vector) = embedder.embed(&clip[offset..end])? {
+            if vector.len() != embedder.dim() {
+                return Err(Error::Inference(format!(
+                    "{} returned {} values, expected {}",
+                    embedder.model_id(),
+                    vector.len(),
+                    embedder.dim()
+                )));
+            }
+            out.push(((offset, end), vector));
+        }
+        offset = end;
+    }
+    Ok(out)
+}
+
 /// Embeds actual decoded ranges, subdividing only when a model declares an input limit.
 pub fn embed_ranges(
     samples: &[f32],
@@ -627,35 +684,21 @@ pub fn embed_ranges(
         if clip.is_empty() {
             continue;
         }
-        let count = clip.len().div_ceil(limit);
-        let base = clip.len() / count;
-        let extra = clip.len() % count;
-        out.reserve(count);
-        let mut offset = 0;
-        for part in 0..count {
-            let end = offset + base + usize::from(part < extra);
-            if let Some(vector) = embedder.embed(&clip[offset..end])? {
-                if vector.len() != embedder.dim() {
-                    return Err(Error::Inference(format!(
-                        "{} returned {} values, expected {}",
-                        embedder.model_id(),
-                        vector.len(),
-                        embedder.dim()
-                    )));
-                }
-                let start_s = if part == 0 {
-                    a
-                } else {
-                    (first + offset) as f64 / rate
-                };
-                let end_s = if part + 1 == count {
-                    b
-                } else {
-                    (first + end) as f64 / rate
-                };
-                out.push(((start_s, end_s), vector));
-            }
-            offset = end;
+        let parts = embed_clip_parts(clip, embedder)?;
+        let clip_len = clip.len();
+        out.reserve(parts.len());
+        for ((offset, end), vector) in parts {
+            let start_s = if offset == 0 {
+                a
+            } else {
+                (first + offset) as f64 / rate
+            };
+            let end_s = if end == clip_len {
+                b
+            } else {
+                (first + end) as f64 / rate
+            };
+            out.push(((start_s, end_s), vector));
         }
     }
     Ok(out)
@@ -700,12 +743,25 @@ pub(crate) fn build_speakers(
 }
 
 /// Recover the anonymous speakers and clean speech intervals from turns alone.
+/// Computes the cross-speaker overlap intervals once (`O(T log T)`) instead of
+/// copying and sorting all other speakers' turns per speaker (`O(S × T log T)`).
 pub(crate) fn clusters(turns: &[Turn]) -> Vec<Speaker> {
-    let mut out = Vec::new();
-    for id in speaker_ids(turns) {
+    let overlap = overlapping_turns(turns);
+    let mut by_speaker: BTreeMap<SpeakerId, Vec<Range>> = BTreeMap::new();
+    let mut order: Vec<SpeakerId> = Vec::new();
+    for t in turns {
+        let entry = by_speaker.entry(t.speaker).or_insert_with(|| {
+            order.push(t.speaker);
+            Vec::new()
+        });
+        entry.push((t.start, t.end));
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for id in order {
+        let own = by_speaker.remove(&id).unwrap_or_default();
         let mut s = Speaker::new(id, TRACK_ID);
-        s.talk_s = ranges::total(&speaker_ranges(turns, id));
-        s.clean_speech = single_speaker_ranges(turns, id)
+        s.talk_s = ranges::total(&own);
+        s.clean_speech = ranges::subtract_merged(&own, &overlap)
             .into_iter()
             .map(|(start, end)| [start, end])
             .collect();
@@ -754,14 +810,15 @@ pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
     out
 }
 
+/// A stored speaker's clean turns from precomputed [`segment_runs`].
+pub(crate) fn stored_clean_turns_from(runs: &[Turn], speaker: SpeakerId) -> Vec<Range> {
+    ranges::longest(speaker_ranges(runs, speaker), MIN_CLEAN_S, MAX_CLEAN_TURNS)
+}
+
 /// A stored speaker's clean turns from its segment runs: runs of at least
 /// [`MIN_CLEAN_S`], the [`MAX_CLEAN_TURNS`] longest.
 pub fn stored_clean_turns(meeting: &Meeting, speaker: SpeakerId) -> Vec<Range> {
-    ranges::longest(
-        speaker_ranges(&segment_runs(meeting), speaker),
-        MIN_CLEAN_S,
-        MAX_CLEAN_TURNS,
-    )
+    stored_clean_turns_from(&segment_runs(meeting), speaker)
 }
 
 #[cfg(test)]

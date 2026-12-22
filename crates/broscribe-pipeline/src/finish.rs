@@ -62,8 +62,8 @@ fn find_meeting_judged(
 ) -> Result<Option<Meeting>> {
     let mut suspect = None;
     for dir in lib.list_meeting_dirs()? {
-        let error = match lib.load_meeting_at(&dir) {
-            Ok(m) if matches(&m) => return Ok(Some(m)),
+        let error = match lib.load_meeting_without_words_at(&dir) {
+            Ok(m) if matches(&m) => return Ok(Some(lib.load_meeting_at(&dir)?)),
             Ok(_) => continue,
             Err(error) => error,
         };
@@ -502,6 +502,37 @@ pub(crate) fn resolve_identities(
     thresholds: Option<&Thresholds>,
     invitees: bool,
 ) -> Result<Vec<ops::SpeakerChange>> {
+    resolve_identities_inner(meeting, model, people, None, thresholds, invitees)
+}
+
+/// [`resolve_identities`] excluding every sample sourced from `exclude_meetings`
+/// without cloning the voiceprint corpus (for held-out benchmarks).
+pub(crate) fn resolve_identities_excluding(
+    meeting: &mut Meeting,
+    model: &str,
+    people: &ops::PeopleSamples,
+    exclude_meetings: &[MeetingId],
+    thresholds: Option<&Thresholds>,
+    invitees: bool,
+) -> Result<Vec<ops::SpeakerChange>> {
+    resolve_identities_inner(
+        meeting,
+        model,
+        people,
+        Some(exclude_meetings),
+        thresholds,
+        invitees,
+    )
+}
+
+fn resolve_identities_inner(
+    meeting: &mut Meeting,
+    model: &str,
+    people: &ops::PeopleSamples,
+    exclude_meetings: Option<&[MeetingId]>,
+    thresholds: Option<&Thresholds>,
+    invitees: bool,
+) -> Result<Vec<ops::SpeakerChange>> {
     let roster = meeting.roster_person_ids(invitees);
     let paired_mic = meeting.paired_mic_track().map(str::to_owned);
     let protected: Vec<_> = meeting
@@ -514,7 +545,17 @@ pub(crate) fn resolve_identities(
             (s.id, original)
         })
         .collect();
-    let changes = ops::resolve_meeting(meeting, model, people, thresholds, Some(&roster));
+    let changes = match exclude_meetings {
+        Some(excluded) => ops::resolve_meeting_excluding(
+            meeting,
+            model,
+            people,
+            excluded,
+            thresholds,
+            Some(&roster),
+        ),
+        None => ops::resolve_meeting(meeting, model, people, thresholds, Some(&roster)),
+    };
     for (id, assignment) in protected {
         meeting
             .speaker_mut(id)

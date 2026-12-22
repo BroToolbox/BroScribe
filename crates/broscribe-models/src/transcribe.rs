@@ -1,10 +1,11 @@
 //! Offline GGUF speech recognition. The companion process owns one reusable
 //! transcribe.cpp session, isolated from the parent's whisper.cpp runtime.
-use std::io;
+use std::io::{self, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use broscribe_core::{Error, Result};
 use broscribe_ipc::asr::{Reply, TimedWord, write_region};
@@ -36,27 +37,67 @@ impl Launch {
                 ),
                 _ => Error::io("starting broscribe-transcribe", e),
             })?;
-        let mut worker = Worker {
-            input: child.stdin.take().expect("piped stdin"),
-            output: child.stdout.take().expect("piped stdout"),
-            child,
-            accelerated: false,
-        };
+        let input = BufWriter::with_capacity(64 * 1024, child.stdin.take().expect("piped stdin"));
+        let output =
+            BufReader::with_capacity(64 * 1024, child.stdout.take().expect("piped stdout"));
+        let mut worker = Worker::new(child, input, output)?;
         let Reply::Ready { backend } = worker.exchange(|_| Ok(()))? else {
             return Err(Error::Inference(
                 "unexpected transcribe.cpp startup response".into(),
             ));
         };
+        if worker.was_killed() {
+            return Err(Error::Inference(
+                "transcribe.cpp stopped responding during startup".into(),
+            ));
+        }
         worker.accelerated = !cpu_only && !backend.eq_ignore_ascii_case("cpu");
         tracing::debug!(%backend, "transcribe.cpp ready");
         Ok(worker)
     }
 }
 
-struct Worker {
+struct WatchdogState {
     child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+    deadline: Option<Instant>,
+    killed: bool,
+    shutdown: bool,
+}
+
+fn watchdog_loop(shared: Arc<(Mutex<WatchdogState>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if state.shutdown {
+            return;
+        }
+        match state.deadline {
+            None => {
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    state.killed = true;
+                    let _ = state.child.kill();
+                    state.deadline = None;
+                } else {
+                    let (guard, _) = cvar
+                        .wait_timeout(state, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            }
+        }
+    }
+}
+
+struct Worker {
+    watchdog_state: Arc<(Mutex<WatchdogState>, Condvar)>,
+    watchdog: Option<JoinHandle<()>>,
+    input: Option<BufWriter<ChildStdin>>,
+    output: BufReader<ChildStdout>,
+    timeout: Duration,
     accelerated: bool,
 }
 
@@ -67,26 +108,104 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    fn new(
+        child: Child,
+        input: BufWriter<ChildStdin>,
+        output: BufReader<ChildStdout>,
+    ) -> Result<Self> {
+        let watchdog_state = Arc::new((
+            Mutex::new(WatchdogState {
+                child,
+                deadline: None,
+                killed: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_state = Arc::clone(&watchdog_state);
+        let watchdog = match std::thread::Builder::new()
+            .name("broscribe-transcribe-watchdog".into())
+            .spawn(move || watchdog_loop(thread_state))
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                let mut state = watchdog_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = state.child.kill();
+                let _ = state.child.wait();
+                return Err(Error::io("starting transcribe.cpp watchdog", e));
+            }
+        };
+        Ok(Self {
+            watchdog_state,
+            watchdog: Some(watchdog),
+            input: Some(input),
+            output,
+            timeout: TIMEOUT,
+            accelerated: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn pid(&self) -> u32 {
+        self.watchdog_state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .child
+            .id()
+    }
+
+    fn was_killed(&self) -> bool {
+        self.watchdog_state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .killed
+    }
+
     fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Close stdin first so the helper can exit cleanly on EOF before kill.
+        self.input = None;
+        {
+            let (lock, cvar) = &*self.watchdog_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            state.deadline = None;
+            let _ = state.child.kill();
+            let _ = state.child.wait();
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.watchdog.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Bound both directions, including a driver hang before the child reads
-    /// the first sample. The timeout thread only owns the process handle.
-    fn exchange(&mut self, send: impl FnOnce(&mut ChildStdin) -> io::Result<()>) -> Result<Reply> {
-        let result = std::thread::scope(|scope| {
-            let (done, wait) = mpsc::channel::<()>();
-            let child = &mut self.child;
-            scope.spawn(move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(TIMEOUT) {
-                    let _ = child.kill();
-                }
-            });
-            let result = send(&mut self.input).and_then(|()| Reply::read(&mut self.output));
-            drop(done);
-            result
-        });
+    /// the first sample, reusing one persistent watchdog thread per worker.
+    fn exchange(
+        &mut self,
+        send: impl FnOnce(&mut BufWriter<ChildStdin>) -> io::Result<()>,
+    ) -> Result<Reply> {
+        let Some(input) = self.input.as_mut() else {
+            return Err(Error::Inference(
+                "transcribe.cpp stopped responding or failed".into(),
+            ));
+        };
+        {
+            let (lock, cvar) = &*self.watchdog_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.deadline = Some(Instant::now() + self.timeout);
+            cvar.notify_one();
+        }
+        let result = send(input)
+            .and_then(|()| input.flush())
+            .and_then(|()| Reply::read(&mut self.output));
+        {
+            let (lock, cvar) = &*self.watchdog_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.deadline = None;
+            cvar.notify_one();
+        }
         result.map_err(|_| Error::Inference("transcribe.cpp stopped responding or failed".into()))
     }
 
@@ -103,7 +222,7 @@ impl Worker {
 pub(crate) struct TranscribeAsr {
     entry: ModelEntry,
     launch: Launch,
-    worker: Mutex<Worker>,
+    worker: Mutex<Option<Worker>>,
 }
 
 impl TranscribeAsr {
@@ -127,7 +246,7 @@ impl TranscribeAsr {
         Ok(Self {
             entry: entry.clone(),
             launch,
-            worker: Mutex::new(worker),
+            worker: Mutex::new(Some(worker)),
         })
     }
 }
@@ -154,15 +273,38 @@ impl Asr for TranscribeAsr {
             return Ok(AsrOutput::default());
         }
         let code = language_for(&self.entry, language);
-        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        match worker.decode(audio, code.as_deref()) {
-            Err(_) if worker.accelerated => {
-                tracing::warn!("transcribe.cpp failed on GPU, retrying this region on CPU");
-                worker.stop();
-                *worker = self.launch.start(true)?;
-                worker.decode(audio, code.as_deref())
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retried = false;
+        loop {
+            if slot.is_none() {
+                *slot = Some(self.launch.start(true)?);
             }
-            result => result,
+            let worker = slot.as_mut().expect("worker present");
+            let accelerated = worker.accelerated;
+            match worker.decode(audio, code.as_deref()) {
+                Ok(out) => {
+                    // If the watchdog fired right after `Reply::read` succeeded,
+                    // reap and clear the dead child now so the next call respawns
+                    // cleanly instead of hitting a broken pipe.
+                    if worker.was_killed() {
+                        *slot = None;
+                    }
+                    return Ok(out);
+                }
+                Err(_) if accelerated && !retried => {
+                    tracing::warn!("transcribe.cpp failed on GPU, retrying this region on CPU");
+                    // Drop reaps the failed GPU child and joins its watchdog;
+                    // the single retry starts a CPU worker (`start(true)`).
+                    retried = true;
+                    *slot = None;
+                }
+                Err(e) => {
+                    // Reap the dead/timed-out CPU child and clear the slot so no
+                    // zombie remains and the next call respawns cleanly.
+                    *slot = None;
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -240,19 +382,82 @@ mod tests {
         let asr = TranscribeAsr {
             entry: entry.clone(),
             launch,
-            worker: Mutex::new(worker),
+            worker: Mutex::new(Some(worker)),
         };
         let output = asr.transcribe(&crate::sample_clip_5s_pcm16k()).unwrap();
         assert!(output.text.to_lowercase().contains("fellow"));
         assert!(!output.tokens.is_empty());
         let pid = {
-            let worker = asr.worker.lock().unwrap();
+            let slot = asr.worker.lock().unwrap();
+            let worker = slot.as_ref().unwrap();
             assert!(!worker.accelerated);
-            worker.child.id()
+            worker.pid()
         };
         let silence = asr.transcribe(&[0.0; 8000]).unwrap();
         assert!(silence.text.is_empty() && silence.tokens.is_empty());
-        assert_eq!(asr.worker.lock().unwrap().child.id(), pid);
+        assert_eq!(asr.worker.lock().unwrap().as_ref().unwrap().pid(), pid);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cpu_worker_reaps_on_failure_and_respawns_on_next_region() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("calls");
+        let script = dir.path().join("fake-transcribe.py");
+        // Emits length-prefixed JSON Ready, crashes on the first region, then
+        // on the respawned invocation replies with a valid Transcript frame.
+        let body = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import json, os, struct, sys\n",
+                "def send(obj):\n",
+                "    data = json.dumps(obj).encode()\n",
+                "    sys.stdout.buffer.write(struct.pack('<I', len(data)) + data)\n",
+                "    sys.stdout.buffer.flush()\n",
+                "send({{'Ready': {{'backend': 'cpu'}}}})\n",
+                "marker = {marker:?}\n",
+                "if not os.path.exists(marker):\n",
+                "    open(marker, 'wb').close()\n",
+                "    sys.exit(1)\n",
+                "while True:\n",
+                "    hdr = sys.stdin.buffer.read(4)\n",
+                "    if len(hdr) < 4:\n",
+                "        break\n",
+                "    lang_len = struct.unpack('<I', hdr)[0]\n",
+                "    sys.stdin.buffer.read(lang_len)\n",
+                "    pcm_len = struct.unpack('<I', sys.stdin.buffer.read(4))[0]\n",
+                "    sys.stdin.buffer.read(pcm_len)\n",
+                "    send({{'Transcript': {{'text': 'recovered', 'words': []}}}})\n",
+            ),
+            marker = marker.to_string_lossy().as_ref()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::builtin().unwrap();
+        let entry = registry.require("cohere-transcribe-2.0").unwrap();
+        let launch = Launch {
+            program: script,
+            model: dir.path().join("dummy.gguf"),
+            threads: 1,
+        };
+        let worker = launch.start(true).unwrap();
+        let first_pid = worker.pid();
+        let asr = TranscribeAsr {
+            entry: entry.clone(),
+            launch,
+            worker: Mutex::new(Some(worker)),
+        };
+        assert!(asr.transcribe(&[0.1; 160]).is_err());
+        assert!(
+            asr.worker.lock().unwrap().is_none(),
+            "failed CPU worker must be cleared and reaped"
+        );
+        let recovered = asr.transcribe(&[0.1; 160]).unwrap();
+        assert_eq!(recovered.text, "recovered");
+        let second_pid = asr.worker.lock().unwrap().as_ref().unwrap().pid();
+        assert_ne!(second_pid, first_pid);
     }
 
     #[test]

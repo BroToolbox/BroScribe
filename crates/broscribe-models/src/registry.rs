@@ -2,7 +2,7 @@
 //! `<data_dir>/models.toml` (same `[[model]]` format; same `id` replaces).
 //! Profiles (`[[profile]]`) are defined only in the built-in registry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use broscribe_core::config::Profile;
@@ -10,7 +10,7 @@ pub use broscribe_core::config::{ModelMigration, RetiredModel, validate_model_id
 use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-const BUILTIN: &str = include_str!("registry.toml");
+pub(crate) const BUILTIN: &str = include_str!("registry.toml");
 pub const USER_REGISTRY_FILE: &str = "models.toml";
 /// Runtime name for models shipped directly inside BroScribe (no downloads).
 pub const BUILTIN_RUNTIME: &str = "builtin";
@@ -92,12 +92,7 @@ impl ModelEntry {
 
     /// Whether `lang` (BCP 47 tag, region-stripped) is supported by this entry.
     pub fn supports_language(&self, lang: &str) -> bool {
-        let norm = normalize_lang_tag(lang);
-        !norm.is_empty()
-            && self
-                .languages
-                .iter()
-                .any(|l| l == "*" || normalize_lang_tag(l) == norm)
+        broscribe_core::model_languages::supports_language(&self.languages, lang)
     }
 
     /// Gate for `models pull` and `models use`: a model whose licence is not
@@ -227,34 +222,57 @@ pub struct Registry {
 impl Registry {
     /// The models shipped with BroScribe.
     pub fn builtin() -> Result<Self> {
-        let reg = Self::parse(BUILTIN, "built-in registry")?;
-        reg.validate_retired("built-in registry")?;
-        Ok(reg)
+        static BUILTIN_CACHE: std::sync::OnceLock<Result<Registry>> = std::sync::OnceLock::new();
+        match BUILTIN_CACHE.get_or_init(|| {
+            let reg = Self::parse(BUILTIN, "built-in registry")?;
+            reg.validate_retired("built-in registry")?;
+            Ok(reg)
+        }) {
+            Ok(reg) => Ok(reg.clone()),
+            Err(_) => {
+                let reg = Self::parse(BUILTIN, "built-in registry")?;
+                reg.validate_retired("built-in registry")?;
+                Ok(reg)
+            }
+        }
     }
 
     /// Built-in models with `<data_dir>/models.toml` applied when it exists.
     pub fn load(data_dir: &Path) -> Result<Self> {
-        let mut reg = Self::builtin()?;
         let path = data_dir.join(USER_REGISTRY_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let user = Self::parse(&text, &path.display().to_string())?;
-                if !user.profiles.is_empty() {
-                    return Err(Error::InvalidInput(format!(
-                        "{}: profiles are defined only in the built-in registry",
-                        path.display()
-                    )));
-                }
-                if !user.retired_models.is_empty() {
-                    return Err(Error::InvalidInput(format!(
-                        "{}: retired models are defined only in the built-in registry",
-                        path.display()
-                    )));
-                }
-                reg.merge(user)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io_at(&path, e)),
+        };
+        Self::load_from_bytes(&path, bytes.as_deref())
+    }
+
+    /// Loads the built-in registry merged with already-read `models.toml` bytes
+    /// (`None` when absent), avoiding a second disk read for byte-keyed caches.
+    pub fn load_from_bytes(path: &Path, user_bytes: Option<&[u8]>) -> Result<Self> {
+        let mut reg = Self::builtin()?;
+        if let Some(bytes) = user_bytes {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                Error::io_at(
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+                )
+            })?;
+            let user = Self::parse(text, &path.display().to_string())?;
+            if !user.profiles.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "{}: profiles are defined only in the built-in registry",
+                    path.display()
+                )));
+            }
+            if !user.retired_models.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "{}: retired models are defined only in the built-in registry",
+                    path.display()
+                )));
+            }
+            reg.merge(user);
         }
         Ok(reg)
     }
@@ -484,93 +502,44 @@ fn parse_profile_role(role: &str) -> Option<Role> {
     }
 }
 
-/// Outcome of checking published FLEURS support for one language.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LanguageSupport {
-    Unsupported,
-    Unmeasured,
-    Score(u8),
-}
+impl broscribe_core::model_languages::LanguageProfile for ModelEntry {
+    fn model_id(&self) -> &str {
+        &self.id
+    }
 
-/// Normalises a BCP 47 tag to its lowercase primary subtag and maps legacy aliases.
-pub fn normalize_lang_tag(tag: &str) -> String {
-    let base = tag
-        .trim()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "nb" | "nn" => "no".into(),
-        "fil" => "tl".into(),
-        "iw" => "he".into(),
-        "in" => "id".into(),
-        "ji" => "yi".into(),
-        "jw" => "jv".into(),
-        _ => base,
+    fn download_bytes(&self) -> u64 {
+        self.total_bytes()
+    }
+
+    fn languages(&self) -> &[String] {
+        &self.languages
+    }
+
+    fn language_scores(&self) -> &BTreeMap<String, u8> {
+        &self.language_scores
     }
 }
+
+pub use broscribe_core::model_languages::{LanguageSupport, normalize_lang_tag};
 
 /// Published FLEURS language score (`1..=5`), `Unsupported` (`0` or excluded
 /// language), or `Unmeasured` (when absent from published tables). Never invents
 /// wildcard fallback scores.
 pub fn language_score(entry: &ModelEntry, lang: &str) -> LanguageSupport {
-    let norm = normalize_lang_tag(lang);
-    if norm.is_empty() {
-        return LanguageSupport::Unmeasured;
-    }
-    if !entry.supports_language(&norm) {
-        return LanguageSupport::Unsupported;
-    }
-    match entry.language_scores.get(&norm).copied() {
-        Some(0) => LanguageSupport::Unsupported,
-        Some(n) => LanguageSupport::Score(n),
-        None => LanguageSupport::Unmeasured,
-    }
-}
-
-fn dedup_normalized_langs(langs: &[String]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for raw in langs {
-        let norm = normalize_lang_tag(raw);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            out.push(norm);
-        }
-    }
-    out
+    broscribe_core::model_languages::language_score(entry, lang)
 }
 
 /// Average fit score (`0.0..=5.0`) over deduplicated user languages that are
 /// measured or known-unsupported, skipping `Unmeasured`. Returns `None` when
 /// zero languages have a measured/unsupported result.
 pub fn fit_score(entry: &ModelEntry, langs: &[String]) -> Option<f32> {
-    let mut sum = 0.0f32;
-    let mut count = 0usize;
-    for lang in dedup_normalized_langs(langs) {
-        match language_score(entry, &lang) {
-            LanguageSupport::Score(n) => {
-                sum += f32::from(n);
-                count += 1;
-            }
-            LanguageSupport::Unsupported => {
-                count += 1;
-            }
-            LanguageSupport::Unmeasured => {}
-        }
-    }
-    (count > 0).then(|| sum / count as f32)
+    broscribe_core::model_languages::fit_score(entry, langs)
 }
 
 /// Whether `entry` qualifies for the Recommended filter: supports every language
 /// in `langs` and achieves `fit_score >= 4.0`.
 pub fn is_recommended(entry: &ModelEntry, langs: &[String]) -> bool {
-    let norm_langs = dedup_normalized_langs(langs);
-    !norm_langs
-        .iter()
-        .any(|l| language_score(entry, l) == LanguageSupport::Unsupported)
-        && fit_score(entry, &norm_langs).is_some_and(|score| score >= 4.0)
+    broscribe_core::model_languages::is_recommended(entry, langs)
 }
 
 /// Ranks speech models for `langs`:
@@ -578,30 +547,7 @@ pub fn is_recommended(entry: &ModelEntry, langs: &[String]) -> bool {
 /// - Then scored models (`fit_score = Some`) before unmeasured compatible models (`None`), higher score first.
 /// - Then smaller download `total_bytes` → `id` ascending.
 pub fn rank_speech_models<'a>(entries: &[&'a ModelEntry], langs: &[String]) -> Vec<&'a ModelEntry> {
-    let norm_langs = dedup_normalized_langs(langs);
-    let unsupported_count = |e: &ModelEntry| {
-        norm_langs
-            .iter()
-            .filter(|l| language_score(e, l) == LanguageSupport::Unsupported)
-            .count()
-    };
-    let mut ranked: Vec<(&'a ModelEntry, usize, Option<f32>)> = entries
-        .iter()
-        .copied()
-        .map(|e| (e, unsupported_count(e), fit_score(e, &norm_langs)))
-        .collect();
-    ranked.sort_by(|(ea, ua, sa), (eb, ub, sb)| {
-        ua.cmp(ub)
-            .then_with(|| match (sa, sb) {
-                (Some(a), Some(b)) => b.total_cmp(a),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| ea.total_bytes().cmp(&eb.total_bytes()))
-            .then_with(|| ea.id.cmp(&eb.id))
-    });
-    ranked.into_iter().map(|(e, _, _)| e).collect()
+    broscribe_core::model_languages::rank_speech_models(entries, langs)
 }
 
 /// Top-ranked speech model for `langs`, if any.

@@ -439,16 +439,22 @@ impl<'a> Meetings<'a> {
         Ok(Self(lib.meeting_lookup()?))
     }
 
-    /// Meeting `id` as `lib` stores it now, with its folder.
-    fn find(&self, lib: &Library, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
-        match self.0.find(id) {
+    /// Meeting `id` as `lib` stores it now, with its folder, skipping
+    /// per-word timings so unchanged visits avoid allocating `segments[*].words`.
+    fn find_without_words(&self, lib: &Library, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        match self.0.find_without_words(id) {
             Err(Error::NotFound(_)) => {
                 let dir = lib.meeting_dir(id)?;
-                let meeting = lib.load_meeting_at(&dir)?;
+                let meeting = lib.load_meeting_without_words_at(&dir)?;
                 Ok((dir, meeting))
             }
             found => found,
         }
+    }
+
+    #[cfg(test)]
+    fn find(&self, lib: &Library, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_without_words(lib, id)
     }
 }
 
@@ -467,7 +473,7 @@ pub(crate) fn visit(
     activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Visit> {
-    let (dir, meeting) = match meetings.find(lib, id) {
+    let (dir, meeting) = match meetings.find_without_words(lib, id) {
         Ok(found) => found,
         Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
         Err(e) if meeting_error(&e) => return Ok(Visit::Unreadable(e)),
@@ -494,8 +500,38 @@ pub(crate) fn visit(
         None,
         kept_captions,
     ) {
-        Ok(Some(p)) => Ok(Visit::Planned(Box::new(p))),
         Ok(None) => Ok(Visit::Unchanged),
+        Ok(Some(_)) => {
+            // Reload the complete canonical meeting (including `words`) before
+            // producing a writable `Planned`, so saving never strips word timings.
+            let full = match lib.load_meeting_at(&dir) {
+                Ok(m) => m,
+                Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
+                Err(e) if meeting_error(&e) => return Ok(Visit::Unreadable(e)),
+                Err(e) => return Err(e),
+            };
+            // `kept_captions` is per-visit state (populated by a single
+            // `plan_meeting` call); reset it before re-planning on the full
+            // meeting so the dry-run never leaks partial state into the commit.
+            *kept_captions = None;
+            match plan_meeting(
+                lib,
+                &dir,
+                &evidence.people,
+                &full,
+                &evidence.model,
+                thresholds,
+                live,
+                activity_mode,
+                None,
+                kept_captions,
+            ) {
+                Ok(Some(p)) => Ok(Visit::Planned(Box::new(p))),
+                Ok(None) => Ok(Visit::Unchanged),
+                Err(e) if meeting_error(&e) => Ok(Visit::Unreadable(e)),
+                Err(e) => Err(e),
+            }
+        }
         Err(e) if meeting_error(&e) => Ok(Visit::Unreadable(e)),
         Err(e) => Err(e),
     }

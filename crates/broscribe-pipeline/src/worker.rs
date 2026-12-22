@@ -298,6 +298,56 @@ enum Outcome {
 struct WorkerModels {
     meeting: Option<ModelSet>,
     speech: Option<SpeechModels>,
+    embedder: Option<(String, Box<dyn broscribe_models::SpeakerEmbedder + Send>)>,
+}
+
+impl WorkerModels {
+    /// Release all cached model sets before jobs that load their own models
+    /// (`reprocess`, `vectors`, `playback`) or run heavy non-ML stages, so two
+    /// multi-GB runtimes never coexist in RAM.
+    fn drop_all(&mut self) {
+        self.meeting = None;
+        self.speech = None;
+        self.embedder = None;
+    }
+
+    fn meeting_slot(&mut self) -> &mut Option<ModelSet> {
+        self.speech = None;
+        self.embedder = None;
+        &mut self.meeting
+    }
+
+    fn speech_slot(&mut self) -> &mut Option<SpeechModels> {
+        self.meeting = None;
+        self.embedder = None;
+        &mut self.speech
+    }
+
+    /// Returns a speaker embedder for `model_id`, reusing the loaded
+    /// `meeting.embedder` or cached standalone embedder when the ID matches.
+    /// Otherwise releases all other cached runtimes before loading `model_id`
+    /// so two heavy runtimes never coexist in RAM, and caches the embedder
+    /// across consecutive confirmation jobs for the same model.
+    fn embedder_for(
+        &mut self,
+        provider: &dyn ModelProvider,
+        model_id: &str,
+    ) -> Result<&dyn broscribe_models::SpeakerEmbedder> {
+        if self
+            .meeting
+            .as_ref()
+            .is_some_and(|set| set.embedder.model_id() == model_id)
+        {
+            return Ok(self.meeting.as_ref().expect("checked").embedder.as_ref());
+        }
+        let reuse_cached = self.embedder.as_ref().is_some_and(|(id, _)| id == model_id);
+        if !reuse_cached {
+            self.drop_all();
+            let loaded = provider.load_embedder(model_id)?;
+            self.embedder = Some((model_id.to_owned(), loaded));
+        }
+        Ok(self.embedder.as_ref().expect("embedder loaded").1.as_ref())
+    }
 }
 
 /// Settle due Move journals independently of processing attempts. The
@@ -541,7 +591,7 @@ fn dispatch(
             env,
             provider,
             opts,
-            &mut models.meeting,
+            models.meeting_slot(),
             queue,
             job,
             tried,
@@ -563,18 +613,29 @@ fn dispatch(
         kind if broscribe_core::queue::is_import_kind(kind) => {
             import_job(env, provider, opts, models, queue, job, summary)
         }
-        CONFIRM_KIND | PLAYBACK_KIND => leased_job(env, provider, opts, queue, job, emit, summary),
-        VECTORS_KIND => vectors_job(env, opts, queue, job, &mut meeting),
+        CONFIRM_KIND => leased_job(env, provider, opts, models, queue, job, emit, summary),
+        PLAYBACK_KIND => {
+            models.drop_all();
+            leased_job(env, provider, opts, models, queue, job, emit, summary)
+        }
+        VECTORS_KIND => {
+            models.drop_all();
+            vectors_job(env, opts, queue, job, &mut meeting)
+        }
         FINALIZE_KIND | PROVISIONAL_KIND => record_job(
             env,
             provider,
             opts,
-            &mut models.meeting,
+            models.meeting_slot(),
             queue,
             job,
             summary,
         ),
-        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | REPROCESS_KIND => {
+        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND => {
+            processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
+        }
+        REPROCESS_KIND => {
+            models.drop_all();
             processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
         }
         REIDENTIFY_KIND => reidentify_job(env, opts, queue, job, emit, tried, summary),
@@ -635,7 +696,7 @@ fn report(
     }
 }
 
-/// The oldest runnable job not tried yet.
+/// The oldest runnable job not tried yet (single queue snapshot across all kinds).
 fn next_job(
     lib: &Library,
     queue: &Queue,
@@ -643,17 +704,15 @@ fn next_job(
     tried: &HashSet<JobId>,
 ) -> Result<Option<Job>> {
     let mut best: Option<Job> = None;
-    for kind in WORKER_KINDS {
-        for job in queue.list(kind)? {
-            if tried.contains(&job.id) || !lib.can_run_job(&job) || !runnable(queue, &job, probe) {
-                continue;
-            }
-            let older = best
-                .as_ref()
-                .is_none_or(|b| (job.created_at, &job.id) < (b.created_at, &b.id));
-            if older {
-                best = Some(job);
-            }
+    for job in queue.list_kinds(&WORKER_KINDS)? {
+        if tried.contains(&job.id) || !lib.can_run_job(&job) || !runnable(queue, &job, probe) {
+            continue;
+        }
+        let older = best
+            .as_ref()
+            .is_none_or(|b| (job.created_at, &job.id) < (b.created_at, &b.id));
+        if older {
+            best = Some(job);
         }
     }
     Ok(best)
@@ -1034,16 +1093,17 @@ fn import_job(
     // interrupted `move` import of that file.
     let mut completed = Vec::new();
     let result = if job.kind == IMPORT_OTHER_AUDIO_KIND {
-        let speech = match &mut models.speech {
+        let speech_slot = models.speech_slot();
+        let speech = match speech_slot {
             Some(speech) => speech,
             None => match provider.load_speech(&env.config.profile) {
-                Ok(speech) => models.speech.insert(speech),
+                Ok(speech) => speech_slot.insert(speech),
                 Err(e) => return import_without_models(env, opts, queue, job, e, summary),
             },
         };
         resume_import_job(env, speech, job, &mut completed)
     } else {
-        let set = match model_set(&mut models.meeting, provider, env) {
+        let set = match model_set(models.meeting_slot(), provider, env) {
             Ok(set) => set,
             Err(e) => return import_without_models(env, opts, queue, job, e, summary),
         };
@@ -1385,10 +1445,12 @@ fn batch_failure<'a>(batch: &'a BatchSummary, job: &Job) -> Option<&'a MeetingFa
 /// Claims the job, runs it from its claimed input, then releases it:
 /// `done` jobs are removed, failures recorded. Completed confirmations
 /// hand their transcript to retention after the lease is released.
+#[allow(clippy::too_many_arguments)]
 fn leased_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
     opts: &WorkerOptions,
+    models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
     emit: EventSink<'_>,
@@ -1399,7 +1461,7 @@ fn leased_job(
     };
     let claimed = lease.claimed_job();
     let result = if claimed.kind == CONFIRM_KIND {
-        confirm_job(env, provider, &lease, claimed, &opts.data_dir, emit)
+        confirm_job(env, provider, models, &lease, claimed, &opts.data_dir, emit)
     } else {
         playback_job(env, &opts.cache_dir, &lease, claimed, emit).map(|message| (message, None))
     };
@@ -2021,6 +2083,7 @@ fn finish_confirmation<T>(
 fn confirm_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
+    models: &mut WorkerModels,
     lease: &LeaseHandle,
     job: &Job,
     data_dir: &Path,
@@ -2028,10 +2091,28 @@ fn confirm_job(
 ) -> Result<(String, Option<RetentionTarget>)> {
     let publication: ConfirmationPublication = input(job)?;
     if job.input.get("speakers").is_some() {
-        return confirm_centroids_job(env, provider, lease, job, data_dir, emit, &publication);
+        return confirm_centroids_job(
+            env,
+            provider,
+            models,
+            lease,
+            job,
+            data_dir,
+            emit,
+            &publication,
+        );
     }
     if job.input.get("lines").is_some() {
-        return confirm_lines_job(env, provider, lease, job, data_dir, emit, &publication);
+        return confirm_lines_job(
+            env,
+            provider,
+            models,
+            lease,
+            job,
+            data_dir,
+            emit,
+            &publication,
+        );
     }
     let inp = ConfirmInput::from_json(job)?;
     // The active model as configured now, not when the worker started.
@@ -2050,7 +2131,7 @@ fn confirm_job(
         Some(0.1),
         Some("embedding the speaker's turns".into()),
     ));
-    let embedder = provider.load_embedder(&inp.model)?;
+    let embedder = models.embedder_for(provider, &inp.model)?;
     // A merge may have joined removed speech to a new clean turn. Extract
     // only the remaining speech and recheck removals under the commit lock.
     let excluded = if publication.preserve_existing_samples {
@@ -2063,7 +2144,7 @@ fn confirm_job(
     let samples = confirmation_samples_in(
         env.lib,
         env.decoders,
-        embedder.as_ref(),
+        embedder,
         &meeting,
         inp.speaker_id,
         Some(&inp.person_id),
@@ -2137,9 +2218,11 @@ fn line_confirmation_source(
         .find(|source| source.track == input.track)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn confirm_lines_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
+    models: &mut WorkerModels,
     lease: &LeaseHandle,
     job: &Job,
     data_dir: &Path,
@@ -2188,11 +2271,11 @@ fn confirm_lines_job(
         Some(0.1),
         Some("embedding the named transcript lines".into()),
     ));
-    let embedder = provider.load_embedder(&inp.model)?;
+    let embedder = models.embedder_for(provider, &inp.model)?;
     let mut samples = Vec::new();
     for (line, turns) in &lines {
         samples.extend(
-            embed_confirmation_turns(&audio, embedder.as_ref(), turns, source.offset_s)?
+            embed_confirmation_turns(&audio, embedder, turns, source.offset_s)?
                 .into_iter()
                 .map(|sample| (line, sample)),
         );
@@ -2265,9 +2348,11 @@ struct CentroidTarget {
     turns: Vec<(f64, f64)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn confirm_centroids_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
+    models: &mut WorkerModels,
     lease: &LeaseHandle,
     job: &Job,
     data_dir: &Path,
@@ -2315,47 +2400,59 @@ fn confirm_centroids_job(
             .into_iter()
             .map(|s| (s.track.clone(), s))
             .collect();
-    let mut decoded: BTreeMap<String, (crate::audio::TrackSource, Vec<f32>)> = BTreeMap::new();
-    for target in &targets {
-        if decoded.contains_key(&target.track) {
-            continue;
-        }
-        let Some(source) = track_sources.get(&target.track) else {
-            continue;
-        };
-        if let Some(samples) = decode_confirmation_track(env.lib, env.decoders, &snapshot, source)?
+    // Group targets by track in encounter order so each audio track is
+    // decoded, embedded, and dropped before the next track is decoded,
+    // avoiding holding every track's full PCM buffer in RAM at once.
+    let mut tracks_in_order: Vec<(String, Vec<CentroidTarget>)> = Vec::new();
+    for target in targets {
+        if let Some((_, list)) = tracks_in_order
+            .iter_mut()
+            .find(|(track, _)| *track == target.track)
         {
-            decoded.insert(target.track.clone(), (source.clone(), samples));
+            list.push(target);
+        } else {
+            let track = target.track.clone();
+            tracks_in_order.push((track, vec![target]));
         }
     }
-    if decoded.is_empty() {
+    let mut decoded_any = false;
+    let mut centroids = Vec::new();
+    for (track, track_targets) in tracks_in_order {
+        let Some(source) = track_sources.get(&track) else {
+            continue;
+        };
+        let Some(samples) = decode_confirmation_track(env.lib, env.decoders, &snapshot, source)?
+        else {
+            continue;
+        };
+        if !decoded_any {
+            decoded_any = true;
+            emit(&WorkerEvent::job(
+                WorkerEventKind::Progress,
+                job,
+                Some(0.1),
+                Some("embedding split speakers".into()),
+            ));
+        }
+        let embedder = models.embedder_for(provider, &inp.model)?;
+        for target in track_targets {
+            let local_turns: Vec<_> = target
+                .turns
+                .iter()
+                .map(|&(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
+                .filter(|&(a, b)| b > a)
+                .collect();
+            if let Some(mut c) = centroid_of(&samples, &local_turns, embedder)? {
+                for range in &mut c.ranges {
+                    *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
+                }
+                centroids.push((target, c));
+            }
+        }
+    }
+    if !decoded_any {
         finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for centroid refresh".into(), None));
-    }
-    emit(&WorkerEvent::job(
-        WorkerEventKind::Progress,
-        job,
-        Some(0.1),
-        Some("embedding split speakers".into()),
-    ));
-    let embedder = provider.load_embedder(&inp.model)?;
-    let mut centroids = Vec::new();
-    for target in targets {
-        let Some((source, samples)) = decoded.get(&target.track) else {
-            continue;
-        };
-        let local_turns: Vec<_> = target
-            .turns
-            .iter()
-            .map(|&(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
-            .filter(|&(a, b)| b > a)
-            .collect();
-        if let Some(mut c) = centroid_of(samples, &local_turns, embedder.as_ref())? {
-            for range in &mut c.ranges {
-                *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
-            }
-            centroids.push((target, c));
-        }
     }
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
@@ -2881,7 +2978,7 @@ fn playback_job_with_publication(
         &Path,
     ) -> Result<Option<broscribe_core::cleanup::FileIdentity>>,
 ) -> Result<String> {
-    use broscribe_core::ledger::{Owner, Store, bytes_mark, handle_mark};
+    use broscribe_core::ledger::{Owner, Store, handle_mark};
 
     let inp: PlaybackInput = input(job)?;
     let id = MeetingId::parse(inp.meeting_id.trim())?;
@@ -2911,8 +3008,6 @@ fn playback_job_with_publication(
         Some(0.8),
         Some("writing the playback cache".into()),
     ));
-    let bytes = wav_16k_bytes(&samples)?;
-    drop(samples);
     let dir = cache_dir.join(PLAYBACK_CACHE_DIR);
     std::fs::create_dir_all(&dir).map_err(|e| Error::io_at(&dir, e))?;
     if !std::fs::symlink_metadata(&dir)
@@ -2923,25 +3018,27 @@ fn playback_job_with_publication(
             "the playback cache needs an ordinary folder".into(),
         ));
     }
-    // Publication and cleanup stay bound to the scratch file this job wrote:
-    // a file restored at its name is neither published nor removed.
-    let mark = bytes_mark(&bytes);
+    // Stream the 16-bit WAV directly into the verified staging file instead of
+    // materializing a second ~230 MiB Vec<u8> while `samples` is still live.
     let root = broscribe_core::cleanup::StoreRoot::open(&dir)?
         .ok_or_else(|| Error::NotFound(dir.display().to_string()))?;
+    let mut written_mark = None;
     let published = root
         .prepare_verified_file(&dir, |file| {
-            use std::io::Write as _;
-            file.write_all(&bytes).map_err(|e| Error::io_at(&dir, e))?;
-            if handle_mark(&dir, file)? != mark {
+            let expected_mark = write_wav_16k_to_writer(&dir, file, &samples)?;
+            let mark = handle_mark(&dir, file)?;
+            if mark != expected_mark {
                 return Err(broscribe_core::cleanup::unproven(
                     &dir,
                     "changed while writing",
                 ));
             }
-            Ok(mark.clone())
+            written_mark = Some(mark.clone());
+            Ok(mark)
         })
         .and_then(|mut prepared| {
-            drop(bytes);
+            drop(samples);
+            let mark = written_mark.expect("written above");
             lease.commit(env.lib, JobState::Done, |tx, _| {
                 use std::io::ErrorKind::AlreadyExists;
 
@@ -2988,6 +3085,54 @@ fn playback_job_with_publication(
 
 // ---- WAV ----
 
+/// Streams 16-bit PCM mono WAV at 16 kHz directly to `writer` using a fixed
+/// 64 KiB buffer, returning the [`broscribe_core::ledger::Mark`] of the exact
+/// emitted bytes without allocating the entire WAV in RAM.
+fn write_wav_16k_to_writer(
+    path: &Path,
+    writer: &mut impl std::io::Write,
+    samples: &[f32],
+) -> Result<broscribe_core::ledger::Mark> {
+    let data_len = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| n.checked_add(36).is_some())
+        .ok_or_else(|| Error::InvalidInput("audio too long for a WAV file".into()))?;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    header[24..28].copy_from_slice(&TARGET_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(TARGET_RATE * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    let mut mark = broscribe_core::ledger::FileMarkBuilder::new();
+    mark.update(&header);
+    writer
+        .write_all(&header)
+        .map_err(|e| Error::io_at(path, e))?;
+    let mut chunk_buf = [0u8; 64 * 1024];
+    for chunk in samples.chunks(chunk_buf.len() / 2) {
+        let mut out_len = 0;
+        for &x in chunk {
+            let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+            chunk_buf[out_len..out_len + 2].copy_from_slice(&v.to_le_bytes());
+            out_len += 2;
+        }
+        mark.update(&chunk_buf[..out_len]);
+        writer
+            .write_all(&chunk_buf[..out_len])
+            .map_err(|e| Error::io_at(path, e))?;
+    }
+    Ok(mark.finish())
+}
+
 /// 16-bit PCM mono WAV at 16 kHz.
 pub fn wav_16k_bytes(samples: &[f32]) -> Result<Vec<u8>> {
     let data_len = samples
@@ -2997,22 +3142,7 @@ pub fn wav_16k_bytes(samples: &[f32]) -> Result<Vec<u8>> {
         .filter(|n| n.checked_add(36).is_some())
         .ok_or_else(|| Error::InvalidInput("audio too long for a WAV file".into()))?;
     let mut b = Vec::with_capacity(44 + data_len as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data_len).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    b.extend_from_slice(&1u16.to_le_bytes()); // mono
-    b.extend_from_slice(&TARGET_RATE.to_le_bytes());
-    b.extend_from_slice(&(TARGET_RATE * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data_len.to_le_bytes());
-    for &x in samples {
-        let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        b.extend_from_slice(&v.to_le_bytes());
-    }
+    write_wav_16k_to_writer(Path::new("wav"), &mut b, samples)?;
     Ok(b)
 }
 
@@ -8820,6 +8950,7 @@ mod follow_up_tests {
             confirm_job(
                 &fx.env(),
                 &FakeModelProvider::default(),
+                &mut WorkerModels::default(),
                 &lease,
                 lease.claimed_job(),
                 fx._tmp.path(),
@@ -9242,6 +9373,7 @@ mod follow_up_tests {
         confirm_job(
             &fx.env(),
             &FakeModelProvider::default(),
+            &mut WorkerModels::default(),
             &lease,
             lease.claimed_job(),
             fx._tmp.path(),

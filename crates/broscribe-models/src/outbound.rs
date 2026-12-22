@@ -383,10 +383,12 @@ pub(crate) fn dispatch<T>(
             scope.check_cancelled()?;
             let checked = library.write(|tx| {
                 check_job(tx, job)?;
+                let mut verified_publication_id = None;
                 if let Some(publication) = publication {
                     let (id, approved) = match publication {
                         SearchRevision::Publication(revision) => {
                             revision.require_current(tx)?;
+                            verified_publication_id = Some(revision.meeting());
                             (revision.meeting(), revision.windows())
                         }
                         SearchRevision::Windows(id, revision) => (*id, *revision),
@@ -401,11 +403,30 @@ pub(crate) fn dispatch<T>(
                     }
                 }
                 let index = Index::open_unmigrated(tx.root())?;
+                let needs_disk_load = revisions
+                    .keys()
+                    .any(|id| verified_publication_id != Some(id));
+                let lookup = needs_disk_load
+                    .then(|| tx.library().meeting_lookup())
+                    .transpose()?;
                 for (id, revision) in *revisions {
-                    let current = tx.load_meeting(id)?;
-                    if revision.as_deref() != Some(&meeting_window_revision(&current))
-                        || index.window_revision(id)? != *revision
-                    {
+                    if verified_publication_id != Some(id) {
+                        let current = match lookup
+                            .as_ref()
+                            .expect("lookup built")
+                            .find_without_words(id)
+                        {
+                            Ok((_, meeting)) => meeting,
+                            Err(Error::NotFound(_)) => {
+                                tx.library().load_meeting_without_words(id)?
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if revision.as_deref() != Some(&meeting_window_revision(&current)) {
+                            return Err(denied("the Search window revision changed"));
+                        }
+                    }
+                    if index.window_revision(id)? != *revision {
                         return Err(denied("the Search window revision changed"));
                     }
                 }

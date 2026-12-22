@@ -290,7 +290,7 @@ pub fn phrase_check(phrase: &[f32], chunks: &[Vec<f32>], suggest: Option<f32>) -
                     pairs.push(identity::cosine(&chunks[i], &chunks[j]));
                 }
             }
-            let med = median(&mut pairs.clone());
+            let med = median(&mut pairs);
             let mut dev: Vec<f32> = pairs.iter().map(|p| (p - med).abs()).collect();
             let mad = median(&mut dev);
             (med - 3.0 * (1.4826 * mad).max(0.03), "relative")

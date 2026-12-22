@@ -351,9 +351,11 @@ fn run_input(
             cancelled,
         )
     };
-    match meeting.import_kind {
-        ImportKind::Meeting => run(ImportModels::Meeting(&mut models.load(&config.profile)?)),
-        ImportKind::OtherAudio => run(ImportModels::Speech(
+    match (meeting.import_kind, input.asr_only) {
+        (ImportKind::Meeting, false) => {
+            run(ImportModels::Meeting(&mut models.load(&config.profile)?))
+        }
+        (ImportKind::Meeting, true) | (ImportKind::OtherAudio, _) => run(ImportModels::Speech(
             &mut models.load_speech(&config.profile)?,
         )),
     }
@@ -647,6 +649,11 @@ fn reprocess_published(
         (ImportModels::Meeting(set), ImportKind::Meeting) => {
             (&mut set.vad, &mut set.asr, Some(set.embedder.model_id()))
         }
+        (ImportModels::Speech(set), ImportKind::Meeting) if opts.asr_only => (
+            &mut set.vad,
+            &mut set.asr,
+            Some(env.config.profile.speaker_embedding.as_str()),
+        ),
         (ImportModels::Speech(set), ImportKind::OtherAudio) => (&mut set.vad, &mut set.asr, None),
         _ => return Err(kind_changed()),
     };
@@ -738,8 +745,15 @@ fn reprocess_published(
             let mut index = Index::open(tx.root())?;
             index.upsert_meeting(tx, &cur)?;
             let revision = committed_publication(&published, &cur, revision)?;
-            Ok((
+            let counts = (
                 segments,
+                cur.speakers.len(),
+                count(&cur, Assignment::Auto),
+                count(&cur, Assignment::Suggested),
+                count(&cur, Assignment::Confirmed),
+            );
+            Ok((
+                counts,
                 changed,
                 stale,
                 dropped,
@@ -747,15 +761,21 @@ fn reprocess_published(
                 cur.import_kind.is_meeting() && (stale || cur.enrichment.is_none()),
             ))
         })?;
-        let (segments, changed, stale, dropped, revision, needs_enrichment) = finished;
+        let (
+            (segments, speakers, auto, suggested, confirmed_kept),
+            changed,
+            stale,
+            dropped,
+            revision,
+            needs_enrichment,
+        ) = finished;
         out.publication = Some(revision);
         out.needs_enrichment = needs_enrichment;
-        let saved = env.lib.load_meeting(meeting_id)?;
         out.segments = segments;
-        out.speakers = saved.speakers.len();
-        out.auto = count(&saved, Assignment::Auto);
-        out.suggested = count(&saved, Assignment::Suggested);
-        out.confirmed_kept = count(&saved, Assignment::Confirmed);
+        out.speakers = speakers;
+        out.auto = auto;
+        out.suggested = suggested;
+        out.confirmed_kept = confirmed_kept;
         out.revision_changed = changed;
         out.enrichment_stale = stale;
         out.needs_review = dropped;
@@ -791,11 +811,15 @@ fn reprocess_published(
     // against it) stale: that pass publishes nothing and the audio is
     // analysed again with fresh evidence, at most `ME_EVIDENCE_PASSES` times.
     let mut pass = 0;
+    let job_dir = lease.job_dir();
     let finished = loop {
         pass += 1;
+        let has_captions = crate::caption_replay::has_saved_captions(env.lib, meeting_id)?;
         let me = multitrack::me_evidence(env, &inputs, &model, &[])?
             .map(|evidence| evidence.excluding_line_samples_from(meeting_id));
-        let mut analysis = multitrack::analyze_sources_with_evidence(
+        let mut staged: Vec<Option<multitrack::StagedTrackPcm>> =
+            (0..inputs.len()).map(|_| None).collect();
+        let mut analysis = multitrack::analyze_sources_streaming(
             env,
             &inputs,
             models,
@@ -803,6 +827,16 @@ fn reprocess_published(
             setup,
             handling,
             me.as_ref(),
+            |idx, samples, _, _| {
+                if has_captions {
+                    staged[idx] = Some(multitrack::StagedTrackPcm::write(
+                        &job_dir,
+                        inputs[idx].offset_s,
+                        samples,
+                    )?);
+                }
+                Ok(())
+            },
         )?;
         // Analysis allocates track-local t0/t1 labels. Keep the durable track IDs,
         // including legacy single-track labels, for identity-overlap matching.
@@ -833,21 +867,31 @@ fn reprocess_published(
         // Caption samples embed the agreed clean speech of the speakers that
         // will be published, outside the lock: the fresh analysis as captions
         // align with it, including the groups the write below forms folded
-        // where only that names a voice over-split into short clusters. The
-        // write plans the same way on the re-read meeting.
-        let planned = plan_publication(
-            &meeting,
-            fresh_meeting(&meeting, &analysis, &models_used),
-            &analysis.diar_segments,
-            &model,
-            thresholds.as_ref(),
-        )?;
-        let caption_embeddings = crate::caption_replay::embed_saved_captions(
-            env,
-            &planned.cur,
-            &planned.provisional,
-            models.embedder.as_ref(),
-        )?;
+        // where only that names a voice over-split into short clusters. Skip
+        // planning outside the lock entirely when there are no saved captions.
+        let caption_embeddings = if has_captions {
+            let planned = plan_publication(
+                &meeting,
+                fresh_meeting(&meeting, &analysis, &models_used),
+                &analysis.diar_segments,
+                &model,
+                thresholds.as_ref(),
+            )?;
+            let mut staged_tracks: Vec<(&str, Option<multitrack::StagedTrackPcm>, f64)> = sources
+                .iter()
+                .zip(staged)
+                .map(|(src, pcm)| (src.track.as_str(), pcm, src.offset_s))
+                .collect();
+            crate::caption_replay::embed_saved_captions_with_staged(
+                env,
+                &planned.cur,
+                &planned.provisional,
+                models.embedder.as_ref(),
+                Some(&mut staged_tracks),
+            )?
+        } else {
+            broscribe_readers::alignment::RangeEmbeddings::new(models.embedder.model_id())
+        };
         let mut me_changed = false;
         let published = lease.commit(env.lib, JobState::Done, |tx, _| {
             tx.bind_learning_search(search_confirmation);
@@ -958,15 +1002,17 @@ fn reprocess_published(
                 .collect();
             ops::drop_member_auto_samples(tx, &done, &members)?;
             // A kept speaker never stays named as someone a member rejected.
-            let people = ops::load_person_samples(tx.library(), &model)?;
-            let roster = done.roster_person_ids(finished.invitees);
-            ops::resolve_rejected_kept(
-                &mut done,
-                &model,
-                &people,
-                thresholds.as_ref(),
-                Some(&roster),
-            )?;
+            if !done.speaker_groups.is_empty() {
+                let people = ops::load_person_samples(tx.library(), &model)?;
+                let roster = done.roster_person_ids(finished.invitees);
+                ops::resolve_rejected_kept(
+                    &mut done,
+                    &model,
+                    &people,
+                    thresholds.as_ref(),
+                    Some(&roster),
+                )?;
+            }
             ops::guard_automatic_names(&mut done);
             ops::reconcile_live_speakers(tx.library(), &mut done, &env.config.live)?;
             ops::sync_weak_samples(
@@ -993,6 +1039,13 @@ fn reprocess_published(
             let revision = TranscriptRevision::capture(&done)?;
             broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
             let revision = committed_publication(&old, &done, revision)?;
+            let counts = (
+                done.segments.len(),
+                done.speakers.len(),
+                count(&done, Assignment::Auto),
+                count(&done, Assignment::Suggested),
+                count(&done, Assignment::Confirmed),
+            );
             Ok((
                 plan.mapping,
                 [plan.review, dropped, enrichment_review, template_review].concat(),
@@ -1001,6 +1054,7 @@ fn reprocess_published(
                 revision,
                 done.import_kind.is_meeting() && (stale || done.enrichment.is_none()),
                 kept_captions,
+                counts,
             ))
         });
         match published {
@@ -1011,21 +1065,29 @@ fn reprocess_published(
             Err(e) => return Err(e),
         }
     };
-    let (map, review, changed, stale, revision, needs_enrichment, kept_captions) = finished;
+    let (
+        map,
+        review,
+        changed,
+        stale,
+        revision,
+        needs_enrichment,
+        kept_captions,
+        (segments, speakers, auto, suggested, confirmed_kept),
+    ) = finished;
     broscribe_core::activity::CleanupReceipt::publish_saved_captions(
         env.lib,
         kept_captions.as_slice(),
     );
     out.publication = Some(revision);
     out.needs_enrichment = needs_enrichment;
-    let saved = env.lib.load_meeting(meeting_id)?;
-    out.segments = saved.segments.len();
-    out.speakers = saved.speakers.len();
+    out.segments = segments;
+    out.speakers = speakers;
     out.mapping = map;
     out.needs_review = review;
-    out.auto = count(&saved, Assignment::Auto);
-    out.suggested = count(&saved, Assignment::Suggested);
-    out.confirmed_kept = count(&saved, Assignment::Confirmed);
+    out.auto = auto;
+    out.suggested = suggested;
+    out.confirmed_kept = confirmed_kept;
     out.revision_changed = changed;
     out.enrichment_stale = stale;
     Ok(out)
@@ -1302,33 +1364,58 @@ fn relabel_turns(m: &Meeting, turns: &[Turn], shown: impl Fn(SpeakerId) -> Speak
         .collect()
 }
 
-fn talk(turns: &[Turn], s: SpeakerId) -> f64 {
-    turns
-        .iter()
-        .filter(|t| t.speaker == s)
-        .map(|t| t.end - t.start)
-        .sum()
-}
-
 /// Every old/new pair whose overlap is ≥ 1 s and ≥ 50 % of either
-/// speaker's talk time.
+/// speaker's talk time. Computes all pairwise overlaps in a single sorted
+/// sweep (`O((N + M) log(N + M))`) instead of nested `|S_old| × |S_new| × N × M`.
 pub(crate) fn link_speakers(old: &[Turn], new: &[Turn]) -> Vec<SpeakerLink> {
+    use std::collections::BTreeMap;
     let olds = crate::analyze::speaker_ids(old);
     let news = crate::analyze::speaker_ids(new);
+    if olds.is_empty() || news.is_empty() {
+        return Vec::new();
+    }
+    let mut talk_old: BTreeMap<SpeakerId, f64> = BTreeMap::new();
+    for t in old {
+        *talk_old.entry(t.speaker).or_default() += t.end - t.start;
+    }
+    let mut talk_new: BTreeMap<SpeakerId, f64> = BTreeMap::new();
+    for t in new {
+        *talk_new.entry(t.speaker).or_default() += t.end - t.start;
+    }
+    let mut old_sorted: Vec<Turn> = old.to_vec();
+    let mut new_sorted: Vec<Turn> = new.to_vec();
+    old_sorted.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+    new_sorted.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+    // Prefix max of `new_sorted[..=j].end` allows advancing the left pointer `j`
+    // cleanly even when turns in `new_sorted` overlap each other.
+    let mut new_max_end = Vec::with_capacity(new_sorted.len());
+    let mut max_end = f64::NEG_INFINITY;
+    for t in &new_sorted {
+        max_end = max_end.max(t.end);
+        new_max_end.push(max_end);
+    }
+    let mut overlaps: BTreeMap<(SpeakerId, SpeakerId), f64> = BTreeMap::new();
+    let mut j_start = 0usize;
+    for a in &old_sorted {
+        while j_start < new_sorted.len() && new_max_end[j_start] <= a.start {
+            j_start += 1;
+        }
+        for b in &new_sorted[j_start..] {
+            if b.start >= a.end {
+                break;
+            }
+            let ov = ranges::overlap1((a.start, a.end), (b.start, b.end));
+            if ov > 0.0 {
+                *overlaps.entry((a.speaker, b.speaker)).or_default() += ov;
+            }
+        }
+    }
     let mut links = Vec::new();
     for &o in &olds {
-        let talk_o = talk(old, o);
+        let talk_o = talk_old.get(&o).copied().unwrap_or(0.0);
         for &n in &news {
-            let talk_n = talk(new, n);
-            let overlap: f64 = old
-                .iter()
-                .filter(|t| t.speaker == o)
-                .flat_map(|a| {
-                    new.iter()
-                        .filter(move |t| t.speaker == n)
-                        .map(move |b| ranges::overlap1((a.start, a.end), (b.start, b.end)))
-                })
-                .sum();
+            let talk_n = talk_new.get(&n).copied().unwrap_or(0.0);
+            let overlap = overlaps.get(&(o, n)).copied().unwrap_or(0.0);
             if overlap >= MIN_OVERLAP_S
                 && (overlap >= MIN_OVERLAP_SHARE * talk_o || overlap >= MIN_OVERLAP_SHARE * talk_n)
             {

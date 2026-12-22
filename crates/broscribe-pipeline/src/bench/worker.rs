@@ -28,7 +28,7 @@ use crate::audio::{
     slice_s,
 };
 use crate::calibrate::{CalibrateOptions, CalibrationReport, calibrate};
-use crate::finish::{apply_merge, resolve_identities};
+use crate::finish::apply_merge;
 use crate::manifest::{self, ManifestSource};
 use crate::multitrack::analyze_decoded;
 
@@ -540,14 +540,13 @@ fn process_excerpt(
         floor,
         &diar,
     )?;
-    let mut benchmark_people = people.for_benchmark(&held_out[0]);
-    for id in &held_out[1..] {
-        benchmark_people = benchmark_people.for_benchmark(id);
-    }
     // The production finalization policy: the paired microphone keeps the
     // two-track pass's decisions.
-    // Benchmarks keep every independent roster prior, as shipped by default.
-    resolve_identities(&mut m, model, &benchmark_people, thresholds, true)?;
+    // Benchmarks keep every independent roster prior, as shipped by default,
+    // holding out `held_out` directly without cloning the voiceprint corpus.
+    crate::finish::resolve_identities_excluding(
+        &mut m, model, people, &held_out, thresholds, true,
+    )?;
     let processing_s = t.elapsed().as_secs_f64();
     let speakers = m
         .speakers

@@ -8,6 +8,7 @@
 pub mod agent_cli;
 pub mod chain;
 pub mod detect;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod http;
 pub mod json;
@@ -30,6 +31,7 @@ use crate::execution::ExecutionContext;
 pub use agent_cli::{AgentCliProvider, check_consent};
 pub use chain::{Attempt, ChainOutput, Verdict, complete_with_fallback};
 pub use detect::{Availability, Detection, SearchPaths, detect};
+#[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeLlm;
 pub use http::{OpenAiHttpProvider, api_key_secret, http_endpoint_is_local, normalized_origin};
 pub use models::{ListedModel, ModelList, ModelSource, list_models_scoped};

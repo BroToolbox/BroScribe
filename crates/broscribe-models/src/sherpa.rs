@@ -27,7 +27,13 @@ const FEED_CHUNK: usize = 16_000;
 /// Registry `runtime` of sherpa-onnx models.
 pub const RUNTIME: &str = "onnx";
 const PROVIDER: &str = "cpu";
-const DEFAULT_THREADS: i64 = 6;
+
+fn default_threads() -> i64 {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(6)
+        .clamp(2, 8) as i64
+}
 
 /// Loads registry models from `<data_dir>/models/` through sherpa-onnx, or
 /// the offline ASR engine named by the registry.
@@ -144,7 +150,7 @@ impl SherpaProvider {
     pub fn load_diarizer(&self, id: &str, embedding_id: &str) -> Result<SherpaDiarizer> {
         let (entry, root) = self.installed(id, Role::Diarization)?;
         let (emb_entry, emb_root) = self.installed(embedding_id, Role::SpeakerEmbedding)?;
-        let num_threads = threads(entry, DEFAULT_THREADS)?;
+        let num_threads = threads(entry, default_threads())?;
         let config = so::OfflineSpeakerDiarizationConfig {
             segmentation: so::OfflineSpeakerSegmentationModelConfig {
                 pyannote: so::OfflineSpeakerSegmentationPyannoteModelConfig {
@@ -199,7 +205,7 @@ impl SherpaProvider {
             .transpose()?;
         let config = so::SpeakerEmbeddingExtractorConfig {
             model: Some(model_path(entry, &root, MODEL)?),
-            num_threads: threads(entry, DEFAULT_THREADS)?,
+            num_threads: threads(entry, default_threads())?,
             debug: false,
             provider: Some(PROVIDER.into()),
         };
@@ -227,7 +233,7 @@ impl SherpaProvider {
         WhisperAsr::load(
             id,
             Path::new(&path),
-            threads(entry, DEFAULT_THREADS)?,
+            threads(entry, default_threads())?,
             beam_size,
         )
     }
@@ -242,7 +248,7 @@ impl SherpaProvider {
                 Ok(Box::new(crate::transcribe::TranscribeAsr::load(
                     entry,
                     Path::new(&path),
-                    threads(entry, DEFAULT_THREADS)?,
+                    threads(entry, default_threads())?,
                 )?))
             }
             _ => Ok(Box::new(self.load_asr(id)?)),
@@ -283,7 +289,7 @@ fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
             .unwrap_or("nemo_transducer")
             .to_owned(),
     );
-    config.model_config.num_threads = threads(entry, DEFAULT_THREADS)?;
+    config.model_config.num_threads = threads(entry, default_threads())?;
     config.model_config.provider = Some(PROVIDER.into());
     config.decoding_method = Some("greedy_search".into());
     config.hotwords_file = None;
@@ -307,7 +313,7 @@ fn moonshine(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
         merged_decoder: None,
     };
     config.model_config.tokens = Some(model_path(entry, root, TOKENS)?);
-    config.model_config.num_threads = threads(entry, DEFAULT_THREADS)?;
+    config.model_config.num_threads = threads(entry, default_threads())?;
     config.model_config.provider = Some(PROVIDER.into());
     config.decoding_method = Some("greedy_search".into());
     let recognizer = so::OfflineRecognizer::create(&config).ok_or_else(|| load_failed(id))?;
@@ -326,6 +332,16 @@ impl ModelProvider for SherpaProvider {
                 self.load_diarizer(&profile.diarization, &profile.speaker_embedding)?,
             ),
             embedder: Box::new(self.load_speaker_embedder(&profile.speaker_embedding)?),
+        })
+    }
+
+    fn load_ephemeral(&self, profile: &Profile) -> Result<crate::EphemeralModels> {
+        Ok(crate::EphemeralModels {
+            vad: self.load_vad(&profile.vad)?,
+            asr: self.load_any_asr(&profile.asr)?,
+            diarizer: Box::new(
+                self.load_diarizer(&profile.diarization, &profile.speaker_embedding)?,
+            ),
         })
     }
 

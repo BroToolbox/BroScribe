@@ -1,10 +1,10 @@
 //! Local microphone recognition and opt-in text transforms, on a dedicated pipe.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use broscribe_core::config::Config;
@@ -15,6 +15,7 @@ use broscribe_models::llm::{LlmProvider, ProviderRegistry, SearchPaths, Verdict}
 use broscribe_models::outbound::RequestScope;
 use broscribe_models::{Asr, ExecutionContext, SherpaProvider};
 use broscribe_pipeline::audio::{TARGET_RATE, decode_16k};
+use broscribe_platform::SecretStore;
 use broscribe_platform_native::NativePlatform;
 use serde_json::{Value, json};
 
@@ -26,22 +27,43 @@ const SPEECH_FLOOR: f32 = 0.003;
 pub fn run(data_dir: &Path) -> Result<()> {
     let (send, receive) = mpsc::sync_channel(2);
     let stopped = Arc::new(AtomicBool::new(false));
+    let active_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
     let reader_stopped = stopped.clone();
-    std::thread::spawn(move || read_commands(std::io::stdin().lock(), send, &reader_stopped));
+    let reader_cancels = active_cancels.clone();
+    std::thread::spawn(move || {
+        read_commands(
+            std::io::stdin().lock(),
+            send,
+            &reader_stopped,
+            &reader_cancels,
+        )
+    });
     let mut stdout = std::io::stdout().lock();
     let mut worker = Worker {
         data_dir,
         asr: None,
         local_config: None,
+        decoders: NativePlatform::decoder_chain(),
+        exec_ctx: None,
+        secret_store: None,
     };
     while let Ok((request, cancelled)) = receive.recv() {
         if stopped.load(Ordering::Acquire) || matches!(request, WorkerRequest::Shutdown) {
             break;
         }
         let fence = request.fence().cloned();
-        let reply = match worker.handle(request, &cancelled, &mut |reply| {
+        let outcome = worker.handle(request, &cancelled, &mut |reply| {
             write_reply(&mut stdout, &reply)
-        }) {
+        });
+        // Prune this request's cancel flag now that handling has finished.
+        {
+            let mut flags = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = flags.iter().position(|f| Arc::ptr_eq(f, &cancelled)) {
+                flags.remove(pos);
+            }
+        }
+        let reply = match outcome {
             _ if cancelled.load(Ordering::Acquire) => break,
             Ok(reply) => reply,
             Err(error) => {
@@ -63,14 +85,21 @@ fn write_reply(out: &mut impl Write, reply: &WorkerReply) -> Result<()> {
     Ok(out.flush()?)
 }
 
-/// Read independently of inference so a Cancel reaches the model and outbound
-/// gate while the worker is decoding or waiting for a provider.
+/// Read independently of inference so a Cancel reaches both the active request
+/// and any queued requests while the worker is decoding or waiting for a
+/// provider.
 fn read_commands(
     mut input: impl BufRead,
     send: mpsc::SyncSender<(WorkerRequest, Arc<AtomicBool>)>,
     stopped: &AtomicBool,
+    active_cancels: &Mutex<VecDeque<Arc<AtomicBool>>>,
 ) {
-    let mut current: Option<Arc<AtomicBool>> = None;
+    let cancel_all = || {
+        let flags = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        for flag in flags.iter() {
+            flag.store(true, Ordering::Release);
+        }
+    };
     loop {
         let mut line = Vec::new();
         let mut limited = std::io::Read::take(&mut input, broscribe_ipc::MAX_LINE_BYTES as u64);
@@ -80,24 +109,25 @@ fn read_commands(
             break;
         }
         match serde_json::from_slice::<WorkerRequest>(&line) {
-            Ok(WorkerRequest::Cancel) => {
-                if let Some(flag) = &current {
-                    flag.store(true, Ordering::Release);
-                }
-            }
+            Ok(WorkerRequest::Cancel) => cancel_all(),
             Ok(WorkerRequest::Shutdown) | Err(_) => break,
             Ok(request) => {
                 let flag = Arc::new(AtomicBool::new(false));
-                current = Some(flag.clone());
-                if send.try_send((request, flag)).is_err() {
+                {
+                    let mut flags = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
+                    flags.push_back(flag.clone());
+                }
+                if send.try_send((request, flag.clone())).is_err() {
+                    let mut flags = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = flags.iter().position(|f| Arc::ptr_eq(f, &flag)) {
+                        flags.remove(pos);
+                    }
                     break;
                 }
             }
         }
     }
-    if let Some(flag) = current {
-        flag.store(true, Ordering::Release);
-    }
+    cancel_all();
     stopped.store(true, Ordering::Release);
 }
 
@@ -105,6 +135,11 @@ struct Worker<'a> {
     data_dir: &'a Path,
     asr: Option<Box<dyn Asr + Send>>,
     local_config: Option<Config>,
+    decoders: broscribe_platform::DecoderChain,
+    /// Reused across warm AI-transform requests so TLS trust store loading and
+    /// HTTP keep-alive pools are not rebuilt on every dictation.
+    exec_ctx: Option<ExecutionContext>,
+    secret_store: Option<Box<dyn SecretStore>>,
 }
 
 impl Worker<'_> {
@@ -153,7 +188,7 @@ impl Worker<'_> {
             }
         };
         check_cancelled(cancelled)?;
-        let audio = decode_16k(&NativePlatform::decoder_chain(), &wav)?;
+        let audio = decode_16k(&self.decoders, &wav)?;
         let language = config.dictation.language.as_deref();
         let raw = recognize(asr, &audio.samples, language, cancelled)?;
         let Some((rewrite, target)) = transforms else {
@@ -181,41 +216,57 @@ impl Worker<'_> {
             if let Some(error) = fresh_err {
                 return Err(error);
             }
-            let (providers, _) = broscribe_pipeline::enrich::open_llm_providers_at(
-                &config,
-                &ProviderRegistry::load(self.data_dir)?,
-                &SearchPaths::from_env(),
-                NativePlatform::secret_store(self.data_dir).as_ref(),
-                None,
-                None,
-                &ExecutionContext::new(
+            let secret_store = self
+                .secret_store
+                .get_or_insert_with(|| NativePlatform::secret_store(self.data_dir));
+            let exec_ctx = self.exec_ctx.get_or_insert_with(|| {
+                ExecutionContext::new(
                     NativePlatform::process_tree_control(),
                     NativePlatform::trust_store(),
-                ),
-                self.data_dir,
-            )?;
-            let providers: Vec<_> = providers.iter().map(Box::as_ref).collect();
-            if let Some(tag) = target {
-                result.text = transform(
-                    &providers,
-                    "Translate the supplied text to the target language. Preserve its meaning.",
-                    Some(&tag),
-                    &result.text,
-                    cancelled,
+                )
+            });
+            let transform_outcome: Result<()> = (|| {
+                let (providers, _) = broscribe_pipeline::enrich::open_llm_providers_at(
+                    &config,
+                    &ProviderRegistry::load(self.data_dir)?,
+                    &SearchPaths::from_env(),
+                    secret_store.as_ref(),
+                    None,
+                    None,
+                    exec_ctx,
+                    self.data_dir,
                 )?;
-                result.target_language = Some(tag);
+                let providers: Vec<_> = providers.iter().map(Box::as_ref).collect();
+                if let Some(tag) = target {
+                    result.text = transform(
+                        &providers,
+                        "Translate the supplied text to the target language. Preserve its meaning.",
+                        Some(&tag),
+                        &result.text,
+                        cancelled,
+                    )?;
+                    result.target_language = Some(tag);
+                }
+                if rewrite {
+                    let instruction = rewrite_instruction(config.dictation.ai_prompt.as_deref());
+                    result.text = transform(
+                        &providers,
+                        &instruction,
+                        result.target_language.as_deref().or(language),
+                        &result.text,
+                        cancelled,
+                    )?;
+                    result.ai_rewritten = true;
+                }
+                Ok(())
+            })();
+            // Drop a cached context if an HTTPS probe found the OS trust store
+            // unavailable (even if a local/CLI fallback succeeded), without
+            // eagerly probing TLS when only non-HTTPS providers ran.
+            if exec_ctx.tls_is_unavailable() {
+                self.exec_ctx = None;
             }
-            if rewrite {
-                let instruction = rewrite_instruction(config.dictation.ai_prompt.as_deref());
-                result.text = transform(
-                    &providers,
-                    &instruction,
-                    result.target_language.as_deref().or(language),
-                    &result.text,
-                    cancelled,
-                )?;
-                result.ai_rewritten = true;
-            }
+            transform_outcome?;
         }
         result.original_text = (result.text != raw).then_some(raw);
         check_cancelled(cancelled)?;
@@ -460,7 +511,12 @@ mod tests {
             commands.push(b'\n');
         }
         let stopped = AtomicBool::new(false);
-        read_commands(commands.as_slice(), send, &stopped);
+        read_commands(
+            commands.as_slice(),
+            send,
+            &stopped,
+            &Mutex::new(VecDeque::new()),
+        );
         let (_, flag) = receive.recv().unwrap();
         assert!(flag.load(Ordering::Acquire));
         assert!(stopped.load(Ordering::Acquire));
@@ -505,6 +561,9 @@ mod tests {
             data_dir: dir.path(),
             asr: Some(Box::new(TestAsr::default())),
             local_config: None,
+            decoders: NativePlatform::decoder_chain(),
+            exec_ctx: None,
+            secret_store: None,
         };
         let cancel = AtomicBool::new(false);
         assert!(matches!(
@@ -564,5 +623,117 @@ mod tests {
             [WorkerReply::Recognized { fence, text, .. }]
             if *fence == rewrite && text == "Synthetic speech"
         ));
+    }
+
+    #[test]
+    fn cancel_cancels_both_active_and_queued_requests() {
+        use broscribe_core::dictation::DictationId;
+        use broscribe_ipc::dictation::WorkerFence;
+        use std::io::{self, Read};
+
+        struct ChannelReader {
+            rx: mpsc::Receiver<Vec<u8>>,
+            buf: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for ChannelReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                while self.pos >= self.buf.len() {
+                    match self.rx.recv() {
+                        Ok(chunk) => {
+                            self.buf = chunk;
+                            self.pos = 0;
+                        }
+                        Err(_) => return Ok(0),
+                    }
+                }
+                let n = (self.buf.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let encode = |req: &WorkerRequest| -> Vec<u8> {
+            let mut s = serde_json::to_string(req).unwrap();
+            s.push('\n');
+            s.into_bytes()
+        };
+
+        let (wire_tx, wire_rx) = mpsc::channel();
+        let (send, recv) = mpsc::sync_channel(2);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let active_cancels = Arc::new(Mutex::new(VecDeque::new()));
+        let reader_stopped = Arc::clone(&stopped);
+        let reader_cancels = Arc::clone(&active_cancels);
+        let handle = std::thread::spawn(move || {
+            read_commands(
+                io::BufReader::new(ChannelReader {
+                    rx: wire_rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                }),
+                send,
+                &reader_stopped,
+                &reader_cancels,
+            );
+        });
+
+        let f1 = WorkerFence {
+            dictation_id: DictationId::generate(),
+            seq: 1,
+        };
+        let f2 = WorkerFence {
+            dictation_id: DictationId::generate(),
+            seq: 2,
+        };
+        wire_tx
+            .send(encode(&WorkerRequest::TranscribeChunk {
+                fence: f1,
+                wav: std::path::PathBuf::from("a.wav"),
+            }))
+            .unwrap();
+        // Establish request 1 as active (dequeued) while request 2 remains
+        // genuinely queued inside `sync_channel(2)`.
+        let (_, flag1) = recv.recv().unwrap();
+        wire_tx
+            .send(encode(&WorkerRequest::TranscribeChunk {
+                fence: f2,
+                wav: std::path::PathBuf::from("b.wav"),
+            }))
+            .unwrap();
+        let queued_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let flag2_ref = loop {
+            if let Some(flag) = active_cancels.lock().unwrap().get(1).cloned() {
+                break flag;
+            }
+            assert!(
+                std::time::Instant::now() < queued_deadline,
+                "reader did not enqueue request 2 before Cancel"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!flag1.load(Ordering::Acquire));
+        assert!(!flag2_ref.load(Ordering::Acquire));
+
+        // Send Cancel while request 2 is still unread in the channel and the
+        // command stream remains open (no Shutdown yet).
+        wire_tx.send(encode(&WorkerRequest::Cancel)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !(flag1.load(Ordering::Acquire) && flag2_ref.load(Ordering::Acquire)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Cancel did not cancel both active and queued requests while reader remained open"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Now dequeue request 2 and confirm its cancellation flag is already set.
+        let (_, flag2) = recv.recv().unwrap();
+        assert!(flag2.load(Ordering::Acquire));
+
+        // Now close cleanly with Shutdown.
+        wire_tx.send(encode(&WorkerRequest::Shutdown)).unwrap();
+        handle.join().unwrap();
+        assert!(stopped.load(Ordering::Acquire));
     }
 }

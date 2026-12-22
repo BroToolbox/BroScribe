@@ -11,6 +11,9 @@ publish.workspace = true
 # whisper.cpp's Metal backend; enabled by the macOS-only target dependencies
 # of the inference consumers (broscribe-cli, broscribe-worker).
 metal = ["whisper-rs/metal"]
+# Test doubles (`fakes`, `FakeLlm`, `FakeTextEmbedder`). Enabled only through
+# dev-dependencies; never active in shipping binaries.
+test-support = ["broscribe-platform/test-support"]
 
 [dependencies]
 base64.workspace = true
@@ -35,6 +38,7 @@ whisper-rs.workspace = true
 
 [dev-dependencies]
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribe-platform-native.workspace = true
 
 [lints]

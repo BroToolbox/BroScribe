@@ -94,6 +94,14 @@ pub struct SpeechModels {
     pub asr: Box<dyn Asr + Send>,
 }
 
+/// Ephemeral meeting transcription models (VAD, ASR and diarizer, without a
+/// separate speaker embedding session).
+pub struct EphemeralModels {
+    pub vad: Box<dyn Vad + Send>,
+    pub asr: Box<dyn Asr + Send>,
+    pub diarizer: Box<dyn Diarizer + Send>,
+}
+
 pub trait ModelProvider: Send + Sync {
     /// Loads the profile's models; `Error::ModelMissing` when one is not installed.
     fn load(&self, profile: &Profile) -> Result<ModelSet>;
@@ -103,6 +111,16 @@ pub trait ModelProvider: Send + Sync {
         Ok(SpeechModels {
             vad: self.load_vad(&profile.vad)?,
             asr: self.load_asr(&profile.asr)?,
+        })
+    }
+
+    /// Loads VAD, ASR and diarizer without loading the speaker embedder.
+    fn load_ephemeral(&self, profile: &Profile) -> Result<EphemeralModels> {
+        let set = self.load(profile)?;
+        Ok(EphemeralModels {
+            vad: set.vad,
+            asr: set.asr,
+            diarizer: set.diarizer,
         })
     }
 
@@ -122,8 +140,5 @@ pub trait ModelProvider: Send + Sync {
 
 /// Scales `v` to unit length (left as is when all zeros).
 pub fn l2_normalize(v: &mut [f32]) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        v.iter_mut().for_each(|x| *x /= norm);
-    }
+    broscribe_core::identity::l2_normalize(v);
 }

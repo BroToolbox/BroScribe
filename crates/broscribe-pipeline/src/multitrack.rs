@@ -66,21 +66,6 @@ pub fn decode_source(decoders: &DecoderChain, source: &ManifestSource) -> Result
     .map(|d| d.samples)
 }
 
-pub(crate) fn resample_slice(samples: &[f32], rate: u32) -> Vec<f32> {
-    let mut resampler =
-        broscribe_capture::resample::Resampler::new(f64::from(rate), f64::from(TARGET_RATE));
-    let mut out = vec![0.0; resampler.output_len(samples.len() as u64) as usize];
-    let mut filled = 0;
-    for chunk in samples.chunks(4096) {
-        resampler.push(chunk);
-        filled += resampler.pull(&mut out[filled..]);
-    }
-    resampler.finish();
-    filled += resampler.pull(&mut out[filled..]);
-    out.truncate(filled);
-    out
-}
-
 /// The speech of a track known to hold one voice: its ASR regions and one
 /// speaker-1 turn per region.
 fn one_voice_turns(
@@ -149,25 +134,19 @@ pub(crate) fn single_person(
             .collect();
     }
     let vectors = analyze::embed_ranges(samples, &ranges, models.embedder.as_ref())?;
-    // L2-normalize once before pairwise dot products; zero-norm vectors stay
-    // `None` and count as conflicting, matching `cosine() == -1.0 < 0.5`.
-    let normalized: Vec<Option<Vec<f32>>> = vectors
-        .iter()
-        .map(|(_, v)| {
-            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            (!v.is_empty() && norm > 0.0).then(|| v.iter().map(|x| x / norm).collect())
-        })
-        .collect();
     // A deliberately conservative conflict gate: uncertain evidence preserves
     // the participant mapping rather than inventing additional speakers.
-    if normalized.iter().enumerate().any(|(i, a)| {
-        normalized[i + 1..].iter().any(|b| match (a, b) {
-            (Some(a), Some(b)) if a.len() == b.len() => {
-                a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() < 0.5
-            }
-            _ => true,
+    // Non-finite, zero-norm, or mismatched vectors count as conflicting.
+    if vectors
+        .iter()
+        .any(|(_, v)| !broscribe_core::identity::finite_vector(v))
+        || vectors.iter().enumerate().any(|(i, (_, a))| {
+            vectors[i + 1..].iter().any(|(_, b)| {
+                let score = broscribe_core::identity::cosine(a, b);
+                !score.is_finite() || score < 0.5
+            })
         })
-    }) {
+    {
         let turns = analyze::label_turns(&models.diarizer.diarize(samples)?);
         let speakers = analyze::build_speakers(samples, &turns, models.embedder.as_ref())?;
         return Ok(Analysis {
@@ -316,23 +295,57 @@ pub(crate) fn me_evidence(
         .transpose()
 }
 
-/// Analyze N independent sources into one meeting. Hints are enrolled by the
-/// caller's normal batch identity phase, not trusted as confirmed assignments.
-/// A mic + system pair is analyzed against `me` ([`me_evidence`] of
-/// `sources`). Also returns each source's decoded 16 kHz audio.
-pub(crate) fn analyze_sources_with_audio(
+/// Analyze N independent sources while holding at most one independent track's
+/// decoded PCM buffer (or one mic + system pair) in memory at a time. Probes
+/// all sources up front so a missing or unreadable later track fails fast
+/// before spending CPU on earlier tracks, then calls
+/// `on_track(index, samples, &analysis, models)` right after each track is
+/// analyzed and appended to `analysis`, before its PCM buffer is dropped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_sources_streaming(
     env: &crate::Env<'_>,
     sources: &[ManifestSource],
     models: &mut ModelSet,
     languages: &[LanguageSpan],
+    setup: Option<broscribe_dsp::Setup>,
+    handling: Option<broscribe_dsp::EchoHandling>,
     me: Option<&MeEvidence>,
-) -> Result<(Analysis, Vec<Vec<f32>>)> {
-    analyze_sources_impl(env, sources, models, languages, None, None, me)
+    on_track: impl FnMut(usize, &[f32], &Analysis, &ModelSet) -> Result<()>,
+) -> Result<Analysis> {
+    if sources.is_empty() {
+        return Err(Error::InvalidInput(
+            "multi-track import has no sources".into(),
+        ));
+    }
+    let offsets = sources
+        .iter()
+        .map(|s| offset_frames(s.offset_s))
+        .collect::<Result<Vec<_>>>()?;
+    let mut verified: std::collections::HashSet<(&std::path::Path, usize)> =
+        std::collections::HashSet::new();
+    for source in sources {
+        let track = source.audio_track_index.unwrap_or(0);
+        if !verified.insert((source.path.as_path(), track)) {
+            continue;
+        }
+        env.decoders.probe_track(&source.path, track)?;
+    }
+    analyze_sources_core(
+        env,
+        sources,
+        &offsets,
+        |_, source| decode_source(env.decoders, source).map(std::borrow::Cow::Owned),
+        models,
+        languages,
+        setup,
+        handling,
+        me,
+        on_track,
+    )
 }
 
-/// Test entry point: [`analyze_sources_with_evidence`] with an explicit
-/// setup and echo handling for a mic + system pair (see `analyze_decoded`),
-/// against Me's evidence as stored now.
+/// Test entry point: [`analyze_sources_streaming`] with an explicit setup and
+/// echo handling for a mic + system pair, against Me's evidence as stored now.
 #[cfg(test)]
 pub(crate) fn analyze_sources_with_setup(
     env: &crate::Env<'_>,
@@ -343,7 +356,7 @@ pub(crate) fn analyze_sources_with_setup(
     handling: Option<broscribe_dsp::EchoHandling>,
 ) -> Result<Analysis> {
     let me = me_evidence(env, sources, models.embedder.model_id(), &[])?;
-    analyze_sources_with_evidence(
+    analyze_sources_streaming(
         env,
         sources,
         models,
@@ -351,53 +364,11 @@ pub(crate) fn analyze_sources_with_setup(
         setup,
         handling,
         me.as_ref(),
+        |_, _, _, _| Ok(()),
     )
 }
 
-/// Analyze N independent sources into one meeting with an explicit setup and
-/// echo handling for a mic + system pair (see `analyze_decoded`), against
-/// `me` ([`me_evidence`] of `sources`, taken before the analysis), so the
-/// publisher can fence its commit on [`MeEvidence::still_current`].
-pub(crate) fn analyze_sources_with_evidence(
-    env: &crate::Env<'_>,
-    sources: &[ManifestSource],
-    models: &mut ModelSet,
-    languages: &[LanguageSpan],
-    setup: Option<broscribe_dsp::Setup>,
-    handling: Option<broscribe_dsp::EchoHandling>,
-    me: Option<&MeEvidence>,
-) -> Result<Analysis> {
-    analyze_sources_impl(env, sources, models, languages, setup, handling, me).map(|(a, _)| a)
-}
-
-fn analyze_sources_impl(
-    env: &crate::Env<'_>,
-    sources: &[ManifestSource],
-    models: &mut ModelSet,
-    languages: &[LanguageSpan],
-    setup: Option<broscribe_dsp::Setup>,
-    handling: Option<broscribe_dsp::EchoHandling>,
-    me: Option<&MeEvidence>,
-) -> Result<(Analysis, Vec<Vec<f32>>)> {
-    if sources.is_empty() {
-        return Err(Error::InvalidInput(
-            "multi-track import has no sources".into(),
-        ));
-    }
-    // Reject unusable offsets before decoding anything.
-    for source in sources {
-        offset_frames(source.offset_s)?;
-    }
-    let audio = sources
-        .iter()
-        .map(|s| decode_source(env.decoders, s))
-        .collect::<Result<Vec<_>>>()?;
-    let views: Vec<&[f32]> = audio.iter().map(Vec::as_slice).collect();
-    let out = analyze_decoded_with(env, sources, &views, models, languages, setup, handling, me)?;
-    Ok((out, audio))
-}
-
-/// The role-aware analysis of [`analyze_sources_with_evidence`] on already
+/// The role-aware analysis of [`analyze_sources_streaming`] on already
 /// decoded 16 kHz audio: `audio[i]` is `sources[i]`, whose path is not read.
 /// A mic + system pair goes through [`crate::record::analyze_tracks`]
 /// (ignoring Me samples derived from a `held_out` meeting), participant
@@ -414,31 +385,6 @@ pub(crate) fn analyze_decoded(
     handling: Option<broscribe_dsp::EchoHandling>,
     held_out: &[MeetingId],
 ) -> Result<Analysis> {
-    let me = me_evidence(env, sources, models.embedder.model_id(), held_out)?;
-    analyze_decoded_with(
-        env,
-        sources,
-        audio,
-        models,
-        languages,
-        setup,
-        handling,
-        me.as_ref(),
-    )
-}
-
-/// [`analyze_decoded`] against Me's evidence `me` ([`me_evidence`]).
-#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
-fn analyze_decoded_with(
-    env: &crate::Env<'_>,
-    sources: &[ManifestSource],
-    audio: &[&[f32]],
-    models: &mut ModelSet,
-    languages: &[LanguageSpan],
-    setup: Option<broscribe_dsp::Setup>,
-    handling: Option<broscribe_dsp::EchoHandling>,
-    me: Option<&MeEvidence>,
-) -> Result<Analysis> {
     if audio.len() != sources.len() {
         return Err(Error::InvalidInput(
             "source/audio track count differs".into(),
@@ -448,199 +394,434 @@ fn analyze_decoded_with(
         .iter()
         .map(|s| offset_frames(s.offset_s))
         .collect::<Result<Vec<_>>>()?;
+    let me = me_evidence(env, sources, models.embedder.model_id(), held_out)?;
+    analyze_sources_core(
+        env,
+        sources,
+        &offsets,
+        |i, _| Ok(std::borrow::Cow::Borrowed(audio[i])),
+        models,
+        languages,
+        setup,
+        handling,
+        me.as_ref(),
+        |_, _, _, _| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_sources_core<'a>(
+    env: &crate::Env<'_>,
+    sources: &[ManifestSource],
+    offsets: &[i64],
+    mut get_track: impl FnMut(usize, &ManifestSource) -> Result<std::borrow::Cow<'a, [f32]>>,
+    models: &mut ModelSet,
+    languages: &[LanguageSpan],
+    setup: Option<broscribe_dsp::Setup>,
+    handling: Option<broscribe_dsp::EchoHandling>,
+    me: Option<&MeEvidence>,
+    mut on_track: impl FnMut(usize, &[f32], &Analysis, &ModelSet) -> Result<()>,
+) -> Result<Analysis> {
     let mut out = empty();
-    let duration_s = sources
-        .iter()
-        .zip(audio)
-        .map(|(s, a)| (a.len() as f64 / f64::from(TARGET_RATE) + s.offset_s).max(0.0))
+    let pair = mic_system_pair(sources.iter().map(|s| s.role));
+    if let Some((mic, system)) = pair {
+        let mic_samples = get_track(mic, &sources[mic])?;
+        let sys_samples = get_track(system, &sources[system])?;
+        let pair_duration = [
+            (mic_samples.len() as f64 / f64::from(TARGET_RATE) + sources[mic].offset_s).max(0.0),
+            (sys_samples.len() as f64 / f64::from(TARGET_RATE) + sources[system].offset_s).max(0.0),
+        ]
+        .into_iter()
         .fold(0.0, f64::max);
-    let languages: Vec<_> = languages
+        let pair_languages = clamp_languages(languages, pair_duration);
+        out = analyze_mic_system_pair(
+            env,
+            sources,
+            offsets,
+            mic,
+            &mic_samples,
+            system,
+            &sys_samples,
+            models,
+            &pair_languages,
+            setup,
+            handling,
+            me,
+        )?;
+        on_track(mic, &mic_samples, &out, models)?;
+        on_track(system, &sys_samples, &out, models)?;
+    }
+    for (i, source) in sources.iter().enumerate() {
+        if pair.is_some_and(|(mic, system)| i == mic || i == system) {
+            continue;
+        }
+        let samples = get_track(i, source)?;
+        let track_duration =
+            (samples.len() as f64 / f64::from(TARGET_RATE) + source.offset_s).max(0.0);
+        let track_languages = clamp_languages(languages, track_duration);
+        analyze_independent_track(
+            i,
+            source,
+            offsets[i],
+            &samples,
+            models,
+            &track_languages,
+            &mut out,
+        )?;
+        on_track(i, &samples, &out, models)?;
+    }
+    Ok(out)
+}
+
+fn clamp_languages(languages: &[LanguageSpan], duration_s: f64) -> Vec<LanguageSpan> {
+    languages
         .iter()
         .map(|l| LanguageSpan {
             lang: l.lang.clone(),
             from_s: l.from_s,
             to_s: l.to_s.min(duration_s),
         })
-        .collect();
-    let pair = mic_system_pair(sources.iter().map(|s| s.role));
-    if let Some((mic, system)) = pair {
-        // Integer placement: the padded timeline always holds every
-        // visible frame, whatever the rounding of either offset.
-        let span = |i: usize| {
-            let (skip, start) = placement(offsets[i], audio[i].len());
-            (skip, start, start + (audio[i].len() - skip))
-        };
-        let frame_count = span(mic).2.max(span(system).2);
-        let align = |i: usize| {
-            let (skip, start, end) = span(i);
-            let visible = &audio[i][skip..];
-            if start == 0 && visible.len() == frame_count {
-                return std::borrow::Cow::Borrowed(visible);
-            }
-            let mut samples = vec![0.0; frame_count];
-            samples[start..end].copy_from_slice(visible);
-            std::borrow::Cow::Owned(samples)
-        };
-        let me = me.ok_or_else(|| {
-            Error::Internal("a mic + system pair is analyzed against Me's evidence".into())
-        })?;
-        let (mut analysis, _) = crate::record::analyze_tracks_with(
-            env,
-            &align(mic),
-            &align(system),
-            TARGET_RATE,
-            setup.unwrap_or_else(|| broscribe_dsp::SetupRules::builtin().fallback),
-            handling,
-            models,
-            &languages,
-            me,
-        )?;
-        // Padding establishes a common DSP timeline, not extra source audio.
-        // Constrain even ASR hallucinations in padding to the original support.
-        for (track, i) in [("mic", mic), ("system", system)] {
-            let from = sources[i].offset_s.max(0.0);
-            let to =
-                (sources[i].offset_s + audio[i].len() as f64 / f64::from(TARGET_RATE)).max(0.0);
-            for segment in analysis.segments.iter_mut().filter(|s| s.track == track) {
-                segment.start = segment.start.max(from);
-                segment.end = segment.end.min(to);
-                for [start, end] in &mut segment.speech_overlap {
-                    *start = start.max(from);
-                    *end = end.min(to);
-                }
-                segment.speech_overlap.retain(|[start, end]| end > start);
-                let original_words = segment.words.len();
-                for word in &mut segment.words {
-                    word.start = word.start.max(from);
-                    word.end = word.end.min(to);
-                }
-                segment.words.retain(|w| w.end > w.start);
-                if segment.words.len() != original_words {
-                    segment.text.clear();
-                    for (i, word) in segment.words.iter().enumerate() {
-                        if i > 0 {
-                            segment.text.push(' ');
-                        }
-                        segment.text.push_str(&word.text);
-                    }
-                    if segment.words.is_empty() {
-                        segment.end = segment.start;
-                    }
-                }
-            }
-            let speakers = &analysis.speakers;
-            for turn in analysis.diar_segments.iter_mut().filter(|t| {
-                speakers
-                    .iter()
-                    .any(|s| s.id == t.speaker && s.track == track)
-            }) {
-                turn.start = turn.start.max(from);
-                turn.end = turn.end.min(to);
-            }
-            for speaker in analysis.speakers.iter_mut().filter(|s| s.track == track) {
-                for [start, end] in &mut speaker.clean_speech {
-                    *start = start.max(from);
-                    *end = end.min(to);
-                }
-                speaker.clean_speech.retain(|[start, end]| end > start);
-                if let Some(centroid) = &mut speaker.centroid {
-                    for range in &mut centroid.ranges {
-                        range[0] = range[0].max(from as f32);
-                        range[1] = range[1].min(to as f32);
-                    }
-                    centroid.ranges.retain(|r| r[1] > r[0]);
-                }
-            }
-        }
-        analysis.segments.retain(|s| s.end > s.start);
-        analysis.diar_segments.retain(|t| t.end > t.start);
-        for speaker in &mut analysis.speakers {
-            let diar_talk: f64 = analysis
-                .diar_segments
-                .iter()
-                .filter(|t| t.speaker == speaker.id)
-                .map(|t| t.end - t.start)
-                .sum();
-            let segment_talk: f64 = analysis
-                .segments
-                .iter()
-                .filter(|s| s.speaker == Some(speaker.id))
-                .map(|s| s.end - s.start)
-                .sum();
-            speaker.talk_s = diar_talk.max(segment_talk);
-        }
-        analysis.speakers.retain(|s| s.talk_s > 0.0);
-        for speaker in &mut analysis.speakers {
-            speaker.track = format!("t{}", if speaker.track == "mic" { mic } else { system });
-        }
-        for segment in &mut analysis.segments {
-            segment.track = format!("t{}", if segment.track == "mic" { mic } else { system });
-        }
-        out = analysis;
-    }
-    for (i, source) in sources.iter().enumerate() {
-        if pair.is_some_and(|(mic, system)| i == mic || i == system) {
-            continue;
-        }
-        let samples = audio[i];
-        let offset = source.offset_s.max(0.0);
-        let (skip, _) = placement(offsets[i], samples.len());
-        let visible = &samples[skip..];
-        let local_languages: Vec<_> = languages
-            .iter()
-            .map(|l| LanguageSpan {
-                lang: l.lang.clone(),
-                from_s: l.from_s - offset,
-                to_s: l.to_s - offset,
-            })
-            .collect();
-        let analysis = if source.role == TrackRole::Participant {
-            single_person(visible, models, &local_languages)?
-        } else {
-            analyze::analyze_with_languages(
-                visible,
-                models,
-                AnalyzeOptions::default(),
-                &local_languages,
-            )?
-        };
-        append(&mut out, analysis, &format!("t{i}"), offset)?;
-    }
-    Ok(out)
+        .collect()
 }
 
-/// Common-length track stream with source offset applied without PCM copies.
-struct OffsetSource<'a> {
-    samples: &'a [f32],
+#[allow(clippy::too_many_arguments)]
+fn analyze_mic_system_pair(
+    env: &crate::Env<'_>,
+    sources: &[ManifestSource],
+    offsets: &[i64],
+    mic: usize,
+    mic_samples: &[f32],
+    system: usize,
+    sys_samples: &[f32],
+    models: &mut ModelSet,
+    languages: &[LanguageSpan],
+    setup: Option<broscribe_dsp::Setup>,
+    handling: Option<broscribe_dsp::EchoHandling>,
+    me: Option<&MeEvidence>,
+) -> Result<Analysis> {
+    // Integer placement: the padded timeline always holds every
+    // visible frame, whatever the rounding of either offset.
+    let span = |offset: i64, samples: &[f32]| {
+        let (skip, start) = placement(offset, samples.len());
+        (skip, start, start + (samples.len() - skip))
+    };
+    let frame_count = span(offsets[mic], mic_samples)
+        .2
+        .max(span(offsets[system], sys_samples).2);
+    fn align_track<'a>(
+        offset: i64,
+        samples: &'a [f32],
+        frame_count: usize,
+    ) -> std::borrow::Cow<'a, [f32]> {
+        let (skip, start) = placement(offset, samples.len());
+        let end = start + (samples.len() - skip);
+        let visible = &samples[skip..];
+        if start == 0 && visible.len() == frame_count {
+            return std::borrow::Cow::Borrowed(visible);
+        }
+        let mut padded = vec![0.0; frame_count];
+        padded[start..end].copy_from_slice(visible);
+        std::borrow::Cow::Owned(padded)
+    }
+    let me = me.ok_or_else(|| {
+        Error::Internal("a mic + system pair is analyzed against Me's evidence".into())
+    })?;
+    let (mut analysis, _) = crate::record::analyze_tracks_with(
+        env,
+        &align_track(offsets[mic], mic_samples, frame_count),
+        &align_track(offsets[system], sys_samples, frame_count),
+        TARGET_RATE,
+        setup.unwrap_or_else(|| broscribe_dsp::SetupRules::builtin().fallback),
+        handling,
+        models,
+        languages,
+        me,
+    )?;
+    // Padding establishes a common DSP timeline, not extra source audio.
+    // Constrain even ASR hallucinations in padding to the original support.
+    for (track, i, samples) in [("mic", mic, mic_samples), ("system", system, sys_samples)] {
+        let from = sources[i].offset_s.max(0.0);
+        let to = (sources[i].offset_s + samples.len() as f64 / f64::from(TARGET_RATE)).max(0.0);
+        for segment in analysis.segments.iter_mut().filter(|s| s.track == track) {
+            segment.start = segment.start.max(from);
+            segment.end = segment.end.min(to);
+            for [start, end] in &mut segment.speech_overlap {
+                *start = start.max(from);
+                *end = end.min(to);
+            }
+            segment.speech_overlap.retain(|[start, end]| end > start);
+            let original_words = segment.words.len();
+            for word in &mut segment.words {
+                word.start = word.start.max(from);
+                word.end = word.end.min(to);
+            }
+            segment.words.retain(|w| w.end > w.start);
+            if segment.words.len() != original_words {
+                segment.text.clear();
+                for (i, word) in segment.words.iter().enumerate() {
+                    if i > 0 {
+                        segment.text.push(' ');
+                    }
+                    segment.text.push_str(&word.text);
+                }
+                if segment.words.is_empty() {
+                    segment.end = segment.start;
+                }
+            }
+        }
+        let speakers = &analysis.speakers;
+        for turn in analysis.diar_segments.iter_mut().filter(|t| {
+            speakers
+                .iter()
+                .any(|s| s.id == t.speaker && s.track == track)
+        }) {
+            turn.start = turn.start.max(from);
+            turn.end = turn.end.min(to);
+        }
+        for speaker in analysis.speakers.iter_mut().filter(|s| s.track == track) {
+            for [start, end] in &mut speaker.clean_speech {
+                *start = start.max(from);
+                *end = end.min(to);
+            }
+            speaker.clean_speech.retain(|[start, end]| end > start);
+            if let Some(centroid) = &mut speaker.centroid {
+                for range in &mut centroid.ranges {
+                    range[0] = range[0].max(from as f32);
+                    range[1] = range[1].min(to as f32);
+                }
+                centroid.ranges.retain(|r| r[1] > r[0]);
+            }
+        }
+    }
+    analysis.segments.retain(|s| s.end > s.start);
+    analysis.diar_segments.retain(|t| t.end > t.start);
+    for speaker in &mut analysis.speakers {
+        let diar_talk: f64 = analysis
+            .diar_segments
+            .iter()
+            .filter(|t| t.speaker == speaker.id)
+            .map(|t| t.end - t.start)
+            .sum();
+        let segment_talk: f64 = analysis
+            .segments
+            .iter()
+            .filter(|s| s.speaker == Some(speaker.id))
+            .map(|s| s.end - s.start)
+            .sum();
+        speaker.talk_s = diar_talk.max(segment_talk);
+    }
+    analysis.speakers.retain(|s| s.talk_s > 0.0);
+    for speaker in &mut analysis.speakers {
+        speaker.track = format!("t{}", if speaker.track == "mic" { mic } else { system });
+    }
+    for segment in &mut analysis.segments {
+        segment.track = format!("t{}", if segment.track == "mic" { mic } else { system });
+    }
+    Ok(analysis)
+}
+
+fn analyze_independent_track(
+    i: usize,
+    source: &ManifestSource,
+    offset_frames: i64,
+    samples: &[f32],
+    models: &mut ModelSet,
+    languages: &[LanguageSpan],
+    out: &mut Analysis,
+) -> Result<()> {
+    let offset = source.offset_s.max(0.0);
+    let (skip, _) = placement(offset_frames, samples.len());
+    let visible = &samples[skip..];
+    let local_languages: Vec<_> = languages
+        .iter()
+        .map(|l| LanguageSpan {
+            lang: l.lang.clone(),
+            from_s: l.from_s - offset,
+            to_s: l.to_s - offset,
+        })
+        .collect();
+    let analysis = if source.role == TrackRole::Participant {
+        single_person(visible, models, &local_languages)?
+    } else {
+        analyze::analyze_with_languages(
+            visible,
+            models,
+            AnalyzeOptions::default(),
+            &local_languages,
+        )?
+    };
+    append(out, analysis, &format!("t{i}"), offset)
+}
+
+/// One decoded 16 kHz mono track spilled to a private anonymous temporary file
+/// (mode `0o600` on Unix, verified unlinked via `nlink() == 0` before any PCM
+/// bytes are written; `FILE_FLAG_DELETE_ON_CLOSE` on Windows, which stays
+/// visible in the job directory while the handle is open) so Copy/Move
+/// multi-track imports keep O(1) track in RAM while streaming exact `f32` PCM
+/// to the multi-track encoder.
+pub(crate) struct StagedTrackPcm {
+    file: std::fs::File,
+    len: usize,
+    energy_after_skip: f64,
+}
+
+impl StagedTrackPcm {
+    pub(crate) fn write(dir: &std::path::Path, offset_s: f64, samples: &[f32]) -> Result<Self> {
+        Self::write_with(dir, offset_s, samples, |d| {
+            broscribe_core::fsutil::create_anonymous_private_file(d)
+        })
+    }
+
+    fn write_with(
+        dir: &std::path::Path,
+        offset_s: f64,
+        samples: &[f32],
+        create_file: impl FnOnce(&std::path::Path) -> Result<std::fs::File>,
+    ) -> Result<Self> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let offset = offset_frames(offset_s)?;
+        let (skip, _) = placement(offset, samples.len());
+        let energy_after_skip = samples[skip..]
+            .iter()
+            .map(|s| f64::from(*s).powi(2))
+            .sum::<f64>();
+        let mut file = create_file(dir)?;
+        let mut chunk_bytes = Vec::with_capacity(16_384 * 4);
+        for chunk in samples.chunks(16_384) {
+            chunk_bytes.clear();
+            for &s in chunk {
+                chunk_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            file.write_all(&chunk_bytes)
+                .map_err(|e| Error::io_at(dir, e))?;
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| Error::io_at(dir, e))?;
+        Ok(Self {
+            file,
+            len: samples.len(),
+            energy_after_skip,
+        })
+    }
+
+    /// Reads only the 16 kHz samples spanning track-local `[start_s, end_s)`
+    /// via seek + read, matching [`crate::analyze::embed_ranges`]'s clamping
+    /// without loading the entire track back into memory.
+    pub(crate) fn read_range(&mut self, start_s: f64, end_s: f64) -> Result<Vec<f32>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let rate = f64::from(TARGET_RATE);
+        let duration = self.len as f64 / rate;
+        let a = start_s.max(0.0).min(duration);
+        let b = end_s.max(a).min(duration);
+        let first = ((a * rate) as usize).min(self.len);
+        let last = ((b * rate) as usize).min(self.len);
+        let count = last.saturating_sub(first);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_offset = (first as u64)
+            .checked_mul(4)
+            .ok_or_else(|| Error::Internal("staged PCM seek offset overflow".into()))?;
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| Error::Internal("staged PCM read size overflow".into()))?;
+        self.file
+            .seek(SeekFrom::Start(byte_offset))
+            .map_err(|e| Error::io("seeking staged track PCM", e))?;
+        let mut raw = vec![0u8; byte_len];
+        self.file
+            .read_exact(&mut raw)
+            .map_err(|e| Error::io("reading staged track PCM", e))?;
+        let samples = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| f32::from_le_bytes(chunk))
+            .collect();
+        Ok(samples)
+    }
+}
+
+/// Streaming [`PcmSource`] reading aligned `f32` samples sequentially from a
+/// [`StagedTrackPcm`] with a 64 KiB buffer instead of retaining the full track
+/// in memory.
+struct FileOffsetSource<'a> {
+    reader: std::io::BufReader<&'a mut std::fs::File>,
+    len: usize,
     offset: i64,
     frames: usize,
     pos: usize,
+    file_pos: usize,
+    byte_buf: Vec<u8>,
 }
-impl broscribe_platform::PcmSource for OffsetSource<'_> {
+
+impl<'a> FileOffsetSource<'a> {
+    fn new(staged: &'a mut StagedTrackPcm, offset: i64, frames: usize) -> Result<Self> {
+        use std::io::{Seek as _, SeekFrom};
+        staged
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| Error::Decode(format!("rewinding staged track PCM: {e}")))?;
+        Ok(Self {
+            reader: std::io::BufReader::with_capacity(64 * 1024, &mut staged.file),
+            len: staged.len,
+            offset,
+            frames,
+            pos: 0,
+            file_pos: 0,
+            byte_buf: Vec::new(),
+        })
+    }
+}
+
+impl broscribe_platform::PcmSource for FileOffsetSource<'_> {
     fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
         let n = out.len().min(self.frames - self.pos);
         out[..n].fill(0.0);
         let first = (self.pos as i64 - self.offset).max(0) as usize;
         let end = ((self.pos + n) as i64 - self.offset).max(0) as usize;
-        let end = end.min(self.samples.len());
+        let end = end.min(self.len);
         if first < end {
+            let count = end - first;
+            if self.file_pos != first {
+                self.reader
+                    .seek(SeekFrom::Start((first as u64).saturating_mul(4)))
+                    .map_err(|e| Error::Decode(format!("seeking staged track PCM: {e}")))?;
+                self.file_pos = first;
+            }
+            let bytes = count * 4;
+            self.byte_buf.resize(bytes, 0);
+            self.reader
+                .read_exact(&mut self.byte_buf)
+                .map_err(|e| Error::Decode(format!("reading staged track PCM: {e}")))?;
+            self.file_pos = end;
             let target = (first as i64 + self.offset - self.pos as i64) as usize;
-            out[target..target + end - first].copy_from_slice(&self.samples[first..end]);
+            for (dst, raw) in out[target..target + count]
+                .iter_mut()
+                .zip(self.byte_buf.as_chunks::<4>().0)
+            {
+                *dst = f32::from_le_bytes(*raw);
+            }
         }
         self.pos += n;
         Ok(n)
     }
 }
 
-/// Encode independent aligned tracks and verify every decoded track.
-pub(crate) fn encode_sources(
+/// Encode independent aligned tracks from disk-staged PCM files (64 KiB RAM per
+/// track) and verify every decoded track's rate, length, and energy level.
+pub(crate) fn encode_staged_sources(
     decoders: &DecoderChain,
     sources: &[ManifestSource],
-    audio: &[Vec<f32>],
+    staged: &mut [StagedTrackPcm],
     encoder: &dyn broscribe_platform::AudioEncoder,
     out: &std::path::Path,
 ) -> Result<()> {
-    if sources.len() != audio.len() || sources.is_empty() {
+    if sources.len() != staged.len() || sources.is_empty() {
         return Err(Error::InvalidInput(
             "source/audio track count differs".into(),
         ));
@@ -651,23 +832,22 @@ pub(crate) fn encode_sources(
         .collect::<Result<Vec<_>>>()?;
     let frames = offsets
         .iter()
-        .zip(audio)
-        .map(|(&offset, a)| {
-            let (skip, start) = placement(offset, a.len());
-            start + (a.len() - skip)
+        .zip(staged.iter())
+        .map(|(&offset, s)| {
+            let (skip, start) = placement(offset, s.len);
+            start + (s.len - skip)
         })
         .max()
         .unwrap_or(0);
+    let expected_energies: Vec<f64> = staged
+        .iter()
+        .map(|s| s.energy_after_skip / frames.max(1) as f64)
+        .collect();
     let mut streams: Vec<_> = offsets
         .iter()
-        .zip(audio)
-        .map(|(&offset, a)| OffsetSource {
-            samples: a,
-            offset,
-            frames,
-            pos: 0,
-        })
-        .collect();
+        .zip(staged.iter_mut())
+        .map(|(&offset, s)| FileOffsetSource::new(s, offset, frames))
+        .collect::<Result<Vec<_>>>()?;
     let titles: Vec<_> = (0..sources.len()).map(|i| format!("t{i}")).collect();
     let mut tracks: Vec<_> = streams
         .iter_mut()
@@ -682,12 +862,23 @@ pub(crate) fn encode_sources(
         &broscribe_platform::EncodeSettings::speech(TARGET_RATE),
         &mut tracks,
     )?;
-    if encoded.len() != sources.len() || encoded.iter().any(|t| t.frames != frames as u64) {
+    verify_encoded_tracks(decoders, out, &encoded, frames, &expected_energies)
+}
+
+fn verify_encoded_tracks(
+    decoders: &DecoderChain,
+    out: &std::path::Path,
+    encoded: &[broscribe_platform::EncodedTrack],
+    frames: usize,
+    expected_energies: &[f64],
+) -> Result<()> {
+    if encoded.len() != expected_energies.len() || encoded.iter().any(|t| t.frames != frames as u64)
+    {
         return Err(Error::Decode(
             "encoder did not consume every aligned track".into(),
         ));
     }
-    for (i, (&offset, samples)) in offsets.iter().zip(audio).enumerate() {
+    for (i, &expected) in expected_energies.iter().enumerate() {
         let mut decoded = Level::default();
         decoders.decode_track(out, i, &mut decoded)?;
         if decoded.rate != TARGET_RATE
@@ -699,12 +890,6 @@ pub(crate) fn encode_sources(
                 "encoded track {i} failed rate/length verification"
             )));
         }
-        let (skip, _) = placement(offset, samples.len());
-        let expected = samples[skip..]
-            .iter()
-            .map(|s| f64::from(*s).powi(2))
-            .sum::<f64>()
-            / frames.max(1) as f64;
         let actual = decoded.energy / decoded.frames.max(1) as f64;
         if (expected > 1e-9
             && (actual <= 1e-12 || (10.0 * (actual / expected).log10()).abs() > 3.0))
@@ -716,6 +901,31 @@ pub(crate) fn encode_sources(
         }
     }
     Ok(())
+}
+
+/// Common-length track stream with source offset applied without PCM copies.
+#[cfg(test)]
+struct OffsetSource<'a> {
+    samples: &'a [f32],
+    offset: i64,
+    frames: usize,
+    pos: usize,
+}
+#[cfg(test)]
+impl broscribe_platform::PcmSource for OffsetSource<'_> {
+    fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+        let n = out.len().min(self.frames - self.pos);
+        out[..n].fill(0.0);
+        let first = (self.pos as i64 - self.offset).max(0) as usize;
+        let end = ((self.pos + n) as i64 - self.offset).max(0) as usize;
+        let end = end.min(self.samples.len());
+        if first < end {
+            let target = (first as i64 + self.offset - self.pos as i64) as usize;
+            out[target..target + end - first].copy_from_slice(&self.samples[first..end]);
+        }
+        self.pos += n;
+        Ok(n)
+    }
 }
 
 #[cfg(test)]
@@ -965,6 +1175,43 @@ mod participant_tests {
         let analysis = single_person(&switched, &mut models(), &[]).unwrap();
         assert_eq!(analysis.speakers.len(), 2);
     }
+
+    #[test]
+    fn multitrack_single_person_falls_back_to_diarization_on_non_finite_embedding() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct SecondIsNanEmbedder {
+            inner: Box<dyn broscribe_models::SpeakerEmbedder + Send>,
+            calls: AtomicUsize,
+        }
+        impl broscribe_models::SpeakerEmbedder for SecondIsNanEmbedder {
+            fn model_id(&self) -> &str {
+                self.inner.model_id()
+            }
+            fn dim(&self) -> usize {
+                self.inner.dim()
+            }
+            fn embed(&self, samples: &[f32]) -> Result<Option<Vec<f32>>> {
+                if self.calls.fetch_add(1, SeqCst) == 1 {
+                    let mut v = vec![0.0f32; self.inner.dim()];
+                    v[0] = f32::NAN;
+                    return Ok(Some(v));
+                }
+                self.inner.embed(samples)
+            }
+        }
+
+        let mut set = models();
+        set.diarizer = Box::new(RejectDiarization);
+        set.embedder = Box::new(SecondIsNanEmbedder {
+            inner: set.embedder,
+            calls: AtomicUsize::new(0),
+        });
+        let err = single_person(&conversation(&[(Some(0), 6.0)]), &mut set, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("diarization"),
+            "non-finite embedding must trip conflict gate and invoke diarization: {err}"
+        );
+    }
     #[test]
     fn multitrack_negative_offset_discards_pre_meeting_speech() {
         let fixture = crate::testutil::Fixture::new();
@@ -1038,11 +1285,19 @@ mod participant_tests {
             )
             .unwrap_err();
             assert_eq!(err.code(), "invalid_input", "{offset}: {err}");
+            let err = StagedTrackPcm::write(fixture.input.as_path(), offset, &short)
+                .err()
+                .expect("invalid offset must fail before staging");
+            assert_eq!(err.code(), "invalid_input", "{offset}: {err}");
+            let mut staged = vec![
+                StagedTrackPcm::write(fixture.input.as_path(), 0.0, &short).unwrap(),
+                StagedTrackPcm::write(fixture.input.as_path(), 0.0, &short).unwrap(),
+            ];
             let encoder = broscribe_platform::encoder::FakeEncoder::default();
-            let err = encode_sources(
+            let err = encode_staged_sources(
                 &fixture.chain,
                 &pair,
-                &[short.clone(), short.clone()],
+                &mut staged,
                 &encoder,
                 &fixture.input.join("never.m4a"),
             )
@@ -1228,5 +1483,237 @@ mod routing_tests {
         assert!(meeting.segments.iter().any(|s| s.track == "t0"));
         assert!(meeting.segments.iter().any(|s| s.track == "t1"));
         assert_eq!(meeting.recording.unwrap().sources[1].track_index, 1);
+    }
+
+    #[test]
+    fn file_offset_source_matches_in_memory_offset_source() {
+        use broscribe_platform::PcmSource as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let samples: Vec<f32> = (0..10_000).map(|i| ((i as f32) * 0.013).sin()).collect();
+        for offset_s in [-0.25, 0.0, 0.15] {
+            let offset = offset_frames(offset_s).unwrap();
+            let (skip, start) = placement(offset, samples.len());
+            let frames = start + (samples.len() - skip) + 500;
+            let mut staged = StagedTrackPcm::write(dir.path(), offset_s, &samples).unwrap();
+            for chunk_size in [17, 1024, 4096] {
+                let mut mem = OffsetSource {
+                    samples: &samples,
+                    offset,
+                    frames,
+                    pos: 0,
+                };
+                let mut disk = FileOffsetSource::new(&mut staged, offset, frames).unwrap();
+                let mut mem_out = Vec::new();
+                let mut disk_out = Vec::new();
+                let mut buf_m = vec![0.0f32; chunk_size];
+                let mut buf_d = vec![0.0f32; chunk_size];
+                loop {
+                    let nm = mem.read(&mut buf_m).unwrap();
+                    let nd = disk.read(&mut buf_d).unwrap();
+                    assert_eq!(nm, nd);
+                    if nm == 0 {
+                        break;
+                    }
+                    mem_out.extend_from_slice(&buf_m[..nm]);
+                    disk_out.extend_from_slice(&buf_d[..nd]);
+                }
+                assert_eq!(mem_out.len(), frames);
+                assert_eq!(disk_out, mem_out);
+            }
+        }
+    }
+
+    #[test]
+    fn staged_track_pcm_leaves_no_visible_file_and_writes_no_audio_on_staging_error() {
+        let samples = conversation(&[(Some(0), 1.0)]);
+
+        // Unlink/creation failure must fail before writing any audio bytes.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let err = StagedTrackPcm::write_with(fail_dir.path(), 0.0, &samples, |d| {
+            Err(Error::io_at(
+                d,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unlink denied"),
+            ))
+        })
+        .err()
+        .expect("staging error must propagate");
+        assert_eq!(err.code(), "io");
+        assert_eq!(std::fs::read_dir(fail_dir.path()).unwrap().count(), 0);
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let staged = StagedTrackPcm::write(dir.path(), 0.0, &samples).unwrap();
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "staged PCM must be unlinked before any samples are written"
+            );
+            drop(staged);
+        }
+    }
+
+    #[test]
+    fn multitrack_streaming_preflight_validates_selected_track_and_deduplicates_probes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        struct MultiTrackDecoder {
+            tracks: Vec<Option<Vec<f32>>>,
+            probe_calls: Arc<AtomicUsize>,
+            decode_calls: Arc<AtomicUsize>,
+        }
+        impl broscribe_platform::MediaDecoder for MultiTrackDecoder {
+            fn name(&self) -> &str {
+                "multi-test"
+            }
+            fn probe(&self, path: &std::path::Path) -> Result<broscribe_platform::MediaInfo> {
+                self.probe_track(path, 0)
+            }
+            fn probe_track(
+                &self,
+                path: &std::path::Path,
+                index: usize,
+            ) -> Result<broscribe_platform::MediaInfo> {
+                self.probe_calls.fetch_add(1, SeqCst);
+                let Some(Some(samples)) = self.tracks.get(index) else {
+                    return Err(Error::Decode(format!(
+                        "{}: stream {index} unusable",
+                        path.display()
+                    )));
+                };
+                Ok(broscribe_platform::MediaInfo {
+                    sample_rate: TARGET_RATE,
+                    channels: 1,
+                    duration_s: Some(samples.len() as f64 / f64::from(TARGET_RATE)),
+                    audio_tracks: self.tracks.len() as u32,
+                    tracks: self
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, t)| broscribe_platform::TrackInfo {
+                            index: idx,
+                            channels: if t.is_some() { 1 } else { 0 },
+                            sample_rate: if t.is_some() { TARGET_RATE } else { 0 },
+                            ..Default::default()
+                        })
+                        .collect(),
+                    container: "test".into(),
+                    created_at: None,
+                })
+            }
+            fn decode(
+                &self,
+                path: &std::path::Path,
+                sink: &mut dyn PcmSink,
+            ) -> Result<broscribe_platform::MediaInfo> {
+                self.decode_track(path, 0, sink)
+            }
+            fn decode_track(
+                &self,
+                path: &std::path::Path,
+                index: usize,
+                sink: &mut dyn PcmSink,
+            ) -> Result<broscribe_platform::MediaInfo> {
+                self.decode_calls.fetch_add(1, SeqCst);
+                let info = self.probe_track(path, index)?;
+                let samples = self.tracks[index].as_ref().unwrap();
+                sink.format(TARGET_RATE)?;
+                sink.samples(samples)?;
+                Ok(info)
+            }
+        }
+
+        let mut fixture = Fixture::new();
+        let path = fixture.input.join("broken-track0.m4a");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let mk_source = |idx: usize| ManifestSource {
+            path: path.clone(),
+            audio_track_index: Some(idx),
+            role: TrackRole::Participant,
+            person_hint: None,
+            offset_s: 0.0,
+        };
+        let run = |fixture: &mut Fixture,
+                   tracks: Vec<Option<Vec<f32>>>,
+                   indices: &[usize]|
+         -> (Result<Analysis>, usize, usize) {
+            let probe_calls = Arc::new(AtomicUsize::new(0));
+            let decode_calls = Arc::new(AtomicUsize::new(0));
+            fixture.chain = DecoderChain::new(vec![Box::new(MultiTrackDecoder {
+                tracks,
+                probe_calls: probe_calls.clone(),
+                decode_calls: decode_calls.clone(),
+            })]);
+            let sources: Vec<_> = indices.iter().map(|&i| mk_source(i)).collect();
+            let res = analyze_sources_streaming(
+                &fixture.env(),
+                &sources,
+                &mut models(),
+                &[],
+                None,
+                None,
+                None,
+                |_, _, _, _| Ok(()),
+            );
+            (res, probe_calls.load(SeqCst), decode_calls.load(SeqCst))
+        };
+
+        // 1. Unusable track 0 with valid selected track 1 must succeed.
+        let (res, _, decodes) = run(
+            &mut fixture,
+            vec![None, Some(conversation(&[(Some(0), 2.0)]))],
+            &[1],
+        );
+        assert_eq!(res.unwrap().speakers.len(), 1);
+        assert_eq!(decodes, 1);
+
+        // 2. Duplicate (path, track) sources deduplicate preflight probes, while
+        // distinct tracks each validate through probe_track (2 preflight + 3 decode).
+        let (res, probes, decodes) = run(
+            &mut fixture,
+            vec![
+                Some(conversation(&[(Some(0), 2.0)])),
+                Some(conversation(&[(Some(1), 2.0)])),
+            ],
+            &[0, 0, 1],
+        );
+        res.unwrap();
+        assert_eq!((probes, decodes), (5, 3));
+
+        // 3. Unusable second track and out-of-range track both fail fast before any decode.
+        for (tracks, bad_index) in [
+            (vec![Some(conversation(&[(Some(0), 2.0)])), None], 1usize),
+            (vec![Some(conversation(&[(Some(0), 2.0)]))], 5usize),
+        ] {
+            let (res, _, decodes) = run(&mut fixture, tracks, &[0, bad_index]);
+            assert_eq!(res.unwrap_err().code(), "decode");
+            assert_eq!(
+                decodes, 0,
+                "invalid later track {bad_index} must fail preflight before decoding earlier tracks"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_track_pcm_read_range_matches_direct_slicing_and_clamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let samples: Vec<f32> = (0..32_000).map(|i| (i as f32 * 0.001).sin()).collect();
+        let mut staged = StagedTrackPcm::write(dir.path(), 0.0, &samples).unwrap();
+        assert_eq!(
+            staged.read_range(0.5, 1.25).unwrap(),
+            samples[8_000..20_000].to_vec()
+        );
+        assert_eq!(
+            staged.read_range(-1.0, 0.25).unwrap(),
+            samples[0..4_000].to_vec()
+        );
+        assert_eq!(
+            staged.read_range(1.75, 5.0).unwrap(),
+            samples[28_000..32_000].to_vec()
+        );
+        assert!(staged.read_range(1.5, 1.0).unwrap().is_empty());
+        assert!(staged.read_range(3.0, 4.0).unwrap().is_empty());
     }
 }
