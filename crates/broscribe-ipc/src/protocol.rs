@@ -851,7 +851,11 @@ impl Request {
             v: u64,
             id: String,
         }
+        // Skip the streaming fast path if the line contains `\u` escapes so
+        // ignored unknown fields with unpaired UTF-16 surrogates (e.g. `\uD800`)
+        // go through canonical `Value` decoding rather than `IgnoredAny`.
         if trimmed.trim_start().starts_with('{')
+            && !trimmed.contains("\\u")
             && let Ok(header) = serde_json::from_str::<RequestHeader>(trimmed)
             && header.v == u64::from(PROTOCOL_VERSION)
             && let Ok(id) = RequestId::parse(&header.id)
@@ -1833,6 +1837,7 @@ impl ServerMessage {
             dictation_event: crate::dictation::DictationEvent,
         }
         if trimmed.trim_start().starts_with('{')
+            && !trimmed.contains("\\u")
             && let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed)
         {
             if header.dictation_event {
@@ -2993,6 +2998,23 @@ mod extension_tests {
         assert_eq!(
             Request::parse(&bad_req).unwrap_err().error.code,
             IpcError::INVALID_REQUEST
+        );
+
+        // Unpaired UTF-16 surrogates in ignored unknown fields must be rejected
+        // identically to canonical `serde_json::Value` parsing.
+        let bad_surrogate_req = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","extra":"\uD800"}}"#
+        );
+        assert_eq!(
+            Request::parse(&bad_surrogate_req).unwrap_err().error.code,
+            IpcError::PROTOCOL
+        );
+        let bad_surrogate_ev = format!(
+            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"extra":"\uD800"}}"#
+        );
+        assert_eq!(
+            ServerMessage::parse(&bad_surrogate_ev).unwrap_err().code,
+            IpcError::PROTOCOL
         );
     }
 

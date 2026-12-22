@@ -1261,7 +1261,7 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
     let mb_dir = lib.meeting_dir(&mid(MB)).unwrap();
     let bogus_dir = lib.root().join("2026/01/backup");
 
-    let (items, fatal) = lib
+    let turn = lib
         .write(|tx| {
             auto_group_meetings_batch(
                 tx,
@@ -1277,7 +1277,9 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
         })
         .unwrap();
 
-    assert!(fatal.is_none());
+    assert!(turn.fatal.is_none());
+    assert!(turn.fatal_committed.is_none());
+    let items = turn.items;
     assert_eq!(items.len(), 3);
     match &items[0] {
         AutoGroupBatchItem::Ok(outcome, revision) => {
@@ -1296,9 +1298,14 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
         AutoGroupBatchItem::SkippedError { error, .. } => panic!("MB should skip cleanly: {error}"),
     }
     match &items[2] {
-        AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+        AutoGroupBatchItem::SkippedError {
+            meeting_id,
+            error,
+            committed,
+        } => {
             assert_eq!(*meeting_id, mid(MA));
             assert_eq!(error.code(), "invalid_input");
+            assert!(committed.is_none());
         }
         AutoGroupBatchItem::Ok(outcome, _) => {
             panic!("bogus dir hint must be rejected, got {outcome:?}")
@@ -1315,6 +1322,8 @@ fn auto_group_meetings_batch_groups_skips_busy_and_rejects_backup_hint() {
 
 #[test]
 fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_on_fatal() {
+    use std::time::Duration;
+
     let ids = [
         "m-100001", "m-100002", "m-100003", "m-100004", "m-100005", "m-100006",
     ];
@@ -1338,12 +1347,41 @@ fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_o
         })
         .collect();
 
-    // First turn yields after the 4-write cap so waiting writers are not starved.
-    let (first_turn, fatal) = lib
-        .write(|tx| auto_group_meetings_batch(tx, &entries, MODEL, Some(&auto_thresholds()), true))
+    // First turn uses an explicit long wall-clock deadline so the 4-write cap
+    // is tested deterministically regardless of host speed.
+    let first_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                4,
+                Duration::from_secs(60),
+            )
+        })
         .unwrap();
-    assert!(fatal.is_none());
-    assert_eq!(first_turn.len(), 4);
+    assert!(first_turn.fatal.is_none());
+    assert_eq!(first_turn.items.len(), 4);
+
+    // Zero wall-clock budget yields after exactly 1 entry even when read-only
+    // (already-grouped entries make forward progress without starving writers).
+    let readonly_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[..4],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                4,
+                Duration::ZERO,
+            )
+        })
+        .unwrap();
+    assert!(readonly_turn.fatal.is_none());
+    assert_eq!(readonly_turn.items.len(), 1);
 
     // Second turn with `continue_on_error = false` commits entry 4 then hits a
     // bogus hint on entry 5: it must return the committed entry's publication
@@ -1355,11 +1393,21 @@ fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_o
             entries[5].1.clone(),
         ),
     ];
-    let (second_turn, fatal) = lib
-        .write(|tx| auto_group_meetings_batch(tx, &rest, MODEL, Some(&auto_thresholds()), false))
+    let second_turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &rest,
+                MODEL,
+                Some(&auto_thresholds()),
+                false,
+                4,
+                Duration::from_secs(60),
+            )
+        })
         .unwrap();
-    assert_eq!(second_turn.len(), 1);
-    match &second_turn[0] {
+    assert_eq!(second_turn.items.len(), 1);
+    match &second_turn.items[0] {
         AutoGroupBatchItem::Ok(outcome, revision) => {
             assert_eq!(outcome.meeting_id, entries[4].1);
             assert_eq!(outcome.groups_added, 1);
@@ -1369,15 +1417,154 @@ fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_o
             panic!("entry 4 should commit before entry 5 fails: {error}")
         }
     }
-    assert_eq!(fatal.expect("fatal error").code(), "invalid_input");
+    assert_eq!(
+        second_turn.fatal.expect("fatal error").code(),
+        "invalid_input"
+    );
+    assert!(second_turn.fatal_committed.is_none());
 
     // Draining the last valid entry completes cleanly.
     rest[1].0 = Some(lib.meeting_dir(&entries[5].1).unwrap());
-    let (last_turn, fatal) = lib
+    let last_turn = lib
         .write(|tx| {
-            auto_group_meetings_batch(tx, &rest[1..], MODEL, Some(&auto_thresholds()), false)
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &rest[1..],
+                MODEL,
+                Some(&auto_thresholds()),
+                false,
+                4,
+                Duration::from_secs(60),
+            )
         })
         .unwrap();
-    assert!(fatal.is_none());
-    assert_eq!(last_turn.len(), 1);
+    assert!(last_turn.fatal.is_none());
+    assert_eq!(last_turn.items.len(), 1);
+}
+
+#[test]
+fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_charges_budget() {
+    use std::time::Duration;
+
+    // Two existing groups whose kept speaker has an Auto assignment to Ana
+    // that a member speaker rejected: re-resolving drops Ana's assignment
+    // without adding any new group or changing the displayed speaker count,
+    // and triggers `sync_weak_samples` for Ana.
+    let make_repair_meeting = |id: &str, day: u32| {
+        let mut s1 = spk(1, Some(basis(0)));
+        s1.person_id = Some(pid(ANA));
+        s1.assignment = Assignment::Auto;
+        let mut s2 = spk(2, Some(basis(0)));
+        s2.rejected_person_ids.push(pid(ANA));
+        let mut m = meeting(id, day, vec![s1, s2]);
+        m.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: sid(1),
+            members: vec![sid(2)],
+            origin: GroupOrigin::Auto { score: 0.95 },
+            at: m.created_at,
+        });
+        m
+    };
+
+    let ma = make_repair_meeting(MA, 10);
+    let mb = make_repair_meeting(MB, 11);
+    let (_tmp, lib) = setup(people(), vec![ma, mb]);
+
+    // Seed weak voiceprints for Ana from both meetings so `sync_weak_samples`
+    // writes `voiceprints.json` AFTER canonical `save_and_index` succeeds.
+    lib.write(|tx| {
+        for mid_str in [MA, MB] {
+            let weak = crate::schema::Voiceprint {
+                id: format!("vp-weak-{mid_str}"),
+                model: MODEL.into(),
+                dim: basis(0).len(),
+                vector_b64: crate::schema::encode_vector(&basis(0)),
+                source: crate::schema::VoiceprintSource {
+                    kind: crate::schema::VoiceprintKind::Auto,
+                    meeting_id: Some(mid(mid_str)),
+                    sha256: None,
+                    start: 0.0,
+                    end: 5.0,
+                    ranges: Vec::new(),
+                    speaker_id: Some(sid(1)),
+                    speaker_track: Some("t0".into()),
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: crate::schema::Strength::Weak,
+                created_at: crate::schema::now(),
+            };
+            tx.upsert_voiceprints(&pid(ANA), vec![weak])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let entries = vec![
+        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
+        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
+    ];
+
+    // Inject a directory sync failure on `voiceprints.json` so MA persists its
+    // canonical `meeting.json` + SQLite index, then fails late in
+    // `sync_weak_samples`. With `max_writes = 1`, MA must preserve its
+    // committed `TranscriptRevision` AND charge the write budget so MB yields
+    // to the next turn.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    let turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn.fatal.is_none());
+    assert_eq!(
+        turn.items.len(),
+        1,
+        "late failure after canonical save must charge write budget and stop before MB"
+    );
+    match &turn.items[0] {
+        AutoGroupBatchItem::SkippedError {
+            meeting_id,
+            error,
+            committed,
+        } => {
+            assert_eq!(*meeting_id, mid(MA));
+            assert_eq!(error.code(), "io");
+            assert!(
+                committed.is_some(),
+                "late failure after save_and_index must preserve committed TranscriptRevision"
+            );
+        }
+        AutoGroupBatchItem::Ok(outcome, _) => {
+            panic!("expected injected voiceprints dir sync error, got {outcome:?}")
+        }
+    }
+    // MA's canonical meeting on disk cleared Ana's rejected Auto assignment; MB
+    // was not yet mutated in turn 1.
+    assert_eq!(
+        lib.load_meeting(&mid(MA))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id,
+        None
+    );
+    assert_eq!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id,
+        Some(pid(ANA))
+    );
 }

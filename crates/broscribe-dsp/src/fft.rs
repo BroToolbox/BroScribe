@@ -232,9 +232,11 @@ impl Correlator {
         self.accum.resize(half + 1, zero);
         let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
 
-        // 50% overlap (`hop = block_len / 2`, standard Hann COLA) weights every
-        // interior sample uniformly and guarantees any echo burst up to
-        // `max_lag` long sits away from block edges in at least one block.
+        // 50% overlap (`hop = block_len / 2`): windowing both inputs weights
+        // the cross-spectrum by Hann² (summing between 0.5 and 1.0 across
+        // adjacent blocks) while smoothly tapering every block edge to zero and
+        // ensuring any echo burst up to `max_lag` sits away from edges in at
+        // least one block.
         let hop = block_len / 2;
         let mut any_block = false;
         let mut pos = 0usize;
@@ -610,19 +612,7 @@ pub(crate) fn sinc_table() -> &'static SincTable {
     &SINC_TABLE
 }
 
-#[inline(always)]
-fn fmadd(a: f32, b: f32, c: f32) -> f32 {
-    // Only emit fused multiply-add when the target has hardware FMA; baseline
-    // x86_64 builds without `+fma` otherwise lower `mul_add` to scalar `fmaf`.
-    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
-    {
-        a.mul_add(b, c)
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
-    {
-        a * b + c
-    }
-}
+use crate::fmadd;
 
 /// 16-lane unrolled dot product over `SINC_TAPS = 32` (`2 × 16` lanes):
 /// keeps one weight row live in SIMD registers with zero spills and avoids

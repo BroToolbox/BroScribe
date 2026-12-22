@@ -12,17 +12,7 @@ pub fn frame_len(rate: u32) -> usize {
     (rate as usize / 100).max(1)
 }
 
-#[inline(always)]
-fn fmadd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
-    {
-        a.mul_add(b, c)
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
-    {
-        a * b + c
-    }
-}
+use crate::fmadd;
 
 /// Mean-square energy of `samples` using 16 independent accumulators so LLVM
 /// vectorizes cleanly on NEON, SSE2 and AVX2/FMA targets.

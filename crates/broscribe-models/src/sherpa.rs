@@ -1276,18 +1276,46 @@ mod tests {
             let p = provider(&["parakeet-tdt-0.6b-v3"]);
             let asr = p.load_asr("parakeet-tdt-0.6b-v3").unwrap();
             let clip = en_wav(&p);
-            let mid = clip.len() / 2;
+            let q = clip.len() / 4;
+            // Deliberately unsorted lengths so length-sorting and index
+            // restoration in `transcribe_batch` are exercised directly.
             let slices: Vec<(&[f32], Option<&str>)> = vec![
-                (&clip[..mid], Some("en")),
-                (&clip[mid..], Some("en")),
-                (&clip[..], None),
+                (&clip[..], Some("en")),
+                (&clip[..q], Some("en")),
+                (&clip[q..3 * q], None),
+                (&clip[q..], Some("en")),
             ];
             let batched = asr.transcribe_batch(&slices).unwrap();
             assert_eq!(batched.len(), slices.len());
-            for (batch_out, &(audio, lang)) in batched.iter().zip(&slices) {
+            for (idx, (batch_out, &(audio, lang))) in batched.iter().zip(&slices).enumerate() {
                 let single_out = asr.transcribe_with(audio, lang).unwrap();
-                assert_eq!(batch_out.text, single_out.text);
-                assert_eq!(batch_out.tokens.len(), single_out.tokens.len());
+                assert_eq!(batch_out.text, single_out.text, "slice {idx} text");
+                assert_eq!(
+                    batch_out.tokens.len(),
+                    single_out.tokens.len(),
+                    "slice {idx} token count"
+                );
+                for (tok_ix, (bt, st)) in
+                    batch_out.tokens.iter().zip(&single_out.tokens).enumerate()
+                {
+                    assert_eq!(bt.text, st.text, "slice {idx} token {tok_ix} text");
+                    assert!(
+                        (bt.start_s - st.start_s).abs() <= 1e-3,
+                        "slice {idx} token {tok_ix} start_s: {} vs {}",
+                        bt.start_s,
+                        st.start_s
+                    );
+                    match (bt.duration_s, st.duration_s) {
+                        (Some(bd), Some(sd)) => assert!(
+                            (bd - sd).abs() <= 1e-3,
+                            "slice {idx} token {tok_ix} duration_s: {bd} vs {sd}"
+                        ),
+                        (None, None) => {}
+                        other => {
+                            panic!("slice {idx} token {tok_ix} duration_s mismatch: {other:?}")
+                        }
+                    }
+                }
             }
         }
     }

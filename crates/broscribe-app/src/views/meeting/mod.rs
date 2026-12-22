@@ -2847,6 +2847,8 @@ pub struct MeetingView {
     transcript_row_builds: saved_transcript::RowBuildCount,
     following_transcript: bool,
     playback_away: bool,
+    playback_away_row: Option<usize>,
+    transcript_invalidated: bool,
     detail_focus: gpui::FocusHandle,
     transcript_cursor: Option<usize>,
     transcript_menu: Option<kit::RowPopup>,
@@ -3188,6 +3190,8 @@ impl MeetingView {
             transcript_row_builds: saved_transcript::RowBuildCount::default(),
             following_transcript: true,
             playback_away: false,
+            playback_away_row: None,
+            transcript_invalidated: false,
             transcript_menu: None,
             transcript_copy_status: None,
             transcript_text_edit: None,
@@ -7065,13 +7069,10 @@ impl MeetingView {
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Snapshot whether the currently playing line is outside the viewport
         // before any `set_stacked`, `rem` resplice, or uniform height re-hint
-        // demotes measured rows back to unmeasured for this frame.
-        self.playback_away = self.playback.playing
-            && self
-                .playback
-                .current_line
-                .and_then(|ix| self.transcript_row(ix))
-                .is_some_and(|row| self.transcript_row_outside(row));
+        // demotes measured rows back to unmeasured for this frame (preserving
+        // the prior snapshot if a row was just invalidated before render).
+        self.snapshot_playback_away();
+        self.transcript_invalidated = false;
         let rem = window.rem_size();
         let size = self.content_size.unwrap_or_else(|| window.viewport_size());
         let width = size.width;
@@ -7085,8 +7086,12 @@ impl MeetingView {
             return;
         };
         if self.transcript_rem != rem {
+            let old_rem = self.transcript_rem;
             self.transcript_rem = rem;
-            let scroll = self.transcript_list.logical_scroll_top();
+            let mut scroll = self.transcript_list.logical_scroll_top();
+            if old_rem > gpui::Pixels::ZERO && scroll.offset_in_item > gpui::Pixels::ZERO {
+                scroll.offset_in_item *= rem / old_rem;
+            }
             let count = self.transcript_list.item_count();
             let handles = self
                 .stacked
@@ -12828,7 +12833,7 @@ mod tests {
         let long_turn = "A deliberately long synthetic paragraph that wraps across many lines \
             in a narrow or medium viewport so that each transcript row measures substantially \
             taller than the uniform 4.5-rem height estimate used for unmeasured rows. "
-            .repeat(6);
+            .repeat(3);
         let (handle, _, _, _, _dir) = open_edited(cx, move |m, _| {
             m.duration_s = 3600.;
             m.segments = (0..400)
@@ -12932,6 +12937,175 @@ mod tests {
                 })
                 .unwrap();
         }
+
+        // 3) Re-jumping to a previously measured leading-overdraw row after
+        // returning to row 0 (while intervening rows stay unmeasured) must keep
+        // the target fully inside the viewport rather than relying on estimates.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(260, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        let earliest_measured_near_260 = handle
+            .update(&mut visual, |view, _, _| {
+                let first = (200..=260)
+                    .find(|&row| {
+                        view.transcript_list
+                            .bounds_for_item(view.transcript_item(row))
+                            .is_some()
+                    })
+                    .expect("previous jump must have measured leading-overdraw rows");
+                assert!(
+                    first < 260,
+                    "expected leading-overdraw row before 260, got {first}"
+                );
+                assert!(
+                    view.transcript_list
+                        .bounds_for_item(view.transcript_item(first - 1))
+                        .is_none(),
+                    "predecessor {} of earliest measured row {first} must be unmeasured",
+                    first - 1
+                );
+                first
+            })
+            .unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(earliest_measured_near_260, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, _, _| {
+                let viewport = view.transcript_list.viewport_bounds();
+                let bounds = view
+                    .transcript_list
+                    .bounds_for_item(view.transcript_item(earliest_measured_near_260))
+                    .expect("previously measured overdraw target must be rendered");
+                assert!(
+                    bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                    "target {earliest_measured_near_260} clipped: {bounds:?} vs {viewport:?}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn saved_transcript_step_reveal_fully_shows_clipped_rows_and_invalidation_keeps_position(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _, _, _, _dir) = open_edited(cx, two_hour_transcript);
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(520.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+
+        // 1) Stepping line-by-line with ArrowDown past the bottom edge must
+        // reveal EVERY row completely (never stopping on a partly visible sliver).
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_transcript_row(0, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        for step in 1..=35usize {
+            visual.simulate_keystrokes("down");
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            handle
+                .update(&mut visual, |view, _, _| {
+                    let viewport = view.transcript_list.viewport_bounds();
+                    let bounds = view
+                        .transcript_list
+                        .bounds_for_item(view.transcript_item(step))
+                        .unwrap_or_else(|| panic!("row {step} not rendered after ArrowDown"));
+                    assert!(
+                        bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                        "ArrowDown step {step} left row partly clipped: {bounds:?} vs {viewport:?}"
+                    );
+                })
+                .unwrap();
+        }
+
+        // 2) Playback follow stepping line-by-line must likewise keep every
+        // followed row completely inside the viewport.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = true;
+                view.playback.loaded = true;
+                view.following_transcript = true;
+                view.set_position(35.0 * 4.8 + 0.5, true, window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        for line in 36..=55usize {
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.set_position(line as f64 * 4.8 + 0.5, true, window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(
+                tree.all("transcript-back-current").is_empty(),
+                "Back to current flashed while following line {line}"
+            );
+            handle
+                .update(&mut visual, |view, _, _| {
+                    let viewport = view.transcript_list.viewport_bounds();
+                    let bounds = view
+                        .transcript_list
+                        .bounds_for_item(view.transcript_item(line))
+                        .unwrap_or_else(|| panic!("followed line {line} not rendered"));
+                    assert!(
+                        bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                        "followed line {line} partly clipped: {bounds:?} vs {viewport:?}"
+                    );
+                })
+                .unwrap();
+        }
+
+        // 3) Invalidating the playing row before render (e.g. speaker name
+        // update) must NOT flash "Back to current", and opening inline text
+        // edit on an already-visible mid-viewport row must NOT jump it to top.
+        let before_edit_top = handle
+            .update(&mut visual, |view, _, cx| {
+                let seg_ids = view.data.as_ref().unwrap().lines[55].segment_ids.clone();
+                view.remeasure_transcript_line(&seg_ids);
+                cx.notify();
+                view.transcript_list.logical_scroll_top().item_ix
+            })
+            .unwrap();
+        let tree_after_invalidate = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree_after_invalidate
+                .all("transcript-back-current")
+                .is_empty(),
+            "Back to current flashed when playing row was invalidated before render"
+        );
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.playback.playing = false;
+                let mid = (before_edit_top + 2).min(55);
+                view.open_transcript_text_edit(mid, window, cx);
+            })
+            .unwrap();
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(
+                    view.transcript_list.logical_scroll_top().item_ix,
+                    before_edit_top,
+                    "opening text edit on an already-visible row must not jump it to the viewport top"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

@@ -378,3 +378,71 @@ pub fn recheck_meeting(lib: &Library, meeting: &mut Meeting) -> Result<()> {
     let records = std::mem::take(&mut meeting.live_attributions);
     apply_records(lib, meeting, records)
 }
+
+#[cfg(test)]
+mod nan_interval_tests {
+    use super::*;
+    use crate::live_identity::{LiveAction, LiveAttribution, LiveOutcome, LiveRange};
+    use crate::schema::{Segment, Source};
+    use crate::{MeetingId, PersonId};
+
+    #[test]
+    fn reconcile_handles_negative_nan_segment_start_without_missing_overlaps() {
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-a00001").unwrap(),
+            Source::Recording,
+            crate::schema::now(),
+        );
+        meeting.segments = vec![
+            Segment {
+                id: 0,
+                track: "system".into(),
+                speaker: None,
+                start: -f64::NAN,
+                end: 1.0,
+                text: "malformed start".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "system".into(),
+                speaker: None,
+                start: 2.0,
+                end: 4.0,
+                text: "valid turn".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        let pid = PersonId::parse("p-a1a1a1").unwrap();
+        let record = LiveAttribution {
+            turn_id: "t-1".into(),
+            decision: 1,
+            action: LiveAction::Name,
+            person_id: Some(pid.clone()),
+            range: LiveRange {
+                track: "system".into(),
+                from_sample: 32_000,
+                to_sample: 64_000,
+                from: None,
+                to: None,
+            },
+            from_s: Some(2.0),
+            to_s: Some(4.0),
+            supported: Vec::new(),
+            outcome: LiveOutcome::Applied,
+            forget_fence: None,
+            user_override: false,
+            at: meeting.created_at,
+        };
+        let mut names = BTreeMap::new();
+        names.insert(pid.clone(), "Ana Example".into());
+        reconcile(&mut meeting, vec![record], &names);
+        assert_eq!(meeting.utterance_people.len(), 1);
+        assert_eq!(meeting.utterance_people[0].person_id, pid);
+        assert_eq!(meeting.utterance_people[0].start, 2.0);
+    }
+}

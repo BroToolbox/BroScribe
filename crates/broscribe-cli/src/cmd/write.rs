@@ -2175,8 +2175,8 @@ fn merge_auto(
                     ops::auto_group_meetings_batch(tx, batch, &model, thresholds.as_ref(), false)
                 })
             };
-            let (items, fatal) = match turn {
-                Ok(pair) => pair,
+            let batch_turn = match turn {
+                Ok(batch_turn) => batch_turn,
                 Err(error) if all => {
                     // Preserve `--all` continuation semantics when batch lock
                     // admission or queue snapshot fails so subsequent batches
@@ -2189,27 +2189,34 @@ fn merge_auto(
                 }
                 Err(error) => return Err(error),
             };
-            let processed = items.len();
+            let processed = batch_turn.items.len();
             batch.drain(..processed);
-            for item in items {
+            for item in batch_turn.items {
                 match item {
                     ops::AutoGroupBatchItem::Ok(outcome, publication) => {
-                        if (outcome.groups_added > 0
-                            || outcome.speakers_after != outcome.speakers_before)
-                            && let Some(publication) = publication
-                        {
+                        if let Some(publication) = publication {
                             publications.push(publication);
                         }
                         outcomes.push(to_value(&outcome)?);
                     }
-                    ops::AutoGroupBatchItem::SkippedError { meeting_id, error } => {
+                    ops::AutoGroupBatchItem::SkippedError {
+                        meeting_id,
+                        error,
+                        committed,
+                    } => {
+                        if let Some(publication) = committed {
+                            publications.push(publication);
+                        }
                         outcomes.push(
                             json!({ "meeting_id": meeting_id, "skipped": error.to_string() }),
                         );
                     }
                 }
             }
-            if let Some(error) = fatal {
+            if let Some(publication) = batch_turn.fatal_committed {
+                publications.push(publication);
+            }
+            if let Some(error) = batch_turn.fatal {
                 return Err(error);
             }
             if processed == 0 {
@@ -2470,6 +2477,189 @@ mod tests {
         assert_eq!(
             lib.load_meeting(&m_extra.id).unwrap().speaker_groups.len(),
             1
+        );
+    }
+
+    #[test]
+    fn speakers_merge_auto_runs_after_identity_on_assignment_only_repair_and_partial_fatal() {
+        use broscribe_core::config::{Config, Retention};
+        use broscribe_core::index::Index;
+        use broscribe_core::schema::{
+            Assignment, Centroid, GroupOrigin, Handling, Meeting, ProcessingStatus, Recording,
+            RecordingState, Segment, Source, Speaker, SpeakerGroup, sha256_hex,
+        };
+        use broscribe_core::{MeetingId, PersonId, SpeakerId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        config.identity.entry(model.clone()).or_default().auto_merge = Some(0.8);
+        // Immediate retention deletes owned recordings ONLY for meetings whose
+        // `TranscriptRevision` reaches `after_identity` -> `retain_publications`.
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        config.save(&tmp.path().join("data")).unwrap();
+
+        let ana = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "Ana Example");
+        let audio_bytes = b"synthetic owned recording payload";
+        let audio_sha = sha256_hex(audio_bytes);
+
+        let attach_recording = |dir: &Path, m: &mut Meeting| {
+            m.recording = Some(Recording {
+                state: RecordingState::Available,
+                handling: Handling::Copy,
+                path: std::path::PathBuf::from("audio.wav"),
+                original_path: None,
+                sha256: audio_sha.clone(),
+                bytes: audio_bytes.len() as u64,
+                source_sha256: None,
+                sources: Vec::new(),
+                retention_override: None,
+                delete_after: None,
+            });
+            let file = dir.join("audio.wav");
+            std::fs::write(&file, audio_bytes).unwrap();
+            broscribe_core::ledger::Store::library(lib.root())
+                .record(
+                    &broscribe_core::ledger::Owner::Meeting(m.id.clone()),
+                    &file,
+                    broscribe_core::ledger::Kind::Recording,
+                )
+                .unwrap();
+        };
+
+        // 1) Assignment-only repair: existing group `(S1, S2)` where S1 has an
+        // Auto assignment to Ana that member S2 rejected. Neither `groups_added`
+        // nor `speakers_after` changes, yet `after_identity` must still run!
+        let repair_id = MeetingId::parse("m-00a101").unwrap();
+        let mut m_repair = Meeting::new(
+            repair_id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m_repair.processing.status = ProcessingStatus::Done;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let mut spk1 = Speaker::new(s1, "t0");
+        spk1.talk_s = 10.0;
+        spk1.person_id = Some(ana.id.clone());
+        spk1.assignment = Assignment::Auto;
+        spk1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        let mut spk2 = Speaker::new(s2, "t0");
+        spk2.talk_s = 10.0;
+        spk2.rejected_person_ids.push(ana.id.clone());
+        spk2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        m_repair.speakers = vec![spk1, spk2];
+        m_repair.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: s1,
+            members: vec![s2],
+            origin: GroupOrigin::Auto { score: 0.95 },
+            at: m_repair.created_at,
+        });
+        m_repair.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 2.0,
+            text: "hello".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+
+        // 2) Targeted partial fatal: m_partial groups cleanly before `m-ffffff`
+        // fails with `not_found`; `after_identity` must still run for m_partial.
+        let partial_id = MeetingId::parse("m-00a102").unwrap();
+        let mut m_partial = Meeting::new(
+            partial_id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m_partial.processing.status = ProcessingStatus::Done;
+        let mut ps1 = Speaker::new(s1, "t0");
+        ps1.talk_s = 10.0;
+        ps1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        let mut ps2 = Speaker::new(s2, "t0");
+        ps2.talk_s = 10.0;
+        ps2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+        m_partial.speakers = vec![ps1, ps2];
+        m_partial.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 2.0,
+            text: "world".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+
+        let (repair_dir, partial_dir) = lib
+            .write(|tx| {
+                tx.save_person(&ana)?;
+                let d1 = tx.create_meeting_dir(&m_repair)?;
+                let d2 = tx.create_meeting_dir(&m_partial)?;
+                Ok((d1, d2))
+            })
+            .unwrap();
+        attach_recording(&repair_dir, &mut m_repair);
+        attach_recording(&partial_dir, &mut m_partial);
+        lib.write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            tx.save_meeting(&m_repair)?;
+            index.upsert_meeting(tx, &m_repair)?;
+            tx.save_meeting(&m_partial)?;
+            index.upsert_meeting(tx, &m_partial)
+        })
+        .unwrap();
+
+        let repair_audio = lib.meeting_dir(&repair_id).unwrap().join("audio.wav");
+        let partial_audio = lib.meeting_dir(&partial_id).unwrap().join("audio.wav");
+        assert!(repair_audio.exists());
+        assert!(partial_audio.exists());
+
+        // Run assignment-only repair via `--auto --all`? Run targeted on m_repair
+        // first so m_partial stays untouched for step 2.
+        let (code, value) = run(
+            tmp.path(),
+            &["speakers", "merge", "--auto", repair_id.as_str()],
+        );
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["groups_added"], 0, "{value}");
+        assert_eq!(
+            lib.load_meeting(&repair_id)
+                .unwrap()
+                .speaker(s1)
+                .unwrap()
+                .person_id,
+            None
+        );
+        assert!(
+            !repair_audio.exists(),
+            "assignment-only repair publication must trigger after_identity retention"
+        );
+
+        // Run targeted batch where m_partial commits before m-ffffff fails.
+        let (code, err) = run(
+            tmp.path(),
+            &[
+                "speakers",
+                "merge",
+                "--auto",
+                partial_id.as_str(),
+                "m-ffffff",
+            ],
+        );
+        assert_ne!(code, 0, "{err}");
+        assert_eq!(err["error"]["code"], "not_found", "{err}");
+        assert!(
+            !partial_audio.exists(),
+            "committed meeting before targeted fatal error must still receive after_identity follow-up"
         );
     }
 }

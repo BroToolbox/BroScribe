@@ -78,13 +78,14 @@ pub use attribution::{
     set_utterance_people, template_is_stale, withdraw_line_samples,
 };
 pub use grouping::{
-    AutoGroupBatchItem, AutoGroupOutcome, DuplicateSuggestion, GroupOutcome, GroupingChange,
-    NotSameOutcome, SpeakerFence, UngroupOutcome, apply_auto_groups, auto_group_meeting,
-    auto_group_meeting_if_changed, auto_group_meetings_batch, caption_proven, caption_proven_with,
-    check_overlay, check_speaker_fence, check_speaker_fence_at, check_speaker_revision,
-    drop_member_auto_samples, duplicate_suggestions, effective_rejections, effective_speaker,
-    effective_speakers, effective_talk_s, group_of, group_speakers, is_grouped_member,
-    mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
+    AutoGroupBatchItem, AutoGroupBatchTurn, AutoGroupOutcome, DuplicateSuggestion, GroupOutcome,
+    GroupingChange, NotSameOutcome, SpeakerFence, UngroupOutcome, apply_auto_groups,
+    auto_group_meeting, auto_group_meeting_if_changed, auto_group_meetings_batch, caption_proven,
+    caption_proven_with, check_overlay, check_speaker_fence, check_speaker_fence_at,
+    check_speaker_revision, drop_member_auto_samples, duplicate_suggestions, effective_rejections,
+    effective_speaker, effective_speakers, effective_talk_s, group_of, group_speakers,
+    is_grouped_member, mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision,
+    ungroup_speakers,
 };
 pub use identity_conflict::{
     ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, conflict_names,

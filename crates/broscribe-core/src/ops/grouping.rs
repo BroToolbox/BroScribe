@@ -940,6 +940,7 @@ pub fn auto_group_meeting(
         thresholds,
         None,
         &mut vp_cache,
+        None,
     )?;
     Ok(out)
 }
@@ -965,20 +966,39 @@ pub fn auto_group_meeting_if_changed(
         thresholds,
         None,
         &mut vp_cache,
+        None,
     )
 }
 
 /// Per-entry outcome of [`auto_group_meetings_batch`].
 pub enum AutoGroupBatchItem {
     Ok(AutoGroupOutcome, Option<TranscriptRevision>),
-    SkippedError { meeting_id: MeetingId, error: Error },
+    SkippedError {
+        meeting_id: MeetingId,
+        error: Error,
+        /// Populated when `save_and_index` persisted the meeting before a late
+        /// follow-up step (such as weak-sample sync) failed, so callers still
+        /// run search-vector / retention follow-up.
+        committed: Option<TranscriptRevision>,
+    },
+}
+
+/// Outcome of one [`auto_group_meetings_batch`] write turn.
+pub struct AutoGroupBatchTurn {
+    /// Processed prefix (`<= entries.len()`).
+    pub items: Vec<AutoGroupBatchItem>,
+    /// Stopping error when `!continue_on_error`.
+    pub fatal: Option<Error>,
+    /// Committed transcript revision for the entry that raised `fatal`, when
+    /// canonical persistence succeeded before a late follow-up step failed.
+    pub fatal_committed: Option<TranscriptRevision>,
 }
 
 /// Maximum mutated meetings per [`auto_group_meetings_batch`] write turn so
 /// heavy grouping batches yield the library lock promptly to waiting writers.
 const AUTO_GROUP_MAX_WRITES_PER_TURN: usize = 4;
 /// Soft wall-clock budget per [`auto_group_meetings_batch`] turn once at least
-/// one meeting has been mutated.
+/// one entry has been processed.
 const AUTO_GROUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Applies [`auto_group_meeting_if_changed`] across a bounded prefix of
@@ -986,20 +1006,44 @@ const AUTO_GROUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_mi
 /// preliminary [`crate::queue::ActiveJobSnapshot`], one voiceprint cache and at
 /// most one SQLite [`Index`] handle. Whenever a meeting actually changes,
 /// re-checks meeting idleness live under the queue claim fence before mutating
-/// files. Returns `(processed_items, fatal_error)` where `processed_items`
-/// covers the processed prefix (`<= entries.len()`) so callers can release the
-/// library lock and resume remaining entries on the next turn once the write or
-/// wall-clock budget is reached, and can still run post-commit follow-up for
-/// meetings committed before a fatal error when `!continue_on_error`.
+/// files. Returns [`AutoGroupBatchTurn`] covering the processed prefix
+/// (`<= entries.len()`) so callers can release the library lock and resume
+/// remaining entries on the next turn once the write or wall-clock budget is
+/// reached, and can still run post-commit follow-up for every persisted meeting
+/// (including late failures after canonical `save_and_index`).
 pub fn auto_group_meetings_batch(
     tx: &mut WriteTx<'_>,
     entries: &[(Option<std::path::PathBuf>, MeetingId)],
     model: &str,
     thresholds: Option<&Thresholds>,
     continue_on_error: bool,
-) -> Result<(Vec<AutoGroupBatchItem>, Option<Error>)> {
+) -> Result<AutoGroupBatchTurn> {
+    auto_group_meetings_batch_with_budget(
+        tx,
+        entries,
+        model,
+        thresholds,
+        continue_on_error,
+        AUTO_GROUP_MAX_WRITES_PER_TURN,
+        AUTO_GROUP_TURN_BUDGET,
+    )
+}
+
+pub(crate) fn auto_group_meetings_batch_with_budget(
+    tx: &mut WriteTx<'_>,
+    entries: &[(Option<std::path::PathBuf>, MeetingId)],
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    continue_on_error: bool,
+    max_writes: usize,
+    turn_budget: std::time::Duration,
+) -> Result<AutoGroupBatchTurn> {
     if entries.is_empty() {
-        return Ok((Vec::new(), None));
+        return Ok(AutoGroupBatchTurn {
+            items: Vec::new(),
+            fatal: None,
+            fatal_committed: None,
+        });
     }
     let started = std::time::Instant::now();
     let active_jobs = crate::queue::Queue::open(tx.root())?.active_jobs()?;
@@ -1009,11 +1053,10 @@ pub fn auto_group_meetings_batch(
     let mut results = Vec::with_capacity(entries.len());
     let mut writes = 0usize;
     for (dir_hint, meeting_id) in entries {
-        if writes >= AUTO_GROUP_MAX_WRITES_PER_TURN
-            || (writes > 0 && started.elapsed() >= AUTO_GROUP_TURN_BUDGET)
-        {
+        if writes >= max_writes || (!results.is_empty() && started.elapsed() >= turn_budget) {
             break;
         }
+        let mut committed = None;
         match auto_group_meeting_inner(
             tx,
             AutoGroupIndex::Lazy(&mut index),
@@ -1023,6 +1066,7 @@ pub fn auto_group_meetings_batch(
             thresholds,
             Some(&active_jobs),
             &mut vp_cache,
+            Some(&mut committed),
         ) {
             Ok((outcome, publication)) => {
                 if publication.is_some() {
@@ -1033,18 +1077,33 @@ pub fn auto_group_meetings_batch(
                 results.push(AutoGroupBatchItem::Ok(outcome, publication));
             }
             Err(error) if continue_on_error => {
-                // A late error (e.g. after partial weak-sample sync) may have
-                // modified voiceprints on disk; drop cached prints before continuing.
+                // A late error (e.g. after canonical save / partial weak-sample
+                // sync) may have mutated files on disk; clear cached prints,
+                // charge write budget, and preserve committed follow-up.
                 vp_cache.clear();
+                if committed.is_some() {
+                    writes += 1;
+                }
                 results.push(AutoGroupBatchItem::SkippedError {
                     meeting_id: meeting_id.clone(),
                     error,
+                    committed,
                 });
             }
-            Err(error) => return Ok((results, Some(error))),
+            Err(error) => {
+                return Ok(AutoGroupBatchTurn {
+                    items: results,
+                    fatal: Some(error),
+                    fatal_committed: committed,
+                });
+            }
         }
     }
-    Ok((results, None))
+    Ok(AutoGroupBatchTurn {
+        items: results,
+        fatal: None,
+        fatal_committed: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1057,6 +1116,7 @@ fn auto_group_meeting_inner(
     thresholds: Option<&Thresholds>,
     active_jobs: Option<&crate::queue::ActiveJobSnapshot>,
     vp_cache: &mut std::collections::HashMap<PersonId, Voiceprints>,
+    committed_out: Option<&mut Option<TranscriptRevision>>,
 ) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
     let lib = tx.library().clone();
     let mut out = AutoGroupOutcome {
@@ -1139,6 +1199,9 @@ fn auto_group_meeting_inner(
     }
     // Fence against concurrent job claims between the preliminary check and
     // mutation by re-checking live idleness under the queue claim fence.
+    // Record any canonical `TranscriptRevision` written by `save_and_index`
+    // into `committed_out` so a late failure in `sync_weak_samples` never
+    // loses search-vector / retention follow-up or bypasses the batch budget.
     crate::cleanup::fenced(lib.root(), || {
         if let Err(err) = crate::queue::Queue::open(lib.root())?
             .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
@@ -1174,8 +1237,11 @@ fn auto_group_meeting_inner(
                 save_and_index(tx, &mut opened, &mut full)?;
             }
         }
-        super::sync_weak_samples(tx, &full, &renamed)?;
         let revision = TranscriptRevision::capture(&full)?;
+        if let Some(slot) = committed_out {
+            *slot = Some(revision.clone());
+        }
+        super::sync_weak_samples(tx, &full, &renamed)?;
         Ok((out, Some(revision)))
     })
 }

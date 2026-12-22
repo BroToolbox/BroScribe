@@ -1120,3 +1120,71 @@ pub(super) fn person_label(labels: &mut BTreeMap<String, PersonId>, person: &Per
     labels.insert(label.clone(), person.clone());
     label
 }
+
+#[cfg(test)]
+mod nan_interval_tests {
+    use super::*;
+    use crate::schema::{Segment, Source, Speaker};
+    use crate::{MeetingId, PersonId, SpeakerId};
+
+    #[test]
+    fn segment_lookup_handles_negative_nan_segment_start() {
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-a00002").unwrap(),
+            Source::Recording,
+            crate::schema::now(),
+        );
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        meeting.speakers = vec![Speaker::new(s1, "t0"), Speaker::new(s2, "t0")];
+        meeting.segments = vec![
+            Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(s2),
+                start: -f64::NAN,
+                end: 1.0,
+                text: "malformed".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 2.0,
+                end: 4.0,
+                text: "target".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 2,
+                track: "t0".into(),
+                speaker: Some(s2),
+                start: 2.5,
+                end: 3.5,
+                text: "overlapping".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        let lookup = SegmentLookup::new(&meeting);
+        let line = UtterancePerson {
+            track: "t0".into(),
+            start: 2.0,
+            end: 4.0,
+            text_sha256: sha256_hex(b"target"),
+            person_id: PersonId::parse("p-a1a1a1").unwrap(),
+            live_decision: None,
+            at: meeting.created_at,
+        };
+        // Segment 2 overlaps segment 1 with a different speaker, so even with
+        // `-f64::NAN` present in the track index, `clean_line_speaker` must
+        // fall back to linear scan and detect the overlap (returning `None`).
+        assert!(lookup.clean_line_speaker(&line).is_none());
+    }
+}

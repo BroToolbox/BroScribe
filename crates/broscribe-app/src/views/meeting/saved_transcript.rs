@@ -349,6 +349,8 @@ impl MeetingView {
         if lines.is_some_and(|lines| old == lines) && self.timeline == markers {
             return;
         }
+        self.snapshot_playback_away();
+        let old = self.data.as_ref().map_or(&[][..], |data| &data.lines);
         let lines = lines.unwrap_or(old);
         if !self.transcript_speaker.is_empty()
             && !lines
@@ -433,6 +435,7 @@ impl MeetingView {
                 .iter()
                 .zip(&self.transcript_entries)
                 .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == key(new_entry, lines));
+        let mut invalidated = false;
         if same_shape {
             // Only remeasure rows whose content or marker actually changed
             // instead of splicing and re-measuring the entire transcript.
@@ -449,6 +452,7 @@ impl MeetingView {
                 if changed {
                     let item_ix = start + row_ix;
                     self.transcript_list.remeasure_items(item_ix..item_ix + 1);
+                    invalidated = true;
                 }
             }
         } else {
@@ -457,6 +461,16 @@ impl MeetingView {
                 self.transcript_rows.iter().cloned().map(Some),
             );
             self.hint_transcript_row_heights();
+            invalidated = true;
+        }
+        if invalidated {
+            self.transcript_invalidated = true;
+            if self.playback_away_row.is_some() {
+                self.playback_away_row = self
+                    .playback
+                    .current_line
+                    .and_then(|ix| self.transcript_row(ix));
+            }
         }
         self.transcript_cursor = cursor.and_then(index_of);
         if let Some(ix) = top.and_then(index_of) {
@@ -485,8 +499,35 @@ impl MeetingView {
         let Some(row) = self.transcript_row(ix) else {
             return;
         };
+        self.snapshot_playback_away();
+        self.transcript_invalidated = true;
         let item = self.transcript_item(row);
         self.transcript_list.remeasure_items(item..item + 1);
+    }
+
+    pub(super) fn snapshot_playback_away(&mut self) {
+        let row = self
+            .playback
+            .playing
+            .then_some(self.playback.current_line)
+            .flatten()
+            .and_then(|ix| self.transcript_row(ix));
+        let away = match row {
+            Some(row) => {
+                let item = self.transcript_item(row);
+                if self.transcript_invalidated
+                    && self.playback_away_row == Some(row)
+                    && self.transcript_list.item_is_above_viewport(item).is_none()
+                {
+                    self.playback_away
+                } else {
+                    self.transcript_row_outside(row)
+                }
+            }
+            None => false,
+        };
+        self.playback_away = away;
+        self.playback_away_row = row;
     }
 
     pub(super) fn stop_transcript_edit_previews(&mut self, cx: &mut Context<Self>) {
@@ -587,8 +628,10 @@ impl MeetingView {
             opener,
             _subscription: subscription,
         });
-        self.remeasure_transcript_line(&segs);
+        // Reveal while the row still has its measured bounds so an already
+        // visible row stays in place instead of jumping to the viewport top.
         self.reveal_transcript_line(ix);
+        self.remeasure_transcript_line(&segs);
         cx.notify();
     }
 
@@ -1094,8 +1137,10 @@ impl MeetingView {
             form_focus,
             opener,
         });
-        self.remeasure_transcript_line(&segs);
+        // Reveal while the row still has its measured bounds so an already
+        // visible row stays in place instead of jumping to the viewport top.
         self.reveal_transcript_line(ix);
+        self.remeasure_transcript_line(&segs);
         cx.notify();
     }
 
@@ -1754,7 +1799,82 @@ impl MeetingView {
     }
 
     fn reveal_item(&self, item: usize) {
-        kit::show_list_item(self.place_transcript(), item);
+        let list = &self.transcript_list;
+        if item >= list.item_count() {
+            return;
+        }
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= gpui::Pixels::ZERO {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        }
+        let top = list.logical_scroll_top();
+        if item < top.item_ix {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        }
+        if item == top.item_ix {
+            if top.offset_in_item > gpui::Pixels::ZERO {
+                self.place_transcript().scroll_to(gpui::ListOffset {
+                    item_ix: item,
+                    offset_in_item: gpui::Pixels::ZERO,
+                });
+            }
+            return;
+        }
+        let Some(bounds) = list.bounds_for_item(item) else {
+            // Unmeasured row below the current scroll top: top-anchor directly
+            // rather than trusting estimated heights across intervening rows.
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        };
+        if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
+            // Already fully inside the viewport: leave scroll position and
+            // kit focus-reveal state untouched.
+            return;
+        }
+        if bounds.size.height >= viewport.size.height || bounds.top() < viewport.top() {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+            return;
+        }
+        // `scroll_to_reveal_item` walks backward by `viewport.size.height` from
+        // `item`'s bottom to pick the scroll anchor. Only trust it when every
+        // row spanning that trailing viewport window is already measured; if an
+        // earlier jump left `item` measured while preceding rows stayed
+        // unmeasured, estimated heights could push `item` below the viewport.
+        let mut covered = bounds.size.height;
+        let mut cursor = item;
+        let mut window_measured = true;
+        while covered < viewport.size.height && cursor > top.item_ix {
+            cursor -= 1;
+            match list.bounds_for_item(cursor) {
+                Some(prev) => covered += prev.size.height,
+                None => {
+                    window_measured = false;
+                    break;
+                }
+            }
+        }
+        if window_measured {
+            self.place_transcript().scroll_to_reveal_item(item);
+        } else {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: item,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+        }
     }
 
     pub(super) fn reveal_transcript_line(&self, ix: usize) {

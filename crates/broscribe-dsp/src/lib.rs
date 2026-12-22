@@ -43,6 +43,21 @@ pub use setup::{
     DeviceDescriptor, Setup, SetupDetection, SetupInput, SetupRule, SetupRules, Transport,
 };
 
+/// Fused multiply-add where the target provides a hardware FMA instruction
+/// (AArch64 NEON or x86_64 built with `+fma`); falls back to `a * b + c` so
+/// baseline x86_64 builds auto-vectorize with SSE2 instead of calling `fmaf`.
+#[inline(always)]
+pub(crate) fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
 /// Errors from the DSP functions.
 #[derive(Debug, thiserror::Error)]
 pub enum DspError {

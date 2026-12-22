@@ -5744,10 +5744,37 @@ fn sample_outlier_rejections_match_across_indexed_direct_legacy_and_keep_for_sho
     }
     drop(conn);
 
-    // Even on legacy index rows, indexed checks (and review_count with include_clips=false)
-    // must match direct checks and allow keep_sample_outlier to succeed!
+    // Even on legacy index rows, indexed checks (with and without clips, and
+    // review_count with include_clips=false) must match direct checks and allow
+    // keep_sample_outlier to succeed!
     let legacy_indexed = identity_checks_for_person_indexed(&lib, &ana, &config).unwrap();
     assert_eq!(legacy_indexed.sample_outliers, direct.sample_outliers);
+    let legacy_with_clips = identity_checks_indexed_with_clips(&lib, None, &config, true).unwrap();
+    let legacy_without_clips =
+        identity_checks_indexed_with_clips(&lib, None, &config, false).unwrap();
+    let outlier_summary = |checks: &IdentityChecks| {
+        checks
+            .sample_outliers
+            .iter()
+            .map(|o| {
+                (
+                    o.sample_id.clone(),
+                    o.revision.clone(),
+                    o.closer_person.as_ref().map(|c| c.person_id.clone()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outlier_summary(&legacy_without_clips),
+        outlier_summary(&legacy_with_clips)
+    );
+    assert!(
+        legacy_without_clips
+            .sample_outliers
+            .iter()
+            .all(|o| o.source_clip.is_none() && o.reference_clip.is_none())
+    );
     let legacy_out_s1 = find(&legacy_indexed, "vp-short-s1");
     lib.write(|tx| keep_sample_outlier(tx, &legacy_out_s1.decision(), &config))
         .unwrap();
