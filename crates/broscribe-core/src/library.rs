@@ -1132,38 +1132,17 @@ impl Library {
         Ok(PeopleLookup::new(self.list_people()?))
     }
 
-    /// Loads only the person profiles referenced by `meeting` (speakers,
-    /// suggestions, line attributions, participants and live attributions),
-    /// avoiding reading every `people/*/person.md` in large libraries when no
-    /// name-based cross-library filter is active. Matches [`Self::list_people`]
-    /// semantics: checks that `person.md` is a regular file and logs/skips
+    /// Loads only the specified person profiles, matching [`Self::list_people`]
+    /// semantics: checks that each `person.md` is a regular file and skips
     /// unreadable or malformed profiles so one broken profile never blocks a
-    /// readable transcript.
-    pub fn people_lookup_for_meeting(&self, meeting: &Meeting) -> Result<PeopleLookup> {
-        let mut ids: BTreeSet<&PersonId> = BTreeSet::new();
-        for s in &meeting.speakers {
-            if let Some(pid) = &s.person_id {
-                ids.insert(pid);
-            }
-            if let Some(sug) = &s.suggestion {
-                ids.insert(&sug.person_id);
-            }
-        }
-        for u in &meeting.utterance_people {
-            ids.insert(&u.person_id);
-        }
-        for p in &meeting.participants {
-            if let Some(pid) = &p.person_id {
-                ids.insert(pid);
-            }
-        }
-        for r in &meeting.live_attributions {
-            if let Some(pid) = &r.person_id {
-                ids.insert(pid);
-            }
-        }
-        let mut people = Vec::with_capacity(ids.len());
-        for pid in ids {
+    /// readable view.
+    pub fn people_lookup_for_ids<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a PersonId>,
+    ) -> Result<PeopleLookup> {
+        let unique: BTreeSet<&PersonId> = ids.into_iter().collect();
+        let mut people = Vec::with_capacity(unique.len());
+        for pid in unique {
             let path = self.person_dir(pid).join(paths::PERSON_MD);
             let person = canonical_file_present(&path)
                 .and_then(|present| present.then(|| self.load_person(pid)).transpose());
@@ -1176,6 +1155,64 @@ impl Library {
             }
         }
         Ok(PeopleLookup::new(people))
+    }
+
+    /// Collects every distinct [`PersonId`] referenced anywhere in `meeting`
+    /// (speakers, suggestions, line attributions, participants, live
+    /// attributions, enrichments and template results).
+    pub fn referenced_person_ids(meeting: &Meeting) -> BTreeSet<PersonId> {
+        let mut ids: BTreeSet<PersonId> = BTreeSet::new();
+        for s in &meeting.speakers {
+            if let Some(pid) = &s.person_id {
+                ids.insert(pid.clone());
+            }
+            if let Some(sug) = &s.suggestion {
+                ids.insert(sug.person_id.clone());
+            }
+            if let Some(promo) = &s.live_promotion {
+                ids.insert(promo.person_id.clone());
+            }
+            if let Some(conflict) = &s.identity_conflict {
+                ids.extend(conflict.people().cloned());
+            }
+            ids.extend(s.rejected_person_ids.iter().cloned());
+        }
+        for u in &meeting.utterance_people {
+            ids.insert(u.person_id.clone());
+        }
+        for p in &meeting.participants {
+            if let Some(pid) = &p.person_id {
+                ids.insert(pid.clone());
+            }
+        }
+        for r in &meeting.live_attributions {
+            if let Some(pid) = &r.person_id {
+                ids.insert(pid.clone());
+            }
+        }
+        for enrichment in meeting
+            .enrichment
+            .iter()
+            .chain(meeting.previous_enrichment.iter())
+        {
+            ids.extend(enrichment.line_people.values().cloned());
+        }
+        for template in meeting
+            .template_results
+            .iter()
+            .chain(meeting.previous_template_results.values())
+        {
+            ids.extend(template.line_people.values().cloned());
+        }
+        ids
+    }
+
+    /// Loads only the person profiles referenced anywhere by `meeting`,
+    /// avoiding reading every `people/*/person.md` in large libraries when no
+    /// name-based cross-library filter is active.
+    pub fn people_lookup_for_meeting(&self, meeting: &Meeting) -> Result<PeopleLookup> {
+        let ids = Self::referenced_person_ids(meeting);
+        self.people_lookup_for_ids(ids.iter())
     }
 
     /// Prepares library-wide checks once for batch [`Self::preflight_meeting_record_update_with`]
@@ -2165,15 +2202,26 @@ impl WriteTx<'_> {
     /// mid-batch rolls back newly added marks for unwritten profiles while
     /// preserving marks for published profiles and pre-existing pending items.
     pub fn save_people_batch(&mut self, batch: &[(&Person, &str)]) -> Result<()> {
+        self.save_people_batch_returning(batch).map(|_| ())
+    }
+
+    /// Saves a batch of person profiles and returns each persisted [`Person`]
+    /// with its finalized canonical `hue` populated so callers can pass them
+    /// directly to [`crate::index::Index::upsert_saved_people`] without
+    /// re-reading every `person.md` from disk.
+    pub fn save_people_batch_returning(
+        &mut self,
+        batch: &[(&Person, &str)],
+    ) -> Result<Vec<Person>> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let ids: Vec<&PersonId> = batch.iter().map(|(person, _)| &person.id).collect();
         crate::ops::check_profile_writes(self.lib, &ids)?;
 
         let mut hue_counts: Option<[usize; schema::PERSON_HUES as usize]> = None;
         let mut planned_hues: HashMap<PersonId, u8> = HashMap::with_capacity(batch.len());
-        let mut prepared: Vec<(PersonId, PathBuf, String)> = Vec::with_capacity(batch.len());
+        let mut prepared: Vec<(Person, PathBuf, String)> = Vec::with_capacity(batch.len());
         let mut index_items: Vec<IndexItem> = Vec::with_capacity(batch.len());
 
         for &(person, notes) in batch {
@@ -2218,7 +2266,7 @@ impl WriteTx<'_> {
             self.before_merge_write(&copy.id, paths::PERSON_MD, Some(text.as_bytes()))?;
             let dir = self.lib.person_dir(&copy.id);
             index_items.push(IndexItem::Person(copy.id.clone()));
-            prepared.push((copy.id, dir, text));
+            prepared.push((copy, dir, text));
         }
 
         let newly_marked = self.index_changed_batch(&index_items)?;
@@ -2244,8 +2292,9 @@ impl WriteTx<'_> {
         }
 
         let mut published: BTreeSet<PersonId> = BTreeSet::new();
+        let mut saved_people: Vec<Person> = Vec::with_capacity(prepared.len());
         let mut result = Ok(());
-        for (id, dir, text) in prepared {
+        for (person, dir, text) in prepared {
             let mut wrote_record = false;
             let saved = fsutil::write_atomic_tracked(
                 &dir.join(paths::PERSON_MD),
@@ -2253,12 +2302,13 @@ impl WriteTx<'_> {
                 &mut wrote_record,
             );
             if wrote_record {
-                published.insert(id);
+                published.insert(person.id.clone());
             }
             if let Err(err) = saved {
                 result = Err(err);
                 break;
             }
+            saved_people.push(person);
         }
         if result.is_err() && !newly_marked.is_empty() {
             let to_unmark: Vec<IndexItem> = newly_marked
@@ -2271,7 +2321,8 @@ impl WriteTx<'_> {
             self.index_unmark_batch(&to_unmark);
         }
         self.state().people = None;
-        result
+        result?;
+        Ok(saved_people)
     }
 
     /// The hue `person`'s file keeps: the one already stored (a hue never
@@ -4200,5 +4251,106 @@ mod tests {
         assert_eq!(targeted.display_name(&good.id), Some("Ana Example"));
         assert_eq!(targeted.display_name(&bad_id), None);
         assert_eq!(targeted.display_name(&dir_id), None);
+    }
+
+    #[test]
+    fn people_lookup_for_meeting_includes_enrichment_and_template_line_people() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let p_enr = Person::new(PersonId::parse("p-e1e1e1").unwrap(), "Enrich Example");
+        let p_tpl = Person::new(PersonId::parse("p-f2f2f2").unwrap(), "Template Example");
+        let p_conflict = Person::new(PersonId::parse("p-c3c3c3").unwrap(), "Conflict Example");
+        let p_promo = Person::new(PersonId::parse("p-d4d4d4").unwrap(), "Promo Example");
+        let p_rejected = Person::new(PersonId::parse("p-b5b5b5").unwrap(), "Rejected Example");
+        let p_unused = Person::new(PersonId::parse("p-999999").unwrap(), "Unused Example");
+        let mut meeting = sample_meeting();
+        meeting.speakers[0].live_promotion = Some(crate::live_identity::LivePromotion {
+            person_id: p_promo.id.clone(),
+            decision_ids: vec![1],
+            line_count: 2,
+            required_lines: 2,
+            at: schema::now(),
+        });
+        meeting.speakers[0].identity_conflict = Some(crate::ops::IdentityConflict {
+            candidate: Some(p_conflict.id.clone()),
+            lines: Vec::new(),
+            rejected: false,
+            unlinked_caption: None,
+        });
+        meeting.speakers[0]
+            .rejected_person_ids
+            .push(p_rejected.id.clone());
+        let enr = schema::Enrichment {
+            provider: "local".into(),
+            model: Some("test".into()),
+            requested_model: None,
+            model_reported: false,
+            created_at: schema::now(),
+            stale: false,
+            revision: String::new(),
+            attribution_revision: String::new(),
+            line_people: BTreeMap::from([("P1".into(), p_enr.id.clone())]),
+            summary: "Summary".into(),
+            topics: Vec::new(),
+            keywords: Vec::new(),
+            tags: Vec::new(),
+            decisions: Vec::new(),
+            actions: Vec::new(),
+            instructions: None,
+            template_id: None,
+            template_name: None,
+        };
+        meeting.enrichment = Some(enr);
+        let mut tpl = schema::TemplateResult {
+            template_id: "summary".into(),
+            template_name: "Summary".into(),
+            instructions_sha256: "abc".into(),
+            provider: "local".into(),
+            model: Some("test".into()),
+            requested_model: None,
+            model_reported: false,
+            created_at: schema::now(),
+            markdown: "Notes by {{P2}}".into(),
+            line_people: BTreeMap::from([("P2".into(), p_tpl.id.clone())]),
+            stale: false,
+            revision: String::new(),
+            attribution_revision: String::new(),
+        };
+        meeting.template_results.push(tpl.clone());
+        tpl.template_id = "prev".into();
+        meeting.previous_template_results.insert("prev".into(), tpl);
+        lib.write(|tx| {
+            let saved = tx.save_people_batch_returning(&[
+                (&p_enr, ""),
+                (&p_tpl, ""),
+                (&p_conflict, ""),
+                (&p_promo, ""),
+                (&p_rejected, ""),
+                (&p_unused, ""),
+            ])?;
+            assert_eq!(saved.len(), 6);
+            assert!(saved.iter().all(|p| p.hue.is_some()));
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+
+        let lookup = lib.people_lookup_for_meeting(&meeting).unwrap();
+        assert_eq!(lookup.display_name(&p_enr.id), Some("Enrich Example"));
+        assert_eq!(lookup.display_name(&p_tpl.id), Some("Template Example"));
+        assert_eq!(
+            lookup.display_name(&p_conflict.id),
+            Some("Conflict Example")
+        );
+        assert_eq!(lookup.display_name(&p_promo.id), Some("Promo Example"));
+        assert_eq!(
+            lookup.display_name(&p_rejected.id),
+            Some("Rejected Example")
+        );
+        assert_eq!(
+            lookup.display_name(&p_unused.id),
+            None,
+            "unreferenced people must not be loaded"
+        );
     }
 }

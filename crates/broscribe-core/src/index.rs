@@ -1509,6 +1509,22 @@ impl Index {
     /// Replaces every person's rows and refreshes affected meetings in a single
     /// write transaction (avoids N separate SQLite commits during bulk imports).
     pub fn upsert_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+        self.upsert_people_inner(tx, people, false)
+    }
+
+    /// [`Self::upsert_people`] for records just persisted by
+    /// [`WriteTx::save_people_batch_returning`]: reuses their finalized
+    /// `hue` directly instead of re-reading every `person.md` from disk.
+    pub fn upsert_saved_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+        self.upsert_people_inner(tx, people, true)
+    }
+
+    fn upsert_people_inner(
+        &mut self,
+        tx: &WriteTx<'_>,
+        people: &[Person],
+        trust_present_hue: bool,
+    ) -> Result<()> {
         if people.is_empty() {
             return Ok(());
         }
@@ -1518,7 +1534,9 @@ impl Index {
             .iter()
             .map(|person| {
                 let mut person = person.clone();
-                if let Ok(stored) = tx.library().load_person(&person.id) {
+                if !(trust_present_hue && person.hue.is_some())
+                    && let Ok(stored) = tx.library().load_person(&person.id)
+                {
                     person.hue = Some(stored.hue());
                 }
                 person

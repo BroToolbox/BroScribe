@@ -258,7 +258,7 @@ pub(crate) fn template_result_view(
                 "a result of template {template_id:?} in meeting {meeting}"
             ))
         })?;
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_meeting(&m)?;
     Ok(json!({
         "meeting_id": m.id,
         "template_id": r.template_id,
@@ -337,7 +337,13 @@ pub(crate) fn export_doc_with_notes_options(
             "an .srt export holds the transcript only (include: transcript)".into(),
         ));
     }
-    export::render_export(&m, &lib.people_lookup()?, &sections, format, timestamps)
+    export::render_export(
+        &m,
+        &lib.people_lookup_for_meeting(&m)?,
+        &sections,
+        format,
+        timestamps,
+    )
 }
 
 /// A `since`/`until` filter resolved at `at` (relative ages count back from

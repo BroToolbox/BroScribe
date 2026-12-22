@@ -57,7 +57,10 @@ use serde::{Deserialize, Serialize};
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages, segment_runs};
 use crate::audio::{decode_16k, file_sha256};
-use crate::finish::{file_mtime, finish_meeting, title_from_path};
+use crate::finish::{
+    CachedPeopleSamples, file_mtime, finish_meeting_with_cache, meeting_json_version,
+    title_from_path,
+};
 use crate::hints::{HINTS_SCHEMA_VERSION, HintsFile, embed_hints, group_hints};
 use crate::import::{check_handling, models_used, recording, stage_audio};
 use crate::manifest::{
@@ -467,51 +470,101 @@ fn check_canonical_match(
     }
 }
 
-/// Single-pass index of existing meetings by recording hashes and manifest
-/// `source_id`, used during manifest pre-validation to avoid O(E × M) full
-/// library scans and redundant disk reads.
+#[derive(Clone)]
+struct CachedCanonicalMeta {
+    id: MeetingId,
+    sha256: Option<String>,
+    source_sha256: Option<String>,
+    source_id: Option<String>,
+}
+
+/// File-version-keyed index of existing meetings by recording hashes and
+/// manifest `source_id`, reused across manifest pre-validation and phase-1
+/// commits so only new, changed, or previously unreadable `meeting.json` files
+/// are re-parsed instead of scanning the whole library twice per entry.
+#[derive(Default)]
 struct CanonicalIndex {
-    /// Maps each recording/source hash to `(dir_order, meeting_id, manifest_source_id)`
+    entries: std::collections::HashMap<
+        PathBuf,
+        (broscribe_core::cleanup::FileVersion, CachedCanonicalMeta),
+    >,
+    /// Maps each recording/source hash to `(dir_order, dir, meeting_id, manifest_source_id)`
     /// for the first directory carrying that hash so multi-hash lookup preserves
-    /// exact directory-order precedence with [`canonical_meeting`].
-    by_sha: std::collections::HashMap<String, (usize, MeetingId, Option<String>)>,
+    /// exact directory-order precedence with a full library scan.
+    by_sha: std::collections::HashMap<String, (usize, PathBuf, MeetingId, Option<String>)>,
     by_source: std::collections::HashMap<String, MeetingId>,
     unreadable: Vec<(PathBuf, Error)>,
 }
 
 impl CanonicalIndex {
     fn build(lib: &Library) -> Result<Self> {
-        let mut by_sha = std::collections::HashMap::new();
-        let mut by_source = std::collections::HashMap::new();
-        let mut unreadable = Vec::new();
-        for (dir_idx, dir) in lib.list_meeting_dirs()?.into_iter().enumerate() {
-            let m = match lib.load_meeting_without_segments_at(&dir) {
-                Ok(m) => m,
-                Err(error) => {
-                    unreadable.push((dir, error));
-                    continue;
+        let mut index = Self::default();
+        index.refresh(lib)?;
+        Ok(index)
+    }
+
+    fn refresh(&mut self, lib: &Library) -> Result<()> {
+        let dirs = lib.list_meeting_dirs()?;
+        let mut next_entries = std::collections::HashMap::with_capacity(dirs.len());
+        self.by_sha.clear();
+        self.by_source.clear();
+        self.unreadable.clear();
+        for (dir_idx, dir) in dirs.into_iter().enumerate() {
+            let ver = meeting_json_version(&dir);
+            let meta = if let Some(ver) = ver
+                && let Some((cached_ver, cached_meta)) = self.entries.get(&dir)
+                && *cached_ver == ver
+            {
+                let cloned = cached_meta.clone();
+                next_entries.insert(dir.clone(), (ver, cloned.clone()));
+                cloned
+            } else {
+                let m = match lib.load_meeting_without_segments_at(&dir) {
+                    Ok(m) => m,
+                    Err(error) => {
+                        self.unreadable.push((dir, error));
+                        continue;
+                    }
+                };
+                let meta = CachedCanonicalMeta {
+                    id: m.id.clone(),
+                    sha256: m.recording.as_ref().map(|r| r.sha256.clone()),
+                    source_sha256: m.recording.as_ref().and_then(|r| r.source_sha256.clone()),
+                    source_id: manifest_source_id(&m).map(str::to_owned),
+                };
+                if let Some(ver) = ver
+                    && meeting_json_version(&dir) == Some(ver)
+                {
+                    next_entries.insert(dir.clone(), (ver, meta.clone()));
                 }
+                meta
             };
-            let sid = manifest_source_id(&m).map(str::to_owned);
-            if let Some(r) = &m.recording {
-                by_sha
-                    .entry(r.sha256.clone())
-                    .or_insert_with(|| (dir_idx, m.id.clone(), sid.clone()));
-                if let Some(src) = &r.source_sha256 {
-                    by_sha
-                        .entry(src.clone())
-                        .or_insert_with(|| (dir_idx, m.id.clone(), sid.clone()));
-                }
+            if let Some(sha) = &meta.sha256 {
+                self.by_sha.entry(sha.clone()).or_insert_with(|| {
+                    (
+                        dir_idx,
+                        dir.clone(),
+                        meta.id.clone(),
+                        meta.source_id.clone(),
+                    )
+                });
             }
-            if let Some(sid) = sid {
-                by_source.entry(sid).or_insert(m.id);
+            if let Some(src) = &meta.source_sha256 {
+                self.by_sha.entry(src.clone()).or_insert_with(|| {
+                    (
+                        dir_idx,
+                        dir.clone(),
+                        meta.id.clone(),
+                        meta.source_id.clone(),
+                    )
+                });
+            }
+            if let Some(sid) = meta.source_id {
+                self.by_source.entry(sid).or_insert(meta.id);
             }
         }
-        Ok(Self {
-            by_sha,
-            by_source,
-            unreadable,
-        })
+        self.entries = next_entries;
+        Ok(())
     }
 
     fn check(&self, hash: &EntryHash, source_id: Option<&str>) -> Result<()> {
@@ -522,8 +575,8 @@ impl CanonicalIndex {
         let by_sha = hashes
             .iter()
             .filter_map(|h| self.by_sha.get(*h))
-            .min_by_key(|(idx, _, _)| *idx)
-            .map(|(_, id, sid)| (id, sid.as_deref()));
+            .min_by_key(|(idx, _, _, _)| *idx)
+            .map(|(_, _, id, sid)| (id, sid.as_deref()));
         let by_source = source_id.and_then(|sid| self.by_source.get(sid));
         let mut suspect = None;
         for (dir, error) in &self.unreadable {
@@ -537,66 +590,46 @@ impl CanonicalIndex {
         }
         check_canonical_match(by_sha, by_source, source_id, suspect)
     }
-}
 
-/// The library meeting a manifest entry is, decided by the library files:
-/// the meeting with this entry's audio ([`EntryHash::matches`]), else none.
-/// `already_exists` when the entry's `source_id` belongs to a meeting with
-/// other audio, or the audio's meeting has another `source_id`.
-///
-/// An unreadable `meeting.json` is skipped only when its folder is proven
-/// to be another meeting ([`crate::finish::suspicion`]): it holds no audio
-/// of this content, and its derived `meeting.md` records complete
-/// provenance naming none of the entry's hashes (recording or original
-/// source fingerprint) nor its `source_id`. Otherwise — its files name the
-/// entry, or an earlier version wrote its `meeting.md` without that
-/// provenance so nothing rules it out — it refuses the entry
-/// (`invalid_input` naming the folder) unless a readable meeting already
-/// answers both its audio and its `source_id`, so a meeting that cannot be
-/// read is never imported a second time.
-fn canonical_meeting(
-    lib: &Library,
-    hash: &EntryHash,
-    source_id: Option<&str>,
-) -> Result<Option<Meeting>> {
-    let hashes: Vec<&str> = std::iter::once(&hash.sha256)
-        .chain(&hash.legacy)
-        .map(String::as_str)
-        .collect();
-    let mut by_sha: Option<PathBuf> = None;
-    let mut by_source: Option<MeetingId> = None;
-    let mut suspect: Option<(PathBuf, Error, crate::finish::Suspicion)> = None;
-    for dir in lib.list_meeting_dirs()? {
-        let m = match lib.load_meeting_without_segments_at(&dir) {
-            Ok(m) => m,
-            Err(error) => {
-                if suspect.is_none()
-                    && let Some(why) = unreadable_suspicion(&dir, hash, &hashes, source_id)?
-                {
-                    suspect = Some((dir, error, why));
+    /// Refreshes any changed/new/unreadable folders and returns the canonical
+    /// meeting matching `hash` and `source_id`, checking conflicts identically
+    /// to a full-library scan.
+    fn lookup(
+        &mut self,
+        lib: &Library,
+        hash: &EntryHash,
+        source_id: Option<&str>,
+    ) -> Result<Option<Meeting>> {
+        self.refresh(lib)?;
+        let hashes: Vec<&str> = std::iter::once(&hash.sha256)
+            .chain(&hash.legacy)
+            .map(String::as_str)
+            .collect();
+        let matched_dir = hashes
+            .iter()
+            .filter_map(|h| self.by_sha.get(*h))
+            .min_by_key(|(idx, _, _, _)| *idx)
+            .map(|(_, dir, _, _)| dir.clone());
+        let by_source = source_id.and_then(|sid| self.by_source.get(sid)).cloned();
+        let mut suspect = None;
+        for (dir, error) in &self.unreadable {
+            if suspect.is_none() {
+                if let Some(why) = unreadable_suspicion(dir, hash, &hashes, source_id)? {
+                    suspect = Some((dir.as_path(), error, why));
                 } else {
                     tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
                 }
-                continue;
             }
-        };
-        if source_id.is_some() && manifest_source_id(&m) == source_id && by_source.is_none() {
-            by_source = Some(m.id.clone());
         }
-        if m.recording.as_ref().is_some_and(|r| hash.matches(r)) && by_sha.is_none() {
-            by_sha = Some(dir);
-        }
+        let by_sha = matched_dir.map(|d| lib.load_meeting_at(&d)).transpose()?;
+        check_canonical_match(
+            by_sha.as_ref().map(|m| (&m.id, manifest_source_id(m))),
+            by_source.as_ref(),
+            source_id,
+            suspect,
+        )?;
+        Ok(by_sha)
     }
-    let by_sha = by_sha.map(|d| lib.load_meeting_at(&d)).transpose()?;
-    check_canonical_match(
-        by_sha.as_ref().map(|m| (&m.id, manifest_source_id(m))),
-        by_source.as_ref(),
-        source_id,
-        suspect
-            .as_ref()
-            .map(|(dir, error, why)| (dir.as_path(), error, *why)),
-    )?;
-    Ok(by_sha)
 }
 
 /// The model of a speaker centroid that is not `model`, if any.
@@ -617,6 +650,8 @@ struct Run<'r, 'a> {
     batch: String,
     /// Persisted start of this batch's person snapshot, not of one entry.
     started_at: DateTime<FixedOffset>,
+    /// File-version-cached canonical meeting lookup shared across entries.
+    canonical: std::cell::RefCell<CanonicalIndex>,
     /// People after seeding, for matching hints and participants.
     people: Vec<Person>,
     encoder: Option<&'r dyn broscribe_platform::AudioEncoder>,
@@ -770,6 +805,7 @@ fn import_manifest_inner(
         queue.clone(),
         &batch,
         inputs,
+        canonical_index,
         summary,
         redact_decode_errors,
     );
@@ -791,6 +827,7 @@ fn run_sealed(
     queue: Queue,
     batch: &BatchFile,
     inputs: Vec<Result<EntryHash>>,
+    canonical_index: CanonicalIndex,
     mut summary: BatchSummary,
     redact_decode_errors: bool,
 ) -> Result<BatchSummary> {
@@ -802,6 +839,7 @@ fn run_sealed(
         handling,
         batch: manifest.id.clone(),
         started_at: batch.created_at,
+        canonical: std::cell::RefCell::new(canonical_index),
         encoder: Some(opts.encoder.as_ref()),
         redact_decode_errors,
         people: env.lib.list_people()?,
@@ -1038,6 +1076,7 @@ pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> 
             handling: env.config.import_handling,
             batch: batch.id,
             started_at: batch.created_at,
+            canonical: std::cell::RefCell::new(CanonicalIndex::default()),
             people: Vec::new(),
             encoder: None,
             redact_decode_errors: false,
@@ -1120,7 +1159,10 @@ impl Run<'_, '_> {
         if !path.is_file() {
             return Err(Error::NotFound(path.display().to_string()));
         }
-        let existing = canonical_meeting(lib, hash, entry.source_id.as_deref())?;
+        let existing = self
+            .canonical
+            .borrow_mut()
+            .lookup(lib, hash, entry.source_id.as_deref())?;
         if let Some(m) = &existing
             && self.checkpoint_ok(job, m, &hash.sha256, entry)
         {
@@ -1515,8 +1557,11 @@ impl Run<'_, '_> {
                         "your voice changed during the analysis".into(),
                     ));
                 }
-                if let Some(m) = canonical_meeting(tx.library(), hash, entry.source_id.as_deref())?
-                {
+                if let Some(m) = self.canonical.borrow_mut().lookup(
+                    tx.library(),
+                    hash,
+                    entry.source_id.as_deref(),
+                )? {
                     return Err(Error::AlreadyExists(format!(
                         "{} was imported meanwhile as {}; run the batch again",
                         path.display(),
@@ -1636,7 +1681,11 @@ impl Run<'_, '_> {
             speakers,
         };
         lease.commit(env.lib, JobState::Analyzed, |tx, _dir| {
-            match canonical_meeting(tx.library(), hash, entry.source_id.as_deref())? {
+            match self.canonical.borrow_mut().lookup(
+                tx.library(),
+                hash,
+                entry.source_id.as_deref(),
+            )? {
                 Some(m) if m.id == existing.id => {}
                 _ => {
                     return Err(Error::AlreadyExists(format!(
@@ -2164,6 +2213,7 @@ impl Run<'_, '_> {
         let lib = self.env.lib;
         let mut foreign = BTreeSet::new();
         let thresholds = self.env.thresholds(&self.model);
+        let mut people_cache = CachedPeopleSamples::new(&self.model);
         let mut unfinished = false;
         for job in jobs {
             let result = (|| -> Result<()> {
@@ -2274,12 +2324,13 @@ impl Run<'_, '_> {
                     }
                     let before = tx.load_meeting(&hints.meeting_id)?;
                     let mut index = Index::open(tx.root())?;
-                    let finished = finish_meeting(
+                    let finished = finish_meeting_with_cache(
                         tx,
                         &mut index,
                         &hints.meeting_id,
                         &self.model,
                         thresholds.as_ref(),
+                        Some(&mut people_cache),
                     )?;
                     let publication =
                         crate::vectors::indexed_publication(tx, &index, &hints.meeting_id)?;

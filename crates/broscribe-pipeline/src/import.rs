@@ -37,7 +37,9 @@ use serde::{Deserialize, Serialize};
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages};
 use crate::audio::{decode_16k, file_sha256, hash_audio};
-use crate::finish::{audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, title_from_path};
+use crate::finish::{
+    ShaLookupCache, audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, title_from_path,
+};
 
 pub use broscribe_core::import_files::MEDIA_EXTENSIONS;
 use broscribe_core::import_files::folder_media;
@@ -381,6 +383,26 @@ fn import(
     completed: &mut Vec<MoveRecovery>,
     recover_interrupted_moves: bool,
 ) -> Result<ImportOutcome> {
+    import_with_sha_cache(
+        env,
+        analysis,
+        path,
+        request,
+        completed,
+        recover_interrupted_moves,
+        None,
+    )
+}
+
+fn import_with_sha_cache(
+    env: &Env<'_>,
+    analysis: ImportAnalysis<'_, '_>,
+    path: &Path,
+    request: Request<'_>,
+    completed: &mut Vec<MoveRecovery>,
+    recover_interrupted_moves: bool,
+    mut sha_cache: Option<&mut ShaLookupCache>,
+) -> Result<ImportOutcome> {
     if let Request::Resume(job) = &request {
         validate_resumable(job)?;
     }
@@ -503,7 +525,11 @@ fn import(
             }
         }
     }
-    if let Some(m) = find_meeting_by_sha(env.lib, &sha, bytes)? {
+    let existing = match sha_cache.as_deref_mut() {
+        Some(cache) => cache.find_meeting_by_sha(env.lib, &sha, bytes)?,
+        None => find_meeting_by_sha(env.lib, &sha, bytes)?,
+    };
+    if let Some(m) = existing {
         if is_unfinished(env, &m)? {
             if !recover_interrupted_moves
                 && m.recording
@@ -554,7 +580,7 @@ fn import(
         }
     };
     let result = run_import(
-        env, analysis, &lease, &path, &sha, bytes, handling, &resolved,
+        env, analysis, &lease, &path, &sha, bytes, handling, &resolved, sha_cache,
     );
     let mut result = if recover_interrupted_moves {
         result
@@ -1159,6 +1185,7 @@ fn run_import(
     bytes: u64,
     handling: Handling,
     opts: &ImportOptions,
+    sha_cache: Option<&mut ShaLookupCache>,
 ) -> Result<ImportOutcome> {
     let started = Instant::now();
     let ext = audio_ext(path);
@@ -1244,7 +1271,11 @@ fn run_import(
         {
             return Err(Error::InvalidInput("setup session superseded".into()));
         }
-        if let Some(m) = find_meeting_by_sha(tx.library(), sha, bytes)? {
+        let existing = match sha_cache {
+            Some(cache) => cache.find_meeting_by_sha(tx.library(), sha, bytes)?,
+            None => find_meeting_by_sha(tx.library(), sha, bytes)?,
+        };
+        if let Some(m) = existing {
             return Ok(Err(m));
         }
         tx.clear_missing_participant_links(&mut meeting.participants)?;
@@ -3363,17 +3394,19 @@ fn import_folder_with_recovery<'m>(
         title: None,
         ..opts.clone()
     };
+    let mut sha_cache = ShaLookupCache::default();
     for f in files
         .into_iter()
         .filter(|path| recover_interrupted_moves || is_media_source(path))
     {
-        match import(
+        match import_with_sha_cache(
             env,
             ImportAnalysis::Compute(&mut models),
             &f,
             Request::Direct(&per_file, true),
             &mut report.completed_moves,
             recover_interrupted_moves,
+            Some(&mut sha_cache),
         ) {
             Ok(o) => report.imported.push(o),
             Err(e) => {

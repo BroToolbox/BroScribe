@@ -433,7 +433,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&config)?;
     let id = meeting_id(meeting)?;
     let (dir, m) = lib.find_meeting_without_words(&id)?;
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_meeting(&m)?;
     let tags = m.effective_tags();
     let review_notes: Vec<_> = ops::visible_review_notes(&m, &people)
         .map(|(_, note)| note)
@@ -943,7 +943,7 @@ pub(crate) fn voice_matches(
         &model,
         limit,
     )?;
-    let names = lib.people_lookup()?;
+    let names = lib.people_lookup_for_ids(matches.iter().map(|v| &v.person_id))?;
     let matches = matches
         .into_iter()
         .map(|v| VoiceMatchRow {

@@ -2,17 +2,144 @@
 //! over-split clusters (once, on `analyzed → done`) and resolving identities.
 //! Everything here runs under the library lock and does no inference.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use broscribe_core::cleanup::FileVersion;
 use broscribe_core::config::Thresholds;
 use broscribe_core::identity::{self, MergeInput};
 use broscribe_core::index::Index;
+use broscribe_core::learning::evidence_fingerprint;
 use broscribe_core::ops;
 use broscribe_core::schema::{Assignment, Centroid, Meeting, ProcessingStatus, SpeakerGroup};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 use chrono::{DateTime, FixedOffset};
 
 use crate::manifest::fold;
+
+pub(crate) fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
+    let path = dir.join(broscribe_core::paths::MEETING_JSON);
+    if !broscribe_core::cleanup::regular_file(&path).unwrap_or(false) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    FileVersion::from_file(&file).ok()
+}
+
+/// File-version-keyed lookup of existing meetings by `recording.sha256`,
+/// avoiding repeated full-library `meeting.json` parses during folder imports.
+#[derive(Default)]
+pub(crate) struct ShaLookupCache {
+    entries: HashMap<PathBuf, (FileVersion, Option<String>)>,
+    by_sha: HashMap<String, PathBuf>,
+    unreadable: Vec<(PathBuf, broscribe_core::Error)>,
+}
+
+impl ShaLookupCache {
+    fn refresh(&mut self, lib: &Library) -> Result<()> {
+        let dirs = lib.list_meeting_dirs()?;
+        let mut next_entries = HashMap::with_capacity(dirs.len());
+        self.by_sha.clear();
+        self.unreadable.clear();
+        for dir in dirs {
+            let ver = meeting_json_version(&dir);
+            if let Some(ver) = ver
+                && let Some((cached_ver, sha)) = self.entries.get(&dir)
+                && *cached_ver == ver
+            {
+                if let Some(sha) = sha {
+                    self.by_sha
+                        .entry(sha.clone())
+                        .or_insert_with(|| dir.clone());
+                }
+                next_entries.insert(dir, (ver, sha.clone()));
+                continue;
+            }
+            match lib.load_meeting_without_segments_at(&dir) {
+                Ok(m) => {
+                    let sha = m.recording.as_ref().map(|r| r.sha256.clone());
+                    if let Some(sha) = &sha {
+                        self.by_sha
+                            .entry(sha.clone())
+                            .or_insert_with(|| dir.clone());
+                    }
+                    if let Some(ver) = ver
+                        && meeting_json_version(&dir) == Some(ver)
+                    {
+                        next_entries.insert(dir, (ver, sha));
+                    }
+                }
+                Err(error) => {
+                    self.unreadable.push((dir, error));
+                }
+            }
+        }
+        self.entries = next_entries;
+        Ok(())
+    }
+
+    pub(crate) fn find_meeting_by_sha(
+        &mut self,
+        lib: &Library,
+        sha256: &str,
+        bytes: u64,
+    ) -> Result<Option<Meeting>> {
+        self.refresh(lib)?;
+        if let Some(dir) = self.by_sha.get(sha256) {
+            return Ok(Some(lib.load_meeting_at(dir)?));
+        }
+        let mut suspect = None;
+        for (dir, error) in &self.unreadable {
+            if suspect.is_none() {
+                let why = if holds_audio(dir, sha256, bytes)? {
+                    Some(Suspicion::Named)
+                } else {
+                    suspicion(dir, Sought::Recording(sha256))
+                };
+                if let Some(why) = why {
+                    suspect = Some((dir, error, why));
+                } else {
+                    tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+                }
+            } else {
+                tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+            }
+        }
+        match suspect {
+            Some((dir, error, why)) => Err(why.refusal(dir, error, "this meeting")),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Evidence-fingerprint-validated cache of loaded voiceprint samples across
+/// consecutive [`finish_meeting_with_cache`] calls in a batch.
+pub(crate) struct CachedPeopleSamples {
+    model: String,
+    cached: Option<(String, ops::PeopleSamples)>,
+}
+
+impl CachedPeopleSamples {
+    pub(crate) fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            cached: None,
+        }
+    }
+
+    fn get_or_reload(&mut self, lib: &Library) -> Result<&ops::PeopleSamples> {
+        let fp = evidence_fingerprint(lib)?;
+        let stale = self
+            .cached
+            .as_ref()
+            .is_none_or(|(expected, _)| expected != &fp);
+        if stale {
+            let loaded = ops::load_person_samples(lib, &self.model)?;
+            self.cached = Some((fp, loaded));
+        }
+        Ok(&self.cached.as_ref().expect("populated above").1)
+    }
+}
 
 /// The meeting whose recording has this content hash. An unreadable
 /// `meeting.json` of another meeting never blocks the lookup once its files
@@ -437,6 +564,17 @@ pub(crate) fn finish_meeting(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<Finished> {
+    finish_meeting_with_cache(tx, index, id, model, thresholds, None)
+}
+
+pub(crate) fn finish_meeting_with_cache(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &MeetingId,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    people_cache: Option<&mut CachedPeopleSamples>,
+) -> Result<Finished> {
     let lib = tx.library().clone();
     let mut meeting = lib.load_meeting(id)?;
     if meeting.processing.status == ProcessingStatus::Provisional {
@@ -446,10 +584,17 @@ pub(crate) fn finish_meeting(
     }
     let mut out = Finished::default();
     if meeting.import_kind.is_meeting() {
-        let people = ops::load_person_samples(&lib, model)?;
+        let fresh;
+        let people = match people_cache {
+            Some(cache) if cache.model == model => cache.get_or_reload(&lib)?,
+            _ => {
+                fresh = ops::load_person_samples(&lib, model)?;
+                &fresh
+            }
+        };
         let invitees = lib.invitees_for_suggestions();
         out.invitees = invitees;
-        out.changes = resolve_identities(&mut meeting, model, &people, thresholds, invitees)?;
+        out.changes = resolve_identities(&mut meeting, model, people, thresholds, invitees)?;
         if meeting.processing.status == ProcessingStatus::Analyzed {
             let shown = ops::effective_speakers(&meeting).count();
             let proven = ops::caption_proven(&lib, &meeting)?;
@@ -457,13 +602,8 @@ pub(crate) fn finish_meeting(
             out.merged = shown - ops::effective_speakers(&meeting).count();
             // A kept speaker never stays named as someone a member rejected.
             let roster = meeting.roster_person_ids(invitees);
-            let again = ops::resolve_rejected_kept(
-                &mut meeting,
-                model,
-                &people,
-                thresholds,
-                Some(&roster),
-            )?;
+            let again =
+                ops::resolve_rejected_kept(&mut meeting, model, people, thresholds, Some(&roster))?;
             ops::merge_changes(&mut out.changes, again);
         }
         let conflicted = ops::guard_automatic_names(&mut meeting);

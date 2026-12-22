@@ -527,12 +527,8 @@ fn seed_people(
             .zip(notes.iter())
             .map(|(&idx, note)| (&people[idx], note.as_str()))
             .collect();
-        tx.save_people_batch(&batch)?;
-        let changed: Vec<Person> = dirty_indices
-            .into_iter()
-            .map(|idx| people[idx].clone())
-            .collect();
-        index.upsert_people(tx, &changed)?;
+        let saved = tx.save_people_batch_returning(&batch)?;
+        index.upsert_saved_people(tx, &saved)?;
     }
     Ok((created, updated))
 }
@@ -1015,9 +1011,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     }
 
     // 4. Your voice: the Me person.
+    let mut self_present = false;
     if name.is_some() || !a.emails.is_empty() {
         let (me, created) =
             ops::with_index(&lib, |tx, index| upsert_me(tx, index, name, &a.emails))?;
+        self_present = true;
         config = Config::update(&data_dir, |c| {
             remember_me(c, name, &a.emails);
             mark(c, "me");
@@ -1048,6 +1046,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // 4. Your voice: enrollment.
     if let (Some(source), Some(range)) = (a.enroll_me.as_deref(), range) {
         let enrolled = enroll_me(ctx, &lib, &config, source, range, name, &a.emails)?;
+        self_present = true;
         config = Config::update(&data_dir, |c| {
             mark(c, "voice");
             Ok(())
@@ -1066,7 +1065,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     {
         missing.push("--preferred-languages");
     }
-    if lib.self_person()?.is_none() {
+    if !self_present && lib.self_person()?.is_none() {
         missing.push("--name/--email");
     }
     report.insert(

@@ -158,7 +158,7 @@ fn add_participants(
         let mut participants = participants.to_vec();
         tx.clear_missing_participant_links(&mut participants)?;
         for id in meetings {
-            let mut m = tx.library().load_meeting(id)?;
+            let mut m = tx.load_meeting(id)?;
             // Deduplication is by file contents, independent of the requested kind.
             if !m.import_kind.is_meeting() {
                 continue;

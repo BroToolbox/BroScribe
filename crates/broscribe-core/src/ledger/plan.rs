@@ -76,6 +76,23 @@ impl ReferenceProtection {
     }
 }
 
+type RecordingRefEntries = std::collections::HashMap<PathBuf, (cleanup::FileVersion, Vec<PathBuf>)>;
+
+const RECORDING_REF_CACHE_LIBRARIES: usize = 8;
+
+static RECORDING_REF_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<(PathBuf, RecordingRefEntries)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+fn meeting_json_version_if_regular(dir: &Path) -> Option<cleanup::FileVersion> {
+    let path = dir.join(crate::paths::MEETING_JSON);
+    if !matches!(cleanup::regular_file(&path), Ok(true)) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    cleanup::FileVersion::from_file(&file).ok()
+}
+
 impl RecordingReferences {
     /// Read under the library write lock when using the scan to remove files.
     pub fn read(root: &Path) -> Self {
@@ -103,25 +120,57 @@ impl RecordingReferences {
                 Error::Io { context, .. } => PathBuf::from(context),
                 _ => root.to_owned(),
             }));
+        let root_key = cleanup::path_identity(root);
+        let cached = {
+            let cache = RECORDING_REF_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache
+                .iter()
+                .find(|(k, _)| k == &root_key)
+                .map(|(_, entries)| entries.clone())
+                .unwrap_or_default()
+        };
+        let mut next_entries = RecordingRefEntries::with_capacity(folders.len());
         for dir in folders {
-            let meeting = match lib.load_meeting_candidate_without_words(&dir) {
-                Ok(Some(meeting)) => meeting,
-                Ok(None) if !cleanup::present_or_unknown(&dir.join(crate::paths::MEETING_JSON)) => {
-                    continue;
-                }
-                _ => {
-                    references.unreadable.insert(dir);
-                    continue;
-                }
-            };
-            let Some(recording) = meeting.recording else {
-                continue;
-            };
-            for path in std::iter::once(recording.path)
-                .chain(recording.sources.into_iter().map(|source| source.path))
-                .filter(|path| !path.as_os_str().is_empty())
+            let ver = meeting_json_version_if_regular(&dir);
+            let recording_paths = if let Some(ver) = ver
+                && let Some((cached_ver, rel_paths)) = cached.get(&dir)
+                && *cached_ver == ver
             {
-                let path = dir.join(&path);
+                next_entries.insert(dir.clone(), (ver, rel_paths.clone()));
+                rel_paths.clone()
+            } else {
+                let meeting = match lib.load_meeting_candidate_without_segments(&dir) {
+                    Ok(Some(meeting)) => meeting,
+                    Ok(None)
+                        if !cleanup::present_or_unknown(&dir.join(crate::paths::MEETING_JSON)) =>
+                    {
+                        continue;
+                    }
+                    _ => {
+                        references.unreadable.insert(dir);
+                        continue;
+                    }
+                };
+                let rel_paths: Vec<PathBuf> = meeting
+                    .recording
+                    .map(|recording| {
+                        std::iter::once(recording.path)
+                            .chain(recording.sources.into_iter().map(|source| source.path))
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(ver) = ver
+                    && meeting_json_version_if_regular(&dir) == Some(ver)
+                {
+                    next_entries.insert(dir.clone(), (ver, rel_paths.clone()));
+                }
+                rel_paths
+            };
+            for rel in recording_paths {
+                let path = dir.join(&rel);
                 let identity = cleanup::path_identity(&path);
                 // Removing a directory can also break a reference through
                 // a symlink inside it, even if its final target is elsewhere.
@@ -137,6 +186,16 @@ impl RecordingReferences {
                         .insert(dir.clone());
                 }
             }
+        }
+        {
+            let mut cache = RECORDING_REF_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.retain(|(k, _)| k != &root_key);
+            if cache.len() >= RECORDING_REF_CACHE_LIBRARIES {
+                cache.pop_back();
+            }
+            cache.push_front((root_key, next_entries));
         }
         references
     }
