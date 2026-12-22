@@ -348,10 +348,10 @@ impl LibraryView {
             (
                 "person",
                 t(Key::LibraryFilterPerson),
-                Picker::new(
+                Picker::shared(
                     "filter-person",
                     t(Key::LibraryFilterPerson),
-                    self.choices.people.clone(),
+                    std::sync::Arc::clone(&self.choices.people),
                     &self.filters.person,
                     cx,
                     |this, value, _, cx| {
@@ -365,7 +365,7 @@ impl LibraryView {
             (
                 "tag",
                 t(Key::MeetingHeaderTag),
-                Picker::new(
+                Picker::shared(
                     "filter-tag",
                     t(Key::MeetingHeaderTag),
                     self.choices.tag_options(locale),
@@ -690,25 +690,53 @@ impl LibraryView {
         )
     }
 
-    pub(crate) fn import_rows(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn import_rows(&mut self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let runs = self.runs.read(cx);
-        let summary = runs.summary_runs();
-        let total = summary.clone().count();
+        let mut total = 0usize;
+        let mut waiting = 0usize;
+        let mut unfinished = false;
+        let mut failed = 0usize;
+        let mut finished = 0usize;
+        let mut run_ids = Vec::new();
+        for run in runs.summary_runs() {
+            total += 1;
+            if run.status == ImportRunStatus::Waiting {
+                waiting += 1;
+            }
+            if run.unfinished() {
+                unfinished = true;
+            }
+            if run.failed() {
+                failed += 1;
+            }
+            if run.status.is_finished() {
+                finished += 1;
+            }
+            run_ids.push(run.id);
+        }
         if total == 0 {
+            if !self.import_list_ids.is_empty() {
+                self.import_list_ids.clear();
+                self.import_list_state.reset(0);
+            }
             return None;
         }
-        let waiting = summary
-            .clone()
-            .filter(|run| run.status == ImportRunStatus::Waiting)
-            .count();
-        let unfinished = summary.clone().any(|run| run.unfinished());
-        let failed = summary.clone().filter(|run| run.failed()).count();
-        let finished = summary
-            .clone()
-            .filter(|run| run.status.is_finished())
-            .count();
+        if self.import_list_ids != run_ids {
+            self.import_list_ids = run_ids;
+            self.import_list_state.reset(self.import_list_ids.len());
+        } else {
+            self.import_list_state.remeasure();
+        }
         let active = runs.progress();
         let locale = i18n::locale(cx);
+        let mut estimated_rems = 0.0f32;
+        for run in runs.summary_runs().take(4) {
+            let lines = (run.words(locale).chars().count() as f32 / 48.0)
+                .ceil()
+                .max(1.0);
+            estimated_rems += 1.75 + lines * 1.35;
+        }
+        let list_height = rems(estimated_rems.min(10.));
         let number = |n| crate::ui::format::integer_in(locale, n);
         let (kind, words) = if let Some((position, total, run)) = active {
             (
@@ -836,15 +864,42 @@ impl LibraryView {
                     )
                 })
                 .when(self.import_details, |list| {
+                    let view = cx.weak_entity();
                     list.child(
-                        // Long batches scroll inside Details, with their run text wrapped.
-                        kit::scroll_y("library-import-run-list")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                        // Long batches scroll inside Details via virtual_list,
+                        // keeping render work bounded to visible rows.
+                        div()
+                            .relative()
+                            .w_full()
                             .min_h(kit::CONTROL_LG)
-                            .max_h(rems(10.))
-                            .children(summary.map(|run| self.import_run_row(run, cx))),
+                            .h(list_height)
+                            .child(
+                                kit::virtual_list(
+                                    "library-import-run-list",
+                                    &self.import_list_state,
+                                    move |index, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            let run_id = this.import_list_ids.get(index).copied();
+                                            let runs = this.runs.read(cx);
+                                            run_id
+                                                .and_then(|id| runs.summary_run_by_id(id))
+                                                .map(|run| {
+                                                    div()
+                                                        .py(kit::RING_OUTSET)
+                                                        .px(kit::RING_OUTSET)
+                                                        .child(this.import_run_row(run, cx))
+                                                        .into_any_element()
+                                                })
+                                                .unwrap_or_else(|| div().into_any_element())
+                                        })
+                                        .unwrap_or_else(|_| div().into_any_element())
+                                    },
+                                )
+                                .tab_items(|_| true)
+                                .size_full()
+                                .pr(kit::LIST_SCROLLBAR_GUTTER),
+                            )
+                            .child(kit::vertical_scrollbar(&self.import_list_state)),
                     )
                 }),
         )

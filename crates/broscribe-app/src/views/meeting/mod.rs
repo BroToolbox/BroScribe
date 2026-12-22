@@ -232,7 +232,9 @@ pub fn attribute_line(
             "the CLI answered with a person id that couldn't be read",
         )
     })?;
-    let people = lib.people_lookup().map_err(|e| CliError::from_core(&e))?;
+    let people = lib
+        .people_lookup_for_ids([&person])
+        .map_err(|e| CliError::from_core(&e))?;
     Ok(Some(PersonLabel::receipt(&people, &person)))
 }
 
@@ -1195,6 +1197,11 @@ pub(crate) fn command_menu(
 /// Everything the view shows, read off the main thread.
 #[derive(Clone, Debug)]
 pub struct MeetingData {
+    /// On-disk `meeting.json` directory and file version captured during load,
+    /// allowing unrelated `meetings_revision` bumps to skip re-parsing this
+    /// meeting when its canonical record, audio, retention and jobs are unchanged.
+    meeting_dir: Option<PathBuf>,
+    meeting_json_version: Option<broscribe_core::cleanup::FileVersion>,
     pub meeting: std::sync::Arc<Meeting>,
     pub lines: Vec<TranscriptLine>,
     /// Pre-folded line texts computed once off the UI thread so Meeting Find
@@ -1383,13 +1390,35 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
     load_meeting_data_inner(lib, id, cache_dir, true)
 }
 
+fn meeting_json_version_if_regular(dir: &Path) -> Option<broscribe_core::cleanup::FileVersion> {
+    let path = dir.join(broscribe_core::paths::MEETING_JSON);
+    if !matches!(broscribe_core::cleanup::regular_file(&path), Ok(true)) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    broscribe_core::cleanup::FileVersion::from_file(&file).ok()
+}
+
 fn load_meeting_data_inner(
     lib: &Library,
     id: &MeetingId,
     cache_dir: &Path,
     compute_recording_in_use: bool,
 ) -> Result<MeetingData> {
+    let dir_before = lib.meeting_dir(id).ok();
+    let ver_before = dir_before
+        .as_deref()
+        .and_then(meeting_json_version_if_regular);
     let meeting = ops::reconcile_recording(lib, id)?;
+    let meeting_dir = lib.meeting_dir(id).ok();
+    let ver_after = meeting_dir
+        .as_deref()
+        .and_then(meeting_json_version_if_regular);
+    let meeting_json_version = if meeting_dir == dir_before && ver_before == ver_after {
+        ver_after
+    } else {
+        None
+    };
     let audio = match meeting.recording.as_ref().map(|r| r.state) {
         None => AudioSource::NoRecording,
         Some(RecordingState::Deleted) => AudioSource::Deleted,
@@ -1401,7 +1430,7 @@ fn load_meeting_data_inner(
             None => AudioSource::NoRecording,
         },
     };
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_meeting(&meeting)?;
     let missing_folder = if let AudioSource::Missing { path: Some(path) } = &audio {
         path.parent()
             .filter(|folder| folder.is_dir())
@@ -1523,9 +1552,165 @@ fn load_meeting_data_inner(
         live_review,
         live_review_segments,
         people,
+        meeting_dir,
+        meeting_json_version,
         meeting: std::sync::Arc::new(meeting),
         audio,
     })
+}
+
+/// Snapshot of an open meeting's disk/queue invariants used to skip a full
+/// `meeting.json` + voice-review + grouping reload when an unrelated meeting
+/// changed in the library.
+struct UnchangedProbe {
+    meeting_dir: PathBuf,
+    meeting_json_version: broscribe_core::cleanup::FileVersion,
+    meeting: std::sync::Arc<Meeting>,
+    audio: AudioSource,
+    recording_legacy: bool,
+    enrich_job: Option<JobState>,
+    processing_job: Option<header::HeaderJob>,
+    cache_ahead: Option<usize>,
+    retention_pending_saved: bool,
+    retention_pending: Option<broscribe_core::cleanup::PendingEntry>,
+    recording_in_use: bool,
+}
+
+enum ReloadOutcome {
+    Full(Box<Result<MeetingData>>),
+    /// The open meeting's canonical record, audio, retention and jobs are all
+    /// unchanged; only library-wide index metadata (`neighbours`, `library_tags`)
+    /// needed refreshing.
+    IndexMetadataOnly {
+        neighbours: [Option<MeetingId>; 2],
+        library_tags: Vec<String>,
+    },
+}
+
+fn probe_unchanged_meeting(
+    lib: &Library,
+    config: &Config,
+    cache_dir: &Path,
+    data_dir: &Path,
+    prior: &UnchangedProbe,
+) -> Option<([Option<MeetingId>; 2], Vec<String>)> {
+    let id = &prior.meeting.id;
+    let dir = lib.meeting_dir(id).ok()?;
+    if dir != prior.meeting_dir {
+        return None;
+    }
+    if meeting_json_version_if_regular(&dir) != Some(prior.meeting_json_version) {
+        return None;
+    }
+    // Check that recording availability / playback cache state has not changed.
+    let audio = match prior.meeting.recording.as_ref().map(|r| r.state) {
+        None => AudioSource::NoRecording,
+        Some(RecordingState::Deleted) => AudioSource::Deleted,
+        Some(RecordingState::Missing) => {
+            // A missing recording might have been restored on disk; run full reconcile.
+            return None;
+        }
+        Some(RecordingState::Available) => match ops::recording_path(lib, &prior.meeting).ok()? {
+            Some(path)
+                if path.is_file()
+                    && prior
+                        .meeting
+                        .recording
+                        .as_ref()
+                        .is_none_or(|r| r.sources.iter().all(|s| s.path.is_file())) =>
+            {
+                available(lib, &prior.meeting, path, cache_dir)
+            }
+            _ => return None,
+        },
+    };
+    if audio != prior.audio {
+        return None;
+    }
+    let recording_legacy = matches!(audio, AudioSource::Available { .. })
+        && prior
+            .meeting
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.handling != broscribe_core::schema::Handling::Reference)
+        && broscribe_core::retention::legacy_storage_status(lib, &dir, &prior.meeting).is_some();
+    if recording_legacy != prior.recording_legacy {
+        return None;
+    }
+    // Check pending removal and recording retention state.
+    let saved_pending = broscribe_core::cleanup::pending_entry(
+        lib.root(),
+        &broscribe_core::cleanup::Target::Recording(id.clone()),
+    )
+    .ok()?;
+    if saved_pending.is_some() != prior.retention_pending_saved {
+        return None;
+    }
+    if saved_pending.is_some() && saved_pending != prior.retention_pending {
+        return None;
+    }
+    if matches!(audio, AudioSource::Available { .. }) {
+        let journal_root = broscribe_core::lifecycle::journal_root(data_dir);
+        let (in_use, pending) = ops::recording_retention(
+            lib,
+            &*NativePlatform::process_probe(),
+            config,
+            &prior.meeting,
+            Some(cache_dir),
+            Some(&journal_root),
+        )
+        .ok()?;
+        if in_use != prior.recording_in_use {
+            return None;
+        }
+        if !prior.retention_pending_saved && pending != prior.retention_pending {
+            return None;
+        }
+    }
+    // Check queue jobs for this meeting.
+    let queue = Queue::open_existing(lib.root()).ok()?;
+    let enrich_job = crate::views::generate::job_state_in(queue.as_ref(), &enrich_job_id(id))
+        .ok()?
+        .map(|(state, _)| state);
+    if enrich_job != prior.enrich_job {
+        return None;
+    }
+    let snapshot = queue.as_ref().and_then(|q| q.snapshot().ok());
+    let processing_job = snapshot
+        .as_ref()
+        .and_then(|q| header::meeting_job(q, &prior.meeting));
+    if processing_job != prior.processing_job {
+        return None;
+    }
+    let cache_ahead = snapshot.as_ref().and_then(|q| {
+        let AudioSource::Available { sha256, .. } = &audio else {
+            return None;
+        };
+        let job = ops::playback_cache_job_id(lib, id, sha256);
+        q.jobs
+            .iter()
+            .filter(|entry| lib.can_run_job(entry) && q.is_waiting(entry))
+            .position(|entry| entry.id == job)
+    });
+    if cache_ahead != prior.cache_ahead {
+        return None;
+    }
+    // Re-check `meeting.json` after reading queue/retention to bracket-validate.
+    if meeting_json_version_if_regular(&dir) != Some(prior.meeting_json_version) {
+        return None;
+    }
+    let index = Index::open_readonly(lib.root()).ok();
+    let neighbours = index
+        .as_ref()
+        .and_then(|index| index.meeting_neighbours(id).ok())
+        .unwrap_or_default();
+    let library_tags = index
+        .and_then(|index| index.meeting_tags().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(tag, _)| tag)
+        .collect();
+    Some((neighbours, library_tags))
 }
 
 fn short_voice_settings(config: &Config) -> (f64, String, Option<Thresholds>) {
@@ -3705,11 +3890,22 @@ impl MeetingView {
     /// Re-reads the meeting on the background executor. Older loads still in
     /// flight are discarded.
     pub fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.reload_with_probe(None, window, cx);
+    }
+
+    fn reload_with_probe(
+        &mut self,
+        probe: Option<UnchangedProbe>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.load_generation += 1;
         let generation = self.load_generation;
         // The speaker may change: a voice result in flight is dropped; the
         // scores shown stay until the reload completes.
-        if let Some(session) = &self.naming {
+        if probe.is_none()
+            && let Some(session) = &self.naming
+        {
             session
                 .picker
                 .update(cx, |picker, _| picker.begin_voice_reload());
@@ -3726,27 +3922,54 @@ impl MeetingView {
         let (model, thresholds) = self.model_and_thresholds(cx);
         let id = self.meeting_id.clone();
         let task = cx.background_executor().spawn(async move {
-            // `retention_plan` computes `recording_in_use` immediately below;
-            // skip the duplicate queue scan in `load_meeting_data_inner`.
-            let mut data = load_meeting_data_inner(&lib, &id, &cache_dir, false)?;
-            retention_plan(&lib, &config, &cache_dir, &data_dir, &mut data);
-            data.voice_review =
-                ops::meeting_voice_review(&lib, &config, &data.meeting).map_err(|error| {
-                    tracing::warn!(code = error.code(), "reading the meeting's voice review");
-                    std::sync::Arc::new(error)
-                });
-            if let Some(app) = &data.meeting.app {
-                data.app_name = broscribe_core::detected_apps::names(&data_dir)
-                    .remove(&app.to_ascii_lowercase())
-                    .or_else(|| Some(app.clone()));
+            if let Some(prior) = probe.as_ref()
+                && let Some((neighbours, library_tags)) =
+                    probe_unchanged_meeting(&lib, &config, &cache_dir, &data_dir, prior)
+            {
+                return ReloadOutcome::IndexMetadataOnly {
+                    neighbours,
+                    library_tags,
+                };
             }
-            data.grouping = grouping_view(&lib, &data.meeting, &model, thresholds.as_ref())?;
-            Ok::<_, Error>(data)
+            let full = (|| -> Result<MeetingData> {
+                // `retention_plan` computes `recording_in_use` immediately below;
+                // skip the duplicate queue scan in `load_meeting_data_inner`.
+                let mut data = load_meeting_data_inner(&lib, &id, &cache_dir, false)?;
+                retention_plan(&lib, &config, &cache_dir, &data_dir, &mut data);
+                data.voice_review = ops::meeting_voice_review(&lib, &config, &data.meeting)
+                    .map_err(|error| {
+                        tracing::warn!(code = error.code(), "reading the meeting's voice review");
+                        std::sync::Arc::new(error)
+                    });
+                if let Some(app) = &data.meeting.app {
+                    data.app_name = broscribe_core::detected_apps::names(&data_dir)
+                        .remove(&app.to_ascii_lowercase())
+                        .or_else(|| Some(app.clone()));
+                }
+                data.grouping = grouping_view(&lib, &data.meeting, &model, thresholds.as_ref())?;
+                Ok(data)
+            })();
+            ReloadOutcome::Full(Box::new(full))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |view, window, cx| {
-                view.apply_load(generation, result, window, cx)
+            let outcome = task.await;
+            this.update_in(cx, |view, window, cx| match outcome {
+                ReloadOutcome::Full(result) => view.apply_load(generation, *result, window, cx),
+                ReloadOutcome::IndexMetadataOnly {
+                    neighbours,
+                    library_tags,
+                } => {
+                    if generation != view.load_generation {
+                        return;
+                    }
+                    if let Some(data) = view.data.as_mut()
+                        && (data.neighbours != neighbours || data.library_tags != library_tags)
+                    {
+                        data.neighbours = neighbours;
+                        data.library_tags = library_tags;
+                        cx.notify();
+                    }
+                }
             })
             .ok();
         })
@@ -4362,9 +4585,10 @@ impl MeetingView {
                 failure,
             )
         };
-        let mut reload = meetings != self.seen_meetings_revision
-            || people != self.seen_people_revision
-            || voice_settings != self.seen_short_voice_settings;
+        let meetings_changed = meetings != self.seen_meetings_revision;
+        let people_changed = people != self.seen_people_revision;
+        let voice_changed = voice_settings != self.seen_short_voice_settings;
+        let mut reload = meetings_changed || people_changed || voice_changed;
         self.seen_meetings_revision = meetings;
         self.seen_people_revision = people;
         self.seen_short_voice_settings = voice_settings;
@@ -4374,14 +4598,16 @@ impl MeetingView {
             self.job_display = display;
             cx.notify();
         }
+        let mut completed_triggered = false;
         if completed != self.seen_jobs_completed {
             self.seen_jobs_completed = completed;
             // A finished job may have been our playback cache.
-            reload |= self.playback.cache_job.is_some()
+            completed_triggered = self.playback.cache_job.is_some()
                 || self.data.as_ref().is_some_and(|d| {
                     d.processing_job.is_some()
                         || d.meeting.processing.status != ProcessingStatus::Done
                 });
+            reload |= completed_triggered;
         }
         if let Some(PlaybackCause::CacheJob(stored)) = failure
             && !matches!(&self.playback.cache_failed, Some(PlaybackCause::CacheJob(old)) if old == &stored)
@@ -4391,7 +4617,39 @@ impl MeetingView {
             cx.notify();
         }
         if reload || job_transition {
-            self.reload(window, cx);
+            let probe = (meetings_changed
+                && !people_changed
+                && !voice_changed
+                && !job_transition
+                && !completed_triggered
+                && self.load_error.is_none())
+            .then(|| {
+                let d = self.data.as_ref()?;
+                // Reference clips for suggested/conflicting speakers can come from
+                // other meetings, so fall back to a full reload when any exist.
+                let has_reference_candidates = d.speakers.iter().any(|row| {
+                    (!row.review_dismissed && row.proposal.is_some())
+                        || visible_conflict(&d.meeting, row.id).is_some()
+                });
+                if has_reference_candidates {
+                    return None;
+                }
+                Some(UnchangedProbe {
+                    meeting_dir: d.meeting_dir.clone()?,
+                    meeting_json_version: d.meeting_json_version?,
+                    meeting: std::sync::Arc::clone(&d.meeting),
+                    audio: d.audio.clone(),
+                    recording_legacy: d.recording_legacy,
+                    enrich_job: d.enrich_job,
+                    processing_job: d.processing_job.clone(),
+                    cache_ahead: d.cache_ahead,
+                    retention_pending_saved: d.retention_pending_saved,
+                    retention_pending: d.retention_pending.clone(),
+                    recording_in_use: d.recording_in_use,
+                })
+            })
+            .flatten();
+            self.reload_with_probe(probe, window, cx);
         }
     }
 

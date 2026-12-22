@@ -4,7 +4,7 @@ use super::*;
 use crate::i18n::{PluralKey, t};
 use crate::ui::{brand::brand, icons};
 use broscribe_core::export::ExportFormat;
-use gpui::{assets::IconName, rems};
+use gpui::{AnyElement, assets::IconName, rems};
 use kit::{ActionStyle, ActionVariant, StatusKind};
 
 fn row() -> Div {
@@ -53,52 +53,49 @@ impl ImportSheet {
         ))
     }
 
-    fn paths_list(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let mut list = div()
-            .id("import-paths")
-            .role(Role::List)
-            .aria_label(t(Key::ImportPaths, cx))
-            .flex()
-            .flex_col()
-            .gap_2();
-        for (index, path) in self.paths.iter().enumerate() {
-            let info = self.info.as_ref().and_then(|items| items.get(index));
-            let name = file_label(path);
-            let kind = match info {
-                Some(PathInfo::Folder {
-                    recordings: Some(count),
-                }) => i18n::plural(PluralKey::ImportFolderCount, *count as u64, cx),
-                Some(PathInfo::Folder { .. }) => t(Key::ImportFolder, cx).into(),
-                Some(PathInfo::File { bytes, .. }) => {
-                    let video = is_video(path);
-                    i18n::fmt(
-                        if video {
-                            Key::ImportVideo
-                        } else {
-                            Key::ImportAudio
-                        },
-                        &[(
-                            "size",
-                            &crate::ui::format::bytes_in(i18n::locale(cx), *bytes),
-                        )],
-                        cx,
-                    )
-                }
-                Some(PathInfo::Manifest {
-                    meetings: Some(count),
-                }) => i18n::plural(PluralKey::ImportManifestCount, *count as u64, cx),
-                Some(PathInfo::Manifest { .. }) => t(Key::ImportManifest, cx).into(),
-                Some(PathInfo::Missing) => t(Key::ImportMissing, cx).into(),
-                Some(PathInfo::Unsupported) => t(Key::ImportUnsupported, cx).into(),
-                None => t(Key::ImportReading, cx).into(),
-            };
-            let icon = if matches!(info, Some(PathInfo::Folder { .. })) {
-                IconName::FolderOpen
-            } else {
-                IconName::File
-            };
-            let target = path.clone();
-            list = list.child(
+    fn path_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let Some(path) = self.paths.get(index) else {
+            return div().into_any_element();
+        };
+        let info = self.info.as_ref().and_then(|items| items.get(index));
+        let name = file_label(path);
+        let kind = match info {
+            Some(PathInfo::Folder {
+                recordings: Some(count),
+            }) => i18n::plural(PluralKey::ImportFolderCount, *count as u64, cx),
+            Some(PathInfo::Folder { .. }) => t(Key::ImportFolder, cx).into(),
+            Some(PathInfo::File { bytes, .. }) => {
+                let video = is_video(path);
+                i18n::fmt(
+                    if video {
+                        Key::ImportVideo
+                    } else {
+                        Key::ImportAudio
+                    },
+                    &[(
+                        "size",
+                        &crate::ui::format::bytes_in(i18n::locale(cx), *bytes),
+                    )],
+                    cx,
+                )
+            }
+            Some(PathInfo::Manifest {
+                meetings: Some(count),
+            }) => i18n::plural(PluralKey::ImportManifestCount, *count as u64, cx),
+            Some(PathInfo::Manifest { .. }) => t(Key::ImportManifest, cx).into(),
+            Some(PathInfo::Missing) => t(Key::ImportMissing, cx).into(),
+            Some(PathInfo::Unsupported) => t(Key::ImportUnsupported, cx).into(),
+            None => t(Key::ImportReading, cx).into(),
+        };
+        let icon = if matches!(info, Some(PathInfo::Folder { .. })) {
+            IconName::FolderOpen
+        } else {
+            IconName::File
+        };
+        let target = path.clone();
+        div()
+            .pb_2()
+            .child(
                 div()
                     .id(("import-path", index))
                     .flex_none()
@@ -153,9 +150,45 @@ impl ImportSheet {
                                 })),
                         ))
                     }),
-            );
-        }
-        list.children(self.field_error(Field::Paths, cx))
+            )
+            .into_any_element()
+    }
+
+    fn paths_list(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let count = self.paths.len();
+        let is_draft = matches!(self.flow, Flow::Draft);
+        let view = cx.weak_entity();
+        let list_height = rems(((count as f32) * 4.75).min(30.));
+        div()
+            .id("import-paths")
+            .role(Role::List)
+            .aria_label(t(Key::ImportPaths, cx))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(count > 0, |el| {
+                el.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(list_height)
+                        .child(
+                            kit::virtual_list(
+                                "import-paths-list",
+                                &self.paths_list_state,
+                                move |index, _, cx| {
+                                    view.update(cx, |this, cx| this.path_row(index, cx))
+                                        .unwrap_or_else(|_| div().into_any_element())
+                                },
+                            )
+                            .tab_items(move |_| is_draft)
+                            .size_full()
+                            .pr(kit::LIST_SCROLLBAR_GUTTER),
+                        )
+                        .child(kit::vertical_scrollbar(&self.paths_list_state)),
+                )
+            })
+            .children(self.field_error(Field::Paths, cx))
     }
 
     fn handling_choice(&self, cx: &Context<Self>) -> Div {
@@ -855,45 +888,126 @@ impl ImportSheet {
         )
     }
 
-    fn submitted(&self, ids: &std::ops::RangeInclusive<u64>, cx: &Context<Self>) -> Div {
+    fn submitted_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let Some(&run_id) = self.submitted_list_ids.get(index) else {
+            return div().into_any_element();
+        };
         let runs = self.runs.read(cx);
-        let mut block = card(cx);
-        let mut finished = 0;
-        let mut total = 0;
-        let mut open = None;
-        for run in runs.runs.iter().filter(|run| ids.contains(&run.id)) {
-            let (kind, words) = match &run.status {
-                ImportRunStatus::Waiting => (StatusKind::Pending, t(Key::ImportQueued, cx)),
-                ImportRunStatus::Running => (StatusKind::Pending, t(Key::ImportRunning, cx)),
-                ImportRunStatus::Failed(_) => (StatusKind::Failed, t(Key::ImportFailed, cx)),
-                ImportRunStatus::Done(outcome) => {
-                    if open.is_none() {
-                        open = outcome.meeting_rows().next().map(|(id, _)| id);
-                    }
-                    if run.failed() || run.unfinished() {
-                        (StatusKind::Attention, t(Key::ImportPartial, cx))
-                    } else if outcome.0["already_exists"] == true {
-                        (StatusKind::Attention, t(Key::ImportAlreadySaved, cx))
-                    } else if !outcome.has_successes() {
-                        (StatusKind::Info, t(Key::ImportNoChanges, cx))
-                    } else {
-                        (StatusKind::Done, t(Key::ImportDone, cx))
-                    }
+        let Some(run) = runs.run_by_id(run_id) else {
+            return div().into_any_element();
+        };
+        let (kind, words) = match &run.status {
+            ImportRunStatus::Waiting => (StatusKind::Pending, t(Key::ImportQueued, cx)),
+            ImportRunStatus::Running => (StatusKind::Pending, t(Key::ImportRunning, cx)),
+            ImportRunStatus::Failed(_) => (StatusKind::Failed, t(Key::ImportFailed, cx)),
+            ImportRunStatus::Done(outcome) => {
+                if run.failed() || run.unfinished() {
+                    (StatusKind::Attention, t(Key::ImportPartial, cx))
+                } else if outcome.0["already_exists"] == true {
+                    (StatusKind::Attention, t(Key::ImportAlreadySaved, cx))
+                } else if !outcome.has_successes() {
+                    (StatusKind::Info, t(Key::ImportNoChanges, cx))
+                } else {
+                    (StatusKind::Done, t(Key::ImportDone, cx))
                 }
-            };
-            let name = file_label(&run.path);
-            block = block.child(kit::status_line(
-                ("import-status", total),
+            }
+        };
+        let name = file_label(&run.path);
+        div()
+            .pb_1()
+            .child(kit::status_line(
+                ("import-status", index),
                 kind,
                 format!("{name} · {words}"),
                 cx,
-            ));
+            ))
+            .into_any_element()
+    }
+
+    fn submitted(&self, ids: &std::ops::RangeInclusive<u64>, cx: &Context<Self>) -> Div {
+        let runs = self.runs.read(cx);
+        let mut block = card(cx);
+        let mut finished = 0usize;
+        let mut total = 0usize;
+        let mut open = None;
+        for run in runs.runs.iter().filter(|run| ids.contains(&run.id)) {
+            if open.is_none()
+                && let ImportRunStatus::Done(outcome) = &run.status
+            {
+                open = outcome.meeting_rows().next().map(|(id, _)| id);
+            }
             total += 1;
             finished += usize::from(run.status.is_finished());
         }
         if total == 0 {
             return block.child(muted("import-dismissed", Key::ImportDismissed, cx));
         }
+        let view = cx.weak_entity();
+        let list_state = self.submitted_list_state.clone();
+        let list_state_for_key = list_state.clone();
+        let list_height = rems(((total as f32) * 2.0).min(12.));
+        let focus = self.submitted_focus.clone();
+        block = block.child(kit::focus_target(
+            kit::focus_ring(
+                &focus,
+                div()
+                    .id("import-submitted-owner")
+                    .role(Role::List)
+                    .aria_label(t(Key::ImportPaths, cx))
+                    .aria_keyshortcuts("ArrowUp ArrowDown PageUp PageDown Home End")
+                    .track_focus(&focus.clone().tab_stop(true))
+                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.modifiers != gpui::Modifiers::default() {
+                            return;
+                        }
+                        let viewport = list_state_for_key.viewport_bounds().size.height;
+                        let offset = list_state_for_key.scroll_px_offset_for_scrollbar();
+                        let max_y = list_state_for_key.max_offset_for_scrollbar().y;
+                        match ev.keystroke.key.as_str() {
+                            "up" => list_state_for_key.set_offset_from_scrollbar(gpui::point(
+                                offset.x,
+                                (offset.y + gpui::px(36.)).min(gpui::Pixels::ZERO),
+                            )),
+                            "down" => list_state_for_key.set_offset_from_scrollbar(gpui::point(
+                                offset.x,
+                                (offset.y - gpui::px(36.)).max(-max_y),
+                            )),
+                            "pageup" => list_state_for_key.set_offset_from_scrollbar(gpui::point(
+                                offset.x,
+                                (offset.y + viewport).min(gpui::Pixels::ZERO),
+                            )),
+                            "pagedown" => list_state_for_key.set_offset_from_scrollbar(
+                                gpui::point(offset.x, (offset.y - viewport).max(-max_y)),
+                            ),
+                            "home" => list_state_for_key.scroll_to(gpui::ListOffset {
+                                item_ix: 0,
+                                offset_in_item: gpui::Pixels::ZERO,
+                            }),
+                            "end" => list_state_for_key.scroll_to_end(),
+                            _ => return,
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .relative()
+                    .w_full()
+                    .h(list_height)
+                    .child(
+                        kit::virtual_list(
+                            "import-submitted-list",
+                            &list_state,
+                            move |index, _, cx| {
+                                view.update(cx, |this, cx| this.submitted_row(index, cx))
+                                    .unwrap_or_else(|_| div().into_any_element())
+                            },
+                        )
+                        .size_full()
+                        .pr(kit::LIST_SCROLLBAR_GUTTER),
+                    )
+                    .child(kit::vertical_scrollbar(&list_state)),
+            )
+            .rounded(kit::RADIUS_INSET),
+        ));
         if total > 1 {
             block = block.child(
                 kit::progress(
@@ -950,6 +1064,32 @@ impl ImportSheet {
 
 impl Render for ImportSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.paths_list_len != self.paths.len() {
+            self.paths_list_len = self.paths.len();
+            self.paths_list_state.reset(self.paths_list_len);
+        } else {
+            self.paths_list_state.remeasure();
+        }
+        if let Flow::Submitted(ids) = &self.flow {
+            let next_ids: Vec<u64> = self
+                .runs
+                .read(cx)
+                .runs
+                .iter()
+                .filter(|run| ids.contains(&run.id))
+                .map(|run| run.id)
+                .collect();
+            if self.submitted_list_ids != next_ids {
+                self.submitted_list_ids = next_ids;
+                self.submitted_list_state
+                    .reset(self.submitted_list_ids.len());
+            } else {
+                self.submitted_list_state.remeasure();
+            }
+        } else if !self.submitted_list_ids.is_empty() {
+            self.submitted_list_ids.clear();
+            self.submitted_list_state.reset(0);
+        }
         let empty = self.paths.is_empty();
         let body = column()
             .w_full()

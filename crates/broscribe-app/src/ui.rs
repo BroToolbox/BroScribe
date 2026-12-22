@@ -11598,25 +11598,64 @@ mod tests {
                 "{panel:?}"
             );
             assert!(panel.bottom() <= px(height), "{panel:?}");
+            let busy_title = visual
+                .debug_bounds("activity-title-manifest-import-busy")
+                .unwrap();
+            let busy_time = visual
+                .debug_bounds("activity-time-manifest-import-busy")
+                .unwrap();
+            assert!(
+                busy_title.right() <= busy_time.left(),
+                "needs-you title enters the time column"
+            );
+            // With virtualization, fixture-0 starts below the fold at smaller
+            // heights at 200% zoom; page down to verify its long title still
+            // stays clear of the time column, then return to the top.
+            let scrolled_for_fixture = visual.debug_bounds("activity-title-fixture-0").is_none();
+            if scrolled_for_fixture {
+                visual.update(|window, cx| {
+                    main.read(cx).activity.page_focus(cx).focus(window, cx);
+                });
+                visual.simulate_keystrokes("pagedown");
+                kit::dialog_gate::draw(visual);
+            }
             let title = visual.debug_bounds("activity-title-fixture-0").unwrap();
             let time = visual.debug_bounds("activity-time-fixture-0").unwrap();
             assert!(
                 title.right() <= time.left(),
                 "job title enters the time column"
             );
+            if scrolled_for_fixture {
+                visual.simulate_keystrokes("pageup");
+                kit::dialog_gate::draw(visual);
+            }
         }
         visual.update(|window, cx| {
             main.read(cx).activity.page_focus(cx).focus(window, cx);
         });
-        let first = visual.debug_bounds("activity-row-fixture-0").unwrap();
+        let first = visual
+            .debug_bounds("activity-row-manifest-import-busy")
+            .unwrap();
         visual.simulate_keystrokes("pagedown");
         kit::dialog_gate::draw(visual);
-        let scrolled = visual.debug_bounds("activity-row-fixture-0").unwrap();
-        assert!(scrolled.top() < first.top(), "{first:?} -> {scrolled:?}");
+        let scrolled = visual.debug_bounds("activity-row-manifest-import-busy");
+        assert!(
+            scrolled.is_none_or(|b| b.top() < first.top()),
+            "{first:?} -> {scrolled:?}"
+        );
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.nodes.iter().any(|node| {
+                node.role == "Button"
+                    && node.name == "Cancel, Importing the synthetic telescope recording 0"
+            }));
+        });
         visual.simulate_keystrokes("pageup");
         kit::dialog_gate::draw(visual);
         assert_eq!(
-            visual.debug_bounds("activity-row-fixture-0").unwrap(),
+            visual
+                .debug_bounds("activity-row-manifest-import-busy")
+                .unwrap(),
             first
         );
         visual.update(|window, cx| {
@@ -11627,8 +11666,7 @@ mod tests {
                 ("Label", "1 needs you · 12 queued")
             );
             assert!(tree.nodes.iter().any(|node| {
-                node.role == "Button"
-                    && node.name == "Cancel, Importing the synthetic telescope recording 0"
+                node.role == "Button" && node.name == "Try again synthetic-busy.json"
             }));
             assert_eq!(state.read(cx).route(), &Route::Activity);
         });

@@ -257,7 +257,7 @@ pub(crate) struct DownloadRow {
 
 const COMMAND_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandStatus {
     Sending,
     AwaitingRefresh,
@@ -379,6 +379,24 @@ pub struct ActivityFeed {
     pending_refresh: Option<RefreshMode>,
     expiry: Option<(DateTime<FixedOffset>, Task<()>)>,
     lease_check: Option<Task<()>>,
+    /// Monotonic revision bumped whenever visible items, daemon authority,
+    /// readiness, suppressions, or command receipts change.
+    revision: u64,
+    /// Cached [`crate::views::activity::ActivitySummary`] keyed by progress-free
+    /// summary inputs so progress percentage ticks and shell redraws avoid
+    /// cloning and reconciling `shown` on every page.
+    summary_cache:
+        std::cell::RefCell<Option<(SummaryCacheKey, crate::views::activity::ActivitySummary)>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SummaryCacheKey {
+    pub(crate) feed_revision: u64,
+    pub(crate) worker_unavailable: bool,
+    pub(crate) worker_starting: bool,
+    pub(crate) active_jobs: Vec<(String, crate::jobs::JobSource)>,
+    pub(crate) shown_failure: Option<(String, Option<String>, crate::jobs::JobSource)>,
+    pub(crate) dismissed_failures_revision: u64,
 }
 
 impl Default for ActivityFeed {
@@ -434,7 +452,32 @@ impl ActivityFeed {
             pending_refresh: None,
             expiry: None,
             lease_check: None,
+            revision: 0,
+            summary_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn cached_summary(
+        &self,
+        key: &SummaryCacheKey,
+        compute: impl FnOnce() -> crate::views::activity::ActivitySummary,
+    ) -> crate::views::activity::ActivitySummary {
+        if let Some((cached_key, summary)) = self.summary_cache.borrow().as_ref()
+            && cached_key == key
+        {
+            return *summary;
+        }
+        let summary = compute();
+        *self.summary_cache.borrow_mut() = Some((key.clone(), summary));
+        summary
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn attach_state(&mut self, state: WeakEntity<AppState>) {
@@ -854,6 +897,7 @@ impl ActivityFeed {
             dismiss_attempt,
             timeout: None,
         });
+        self.bump_revision();
         cx.notify();
         true
     }
@@ -875,12 +919,14 @@ impl ActivityFeed {
                     .await;
                 let _ = this.update(cx, |feed, cx| {
                     feed.commands.remove(&id);
+                    feed.bump_revision();
                     cx.notify();
                 });
             }));
         } else {
             self.commands.remove(id);
         }
+        self.bump_revision();
         cx.notify();
     }
 
@@ -1710,6 +1756,7 @@ impl ActivityFeed {
         if rows_changed || readiness_changed {
             self.shown = rows;
             self.published_readiness = next_readiness;
+            self.bump_revision();
             cx.notify();
         }
     }

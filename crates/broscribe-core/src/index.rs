@@ -675,11 +675,8 @@ impl Index {
                         .map_err(db)?;
                     if stored_rev.as_deref() == Some(before_revision) {
                         t.prepare_cached(
-                            "UPDATE manual_actions
-                             SET text = ?2, owner_person_id = ?3, due = ?4, meeting_id = ?5,
-                                 status = ?6, status_updated_at = ?7, created_at = ?8,
-                                 created_key = ?9, revision = ?10
-                             WHERE action_id = ?1",
+                            "INSERT OR REPLACE INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         )
                         .map_err(db)?
                         .execute(params![
