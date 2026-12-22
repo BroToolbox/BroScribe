@@ -6,8 +6,8 @@
 //! fits `lag(t) = offset + drift · t`, so the AEC reference can be shifted
 //! continuously (no step shifts between windows).
 
-use crate::activity::db;
-use crate::fft::{Correlator, interpolate};
+use crate::activity::{db, mean_square};
+use crate::fft::{Correlator, interpolate_linear_range};
 
 /// Alignment search settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,9 +83,87 @@ impl Alignment {
     pub fn is_measured(&self) -> bool {
         self.windows.iter().any(|w| w.used)
     }
+
+    /// Maximum plausible clock drift (ppm) for a consistent global linear
+    /// alignment. Real audio oscillators drift well below 100 ppm and capture
+    /// already compensates clock skew; steeper slopes indicate a mid-call
+    /// acoustic delay jump rather than continuous drift.
+    pub(crate) const MAX_CONSISTENT_DRIFT_PPM: f64 = 500.0;
+
+    /// Returns an alignment safe to apply when building [`AlignedReference`].
+    ///
+    /// 1. Drops implausible slopes (`!drift_ppm.is_finite()` or
+    ///    `|drift_ppm| > MAX_CONSISTENT_DRIFT_PPM`) to `drift_ppm = 0.0`.
+    /// 2. Computes the causality floor across every finite measured window:
+    ///    `floor = min_w (w.lag_s - slope * w.center_s)`. If the slope was
+    ///    dropped or any measured window lies more than `outlier_s` below the
+    ///    fitted line, shifts `offset_s` down to `floor` while keeping any
+    ///    plausible drift so every measured section stays causal
+    ///    (`lag_s_at(w.center_s) <= w.lag_s`) for AEC3's adaptive delay
+    ///    estimator. For non-negative lags within `max_lag_s`, the resulting
+    ///    residual delay fits inside `sonora-aec3`'s 512 ms `MatchedFilter`
+    ///    span (signed negative-to-positive jumps plus render lead can exceed
+    ///    512 ms).
+    pub(crate) fn for_reference(&self, outlier_s: f64) -> std::borrow::Cow<'_, Self> {
+        let implausible_drift =
+            !self.drift_ppm.is_finite() || self.drift_ppm.abs() > Self::MAX_CONSISTENT_DRIFT_PPM;
+        let drift_ppm = if implausible_drift {
+            0.0
+        } else {
+            self.drift_ppm
+        };
+        let slope = drift_ppm * 1e-6;
+        let floor = self
+            .windows
+            .iter()
+            .filter(|w| w.lag_s.is_finite() && w.center_s.is_finite())
+            .map(|w| w.lag_s - slope * w.center_s)
+            .fold(f64::INFINITY, f64::min);
+        let below_line = floor.is_finite() && floor < self.offset_s - outlier_s;
+        if !implausible_drift && !below_line {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        std::borrow::Cow::Owned(Self {
+            offset_s: if floor.is_finite() {
+                floor
+            } else {
+                self.offset_s
+            },
+            drift_ppm,
+            windows: self.windows.clone(),
+        })
+    }
+
+    /// Whether correlated windows provide overdetermined agreement with the
+    /// single global linear fit (`>= 3` windows, zero rejected outliers,
+    /// physically plausible drift, and `>= 50%` track span coverage) to safely
+    /// bypass AEC3's internal delay estimator (`use_external_delay_estimator`).
+    /// Short 1–2 window tracks, rejected outliers, or implausible slopes
+    /// return `false` so AEC3 keeps adaptive delay tracking enabled.
+    pub fn is_consistent_linear_fit(&self, track_len_s: f64, window_s: f64) -> bool {
+        if self.windows.len() < 3 || !self.windows.iter().all(|w| w.used) {
+            return false;
+        }
+        if !self.drift_ppm.is_finite() || self.drift_ppm.abs() > Self::MAX_CONSISTENT_DRIFT_PPM {
+            return false;
+        }
+        let first = self
+            .windows
+            .iter()
+            .map(|w| w.center_s)
+            .fold(f64::INFINITY, f64::min);
+        let last = self
+            .windows
+            .iter()
+            .map(|w| w.center_s)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected_span = (track_len_s - window_s).max(0.0);
+        last - first >= expected_span * 0.5
+    }
 }
 
-/// Measures the system → mic lag per window and fits offset + drift.
+/// Measures the system → mic lag per window and fits offset + drift,
+/// parallelizing across up to 4 workers when there are enough windows.
 ///
 /// `None` when no window has system sound that correlates with the mic.
 pub fn estimate_alignment(
@@ -102,10 +180,7 @@ pub fn estimate_alignment(
     let window = ((cfg.window_s * fs) as usize).clamp(1, len);
     let hop = ((cfg.hop_s * fs) as usize).max(1);
     let max_lag = (cfg.max_lag_s * fs) as usize;
-    let mut windows = Vec::new();
-    // Every window but a shorter tail has one length: plans and buffers are
-    // made once.
-    let mut correlator = Correlator::new();
+    let mut spans = Vec::new();
     let mut start = 0usize;
     loop {
         let end = (start + window).min(len);
@@ -113,25 +188,59 @@ pub fn estimate_alignment(
         if end - start < window / 2 && start > 0 {
             break;
         }
+        spans.push((start, end));
+        if end == len {
+            break;
+        }
+        start += hop;
+    }
+    let eval_span = |corr: &mut Correlator, (start, end): (usize, usize)| -> Option<WindowLag> {
         let sys = &system[start..end];
-        // Mean square of the whole window, as one frame.
-        let rms_db = db(sys.iter().map(|v| v * v).sum::<f32>() / sys.len() as f32);
+        let rms_db = db(mean_square(sys));
         if rms_db >= cfg.min_system_dbfs
-            && let Some(c) = correlator.correlate(sys, &mic[start..end], max_lag)
+            && let Some(c) = corr.correlate(sys, &mic[start..end], max_lag)
             && c.peak >= cfg.min_peak
         {
-            windows.push(WindowLag {
+            return Some(WindowLag {
                 center_s: (start + end) as f64 / 2.0 / fs,
                 lag_s: c.lag / fs,
                 peak: c.peak,
                 used: true,
             });
         }
-        if end == len {
-            break;
-        }
-        start += hop;
-    }
+        None
+    };
+    let workers = if spans.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    let mut windows: Vec<WindowLag> = if workers <= 1 {
+        let mut correlator = Correlator::new();
+        spans
+            .into_iter()
+            .filter_map(|span| eval_span(&mut correlator, span))
+            .collect()
+    } else {
+        let chunk_size = spans.len().div_ceil(workers);
+        let chunks: Vec<&[(usize, usize)]> = spans.chunks(chunk_size).collect();
+        let mut results: Vec<Vec<WindowLag>> = vec![Vec::new(); chunks.len()];
+        std::thread::scope(|s| {
+            for (chunk, slot) in chunks.into_iter().zip(&mut results) {
+                s.spawn(move || {
+                    let mut local = Correlator::new();
+                    for &span in chunk {
+                        if let Some(w) = eval_span(&mut local, span) {
+                            slot.push(w);
+                        }
+                    }
+                });
+            }
+        });
+        results.into_iter().flatten().collect()
+    };
     if windows.is_empty() {
         return None;
     }
@@ -181,6 +290,120 @@ fn fit(windows: &[WindowLag]) -> (f64, f64) {
     (ml - slope * mt, slope)
 }
 
+/// Lazy, zero-allocation view of the system track re-timed onto the mic
+/// timeline (`len` samples), avoiding a full-track copy (~220 MiB/h @ 16 kHz).
+pub(crate) struct AlignedReference<'a> {
+    system: &'a [f32],
+    len: usize,
+    offset_samples: f64,
+    drift_rate: f64,
+    constant_shift: Option<i64>,
+}
+
+impl<'a> AlignedReference<'a> {
+    pub(crate) fn new(
+        system: &'a [f32],
+        len: usize,
+        rate: u32,
+        alignment: &Alignment,
+        lead_s: f64,
+    ) -> Self {
+        let fs = f64::from(rate);
+        let offset_samples = (alignment.offset_s - lead_s) * fs;
+        let drift_rate = alignment.drift_ppm * 1e-6;
+        let span = (drift_rate * len as f64).abs();
+        let constant_shift = (span < 0.5).then(|| offset_samples.round() as i64);
+        Self {
+            system,
+            len,
+            offset_samples,
+            drift_rate,
+            constant_shift,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Approximate source frame index in `system` corresponding to mic frame `mic_frame`.
+    #[inline]
+    pub(crate) fn source_frame_for(&self, mic_frame: usize, frame_len: usize) -> Option<usize> {
+        let sample = mic_frame.saturating_mul(frame_len);
+        let src_sample = match self.constant_shift {
+            Some(shift) => sample as i64 - shift,
+            None => (sample as f64 * (1.0 - self.drift_rate) - self.offset_samples).round() as i64,
+        };
+        (src_sample >= 0).then(|| src_sample as usize / frame_len.max(1))
+    }
+
+    /// Borrows `len` samples directly from `self.system` when this reference
+    /// uses a constant integer shift and the requested range lies fully inside
+    /// `self.system` (zero-copy fast path for `run_aec_aligned`).
+    #[inline]
+    pub(crate) fn borrow_range(&self, start: usize, len: usize) -> Option<&'a [f32]> {
+        let shift = self.constant_shift?;
+        if start.saturating_add(len) > self.len {
+            return None;
+        }
+        let src_start = start as i64 - shift;
+        let src_end = src_start + len as i64;
+        if src_start >= 0 && src_end <= self.system.len() as i64 {
+            Some(&self.system[src_start as usize..src_end as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Fills `out` with aligned reference samples starting at mic index `start`,
+    /// zero-padding any tail past `self.len`.
+    pub(crate) fn fill_range(&self, start: usize, out: &mut [f32]) {
+        let valid = self.len.saturating_sub(start).min(out.len());
+        if let Some(shift) = self.constant_shift {
+            let sys_len = self.system.len() as i64;
+            let src_start = start as i64 - shift;
+            let src_end = src_start + valid as i64;
+            if src_end <= 0 || src_start >= sys_len || valid == 0 {
+                out.fill(0.0);
+                return;
+            }
+            let lead_zeros = (-src_start).max(0) as usize;
+            let copy_src = src_start.max(0) as usize;
+            let copy_end = src_end.min(sys_len) as usize;
+            let copy_len = copy_end - copy_src;
+            out[..lead_zeros].fill(0.0);
+            out[lead_zeros..lead_zeros + copy_len]
+                .copy_from_slice(&self.system[copy_src..copy_end]);
+            out[lead_zeros + copy_len..].fill(0.0);
+            return;
+        }
+        let step = 1.0 - self.drift_rate;
+        let base = start as f64 * step - self.offset_samples;
+        interpolate_linear_range(self.system, base, step, &mut out[..valid]);
+        out[valid..].fill(0.0);
+    }
+
+    /// Mean-square energy per `frame`-sample block without materialising the track.
+    pub(crate) fn frame_energies(&self, frame: usize) -> Vec<f32> {
+        let frame = frame.max(1);
+        let n_frames = self.len.div_ceil(frame);
+        let mut out = Vec::with_capacity(n_frames);
+        let mut buf = vec![0.0f32; frame];
+        let mut start = 0usize;
+        while start < self.len {
+            let count = (self.len - start).min(frame);
+            if let Some(src) = self.borrow_range(start, count) {
+                out.push(mean_square(src));
+            } else {
+                self.fill_range(start, &mut buf[..count]);
+                out.push(mean_square(&buf[..count]));
+            }
+            start += count;
+        }
+        out
+    }
+}
+
 /// The system track re-timed onto the mic timeline (`len` samples) so that its
 /// echo appears `lead_s` after it: `out[n] = system[n - (lag(n) - lead)]`.
 ///
@@ -193,25 +416,28 @@ pub fn align_reference(
     alignment: &Alignment,
     lead_s: f64,
 ) -> Vec<f32> {
-    let fs = rate as f64;
-    let shift_at = |n: usize| (alignment.lag_s_at(n as f64 / fs) - lead_s) * fs;
-    let span = (shift_at(len) - shift_at(0)).abs();
-    if span < 0.5 {
-        let shift = shift_at(0).round() as i64;
-        return (0..len as i64)
-            .map(|n| {
-                let src = n - shift;
-                if src < 0 || src >= system.len() as i64 {
-                    0.0
-                } else {
-                    system[src as usize]
-                }
-            })
-            .collect();
+    let view = AlignedReference::new(system, len, rate, alignment, lead_s);
+    let mut out = vec![0.0f32; len];
+    let workers = if view.constant_shift.is_none() && len >= 1_000_000 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        view.fill_range(0, &mut out);
+    } else {
+        let chunk_len = len.div_ceil(workers);
+        std::thread::scope(|s| {
+            for (idx, chunk) in out.chunks_mut(chunk_len).enumerate() {
+                let start = idx * chunk_len;
+                let view = &view;
+                s.spawn(move || view.fill_range(start, chunk));
+            }
+        });
     }
-    (0..len)
-        .map(|n| interpolate(system, n as f64 - shift_at(n)))
-        .collect()
+    out
 }
 
 #[cfg(test)]
@@ -323,5 +549,108 @@ mod tests {
         let silent = vec![0.0f32; RATE as usize];
         let mic = crate::synth::noise(RATE as usize, -30.0, 43);
         assert_eq!(estimate_alignment(&mic, &silent, RATE, &cfg), None);
+    }
+
+    #[test]
+    fn consistent_linear_fit_requires_overdetermined_low_drift_span() {
+        let win = |center_s: f64, lag_s: f64, peak: f32, used: bool| WindowLag {
+            center_s,
+            lag_s,
+            peak,
+            used,
+        };
+        let flat = |center_s: f64| win(center_s, 0.025, 0.4, true);
+        let good = Alignment {
+            offset_s: 0.025,
+            drift_ppm: 12.0,
+            windows: vec![flat(15.0), flat(45.0), flat(75.0)],
+        };
+        assert!(good.is_consistent_linear_fit(90.0, 30.0));
+
+        // 1-window (36 s) and 2-window (60 s) tracks must NOT bypass adaptive AEC.
+        for (len_s, centers) in [(36.0, &[15.0][..]), (60.0, &[15.0, 45.0][..])] {
+            let a = Alignment {
+                offset_s: 0.025,
+                drift_ppm: 0.0,
+                windows: centers.iter().map(|&c| flat(c)).collect(),
+            };
+            assert!(!a.is_consistent_linear_fit(len_s, 30.0));
+        }
+
+        // Implausible drift (two-window jump) and total disagreement both anchor at min lag.
+        let two_jump = Alignment {
+            offset_s: 0.295,
+            drift_ppm: -6_000.0,
+            windows: vec![win(15.0, 0.205, 0.9, true), win(45.0, 0.025, 0.8, true)],
+        };
+        assert!(!two_jump.is_consistent_linear_fit(60.0, 30.0));
+        let three_disagreed = Alignment {
+            offset_s: 0.205,
+            drift_ppm: 0.0,
+            windows: vec![
+                win(15.0, 0.205, 0.95, true),
+                win(45.0, 0.205, 0.90, false),
+                win(75.0, 0.025, 0.85, false),
+            ],
+        };
+        for a in [&two_jump, &three_disagreed] {
+            let r = a.for_reference(0.002);
+            assert_eq!((r.drift_ppm, r.offset_s), (0.0, 0.025));
+        }
+
+        // Long-recording downward jumps (50/10 at 0 ppm and 60/60 at -75 ppm):
+        // causality floor pulls offset down while preserving plausible drift.
+        let jump_windows = |n: usize, split: usize, used: &[usize]| -> Vec<WindowLag> {
+            (0..n)
+                .map(|i| {
+                    win(
+                        15.0 + 30.0 * i as f64,
+                        if i < split { 0.205 } else { 0.025 },
+                        0.8,
+                        used.contains(&i),
+                    )
+                })
+                .collect()
+        };
+        let ref_50_10 = Alignment {
+            offset_s: 0.205,
+            drift_ppm: 0.0,
+            windows: jump_windows(60, 50, &[24, 25]),
+        }
+        .for_reference(0.002)
+        .into_owned();
+        assert_eq!(ref_50_10.drift_ppm, 0.0);
+        assert!(ref_50_10.offset_s <= 0.025, "{ref_50_10:?}");
+
+        let align_60_60 = Alignment {
+            offset_s: 0.25,
+            drift_ppm: -75.0,
+            windows: jump_windows(120, 60, &[19, 20, 99, 100]),
+        };
+        let ref_60_60 = align_60_60.for_reference(0.002);
+        assert_eq!(ref_60_60.drift_ppm, -75.0);
+        for w in &align_60_60.windows {
+            assert!(
+                ref_60_60.lag_s_at(w.center_s) <= w.lag_s + 1e-12,
+                "non-causal at t={}: ref {} > lag {}",
+                w.center_s,
+                ref_60_60.lag_s_at(w.center_s),
+                w.lag_s
+            );
+        }
+
+        // Rejected outlier above the line keeps `Cow::Borrowed`; steep drift or narrow span fail.
+        let mut with_high_outlier = good.clone();
+        with_high_outlier.windows[2].used = false;
+        with_high_outlier.windows[2].lag_s = 0.200;
+        assert!(!with_high_outlier.is_consistent_linear_fit(90.0, 30.0));
+        assert!(matches!(
+            with_high_outlier.for_reference(0.002),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let mut steep_drift = good.clone();
+        steep_drift.drift_ppm = 600.0;
+        assert!(!steep_drift.is_consistent_linear_fit(90.0, 30.0));
+        assert!(!good.is_consistent_linear_fit(300.0, 30.0));
     }
 }

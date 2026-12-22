@@ -8,6 +8,8 @@
 //! for segments shorter than `min_duration_s`. Other mic speech that fails the
 //! Me match (non-room setups) becomes "Unknown (mic)" for the review queue.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::setup::Setup;
@@ -80,19 +82,60 @@ pub fn classify_mic_segments(
     setup: Setup,
     cfg: &DuplicateConfig,
 ) -> Vec<MicDecision> {
+    if !me_enrolled || setup.is_room() {
+        return vec![MicDecision::Keep; mic.len()];
+    }
+    let mut index =
+        (setup != Setup::Headphones && !system.is_empty()).then(|| SystemIndex::new(system));
     mic.iter()
-        .map(|seg| classify(seg, system, me_enrolled, setup, cfg))
+        .map(|seg| classify(seg, index.as_mut(), setup, cfg))
         .collect()
+}
+
+struct SystemIndex<'a> {
+    /// System segments ordered by `start_s`, storing `(start_s, end_s, orig_index)`.
+    sorted: Vec<(f64, f64, usize)>,
+    /// Prefix maximum of `end_s` over `sorted` for O(log S) proximity lookup.
+    prefix_max_end: Vec<f64>,
+    system: &'a [SystemSegment],
+    /// Lazily tokenized words per original system segment index.
+    tokenized: Vec<Option<Vec<String>>>,
+}
+
+impl<'a> SystemIndex<'a> {
+    fn new(system: &'a [SystemSegment]) -> Self {
+        let mut sorted: Vec<(f64, f64, usize)> = system
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.start_s.is_finite() && s.end_s.is_finite())
+            .map(|(i, s)| (s.start_s, s.end_s, i))
+            .collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut prefix_max_end = Vec::with_capacity(sorted.len());
+        let mut running = f64::NEG_INFINITY;
+        for &(_, end, _) in &sorted {
+            running = running.max(end);
+            prefix_max_end.push(running);
+        }
+        Self {
+            sorted,
+            prefix_max_end,
+            system,
+            tokenized: vec![None; system.len()],
+        }
+    }
 }
 
 fn classify(
     seg: &MicSegment,
-    system: &[SystemSegment],
-    me_enrolled: bool,
+    system: Option<&mut SystemIndex<'_>>,
     setup: Setup,
     cfg: &DuplicateConfig,
 ) -> MicDecision {
-    if !me_enrolled || setup.is_room() || seg.end_s - seg.start_s < cfg.min_duration_s {
+    if !seg.start_s.is_finite()
+        || !seg.end_s.is_finite()
+        || seg.end_s - seg.start_s < cfg.min_duration_s
+    {
         return MicDecision::Keep;
     }
     let Some(me) = seg.me_score else {
@@ -102,7 +145,7 @@ fn classify(
     if !fails_me {
         return MicDecision::Keep;
     }
-    if setup != Setup::Headphones && is_duplicate(seg, system, cfg) {
+    if setup != Setup::Headphones && system.is_some_and(|idx| is_duplicate(seg, idx, cfg)) {
         MicDecision::DropEcho
     } else {
         MicDecision::UnknownMic
@@ -110,38 +153,39 @@ fn classify(
 }
 
 /// Text and timing match against system speech near the segment.
-fn is_duplicate(seg: &MicSegment, system: &[SystemSegment], cfg: &DuplicateConfig) -> bool {
-    let lo = seg.start_s - cfg.proximity_s;
-    let hi = seg.end_s + cfg.proximity_s;
-    let near: Vec<&SystemSegment> = system
-        .iter()
-        .filter(|s| s.end_s >= lo && s.start_s <= hi)
-        .collect();
-    if near.is_empty() {
-        return false;
-    }
-    // Timing: mic duration covered by the union of padded system segments.
-    let mut spans: Vec<(f64, f64)> = near
-        .iter()
-        .map(|s| {
-            let a = (s.start_s - cfg.proximity_s).max(seg.start_s);
-            let b = (s.end_s + cfg.proximity_s).min(seg.end_s);
-            (a, b)
-        })
-        .filter(|(a, b)| b > a)
-        .collect();
-    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+fn is_duplicate(seg: &MicSegment, system: &mut SystemIndex<'_>, cfg: &DuplicateConfig) -> bool {
+    let lo_t = seg.start_s - cfg.proximity_s;
+    let hi_t = seg.end_s + cfg.proximity_s;
+    let hi = system
+        .sorted
+        .partition_point(|&(start, _, _)| start <= hi_t);
+    let lo = system.prefix_max_end[..hi].partition_point(|&max_end| max_end < lo_t);
+    let mut near_indices: Vec<usize> = Vec::new();
     let mut covered = 0.0;
     let mut cur: Option<(f64, f64)> = None;
-    for (a, b) in spans {
-        match cur {
-            Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
-            Some((ca, cb)) => {
-                covered += cb - ca;
-                cur = Some((a, b));
-            }
-            None => cur = Some((a, b)),
+    // `system.sorted[lo..hi]` is already ordered by `start_s`, so padded
+    // intervals `(start_s - proximity_s).max(seg.start_s)` are monotonically
+    // non-decreasing in start and merge in a single pass with no sort.
+    for &(start_s, end_s, orig) in &system.sorted[lo..hi] {
+        if end_s < lo_t {
+            continue;
         }
+        near_indices.push(orig);
+        let a = (start_s - cfg.proximity_s).max(seg.start_s);
+        let b = (end_s + cfg.proximity_s).min(seg.end_s);
+        if b > a {
+            match cur {
+                Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+                Some((ca, cb)) => {
+                    covered += cb - ca;
+                    cur = Some((a, b));
+                }
+                None => cur = Some((a, b)),
+            }
+        }
+    }
+    if near_indices.is_empty() {
+        return false;
     }
     if let Some((ca, cb)) = cur {
         covered += cb - ca;
@@ -155,11 +199,23 @@ fn is_duplicate(seg: &MicSegment, system: &[SystemSegment], cfg: &DuplicateConfi
     if mic_words.is_empty() {
         return false;
     }
-    let mut pool: Vec<String> = near.iter().flat_map(|s| words(&s.text)).collect();
+    for &orig in &near_indices {
+        system.tokenized[orig].get_or_insert_with(|| words(&system.system[orig].text));
+    }
+    let mut pool: HashMap<&str, usize> = HashMap::new();
+    for &orig in &near_indices {
+        if let Some(ws) = &system.tokenized[orig] {
+            for w in ws {
+                *pool.entry(w.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
     let mut hits = 0usize;
     for w in &mic_words {
-        if let Some(i) = pool.iter().position(|p| p == w) {
-            pool.swap_remove(i);
+        if let Some(count) = pool.get_mut(w.as_str())
+            && *count > 0
+        {
+            *count -= 1;
             hits += 1;
         }
     }
@@ -347,6 +403,25 @@ mod tests {
         assert_eq!(
             run(&[m], &system(), true, Setup::SpeakersMic),
             [MicDecision::Keep]
+        );
+    }
+
+    #[test]
+    fn non_finite_timestamps_are_kept() {
+        let cases = [
+            mic(f64::NAN, 14.1, "the quarterly numbers look fine", 0.1, None),
+            mic(10.1, f64::NAN, "the quarterly numbers look fine", 0.1, None),
+            mic(
+                10.1,
+                f64::INFINITY,
+                "the quarterly numbers look fine",
+                0.1,
+                None,
+            ),
+        ];
+        assert_eq!(
+            run(&cases, &system(), true, Setup::SpeakersMic),
+            [MicDecision::Keep, MicDecision::Keep, MicDecision::Keep]
         );
     }
 }

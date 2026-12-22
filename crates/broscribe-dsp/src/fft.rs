@@ -1,6 +1,6 @@
 //! FFT convolution, GCC-PHAT cross-correlation and fractional interpolation.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -52,17 +52,25 @@ pub fn gcc_phat(reference: &[f32], signal: &[f32], max_lag: usize) -> Option<Cor
 struct Plans {
     len: usize,
     forward: Arc<dyn Fft<f32>>,
-    inverse: Arc<dyn Fft<f32>>,
+    inverse_half: Arc<dyn Fft<f32>>,
+    /// Twiddle factors `exp(+i * 2*pi*k / len)` for `k = 0..len/2`, used to
+    /// unpack the Hermitian cross-spectrum into a half-length real IFFT.
+    twiddles: Vec<Complex32>,
 }
 
 /// [`gcc_phat`] state kept across searches: a run of equal-length windows
 /// plans its FFTs once and reuses its buffers. Results equal [`gcc_phat`]'s.
+///
+/// Exploits real-valued inputs: packs both `reference` and `signal` into one
+/// complex forward FFT of length `n` (`z = ref + i * sig`), then computes the
+/// real inverse FFT in-place in `cross[..n/2]` using a single complex IFFT of
+/// length `n / 2`.
 pub(crate) struct Correlator {
     planner: FftPlanner<f32>,
     plans: Option<Plans>,
-    reference: Vec<Complex32>,
     cross: Vec<Complex32>,
     scratch: Vec<Complex32>,
+    mags: Vec<f64>,
 }
 
 impl Correlator {
@@ -70,31 +78,39 @@ impl Correlator {
         Self {
             planner: FftPlanner::new(),
             plans: None,
-            reference: Vec::new(),
             cross: Vec::new(),
             scratch: Vec::new(),
+            mags: Vec::new(),
         }
     }
 
-    /// Plans for length `n`, replanning only when the length changes.
-    fn plans(&mut self, n: usize) -> (Arc<dyn Fft<f32>>, Arc<dyn Fft<f32>>) {
-        if let Some(p) = &self.plans
-            && p.len == n
-        {
-            return (Arc::clone(&p.forward), Arc::clone(&p.inverse));
+    /// Ensures plans, twiddles and scratch buffer exist for power-of-two `n >= 4`.
+    fn ensure_plans(&mut self, n: usize) {
+        if self.plans.as_ref().is_some_and(|p| p.len == n) {
+            return;
         }
+        let half = n / 2;
         let forward = self.planner.plan_fft_forward(n);
-        let inverse = self.planner.plan_fft_inverse(n);
+        let inverse_half = self.planner.plan_fft_inverse(half);
         let scratch = forward
             .get_inplace_scratch_len()
-            .max(inverse.get_inplace_scratch_len());
+            .max(inverse_half.get_inplace_scratch_len());
         self.scratch.resize(scratch, Complex32::new(0.0, 0.0));
+        // Only compute `0..=half/2`: by half-angle symmetry,
+        // `twiddles[half - k] == -twiddles[k].conj()`.
+        let quarter = half / 2;
+        let mut twiddles = Vec::with_capacity(quarter + 1);
+        let step = 2.0 * std::f64::consts::PI / n as f64;
+        for k in 0..=quarter {
+            let (s, c) = (step * k as f64).sin_cos();
+            twiddles.push(Complex32::new(c as f32, s as f32));
+        }
         self.plans = Some(Plans {
             len: n,
-            forward: Arc::clone(&forward),
-            inverse: Arc::clone(&inverse),
+            forward,
+            inverse_half,
+            twiddles,
         });
-        (forward, inverse)
     }
 
     /// [`gcc_phat`] with this correlator's plans and buffers.
@@ -104,31 +120,40 @@ impl Correlator {
         signal: &[f32],
         max_lag: usize,
     ) -> Option<Correlation> {
-        let (n, inverse) = self.cross_spectrum(reference, signal)?;
-        let cross = &mut self.cross;
-        let mean_mag = cross.iter().map(|c| c.norm()).sum::<f32>() / n as f32;
-        if mean_mag.is_nan() || mean_mag <= 0.0 {
+        let n = self.cross_spectrum(reference, signal, max_lag, true)?;
+        let half = n / 2;
+        self.mags.clear();
+        self.mags.reserve(half + 1);
+        let mut mag_sum = 0.0f64;
+        for (k, c) in self.cross[..=half].iter().enumerate() {
+            // `f64` norm_sqr never overflows or subnormals for any finite `f32`
+            // (max^2 ≈ 1.15e77, min_subnormal^2 ≈ 2e-90), compiling to hardware
+            // `fsqrt` with full precision and no branchy fallback.
+            let (re, im) = (f64::from(c.re), f64::from(c.im));
+            let mag = (re * re + im * im).sqrt();
+            let weight = if k == 0 || k == half { 1.0 } else { 2.0 };
+            mag_sum += mag * weight;
+            self.mags.push(mag);
+        }
+        let mean_mag = mag_sum / n as f64;
+        if !mean_mag.is_finite() || mean_mag <= 0.0 {
             return None;
         }
         // Magnitude floor: bins with almost no energy carry noise only, so
-        // they are not lifted to unit weight.
+        // they are not lifted to unit weight. Computing `1.0 / denom` in `f64`
+        // keeps even subnormal `f32` cross-spectra exact and finite.
         let floor = mean_mag * 1e-3;
-        for c in cross.iter_mut() {
-            let mag = c.norm().max(floor);
-            *c /= mag;
+        for (c, &mag) in self.cross[..=half].iter_mut().zip(&self.mags) {
+            let inv = 1.0 / mag.max(floor);
+            c.re = (f64::from(c.re) * inv) as f32;
+            c.im = (f64::from(c.im) * inv) as f32;
         }
-        inverse.process_with_scratch(cross, &mut self.scratch);
-        let cross = &self.cross;
-        let max_lag = max_lag.min(n / 2 - 1) as i64;
-        let at = |lag: i64| -> f32 {
-            let idx = if lag >= 0 {
-                lag as usize
-            } else {
-                (n as i64 + lag) as usize
-            };
-            cross[idx].re / n as f32
-        };
-        let mut best_lag = 0i64;
+        self.inverse_real(n);
+        let half_buf = &self.cross[..half];
+        let inv_scale = 1.0 / half as f32;
+        let max_lag = max_lag.min(half - 1) as isize;
+        let at = |lag: isize| real_at(half_buf, n, lag) * inv_scale;
+        let mut best_lag = 0isize;
         let mut best = f32::NEG_INFINITY;
         for lag in -max_lag..=max_lag {
             let v = at(lag);
@@ -173,53 +198,146 @@ impl Correlator {
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let (n, inverse) = self.cross_spectrum(reference, signal)?;
-        inverse.process_with_scratch(&mut self.cross, &mut self.scratch);
-        let max_lag = max_lag.min(n / 2 - 1) as isize;
+        let n = self.cross_spectrum(reference, signal, max_lag, false)?;
+        let half = n / 2;
+        self.inverse_real(n);
+        let max_lag = max_lag.min(half - 1) as isize;
         let min_lag = min_lag.max(-max_lag);
         if min_lag > max_lag {
             return None;
         }
+        let half_buf = &self.cross[..half];
         let mut best = 0.0f64;
         for lag in min_lag..=max_lag {
-            let index = if lag >= 0 {
-                lag as usize
-            } else {
-                n - lag.unsigned_abs()
-            };
-            best = best.max(f64::from(self.cross[index].re).abs());
+            best = best.max(f64::from(real_at(half_buf, n, lag)).abs());
         }
-        Some(best / (n as f64 * scale))
+        Some(best / (half as f64 * scale))
     }
 
+    /// Computes the Hermitian cross-spectrum `S[k] * conj(R[k])` for `k = 0..=n/2`
+    /// in `self.cross[..=n/2]` using a single forward complex FFT of length `n`.
+    /// When `full_pad` is true (GCC-PHAT), pads to `(ref + sig).next_power_of_two()`
+    /// because PHAT whitening spreads impulse-response support globally and a
+    /// shorter circular length can cancel genuine peaks. When `full_pad` is false
+    /// (unwhitened linear amplitude correlation), sizes `n` to
+    /// `min(max(ref, sig) + max_lag + 1, ref + sig)` (exact for all linear lags
+    /// in `-max_lag..=max_lag`, since wrapped indices lie past `max(ref, sig)`),
+    /// halving FFT size and buffer RAM on long windows.
     fn cross_spectrum(
         &mut self,
         reference: &[f32],
         signal: &[f32],
-    ) -> Option<(usize, Arc<dyn Fft<f32>>)> {
-        if reference.is_empty() || signal.is_empty() {
+        max_lag: usize,
+        full_pad: bool,
+    ) -> Option<usize> {
+        if reference.is_empty()
+            || signal.is_empty()
+            || !reference.iter().any(|&x| x != 0.0)
+            || !signal.iter().any(|&x| x != 0.0)
+        {
             return None;
         }
-        let n = (reference.len() + signal.len()).next_power_of_two();
-        let (forward, inverse) = self.plans(n);
-        fill_padded(&mut self.reference, reference, n);
-        fill_padded(&mut self.cross, signal, n);
-        forward.process_with_scratch(&mut self.reference, &mut self.scratch);
-        forward.process_with_scratch(&mut self.cross, &mut self.scratch);
-        for (s, r) in self.cross.iter_mut().zip(&self.reference) {
-            *s *= r.conj();
+        let full_n = reference.len().saturating_add(signal.len());
+        let min_n = if full_pad {
+            full_n
+        } else {
+            reference
+                .len()
+                .max(signal.len())
+                .saturating_add(max_lag)
+                .saturating_add(1)
+                .min(full_n)
+        };
+        let n = min_n.next_power_of_two().max(4);
+        self.ensure_plans(n);
+        let zero = Complex32::new(0.0, 0.0);
+        if self.cross.len() != n {
+            self.cross.resize(n, zero);
         }
-        Some((n, inverse))
+        // Single fused pass over both inputs instead of clearing + 2 strided passes.
+        let common = reference.len().min(signal.len());
+        for ((dst, &r), &s) in self.cross[..common].iter_mut().zip(reference).zip(signal) {
+            *dst = Complex32::new(r, s);
+        }
+        for (dst, &r) in self.cross[common..reference.len()]
+            .iter_mut()
+            .zip(&reference[common..])
+        {
+            *dst = Complex32::new(r, 0.0);
+        }
+        for (dst, &s) in self.cross[common..signal.len()]
+            .iter_mut()
+            .zip(&signal[common..])
+        {
+            *dst = Complex32::new(0.0, s);
+        }
+        self.cross[reference.len().max(signal.len())..].fill(zero);
+        let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
+        forward.process_with_scratch(&mut self.cross, &mut self.scratch);
+        let half = n / 2;
+        let z0 = self.cross[0];
+        self.cross[0] = Complex32::new(z0.im * z0.re, 0.0);
+        let zh = self.cross[half];
+        self.cross[half] = Complex32::new(zh.im * zh.re, 0.0);
+        for k in 1..half {
+            let zk = self.cross[k];
+            let znk = self.cross[n - k].conj();
+            let r_k = (zk + znk) * 0.5;
+            let s_k = Complex32::new(0.5 * (zk.im - znk.im), -0.5 * (zk.re - znk.re));
+            self.cross[k] = s_k * r_k.conj();
+        }
+        Some(n)
+    }
+
+    /// Computes the real inverse FFT of Hermitian `self.cross[0..=n/2]` in place
+    /// inside `self.cross[0..n/2]` (even indices in `.re`, odd in `.im`, scaled
+    /// by `n/2`), eliminating a separate `half_buf` allocation.
+    fn inverse_real(&mut self, n: usize) {
+        let half = n / 2;
+        let quarter = half / 2;
+        let plans = self.plans.as_ref().expect("planned");
+        let inverse_half = Arc::clone(&plans.inverse_half);
+        let twiddles = &plans.twiddles;
+
+        #[inline(always)]
+        fn unpack_pair(a: Complex32, b: Complex32, tw: Complex32) -> Complex32 {
+            let b_conj = b.conj();
+            let even = (a + b_conj) * 0.5;
+            let odd_rot = (a - b_conj) * 0.5 * tw;
+            Complex32::new(even.re - odd_rot.im, even.im + odd_rot.re)
+        }
+
+        // k = 0 pairs X[0] with conj(X[half]), twiddle = 1.
+        self.cross[0] = unpack_pair(self.cross[0], self.cross[half], Complex32::new(1.0, 0.0));
+
+        // Pair k with half - k in-place using twiddles[half - k] = -twiddles[k].conj().
+        for k in 1..quarter {
+            let xk = self.cross[k];
+            let xmk = self.cross[half - k];
+            let tw = twiddles[k];
+            self.cross[k] = unpack_pair(xk, xmk, tw);
+            self.cross[half - k] = unpack_pair(xmk, xk, Complex32::new(-tw.re, tw.im));
+        }
+
+        // Midpoint k = half / 2 pairs with itself (half >= 2 is always even).
+        if quarter > 0 {
+            let xm = self.cross[quarter];
+            self.cross[quarter] = unpack_pair(xm, xm, twiddles[quarter]);
+        }
+
+        inverse_half.process_with_scratch(&mut self.cross[..half], &mut self.scratch);
     }
 }
 
-/// `x` zero-padded to `n` complex samples in a reused buffer.
-fn fill_padded(buf: &mut Vec<Complex32>, x: &[f32], n: usize) {
-    buf.clear();
-    buf.resize(n, Complex32::new(0.0, 0.0));
-    for (dst, &src) in buf.iter_mut().zip(x) {
-        dst.re = src;
-    }
+#[inline(always)]
+fn real_at(half_buf: &[Complex32], n: usize, lag: isize) -> f32 {
+    let idx = if lag >= 0 {
+        lag as usize
+    } else {
+        n - lag.unsigned_abs()
+    };
+    let c = half_buf[idx >> 1];
+    if idx & 1 == 0 { c.re } else { c.im }
 }
 
 fn padded(x: &[f32], n: usize) -> Vec<Complex32> {
@@ -231,33 +349,131 @@ fn padded(x: &[f32], n: usize) -> Vec<Complex32> {
 }
 
 /// Half-width of the windowed-sinc interpolator (taps = 2 × this).
-const SINC_HALF: i64 = 16;
+const SINC_HALF: usize = 16;
+const SINC_TAPS: usize = SINC_HALF * 2;
+/// Oversampled phase steps per sample for the polyphase sinc table.
+const INTERP_PHASES: usize = 512;
 
-/// Value of `x` at fractional position `pos` (Hann-windowed sinc, zeros
-/// outside the buffer).
-pub(crate) fn interpolate(x: &[f32], pos: f64) -> f32 {
+pub(crate) type SincTable = [[f32; SINC_TAPS]; INTERP_PHASES + 1];
+
+/// Precomputed Hann-windowed sinc weights for fractional offsets `q / INTERP_PHASES`
+/// (`q = 0..=INTERP_PHASES`), linearly interpolated between adjacent rows.
+/// Endpoints `q == 0` and `q == INTERP_PHASES` store exact Kronecker deltas so
+/// integer sample positions hit exact sample values without a per-sample branch.
+static SINC_TABLE: LazyLock<Box<SincTable>> = LazyLock::new(|| {
+    let half = SINC_HALF as f64;
+    let mut table = vec![[0.0f32; SINC_TAPS]; INTERP_PHASES + 1];
+    for (q, row) in table.iter_mut().enumerate() {
+        if q == 0 {
+            row[SINC_HALF - 1] = 1.0;
+            continue;
+        }
+        if q == INTERP_PHASES {
+            row[SINC_HALF] = 1.0;
+            continue;
+        }
+        let frac = q as f64 / INTERP_PHASES as f64;
+        for (idx, weight) in row.iter_mut().enumerate() {
+            let k = idx as i64 - (SINC_HALF as i64 - 1);
+            let t = k as f64 - frac;
+            let w = if t.abs() < 1e-12 {
+                1.0
+            } else if t.abs() >= half {
+                0.0
+            } else {
+                let sinc = (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t);
+                let window = 0.5 * (1.0 + (std::f64::consts::PI * t / half).cos());
+                sinc * window
+            };
+            *weight = w as f32;
+        }
+    }
+    table
+        .into_boxed_slice()
+        .try_into()
+        .expect("fixed phase rows")
+});
+
+#[inline]
+pub(crate) fn sinc_table() -> &'static SincTable {
+    &SINC_TABLE
+}
+
+/// 8-lane unrolled dual dot product over `SINC_TAPS = 32` (`4 × 8` lanes, no
+/// remainder) so LLVM auto-vectorizes to NEON/AVX2 FMA instructions.
+#[inline(always)]
+fn dot_lerp_32(
+    src: &[f32; SINC_TAPS],
+    w0: &[f32; SINC_TAPS],
+    w1: &[f32; SINC_TAPS],
+    alpha: f32,
+) -> f32 {
+    let mut acc0 = [0.0f32; 8];
+    let mut acc1 = [0.0f32; 8];
+    let mut i = 0usize;
+    while i < SINC_TAPS {
+        for lane in 0..8 {
+            let s = src[i + lane];
+            acc0[lane] += s * w0[i + lane];
+            acc1[lane] += s * w1[i + lane];
+        }
+        i += 8;
+    }
+    let a0 =
+        ((acc0[0] + acc0[1]) + (acc0[2] + acc0[3])) + ((acc0[4] + acc0[5]) + (acc0[6] + acc0[7]));
+    let a1 =
+        ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3])) + ((acc1[4] + acc1[5]) + (acc1[6] + acc1[7]));
+    a0 + alpha * (a1 - a0)
+}
+
+/// Fills `out` with Hann-windowed sinc interpolated values of `x` at
+/// `base + i * step` (`i = 0..out.len()`), hoisting the table lookup once.
+pub(crate) fn interpolate_linear_range(x: &[f32], base: f64, step: f64, out: &mut [f32]) {
+    let table = sinc_table();
+    let len = x.len() as i64;
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = interpolate_with_table(x, len, base + i as f64 * step, table);
+    }
+}
+
+#[inline(always)]
+fn interpolate_with_table(x: &[f32], len: i64, pos: f64, table: &SincTable) -> f32 {
     let base = pos.floor();
     let frac = pos - base;
     let base = base as i64;
-    let get = |i: i64| -> f64 {
-        if i < 0 || i >= x.len() as i64 {
-            0.0
-        } else {
-            x[i as usize] as f64
+    let scaled = frac * INTERP_PHASES as f64;
+    let q = (scaled as usize).min(INTERP_PHASES - 1);
+    let alpha = (scaled - q as f64) as f32;
+    let w0 = &table[q];
+    let w1 = &table[q + 1];
+
+    let start = base - (SINC_HALF as i64 - 1);
+    if start >= 0 && (start as usize) + SINC_TAPS <= x.len() {
+        let src: &[f32; SINC_TAPS] = x[start as usize..start as usize + SINC_TAPS]
+            .try_into()
+            .unwrap();
+        return dot_lerp_32(src, w0, w1, alpha);
+    }
+
+    let (mut a0, mut a1) = (0.0f32, 0.0f32);
+    for i in 0..SINC_TAPS {
+        let idx = start + i as i64;
+        if idx >= 0 && idx < len {
+            let s = x[idx as usize];
+            a0 += s * w0[i];
+            a1 += s * w1[i];
         }
-    };
-    if frac < 1e-9 {
-        return get(base) as f32;
     }
-    let half = SINC_HALF as f64;
-    let mut acc = 0.0f64;
-    for k in -(SINC_HALF - 1)..=SINC_HALF {
-        let t = k as f64 - frac;
-        let sinc = (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t);
-        let window = 0.5 * (1.0 + (std::f64::consts::PI * t / half).cos());
-        acc += get(base + k) * sinc * window;
-    }
-    acc as f32
+    a0 + alpha * (a1 - a0)
+}
+
+/// Value of `x` at fractional position `pos` (Hann-windowed sinc, zeros
+/// outside the buffer). Uses a precomputed polyphase table with linear
+/// interpolation between phases (zero trig calls per sample).
+#[cfg(any(test, feature = "fixtures"))]
+#[inline]
+pub(crate) fn interpolate(x: &[f32], pos: f64) -> f32 {
+    interpolate_with_table(x, x.len() as i64, pos, sinc_table())
 }
 
 #[cfg(test)]
@@ -387,9 +603,21 @@ mod tests {
         let mut correlator = Correlator::new();
         for (from, to) in spans {
             let (r, s) = (&system[from..to], &mic[from..to]);
+            let reused = correlator.correlate(r, s, 1_000);
+            let fresh = gcc_phat(r, s, 1_000);
+            assert_eq!(reused, fresh, "{from}..{to}");
             let expected = planned_per_call(r, s, 1_000);
-            assert_eq!(correlator.correlate(r, s, 1_000), expected, "{from}..{to}");
-            assert_eq!(gcc_phat(r, s, 1_000), expected, "{from}..{to}");
+            match (reused, expected) {
+                (Some(a), Some(b)) => {
+                    assert!((a.lag - b.lag).abs() < 1e-5, "{from}..{to}: {a:?} vs {b:?}");
+                    assert!(
+                        (a.peak - b.peak).abs() < 1e-5,
+                        "{from}..{to}: {a:?} vs {b:?}"
+                    );
+                }
+                (None, None) => {}
+                other => panic!("{from}..{to}: {other:?}"),
+            }
         }
         // The silent window has no correlation; the others find the delay.
         let (r, s) = (&system[16_000..24_000], &mic[16_000..24_000]);
@@ -397,7 +625,113 @@ mod tests {
         let (r, s) = (&system[..8_000], &mic[..8_000]);
         let c = correlator.correlate(r, s, 1_000).unwrap();
         assert!((c.lag - 211.0).abs() < 0.1, "{c:?}");
+        // Full-padded GCC-PHAT matches the per-call reference tightly even
+        // when `max(ref, sig) + max_lag + 1` would fit in a smaller power of two.
+        let (r, s) = (&system[..12_000], &mic[..12_000]);
+        let reused = correlator.correlate(r, s, 1_000).unwrap();
+        let full = planned_per_call(r, s, 1_000).unwrap();
+        assert!(
+            (reused.lag - full.lag).abs() < 1e-5,
+            "{reused:?} vs {full:?}"
+        );
+        assert!(
+            (reused.peak - full.peak).abs() < 1e-5,
+            "{reused:?} vs {full:?}"
+        );
         assert_eq!(correlator.correlate(&[], &mic[..10], 1_000), None);
+    }
+
+    #[test]
+    fn gcc_phat_preserves_peak_under_full_padding_counterexample() {
+        // Two-impulse sequence where shortening the FFT from 2^20 to 2^19
+        // causes circular wrap-around in PHAT whitening to cancel the true-lag
+        // peak to zero. Full `(ref + sig)` padding must retain the peak.
+        let len = 480_000usize;
+        let delay = 1_600usize;
+        let mut reference = vec![0.0f32; len];
+        let mut signal = vec![0.0f32; len];
+        reference[0] = 1.0;
+        reference[262_144] = 0.8;
+        signal[delay] = 0.7;
+        signal[262_144 + delay] = 1.0;
+
+        let c = gcc_phat(&reference, &signal, 8_000).expect("gcc-phat peak");
+        assert!((c.lag - delay as f64).abs() < 1e-2, "{c:?}");
+        assert!(c.peak > 0.4, "expected strong peak ~0.48, got {c:?}");
+    }
+
+    #[test]
+    fn gcc_phat_subnormal_cross_spectrum_stays_finite() {
+        // 1) Cross-spectrum magnitudes around 4.5e-23 (whose f32 norm_sqr ~2e-45
+        //    is subnormal): f64 norm calculation must preserve full precision
+        //    so identical 6.7e-12 impulses produce a unit peak ~1.0.
+        let mut ref_mid = vec![0.0f32; 256];
+        let mut sig_mid = vec![0.0f32; 256];
+        ref_mid[32] = 6.7e-12;
+        sig_mid[32] = 6.7e-12;
+        let c_mid = gcc_phat(&ref_mid, &sig_mid, 64).expect("mid subnormal peak");
+        assert!(c_mid.lag.abs() < 1e-3, "{c_mid:?}");
+        assert!(
+            (c_mid.peak - 1.0).abs() < 1e-4,
+            "expected unit peak ~1.0, got {c_mid:?}"
+        );
+
+        // 2) Tiny 1e-20 inputs produce ~1e-40 cross-spectrum magnitudes where
+        //    `1.0f32 / denom` would overflow to +Inf; f64 whitening keeps the
+        //    reciprocal finite so DC/Nyquist zeros never become NaN.
+        let mut reference = vec![0.0f32; 256];
+        let mut signal = vec![0.0f32; 256];
+        reference[32] = 1e-20;
+        signal[72] = 1e-20;
+
+        let c = gcc_phat(&reference, &signal, 64).expect("finite peak");
+        assert!(c.lag.is_finite() && (c.lag - 40.0).abs() < 1e-2, "{c:?}");
+        assert!(c.peak.is_finite() && c.peak > 0.5, "{c:?}");
+
+        // 3) Ultra-subnormal inputs where an f32 `floor = mean_mag * 1e-3`
+        //    would underflow to 0.0 alongside exact-zero FFT bins (alternating
+        //    +a/-a has DC=0): f64 floor stays strictly positive, avoiding NaN.
+        let mut ref_ultra = vec![0.0f32; 64];
+        let mut sig_ultra = vec![0.0f32; 64];
+        ref_ultra[8] = 1e-21;
+        ref_ultra[9] = -1e-21;
+        sig_ultra[16] = 1e-21;
+        sig_ultra[17] = -1e-21;
+        let c_ultra = gcc_phat(&ref_ultra, &sig_ultra, 16).expect("ultra-subnormal peak");
+        assert!(
+            c_ultra.lag.is_finite() && (c_ultra.lag - 8.0).abs() < 1e-2,
+            "{c_ultra:?}"
+        );
+        assert!(
+            c_ultra.peak.is_finite() && c_ultra.peak > 0.5,
+            "{c_ultra:?}"
+        );
+    }
+
+    #[test]
+    fn amplitude_correlation_shortened_fft_matches_direct_linear_correlation() {
+        let (system, mic, _) = windows();
+        let (r, s) = (&system[..12_000], &mic[..12_000]);
+        let max_lag = 500usize;
+        let mut correlator = Correlator::new();
+        let fft_val = correlator
+            .amplitude_correlation(r, s, 0, max_lag)
+            .expect("amplitude correlation");
+        let energy = |xs: &[f32]| xs.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        let scale = (energy(r) * energy(s)).sqrt();
+        let mut direct = 0.0f64;
+        for lag in 0..=max_lag {
+            let dot: f64 = r[..r.len() - lag]
+                .iter()
+                .zip(&s[lag..])
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            direct = direct.max(dot.abs() / scale);
+        }
+        assert!(
+            (fft_val - direct).abs() < 1e-5,
+            "fft {fft_val} vs direct {direct}"
+        );
     }
 
     /// Non-default timing harness:
@@ -429,7 +763,16 @@ mod tests {
             })
             .collect();
         let reused_time = started.elapsed();
-        assert_eq!(reused, per_call);
+        for (a, b) in reused.iter().zip(&per_call) {
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    assert!((a.lag - b.lag).abs() < 1e-5, "{a:?} vs {b:?}");
+                    assert!((a.peak - b.peak).abs() < 1e-5, "{a:?} vs {b:?}");
+                }
+                (None, None) => {}
+                other => panic!("{other:?}"),
+            }
+        }
         eprintln!("{count} windows of 30 s: per call {per_call_time:?}, reused {reused_time:?}");
     }
 }

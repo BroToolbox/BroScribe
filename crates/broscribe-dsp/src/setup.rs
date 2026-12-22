@@ -265,10 +265,13 @@ impl SetupRules {
         Ok(rules)
     }
 
-    /// The embedded default table.
+    /// The embedded default table (parsed once and cached).
     pub fn builtin() -> Self {
-        Self::from_toml_str(BUILTIN_RULES_TOML)
-            .unwrap_or_else(|e| panic!("embedded setup_rules.toml is invalid: {e}"))
+        static BUILTIN: std::sync::LazyLock<SetupRules> = std::sync::LazyLock::new(|| {
+            SetupRules::from_toml_str(BUILTIN_RULES_TOML)
+                .unwrap_or_else(|e| panic!("embedded setup_rules.toml is invalid: {e}"))
+        });
+        BUILTIN.clone()
     }
 
     /// `user` rules tried before these; `user`'s fallback wins.
