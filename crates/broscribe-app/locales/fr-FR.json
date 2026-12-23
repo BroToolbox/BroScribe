@@ -3834,6 +3834,7 @@
   "common.command_unexpected_answer": "La commande de BroScribe a renvoyé une réponse inattendue.",
   "settings.title": "Réglages",
   "settings.landmark_aria": "Réglages de BroScribe",
+  "settings.search": "Rechercher dans les réglages",
   "settings.panes_aria": "Sections des réglages",
   "settings.back_to_app": "Retour à l’application",
   "settings.back_to_app_shortcut": "esc",

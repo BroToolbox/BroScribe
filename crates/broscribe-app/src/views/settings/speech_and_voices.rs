@@ -206,9 +206,10 @@ impl SettingsView {
                 kit::stack()
                     .items_stretch()
                     .gap(kit::SPACE_HALF)
-                    .child(heading(
+                    .child(super::search::section_heading(
                         "settings-your-voice",
                         i18n::t_in(locale, Key::SettingsSpeechYourVoiceHeading),
+                        cx,
                     ))
                     .child(muted(
                         "settings-your-voice-note",

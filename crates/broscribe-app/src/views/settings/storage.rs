@@ -429,9 +429,10 @@ impl SettingsView {
         let Some(snapshot) = self.disk_use.as_ref() else {
             return kit::stack()
                 .items_stretch()
-                .child(heading(
+                .child(super::search::section_heading(
                     "storage-disk-use",
                     i18n::t_in(locale, Key::SettingsStorageDiskUseHeading),
+                    cx,
                 ))
                 .child(kit::status_line(
                     "storage-disk-use-value",
@@ -523,9 +524,10 @@ impl SettingsView {
                     .justify_between()
                     .gap(kit::SPACE_2)
                     .w_full()
-                    .child(heading(
+                    .child(super::search::section_heading(
                         "storage-disk-use",
                         i18n::t_in(locale, Key::SettingsStorageDiskUseHeading),
+                        cx,
                     ))
                     .child(
                         text_line("storage-disk-use-total", Role::Label, total_text)

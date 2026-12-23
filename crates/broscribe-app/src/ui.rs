@@ -104,6 +104,7 @@ use crate::views::library::{LibraryEvent, LibraryPlace, LibraryView};
 use crate::views::meeting::{MeetingView, MeetingWriteResult};
 use crate::views::people::PeopleView;
 use crate::views::review::{ReviewTab, ReviewView};
+use crate::views::settings::{self, SettingsPageFollowUp};
 use crate::views::setup::{self, SetupDeps};
 
 /// How often an open window checks whether the local day changed.
@@ -982,7 +983,6 @@ impl MainWindow {
         self.navigate_history(forward, window, cx);
     }
 
-    #[cfg(test)]
     pub(crate) fn scroll_settings_sidebar_to(&self, page: SettingsPage) {
         self.settings_list_scroll
             .scroll_to_item(sidebar::settings_sidebar_child_index(page));
@@ -1133,11 +1133,36 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.show_settings_page(page, focus_content, SettingsPageFollowUp::None, window, cx)
+    }
+
+    /// Shows what a search in Settings found: a page, or a section of one.
+    pub(crate) fn open_settings_result(
+        &mut self,
+        result: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((page, follow_up)) = settings::search_result(result)
+            && self.show_settings_page(page, true, follow_up, window, cx)
+        {
+            self.scroll_settings_sidebar_to(page);
+        }
+    }
+
+    fn show_settings_page(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        follow_up: SettingsPageFollowUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(settings) = self.settings.clone() else {
             return false;
         };
         let switched = settings.update(cx, |view, cx| {
-            view.request_page(page, focus_content, window, cx)
+            view.request_page_with_follow_up(page, focus_content, follow_up, window, cx)
         });
         let has_dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
         if self.sidebar_open_narrow && ((focus_content && switched) || (!switched && has_dialog)) {

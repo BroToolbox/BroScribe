@@ -1565,7 +1565,7 @@ pub(super) fn settings_section(
             kit::stack()
                 .items_stretch()
                 .gap(kit::SPACE_HALF)
-                .child(heading(heading_id, title))
+                .child(super::search::section_heading(heading_id, title, cx))
                 .when_some(subtitle, |el, (id, text)| el.child(muted(id, text, cx))),
         )
         .child(card)

@@ -79,6 +79,7 @@ mod privacy;
 mod recording;
 mod render;
 mod render_maintenance;
+mod search;
 mod speaker_grouping;
 mod speaker_naming;
 mod speech_and_voices;
@@ -87,6 +88,7 @@ mod storage;
 mod summaries;
 mod uninstall;
 use general::LoginError;
+pub(crate) use search::{search_options, search_result};
 use speaker_grouping::SpeakerGroupingEditor;
 use speaker_naming::SpeakerNamingEditor;
 #[cfg(test)]
@@ -1552,6 +1554,8 @@ pub(crate) enum SettingsPageFollowUp {
     WordList,
     YourVoice,
     CheckUpdates,
+    /// The heading of a section, from a search in Settings.
+    Section(&'static str),
 }
 
 #[derive(Default)]
@@ -2653,6 +2657,7 @@ impl SettingsView {
             SettingsPageFollowUp::YourVoice => {
                 self.focus_your_voice(window, cx);
             }
+            SettingsPageFollowUp::Section(id) => self.focus_section(id, window, cx),
             SettingsPageFollowUp::CheckUpdates => {
                 if focus_content {
                     self.focus_first_control(window, cx);

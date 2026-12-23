@@ -387,9 +387,10 @@ impl SettingsView {
             Some(AgentStatusSnapshot::Stopped | AgentStatusSnapshot::Unreachable)
         );
         settings_group(cx)
-            .child(heading(
+            .child(super::search::section_heading(
                 "settings-agent-heading",
                 t_in(locale, Key::SettingsAgentHeading),
+                cx,
             ))
             .child(muted(
                 "settings-agent-help",
@@ -839,9 +840,10 @@ impl SettingsView {
                         ))),
                 ),
             settings_group(cx)
-                .child(heading(
+                .child(super::search::section_heading(
                     "settings-support-heading",
                     t_in(locale, Key::MaintenanceSupport),
+                    cx,
                 ))
                 .child(muted(
                     "settings-diagnostics-help",

@@ -4041,6 +4041,7 @@
   "common.command_unexpected_answer": "BroScribe's command returned an unexpected answer.",
   "settings.title": "Settings",
   "settings.landmark_aria": "BroScribe settings",
+  "settings.search": "Search settings",
   "settings.panes_aria": "Settings panes",
   "settings.back_to_app": "Back to app",
   "settings.back_to_app_shortcut": "esc",
