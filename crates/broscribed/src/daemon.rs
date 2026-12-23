@@ -2550,7 +2550,9 @@ fn record_auto_stop(s: &Arc<Shared>, params: RecordAutoStopParams) -> Result<Val
             // The linked call's reader replaces any earlier one; without one
             // the status reports the microphone fallback only.
             let app = active.auto_stop.app().map(|a| a.app_id.clone());
-            active.reader = crate::readers::resolve_for(s, app.as_deref());
+            active.reader = crate::readers::resolve_for(s, app.as_deref())
+                .first()
+                .cloned();
             crate::readers::new_incarnation(s, active);
             if active.reader.is_none() {
                 s.bus.publish(Event::StopReader {
@@ -4738,7 +4740,9 @@ fn start_recording(
         started_at,
         title: params.title,
         marks: VecDeque::new(),
-        reader: crate::readers::resolve_for(s, params.app.as_deref()),
+        reader: crate::readers::resolve_for(s, params.app.as_deref())
+            .first()
+            .cloned(),
         app: params.app,
         observed_roster: Vec::new(),
         expected_roster: Vec::new(),
@@ -11866,6 +11870,51 @@ pub(crate) mod tests {
             Some(current_reader(&d).1),
             issued["reader_generation"].as_u64()
         );
+        d.finish().await;
+    }
+
+    /// A linked call whose reader was not found at the start (the
+    /// microphone list failed) gets it once the list shows its process:
+    /// never a guess between two, and never while paused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_call_gets_the_reader_its_start_could_not_find() {
+        use broscribe_ipc::ReaderStatus;
+        use broscribe_platform::{MicUser, fakes::FakeMicUsageMonitor};
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _sub = d.subscribe();
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(FakeMicUsageMonitor::default()));
+        let session_id = detected_zoom(&d, &calls).await;
+        let mut now = Instant::now();
+        let mut look = |pids: &[u32]| {
+            let user = |pid: &u32| MicUser {
+                pid: *pid,
+                bundle_id: Some("us.zoom.xos".into()),
+                ..Default::default()
+            };
+            d.set_reader_monitor(Arc::new(FakeMicUsageMonitor::new(
+                pids.iter().map(user).collect(),
+            )));
+            now += Duration::from_secs(11);
+            crate::readers::tick_at(&d.shared, now);
+            d.state().recording.unwrap().reader
+        };
+        assert_eq!(look(&[]), Some(ReaderStatus::Unavailable));
+        assert_eq!(look(&[7, 8]), Some(ReaderStatus::Unavailable));
+        let pause = Call::RecordPause {
+            session_id: session_id.clone(),
+        };
+        d.handle(Request::new(pause)).await.outcome.unwrap();
+        assert_eq!(look(&[7]), Some(ReaderStatus::Paused));
+        let resume = Call::RecordResume { session_id };
+        d.handle(Request::new(resume)).await.outcome.unwrap();
+        assert_eq!(
+            d.state().recording.unwrap().reader,
+            Some(ReaderStatus::Unavailable)
+        );
+        assert_eq!(look(&[7, 7]), Some(ReaderStatus::Starting));
+        assert_eq!(current_reader(&d).0.1, 7);
         d.finish().await;
     }
 
