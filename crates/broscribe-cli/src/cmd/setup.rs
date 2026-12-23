@@ -942,6 +942,9 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         || words.is_some()
     {
         config = Config::update(&data_dir, |c| {
+            // What a saved choice still needs (re-embedding, completed
+            // steps) runs even if the request is cancelled after this.
+            ctx.check_request_cancelled()?;
             // 1. Languages.
             if let Some(preferred) = &preferred_languages {
                 c.set_preferred_languages(preferred)?;
@@ -1013,8 +1016,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // 4. Your voice: the Me person.
     let mut self_present = false;
     if name.is_some() || !a.emails.is_empty() {
-        let (me, created) =
-            ops::with_index(&lib, |tx, index| upsert_me(tx, index, name, &a.emails))?;
+        let (me, created) = ops::with_index_checked(
+            &lib,
+            || ctx.check_request_cancelled(),
+            |tx, index| upsert_me(tx, index, name, &a.emails),
+        )?;
         self_present = true;
         config = Config::update(&data_dir, |c| {
             remember_me(c, name, &a.emails);
@@ -1030,8 +1036,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     }
     // 7. People.
     if let Some(contacts) = &contacts {
-        let (created, updated) =
-            ops::with_index(&lib, |tx, index| seed_people(tx, index, contacts))?;
+        let (created, updated) = ops::with_index_checked(
+            &lib,
+            || ctx.check_request_cancelled(),
+            |tx, index| seed_people(tx, index, contacts),
+        )?;
         config = Config::update(&data_dir, |c| {
             mark(c, "people");
             Ok(())

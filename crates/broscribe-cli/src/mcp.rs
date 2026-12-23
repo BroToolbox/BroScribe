@@ -3163,6 +3163,7 @@ impl ServerHandler for Server {
              Live suggestions are provisional. Diagnostics: counts and capabilities. \
              CLI/app: meeting deletion, speaker merges, generation. \
              Long calls support progressToken and cancellation. \
+             A cancelled call gets no answer: read back what it may have changed. \
              Cite meeting ID, offset and speaker. Transcript: meeting://<id>/transcript.md.",
         )
     }
@@ -4670,8 +4671,9 @@ mod tests {
         server: Server,
         requests: mpsc::Receiver<WorkerJob>,
         script: impl FnOnce(RawClient) -> F + Send + 'static,
-    ) where
-        F: Future<Output = ()>,
+    ) -> F::Output
+    where
+        F: Future<Output: Send + 'static>,
     {
         Config::update(&server.data_dir, |config| {
             config.mcp.enabled = Some(true);
@@ -4691,11 +4693,11 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async move { script(RawClient::connect(client_io).await).await });
+                .block_on(async move { script(RawClient::connect(client_io).await).await })
         });
         let (reader, writer) = tokio::io::split(server_io);
         run(deps, server, requests, reader, writer, ServerRuntime::Test).unwrap();
-        client.join().unwrap();
+        client.join().unwrap()
     }
 
     #[test]
@@ -4983,6 +4985,89 @@ mod tests {
         assert!(
             library_files(&lib_dir) == before,
             "the cancelled forget changed the library"
+        );
+    }
+
+    /// Setup and model changes cancelled while another writer holds the
+    /// library and the settings change neither once both are free.
+    #[test]
+    fn setup_and_model_changes_cancelled_while_they_wait_change_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let before = library_files(&lib_dir);
+        let (server, requests) = Server::new(&deps, lib, data_dir.clone());
+        let (holder_lib, data) = (lib_dir.clone(), data_dir.clone());
+        let unchanged = serve_script(&deps, server, requests, move |mut c| async move {
+            let config = || std::fs::read(Config::path(&data)).unwrap();
+            let before = config();
+            let get = json!({ "meeting_id": id.as_str() });
+            // Four writes run at once, so two rounds.
+            for (round, calls) in [
+                vec![
+                    ("import_contacts", json!({ "contacts": [{ "name": "Ana Example", "emails": [] }] })),
+                    ("set_self_person", json!({ "name": "Pia Invented" })),
+                    ("add_words", json!({ "words": ["Synthetic"] })),
+                ],
+                vec![
+                    (
+                        "enroll_voice",
+                        json!({ "meeting_id": id.as_str(), "speaker_id": "S1", "name": "Pia Invented", "confirm": true }),
+                    ),
+                    ("use_model", json!({ "role": "speaker_embedding", "id": "wespeaker-resnet34-lm" })),
+                    ("use_model", json!({ "role": "text_embedding", "id": "off" })),
+                ],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (held_tx, held) = std_mpsc::channel();
+                let (release, release_rx) = std_mpsc::channel::<()>();
+                let (holder_lib, holder_data) = (holder_lib.clone(), data.clone());
+                let holder = std::thread::spawn(move || {
+                    Library::open_existing(&holder_lib)
+                        .unwrap()
+                        .write(|_| {
+                            Config::update(&holder_data, |_| {
+                                held_tx.send(()).unwrap();
+                                let _ = release_rx.recv();
+                                Ok(())
+                            })
+                        })
+                        .unwrap();
+                });
+                held.recv_timeout(BARRIER)
+                    .expect("the other writer holds the library and the settings");
+                let first = 10 * (round as i64 + 1);
+                let ids = first..first + calls.len() as i64;
+                for (id, (tool, args)) in ids.clone().zip(calls) {
+                    c.call(id, tool, args).await;
+                }
+                // Lets the commands reach their locks: too short a wait can
+                // only miss the bug, never fail a correct server.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                for id in ids {
+                    c.cancel(id).await;
+                }
+                c.call(first + 9, "get_meeting", get.clone()).await;
+                c.ok(first + 9).await;
+                release.send(()).unwrap();
+                holder.join().unwrap();
+            }
+            before
+        });
+
+        // The server returns once every command it started has ended.
+        assert!(
+            std::fs::read(Config::path(&data_dir)).unwrap() == unchanged,
+            "a cancelled request changed the settings"
+        );
+        assert!(
+            library_files(&lib_dir) == before,
+            "a cancelled request changed the library"
         );
     }
 
