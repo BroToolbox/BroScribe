@@ -20,18 +20,25 @@ fn quiet(config: &mut Config) {
 }
 
 fn mount<'a>(state: &Entity<AppState>, cx: &'a mut TestAppContext) -> &'a mut VisualTestContext {
+    mount_view(state, cx).1
+}
+
+fn mount_view<'a>(
+    state: &Entity<AppState>,
+    cx: &'a mut TestAppContext,
+) -> (Entity<DictationView>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         crate::ui::theme::init(cx);
         cx.bind_keys(crate::menu::key_bindings(cx));
     });
-    let state = state.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
-        let view = cx.new(|cx| DictationView::new(state, cx));
-        Root::new(view, window, cx)
+    let view = cx.new(|cx| DictationView::new(state.clone(), cx));
+    let (_, vcx) = cx.add_window_view({
+        let view = view.clone();
+        move |window, cx| Root::new(view, window, cx)
     });
     vcx.simulate_resize(size(px(1280.), px(800.)));
     vcx.run_until_parked();
-    vcx
+    (view, vcx)
 }
 
 fn text(vcx: &mut VisualTestContext, id: &str) -> String {
@@ -644,6 +651,46 @@ fn an_unread_history_is_never_called_empty(cx: &mut TestAppContext) {
     std::fs::remove_dir(&recents).unwrap();
     click_id(vcx, retry);
     assert_eq!(shown(vcx), [true, true, false, false]);
+}
+
+#[gpui::test]
+fn the_meter_and_preview_redraw_the_popup_and_not_the_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let (tab, vcx) = mount_view(&state, cx);
+    fakes.controller.update(vcx, |ctl, cx| ctl.try_it(cx));
+    vcx.run_until_parked();
+    let (popup, vcx) = popup(&fakes, false, vcx);
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    assert_eq!(text(vcx, "dictation-popup-bar"), "Listening");
+    let redraws = [0, 0].map(|n| Rc::new(std::cell::Cell::new(n)));
+    let _watch = vcx.update(|_, cx| {
+        let [on_tab, on_popup] = redraws.clone();
+        (
+            cx.observe(&tab, move |_, _| on_tab.set(on_tab.get() + 1)),
+            cx.observe(&popup, move |_, _| on_popup.set(on_popup.get() + 1)),
+        )
+    });
+    for level in [0.2, 0.9].repeat(6) {
+        send(
+            &fakes,
+            LinkEvent::Dictation(DictationEvent::Level {
+                dictation_id: DictationId::generate(),
+                level,
+            }),
+            vcx,
+        );
+    }
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Partial {
+            dictation_id: DictationId::generate(),
+            text: "Synthetic words so far".into(),
+        }),
+        vcx,
+    );
+    assert_eq!(redraws.map(|n| n.get()), [0, 13], "[tab, popup]");
 }
 
 #[gpui::test]

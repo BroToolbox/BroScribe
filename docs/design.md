@@ -1274,9 +1274,10 @@ nonactivating panel (pill at the bottom or top following the theme, or black
 in the camera notch, whose text, controls, search field and row fills use
 their own light-on-black colours in both themes) with no spinner, cursor
 blink, timer or animated wave: level bars change only when the agent reports
-a new level step, and the panel snaps to each state's size. The panel looks like part of the
-notch or not according to the display it was last placed on, wherever the
-pointer goes next. It opens and
+a new level step, and the panel snaps to each state's size. Level steps and
+the live preview reach the popup as `LiveInput` events, so they redraw no other
+view. The panel looks like part of the notch or not according to the display
+it was last placed on, wherever the pointer goes next. It opens and
 closes after the controller's update returns, never from inside it or from
 its own click handlers. The live preview keeps committed words upright and
 the last two tentative words italic and muted. The translation list scrolls

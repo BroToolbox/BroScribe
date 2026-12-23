@@ -29,7 +29,7 @@ use broscribe_platform::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui::{App, AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 
 use self::chime::Cue;
 use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
@@ -236,6 +236,12 @@ pub struct DictationController {
     _watch: Subscription,
     _hotkey_loop: Task<()>,
 }
+
+/// The audio level or the live preview changed. Only the popup shows them, so
+/// they do not notify the controller's other observers.
+pub struct LiveInput;
+
+impl EventEmitter<LiveInput> for DictationController {}
 
 impl DictationController {
     pub fn new(
@@ -786,12 +792,16 @@ impl DictationController {
                     return;
                 }
                 session.level = step;
+                cx.emit(LiveInput);
+                return;
             }
             LinkEvent::Dictation(DictationEvent::Partial { text, .. }) => {
                 if session.phase != Phase::Listening {
                     return;
                 }
                 session.partial = text;
+                cx.emit(LiveInput);
+                return;
             }
             LinkEvent::Dictation(DictationEvent::Processing { .. }) => {
                 if !session.is_active() {

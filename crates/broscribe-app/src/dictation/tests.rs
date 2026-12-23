@@ -476,7 +476,7 @@ fn levels_repaint_only_when_their_step_changes(cx: &mut TestAppContext) {
     let notified = std::rc::Rc::new(std::cell::Cell::new(0));
     let _watch = cx.update(|cx| {
         let notified = notified.clone();
-        cx.observe(&fakes.controller, move |_, _| {
+        cx.subscribe(&fakes.controller, move |_, _: &LiveInput, _| {
             notified.set(notified.get() + 1)
         })
     });
