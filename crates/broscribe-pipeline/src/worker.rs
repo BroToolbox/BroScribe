@@ -2567,11 +2567,8 @@ fn confirm_centroids_job(
         let Some(source) = track_sources.get(&track) else {
             continue;
         };
-        let ranges: Vec<_> = track_targets
-            .iter()
-            .flat_map(|t| &t.turns)
-            .copied()
-            .collect();
+        let turns = track_targets.iter().flat_map(|t| t.turns.clone());
+        let ranges: Vec<_> = turns.collect();
         let Some(samples) =
             models.decode_confirmation_track(env.lib, env.decoders, &snapshot, source, &ranges)?
         else {

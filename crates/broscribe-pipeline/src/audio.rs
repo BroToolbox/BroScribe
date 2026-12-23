@@ -217,13 +217,8 @@ pub fn playback_clip(
 ) -> Result<Option<Vec<f32>>> {
     let tracks = meeting_tracks(meeting);
     let [source] = tracks.as_slice() else {
-        let mut mix = playback_mix(lib, decoders, meeting)?;
-        if clip.end > mix.len() {
-            return Ok(None);
-        }
-        mix.truncate(clip.end);
-        mix.drain(..clip.start);
-        return Ok(Some(mix));
+        let mix = playback_mix(lib, decoders, meeting)?;
+        return Ok(mix.get(clip).map(<[f32]>::to_vec));
     };
     let offset = crate::multitrack::offset_frames(source.offset_s)?;
     let (skip, start) = crate::multitrack::placement(offset, usize::MAX);
@@ -279,18 +274,6 @@ impl KeptSamples {
         Self {
             total: samples.len(),
             parts: vec![(0..usize::MAX, samples)],
-        }
-    }
-
-    fn keep(&mut self, samples: &[f32]) {
-        let (from, to) = (self.total, self.total + samples.len());
-        self.total = to;
-        let first = self.parts.partition_point(|(part, _)| part.end <= from);
-        for (part, kept) in &mut self.parts[first..] {
-            if part.start >= to {
-                break;
-            }
-            kept.extend_from_slice(&samples[part.start.max(from) - from..part.end.min(to) - from]);
         }
     }
 
@@ -359,10 +342,15 @@ impl RangeSink {
 
     fn keep(&mut self) {
         let samples = self.resample.output();
-        let before = self.peak_from.saturating_sub(self.kept.total);
-        let heard = samples.iter().skip(before);
+        let KeptSamples { total, parts } = &mut self.kept;
+        let (from, to) = (*total, *total + samples.len());
+        *total = to;
+        let first = parts.partition_point(|(part, _)| part.end <= from);
+        for (part, kept) in parts[first..].iter_mut().take_while(|(p, _)| p.start < to) {
+            kept.extend_from_slice(&samples[part.start.max(from) - from..part.end.min(to) - from]);
+        }
+        let heard = samples.iter().skip(self.peak_from.saturating_sub(from));
         self.peak = heard.fold(self.peak, |a, b| a.max(b.abs()));
-        self.kept.keep(samples);
         self.resample.discard_output();
     }
 

@@ -236,20 +236,17 @@ fn reembed_in(
             if track_speakers.is_empty() && track_prints.is_empty() {
                 continue;
             }
+            let mut wanted: Vec<_> = track_prints
+                .iter()
+                .flat_map(|(_, vp)| turns_of(vp))
+                .collect();
             let mut speaker_turns = Vec::new();
             for &id in track_speakers {
                 let turns = speaker_centroid_turns(lib, &meeting, id);
                 if let Some(turns) = attempt(&mut failed, turns) {
+                    wanted.extend(&turns);
                     speaker_turns.push((id, turns));
                 }
-            }
-            let mut wanted: Vec<_> = speaker_turns
-                .iter()
-                .flat_map(|(_, turns)| turns)
-                .copied()
-                .collect();
-            for (_, vp) in &track_prints {
-                wanted.extend(vp.source.audio_ranges().map(|[a, b]| (a.into(), b.into())));
             }
             let decoded =
                 decode_meeting_ranges(lib, decoders, &meeting, source, &wanted, &mut checked);
@@ -280,15 +277,9 @@ fn reembed_in(
                 }
             }
             for (person, vp) in track_prints {
-                let turns: Vec<_> = vp
-                    .source
-                    .audio_ranges()
-                    .map(|[a, b]| {
-                        (
-                            f64::from(a) - source.offset_s,
-                            f64::from(b) - source.offset_s,
-                        )
-                    })
+                let turns: Vec<_> = turns_of(&vp)
+                    .into_iter()
+                    .map(|(a, b)| (a - source.offset_s, b - source.offset_s))
                     .collect();
                 match centroid_of(&samples, &turns, embedder)?
                     .map(|c| c.vector())
@@ -428,23 +419,14 @@ fn reembed_in(
             }
             None => continue,
         }
-        let wanted: Vec<_> = clip_vps
-            .iter()
-            .flat_map(|vp| vp.source.audio_ranges())
-            .map(|[a, b]| (a.into(), b.into()))
-            .collect();
+        let wanted: Vec<_> = clip_vps.iter().flat_map(turns_of).collect();
         let decoded = decode_ranges_16k(decoders, &path, &wanted);
         let Some(samples) = attempt(&mut failed, decoded) else {
             continue;
         };
         let mut produced: Vec<(Voiceprint, Voiceprint)> = Vec::with_capacity(clip_vps.len());
         for vp in clip_vps {
-            let turns: Vec<_> = vp
-                .source
-                .audio_ranges()
-                .map(|[a, b]| (f64::from(a), f64::from(b)))
-                .collect();
-            let Some(centroid) = centroid_of(&samples, &turns, embedder)? else {
+            let Some(centroid) = centroid_of(&samples, &turns_of(&vp), embedder)? else {
                 report.voiceprints_kept += 1;
                 continue;
             };
@@ -537,6 +519,12 @@ fn origin_track<'a>(
         .filter(|_| source.speaker_namespace == meeting.speaker_namespace)
         .and_then(|id| meeting.speaker(id))
         .map(|speaker| speaker.track.as_str())
+}
+
+/// The stretches `vp` was learned from, in seconds.
+fn turns_of(vp: &Voiceprint) -> Vec<(f64, f64)> {
+    let ranges = vp.source.audio_ranges();
+    ranges.map(|[a, b]| (a.into(), b.into())).collect()
 }
 
 /// The deterministic ID of `vp`'s new-model counterpart from `origin`.
