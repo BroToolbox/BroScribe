@@ -5,7 +5,7 @@
 //! segment) is used instead of the network when it holds the file. No file
 //! is read past its pinned size. One stop state, made when the pull starts,
 //! holds a finite overall deadline ([`PULL_DEADLINE`] by default) and an
-//! optional cancel flag; it is checked while waiting for the model's lock,
+//! optional cancel check; it is checked while waiting for the model's lock,
 //! before every read while fetching and unpacking, and right before the
 //! install, so a stopped pull removes what it staged and keeps the earlier
 //! install.
@@ -15,7 +15,6 @@ use std::fs::{self, File, TryLockError};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use broscribe_core::fsutil::{create_dir_durable, json_bytes, sync_dir};
@@ -43,7 +42,7 @@ pub const PULL_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// Longest deadline a caller may set; [`pull`] refuses a longer one.
 pub const MAX_PULL_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PullOptions {
     /// `--allow-unverified-license`.
     pub allow_unverified_license: bool,
@@ -55,10 +54,10 @@ pub struct PullOptions {
     /// the model's lock, fetching and unpacking every file, up to the
     /// install. [`PULL_DEADLINE`] by default; at most [`MAX_PULL_DEADLINE`].
     pub deadline: Duration,
-    /// Set from another thread to stop the pull. Checked while waiting for
+    /// Answers `true` to stop the pull. Asked while waiting for
     /// the model's lock, before every read and right before the install; a
     /// read already blocked ends at the deadline or the per-read timeout.
-    pub cancel: Option<Arc<AtomicBool>>,
+    pub cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Default for PullOptions {
@@ -199,12 +198,12 @@ fn lock_model(store: &ModelStore, id: &str, stop: Stop<'_>) -> Result<ModelLock>
 #[derive(Clone, Copy)]
 struct Stop<'a> {
     deadline: Instant,
-    cancel: Option<&'a AtomicBool>,
+    cancel: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
 }
 
 impl Stop<'_> {
     fn check(&self) -> std::io::Result<()> {
-        if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if self.cancel.is_some_and(|cancelled| cancelled()) {
             return Err(std::io::Error::other("the pull was cancelled"));
         }
         if Instant::now() >= self.deadline {
@@ -1093,6 +1092,7 @@ mod tests {
     use super::*;
     use crate::registry::{Registry, Role};
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     thread_local! {
@@ -1100,6 +1100,11 @@ mod tests {
         /// barrier of the unpacking cancellation test.
         static ON_ENTRY: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
         static BEFORE_PUBLISH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    fn raised(flag: &Arc<AtomicBool>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let flag = Arc::clone(flag);
+        Arc::new(move || flag.load(Ordering::Acquire))
     }
 
     pub(super) fn install_boundary() {
@@ -1259,7 +1264,7 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(true));
         let cancelled = PullOptions {
-            cancel: Some(Arc::clone(&cancel)),
+            cancel: Some(raised(&cancel)),
             ..opts(mirror.path())
         };
         let err = pull(&e, data.path(), &cancelled, &mut |_, _| {}, &x()).unwrap_err();
@@ -1549,8 +1554,9 @@ mod tests {
         pull(&old, data.path(), &options, &mut |_, _| {}, &x()).unwrap();
         std::fs::write(&path, b"new").unwrap();
         BEFORE_PUBLISH.replace(Some(Box::new(|| panic!("interrupted before publication"))));
-        let interrupted =
-            std::panic::catch_unwind(|| pull(&new, data.path(), &options, &mut |_, _| {}, &x()));
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pull(&new, data.path(), &options, &mut |_, _| {}, &x())
+        }));
         assert!(interrupted.is_err());
 
         let store = ModelStore::new(data.path());
@@ -2252,7 +2258,8 @@ mod tests {
         for o in [PullOptions::default(), PullOptions::from_env(false)] {
             assert!(
                 o.deadline > Duration::ZERO && o.deadline <= MAX_PULL_DEADLINE,
-                "{o:?}"
+                "{:?}",
+                o.deadline
             );
         }
         let data = tempfile::tempdir().unwrap();
@@ -2303,7 +2310,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let waiting = [
                 PullOptions {
-                    cancel: Some(Arc::clone(&cancel)),
+                    cancel: Some(raised(&cancel)),
                     ..opts(mirror_dir)
                 },
                 PullOptions {
@@ -2386,7 +2393,7 @@ mod tests {
         let dir = store.model_dir("tiny").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellable = PullOptions {
-            cancel: Some(Arc::clone(&cancel)),
+            cancel: Some(raised(&cancel)),
             ..opts(mirror.path())
         };
 
