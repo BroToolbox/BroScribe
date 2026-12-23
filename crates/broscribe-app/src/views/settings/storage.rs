@@ -971,10 +971,12 @@ fn retention_choices_with_guard<V: 'static>(
                 i18n::t_in(locale, Key::SettingsStorageRetentionDays),
                 retention == Retention::DeleteAfterDays { days },
                 cx.listener(move |this, _: &bool, window, cx| {
-                    let days = typed_days
-                        .as_ref()
-                        .and_then(|input| parse_retention_days(&input.read(cx).value()))
-                        .unwrap_or(days);
+                    let days = match &typed_days {
+                        Some(input) => parse_retention_days(&input.read(cx).value()),
+                        None => Some(days),
+                    };
+                    // The field already says why its number cannot be used.
+                    let Some(days) = days else { return };
                     on_retention(
                         this,
                         Retention::DeleteAfterDays { days },

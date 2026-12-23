@@ -2712,8 +2712,6 @@ pub struct SetupAssistant {
 
     // 9 Storage
     retention_days: Entity<InputState>,
-    /// The saved text of `retention_days`: only an edit differs from it.
-    seen_retention_days: String,
     retention: RetentionGuard,
     calendars: Option<Entity<crate::views::integrations::IntegrationsView>>,
 
@@ -2758,11 +2756,10 @@ impl SetupAssistant {
                 .rows(6)
                 .placeholder(i18n::t(Key::SetupWordsHint, cx))
         });
-        let seen_retention_days = retention_days_text(&config);
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupDaysHint, cx))
-                .default_value(seen_retention_days.clone())
+                .default_value(retention_days_text(&config))
         });
         let downloads = state.read(cx).model_downloads().clone();
         let model_catalog = state.read(cx).model_catalog().clone();
@@ -2807,7 +2804,8 @@ impl SetupAssistant {
                 this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
-                this.sync_retention_days(window, cx);
+                let config = this.state.read(cx).config().clone();
+                this.retention.follow_days(&config, window, cx);
                 cx.notify();
             }),
             // Quitting: invalidate an enrollment token under the lock, then
@@ -3052,7 +3050,6 @@ impl SetupAssistant {
             detection_off: false,
             policy_errors: BTreeMap::new(),
             retention_days,
-            seen_retention_days,
             retention,
             calendars: None,
             agents,
@@ -5584,29 +5581,21 @@ impl SetupAssistant {
 
     // ---- 7 Words and people ----
 
-    /// Shows a policy saved elsewhere, unless the user is editing the field.
-    fn sync_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let saved = retention_days_text(self.state.read(cx).config());
-        if saved == self.seen_retention_days {
-            return;
+    fn clear_days_error(&mut self) {
+        if matches!(
+            self.legacy_outcome,
+            Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+        ) {
+            self.legacy_outcome = None;
         }
-        if self.retention_days.read(cx).value().trim() == self.seen_retention_days {
-            self.retention_days
-                .update(cx, |input, cx| input.set_value(saved.clone(), window, cx));
-        }
-        self.seen_retention_days = saved;
     }
 
     fn save_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.retention.checking_or_confirming() {
+        self.clear_days_error();
+        cx.notify();
+        let Some(text) = self.retention.edited_days(cx) else {
             return;
-        }
-        let text = self.retention_days.read(cx).value().trim().to_owned();
-        // Leaving the field without an edit is not a choice: it shows a
-        // default while recordings are kept forever.
-        if text == self.seen_retention_days {
-            return;
-        }
+        };
         match super::settings::parse_retention_days(&text) {
             Some(days) => {
                 self.request_retention(
@@ -5619,7 +5608,6 @@ impl SetupAssistant {
             None => {
                 self.legacy_outcome =
                     Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid));
-                cx.notify();
             }
         }
     }
@@ -6033,12 +6021,7 @@ impl SetupAssistant {
             retention,
             trigger,
             |this, cx| {
-                if matches!(
-                    this.legacy_outcome,
-                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
-                ) {
-                    this.legacy_outcome = None;
-                }
+                this.clear_days_error();
                 cx.notify();
             },
             window,
@@ -11798,17 +11781,40 @@ mod tests {
         click_setup_control(visual, "Delete after 30 days");
         release.send(()).unwrap();
         assert_eq!(saved(visual), (after(45), "45".to_owned()));
-        // A correction typed while the first number is being saved stays.
+        // A correction typed while the first number is being saved stays,
+        // also when it goes back to the number saved before.
+        for (typed, again) in [("90", 90), ("90", 90), ("45", 45)] {
+            let release = hold_next_retention_write();
+            leave(visual, Some("7"));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                days.update(cx, |input, cx| input.set_value(typed, window, cx));
+            });
+            release.send(()).unwrap();
+            assert_eq!(saved(visual), (after(7), typed.to_owned()));
+            leave(visual, None);
+            assert_eq!(saved(visual), (after(again), typed.to_owned()));
+        }
+        // Leaving the field with it before the save ends saves it too.
         let release = hold_next_retention_write();
         leave(visual, Some("7"));
         visual.run_until_parked();
-        visual.update(|window, cx| {
-            days.update(cx, |input, cx| input.set_value("90", window, cx));
-        });
+        leave(visual, Some("45"));
         release.send(()).unwrap();
-        assert_eq!(saved(visual), (after(7), "90".to_owned()));
-        leave(visual, None);
-        assert_eq!(saved(visual), (after(90), "90".to_owned()));
+        assert_eq!(saved(visual), (after(45), "45".to_owned()));
+        // A number out of range is not replaced with another one, and its
+        // error goes once the field holds the saved number again.
+        let refused = |visual: &mut gpui::VisualTestContext| {
+            view.read_with(visual, |this, _| {
+                matches!(this.legacy_outcome, Some(Outcome::Invalid(_)))
+            })
+        };
+        leave(visual, Some("3651"));
+        click_setup_control(visual, "Delete after 45 days");
+        assert_eq!(saved(visual), (after(45), "3651".to_owned()));
+        assert!(refused(visual));
+        leave(visual, Some("45"));
+        assert!(!refused(visual));
         // The untouched field follows a policy saved in another window.
         state.update(visual, |state, cx| {
             let mut config = state.config().clone();

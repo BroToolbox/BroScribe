@@ -342,6 +342,12 @@ pub(crate) struct RetentionGuard {
     days_focus: FocusHandle,
     days_save_focus: FocusHandle,
     days_input: Option<Entity<InputState>>,
+    /// The days field's text for the saved policy.
+    days_saved: String,
+    /// The days field's text when the choice now being checked or saved was
+    /// made. Only a text other than this one, or than the saved one when
+    /// nothing is in flight, is an edit.
+    days_asked: Option<String>,
     confirming: bool,
 }
 
@@ -357,6 +363,8 @@ impl RetentionGuard {
             days_focus: cx.focus_handle(),
             days_save_focus: cx.focus_handle(),
             days_input: None,
+            days_saved: String::new(),
+            days_asked: None,
             confirming: false,
         }
     }
@@ -379,39 +387,59 @@ impl RetentionGuard {
         }
     }
 
-    fn days_text(&self, cx: &App) -> Option<SharedString> {
-        self.days_input.as_ref().map(|input| input.read(cx).value())
+    fn days_text(&self, cx: &App) -> Option<String> {
+        let input = self.days_input.as_ref()?;
+        Some(input.read(cx).value().trim().to_owned())
     }
 
-    /// Once a choice is saved or dropped the days field shows the saved
-    /// number: the one it held when the choice was made would count as a new
-    /// edit. A number typed since then stays.
-    fn show_saved_days(
-        &self,
-        asked: &Option<SharedString>,
-        config: &Config,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(input) = &self.days_input
-            && self.days_text(cx) == *asked
-        {
-            let saved = retention_days_text(config);
+    fn set_days_text(&self, window: &mut Window, cx: &mut App) {
+        if let Some(input) = &self.days_input {
+            let saved = self.days_saved.clone();
             input.update(cx, |input, cx| input.set_value(saved, window, cx));
         }
+    }
+
+    /// What the user typed into the days field, if they did: leaving it
+    /// untouched is not a choice.
+    pub(crate) fn edited_days(&self, cx: &App) -> Option<String> {
+        self.days_text(cx)
+            .filter(|text| text != self.days_asked.as_ref().unwrap_or(&self.days_saved))
+    }
+
+    /// An untouched days field follows a policy saved elsewhere.
+    pub(crate) fn follow_days(&mut self, config: &Config, window: &mut Window, cx: &mut App) {
+        let saved = retention_days_text(config);
+        if saved == self.days_saved {
+            return;
+        }
+        let untouched = self.days_asked.is_none() && self.edited_days(cx).is_none();
+        self.days_saved = saved;
+        if untouched {
+            self.set_days_text(window, cx);
+        }
+    }
+
+    /// A choice was saved or dropped: the days field shows the saved number
+    /// again, unless the user typed another one since.
+    fn settle_days(&mut self, config: &Config, window: &mut Window, cx: &mut App) {
+        let untouched = self.edited_days(cx).is_none();
+        self.days_asked = None;
+        self.days_saved = retention_days_text(config);
+        if untouched {
+            self.set_days_text(window, cx);
+        }
+    }
+
+    /// The choice was not saved; a number typed for it can be tried again.
+    fn fail(&mut self, status: RetentionStatus) {
+        self.days_asked = None;
+        self.status = Some(status);
     }
 
     pub(crate) fn bind_days_input(&mut self, input: &Entity<InputState>, cx: &App) {
         self.days_save_focus = input.read(cx).focus_handle(cx);
         self.days_input = Some(input.clone());
-    }
-
-    pub(crate) fn checking_or_confirming(&self) -> bool {
-        self.confirming
-            || matches!(
-                self.status,
-                Some(RetentionStatus::Pending | RetentionStatus::Saving)
-            )
+        self.days_saved = self.days_text(cx).unwrap_or_default();
     }
 
     /// Voids the check in flight and any confirmation it opened: a late
@@ -421,6 +449,7 @@ impl RetentionGuard {
         self.generation = self.generation.wrapping_add(1);
         self.changed_elsewhere = false;
         self.confirming = false;
+        self.days_asked = None;
         if matches!(
             self.status,
             Some(RetentionStatus::Pending | RetentionStatus::Saving)
@@ -761,8 +790,6 @@ struct RetentionRequest<V> {
     /// match.
     choice: u64,
     latest_choice: Arc<AtomicU64>,
-    /// What the days field held when the choice was made.
-    days_text: Option<SharedString>,
 }
 
 impl<V> Clone for RetentionRequest<V> {
@@ -775,7 +802,6 @@ impl<V> Clone for RetentionRequest<V> {
             on_saved: self.on_saved.clone(),
             choice: self.choice,
             latest_choice: self.latest_choice.clone(),
-            days_text: self.days_text.clone(),
         }
     }
 }
@@ -858,9 +884,9 @@ pub(crate) fn request_retention_change<V: 'static>(
     let latest_choice = state.read(cx).retention_choices().clone();
     let choice = latest_choice.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let days_text = guard(this).days_text(cx);
+    guard(this).days_asked = days_text;
     let request = RetentionRequest {
         state,
-        days_text,
         guard,
         proposed,
         trigger,
@@ -899,7 +925,7 @@ fn start_retention_change<V: 'static>(
         return;
     }
     if let Some(other) = other_library {
-        guard(this).status = Some(RetentionStatus::OtherLibrary(other));
+        guard(this).fail(RetentionStatus::OtherLibrary(other));
         return;
     }
 
@@ -930,7 +956,7 @@ fn start_retention_change<V: 'static>(
                 })
                 .and_then(|value| parse_retention_dry_run(&value, request.proposed));
             match preview {
-                Err(cause) => guard(this).status = Some(RetentionStatus::CheckFailed(cause)),
+                Err(cause) => guard(this).fail(RetentionStatus::CheckFailed(cause)),
                 Ok(preview) if preview.needs_no_confirmation() => {
                     guard(this).status = Some(RetentionStatus::Saving);
                     save_retention_change(
@@ -1045,7 +1071,7 @@ fn save_retention_change<V: 'static>(
                     if guard.generation == generation {
                         guard.status = None;
                         let config = state.read(cx).config().clone();
-                        guard.show_saved_days(&request.days_text, &config, window, cx);
+                        guard.settle_days(&config, window, cx);
                         (request.on_saved)(this, cx);
                     }
                     cx.notify();
@@ -1056,7 +1082,7 @@ fn save_retention_change<V: 'static>(
                     if guard.generation == generation {
                         guard.status = None;
                         let config = state.read(cx).config().clone();
-                        guard.show_saved_days(&request.days_text, &config, window, cx);
+                        guard.settle_days(&config, window, cx);
                         cx.notify();
                     }
                 }
@@ -1073,8 +1099,8 @@ fn save_retention_change<V: 'static>(
                     state.update(cx, |s, cx| s.apply_saved_config(config, cx));
                     let guard = request.guard;
                     if guard(this).generation == generation {
-                        guard(this).status =
-                            Some(RetentionStatus::OtherLibrary(OtherLibrary::AgentElsewhere));
+                        guard(this)
+                            .fail(RetentionStatus::OtherLibrary(OtherLibrary::AgentElsewhere));
                     }
                     cx.notify();
                 }
@@ -1084,7 +1110,7 @@ fn save_retention_change<V: 'static>(
                     tracing::warn!(code = e.code(), "saving the retention choice");
                     let guard = request.guard;
                     if guard(this).generation == generation {
-                        guard(this).status = Some(RetentionStatus::SaveFailed(Box::new(e)));
+                        guard(this).fail(RetentionStatus::SaveFailed(Box::new(e)));
                     }
                     cx.notify();
                 }
@@ -1206,7 +1232,7 @@ fn open_retention_confirm_dialog<V: 'static>(
                 if guard.generation == generation {
                     guard.confirming = false;
                     let config = cancel_request.state.read(cx).config().clone();
-                    guard.show_saved_days(&cancel_request.days_text, &config, window, cx);
+                    guard.settle_days(&config, window, cx);
                     cx.notify();
                 }
             });
@@ -1562,8 +1588,6 @@ pub struct SettingsView {
     /// The saved value the Default language field was last set from.
     seen_language: String,
     retention_days: Entity<InputState>,
-    /// The saved value the retention-days field was last set from.
-    seen_retention_days: String,
     retention: RetentionGuard,
     speaker_grouping: SpeakerGroupingEditor,
     speaker_naming: SpeakerNamingEditor,
@@ -1679,11 +1703,10 @@ impl SettingsView {
                 .placeholder(i18n::t(Key::SelectLanguageAutomatic, cx))
                 .default_value(seen_language.clone())
         });
-        let seen_retention_days = retention_days_text(&config);
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupDaysHint, cx))
-                .default_value(seen_retention_days.clone())
+                .default_value(retention_days_text(&config))
         });
         let people_revision = state.read(cx).people_revision();
         let imports = ImportRuns::global(cx);
@@ -1880,7 +1903,6 @@ impl SettingsView {
                 }
                 let saved = saved_instructions(config).to_owned();
                 let language = language_text(config);
-                let days = retention_days_text(config);
                 let model = config.profile.speaker_embedding.clone();
                 let grouping = config.speaker_grouping(&model);
                 let naming = config.speaker_naming(&model);
@@ -1906,14 +1928,8 @@ impl SettingsView {
                     }
                     this.seen_language = language;
                 }
-                if days != this.seen_retention_days {
-                    let current = this.retention_days.read(cx).value().to_string();
-                    if current.trim() == this.seen_retention_days {
-                        this.retention_days
-                            .update(cx, |input, cx| input.set_value(days.clone(), window, cx));
-                    }
-                    this.seen_retention_days = days;
-                }
+                let config = this.state.read(cx).config().clone();
+                this.retention.follow_days(&config, window, cx);
                 this.maybe_switch_library(cx);
             }),
         ];
@@ -1929,7 +1945,6 @@ impl SettingsView {
             language,
             seen_language,
             retention_days,
-            seen_retention_days,
             retention,
             speaker_grouping,
             speaker_naming,
@@ -3642,20 +3657,19 @@ impl SettingsView {
     }
 
     fn save_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.retention_days.read(cx).value().trim().to_owned();
-        if text == self.seen_retention_days || self.retention.checking_or_confirming() {
-            return;
+        if self.setting_notices.remove("retention-days").is_some() {
+            cx.notify();
         }
+        let Some(text) = self.retention.edited_days(cx) else {
+            return;
+        };
         match parse_retention_days(&text) {
-            Some(days) => {
-                self.setting_notices.remove("retention-days");
-                self.set_retention(
-                    Retention::DeleteAfterDays { days },
-                    RetentionTrigger::DaysSave,
-                    window,
-                    cx,
-                );
-            }
+            Some(days) => self.set_retention(
+                Retention::DeleteAfterDays { days },
+                RetentionTrigger::DaysSave,
+                window,
+                cx,
+            ),
             _ => self.report_setting(
                 "retention-days",
                 SettingNotice::Failed(Key::SettingsStorageRetentionDaysInvalid),
