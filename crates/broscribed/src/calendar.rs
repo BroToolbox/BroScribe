@@ -411,7 +411,23 @@ pub(crate) fn detection_policy(
         return (PolicyChoice::IncompleteCalendar, Vec::new());
     };
     let Some(id) = read.cache.detection_event_id(app, at) else {
-        return (PolicyChoice::Cap(Policy::Auto), Vec::new());
+        // Nothing fits, or it is unclear which event this is. Then the call may be
+        // the restricted one: only silence it when every event says so, else ask.
+        let fitting = read.cache.events.iter();
+        let limits: Vec<_> = fitting
+            .filter(|event| event.is_detection_candidate(app, at))
+            .map(|event| event.recording_policy_id().map(|id| read.ids(&id)))
+            .map(|ids| match read_policy(shared, &ids.unwrap_or_default()) {
+                Ok(choice) => choice.map_or(Policy::Auto, |choice| to_detection(choice.policy)),
+                Err(_) => Policy::Ask,
+            })
+            .collect();
+        let cap = match (limits.iter().min(), limits.iter().max()) {
+            (None | Some(Policy::Auto), _) => Policy::Auto,
+            (_, Some(Policy::Off)) => Policy::Off,
+            _ => Policy::Ask,
+        };
+        return (PolicyChoice::Cap(cap), Vec::new());
     };
     let ids = read.ids(&id);
     (sampled_choice(read_policy(shared, &ids)), ids)
@@ -436,8 +452,8 @@ fn detection_choice(chosen: EventPolicyChoice) -> PolicyChoice {
     }
 }
 
-/// The choice for the meeting with these event IDs: Don't record on any of them,
-/// else the first explicit one, else a legacy one. One unreadable file fails it.
+/// The most careful choice saved under any of a meeting's event IDs. One
+/// unreadable file fails it.
 pub(crate) fn read_policy(
     shared: &Shared,
     ids: &[String],
@@ -453,7 +469,7 @@ pub(crate) fn read_policy(
             );
         })?;
     let chosen = choices.into_iter().flatten();
-    Ok(chosen.min_by_key(|c| (c.policy != EventPolicy::Never, !c.explicit_override)))
+    Ok(chosen.min_by_key(|c| (to_detection(c.policy), !c.explicit_override)))
 }
 
 pub(crate) fn set_policy(

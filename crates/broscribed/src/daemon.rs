@@ -8554,6 +8554,71 @@ pub(crate) mod tests {
         save.await.outcome.unwrap()
     }
 
+    /// When several meetings fit a call, a choice saved on any of them still counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_fits_several_meetings_takes_the_most_careful_choice() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let minutes = chrono::TimeDelta::minutes;
+        let detected = |d: &Daemon, at| {
+            crate::calendar::detection_policy(&d.shared, &Default::default(), "zoom", at).0
+        };
+        // Two meetings back to back, the second one joined three minutes early.
+        let event =
+            |start, uid, link| two_source_event(start, "google", uid, Some(uid), Some(link));
+        let first = event(start, "first", "https://zoom.us/j/1");
+        let second = event(start + minutes(30), "second", "https://zoom.us/j/2");
+        let early = start + minutes(27);
+        for (choices, cap) in [
+            ([None, None], Policy::Auto),
+            ([None, Some(Choice::Auto)], Policy::Auto),
+            ([None, Some(Choice::Ask)], Policy::Ask),
+            ([None, Some(Choice::Never)], Policy::Ask),
+            ([Some(Choice::Never), Some(Choice::Never)], Policy::Off),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&first, &second]);
+            let data = &d.shared.cfg.data_dir;
+            for (event, choice) in [&first, &second].into_iter().zip(choices) {
+                if let Some(choice) = choice {
+                    set_event_policy(data, &id(event), choice, true).unwrap();
+                }
+            }
+            assert_eq!(detected(&d, early), PolicyChoice::Cap(cap), "{choices:?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut unnamed = first.clone();
+        unnamed.ical_uid = None;
+        let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&unnamed, &second]);
+        // An event that can hold no choice is still one the call may be.
+        let data = &d.shared.cfg.data_dir;
+        set_event_policy(data, &id(&second), Choice::Never, true).unwrap();
+        assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
+        // A choice that cannot be read may be a restriction.
+        store(&d, &[&first, &second]);
+        let file = format!("calendar-policies/{}.json", id(&second));
+        std::fs::write(data.join(file), "not json").unwrap();
+        assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
+
+        // One meeting in two of the Mac's calendars and in Google.
+        let link = Some("https://zoom.us/j/1");
+        let work = two_source_event(start, "system-calendar", "work", None, link);
+        let home = two_source_event(start, "system-calendar", "home", None, link);
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(
+            tmp.path(),
+            Policy::Auto,
+            Vec::new(),
+            &[&work, &home, &first],
+        );
+        assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
+        choose(&d, &id(&work), Choice::Never).await;
+        assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Ask));
+    }
+
     /// A source that appears or goes away during a call changes the ID its meeting is
     /// listed under. The call keeps its meeting, and so its choices.
     #[tokio::test(flavor = "multi_thread")]
@@ -8661,7 +8726,10 @@ pub(crate) mod tests {
         }
 
         // The more careful of two explicit choices counts, whichever ID it is under.
-        for (careful, call, posted) in [(Choice::Never, Policy::Off, 0)] {
+        for (careful, call, posted) in [
+            (Choice::Never, Policy::Off, 0),
+            (Choice::Ask, Policy::Ask, 1),
+        ] {
             for (limited, other) in [(&mac, &google), (&google, &mac)] {
                 let tmp = tempfile::tempdir().unwrap();
                 let d = setup(tmp.path(), Policy::Auto, &[&mac, &google]);
