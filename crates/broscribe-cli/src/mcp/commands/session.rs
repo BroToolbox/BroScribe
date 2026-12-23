@@ -175,7 +175,7 @@ struct SessionEditInput {
 #[tool_router(router = session_writes, vis = "pub(in crate::mcp)")]
 impl Server {
     #[tool(
-        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm`, `remove_sample` and `replace_text` preview unless `confirm: true`.",
+        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm`, `remove_sample` and `replace_text` preview first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

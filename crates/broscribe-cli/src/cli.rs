@@ -2306,6 +2306,12 @@ pub(crate) struct TranscriptArgs {
     /// Up to this time.
     #[arg(long)]
     pub to: Option<String>,
+    /// Skip this many segments. Pages count segments; text output merges them into lines.
+    #[arg(long, value_name = "N", conflicts_with = "find_stdin")]
+    pub offset: Option<usize>,
+    /// At most this many segments, 1 to 500.
+    #[arg(long, value_name = "N", value_parser = page_size, conflicts_with = "find_stdin")]
+    pub limit: Option<usize>,
     /// Find literal text or speaker labels in saved lines. Read the query from stdin.
     #[arg(long)]
     pub find_stdin: bool,
@@ -4900,6 +4906,7 @@ mod recording_args_tests {
             ],
             vec!["meetings", "--page-size", "50"],
             vec!["meetings", "--page-size", "50", "--cursor", "opaque"],
+            vec!["transcript", "m-0000a1", "--offset", "0", "--limit", "500"],
             vec!["search", "--query-stdin", "--page-size", "5"],
             vec!["actions", "--page-size", "500"],
             vec!["people", "edit", "p-synthetic", "--spec-stdin"],
@@ -5068,6 +5075,9 @@ mod recording_args_tests {
             vec!["meetings", "--cursor", "opaque"],
             vec!["meetings", "--page-size", "0"],
             vec!["meetings", "--page-size", "501"],
+            vec!["transcript", "m-0000a1", "--limit", "0"],
+            vec!["transcript", "m-0000a1", "--limit", "501"],
+            vec!["transcript", "m-0000a1", "--find-stdin", "--offset", "1"],
             vec!["meetings", "--page-size", "5", "--limit", "5"],
             vec![
                 "people",
