@@ -124,8 +124,11 @@ impl TodayView {
                                 .flat_map(|rows| &rows.recent)
                                 .filter(|r| {
                                     !event.conflicting_start
-                                        && event.event_id.is_some()
-                                        && event.event_id == r.calendar_occurrence
+                                        && event
+                                            .event_id
+                                            .iter()
+                                            .chain(&event.other_event_ids)
+                                            .any(|id| r.calendar_occurrence.as_ref() == Some(id))
                                 });
                             row(("today-earlier-row", ix), ix != 0, cx)
                                 .role(Role::ListItem)
