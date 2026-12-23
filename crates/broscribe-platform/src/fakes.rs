@@ -42,6 +42,26 @@ pub fn write_script(path: &Path, script: impl AsRef<std::ffi::OsStr>) {
     assert!(written.success(), "writing {}", path.display());
 }
 
+/// Waits until an ordinary writer is queued for the library lock at `root`:
+/// it holds `.lock-waiters` shared from then until it gets its turn.
+pub fn wait_for_queued_writer(root: &Path) {
+    let gate = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(".lock-waiters"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match gate.try_lock() {
+            Ok(()) => gate.unlock().unwrap(),
+            Err(std::fs::TryLockError::WouldBlock) => return,
+            Err(e) => panic!("checking the queued writer: {e}"),
+        }
+        assert!(Instant::now() < deadline, "no writer queued for the lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Decodes every path to the same samples. `failing` decoders emit `chunks`
 /// chunks first and then fail, to exercise the chain's fallback rules.
 pub struct FakeDecoder {

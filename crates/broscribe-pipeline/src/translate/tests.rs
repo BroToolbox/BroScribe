@@ -12,7 +12,8 @@ use serde_json::json;
 
 use super::*;
 use crate::reprocess::{ReprocessJobInput, reserve_in};
-use crate::testutil::{Fixture, wait_for_queued_writer};
+use crate::testutil::Fixture;
+use broscribe_platform::fakes::wait_for_queued_writer;
 
 fn sid(n: u32) -> SpeakerId {
     SpeakerId::new(n).unwrap()

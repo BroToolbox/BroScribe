@@ -2658,12 +2658,13 @@ mod tests {
 
     use super::*;
     use crate::import::{ImportOptions, import_file};
-    use crate::testutil::{Fixture, models, wait_for_queued_writer};
+    use crate::testutil::{Fixture, models};
     use broscribe_core::PersonId;
     use broscribe_core::config::Retention;
     use broscribe_core::ops;
     use broscribe_core::paths;
     use broscribe_core::schema::{Assignment, RetentionOverride};
+    use broscribe_platform::fakes::wait_for_queued_writer;
 
     /// Imports a two-voice recording; `voice` (0..=2) makes the content unique.
     fn import(

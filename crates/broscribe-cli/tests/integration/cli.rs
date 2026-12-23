@@ -15,7 +15,7 @@ use broscribe_models::fakes::{FakeModelProvider, sine};
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
     FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
-    FakeTrustStore,
+    FakeTrustStore, wait_for_queued_writer,
 };
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 use serde_json::Value;
@@ -608,29 +608,6 @@ fn library_busy_when_the_lock_is_held() {
     drop(guard);
     assert_eq!(shown["id"], id, "{shown}");
     assert_eq!(shown["tags"], serde_json::json!([]), "{shown}");
-}
-
-/// Waits until a command is queued for the library lock at `root`: it holds
-/// `.lock-waiters` shared from then until it gets its turn.
-fn wait_for_queued_writer(root: &Path) {
-    let gate = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(root.join(".lock-waiters"))
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        match gate.try_lock() {
-            Ok(()) => gate.unlock().unwrap(),
-            Err(std::fs::TryLockError::WouldBlock) => return,
-            Err(e) => panic!("checking the queued writer: {e}"),
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no writer queued for the lock"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]
