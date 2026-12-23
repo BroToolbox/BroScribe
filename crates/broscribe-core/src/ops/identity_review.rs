@@ -459,7 +459,7 @@ pub fn identify_batch(
         ));
     }
     let lib = tx.library().clone();
-    let (person, created) = resolve_or_new_person(&lib, &batch.person)?;
+    let (mut person, _) = resolve_or_new_person(&lib, &batch.person)?;
     let mut files = ReviewFiles::new(&lib);
     let entries = super::read_review_entries(&lib, 0.0, &mut files)?;
     let groups = identity_groups_using(&lib, &entries, model, thresholds, &mut files)?;
@@ -513,12 +513,9 @@ pub fn identify_batch(
             "Your earlier speaker decisions conflict with this name.".into(),
         ));
     }
-    // Create the profile once, so a batch never resolves the typed name
-    // differently between meetings. The regular write clears needs_review.
-    if created {
-        tx.save_person(&person)?;
-        index.upsert_person(tx, &person)?;
-    }
+    // The first name creates the profile and the others use its ID, so a
+    // batch never resolves the typed name differently between meetings.
+    let mut reference = batch.person.clone();
     let mut meetings = BTreeSet::new();
     let mut named = Vec::with_capacity(eligible.len());
     let mut incomplete = Vec::new();
@@ -529,10 +526,12 @@ pub fn identify_batch(
             index,
             &occurrence.meeting_id,
             occurrence.speaker_id,
-            person.id.as_str(),
+            &reference,
             model,
         ) {
             Ok(outcome) => {
+                person.id.clone_from(&outcome.person_id);
+                reference = person.id.to_string();
                 meetings.insert(&occurrence.meeting_id);
                 named.push(outcome);
             }

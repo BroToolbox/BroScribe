@@ -1911,7 +1911,32 @@ pub fn name_and_queue(
 }
 
 /// `samples`: those the caller took, or `None` to have the queue take them.
+/// The profiles change before the meeting, so a name that is not saved takes
+/// its voice samples, and a profile created for it, back.
 fn name_speaker_saved(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_ref: &str,
+    samples: Option<Vec<ConfirmationSample>>,
+    embedder_model: &str,
+) -> Result<NameOutcome> {
+    finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = name_speaker_locked(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        samples,
+        embedder_model,
+    );
+    tx.finish_transcript_merge(result)
+}
+
+fn name_speaker_locked(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting_id: &MeetingId,
@@ -1923,7 +1948,6 @@ fn name_speaker_saved(
     let queue_samples = samples.is_none();
     let samples = samples.unwrap_or_default();
     let lib = tx.library().clone();
-    finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
     let mut meeting = tx.load_meeting(meeting_id)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));

@@ -1198,8 +1198,19 @@ fn manual_action_owner_follows_merge_undo_and_forget_chain() {
     assert_eq!(manual_actions::load(&lib).unwrap()[0].owner_person_id, None);
 }
 
-/// A voice that cannot be saved stops the batch; the names saved before it
-/// keep their result and Undo.
+/// Makes every save of the meeting fail before it changes `meeting.json`.
+fn block_meeting_md(lib: &Library, id: &str) -> std::path::PathBuf {
+    let path = lib
+        .meeting_dir(&mid(id))
+        .unwrap()
+        .join(crate::paths::MEETING_MD);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+/// A voice that cannot be saved stops the batch and teaches nothing; the
+/// names saved before it keep their result, Undo and Redo.
 #[test]
 fn a_batch_stopped_by_an_error_returns_the_names_it_saved() {
     let (_tmp, lib) = setup(
@@ -1215,12 +1226,21 @@ fn a_batch_stopped_by_an_error_returns_the_names_it_saved() {
         person: ANA.into(),
         occurrences,
     };
-    let blocked = lib
-        .meeting_dir(&mid(MB))
-        .unwrap()
-        .join(crate::paths::MEETING_MD);
-    fs::remove_file(&blocked).unwrap();
-    fs::create_dir(&blocked).unwrap();
+    let blocked = block_meeting_md(&lib, MB);
+    let mut blocked_first = batch.clone();
+    blocked_first.person = "Cai Example".into();
+    blocked_first.occurrences.reverse();
+    assert!(
+        with_index(&lib, |tx, index| identify_batch(
+            tx,
+            index,
+            &blocked_first,
+            MODEL,
+            None
+        ))
+        .is_err()
+    );
+    assert_eq!(lib.list_people().unwrap().len(), 1);
     let (out, edit) = with_index(&lib, |tx, index| {
         record_review_edit(tx, index, MODEL, |tx, index| {
             identify_batch(tx, index, &batch, MODEL, None)
@@ -1237,14 +1257,22 @@ fn a_batch_stopped_by_an_error_returns_the_names_it_saved() {
     assert!(out.error.is_some());
     assert_eq!((named(MA), named(MB)), (Some(pid(ANA)), None));
 
-    edit.unwrap().replay(&lib, false).unwrap();
+    let learned_from = || -> Vec<_> {
+        let prints = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings;
+        prints
+            .into_iter()
+            .filter_map(|p| p.source.meeting_id)
+            .collect()
+    };
+    assert_eq!(learned_from(), [mid(MA)]);
+
+    let mut edit = edit.unwrap();
+    edit.replay(&lib, false).unwrap();
     assert_eq!(named(MA), None);
-    assert!(
-        lib.load_voiceprints(&pid(ANA))
-            .unwrap()
-            .embeddings
-            .is_empty()
-    );
+    assert!(learned_from().is_empty());
+    edit.replay(&lib, true).unwrap();
+    assert_eq!((named(MA), named(MB)), (Some(pid(ANA)), None));
+    assert_eq!(learned_from(), [mid(MA)]);
 }
 
 /// A meeting whose recording is still there.
@@ -1292,4 +1320,31 @@ fn a_name_is_saved_together_with_its_voice_request() {
         .unwrap();
     assert!(saved.pending_confirmations.is_empty());
     assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
+}
+
+/// The profiles change before the meeting: a name that is not saved gives
+/// back the previous owner's sample, its own and the profile it created.
+#[test]
+fn a_name_that_is_not_saved_leaves_the_profiles_as_they_were() {
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(BIA), "Bia Example"), Vec::new())],
+        vec![meeting(MA, 1, vec![spk(1, Some(basis(0)))])],
+    );
+    let name = |person: &str| {
+        with_index(&lib, |tx, index| {
+            name_and_queue(tx, index, &mid(MA), sid(1), person, MODEL)
+        })
+    };
+    name(BIA).unwrap();
+    let (saved, voice) = (
+        lib.load_meeting(&mid(MA)).unwrap(),
+        lib.load_voiceprints(&pid(BIA)).unwrap(),
+    );
+    assert_eq!(voice.embeddings.len(), 1);
+    block_meeting_md(&lib, MA);
+    assert!(name("Cai Example").is_err());
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap(), saved);
+    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap(), voice);
+    let folders = fs::read_dir(lib.people_dir()).unwrap();
+    assert_eq!(folders.count(), 1, "no folder of the new profile stays");
 }
