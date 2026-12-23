@@ -1167,49 +1167,43 @@ fn paginated_catalog_has_a_finite_page_bound() {
 }
 
 #[test]
-fn failed_only_legacy_attempt_is_not_a_quarantined_account_but_unbound_working_slot_is() {
-    for working in [false, true] {
-        let h = Accounts::new();
-        let id = IntegrationId::MicrosoftGraph;
-        write_json_private(
-            &account_dir(h.tmp.path(), id).join(STATE_FILE),
-            &AccountState {
-                generation: 7,
-                status: if working {
-                    AccountStatus::Active
-                } else {
-                    AccountStatus::SignedOut
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        if working {
-            h.secrets
-                .set(&tokens_secret_key(id), "synthetic-unbound-credential")
-                .unwrap();
-        }
-        assert_eq!(
-            h.service.legacy_microsoft_status(id).unwrap(),
-            if working {
-                LegacyMicrosoftStatus::Quarantined
-            } else {
-                LegacyMicrosoftStatus::None
-            }
-        );
-        assert!(h.service.list_accounts(Some(id)).unwrap().is_empty());
-        assert_eq!(
-            h.service
-                .sync_calendar(id, Utc::now(), Utc::now() + Delta::days(1))
-                .unwrap_err()
-                .code(),
-            "account_required"
-        );
-        assert_eq!(
-            h.secrets.get(&tokens_secret_key(id)).unwrap().is_some(),
-            working
-        );
+fn a_provider_wide_state_from_a_test_build_is_never_a_microsoft_sign_in() {
+    let h = Accounts::new();
+    let id = IntegrationId::MicrosoftGraph;
+    write_json_private(
+        &account_dir(h.tmp.path(), id).join(STATE_FILE),
+        &AccountState {
+            generation: 7,
+            status: AccountStatus::Active,
+            client_id: settings().client_id,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let status = h.service.status(id).unwrap();
+    assert_eq!(status.state, AccountState::default());
+    assert!(status.microsoft_accounts.is_empty());
+    assert_eq!(
+        h.service
+            .sync_calendar(id, Utc::now(), Utc::now() + Delta::days(1))
+            .unwrap_err()
+            .code(),
+        "account_required"
+    );
+}
+
+#[test]
+fn accounts_file_keeps_the_fields_v0_6_0_requires_and_reads_without_them() {
+    let h = Accounts::new();
+    let account = h.add("a");
+    let path = account_dir(h.tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json");
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for field in ["legacy_quarantined", "legacy_checked"] {
+        let written = registry.as_object_mut().unwrap().remove(field);
+        assert_eq!(written, Some(json!(false)), "{field}");
     }
+    write_json_private(&path, &registry).unwrap();
+    assert_eq!(h.service.list_accounts(None).unwrap(), [account]);
 }
 
 #[test]

@@ -1227,6 +1227,35 @@ fn google_snapped_window_filters_events_to_exact_caller_interval_on_200_and_304(
 }
 
 #[test]
+fn google_answer_of_two_pages_keeps_no_etag() {
+    let from = Utc::now()
+        .date_naive()
+        .and_time(Default::default())
+        .and_utc();
+    let to = from + Delta::days(1);
+    let server = Server::new(move |r| {
+        assert!(r.target.contains("/events?"), "{}", r.target);
+        let mut page = json!({"etag":"\"page-etag\"","items":[]});
+        if r.target.contains("pageToken=second") {
+            page["items"] = json!([synthetic_google_event("second", from + Delta::hours(1))]);
+        } else {
+            page["nextPageToken"] = json!("second");
+        }
+        reply(200, page)
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let i = google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]);
+    for _ in 0..2 {
+        let read = i.sync_calendar(IntegrationId::Google, from, to).unwrap();
+        assert_eq!(read.events.len(), 1);
+    }
+    // A "not modified" page one would hide a change on page two.
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|r| r.header("if-none-match").is_none()));
+}
+
+#[test]
 fn google_etag_uses_json_body_fallback_and_ignores_corrupt_cached_etags() {
     let id = IntegrationId::Google;
     let base_hour = Utc::now()

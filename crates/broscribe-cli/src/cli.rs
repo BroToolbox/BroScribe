@@ -3780,16 +3780,6 @@ pub(crate) enum IntegrationsCmd {
         #[arg(long)]
         generation: u64,
     },
-    /// Discard only the provider's quarantined, unidentified old sign-in and
-    /// its token/calendar/photo cache; registered accounts and library stay.
-    DiscardLegacy {
-        integration: IntegrationArg,
-        #[arg(long)]
-        generation: u64,
-        /// Required explicit confirmation of this limited deletion.
-        #[arg(long)]
-        yes: bool,
-    },
     /// Discover readable calendars; discovery does not select or sync them.
     /// microsoft-graph needs `--account`; google has one provider-wide
     /// account and refuses it. The catalog's `generation` and
@@ -4190,14 +4180,6 @@ mod recording_args_tests {
                 "11111111111111111111111111111111",
                 "--generation",
                 "3",
-            ],
-            vec![
-                "integrations",
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                "3",
-                "--yes",
             ],
             vec![
                 "integrations",

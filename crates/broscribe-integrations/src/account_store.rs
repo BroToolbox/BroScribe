@@ -30,13 +30,6 @@ pub(super) struct PendingSecret {
     pub obsolete_key: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct LegacyDiscardIntent {
-    pub from_generation: u64,
-    pub fenced_generation: u64,
-}
-
 /// Sign-in attempts live in the provider's attempt journal (`login.rs`); an `attempts`
 /// list that an earlier build wrote here is ignored and disappears with the next save.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -44,10 +37,30 @@ pub(super) struct Registry {
     pub version: u32,
     pub accounts: Vec<StoredAccount>,
     pub pending_secrets: Vec<PendingSecret>,
+    /// Unused. v0.6.0 cannot read the file without these two: stop writing them one
+    /// release after it.
+    #[serde(default)]
     pub legacy_quarantined: bool,
+    #[serde(default)]
     pub legacy_checked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_discard: Option<LegacyDiscardIntent>,
+}
+
+impl Registry {
+    pub(super) fn account_index(&self, account: &AccountRef) -> Result<usize> {
+        self.accounts
+            .iter()
+            .position(|a| &a.view.account == account)
+            .ok_or_else(|| service_error("account_not_found", "account does not exist"))
+    }
+
+    pub(super) fn account(&self, account: &AccountRef) -> Result<&StoredAccount> {
+        Ok(&self.accounts[self.account_index(account)?])
+    }
+
+    pub(super) fn account_mut(&mut self, account: &AccountRef) -> Result<&mut StoredAccount> {
+        let index = self.account_index(account)?;
+        Ok(&mut self.accounts[index])
+    }
 }
 
 pub(super) fn save(dir: &Path, registry: &Registry) -> Result<()> {
@@ -112,62 +125,6 @@ pub(super) fn recover(
         save(dir, registry)?;
     }
     Ok(())
-}
-
-/// Caller holds the provider-state lock followed by the registry lock. This distinct
-/// journal never accepts credential keys or paths from persisted intent data.
-pub(super) fn recover_legacy_discard(
-    dir: &Path,
-    registry: &mut Registry,
-    secrets: &dyn SecretStore,
-) -> Result<()> {
-    let Some(intent) = registry.legacy_discard else {
-        return Ok(());
-    };
-    let provider = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    let id = match provider {
-        "microsoft-graph" => IntegrationId::MicrosoftGraph,
-        _ => {
-            return Err(service_error(
-                "invalid_legacy_discard",
-                "legacy cleanup requires a Microsoft provider",
-            ));
-        }
-    };
-    if intent.from_generation.checked_add(1) != Some(intent.fenced_generation) {
-        return Err(service_error(
-            "invalid_legacy_discard",
-            "invalid legacy discard generation fence",
-        ));
-    }
-    let legacy: AccountState = read_json_opt(&dir.join(STATE_FILE))?.unwrap_or_default();
-    if legacy.generation != intent.from_generation
-        && (legacy.generation != intent.fenced_generation
-            || legacy.status != AccountStatus::SignedOut)
-    {
-        return Err(IntegrationError::Superseded(id.to_string()));
-    }
-    if !registry.legacy_quarantined {
-        registry.legacy_quarantined = true;
-        save(dir, registry)?;
-    }
-    if legacy.generation == intent.from_generation {
-        write_json_private(
-            &dir.join(STATE_FILE),
-            &AccountState {
-                generation: intent.fenced_generation,
-                ..AccountState::default()
-            },
-        )?;
-    }
-    secrets.delete(&tokens_secret_key(id))?;
-    remove_file_if_exists(&dir.join(CALENDAR_FILE))?;
-    remove_cached_photos(&dir.join(PHOTOS_DIR))?;
-    registry.legacy_quarantined = false;
-    registry.legacy_checked = true;
-    save(dir, registry)?;
-    registry.legacy_discard = None;
-    save(dir, registry)
 }
 
 pub(super) fn publish(
