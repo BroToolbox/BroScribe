@@ -56,6 +56,55 @@ impl TodayView {
         }
     }
 
+    pub(super) fn sync_invitee_focus(&mut self, cx: &mut Context<Self>) {
+        let mut old = std::mem::take(&mut self.invitee_focus);
+        let next = self.calendar.upcoming(Utc::now()).next();
+        self.invitee_focus = next
+            .iter()
+            .flat_map(|event| event.attendees.iter().enumerate())
+            .filter_map(|(ix, invitee)| Some((ix, invitee.person_id.clone()?)))
+            .map(|key| {
+                let focus = old.remove(&key).unwrap_or_else(|| cx.focus_handle());
+                (key, focus)
+            })
+            .collect();
+    }
+
+    /// Slot 0 is the next event; earlier ones that are still running follow.
+    fn join_action(&self, slot: usize, event: &UpcomingEvent, cx: &Context<Self>) -> Option<Div> {
+        let link = event.join_link()?.to_owned();
+        let failed = self.join_failed.as_ref() == Some(&link);
+        let name = i18n::fmt(
+            Key::TodayJoinEvent,
+            &[("event", event_title(event, cx))],
+            cx,
+        );
+        let button = kit::design_button(
+            ("today-join", slot),
+            i18n::t(Key::TodayJoin, cx),
+            ActionStyle {
+                size: ActionSize::Small,
+                ..ActionStyle::default()
+            },
+            cx,
+            move |view, _, cx| view.join(link.clone(), cx),
+        )
+        .accessibility_label(name);
+        Some(
+            column(kit::SPACE_1)
+                .items_start()
+                .child(kit::focus_target(button))
+                .when(failed, |el| {
+                    el.child(kit::status_line(
+                        ("today-join-failed", slot),
+                        StatusKind::Failed,
+                        i18n::t(Key::TemplatesLinkFailed, cx),
+                        cx,
+                    ))
+                }),
+        )
+    }
+
     pub(super) fn next(&self, window: &Window, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let padding = if self.layout.compact() {
             kit::SPACE_3
@@ -154,7 +203,13 @@ impl TodayView {
                                                     view.open_meeting(id.clone(), cx)
                                                 },
                                             ))
-                                        })),
+                                        }))
+                                        // People also join just after the start.
+                                        .children(
+                                            (event.end > now)
+                                                .then(|| self.join_action(ix + 1, event, cx))
+                                                .flatten(),
+                                        ),
                                 )
                         })),
                 )
@@ -243,20 +298,43 @@ impl TodayView {
             .iter()
             .enumerate()
             .filter_map(|(i, attendee)| {
-                let identity = if attendee.attendee.is_self {
-                    AvatarIdentity::Me
-                } else {
-                    AvatarIdentity::Person {
-                        name: attendee
-                            .attendee
-                            .name
-                            .as_deref()
-                            .filter(|name| !name.trim().is_empty())
-                            .or(attendee.attendee.email.as_deref())?,
-                        hue: attendee_hue(attendee.person_id.as_ref()),
-                    }
+                let label = |identity| {
+                    Some(kit::person_chip(("today-invitee", i), identity, cx).into_any_element())
                 };
-                Some(kit::person_chip(("today-invitee", i), identity, cx))
+                if attendee.attendee.is_self {
+                    return label(AvatarIdentity::Me);
+                }
+                let name = attendee
+                    .attendee
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .or(attendee.attendee.email.as_deref())?;
+                let identity = AvatarIdentity::Person {
+                    name,
+                    hue: attendee_hue(attendee.person_id.as_ref()),
+                };
+                // Only the agent's unique match opens a person, never the name shown here.
+                let person = attendee.person_id.clone();
+                let Some(((_, person), focus)) =
+                    person.and_then(|person| self.invitee_focus.get_key_value(&(i, person)))
+                else {
+                    return label(identity);
+                };
+                let person = person.clone();
+                let open = i18n::fmt(Key::MeetingHeaderOpenPerson, &[("name", name)], cx);
+                let chip = kit::person_chip_button(
+                    ("today-invitee", i),
+                    identity,
+                    open,
+                    focus,
+                    cx,
+                    move |view, _, cx| {
+                        view.state
+                            .update(cx, |state, cx| state.open_person(person.clone(), cx));
+                    },
+                );
+                Some(chip.into_any_element())
             });
         let mut policy = div()
             .flex()
@@ -313,6 +391,7 @@ impl TodayView {
                             )
                             .child(event_date("today-next-time", first, true, cx)),
                     )
+                    .children(self.join_action(0, first, cx))
                     .child(
                         div()
                             .id("today-invited")

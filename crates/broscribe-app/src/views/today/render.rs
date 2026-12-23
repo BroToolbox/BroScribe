@@ -55,6 +55,7 @@ impl Layout {
 impl Render for TodayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.dismiss_expired_policy(window, cx);
+        self.sync_invitee_focus(cx);
         let empty = self
             .rows
             .as_ref()

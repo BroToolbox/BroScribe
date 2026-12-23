@@ -1331,6 +1331,97 @@ mod cases {
     }
 
     #[gpui::test]
+    fn next_meeting_joins_a_safe_link_and_opens_only_matched_guests(cx: &mut TestAppContext) {
+        use crate::ui::kit::{self, dialog_gate::click};
+        use broscribe_platform::fakes::FakeBrowserLauncher;
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let browser = Arc::new(FakeBrowserLauncher::default());
+        let (view, visual) = kit::root_window(cx, 1280., 960., |_, cx| {
+            cx.new(|cx| TodayView::new(state.clone(), cx))
+        });
+        let now = Utc::now();
+        let guest = broscribe_core::PersonId::random();
+        let next = "https://zoom.us/j/1?pwd=synthetic";
+        let running = "https://meet.google.com/synthetic";
+        let agenda = |links: [&str; 2]| -> UpcomingCalendar {
+            let event = |title: &str, minutes: i64, app: &str, link: &str| {
+                json!({
+                    "title": title, "app": app, "join_links": [link],
+                    "start": now + TimeDelta::minutes(minutes),
+                    "end": now + TimeDelta::minutes(minutes + 30),
+                    "attendees": [
+                        {"name": "Casey Example", "email": null, "is_self": false, "person_id": guest},
+                        {"name": "Drew Example", "email": null, "is_self": false, "person_id": null},
+                        {"name": "Sam Example", "email": null, "is_self": true, "person_id": guest},
+                    ],
+                    "meeting_app_detected": false, "policy_overridden": false,
+                    "policy_applies": false, "policy_label": "",
+                })
+            };
+            serde_json::from_value(json!({
+                "read_at": now, "sources": [],
+                "events": [
+                    event("Synthetic standup", -1, "meet", links[0]),
+                    event("Workshop planning", 60, "zoom", links[1]),
+                ],
+            }))
+            .unwrap()
+        };
+        let show = |visual: &mut VisualTestContext, links| {
+            view.update(visual, |view, cx| {
+                view.calendar = Calendar::Current(agenda(links));
+                cx.notify();
+            });
+            visual.run_until_parked();
+            visual.update(a11y_tree::draw_and_read)
+        };
+        // Without a browser the failure is said, without the link.
+        let tree = show(visual, [running, next]);
+        tree.assert_button_label("today-join-0", "Join Workshop planning");
+        click(visual, "today-join-0", gpui::Role::Button);
+        visual.run_until_parked();
+        let tree = visual.update(a11y_tree::draw_and_read);
+        let failed = tree.read(tree.find("today-join-failed-0")).1.to_owned();
+        assert!(failed.contains("Couldn't open this link"), "{failed}");
+        assert!(!failed.contains("zoom.us"), "{failed}");
+
+        state.update(visual, |state, _| state.set_browser(browser.clone()));
+        click(visual, "today-join-0", gpui::Role::Button);
+        click(visual, "today-join-1", gpui::Role::Button);
+        visual.run_until_parked();
+        assert_eq!(*browser.opened.lock().unwrap(), [next, running]);
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert!(tree.all("today-join-failed-0").is_empty());
+
+        // A press that outlives its event, and an unsafe link, open nothing.
+        let tree = show(
+            visual,
+            [
+                "http://meet.google.com/synthetic",
+                "https://example.invalid",
+            ],
+        );
+        assert!(tree.all("today-join-0").is_empty() && tree.all("today-join-1").is_empty());
+        view.update(visual, |view, cx| view.join(next.into(), cx));
+        visual.run_until_parked();
+        assert_eq!(browser.opened.lock().unwrap().len(), 2);
+
+        // Only the guest the agent matched is a button; the user never is.
+        tree.assert_button_label("today-invitee-0", "Open Casey Example in People");
+        for label in ["today-invitee-1", "today-invitee-2"] {
+            assert_eq!(tree.read(tree.find(label)).0, "Label");
+        }
+        click(visual, "today-invitee-0", gpui::Role::Button);
+        state.read_with(visual, |state, _| {
+            let person = Some(guest.clone());
+            assert_eq!(state.route(), &Route::People { person });
+        });
+    }
+
+    #[gpui::test]
     fn earlier_agenda_opens_only_the_saved_occurrence_even_when_titles_match(
         cx: &mut TestAppContext,
     ) {

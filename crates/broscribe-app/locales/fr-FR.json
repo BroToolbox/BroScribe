@@ -4364,6 +4364,8 @@
   "today.capture.system": "BroScribe Agent doit avoir accès à l’audio du système.",
   "today.capture.unavailable": "BroScribe Agent est indisponible.",
   "today.capture.unsupported": "La capture de l’audio du système n’est pas disponible ici",
+  "today.join": "Rejoindre",
+  "today.join.event": "Rejoindre {event}",
   "today.needs.check_recording": "Vérifiez l’enregistrement de « {title} »",
   "today.needs.checking": "Recherche de décisions en attente…",
   "today.needs.conflicts": {

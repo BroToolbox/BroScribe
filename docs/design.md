@@ -474,7 +474,15 @@ occurrence suppress the link. A busy day reserves space for the next event.
 When the IPC byte budget would be exceeded, the agent omits guest lists and
 join links on earlier and then more distant events first. Each affected row
 has `details_omitted: true`. Older meetings without a key remain in
-the library. Changing a recording policy affects the selected
+the library.
+The next event, and an earlier one that has not ended, has a Join button when
+one of its links is safe: `https`, to the meeting service the row names, with
+only URL characters and no user name or other text before the host. The link
+opens through `BrowserLauncher`, and only while the current snapshot still
+holds it. A failure shows an alert without the link, which can contain the
+meeting's password. A guest the agent matched to one person opens that person.
+Other guests and the user stay labels; Today never matches by the shown name.
+Changing a recording policy affects the selected
 occurrence. The save message confirms the preference. The agenda shows the
 effective recording policy from the latest snapshot. Needs you shows counts
 for speakers to check, today's missing summaries and actions due today.

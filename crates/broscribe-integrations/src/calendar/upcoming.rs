@@ -81,6 +81,27 @@ impl UpcomingEvent {
     pub fn allows_policy(&self, _choice: EventRecordingPolicy) -> bool {
         self.event_id.is_some()
     }
+
+    /// The link a Join button may open. Anyone can send an invitation, so it must be `https`
+    /// to the meeting service shown as [`Self::app`], with only URL characters and nothing
+    /// before or inside the host that could hide where it leads.
+    pub fn join_link(&self) -> Option<&str> {
+        self.join_links.iter().map(String::as_str).find(|link| {
+            let Some((scheme, rest)) = link.split_once("://") else {
+                return false;
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let only = |text: &str, marks: &[u8]| {
+                text.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
+            };
+            scheme.eq_ignore_ascii_case("https")
+                && only(authority, b"-.:")
+                && only(rest, b"-._~:/?#[]@!$&'()*+,;=%")
+                && self.app.is_some()
+                && super::meeting_app(&[(*link).to_owned()]) == self.app
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,6 +705,48 @@ mod tests {
         assert_eq!(remote.recording_policy_id(), None);
         remote.ical_uid = Some(event.id.clone());
         assert_ne!(remote.recording_policy_id(), Some(id));
+    }
+
+    #[test]
+    fn only_a_plain_https_link_to_the_shown_service_can_be_joined() {
+        let join = |app: Option<&str>, links: &[&str]| {
+            let event: UpcomingEvent = serde_json::from_value(serde_json::json!({
+                "start": "2026-11-30T13:00:00Z", "end": "2026-11-30T13:30:00Z",
+                "join_links": links, "app": app, "meeting_app_detected": false,
+                "attendees": [], "policy_overridden": false, "policy_applies": false,
+                "policy_label": "",
+            }))
+            .unwrap();
+            event.join_link().map(str::to_owned)
+        };
+        let zoom = "https://us02web.zoom.us/j/1?pwd=synthetic#start";
+        let teams = "HTTPS://Teams.Microsoft.com:443/l/meetup-join/19%3ameeting_a%40thread.v2/0";
+        assert_eq!(join(Some("zoom"), &[zoom]).as_deref(), Some(zoom));
+        assert_eq!(join(Some("teams"), &[teams]).as_deref(), Some(teams));
+        for bad in [
+            "http://zoom.us/j/1",
+            "zoommtg://zoom.us/join?confno=1",
+            "file://zoom.us/j/1",
+            "javascript://zoom.us/%0aalert(1)",
+            "https://example.invalid/j/1",
+            "https://zoom.us@example.invalid/j/1",
+            "https://example.invalid@zoom.us/j/1",
+            // Browsers read a backslash as a slash, so this host is example.invalid.
+            r"https://example.invalid\.zoom.us/j/1",
+            "https://example.invalid%2f.zoom.us/j/1",
+            "https://zoom.us/j/1\" --synthetic-flag",
+            "https://zoom.us/j/1\n",
+            "https://zoom.us/j/\u{202e}1",
+            "https://z\u{43e}om.us/j/1",
+            "zoom.us/j/1",
+            "",
+        ] {
+            assert_eq!(join(Some("zoom"), &[bad]), None, "{bad:?}");
+            assert_eq!(join(Some("zoom"), &[bad, zoom]).as_deref(), Some(zoom));
+        }
+        // Never another service than the one the event shows.
+        assert_eq!(join(Some("meet"), &[zoom]), None);
+        assert_eq!(join(None, &["https://example.invalid/j/1"]), None);
     }
 
     #[test]
