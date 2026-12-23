@@ -3987,7 +3987,7 @@ mod tests {
                 tree.read(tree.find("template-stale-0")),
                 (
                     "Status",
-                    "The transcript or its names changed after this result was written."
+                    "The transcript, its names or the meeting date changed after this result was written."
                 )
             );
         };

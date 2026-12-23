@@ -6736,16 +6736,12 @@ fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
     assert_eq!(stale(), false);
     enable_http(&f, "openai-http", 9);
     let manifest = f.tmp.path().join("dated.json");
-    std::fs::write(
-        &manifest,
-        serde_json::json!({
+    let import = |start: &str| {
+        let content = serde_json::json!({
             "format": "broscribe-import-manifest", "version": 1,
-            "meetings": [{"audio_path": wav, "started_at": "2026-11-24T10:00:00-03:00"}],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let import = || {
+            "meetings": [{"audio_path": wav, "started_at": start}],
+        });
+        std::fs::write(&manifest, content.to_string()).unwrap();
         let args = [
             "import",
             "--manifest",
@@ -6757,7 +6753,8 @@ fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
             .unwrap()
             .len()
     };
-    assert_eq!((import(), stale()), (1, serde_json::json!(true)));
+    let tuesday = "2026-11-24T22:30:00-03:00";
+    assert_eq!((import(tuesday), stale()), (1, serde_json::json!(true)));
     let (_, refused) = json_fail(&f, &["enrich", "--all"]);
     assert!(
         refused
@@ -6767,7 +6764,13 @@ fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
     );
     // The same date again changes nothing for a summary written with it.
     summarise();
-    assert_eq!((import(), stale()), (0, serde_json::json!(false)));
+    assert_eq!((import(tuesday), stale()), (0, serde_json::json!(false)));
+    // Only the offset is corrected: the same instant, but a Wednesday.
+    let wednesday = "2026-11-25T02:30:00+01:00";
+    assert_eq!((import(wednesday), stale()), (1, serde_json::json!(true)));
+    assert_eq!(f.json(&["show", &id])["started_at"], wednesday);
+    summarise();
+    assert_eq!((import(wednesday), stale()), (0, serde_json::json!(false)));
 }
 
 #[test]

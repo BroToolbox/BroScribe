@@ -1680,6 +1680,7 @@ pub(crate) fn date_line<Tz: TimeZone>(meeting: &Meeting, tz: &Tz, has_due: bool)
         _ => at.date_naive(),
     };
     let day = day_of(start);
+    // shortcut: the length leaves out pauses, store the end if one across midnight matters.
     let ran_past_midnight =
         TimeDelta::try_milliseconds((meeting_duration(meeting) * 1000.0) as i64)
             .and_then(|length| start.checked_add_signed(length))
@@ -1687,8 +1688,8 @@ pub(crate) fn date_line<Tz: TimeZone>(meeting: &Meeting, tz: &Tz, has_due: bool)
     let named = day.format("%A %Y-%m-%d");
     if ran_past_midnight {
         let keep = if has_due {
-            "Keep them in the action's text as they were said, and set `due` only for dates that \
-             were stated in full."
+            "Keep a deadline given only in such words in the action's text as it was said, and set \
+             `due` only when a date was stated; a day and a month are enough."
         } else {
             "Keep them as they were said."
         };
@@ -2842,11 +2843,16 @@ mod tests {
         for start in ["2026-11-25T02:55:00Z", "2026-11-24T23:55:00-03:00"] {
             let summary = line(start, -3, 600.0, true);
             assert!(summary.contains("started on Tuesday 2026-11-24 and ran past midnight"));
-            assert!(summary.contains("Keep them in the action's text as they were said"));
-            assert!(summary.contains("set `due` only for dates that were stated in full"));
+            assert!(summary.contains("only in such words in the action's text as it was said"));
+            assert!(summary.contains("when a date was stated; a day and a month are enough"));
             assert!(!summary.contains("Work out") && !summary.contains("23:55"));
             assert!(!line(start, -3, 600.0, false).contains("due"));
         }
+        // One instant, two days: a change even though the dates compare equal.
+        let id = MeetingId::random();
+        let [a, b] = ["2026-11-24T22:30:00-03:00", "2026-11-25T02:30:00+01:00"]
+            .map(|start| Meeting::new(id.clone(), Source::Recording, at(start)));
+        assert!(a.started_at == b.started_at && changed_since(&a, &b));
     }
 
     #[test]

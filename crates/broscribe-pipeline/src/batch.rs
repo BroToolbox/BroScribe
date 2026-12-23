@@ -2783,13 +2783,14 @@ fn merge_metadata(
         m.title_source = Some(schema::TitleSource::User);
     }
     if let Some(s) = entry.started_at {
-        let known_before = m.known_start();
-        if derived_times.contains(&m.started_at) {
+        let known_before = m.known_start_and_offset();
+        // The same instant is taken too: its offset decides the day.
+        if m.started_at == s || derived_times.contains(&m.started_at) {
             m.started_at = s;
+            m.started_at_known = true;
         }
-        m.started_at_known |= m.started_at == s;
         // Summaries and templates were written without this date.
-        if m.known_start() != known_before {
+        if m.known_start_and_offset() != known_before {
             m.set_generated_stale();
         }
     }

@@ -300,6 +300,12 @@ impl Meeting {
         (self.source == Source::Recording || self.started_at_known).then_some(self.started_at)
     }
 
+    /// [`Self::known_start`] for telling whether it changed. Dates compare as
+    /// instants, but another offset can make the same instant another day.
+    pub fn known_start_and_offset(&self) -> Option<(DateTime<FixedOffset>, FixedOffset)> {
+        self.known_start().map(|at| (at, *at.offset()))
+    }
+
     /// Records an explicitly supplied title now, which calendar matching and
     /// detected titles must not replace.
     pub fn set_user_title(&mut self, title: Option<String>) {
