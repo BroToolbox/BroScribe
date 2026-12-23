@@ -143,32 +143,37 @@ fn recovery_may_be_needed(active: &Active, now: Instant) -> bool {
     })
 }
 
-/// The readers of `app` on the mic now, by the rules detection actually
+/// The reader of `app` on the mic now, by the rules detection actually
 /// runs on (the user's `detect.toml` when it loaded, else what detection
 /// fell back to), never a second, independent load of `detect.toml` that
 /// a broken file would make fail. Without a detector: the built-in rules.
-/// Called under the session mutex (session → detector → monitor order).
-pub(crate) fn resolve_for(s: &Shared, app: Option<&str>) -> Vec<(String, u32)> {
-    let resolved = || {
-        let rules = match lock(&s.detector).as_ref() {
-            Some(detector) => detector.rules().clone(),
-            None => DetectRules::builtin().ok()?,
-        };
-        let monitor = lock(&s.reader_monitor).clone();
-        resolve(app?, &rules, monitor.as_ref())
+/// Locks in session → detector → monitor order.
+pub(crate) fn resolve_for(s: &Shared, app: Option<&str>, again: bool) -> Option<(String, u32)> {
+    let app = app?;
+    let rules = match lock(&s.detector).as_ref() {
+        Some(detector) => detector.rules().clone(),
+        None => DetectRules::builtin().ok()?,
     };
-    resolved().unwrap_or_default()
+    let monitor = lock(&s.reader_monitor).clone();
+    resolve(app, &rules, monitor.as_ref(), again)
 }
 
+/// `again`: the call is under way, so its process is taken only when the mic
+/// alone proves it: one process, of an app that needs no window title (a
+/// browser holds the mic for any site).
 pub(crate) fn resolve(
     app: &str,
     rules: &DetectRules,
     monitor: &dyn broscribe_platform::MicUsageMonitor,
-) -> Option<Vec<(String, u32)>> {
+    again: bool,
+) -> Option<(String, u32)> {
     let rule = rules.app(app).or_else(|| rules.app_for_bundle(app))?;
+    if again && rule.needs_title() {
+        return None;
+    }
     let users = monitor.mic_users().ok()?;
     let readers = broscribe_readers::rules::builtin_rules_shared().ok()?;
-    let found = users.iter().filter_map(|u| {
+    let mut found = users.iter().filter_map(|u| {
         let native = rules.resolve_app_bundle(u)?;
         if !rule.matches_bundle(&native) {
             return None;
@@ -178,12 +183,14 @@ pub(crate) fn resolve(
         let reader = readers.iter().find(|r| r.matches_app(&native))?;
         Some((reader.id.clone(), u.responsible_pid.unwrap_or(u.pid)))
     });
-    Some(found.collect())
+    let first = found.next()?;
+    (!again || found.all(|other| other == first)).then_some(first)
 }
 
 /// Looks again for the reader of a linked call that had none on the
 /// microphone when it was looked for (the list could not be read, say), at
-/// most once per [`READER_SILENT`]. Two processes of the app: no guess.
+/// most once per [`READER_SILENT`]. The rest of [`tick_at`] opens the app
+/// and publishes the state.
 fn recover(s: &Shared, now: Instant) {
     let wanted = lock(&s.session).as_mut().and_then(|a| {
         if a.reader.is_some()
@@ -192,19 +199,15 @@ fn recover(s: &Shared, now: Instant) {
         {
             return None;
         }
+        let app = a.auto_stop.app()?.app_id.clone();
         a.reader_announced = now;
-        let app = a.auto_stop.app().map(|app| app.app_id.clone());
-        Some((
-            app.or_else(|| a.app.clone())?,
-            a.auto_stop.reader_generation(),
-        ))
+        Some((app, a.auto_stop.reader_generation()))
     });
     let Some((app, generation)) = wanted else {
         return;
     };
     // Outside the session lock: a slow microphone list never holds capture.
-    let found = resolve_for(s, Some(&app));
-    let Some(reader) = found.first().filter(|r| found.iter().all(|o| o == *r)) else {
+    let Some(reader) = resolve_for(s, Some(&app), true) else {
         return;
     };
     let mut session = lock(&s.session);
@@ -215,11 +218,11 @@ fn recover(s: &Shared, now: Instant) {
     else {
         return;
     };
-    active.reader = Some(reader.clone());
+    active.reader = Some(reader);
     new_incarnation(s, active);
-    lifecycle(s, active);
-    drop(session);
-    s.publish_state();
+    if let Some(start) = event(active) {
+        s.bus.publish(start);
+    }
 }
 
 pub(crate) fn lifecycle(s: &Shared, active: &Active) {
@@ -660,10 +663,10 @@ mod tests {
             ("webex", "ptoneclk.exe", None),
         ] {
             let monitor = FakeMicUsageMonitor::new(vec![user(native)]);
-            let resolved = resolve(detected, &rules, &monitor);
+            let resolved = resolve(detected, &rules, &monitor, false);
             assert_eq!(
-                resolved.unwrap(),
-                Vec::from_iter(expected.map(|id| (id.to_owned(), 4242))),
+                resolved,
+                expected.map(|id| (id.to_owned(), 4242)),
                 "{native}"
             );
         }
@@ -690,8 +693,8 @@ mod tests {
                 responsible_bundle_id: Some(browser.into()),
             }]);
             assert_eq!(
-                resolve("meet", &rules, &monitor),
-                Some(vec![(expected.to_owned(), 5000)]),
+                resolve("meet", &rules, &monitor, false),
+                Some((expected.to_owned(), 5000)),
                 "{helper}"
             );
         }

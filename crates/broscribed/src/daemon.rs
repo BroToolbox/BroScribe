@@ -2559,9 +2559,7 @@ fn record_auto_stop(s: &Arc<Shared>, params: RecordAutoStopParams) -> Result<Val
             // The linked call's reader replaces any earlier one; without one
             // the status reports the microphone fallback only.
             let app = active.auto_stop.app().map(|a| a.app_id.clone());
-            active.reader = crate::readers::resolve_for(s, app.as_deref())
-                .first()
-                .cloned();
+            active.reader = crate::readers::resolve_for(s, app.as_deref(), false);
             crate::readers::new_incarnation(s, active);
             if active.reader.is_none() {
                 s.bus.publish(Event::StopReader {
@@ -4754,9 +4752,7 @@ fn start_recording(
         title: params.title,
         calendar_title: None,
         marks: VecDeque::new(),
-        reader: crate::readers::resolve_for(s, params.app.as_deref())
-            .first()
-            .cloned(),
+        reader: crate::readers::resolve_for(s, params.app.as_deref(), false),
         app: params.app,
         observed_roster: Vec::new(),
         expected_roster: Vec::new(),
@@ -11936,48 +11932,127 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
+    /// The reader's state after the check of `now`, 11 s later each time,
+    /// with only `users` (process, app) on the microphone.
+    fn looked_again(
+        d: &Daemon,
+        now: &mut Instant,
+        users: &[(u32, &str)],
+    ) -> Option<broscribe_ipc::ReaderStatus> {
+        let users = users.iter().map(|(pid, app)| broscribe_platform::MicUser {
+            pid: *pid,
+            bundle_id: Some((*app).into()),
+            ..Default::default()
+        });
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(users.collect()),
+        ));
+        *now += Duration::from_secs(11);
+        crate::readers::tick_at(&d.shared, *now);
+        d.state().recording.unwrap().reader
+    }
+
     /// A linked call whose reader was not found at the start (the
     /// microphone list failed) gets it once the list shows its process:
     /// never a guess between two, and never while paused.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_linked_call_gets_the_reader_its_start_could_not_find() {
         use broscribe_ipc::ReaderStatus;
-        use broscribe_platform::{MicUser, fakes::FakeMicUsageMonitor};
+        const ZOOM: &str = "us.zoom.xos";
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         let _sub = d.subscribe();
         let calls = Calls::install(&d);
-        d.set_reader_monitor(Arc::new(FakeMicUsageMonitor::default()));
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
         let session_id = detected_zoom(&d, &calls).await;
         let mut now = Instant::now();
-        let mut look = |pids: &[u32]| {
-            let user = |pid: &u32| MicUser {
-                pid: *pid,
-                bundle_id: Some("us.zoom.xos".into()),
-                ..Default::default()
-            };
-            d.set_reader_monitor(Arc::new(FakeMicUsageMonitor::new(
-                pids.iter().map(user).collect(),
-            )));
-            now += Duration::from_secs(11);
-            crate::readers::tick_at(&d.shared, now);
-            d.state().recording.unwrap().reader
-        };
-        assert_eq!(look(&[]), Some(ReaderStatus::Unavailable));
-        assert_eq!(look(&[7, 8]), Some(ReaderStatus::Unavailable));
+        assert_eq!(
+            looked_again(&d, &mut now, &[]),
+            Some(ReaderStatus::Unavailable)
+        );
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM), (8, ZOOM)]),
+            Some(ReaderStatus::Unavailable)
+        );
         let pause = Call::RecordPause {
             session_id: session_id.clone(),
         };
         d.handle(Request::new(pause)).await.outcome.unwrap();
-        assert_eq!(look(&[7]), Some(ReaderStatus::Paused));
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM)]),
+            Some(ReaderStatus::Paused)
+        );
         let resume = Call::RecordResume { session_id };
         d.handle(Request::new(resume)).await.outcome.unwrap();
         assert_eq!(
             d.state().recording.unwrap().reader,
             Some(ReaderStatus::Unavailable)
         );
-        assert_eq!(look(&[7, 7]), Some(ReaderStatus::Starting));
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM), (7, ZOOM)]),
+            Some(ReaderStatus::Starting)
+        );
         assert_eq!(current_reader(&d).0.1, 7);
+        d.finish().await;
+    }
+
+    /// A later call of the app a reminder named is not this recording's
+    /// until it is linked, and a browser on the microphone may be on any
+    /// site: neither gets a reader by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlinked_or_browser_call_never_gets_a_reader_later() {
+        use broscribe_ipc::{AutoStopApp, ReaderStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _sub = d.subscribe();
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        let params = RecordStartParams {
+            app: Some("zoom".into()),
+            ..Default::default()
+        };
+        d.handle(Request::new(Call::RecordStart(params)))
+            .await
+            .outcome
+            .unwrap();
+        let mut now = Instant::now();
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, "us.zoom.xos")]),
+            Some(ReaderStatus::Unavailable)
+        );
+        if let Some(active) = lock(&d.shared.session).as_mut() {
+            let meet = AutoStopApp {
+                app_id: "meet".into(),
+                app_name: "Google Meet".into(),
+            };
+            active.auto_stop =
+                crate::autostop::AutoStop::new(Some(meet), active.auto_stop.reader_generation());
+        }
+        assert_eq!(
+            looked_again(&d, &mut now, &[(8, "com.microsoft.edgemac")]),
+            Some(ReaderStatus::Unavailable)
+        );
+        d.finish().await;
+    }
+
+    /// A poll holds the detector while it reads the microphone and the
+    /// windows. A start looks for its reader under the session lock: without
+    /// an app it has nothing to wait for there.
+    #[tokio::test]
+    async fn a_reader_lookup_without_an_app_never_waits_for_a_detector_poll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _calls = Calls::install(&d);
+        let (send, answered) = std::sync::mpsc::channel();
+        let poll = lock(&d.shared.detector);
+        let s = Arc::clone(&d.shared);
+        std::thread::spawn(move || send.send(crate::readers::resolve_for(&s, None, false)));
+        let answer = answered.recv_timeout(Duration::from_secs(5));
+        drop(poll);
+        assert_eq!(answer, Ok(None));
         d.finish().await;
     }
 
