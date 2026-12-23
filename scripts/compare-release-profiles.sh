@@ -33,16 +33,20 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ ! "$runs" =~ ^[1-9][0-9]*$ ]]; then echo "--runs must be a positive integer" >&2; exit 2; fi
 # Each name becomes a folder that is deleted below: accept only the known ones.
-read -ra names <<<"$profiles"
+read -rd '' -a names <<<"$profiles" || true
 for profile in "${names[@]:-}"; do
     case "$profile" in
         release|release-thin-lto|release-cgu1) ;;
         *) echo "unknown release profile: '$profile'" >&2; exit 2 ;;
     esac
 done
+# Nothing below may delete or write through a link that leads elsewhere.
+out_root="${CARGO_TARGET_DIR:-$repo/target}/profile-comparison"
+for path in "$out_root" "$out_root"/{results.tsv,packaged,release,release-thin-lto,release-cgu1}; do
+    if [[ -L "$path" ]]; then echo "refusing the symbolic link $path" >&2; exit 2; fi
+done
 
 require_cargo_1_100
-out_root="${CARGO_TARGET_DIR:-$repo/target}/profile-comparison"
 mkdir -p "$out_root"
 results="$out_root/results.tsv"
 printf 'profile\tmetric\trun\tvalue\n' >"$results"

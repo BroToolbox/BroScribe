@@ -13,7 +13,6 @@
 //! |------------------------------------|-------------------------------------|
 //! | `"$*"`                             | `$all`                              |
 //! | `"$4"`, `"$4 $5"`                  | `(fx_arg 4)`, `(fx_words 4,5)`      |
-//! | `printf '%s\n' "$*" >> log`        | `fx_log_args <log>`                 |
 //! | `printf '%s' text` / `echo text`   | `fx_print <s>` / `fx_echo <s>`      |
 //! | `printf '\377\376'`                | `fx_bytes 255,254`                  |
 //! | the same `>&2`                     | `fx_eprint`, `fx_eecho`, `fx_ebytes`|
@@ -207,7 +206,6 @@ const PS_PRELUDE: &str = concat!(
     "function fx_save_stdin([string]$p){fx_to_file $p ([IO.FileMode]::Create)};",
     "function fx_append_stdin([string]$p){fx_to_file $p ([IO.FileMode]::Append)};",
     "function fx_append([string]$p,[string]$t){[IO.File]::AppendAllText($p,$t,$fx_utf8)};",
-    "function fx_log_args([string]$p){fx_append $p ($all+[char]10)};",
     "function fx_touch([string]$p){fx_append $p ''};",
     "function fx_exists([string]$p){[IO.File]::Exists($p)};",
 );

@@ -399,6 +399,7 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertIn("      - name: Native Windows prerequisites\n" + condition
                           + "        shell: pwsh\n        run: ./scripts/windows-msvc-env.ps1\n", job)
             self.assertIn("scripts/install-rust.sh", job)
+        self.assertIn("'CMAKE_GENERATOR=Ninja'", (REPO / "scripts/windows-msvc-env.ps1").read_text(encoding="utf-8"))
         dev_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
                                 r' +export PATH="\$msvc_bin:\$PATH"\n'
                                 r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_dev)

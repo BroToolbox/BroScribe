@@ -59,6 +59,9 @@ fn main() -> Result<()> {
         Some(&native_paths.profile_claims()),
     )?;
     lease.require_normal()?;
+    // As the worker does, so the times compare.
+    let _ = NativePlatform::process_priority()
+        .set_current_process(broscribe_platform::PriorityClass::Utility);
     let config = Config::load(&paths.data_dir)?;
     let library = Library::open(paths.library(args.library.as_deref(), config.library.as_deref()))?;
     let mut profile = config.profile;
