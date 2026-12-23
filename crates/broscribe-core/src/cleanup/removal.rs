@@ -3051,7 +3051,12 @@ fn remove_inner<T>(
         }
     }
     let (progress, error) = if left.is_empty() {
-        if let Err(error) = clear_pending(tx, std::slice::from_ref(&removal.target)) {
+        let mut done = vec![removal.target.clone()];
+        if let Target::Person(id) = &removal.target {
+            // Their voice went with them.
+            done.push(Target::Voice(id.clone()));
+        }
+        if let Err(error) = clear_pending(tx, &done) {
             (Removed::Deleted { files }, error)
         } else {
             return Ok(Removed::Deleted { files });

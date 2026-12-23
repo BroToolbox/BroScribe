@@ -1471,6 +1471,60 @@ fn a_retried_forget_stays_pending_until_every_meeting_it_changed_is_indexed() {
     }
 }
 
+#[test]
+fn a_forget_finishes_what_the_other_forget_of_the_person_left() {
+    for voice_first in [true, false] {
+        for keep_index in [true, false] {
+            let case = format!("voice first {voice_first}, index kept {keep_index}");
+            // Once changed, the first record names Ana nowhere.
+            let mut suggested = ana_heard(MA, 1);
+            suggested.speakers[0].person_id = None;
+            suggested.speakers[0].assignment = Assignment::Suggested;
+            suggested.speakers[0].suggestion = Some(schema::Suggestion {
+                person_id: pid(ANA),
+                score: 0.9,
+            });
+            let (_tmp, lib) = setup(
+                vec![(Person::new(pid(ANA), "Ana Example"), vec![basis(0)])],
+                vec![suggested, ana_heard(MB, 2)],
+            );
+            let voice = || with_index(&lib, |tx, index| forget_voice(tx, index, ANA));
+            let person = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
+            let vectors = || -> i64 {
+                index_db(&lib)
+                    .query_row(
+                        "SELECT COUNT(*) FROM speakers
+                         WHERE check_evidence IS NOT NULL OR suggested_person_id IS NOT NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(vectors(), 2);
+            stop_after("meeting.json");
+            if voice_first { voice() } else { person() }.unwrap_err();
+            if !keep_index {
+                // Only the entry knows the meetings now.
+                fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
+                lib.write(|tx| Index::rebuild(tx)).unwrap();
+            }
+            if !voice_first {
+                voice().unwrap();
+                assert_eq!(vectors(), 0, "{case}");
+            }
+            person().unwrap();
+            assert_eq!(indexed(&lib), BTreeSet::new(), "{case}");
+            assert_eq!(listed(&lib), BTreeSet::new(), "{case}");
+            let entries = crate::cleanup::pending_entries(lib.root()).unwrap();
+            assert_eq!(entries, [], "{case}");
+            for (file, bytes) in library_files(&lib) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains("Ana Example"), "{case}: {}", file.display());
+            }
+        }
+    }
+}
+
 /// A copied folder of `id` whose name also ends with the ID, so no save can
 /// choose between the two.
 fn copy_with_its_id(lib: &Library, id: &str, with_record: bool) -> PathBuf {
@@ -1516,6 +1570,20 @@ fn an_unrelated_listed_meeting_never_holds_a_forget_back() {
         for (stopped, voice_only) in [(false, false), (true, false), (false, true), (true, true)] {
             let case = format!("{reason}, stopped {stopped}, voice only {voice_only}");
             let (_tmp, lib) = two_people(false);
+            if voice_only {
+                // Being a guest there does not make it a meeting of her voice.
+                let guest = schema::Participant {
+                    person_id: Some(pid(ANA)),
+                    ..Default::default()
+                };
+                lib.write(|tx| {
+                    tx.update_meeting(&mid(MB), |m| {
+                        m.participants.push(guest);
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            }
             lib.write(|tx| tx.mark_meetings(&[mid(MB)])).unwrap();
             if reason == "another profile" {
                 break_profile(&lib, CAI);
@@ -1569,6 +1637,8 @@ fn a_forget_names_what_keeps_its_own_meeting_unfinished() {
     assert!(blockers().contains(&copy));
     fs::remove_dir_all(&copy).unwrap();
 
+    // The blocked retries kept the IDs of the first attempt.
+    fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
     forget().unwrap();
     assert!(!md(&lib, MA).contains("Ana Example"));
     assert_eq!(indexed(&lib), BTreeSet::new());

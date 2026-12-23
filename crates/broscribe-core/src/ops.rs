@@ -5161,25 +5161,28 @@ fn plan_forget(
     use crate::cleanup::{Doubt, Removal, Target};
     person_merge::check_forget(lib, id)?;
     let dir = lib.person_dir(id);
-    let target = if anonymise {
-        Target::Person(id.clone())
+    let (target, other) = (Target::Person(id.clone()), Target::Voice(id.clone()));
+    let (target, other) = if anonymise {
+        (target, other)
     } else {
-        Target::Voice(id.clone())
+        (other, target)
     };
     let previous = crate::cleanup::pending_entry(lib.root(), &target)?;
     if let Some(entry) = &previous {
         entry.check_profile(lib)?;
     }
     let mut removal = Removal::new(target, person.map(|p| p.name.clone()), &dir);
-    // What a started attempt was changing. An entry that does not say is from
-    // an older version, and any meeting listed for repair may be one of them.
-    let earlier = match &previous {
-        Some(entry) if !entry.untouched => match &entry.identity.forget_meetings {
-            Some(ids) => ids.clone(),
-            None => Index::pending_review_meetings(lib.root())?,
-        },
-        _ => BTreeSet::new(),
-    };
+    // What a started attempt was changing, also one to forget only the voice,
+    // or the whole person, instead. An entry that does not say is from an older
+    // version, and any meeting listed for repair may be one of them.
+    let mut earlier = BTreeSet::new();
+    let other = crate::cleanup::pending_entry(lib.root(), &other)?;
+    for entry in previous.iter().chain(&other).filter(|e| !e.untouched) {
+        match &entry.identity.forget_meetings {
+            Some(ids) => earlier.extend(ids.iter().cloned()),
+            None => earlier.extend(Index::pending_review_meetings(lib.root())?),
+        }
+    }
     for id in &earlier {
         removal.prepare_meeting_index(id.clone());
     }
@@ -5223,7 +5226,19 @@ fn plan_forget(
                         .as_ref()
                         .is_some_and(|c| c.unlinked_caption.is_some())
                 }));
-        if meeting_references_person(&m, id) || has_anonymise_reference {
+        // A voice is only with a speaker, never with a guest or a line.
+        let has_voice = |s: &Speaker| {
+            let named = s.person_id.as_ref();
+            let suggested = s.suggestion.as_ref().map(|x| &x.person_id);
+            let promoted = s.live_promotion.as_ref().map(|p| &p.person_id);
+            [named, suggested, promoted].contains(&Some(id))
+        };
+        let changes = if anonymise {
+            meeting_references_person(&m, id) || has_anonymise_reference
+        } else {
+            m.speakers.iter().any(has_voice)
+        };
+        if changes {
             if load_full {
                 Ok(Some(lib.load_meeting_at(meeting_dir)?))
             } else {
