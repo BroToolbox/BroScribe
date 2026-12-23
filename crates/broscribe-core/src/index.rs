@@ -3075,7 +3075,7 @@ fn refresh_meeting_fts(
     // text is the same however the rows were written.
     let participants: Vec<String> = search::people_texts(conn, id, relations)?
         .into_iter()
-        .map(|(_, text)| text)
+        .map(|(.., text)| text)
         .collect();
     conn.prepare_cached(
         "INSERT INTO meetings_fts(meeting_id, title, tags, participants)

@@ -230,21 +230,35 @@ fn guest(name: &str, email: Option<&str>) -> Participant {
     }
 }
 
-/// An address that repeats a first name does not outweigh a full name.
+/// The person matching both words is named, not one whose address repeats a
+/// word, nor one matching a single word because the other person's words are
+/// split between their roster entry and their profile.
 #[test]
 fn a_full_name_outweighs_a_repeated_first_name() {
     let (_tmp, lib) = setup();
     let mut idx = index_incrementally(&lib);
+    let mut green = people().remove(2);
+    green.name = "A. Green".into();
+    lib.write(|tx| idx.upsert_person(tx, &green)).unwrap();
+    let linked = Participant {
+        person_id: Some(green.id),
+        ..guest("Ann", Some("ann@example.net"))
+    };
+    let repeated = |email| vec![guest("Ann Brown", Some(email)), guest("Ann Green", None)];
     let mut m = meetings().remove(0);
     let q = text("ann green");
-    for email in ["ann.brown@example.net", "ann@ann.example"] {
-        m.participants = vec![guest("Ann Brown", Some(email)), guest("Ann Green", None)];
-        for order in ["first", "last"] {
+    for (guests, expected) in [
+        (repeated("ann.brown@example.net"), "Ann Green"),
+        (repeated("ann@ann.example"), "Ann Green"),
+        (vec![guest("Beth Green", None), linked], "A. Green"),
+    ] {
+        m.participants = guests;
+        for _ in 0..2 {
             lib.write(|tx| idx.upsert_meeting(tx, &m)).unwrap();
             let page = idx.search_meetings_page(&q, &CursorRequest::first(9));
             for hits in [idx.search_meetings(&q).unwrap(), page.unwrap().items] {
                 let named = hits[0].matched_person.as_deref();
-                assert_eq!(named, Some("Ann Green"), "{email} listed {order}");
+                assert_eq!(named, Some(expected), "{:?}", m.participants);
             }
             m.participants.reverse();
         }

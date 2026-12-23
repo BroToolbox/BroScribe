@@ -631,13 +631,14 @@ struct MeetingDetails {
 }
 
 /// The people part of a meeting's `meetings_fts` row, in its order: each
-/// participant as listed, then the linked people by name. Yields the name to
-/// show and the indexed text. `relations`: [`Index::relations_ready`].
+/// participant as listed, then the linked people by name. Yields the person's
+/// ID, if linked, the name to show and the indexed text. `relations`:
+/// [`Index::relations_ready`].
 pub(super) fn people_texts(
     conn: &Connection,
     meeting: &str,
     relations: bool,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(Option<String>, String, String)>> {
     let linked = if relations {
         "SELECT person_id FROM person_meetings
          WHERE meeting_id = ?1 AND relation IN ('participant', 'speaker', 'line')"
@@ -649,26 +650,30 @@ pub(super) fn people_texts(
     };
     let mut out = Vec::new();
     for sql in [
-        "SELECT coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
+        "SELECT t.person_id, coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
                 coalesce(t.name, '') || ' ' || coalesce(t.email, '')
          FROM participants t LEFT JOIN people p ON p.id = t.person_id
          WHERE t.meeting_id = ?1 ORDER BY t.rowid",
-        &format!("SELECT name, name FROM people WHERE id IN ({linked}) ORDER BY name_fold, id"),
+        &format!("SELECT id, name, name FROM people WHERE id IN ({linked}) ORDER BY name_fold, id"),
     ] {
         let mut statement = conn.prepare_cached(sql).map_err(db)?;
         let mut rows = statement.query([meeting]).map_err(db)?;
         while let Some(row) = rows.next().map_err(db)? {
-            out.push((row.get(0).map_err(db)?, row.get(1).map_err(db)?));
+            out.push((
+                row.get(0).map_err(db)?,
+                row.get(1).map_err(db)?,
+                row.get(2).map_err(db)?,
+            ));
         }
     }
     Ok(out)
 }
 
-/// The person whose indexed text holds most of the words marked in `people`
-/// ([`MATCHED_PEOPLE`]), each counted once: an address may repeat a name.
-/// `None` when the texts are not the indexed ones or every match spans two
-/// people.
-fn matched_person(people: &str, texts: Vec<(String, String)>) -> Option<String> {
+/// The first person whose indexed texts hold most of the words marked in
+/// `people` ([`MATCHED_PEOPLE`]), each counted once: an address may repeat a
+/// name. A linked person's roster entries and profile count together. `None`
+/// when the texts are not the indexed ones or every match spans two of them.
+fn matched_person(people: &str, texts: Vec<(Option<String>, String, String)>) -> Option<String> {
     let mut plain = String::with_capacity(people.len());
     let mut matches = Vec::new();
     for (i, part) in people.split('\u{1f}').enumerate() {
@@ -678,28 +683,34 @@ fn matched_person(people: &str, texts: Vec<(String, String)>) -> Option<String> 
             matches.push((start, plain.len()));
         }
     }
-    let mut best = None;
-    let mut best_score = 0;
+    let mut found: Vec<(Option<String>, String, HashSet<String>)> = Vec::new();
     let mut start = 0;
-    for (name, text) in texts {
+    for (id, name, text) in texts {
         let end = start + text.len();
         if plain.get(start..end) != Some(text.as_str()) {
             return None;
         }
-        let marked: Vec<String> = matches
+        let known = found
             .iter()
-            .filter(|(from, to)| start <= *from && *to <= end)
-            .map(|&(from, to)| fold_search_text(&plain[from..to]))
-            .collect();
-        let words: HashSet<&str> = marked.iter().flat_map(|text| search_words(text)).collect();
-        let score = words.len();
-        if score > best_score && !name.is_empty() {
-            best_score = score;
-            best = Some(name);
+            .position(|(known, ..)| id.is_some() && *known == id);
+        let entry = known.unwrap_or_else(|| {
+            found.push((id, name, HashSet::new()));
+            found.len() - 1
+        });
+        for &(from, to) in matches.iter().filter(|m| start <= m.0 && m.1 <= end) {
+            let marked = fold_search_text(&plain[from..to]);
+            found[entry]
+                .2
+                .extend(search_words(&marked).map(str::to_owned));
         }
         start = end + 1;
     }
-    best
+    found
+        .into_iter()
+        .filter(|(_, name, words)| !name.is_empty() && !words.is_empty())
+        .rev() // `max_by_key` keeps the last of equals
+        .max_by_key(|(.., words)| words.len())
+        .map(|(_, name, _)| name)
 }
 
 /// Query text under construction with its positional parameters.
@@ -1237,19 +1248,20 @@ impl Index {
         };
         let labels = self.version >= LABELS_VERSION;
         let Some(text) = text else {
-            // Drive unfiltered transcript listings from `meetings_started`
+            // Drive transcript listings from `meetings_started`
             // (`started_unix DESC, id`) so SQLite stops after the requested
-            // page instead of sorting every utterance in the library. When a
-            // person filter is supplied (without a single-meeting scope), run a
-            // tiny index-only cardinality probe on `utterances_person`: broad
-            // speakers (≥ 257 utterances) win 100–500× from meetings-first,
-            // while sparse speakers stay on the utterances-first index plan.
+            // page instead of sorting every matching utterance. When a person
+            // filter is supplied (without a single-meeting scope), run a tiny
+            // index-only cardinality probe on `utterances_person`: speakers
+            // with 257 utterances and more than this read takes win 100–500×
+            // from meetings-first, while the others, who might never fill it,
+            // stay on the utterances-first index plan.
             let drive_from_meetings = if q.person.is_none() {
                 true
             } else if q.meeting.is_some() {
                 false
             } else {
-                self.person_utterances_at_least(q, 257)?
+                self.person_utterances_at_least(q, take.clamp(256, MAX_PAGE_SIZE) + 1)?
             };
             let mut sql = Sql::new(hit_columns(labels));
             if drive_from_meetings {

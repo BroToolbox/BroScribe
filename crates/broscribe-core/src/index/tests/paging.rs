@@ -750,7 +750,8 @@ fn limited_person_listings_are_prefixes_of_the_full_listing() {
         speaker(1, Some(CAIO), Assignment::Confirmed, 10.0, None),
         speaker(2, Some(ANA), Assignment::Auto, 10.0, None),
     ];
-    old.segments = (0..600)
+    // 257 lines are Caio's: the fewest read in date order.
+    old.segments = (0..516)
         .map(|i| seg(i, Some(1 + i % 2), f64::from(i), "status line"))
         .collect();
     let line = crate::ops::segment_fingerprint(&old.segments[4]);
@@ -790,12 +791,12 @@ fn limited_person_listings_are_prefixes_of_the_full_listing() {
         },
     ];
     for (who, counts) in [
-        (Some(ANA), [313, 13, 301, 12, 300]),
-        (Some("aninha"), [313, 13, 301, 12, 300]),
-        (Some(CAIO), [299, 0, 299, 0, 299]),
+        (Some(ANA), [271, 13, 259, 12, 258]),
+        (Some("aninha"), [271, 13, 259, 12, 258]),
+        (Some(CAIO), [257, 0, 257, 0, 257]),
         (Some(BRUNO), [3, 2, 2, 1, 1]),
         (Some("nobody"), [0; 5]),
-        (None, [618, 18, 604, 14, 600]),
+        (None, [534, 18, 520, 14, 516]),
     ] {
         for (filter, count) in filters.iter().zip(counts) {
             let q = SearchQuery {
@@ -804,7 +805,7 @@ fn limited_person_listings_are_prefixes_of_the_full_listing() {
             };
             let full = r.search(&q).unwrap();
             assert_eq!(full.len(), count, "{q:?}");
-            for limit in [1, 14, 1000] {
+            for limit in [1, 14, 500, 1000] {
                 let limited = SearchQuery {
                     limit: Some(limit),
                     ..q.clone()
