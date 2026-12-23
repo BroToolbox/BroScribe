@@ -250,7 +250,9 @@ pub trait UpdatePlatform: Send + Sync {
     fn rename_new(&self, from: &Path, to: &Path) -> Result<()>;
 
     /// Syncs entries of directory `dir` where the platform supports directory sync.
-    fn sync_dir(&self, dir: &Path) -> Result<()>;
+    fn sync_dir(&self, dir: &Path) -> Result<()> {
+        sync_dir(dir)
+    }
 
     /// Gives an extracted regular file the archive's execute permission
     /// (owner read/write always; no set-ID, sticky or group/other write bits).
@@ -328,6 +330,23 @@ pub fn read_build_info(file: &Path, app_id: String) -> Result<PayloadIdentity> {
         build: info.build,
         target: info.target,
     })
+}
+
+/// Syncs the entries of `dir` and reports every failure. Unlike
+/// [`broscribe_core::fsutil::sync_dir`] it accepts no refusal: an update never
+/// goes on over a change that may not be on disk.
+fn sync_dir(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| Error::io_at(dir, e))
+}
+
+/// [`UpdatePlatform::sync_dir`] for the folders that hold `a` and `b`.
+pub fn sync_parents(a: &Path, b: &Path) -> Result<()> {
+    [a, b]
+        .into_iter()
+        .filter_map(Path::parent)
+        .try_for_each(sync_dir)
 }
 
 /// The identity of the installation or payload folder `root`: a real folder,

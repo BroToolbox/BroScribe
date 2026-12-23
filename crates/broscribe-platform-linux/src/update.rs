@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use broscribe_platform::about::install_folder;
 use broscribe_platform::update::{
     Installation, PayloadIdentity, Replacement, SignerIdentity, SigningFacility, UpdatePlatform,
-    VerifyRequest, inspect_folder, installed_executable, target_matches_host,
+    VerifyRequest, inspect_folder, installed_executable, sync_parents, target_matches_host,
 };
 use broscribe_platform::{Error, Result};
 
@@ -237,20 +237,6 @@ fn check_tree(root: &Path, uid: u32, machine: u16) -> Result<usize> {
     Ok(images)
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
-    let file = std::fs::File::open(dir).map_err(|e| Error::io_at(dir, e))?;
-    file.sync_all().map_err(|e| Error::io_at(dir, e))
-}
-
-fn sync_parents(a: &Path, b: &Path) -> Result<()> {
-    for path in [a, b] {
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
-        }
-    }
-    Ok(())
-}
-
 fn renameat2(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     let from_c = CString::new(from.as_os_str().as_bytes())?;
     let to_c = CString::new(to.as_os_str().as_bytes())?;
@@ -402,10 +388,6 @@ impl UpdatePlatform for LinuxUpdatePlatform {
         rename_new_with(from, to, |from, to| {
             renameat2(from, to, libc::RENAME_NOREPLACE)
         })
-    }
-
-    fn sync_dir(&self, dir: &Path) -> Result<()> {
-        sync_dir(dir)
     }
 
     fn set_executable(&self, file: &Path, executable: bool) -> Result<()> {

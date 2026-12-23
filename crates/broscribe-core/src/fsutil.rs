@@ -364,6 +364,24 @@ pub fn sync_file_data(file: &File) -> io::Result<()> {
     }
 }
 
+/// Creates `dir` and its missing parents for this user only (0700 on Unix),
+/// and tightens `dir` itself when it already had wider permissions.
+pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        builder.mode(0o700).create(dir)?;
+        if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    builder.create(dir)
+}
+
 /// Syncs folder entries where the platform supports it. Unix filesystems
 /// that refuse directory fsync are tolerated; other sync errors propagate.
 /// Windows has no directory-fsync operation here. Callers must sync file

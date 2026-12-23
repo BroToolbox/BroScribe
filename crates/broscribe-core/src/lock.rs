@@ -125,14 +125,7 @@ impl AppInstanceLock {
     /// another process holds it.
     pub fn try_acquire(data_dir: &Path) -> Result<Option<LockGuard>> {
         let dir = data_dir.join(RUN_DIR);
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder.create(&dir).map_err(|e| Error::io_at(&dir, e))?;
+        crate::fsutil::create_private_dirs(&dir).map_err(|e| Error::io_at(&dir, e))?;
         let path = dir.join(APP_LOCK_FILE);
         let file = open_lock_file(&path)?;
         match file.try_lock() {

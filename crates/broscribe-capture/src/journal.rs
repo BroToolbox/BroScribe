@@ -406,23 +406,13 @@ pub fn session_dir(root: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(root.join(session_id))
 }
 
-/// Creates a journal folder readable only by the user (0700 on Unix): it holds
-/// raw meeting audio and the cached calendar prior. `recursive` also creates
-/// parents and tightens an existing journal root left with wider permissions.
-fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+/// Creates a new journal folder readable only by the user (0700 on Unix): it
+/// holds raw meeting audio and the cached calendar prior.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(recursive);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        builder.mode(0o700);
-        builder.create(path)?;
-        if recursive && fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)
 }
 
@@ -1387,8 +1377,8 @@ impl JournalWriter {
             )));
         }
         let dir = session_dir(root, session_id)?;
-        private_dir(root, true).map_err(|e| Error::io_at(root, e))?;
-        match private_dir(&dir, false) {
+        broscribe_core::fsutil::create_private_dirs(root).map_err(|e| Error::io_at(root, e))?;
+        match private_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(Error::AlreadyExists(format!(
@@ -1400,7 +1390,7 @@ impl JournalWriter {
         }
         for track in Track::ALL {
             let sub = dir.join(track.as_str());
-            private_dir(&sub, false).map_err(|e| Error::io_at(&sub, e))?;
+            private_dir(&sub).map_err(|e| Error::io_at(&sub, e))?;
         }
         let manifest = SessionManifest {
             version: MANIFEST_VERSION,
