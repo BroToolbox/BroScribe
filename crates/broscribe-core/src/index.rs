@@ -183,13 +183,14 @@ impl PendingRepair {
         !self.rebuild && !self.manual_actions && self.meetings.is_empty() && self.people.is_empty()
     }
 
+    /// Listed by name. A due rebuild does not stand in for it: only the list
+    /// says whose `meeting.md` an interrupted write left behind.
     fn contains(&self, item: &IndexItem) -> bool {
-        self.rebuild
-            || match item {
-                IndexItem::Meeting(id) => self.meetings.contains(id),
-                IndexItem::Person(id) => self.people.contains(id),
-                IndexItem::ManualActions => self.manual_actions,
-            }
+        match item {
+            IndexItem::Meeting(id) => self.meetings.contains(id),
+            IndexItem::Person(id) => self.people.contains(id),
+            IndexItem::ManualActions => self.manual_actions,
+        }
     }
 
     fn insert(&mut self, item: &IndexItem) {
@@ -886,7 +887,7 @@ impl Index {
         let mut report = RebuildReport::default();
         // What this rebuild could not index: still pending afterwards.
         let mut unindexed = PendingRepair {
-            meetings: unfinished.into_keys().collect(),
+            meetings: unfinished.keys().cloned().collect(),
             ..PendingRepair::default()
         };
         let mut people_names: HashMap<PersonId, (String, String)> = HashMap::new();
@@ -1042,6 +1043,11 @@ impl Index {
         // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
         // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
         let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
+        // What the scan above could not read either is reported already.
+        let written = |file: &SkippedFile| file.path.ends_with(paths::MEETING_MD);
+        report
+            .skipped
+            .extend(unfinished.into_values().filter(written));
         report.vectors_pruned = prune_vectors_for(&conn, tx)?;
         Ok(report)
     }
@@ -1428,11 +1434,8 @@ impl Index {
                 Ok((dir, meeting)) => {
                     index.upsert_meeting_at(tx, &meeting, &dir)?;
                     report.meetings += 1;
-                    if let Some(error) = unfinished.remove(id) {
-                        report.skipped.push(SkippedFile {
-                            path: dir.join(paths::MEETING_MD),
-                            error: error.to_string(),
-                        });
+                    if let Some(file) = unfinished.remove(id) {
+                        report.skipped.push(file);
                         continue;
                     }
                 }
@@ -1511,10 +1514,11 @@ impl Index {
     }
 
     /// Upserts `meeting`'s rows from `dir` and clears its pending-repair
-    /// entry without repairing unrelated library folders.
+    /// entry without repairing unrelated library folders. When it is listed,
+    /// its `meeting.md` and template files are written again first.
     pub fn repair_meeting(tx: &WriteTx<'_>, meeting: &Meeting, dir: &Path) -> Result<()> {
         if read_pending(tx.root())?.meetings.contains(&meeting.id) {
-            tx.rerender_meeting(&meeting.id, None)?;
+            tx.finish_listed_save(&meeting.id)?;
         }
         let mut index = Self::open(tx.root())?;
         index.upsert_meeting_at(tx, meeting, dir)?;
@@ -2223,15 +2227,23 @@ fn pending_path(lib_root: &Path) -> PathBuf {
     lib_root.join(paths::INDEX_DIR).join(PENDING_REPAIR)
 }
 
-/// `.index/pending.json`; empty when missing, a full rebuild when unreadable.
+/// `.index/pending.json`; empty when missing. An unreadable one asks for a
+/// full rebuild and lists every meeting, as it may have listed any of them.
 fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
     match fsutil::read_json::<PendingRepair>(&pending_path(lib_root)) {
         Ok(p) => Ok(p),
         Err(Error::NotFound(_)) => Ok(PendingRepair::default()),
-        Err(Error::Schema(_)) => Ok(PendingRepair {
-            rebuild: true,
-            ..PendingRepair::default()
-        }),
+        Err(Error::Schema(_)) => {
+            let folders = Library::open_existing(lib_root)?.scan_meeting_folders(&mut Vec::new())?;
+            Ok(PendingRepair {
+                rebuild: true,
+                meetings: folders
+                    .iter()
+                    .filter_map(|dir| crate::lifecycle::meeting_id_of_folder(dir))
+                    .collect(),
+                ..PendingRepair::default()
+            })
+        }
         Err(e) => Err(e),
     }
 }
@@ -2272,16 +2284,13 @@ pub(crate) fn mark_pending_batch(lib_root: &Path, items: &[IndexItem]) -> Result
 }
 
 /// Takes `items`, whose rows now match their files, off
-/// `.index/pending.json`. A list asking for a rebuild (unreadable, or left
-/// by one) is left for it. Under the library lock.
+/// `.index/pending.json`. A rebuild it asks for stays due. Under the library
+/// lock.
 pub(crate) fn clear_pending(lib_root: &Path, items: &BTreeSet<IndexItem>) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
     let mut pending = read_pending(lib_root)?;
-    if pending.rebuild {
-        return Ok(());
-    }
     let before = pending.clone();
     for item in items {
         pending.remove(item);

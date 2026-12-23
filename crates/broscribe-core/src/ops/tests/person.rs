@@ -1097,26 +1097,66 @@ fn three_meetings() -> (TempDir, Library) {
 
 #[test]
 fn a_rename_stopped_between_two_steps_is_finished_by_the_next_repair() {
-    rename_stopped_then("repair");
+    rename_stopped_then("repair", "");
 }
 
 #[test]
 fn a_rename_stopped_between_two_steps_is_finished_by_a_rebuild() {
-    rename_stopped_then("rebuild");
+    rename_stopped_then("rebuild", "");
 }
 
 #[test]
 fn a_rename_stopped_between_two_steps_is_finished_by_a_repair_of_one_meeting() {
-    rename_stopped_then("one meeting");
+    rename_stopped_then("one meeting", "");
 }
 
-fn rename_stopped_then(finish: &str) {
+#[test]
+fn a_stopped_rename_is_finished_while_a_rebuild_is_due() {
+    rename_stopped_then("repair", "rebuild due");
+    rename_stopped_then("one meeting", "rebuild due");
+}
+
+#[test]
+fn a_stopped_rename_is_finished_after_the_repair_list_was_damaged() {
+    rename_stopped_then("repair", "damaged");
+    rename_stopped_then("one meeting", "damaged");
+}
+
+/// A copied folder of a meeting that names nobody keeps a rebuild due.
+fn keep_a_rebuild_due(lib: &Library) {
+    let other = meeting(MD, 4, Vec::new());
+    let dir = lib
+        .write(|tx| {
+            let dir = tx.create_meeting_dir(&other)?;
+            tx.save_meeting(&other)?;
+            Ok(dir)
+        })
+        .unwrap();
+    let copy = dir.with_file_name(format!(
+        "{} copy",
+        dir.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::create_dir(&copy).unwrap();
+    fs::copy(
+        dir.join(paths::MEETING_JSON),
+        copy.join(paths::MEETING_JSON),
+    )
+    .unwrap();
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    let health = Index::health(lib.root()).unwrap();
+    assert!(health.rebuild && health.meetings.is_empty());
+}
+
+fn rename_stopped_then(finish: &str, list: &str) {
     // A rename leaves `meeting.json` alone, so that stop is right before the
     // first `meeting.md`.
     for step in ["person.md", "meeting.json", "meeting.md"] {
         for undoing in [false, true] {
-            let case = format!("{step}, {finish}, undo {undoing}");
+            let case = format!("{step}, {finish}, {list}, undo {undoing}");
             let (_tmp, lib) = three_meetings();
+            if list == "rebuild due" {
+                keep_a_rebuild_due(&lib);
+            }
             let spec = PersonEditSpec {
                 name: Some("Ana Silva".into()),
                 ..PersonEditSpec::default()
@@ -1136,6 +1176,10 @@ fn rename_stopped_then(finish: &str) {
             assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, new, "{case}");
             let left = showing(&lib, old);
             assert!(left.len() >= 2, "{case}: {left:?}");
+            if list == "damaged" {
+                let journal = lib.root().join(paths::INDEX_DIR);
+                fs::write(journal.join(crate::index::PENDING_REPAIR), "{").unwrap();
+            }
             assert!(listed(&lib).is_superset(&left), "{case}");
 
             // Another writer gets in before the repair.
@@ -1166,7 +1210,9 @@ fn rename_stopped_then(finish: &str) {
             .unwrap();
             assert_eq!(showing(&lib, old), BTreeSet::new(), "{case}");
             assert_eq!(showing(&lib, new).len(), 3, "{case}");
-            assert!(Index::health(lib.root()).unwrap().is_current(), "{case}");
+            assert_eq!(listed(&lib), BTreeSet::new(), "{case}");
+            let health = Index::health(lib.root()).unwrap();
+            assert_eq!(health.rebuild, list == "rebuild due", "{case}");
         }
     }
 }
@@ -1185,12 +1231,13 @@ fn a_repair_keeps_a_meeting_listed_until_its_files_can_be_written() {
     fs::create_dir(&file).unwrap();
     for rebuild in [false, true, false] {
         lib.write(|tx| {
-            if rebuild {
-                return Index::rebuild(tx).map(drop);
-            }
-            let report = Index::repair_pending(tx)?;
-            let skipped: Vec<_> = report.skipped.iter().map(|s| &s.path).collect();
-            assert_eq!(skipped, [&file]);
+            let skipped = if rebuild {
+                Index::rebuild(tx)?.skipped
+            } else {
+                Index::repair_pending(tx)?.skipped
+            };
+            let skipped: Vec<_> = skipped.iter().map(|s| &s.path).collect();
+            assert_eq!(skipped, [&file], "rebuild {rebuild}");
             Ok(())
         })
         .unwrap();
@@ -1284,6 +1331,64 @@ fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
                 assert!(!text.contains("Ana Example"), "{case}: {}", file.display());
             }
         }
+    }
+}
+
+#[test]
+fn a_repair_waits_for_a_profile_it_cannot_read() {
+    for finish in ["repair", "rebuild", "one meeting"] {
+        let mut bia = meeting(MC, 3, vec![spk(1, None)]);
+        bia.speakers[0].person_id = Some(pid(BIA));
+        bia.speakers[0].assignment = Assignment::Confirmed;
+        let (_tmp, lib) = setup(
+            vec![
+                (Person::new(pid(ANA), "Ana Example"), vec![]),
+                (Person::new(pid(BIA), "Bia Example"), vec![]),
+            ],
+            vec![ana_named(MA, 1), ana_named(MB, 2), bia],
+        );
+        let spec = PersonEditSpec {
+            name: Some("Ana Silva".into()),
+            ..PersonEditSpec::default()
+        };
+        stop_after("person.md");
+        edit(&lib, &spec).unwrap_err();
+        // A meeting that does not name Ana is listed too.
+        lib.write(|tx| tx.mark_meetings(&[mid(MC)])).unwrap();
+        let other = lib.meeting_dir(&mid(MC)).unwrap().join(paths::MEETING_MD);
+        fs::write(&other, "an older version").unwrap();
+
+        let profile = lib.person_dir(&pid(ANA)).join(paths::PERSON_MD);
+        let saved = fs::read(&profile).unwrap();
+        fs::write(&profile, "---\nnot: [valid\n").unwrap();
+        let run = || -> Vec<bool> {
+            if finish != "one meeting" {
+                lib.write(|tx| match finish {
+                    "repair" => Index::repair_pending(tx).map(drop),
+                    _ => Index::rebuild(tx).map(drop),
+                })
+                .unwrap();
+                return Vec::new();
+            }
+            let one = |id| {
+                lib.write(|tx| {
+                    let meeting = tx.load_meeting(&mid(id))?;
+                    let dir = tx.meeting_dir(&mid(id))?;
+                    Index::repair_meeting(tx, &meeting, &dir)
+                })
+            };
+            [MA, MB, MC].map(|id| one(id).is_ok()).into()
+        };
+        let done = run();
+        assert!(done.is_empty() || done == [false, false, true], "{done:?}");
+        assert_eq!(showing(&lib, "Ana Example").len(), 2, "{finish}");
+        assert_eq!(listed(&lib), [MA, MB].map(mid).into(), "{finish}");
+        assert!(md(&lib, MC).contains("Bia Example"), "{finish}");
+
+        fs::write(&profile, saved).unwrap();
+        run();
+        assert_eq!(showing(&lib, "Ana Silva").len(), 2, "{finish}");
+        assert_eq!(listed(&lib), BTreeSet::new(), "{finish}");
     }
 }
 

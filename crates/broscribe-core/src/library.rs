@@ -2137,27 +2137,52 @@ impl WriteTx<'_> {
     pub(crate) fn rerender_meeting(
         &self,
         id: &MeetingId,
-        kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
+        kept: &mut Vec<crate::cleanup::LeftItem>,
     ) -> Result<Meeting> {
         let (dir, meeting) = self.find_meeting(id)?;
-        self.write_meeting_at(&meeting, dir, MeetingWrite::RenderedOnly, kept, &mut false)?;
+        self.write_meeting_at(
+            &meeting,
+            dir,
+            MeetingWrite::RenderedOnly,
+            Some(kept),
+            &mut false,
+        )?;
         Ok(meeting)
     }
 
-    /// Finishes the saves `listed` for repair: each may have stopped with a
-    /// new `meeting.json` or person beside an older `meeting.md` or template
-    /// file. Returns the ones that must stay listed.
+    /// Finishes the save of a meeting listed for repair: it may have stopped
+    /// with a new `meeting.json` or person beside an older `meeting.md` or
+    /// template file. Refused while the profile of someone it names cannot be
+    /// read: a fallback name would stay once the mark is gone.
+    pub(crate) fn finish_listed_save(&self, id: &MeetingId) -> Result<()> {
+        let (dir, meeting) = self.find_meeting(id)?;
+        for person in Library::referenced_person_ids(&meeting) {
+            match self.lib.load_person(&person) {
+                Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.write_meeting_at(&meeting, dir, MeetingWrite::RenderedOnly, None, &mut false)
+    }
+
+    /// [`Self::finish_listed_save`] of each `listed` meeting. Returns the
+    /// ones that must stay listed.
     pub(crate) fn finish_listed_saves(
         &self,
         listed: &BTreeSet<MeetingId>,
-    ) -> BTreeMap<MeetingId, Error> {
+    ) -> BTreeMap<MeetingId, SkippedFile> {
         let mut unfinished = BTreeMap::new();
         for id in listed {
-            match self.rerender_meeting(id, None) {
-                Ok(_) | Err(Error::NotFound(_)) => {}
+            match self.finish_listed_save(id) {
+                Ok(()) | Err(Error::NotFound(_)) => {}
                 Err(error) => {
                     tracing::warn!(code = error.code(), "couldn't finish a meeting's files");
-                    unfinished.insert(id.clone(), error);
+                    let path = self.meeting_dir(id).map_or_else(
+                        |_| self.root().join(id.as_str()),
+                        |dir| dir.join(paths::MEETING_MD),
+                    );
+                    let error = error.to_string();
+                    unfinished.insert(id.clone(), SkippedFile { path, error });
                 }
             }
         }

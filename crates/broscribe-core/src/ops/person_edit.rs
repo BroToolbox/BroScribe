@@ -512,7 +512,7 @@ pub(super) fn rerender_keeping_templates(
 ) -> Result<()> {
     tx.mark_meetings(meetings)?;
     for id in meetings {
-        let m = tx.rerender_meeting(id, Some(kept_templates))?;
+        let m = tx.rerender_meeting(id, kept_templates)?;
         index.upsert_meeting(tx, &m)?;
     }
     Ok(())
