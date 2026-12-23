@@ -741,7 +741,7 @@ impl PeopleView {
         } else {
             INITIAL
         };
-        let today = chrono::Local::now().date_naive();
+        let person = detail.person.id.clone();
         let card = person_card("person-actions", cx).child(kit::card_header(
             "person-actions-heading",
             i18n::t(Key::PeopleListActions, cx),
@@ -761,42 +761,39 @@ impl PeopleView {
                 i18n::t(Key::PeopleListNoActions, cx),
                 cx,
             )),
-            Some(items) => card.children(items.iter().take(shown).enumerate().map(|(i, item)| {
-                let meta = if let Some(day) = item.due {
-                    let overdue = day < today;
-                    let (mut shown, mut spoken) = due_in(i18n::locale(cx), day, today, overdue);
-                    if overdue {
-                        shown = format!("{shown} · {}", i18n::t(Key::ActionsOverdue, cx));
-                    }
-                    if let Some(title) = &item.meeting_title {
-                        shown = format!("{shown} · {title}");
-                        spoken = format!("{spoken} · {title}");
-                    }
-                    Some((shown, spoken))
-                } else {
-                    item.meeting_title
-                        .as_ref()
-                        .map(|title| (title.clone(), title.clone()))
-                };
-                kit::stack()
-                    .gap(kit::SPACE_1)
-                    .child(text_line(
-                        ("person-action", i),
-                        Role::Label,
-                        item.text.clone(),
-                    ))
-                    .when_some(meta, |row, (shown, spoken)| {
-                        row.child(
-                            div()
-                                .id(("person-action-meta", i))
-                                .spoken(Role::Label, spoken)
-                                .text_role(TextRole::Caption)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(shown),
-                        )
-                    })
-            })),
+            Some(items) => card.children(
+                items
+                    .iter()
+                    .take(shown)
+                    .enumerate()
+                    .map(|(i, item)| self.person_action(i, item, cx)),
+            ),
         };
+        let card = card.children(self.action_outcome.as_ref().map(|(kind, key, undo)| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::CONTROL_GAP)
+                .child(kit::status_line(
+                    "person-action-status",
+                    *kind,
+                    i18n::t(*key, cx),
+                    cx,
+                ))
+                .children(undo.clone().map(|edit| {
+                    let label = i18n::fmt(Key::ActionsUndoNamed, &[("text", &edit.text)], cx);
+                    kit::focus_target(
+                        kit::text_action(
+                            "person-action-undo",
+                            i18n::t(Key::ActionsUndo, cx),
+                            cx,
+                            move |this: &mut Self, _, cx| this.save_action(edit.clone(), true, cx),
+                        )
+                        .accessibility_label(label),
+                    )
+                }))
+        }));
         card.when(count.is_some_and(|n| n > INITIAL), |card| {
             let key = if self.actions_expanded {
                 Key::PeopleListFewerActions
@@ -818,11 +815,93 @@ impl PeopleView {
             "person-all-actions",
             i18n::t(Key::PeopleListAllActions, cx),
             cx,
-            |this: &mut Self, _, cx| {
-                this.state
-                    .update(cx, |state, cx| state.navigate(Route::Actions, cx))
+            move |this: &mut Self, _, cx| {
+                let owner = Some(person.clone());
+                this.state.update(cx, |_, cx| {
+                    cx.emit(crate::state::AppEvent::OpenLinkedActions {
+                        meeting: None,
+                        owner,
+                    })
+                })
             },
         ))
+    }
+
+    fn person_action(&self, i: usize, item: &ActionItem, cx: &Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
+        let today = chrono::Local::now().date_naive();
+        let edit = ActionEdit::toggle(item);
+        // Until the list is read again its rows may show the previous status.
+        let checkbox = kit::Checkbox::new(("person-action-done", i))
+            .checked(false)
+            .disabled(self.action_write.is_some() || self.detail_loading)
+            .accessibility_label(i18n::fmt(
+                Key::ActionsDoneNamed,
+                &[("text", &item.text)],
+                cx,
+            ))
+            .on_change(
+                cx.listener(move |this, _, _, cx| this.save_action(edit.clone(), false, cx)),
+            );
+        let due = item.due.map(|day| {
+            let overdue = day < today;
+            let (mut shown, spoken) = due_in(locale, day, today, overdue);
+            if overdue {
+                shown = format!("{shown} · {}", i18n::t(Key::ActionsOverdue, cx));
+            }
+            div()
+                .id(("person-action-meta", i))
+                .spoken(Role::Label, spoken)
+                .text_role(TextRole::Caption)
+                .text_color(cx.theme().muted_foreground)
+                .child(shown)
+        });
+        let meeting = item.meeting_id.clone().map(|id| {
+            let title = actions::meeting_title(item.meeting_title.as_deref(), locale);
+            kit::focus_target(
+                kit::design_button(
+                    ("person-action-meeting", i),
+                    title.to_owned(),
+                    kit::ActionStyle {
+                        variant: kit::ActionVariant::Link,
+                        size: kit::ActionSize::Small,
+                        ..Default::default()
+                    },
+                    cx,
+                    move |this: &mut Self, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.open_meeting(id.clone(), cx))
+                    },
+                )
+                .text_color(cx.theme().muted_foreground)
+                .tooltip(i18n::t(Key::ActionsOpenMeeting, cx)),
+            )
+        });
+        div()
+            .flex()
+            .items_start()
+            .gap(kit::SPACE_2)
+            .child(kit::focus_target(checkbox))
+            .child(
+                kit::stack()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(kit::SPACE_1)
+                    .child(text_line(
+                        ("person-action", i),
+                        Role::Label,
+                        item.text.clone(),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .children(due)
+                            .children(meeting),
+                    ),
+            )
     }
 
     pub(super) fn render_detail(&self, window: &Window, cx: &Context<Self>) -> AnyElement {

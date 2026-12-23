@@ -37,6 +37,7 @@ pub(crate) fn render(view: Option<&Entity<PeopleView>>) -> gpui::AnyElement {
 
 use crate::i18n::{self, Key};
 use crate::ui::kit::{self, StatusKind, button};
+use crate::views::actions::data::{self as actions, Edit as ActionEdit};
 use crate::views::person_picker::{self, PeopleIndex};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -2036,6 +2037,9 @@ pub struct PeopleView {
     identity_undo_serial: u64,
     samples_expanded: bool,
     actions_expanded: bool,
+    action_write: Option<Task<()>>,
+    /// The last status change on this profile, and its Undo.
+    action_outcome: Option<(StatusKind, Key, Option<ActionEdit>)>,
     more: kit::KitPopover,
     more_focus: FocusHandle,
     more_action_focus: FocusHandle,
@@ -2447,6 +2451,8 @@ impl PeopleView {
             identity_undo_serial: 0,
             samples_expanded: false,
             actions_expanded: false,
+            action_write: None,
+            action_outcome: None,
             more,
             more_focus,
             more_action_focus: cx.focus_handle(),
@@ -2740,6 +2746,7 @@ impl PeopleView {
         self.identity_undo = None;
         self.samples_expanded = false;
         self.actions_expanded = false;
+        self.action_outcome = None;
         self.undo = None;
         self.pending_selection = None;
         self.directory.open = false;
@@ -3377,6 +3384,49 @@ impl PeopleView {
                 self.detail_error = Some(e)
             }
         }
+        cx.notify();
+    }
+
+    /// Completes an assigned action, or undoes that, as Today and Actions do.
+    fn save_action(&mut self, edit: ActionEdit, undo: bool, cx: &mut Context<Self>) {
+        if self.action_write.is_some() {
+            return;
+        }
+        let person = self.selected.clone();
+        let lib = self.state.read(cx).library().clone();
+        self.action_outcome = Some((StatusKind::Pending, Key::CommonSaving, None));
+        let job = cx.background_spawn(async move { (actions::write(&lib, edit.clone()), edit) });
+        self.action_write = Some(cx.spawn(async move |weak, cx| {
+            let (result, edit) = job.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.action_write = None;
+                if view.selected == person {
+                    view.action_outcome = Some(match result {
+                        Ok(_) if undo => (StatusKind::Done, Key::ActionsReopened, None),
+                        Ok(reverse) => (StatusKind::Done, Key::ActionsMarkedDone, Some(reverse)),
+                        Err(error) => match actions::published_warning(&error) {
+                            Some(key) => (StatusKind::Attention, key, None),
+                            None => (
+                                StatusKind::Failed,
+                                actions::failure_key(&error),
+                                // Undo can only be repeated if nothing was written.
+                                (undo && matches!(error, Error::LibraryBusy(_))).then_some(edit),
+                            ),
+                        },
+                    });
+                }
+                view.state.update(cx, |state, cx| {
+                    state.library_changed(
+                        &crate::watch::Changes {
+                            index: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 

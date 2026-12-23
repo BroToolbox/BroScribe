@@ -1811,3 +1811,55 @@ fn a_meeting_without_a_summary_shows_its_manual_actions_and_opens_them(cx: &mut 
         assert!(rows.iter().all(|a| a.meeting_id.as_ref() == Some(&meeting)));
     });
 }
+
+#[gpui::test]
+fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, _, person) = seed(&lib, 1);
+    let app = state(cx, dir.path(), lib.clone());
+    let profile = Route::People {
+        person: Some(person.clone()),
+    };
+    app.update(cx, |s, cx| s.navigate(profile.clone(), cx));
+    let (shell, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1440., 900.);
+    visual.run_until_parked();
+    let open = || {
+        items(&lib)
+            .iter()
+            .filter(|a| {
+                a.owner_person_id.as_ref() == Some(&person) && a.status == ActionStatus::Open
+            })
+            .count()
+    };
+    assert_eq!(open(), 2);
+    assert!(crate::ui::kit::tab_to(visual, "Done: Calibrate compass"));
+    press(visual, "space");
+    assert_eq!(open(), 1);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(tree.all("person-action-done-0").len(), 1);
+        assert!(tree.all("person-action-done-1").is_empty());
+    });
+    assert!(crate::ui::kit::tab_to(visual, "Undo status change"));
+    press(visual, "enter");
+    assert_eq!(open(), 2);
+    assert!(crate::ui::kit::tab_to(visual, "Synthetic trial"));
+    press(visual, "enter");
+    app.read_with(visual, |s, _| {
+        assert_eq!(s.route(), &Route::meeting(first.clone()))
+    });
+    app.update(visual, |s, cx| s.navigate(profile, cx));
+    visual.run_until_parked();
+    click(visual, "person-all-actions", gpui::Role::Button);
+    let view = shell.read_with(visual, |shell, _| shell.actions_surface().view().clone());
+    view.read_with(visual, |view, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        assert_eq!(view.filters.owner.as_ref(), Some(&person));
+        assert_eq!(view.results.as_ref().unwrap().actions.len(), 2);
+    });
+}
