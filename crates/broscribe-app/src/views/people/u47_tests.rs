@@ -2657,7 +2657,8 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     let (people, window) = mounted(&app, cx);
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), cx);
-    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    // Each sample here says that it cannot be checked, which takes a line.
+    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
     select(&people, &person, &mut visual);
 
     // Outlier sample surfaces at row 0 with "Sounds different", Keep sample, Remove sample, and status banner.
@@ -3043,5 +3044,281 @@ fn an_action_receipt_keeps_its_undo_and_ends_with_the_visit(cx: &mut TestAppCont
     people.read_with(&visual, |view, _| {
         assert_eq!(view.selected_person(), Some(&person.id));
         assert!(view.action_outcome.is_none());
+    });
+}
+
+/// Zoe's last sample holds a line given to Ana. One of Ana's samples comes
+/// from a meeting that is gone.
+fn saved_voices_fixture(dir: &Path) -> (Library, Person, Person) {
+    use broscribe_core::schema::{self, Handling, ProcessingStatus, Recording, Speaker};
+    let lib = Library::open(dir.join("library")).unwrap();
+    let [ana, zoe] = [("p-000001", "Ana Example"), ("p-000002", "Zoe Example")]
+        .map(|(id, name)| Person::new(PersonId::parse(id).unwrap(), name));
+    save_people(&lib, &[&ana, &zoe]);
+    let mut meeting = meeting_for(&lib, &zoe, 1);
+    let audio = dir.join("call.wav");
+    std::fs::write(&audio, b"synthetic").unwrap();
+    meeting.recording = Some(Recording {
+        state: RecordingState::Available,
+        handling: Handling::Reference,
+        path: audio,
+        original_path: None,
+        sha256: "a".repeat(64),
+        bytes: 9,
+        source_sha256: None,
+        sources: Vec::new(),
+        retention_override: None,
+        delete_after: None,
+    });
+    meeting.processing.status = ProcessingStatus::Done;
+    let speaker_id = broscribe_core::SpeakerId::new(1).unwrap();
+    let mut speaker = Speaker::new(speaker_id, "t0");
+    speaker.person_id = Some(zoe.id.clone());
+    speaker.assignment = schema::Assignment::Confirmed;
+    meeting.speakers.push(speaker);
+    meeting.segments = [(0., 64.), (64., 66.)]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (start, end))| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "track": "t0", "speaker": "S1", "start": start, "end": end,
+                "text": format!("Line {id}"),
+            }))
+            .unwrap()
+        })
+        .collect();
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    let print = |id: &str, meeting_id: &str, start: f64, end: f64| {
+        let mut print: schema::Voiceprint = serde_json::from_value(serde_json::json!({
+            "id": id, "model": model, "dim": 2, "strength": "confirmed",
+            "vector_b64": schema::encode_vector(&[1.0, 0.0]),
+            "source": {
+                "kind": "confirmation", "meeting_id": meeting_id, "start": start, "end": end,
+            },
+            "created_at": meeting.started_at,
+        }))
+        .unwrap();
+        print.source.set_speaker(&meeting, speaker_id);
+        print
+    };
+    let here = meeting.id.as_str();
+    let mut samples: Vec<_> = (0..6)
+        .map(|n| {
+            print(
+                &format!("vp-{n}"),
+                here,
+                f64::from(n) * 10.,
+                f64::from(n) * 10. + 9.,
+            )
+        })
+        .collect();
+    samples.push(print("vp-doubt", here, 0., 66.));
+    let gone = print("vp-gone", "m-0000ff", 0., 9.);
+    ops::with_index(&lib, |tx, index| {
+        tx.save_meeting(&meeting)?;
+        tx.upsert_voiceprints(&zoe.id, samples)?;
+        tx.upsert_voiceprints(&ana.id, vec![gone])?;
+        let line = [ops::segment_fingerprint(&meeting.segments[1])];
+        ops::set_utterance_people(tx, index, &meeting.id, &line, Some("Ana Example"), &model)
+    })
+    .unwrap();
+    (lib, ana, zoe)
+}
+
+#[gpui::test]
+fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, ana, zoe) = saved_voices_fixture(dir.path());
+    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    app.update(cx, |app, _| {
+        app.set_player(Box::new(FakeAudioPlayer::new(420.)))
+    });
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    let row = |visual: &mut VisualTestContext, ix: usize| {
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            tree.read(tree.find(&format!("person-row-{ix}")))
+                .1
+                .to_owned()
+        })
+    };
+    // Nothing is checked, or said about it, until the user asks.
+    visual.run_until_parked();
+    assert!(row(&mut visual, 0).starts_with("Ana Example"));
+    people.read_with(&visual, |view, _| assert!(view.saved_voices.is_none()));
+
+    // From the keyboard: Tab reaches the button and Enter starts the check.
+    visual.update(|window, _| window.activate_a11y_for_tests());
+    let focused = |visual: &mut VisualTestContext| {
+        draw(visual);
+        visual.update(|window, _| crate::ui::kit::focused_node(window).1)
+    };
+    let presses = (0..12).find(|_| {
+        visual.simulate_keystrokes("tab");
+        focused(&mut visual) == "Check saved voices"
+    });
+    assert!(presses.is_some());
+    visual.simulate_keystrokes("enter");
+    // A button is pressed when the key goes up.
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    people.read_with(&visual, |view, _| assert!(view.saved_voices.is_some()));
+    people.update(&mut visual, |view, _| view.saved_voices = None);
+    // While it runs the page says so, and the same button stops it.
+    people.update(&mut visual, |view, cx| view.check_saved_voices(None, cx));
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("people-voices-checked")),
+            ("Status", "Checking saved voices…")
+        );
+        tree.assert_button_label("people-check-voices", "Stop checking voices");
+    });
+    people.update(&mut visual, |view, cx| {
+        view.voice_check = None;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    people.read_with(&visual, |view, _| assert!(view.saved_voices.is_none()));
+    click(&mut visual, "people-check-voices", Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("people-voices-checked")),
+            (
+                "Status",
+                "Checked 7 saved voice samples. 1 may hold someone else’s speech or a long pause. \
+                 1 couldn’t be checked."
+            )
+        );
+    });
+    assert!(row(&mut visual, 0).contains("Zoe Example"));
+    assert!(row(&mut visual, 0).contains("1 sample to check"));
+    assert!(row(&mut visual, 1).contains("1 sample not checked"));
+
+    // A sample that cannot be checked says so.
+    select(&people, &ana, &mut visual);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        let label = tree.read(tree.find("sample-row-0")).1;
+        assert!(label.contains("couldn’t be checked"), "{label}");
+        assert!(tree.all("sample-keep-0").is_empty());
+        assert!(
+            tree.read(tree.find("person-voices-checked"))
+                .1
+                .contains("1 couldn’t")
+        );
+    });
+
+    // The doubtful sample is past the five shown, and joins them.
+    select(&people, &zoe, &mut visual);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(tree.all("sample-row-5").is_empty());
+        let label = tree.read(tree.find("sample-row-6")).1;
+        let reason = "Someone else speaks from 1 minute 4 seconds to 1 minute 6 seconds.";
+        assert!(label.contains(reason), "{label}");
+        assert!(
+            tree.read(tree.find("sample-play-6"))
+                .1
+                .starts_with("Play part to check: ")
+        );
+        assert!(
+            tree.read(tree.find("sample-play-0"))
+                .1
+                .starts_with("Play sample: ")
+        );
+    });
+    click(&mut visual, "sample-play-6", Role::Button);
+    visual.run_until_parked();
+    people.read_with(&visual, |view, _| {
+        assert!(view.playback.is_playing("sample-vp-doubt"));
+        assert_eq!(view.playback.end_s, 66.);
+    });
+    let at = app.update(&mut visual, |app, _| {
+        app.player_mut().and_then(|p| p.position_s())
+    });
+    assert_eq!(at, Some(64.));
+
+    // Keep, and Undo of it, also change the list.
+    let to_check = |visual: &VisualTestContext| {
+        people.read_with(visual, |view, _| {
+            let found = view.saved_voices.as_ref().unwrap().as_ref().unwrap();
+            found
+                .samples
+                .iter()
+                .filter(|s| sections::is_open(s))
+                .count()
+        })
+    };
+    click(&mut visual, "sample-keep-6", Role::Button);
+    visual.run_until_parked();
+    assert_eq!(to_check(&visual), 0);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    assert_eq!(to_check(&visual), 1);
+
+    click(&mut visual, "sample-remove-6", Role::Button);
+    visual.run_until_parked();
+    assert_eq!(to_check(&visual), 0);
+    let message = people.read_with(&visual, |view, cx| view.message.as_ref().unwrap().text(cx));
+    assert!(
+        message.contains("name the speaker again in the meeting"),
+        "{message}"
+    );
+    assert_eq!(lib.load_voiceprints(&zoe.id).unwrap().embeddings.len(), 6);
+}
+
+/// The check goes on while another page is open, and its result waits.
+#[gpui::test]
+fn a_check_of_saved_voices_outlives_leaving_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, _, _) = saved_voices_fixture(dir.path());
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&app, ReadingSize::Standard, cx);
+    draw(visual);
+    // Press the button and leave before any background work can run.
+    visual.update(|window, cx| {
+        let position = gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                let id = node.path().last().map(ToString::to_string);
+                id.as_deref() == Some("people-check-voices")
+            })
+            .unwrap()
+            .bounds()
+            .center();
+        let down = gpui::MouseDownEvent {
+            position,
+            click_count: 1,
+            ..Default::default()
+        };
+        let up = gpui::MouseUpEvent {
+            position,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        app.update(cx, |app, cx| app.navigate(crate::state::Route::Today, cx));
+    });
+    visual.run_until_parked();
+    app.update(visual, |app, cx| {
+        app.navigate(crate::state::Route::People { person: None }, cx)
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        let status = tree.read(tree.find("people-voices-checked")).1;
+        assert!(
+            status.starts_with("Checked 7 saved voice samples."),
+            "{status}"
+        );
     });
 }

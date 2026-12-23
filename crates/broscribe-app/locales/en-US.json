@@ -5289,6 +5289,9 @@
   "people.list.title": "New person",
   "people.list.import": "Import contacts…",
   "people.list.import_hint": "Imports names and email addresses from a vCard (.vcf) or CSV file. Nothing else is read.",
+  "people.list.check_voices": "Check saved voices",
+  "people.list.check_voices_hint": "Compares saved voice samples with their meetings. Nothing changes until you decide.",
+  "people.list.stop_check": "Stop checking voices",
   "people.list.people": {
     "one": "{n} person",
     "other": "{n} people"
@@ -5309,6 +5312,14 @@
   "people.list.empty_body": "People appear when you name a speaker or import a meeting with participants.",
   "people.list.incomplete": "The index needs updating. Some contacts or details may be missing.",
   "people.list.no_voice": "No voice yet",
+  "people.list.voices_to_check": {
+    "one": "{n} sample to check",
+    "other": "{n} samples to check"
+  },
+  "people.list.voices_unchecked": {
+    "one": "{n} sample not checked",
+    "other": "{n} samples not checked"
+  },
   "people.list.you": "You",
   "people.list.me": "Me",
   "people.list.speech": "{time} of speech",
@@ -5465,6 +5476,12 @@
   "people.section.missing_audio": "Audio no longer available",
   "people.section.unconfirmed": "Unconfirmed",
   "people.section.different": "Sounds different",
+  "people.section.to_check": "To check",
+  "people.section.unchecked": "Not checked",
+  "people.section.unchecked_reason": "This sample couldn’t be checked. Its meeting, recording or speaker is no longer known.",
+  "people.section.other_voice": "Someone else speaks from {from} to {to}.",
+  "people.section.pause": "No clear speech from this person from {from} to {to}.",
+  "people.section.play_part": "Play part to check",
   "people.section.sample_action": "{action} sample: {description}",
   "people.section.keep_sample": "Keep sample",
   "people.section.remove_sample": "Remove sample",
@@ -5553,6 +5570,21 @@
   "people.state.sample_restored": "Voice sample restored.",
   "people.state.undo_remove_failed": "Couldn't undo removing the voice sample.",
   "people.state.removed": "Voice sample removed. Checking other speakers.",
+  "people.state.removed_meeting": "Voice sample removed. To learn from that recording again, name the speaker again in the meeting.",
+  "people.state.checking_voices": "Checking saved voices…",
+  "people.state.check_voices_failed": "Couldn’t check saved voices",
+  "people.state.voices_checked": {
+    "one": "Checked {n} saved voice sample.",
+    "other": "Checked {n} saved voice samples."
+  },
+  "people.state.voices_open": {
+    "one": "{n} may hold someone else’s speech or a long pause.",
+    "other": "{n} may hold someone else’s speech or a long pause."
+  },
+  "people.state.voices_unchecked": {
+    "one": "{n} couldn’t be checked.",
+    "other": "{n} couldn’t be checked."
+  },
   "people.state.reopen_failed": "Couldn't reopen the identification.",
   "people.state.already_open": "Check was already open.",
   "people.state.reopened": {

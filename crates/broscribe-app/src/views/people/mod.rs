@@ -945,6 +945,17 @@ pub struct PersonDetail {
     /// A damaged action file must not make a contact unavailable.
     pub open_actions: Option<Vec<ActionItem>>,
     identity_checks: Option<Result<ops::IdentityChecks>>,
+    /// Arrives after the samples are shown.
+    saved_voices: Option<Result<ops::SavedVoices>>,
+}
+
+impl PersonDetail {
+    /// What the saved voice check says about a sample the user has not kept.
+    fn doubt(&self, sample_id: &str) -> Option<&ops::SavedVoice> {
+        let found = self.saved_voices.as_ref()?.as_ref().ok()?;
+        let mut samples = found.samples.iter().filter(|s| !s.kept);
+        samples.find(|s| s.sample_id == sample_id)
+    }
 }
 
 /// Every indexed person with their voice-sample count; empty without an index.
@@ -1131,6 +1142,7 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
         samples,
         meetings,
         identity_checks: None,
+        saved_voices: None,
     })
 }
 
@@ -2023,6 +2035,10 @@ pub struct PeopleView {
     list_action_on_load: Option<ListAction>,
     detail_error: Option<Error>,
     detail_generation: u64,
+    detail_voice_check: Option<Task<()>>,
+    /// The last check of everyone's saved voices, and the one running.
+    saved_voices: Option<Result<ops::SavedVoices>>,
+    voice_check: Option<Task<()>>,
     detail_reader: Option<Arc<std::sync::atomic::AtomicBool>>,
     editor: Option<Editor>,
     add_focus: FocusHandle,
@@ -2451,6 +2467,9 @@ impl PeopleView {
             list_action_on_load: None,
             detail_error: None,
             detail_generation: 0,
+            detail_voice_check: None,
+            saved_voices: None,
+            voice_check: None,
             detail_reader: None,
             editor: None,
             add_focus: cx.focus_handle(),
@@ -2863,6 +2882,12 @@ impl PeopleView {
         let scroll = self.list_scroll.logical_scroll_top();
         self.visible_rows =
             person_picker::matching_people(&self.people_index, &self.search.read(cx).value());
+        if let Some(Ok(found)) = &self.saved_voices {
+            let open = found.samples.iter().filter(|s| sections::is_open(s));
+            let open: HashSet<_> = open.map(|s| &s.person_id).collect();
+            self.visible_rows
+                .sort_by_key(|&ix| !open.contains(&self.people[ix].summary.id));
+        }
         self.list_scroll.reset(self.visible_rows.len());
         if !self.visible_rows.is_empty() {
             self.list_scroll.scroll_to(gpui::ListOffset {
@@ -3344,6 +3369,57 @@ impl PeopleView {
         cx.notify();
     }
 
+    /// Compares saved voices with their meetings: everyone's for the list, or
+    /// those of the open profile. Dropping the task stops the work.
+    pub(super) fn check_saved_voices(&mut self, person: Option<PersonId>, cx: &mut Context<Self>) {
+        let app = self.state.read(cx);
+        let lib = app.library().clone();
+        let model = app.config().profile.speaker_embedding.clone();
+        let (id, wanted) = (person.clone(), Arc::new(()));
+        let running = Arc::downgrade(&wanted);
+        let job = cx.background_spawn(async move {
+            ops::check_saved_voices_while(&lib, id.as_ref(), &model, || {
+                match running.strong_count() {
+                    0 => Err(Error::Internal(String::new())),
+                    _ => Ok(()),
+                }
+            })
+        });
+        let everyone = person.is_none();
+        let check = cx.spawn(async move |this, cx| {
+            let _wanted = wanted;
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(id) = person {
+                    if let (Some(Ok(list)), Ok(found)) = (&mut view.saved_voices, &result) {
+                        list.samples.retain(|s| s.person_id != id);
+                        list.samples.extend_from_slice(&found.samples);
+                        view.filter_rows(cx);
+                    }
+                    if let Some(detail) = view.detail.as_mut().filter(|d| d.person.id == id) {
+                        detail.saved_voices = Some(result);
+                    }
+                } else {
+                    view.voice_check = None;
+                    view.saved_voices = Some(result);
+                    view.filter_rows(cx);
+                    // It may have read this profile before the last decision.
+                    let open = view.detail.as_ref().map(|d| d.person.id.clone());
+                    if open.is_some() {
+                        view.check_saved_voices(open, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if everyone {
+            self.voice_check = Some(check);
+        } else {
+            self.detail_voice_check = Some(check);
+        }
+        cx.notify();
+    }
+
     /// A read of `id`'s detail finished. Only the newest read of the person
     /// still selected lands; an open editor keeps its baseline and only
     /// learns which fields changed elsewhere.
@@ -3359,7 +3435,7 @@ impl PeopleView {
         }
         self.detail_loading = false;
         match result {
-            Ok(detail) => {
+            Ok(mut detail) => {
                 if detail.person.id != *id {
                     if let Some(editor) = &mut self.editor {
                         // Keep the draft available for copying. Its revision
@@ -3380,6 +3456,13 @@ impl PeopleView {
                 {
                     editor.merged = false;
                     editor.external = changed_fields(&baseline.revision, &detail.revision);
+                }
+                // Keep the last answer on screen until the new one arrives.
+                detail.saved_voices = (self.detail.take())
+                    .filter(|old| old.person.id == *id)
+                    .and_then(|old| old.saved_voices);
+                if !detail.samples.is_empty() {
+                    self.check_saved_voices(Some(id.clone()), cx);
                 }
                 self.detail = Some(detail);
                 self.detail_error = None;
@@ -3605,7 +3688,11 @@ impl PeopleView {
                             Key::PeopleStateUndoRemoveFailed,
                         )
                     }),
-                    message: Key::PeopleStateRemoved.into(),
+                    message: if outcome.kind == VoiceprintKind::Enrollment {
+                        Key::PeopleStateRemoved.into()
+                    } else {
+                        Key::PeopleStateRemovedMeeting.into()
+                    },
                     learning: Some(outcome.learning),
                 })
             },
@@ -3659,12 +3746,13 @@ impl PeopleView {
         );
     }
 
-    pub(super) fn keep_outlier_sample(
+    /// Keeps one sample with every doubt shown on it.
+    pub(super) fn keep_sample(
         &mut self,
-        decision: ops::SampleOutlierDecision,
+        person_id: PersonId,
+        decisions: Vec<ops::SampleOutlierDecision>,
         cx: &mut Context<Self>,
     ) {
-        let person_id = decision.person_id.clone();
         self.run_identity_action(
             person_id,
             Key::PeopleStateKeepFailed,
@@ -3672,7 +3760,8 @@ impl PeopleView {
                 let model = config.profile.speaker_embedding.clone();
                 let ((), edit) = ops::with_index(&lib, |tx, index| {
                     ops::record_review_edit(tx, index, &model, |tx, _| {
-                        ops::keep_sample_outlier(tx, &decision, &config)
+                        let mut decisions = decisions.iter();
+                        decisions.try_for_each(|d| ops::keep_sample_outlier(tx, d, &config))
                     })
                 })?;
                 Ok(PeopleIdentityWrite {
@@ -6156,7 +6245,7 @@ mod tests {
                 let synthetic_person = PersonId::parse("p-000001").unwrap();
                 let read = |sample: &VoiceSample| {
                     let element = view
-                        .sample_row(0, &synthetic_person, sample, cx)
+                        .sample_row(0, &synthetic_person, sample, None, cx)
                         .into_element();
                     assert_eq!(gpui::Element::a11y_role(&element), Some(Role::ListItem));
                     let mut node = gpui::accesskit::Node::new(Role::ListItem);
