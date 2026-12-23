@@ -14,7 +14,9 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, names, ops};
 use broscribe_models::{Health, ModelStore, PullOptions, PullOutcome, Registry, pull};
-use broscribe_pipeline::audio::{CheckedFiles, decode_16k, decode_meeting_track, meeting_tracks};
+use broscribe_pipeline::audio::{
+    CheckedFiles, decode_meeting_ranges, decode_ranges_16k, meeting_tracks,
+};
 use serde_json::{Value, json};
 
 use super::models::{profile_models, role_name};
@@ -569,7 +571,8 @@ fn enroll_me(
                 )));
             };
             let sha = rec.sha256.clone();
-            let samples = decode_meeting_track(lib, &deps.decoder, &m, &track, &mut checked)?;
+            let samples =
+                decode_meeting_ranges(lib, &deps.decoder, &m, &track, &[range], &mut checked)?;
             let revision = TranscriptRevision::capture(&m)?;
             (samples, track.offset_s, Some(revision), sha)
         }
@@ -581,7 +584,7 @@ fn enroll_me(
                 )));
             }
             let (sha, bytes) = checked.hash(&path)?;
-            let samples = decode_16k(&deps.decoder, &path)?.samples;
+            let samples = decode_ranges_16k(&deps.decoder, &path, &[range])?;
             checked.check(&path, &sha, bytes)?;
             (samples, 0.0, None, sha)
         }

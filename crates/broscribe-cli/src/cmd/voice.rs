@@ -67,7 +67,7 @@ use broscribe_core::{Error, Library, PersonId, Result, fsutil};
 use broscribe_ipc::Call;
 use broscribe_models::{ModelSet, Vad};
 use broscribe_pipeline::analyze::analyze_with_languages;
-use broscribe_pipeline::audio::{TARGET_RATE, decode_16k, slice_s};
+use broscribe_pipeline::audio::{Samples as _, TARGET_RATE, decode_16k, decode_ranges_16k, part_s};
 use broscribe_pipeline::confirm::{
     AudioChecks, ENROLL_MIN_CHUNKS, PhraseCheck, audio_checks, embed_phrase, embed_sample_ranges,
     enrollment_chunks, phrase_check,
@@ -885,11 +885,11 @@ fn unconfirmed_message(value: &Value) -> String {
 /// The first recording read from `--from-file` (16 kHz mono), cut to
 /// `--range` when given.
 fn first_recording(ctx: &Ctx<'_>, path: &Path, range: Option<&str>) -> Result<Vec<f32>> {
-    let decoded = decode_16k(&ctx.deps.decoder, path)?.samples;
-    Ok(match range.map(parse_range).transpose()? {
-        Some((start, end)) => slice_s(&decoded, start, end).to_vec(),
-        None => decoded,
-    })
+    let Some((start, end)) = range.map(parse_range).transpose()? else {
+        return Ok(decode_16k(&ctx.deps.decoder, path)?.samples);
+    };
+    let kept = decode_ranges_16k(&ctx.deps.decoder, path, &[(start, end)])?;
+    Ok(kept.part(part_s(kept.total(), start, end))?.to_vec())
 }
 
 /// What enrollment uses of the first recording: the audio checks over its

@@ -1486,6 +1486,16 @@ fn setup_voice_from_file_commits_only_for_the_current_session() {
             .iter()
             .all(|e| e.source.sha256.as_deref() == kept.file_stem().and_then(|s| s.to_str()))
     );
+    // A sample of the kept passage exports exactly its stretch.
+    let sample = &vps.embeddings.last().unwrap().id;
+    let cut = f.tmp.path().join("passage-cut.wav");
+    let out = cut.to_str().unwrap();
+    let v = f.json(&["people", "clip", me.id.as_str(), sample, "--out", out]);
+    let frame = |key: &str| (v[key].as_f64().unwrap() * 16_000.0).round() as usize;
+    let whole = broscribe_pipeline::audio::decode_16k(&f.deps.decoder, &kept).unwrap();
+    let stretch = &whole.samples[frame("from_s")..frame("to_s")];
+    let expected = broscribe_pipeline::worker::wav_16k_bytes(stretch).unwrap();
+    assert!(std::fs::read(&cut).unwrap() == expected);
     let config = Config::load(&f.data_dir()).unwrap();
     assert!(config.setup.completed_steps.iter().any(|s| s == "voice"));
 

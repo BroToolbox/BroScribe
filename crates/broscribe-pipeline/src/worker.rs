@@ -75,7 +75,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::centroid_of;
-use crate::audio::TARGET_RATE;
+use crate::audio::{KeptSamples, TARGET_RATE, decode_meeting_ranges, decode_meeting_track};
 use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
@@ -314,7 +314,7 @@ pub(crate) struct WorkerModels {
     /// Single-entry decoded PCM cache reused across consecutive confirmation
     /// jobs targeting the same track, bracketed by [`broscribe_core::cleanup::FileVersion`]
     /// so replaced or rewritten audio never hits a stale entry.
-    decoded_track: Option<(DecodedTrackKey, Arc<Vec<f32>>)>,
+    decoded_track: Option<(DecodedTrackKey, Arc<KeptSamples>)>,
     /// Referenced files the current voice job verified.
     checked: crate::audio::CheckedFiles,
 }
@@ -427,16 +427,19 @@ impl WorkerModels {
         Ok(self.embedder.as_ref().expect("embedder loaded").1.as_ref())
     }
 
-    /// Decodes a confirmation track at 16 kHz mono, reusing the last decoded
-    /// track when consecutive confirmation jobs target the same file and track
-    /// and its [`broscribe_core::cleanup::FileVersion`] is unchanged.
+    /// Decodes `ranges` (meeting time) of a confirmation track at 16 kHz mono,
+    /// reusing the last decoded track when consecutive confirmation jobs target
+    /// the same file and track and its [`broscribe_core::cleanup::FileVersion`]
+    /// is unchanged. A second job that needs other ranges keeps the whole
+    /// track, so a queue of them decodes a recording at most twice.
     fn decode_confirmation_track(
         &mut self,
         lib: &Library,
         decoders: &broscribe_platform::DecoderChain,
         meeting: &Meeting,
         source: &crate::audio::TrackSource,
-    ) -> Result<Option<Arc<Vec<f32>>>> {
+        ranges: &[crate::ranges::Range],
+    ) -> Result<Option<Arc<KeptSamples>>> {
         let path = resolve_confirmation_track_path(lib, meeting, source)?;
         if !broscribe_core::cleanup::is_file(&path)? {
             if self
@@ -454,6 +457,7 @@ impl WorkerModels {
                 .ok()
         };
         let before = version_of(&path);
+        let mut another = false;
         if let Some(version) = before
             && let Some((cached_key, cached_samples)) = &self.decoded_track
             && cached_key.path == path
@@ -461,18 +465,22 @@ impl WorkerModels {
             && cached_key.track_index == source.track_index
             && cached_key.sha256 == source.sha256
         {
-            return Ok(Some(Arc::clone(cached_samples)));
+            if cached_samples.holds(ranges, source.offset_s) {
+                return Ok(Some(Arc::clone(cached_samples)));
+            }
+            another = true;
         }
         // Drop any previously cached track before decoding its replacement so
         // peak PCM memory never holds two full tracks concurrently.
         self.decoded_track = None;
-        let samples = Arc::new(crate::audio::decode_meeting_track(
-            lib,
-            decoders,
-            meeting,
-            source,
-            &mut self.checked,
-        )?);
+        let checked = &mut self.checked;
+        let samples = Arc::new(if another {
+            KeptSamples::whole(decode_meeting_track(
+                lib, decoders, meeting, source, checked,
+            )?)
+        } else {
+            decode_meeting_ranges(lib, decoders, meeting, source, ranges, checked)?
+        });
         if let Some(version) = before
             && version_of(&path) == Some(version)
         {
@@ -2270,9 +2278,13 @@ fn confirm_job(
     let samples = if let Some(plan) =
         confirmation_plan(&meeting, inp.speaker_id, Some(&inp.person_id), &excluded)?
     {
-        if let Some(audio) =
-            models.decode_confirmation_track(env.lib, env.decoders, &meeting, &plan.source)?
-        {
+        if let Some(audio) = models.decode_confirmation_track(
+            env.lib,
+            env.decoders,
+            &meeting,
+            &plan.source,
+            &plan.turns,
+        )? {
             let embedder = models.embedder_for(provider, &inp.model)?;
             embed_confirmation_plan(&audio, embedder, &meeting, &plan)?
         } else {
@@ -2392,7 +2404,9 @@ fn confirm_lines_job(
     };
     lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
-    let Some(audio) = models.decode_confirmation_track(env.lib, env.decoders, &meeting, &source)?
+    let ranges: Vec<_> = lines.iter().flat_map(|(_, turns)| turns).copied().collect();
+    let Some(audio) =
+        models.decode_confirmation_track(env.lib, env.decoders, &meeting, &source, &ranges)?
     else {
         finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for line confirmation".into(), None));
@@ -2407,7 +2421,7 @@ fn confirm_lines_job(
     let mut samples = Vec::new();
     for (line, turns) in &lines {
         samples.extend(
-            embed_confirmation_turns(&audio, embedder, turns, source.offset_s)?
+            embed_confirmation_turns(&*audio, embedder, turns, source.offset_s)?
                 .into_iter()
                 .map(|sample| (line, sample)),
         );
@@ -2553,8 +2567,10 @@ fn confirm_centroids_job(
         let Some(source) = track_sources.get(&track) else {
             continue;
         };
+        let turns = track_targets.iter().flat_map(|t| t.turns.clone());
+        let ranges: Vec<_> = turns.collect();
         let Some(samples) =
-            models.decode_confirmation_track(env.lib, env.decoders, &snapshot, source)?
+            models.decode_confirmation_track(env.lib, env.decoders, &snapshot, source, &ranges)?
         else {
             continue;
         };
@@ -2575,7 +2591,7 @@ fn confirm_centroids_job(
                 .map(|&(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
                 .filter(|&(a, b)| b > a)
                 .collect();
-            if let Some(mut c) = centroid_of(&samples, &local_turns, embedder)? {
+            if let Some(mut c) = centroid_of(&*samples, &local_turns, embedder)? {
                 for range in &mut c.ranges {
                     *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
                 }
@@ -3328,10 +3344,12 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Mutex, Weak};
 
+        use crate::audio::Samples as _;
+
         struct CountingDecoder {
             calls: Arc<AtomicUsize>,
             dropped_before_decode: Arc<AtomicBool>,
-            watched: Arc<Mutex<Option<Weak<Vec<f32>>>>>,
+            watched: Arc<Mutex<Option<Weak<KeptSamples>>>>,
         }
         impl broscribe_platform::MediaDecoder for CountingDecoder {
             fn name(&self) -> &str {
@@ -3377,11 +3395,11 @@ mod tests {
         let mut wm = WorkerModels::default();
 
         let first = wm
-            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source, &[(0.0, 1.5)])
             .unwrap()
             .unwrap();
         let second = wm
-            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source, &[(0.5, 1.0)])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3390,7 +3408,7 @@ mod tests {
             "second read must hit cache"
         );
         assert!(Arc::ptr_eq(&first, &second));
-        let first_len = first.len();
+        let first_len = first.total();
         *watched.lock().unwrap() = Some(Arc::downgrade(&first));
         drop(first);
         drop(second);
@@ -3402,7 +3420,7 @@ mod tests {
             crate::confirm::resolve_confirmation_track_path(&fx.lib, &meeting, &source).unwrap();
         std::fs::copy(&replacement, &target).unwrap();
         let third = wm
-            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source, &[(0.0, 1.5)])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3414,12 +3432,12 @@ mod tests {
             dropped_before_decode.load(Ordering::Relaxed),
             "cached PCM must be dropped before decoding its replacement"
         );
-        assert_ne!(first_len, third.len());
+        assert_ne!(first_len, third.total());
 
         // `drop_all` must drop the cached PCM track.
         wm.drop_all();
         let _ = wm
-            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source)
+            .decode_confirmation_track(&fx.lib, &decoders, &meeting, &source, &[(0.0, 1.5)])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3427,6 +3445,15 @@ mod tests {
             3,
             "drop_all must clear track cache"
         );
+
+        // Naming more speakers of one recording decodes it once more, not
+        // once per speaker.
+        for ranges in [[(1.0, 2.0)], [(0.2, 0.4)], [(1.9, 9.0)]] {
+            wm.decode_confirmation_track(&fx.lib, &decoders, &meeting, &source, &ranges)
+                .unwrap()
+                .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 4, "{ranges:?}");
+        }
     }
 
     fn queue_name(tx: &mut broscribe_core::WriteTx<'_>, confirm: &ConfirmInput) -> Result<JobId> {
