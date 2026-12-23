@@ -2200,6 +2200,19 @@ impl ConfirmationPublication {
         }
     }
 
+    /// What the storage rule looks at when the job ends: the meeting as it is
+    /// now, since other names may have been given while the job waited and it
+    /// alone held the recording. Deletion checks it once more. A request from
+    /// before assignments were recorded authorizes nothing.
+    fn finished_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
+        match &self.publication_revision {
+            Some(revision) if revision.retention_target().is_some() => {
+                Ok(TranscriptRevision::capture(meeting)?.retention_target())
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn request_recheck(
         &self,
         tx: &mut broscribe_core::WriteTx<'_>,
@@ -2944,7 +2957,7 @@ fn commit_confirmation(
     };
     // The request still stands, so the recording waited for it alone.
     let nothing_learned = |message: &str| {
-        let target = publication.current_target(&meeting)?;
+        let target = publication.finished_target(&meeting)?;
         Ok((message.into(), target, Next::DoneAndRelease))
     };
     // Undo can restore a turn while this same request is running. Enqueue
@@ -3073,14 +3086,15 @@ fn save_confirmed_samples(
         return Ok(("0 voice samples confirmed".into(), None));
     }
     let message = format!("{n} voice samples confirmed");
-    let target = publication.current_target(meeting)?;
+    let target = publication.finished_target(meeting)?;
     if &vps == before {
         // A single clean turn is the audio naming already saved as its
         // fallback: nothing to learn, and nothing left to keep it for.
         return Ok((message, target.filter(|_| n > 0)));
     }
     // Only a durable evidence change can request a recheck.
-    publication.request_recheck(tx, model, target.as_ref())?;
+    let unchanged = publication.current_target(meeting)?;
+    publication.request_recheck(tx, model, unchanged.as_ref())?;
     tx.save_voiceprints(&vps)?;
     let person = tx.library().load_person(&vps.person_id)?;
     let mut index = Index::open(tx.root())?;

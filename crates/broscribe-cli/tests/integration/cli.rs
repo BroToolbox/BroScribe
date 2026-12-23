@@ -5505,13 +5505,22 @@ fn queue_confirmation_commit_runs_after_naming_retention() {
 }
 
 /// A voice with no turn long enough to sample leaves no job behind, so
-/// "delete at once when everyone is named" deletes with the name.
+/// "delete at once when everyone is named" deletes with the name, or as soon
+/// as the job of an earlier name has ended.
 #[test]
 fn naming_a_last_voice_without_a_usable_turn_deletes_the_recording_at_once() {
+    for earlier_job_waits in [false, true] {
+        name_a_last_voice_without_a_usable_turn(earlier_job_waits);
+    }
+}
+
+fn name_a_last_voice_without_a_usable_turn(earlier_job_waits: bool) {
     let f = Fixture::new();
     let id = import_one(&f, "short-turns.wav");
     f.json(&["speakers", "name", &id, "S1", "Robin Synthetic"]);
-    f.json(&["queue", "work"]);
+    if !earlier_job_waits {
+        f.json(&["queue", "work"]);
+    }
     let lib = f.library();
     let mid = MeetingId::parse(&id).unwrap();
     let last = broscribe_core::SpeakerId::parse("S2").unwrap();
@@ -5536,10 +5545,13 @@ fn naming_a_last_voice_without_a_usable_turn_deletes_the_recording_at_once() {
     let named = f.json(&["speakers", "name", &id, "S2", "Morgan Synthetic"]);
     assert_eq!(named["samples_pending"], false, "{named}");
     assert!(named.get("confirm_job_id").is_none(), "{named}");
-    assert_eq!(
-        lib.load_meeting(&mid).unwrap().recording.unwrap().state,
-        broscribe_core::schema::RecordingState::Deleted
-    );
+    let deleted = || {
+        let recording = lib.load_meeting(&mid).unwrap().recording.unwrap();
+        recording.state == broscribe_core::schema::RecordingState::Deleted
+    };
+    assert_eq!(deleted(), !earlier_job_waits);
+    f.json(&["queue", "work"]);
+    assert!(deleted());
 }
 
 #[test]
