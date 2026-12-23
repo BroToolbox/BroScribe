@@ -12134,6 +12134,21 @@ fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
     assert!(plan["low_disk"].is_boolean());
 }
 
+/// The MCP tool runs the command without `--meetings`, so its answer names none.
+#[test]
+fn disk_usage_names_the_largest_meetings_only_when_asked() {
+    let f = Fixture::new();
+    let id = import_one(&f, "synthetic-standup.wav");
+    let totals = f.json(&["library", "disk-usage"]);
+    assert!(totals.get("largest_meetings").is_none());
+    let named = f.json(&["library", "disk-usage", "--meetings"]);
+    let largest = named["largest_meetings"].as_array().unwrap();
+    assert_eq!(largest.len(), 1, "{named}");
+    assert_eq!(largest[0]["id"], id.as_str());
+    assert!(largest[0]["title"].is_string());
+    assert_eq!(largest[0]["audio_bytes"], totals["audio_bytes"]);
+}
+
 #[test]
 fn short_review_list_settings_and_fenced_dry_run_report_retention() {
     use broscribe_core::config::Retention;

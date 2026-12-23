@@ -1639,6 +1639,7 @@ pub struct SettingsView {
     about_facts: Option<broscribe_core::Result<broscribe_platform::about::AboutFacts>>,
     about_generation: u64,
     about_licence_counts_open: bool,
+    largest_meetings_open: bool,
     about_licences_focus: FocusHandle,
     about_licences_anchor: gpui::ScrollAnchor,
     tray_place: broscribe_platform::StatusIconPlace,
@@ -1984,6 +1985,7 @@ impl SettingsView {
             about_facts: None,
             about_generation: 0,
             about_licence_counts_open: false,
+            largest_meetings_open: false,
             about_licences_focus: cx.focus_handle().tab_stop(false),
             tray_place: crate::ui::status_icon_place(cx),
             library_switch: LibrarySwitch::Idle,
@@ -2538,6 +2540,7 @@ impl SettingsView {
                 self.retention.invalidate();
                 self.disk_use_generation.fetch_add(1, Ordering::Release);
                 self.disk_use = None;
+                self.largest_meetings_open = false;
             }
             SettingsPage::AiTools => {
                 self.agents.update(cx, |view, cx| view.reset_subview(cx));
@@ -3284,6 +3287,21 @@ impl SettingsView {
                 true
             },
         );
+    }
+
+    /// Shows `route` in the main window once Settings may close.
+    fn leave_to(
+        &mut self,
+        route: crate::state::Route,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::ui::settings_window::leave_to_route(route.clone(), window, cx) {
+            self.state.update(cx, |state, cx| {
+                state.navigate(route, cx);
+                cx.emit(crate::state::AppEvent::OpenMainWindow);
+            });
+        }
     }
 
     fn measure_disk_use(&mut self, cx: &mut Context<Self>) {
@@ -4641,7 +4659,8 @@ fn measure_disk_use_snapshot(
     if is_cancelled() {
         return None;
     }
-    let models = breakdown
+    let library = breakdown.as_ref();
+    let models = library
         .filter(|b| b.models_nested)
         .map(|b| b.nested_models_bytes)
         .or_else(|| {
@@ -4661,10 +4680,14 @@ fn measure_disk_use_snapshot(
     let models_free = system.free_disk_bytes(models_root).ok();
     let models_same_volume = broscribe_platform::same_volume(root, models_root);
     Some(storage::DiskUseSnapshot {
-        library_total: breakdown.map(|b| b.library_total_bytes()),
-        audio: breakdown.map(|b| b.audio_bytes),
-        transcripts: breakdown.map(|b| b.transcripts_bytes),
-        other: breakdown.map(|b| b.other_bytes()),
+        library_total: library.map(|b| b.library_total_bytes()),
+        audio: library.map(|b| b.audio_bytes),
+        transcripts: library.map(|b| b.transcripts_bytes),
+        other: library.map(|b| b.other_bytes()),
+        largest_meetings: library
+            .zip(Library::open_existing(root).ok())
+            .map(|(b, library)| library.meeting_audio_use(&b.largest_meetings))
+            .unwrap_or_default(),
         library_free,
         models,
         models_free,

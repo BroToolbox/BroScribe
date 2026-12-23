@@ -6,13 +6,14 @@ use broscribe_platform::HostPlatform;
 use gpui::{FontWeight, Hsla, rems};
 
 use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::state::Route;
 use crate::ui::brand::brand;
-use crate::ui::format::bytes_in;
+use crate::ui::format::{bytes_in, local_date_in};
 
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DiskUseSnapshot {
     pub library_total: Option<u64>,
     pub audio: Option<u64>,
@@ -22,6 +23,7 @@ pub(super) struct DiskUseSnapshot {
     pub models: Option<u64>,
     pub models_free: Option<u64>,
     pub models_same_volume: Option<bool>,
+    pub largest_meetings: Vec<broscribe_core::library::MeetingAudioUse>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -196,7 +198,8 @@ impl SettingsView {
         let handling_status = self.setting_notice("import-handling", cx);
         let library_card = settings_card(cx)
             .child(settings_card_row(false, cx).child(self.render_library_setting(cx)))
-            .child(settings_card_row(true, cx).child(self.render_disk_use(cx)));
+            .child(settings_card_row(true, cx).child(self.render_disk_use(cx)))
+            .children(self.render_largest_meetings(cx));
         let retention_section = kit::stack()
             .flex_none()
             .items_stretch()
@@ -350,6 +353,75 @@ impl SettingsView {
                 ))
             })
             .children(self.setting_notice("library", cx))
+    }
+
+    /// The meetings whose audio takes the most space, closed until asked for,
+    /// so no meeting is named on a shared screen.
+    fn render_largest_meetings(&self, cx: &Context<Self>) -> Option<Div> {
+        let locale = i18n::locale(cx);
+        let meetings = &self.disk_use.as_ref()?.largest_meetings;
+        if meetings.is_empty() {
+            return None;
+        }
+        let rows = meetings.iter().enumerate().map(|(ix, meeting)| {
+            let title = (meeting.title.as_deref())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting));
+            let id = meeting.id.clone();
+            kit::field_row(
+                ("storage-largest", ix),
+                title.to_owned(),
+                Some((
+                    ("storage-largest-size", ix).into(),
+                    format!(
+                        "{} · {}",
+                        bytes_in(locale, meeting.audio_bytes),
+                        local_date_in(locale, &meeting.started_at)
+                    )
+                    .into(),
+                )),
+                self.use_vertical_fields(cx),
+                |_| {
+                    kit::focus_target(
+                        Button::new(("storage-largest-open", ix))
+                            .label(i18n::t_in(locale, Key::ActionsOpenMeeting))
+                            .accessibility_label(i18n::fmt_in(
+                                locale,
+                                Key::ActivityActionOpenMeetingA11y,
+                                &[("title", title)],
+                            ))
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.leave_to(Route::Meeting { id: id.clone() }, window, cx);
+                            })),
+                    )
+                },
+                cx,
+            )
+        });
+        Some(
+            settings_card_row(true, cx)
+                .gap(kit::SPACE_2)
+                .child(kit::focus_target(kit::disclosure(
+                    "storage-largest-toggle",
+                    i18n::t_in(locale, Key::SettingsStorageLargestHeading),
+                    self.largest_meetings_open,
+                    cx,
+                    |this, _, cx| {
+                        this.largest_meetings_open = !this.largest_meetings_open;
+                        cx.notify();
+                    },
+                )))
+                .when(self.largest_meetings_open, |list| {
+                    list.child(muted(
+                        "storage-largest-note",
+                        i18n::t_in(locale, Key::SettingsStorageLargestNote),
+                        cx,
+                    ))
+                    .children(rows)
+                }),
+        )
     }
 
     pub(super) fn render_disk_use(&self, cx: &App) -> impl IntoElement {
@@ -1067,6 +1139,7 @@ mod tests {
                 models: Some(500_000_000),
                 models_free: Some(10_000_000_000),
                 models_same_volume: Some(true),
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1097,6 +1170,7 @@ mod tests {
                 models: None,
                 models_free: None,
                 models_same_volume: Some(true),
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1124,6 +1198,7 @@ mod tests {
                 models: Some(500_000_000),
                 models_free: Some(10_000_000_000),
                 models_same_volume: Some(true),
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1151,6 +1226,7 @@ mod tests {
                 models: Some(2_000_000_000),
                 models_free: Some(20_000_000_000),
                 models_same_volume: Some(false),
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1183,6 +1259,7 @@ mod tests {
                 models: Some(2_000_000_000),
                 models_free: Some(20_000_000_000),
                 models_same_volume: None,
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1206,6 +1283,7 @@ mod tests {
                 models: None,
                 models_free: None,
                 models_same_volume: Some(false),
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1228,6 +1306,7 @@ mod tests {
                 models: Some(0),
                 models_free: Some(1_000_000_000),
                 models_same_volume: Some(true),
+                largest_meetings: Vec::new(),
             },
         );
         visual.update(|window, cx| {
@@ -1385,6 +1464,61 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn largest_meetings_are_named_only_when_opened_and_open_the_meeting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = broscribe_core::MeetingId::parse("m-0000aa").unwrap();
+        let (state, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Storage, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.disk_use.as_mut().unwrap().largest_meetings =
+                    vec![broscribe_core::library::MeetingAudioUse {
+                        id: id.clone(),
+                        title: Some("Synthetic planning".into()),
+                        started_at: "2026-03-02T10:00:00+00:00".parse().unwrap(),
+                        audio_bytes: 1_200_000_000,
+                    }];
+                cx.notify();
+            });
+        });
+        draw_twice(visual);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(!tree.nodes.iter().any(|n| n.name.contains("Synthetic")));
+        });
+
+        crate::ui::kit::dialog_gate::click(visual, "storage-largest-toggle", Role::Button);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.nodes.iter().any(|n| n.name == "Synthetic planning"));
+            assert!(tree.nodes.iter().any(|n| n.name.starts_with("1.2 GB · ")));
+            assert!(
+                (tree.nodes.iter())
+                    .any(|n| n.role == "Button" && n.name == "Open meeting Synthetic planning")
+            );
+        });
+        crate::ui::kit::dialog_gate::click(visual, "storage-largest-open-0", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Meeting { id });
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::General, window, cx);
+                assert!(!view.largest_meetings_open);
+            });
+        });
     }
 
     #[gpui::test]

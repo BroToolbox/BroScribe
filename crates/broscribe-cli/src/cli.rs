@@ -559,7 +559,11 @@ pub(crate) enum LibraryCmd {
     /// List tags and their meeting counts and apps used in the library.
     Filters,
     /// Measure library size and free space on its disk.
-    DiskUsage,
+    DiskUsage {
+        /// Also name the ten meetings whose audio takes the most space.
+        #[arg(long)]
+        meetings: bool,
+    },
     /// Read-only integrity check: index repairs pending, unfinished
     /// deletions and discards, unpublished meeting folders, unusable voice
     /// samples and unreadable files. Identifiers and counts only, never

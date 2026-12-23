@@ -4627,6 +4627,8 @@
   "settings.storage.disk_models_unavailable": "Modelos: não foi possível medir",
   "settings.storage.disk_models_same_only": "Modelos: {models}",
   "settings.storage.disk_models_separate": "Modelos: {models} · {free}",
+  "settings.storage.largest_heading": "Reuniões que ocupam mais espaço",
+  "settings.storage.largest_note": "Os tamanhos são do áudio guardado na biblioteca. Para liberar espaço, abra uma reunião e exclua a gravação, ou escolha abaixo por quanto tempo guardar as gravações.",
   "settings.storage.handling_heading": "Gravações importadas",
   "settings.storage.handling_copy": "Copiar para a biblioteca",
   "settings.storage.handling_copy_detail": "O original fica onde está; a biblioteca guarda uma cópia.",

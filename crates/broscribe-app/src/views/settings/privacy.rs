@@ -345,16 +345,7 @@ impl SettingsView {
                     .label(i18n::t_in(locale, Key::SettingsPrivacyOpenPeople))
                     .outline()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if !crate::ui::settings_window::leave_to_route(
-                            crate::state::Route::People { person: None },
-                            window,
-                            cx,
-                        ) {
-                            this.state.update(cx, |state, cx| {
-                                state.navigate(crate::state::Route::People { person: None }, cx);
-                                cx.emit(crate::state::AppEvent::OpenMainWindow);
-                            });
-                        }
+                        this.leave_to(crate::state::Route::People { person: None }, window, cx);
                     }))
             },
             cx,

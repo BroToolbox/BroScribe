@@ -149,6 +149,15 @@ pub struct SkippedFile {
     pub error: String,
 }
 
+/// A meeting and the bytes of its audio in the library.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MeetingAudioUse {
+    pub id: MeetingId,
+    pub title: Option<String>,
+    pub started_at: chrono::DateTime<chrono::FixedOffset>,
+    pub audio_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Library {
     root: PathBuf,
@@ -905,6 +914,21 @@ impl Library {
         let mut meeting = schema::with_skip_segments(|| self.load_meeting_at(dir))?;
         meeting.words_stripped = true;
         Ok(meeting)
+    }
+
+    /// The meetings of [`fsutil::LibraryBreakdown::largest_meetings`], in its
+    /// order. A folder whose record can't be read is left out.
+    pub fn meeting_audio_use(&self, folders: &[(PathBuf, u64)]) -> Vec<MeetingAudioUse> {
+        let read = |(dir, audio_bytes): &(PathBuf, u64)| {
+            let meeting = self.load_meeting_without_segments_at(dir).ok()?;
+            Some(MeetingAudioUse {
+                id: meeting.id,
+                title: meeting.title,
+                started_at: meeting.started_at,
+                audio_bytes: *audio_bytes,
+            })
+        };
+        folders.iter().filter_map(read).collect()
     }
 
     /// A lookup of meetings by ID for one read operation that loads many

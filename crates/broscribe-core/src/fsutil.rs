@@ -631,7 +631,7 @@ pub fn directory_bytes(path: &Path) -> std::io::Result<u64> {
 
 /// Library files by kind, from one walk that skips links reported by `skip_link`
 /// (avoiding cycles; may traverse nested directories on the same filesystem).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LibraryBreakdown {
     /// Every file under the library root (the pre-breakdown `library_bytes`).
     pub all_bytes: u64,
@@ -643,7 +643,12 @@ pub struct LibraryBreakdown {
     pub nested_models_bytes: u64,
     /// The models folder is inside the library: the walk counted it.
     pub models_nested: bool,
+    /// The meeting folders that hold the most audio, with its bytes, largest
+    /// first. A meeting whose recording stays outside the library has none.
+    pub largest_meetings: Vec<(PathBuf, u64)>,
 }
+
+const LARGEST_MEETINGS: usize = 10;
 
 impl LibraryBreakdown {
     /// The library's own files: everything but a nested models folder.
@@ -708,8 +713,11 @@ pub fn library_breakdown(
         } else {
             BreakdownArea::Root
         },
+        None,
     )];
-    while let Some((dir, area)) = dirs.pop() {
+    // Each meeting folder and its audio; `dirs` carries a folder's place here.
+    let mut meetings: Vec<(PathBuf, u64)> = Vec::new();
+    while let Some((dir, area, meeting)) = dirs.pop() {
         cancelled()?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -758,7 +766,15 @@ pub fn library_breakdown(
                         | BreakdownArea::Other => area,
                     }
                 };
-                dirs.push((path, child));
+                let mut meeting = meeting;
+                if meeting.is_none()
+                    && area == BreakdownArea::Meetings
+                    && child == BreakdownArea::Meetings
+                {
+                    meeting = Some(meetings.len());
+                    meetings.push((path.clone(), 0));
+                }
+                dirs.push((path, child, meeting));
                 continue;
             }
             if !meta.is_file() {
@@ -779,6 +795,10 @@ pub fn library_breakdown(
             {
                 &mut out.transcripts_bytes
             } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                if let Some(ix) = meeting {
+                    let (_, audio) = &mut meetings[ix];
+                    *audio = audio.saturating_add(bytes);
+                }
                 &mut out.audio_bytes
             } else {
                 continue;
@@ -786,6 +806,10 @@ pub fn library_breakdown(
             *slot = slot.saturating_add(bytes);
         }
     }
+    meetings.retain(|(_, audio)| *audio > 0);
+    meetings.sort_by(|(a, a_audio), (b, b_audio)| b_audio.cmp(a_audio).then_with(|| a.cmp(b)));
+    meetings.truncate(LARGEST_MEETINGS);
+    out.largest_meetings = meetings;
     Ok(out)
 }
 

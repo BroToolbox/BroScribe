@@ -443,7 +443,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Library { action } => match action {
             LibraryCmd::Switch { path, timeout } => settings::switch_library(ctx, &path, timeout),
             LibraryCmd::Filters => read::filters(ctx),
-            LibraryCmd::DiskUsage => settings::disk_usage(ctx),
+            LibraryCmd::DiskUsage { meetings } => settings::disk_usage(ctx, meetings),
             LibraryCmd::Check => doctor::library_check(ctx),
             LibraryCmd::Repair {
                 only,

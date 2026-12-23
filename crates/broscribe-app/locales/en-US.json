@@ -4834,6 +4834,8 @@
   "settings.storage.disk_models_unavailable": "Models: couldn’t measure",
   "settings.storage.disk_models_same_only": "Models: {models}",
   "settings.storage.disk_models_separate": "Models: {models} · {free}",
+  "settings.storage.largest_heading": "Meetings that take the most space",
+  "settings.storage.largest_note": "Sizes are of the audio kept in the library. To free space, open a meeting and delete its recording, or choose below how long recordings are kept.",
   "settings.storage.handling_heading": "Imported recordings",
   "settings.storage.handling_copy": "Copy into the library",
   "settings.storage.handling_copy_detail": "The original stays put; the library keeps a copy.",

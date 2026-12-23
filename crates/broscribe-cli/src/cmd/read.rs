@@ -176,7 +176,7 @@ fn prepare_utterance_query(
 }
 
 /// A meeting's title on one line; "(untitled)" for none or a blank one.
-fn plain_title(title: Option<&str>) -> String {
+pub(super) fn plain_title(title: Option<&str>) -> String {
     let title = NameStyle::Plain.apply(title.unwrap_or_default());
     if title.is_empty() {
         return "(untitled)".into();
